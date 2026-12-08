@@ -121,10 +121,11 @@ impl Releases {
         let target = target();
         let gz_name = format!("markitai-v{version}-{target}.tar.gz");
         let xz_name = format!("markitai-v{version}-{target}.tar.xz");
+        let readme = format!("# {version}\n");
         let files = [
             ("markitai", program.as_bytes(), 0o755),
             ("LICENSE", b"MIT\n".as_slice(), 0o644),
-            ("docs/index.md", format!("# {version}\n").as_bytes(), 0o644),
+            ("docs/index.md", readme.as_bytes(), 0o644),
         ];
         let Some(xz_archive) = tar_xz(&files) else {
             return false;
