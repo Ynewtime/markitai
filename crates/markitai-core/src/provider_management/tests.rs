@@ -431,7 +431,7 @@ fn a_discovery_that_gets_no_answer_in_time_says_so() {
     // An empty answer closes the connection without a response.
     assert_eq!(result["reason"], "network");
     let server = Mock::new(|_| {
-        thread::sleep(discovery::TIMEOUT + Duration::from_secs(1));
+        thread::sleep(discovery::TIMEOUT + Duration::from_millis(200));
         reply(200, r#"{"data":[]}"#)
     });
     let result = discover_explicit(

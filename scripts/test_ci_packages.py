@@ -776,6 +776,39 @@ for line in sys.stdin:
             digest = base64.urlsafe_b64encode(hashlib.sha256(b"program bytes").digest()).rstrip(b"=").decode()
             self.assertIn(["markitai/reader", "sha256=" + digest, "13"], rows)
 
+    def test_windows_zip_supports_tiny_launcher_shim_for_mkai_and_mcp(self):
+        from ci_packages import windows_shim_command
+        binary = self.root / "markitai.exe"
+        shim = self.root / "markitai-shim.exe"
+        binary.write_bytes(b"MZ" + b"main-cli-payload" * 4096)
+        shim.write_bytes(b"MZ" + b"tiny-shim")
+        archive = self.root / "shimmed.zip"
+        licenses = {"LICENSE": b"MIT", "NOTICE": b"notice"}
+        write_cli_zip(binary, shim, archive, licenses, True, mcp=shim)
+        installed = self.root / "installed-shim"
+        record = extract_cli_zip(archive, installed, binary, shim, licenses, True, mcp=shim)
+        self.assertEqual(record["mcp_alias"]["kind"], "launcher_shim")
+        self.assertEqual(identity(installed / "markitai.exe"), identity(binary))
+        self.assertEqual(identity(installed / "mkai.exe"), identity(shim))
+        self.assertEqual(identity(installed / "markitai-mcp.exe"), identity(shim))
+        cmd = windows_shim_command(Path(__file__).resolve().parents[1], "x86_64-pc-windows-msvc", shim)
+        self.assertEqual(cmd[0], "rustc")
+        self.assertIn("/NODEFAULTLIB", " ".join(cmd))
+
+    def test_single_binary_tar_supports_xz_compression(self):
+        binary = self.root / "markitai"
+        binary.write_bytes(b"\x7fELF" + b"markitai-payload" * 4096)
+        licenses = {"LICENSE": b"MIT", "NOTICE": b"notice"}
+        gz = self.root / "cli.tar.gz"
+        xz = self.root / "cli.tar.xz"
+        write_single_binary_tar(binary, gz, licenses)
+        write_single_binary_tar(binary, xz, licenses)
+        self.assertLess(xz.stat().st_size, gz.stat().st_size)
+        extracted = self.root / "unpacked-xz"
+        record = extract_single_binary_tar(xz, extracted, binary, licenses)
+        self.assertEqual(record["executable"], identity(binary))
+        self.assertEqual((extracted / "LICENSE").read_bytes(), b"MIT")
+
 
 if __name__ == "__main__":
     unittest.main()

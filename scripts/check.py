@@ -32,8 +32,12 @@ from web_deps import WEB, stale_web_dependencies
 
 # Each interpreter names its own executable.
 PROBES = {"python3": ["-c", "import sys; print(sys.executable)"], "node": ["-p", "process.execPath"]}
-# The workspace crates with tests.
-TESTED = {"markitai-core", "markitai-cli", "markitai-ffi"}
+# The workspace crates with Rust tests (ordered for deterministic CLI flags).
+# Targeting these explicitly instead of `--workspace` avoids unifying `pyo3`
+# (`markitai-python`) and `napi` (`markitai-node`), which have no Rust tests
+# and otherwise invalidate dependency builds shared with `cargo build -p markitai-cli`.
+TESTED_PACKAGES = ("markitai-core", "markitai-cli", "markitai-ffi")
+TESTED = set(TESTED_PACKAGES)
 # Changes here can affect every crate.
 EVERY_CRATE = ("Cargo.toml", "Cargo.lock", "vendor/", ".cargo/", "rust-toolchain", "clippy.toml", "rustfmt.toml",
                ".config/nextest.toml")
@@ -309,25 +313,31 @@ def nextest_available(environment, root):
         return False
 
 
+def package_flags(packages):
+    """`-p <pkg>` flags for `packages` (or every tested crate when None)."""
+    chosen = TESTED_PACKAGES if packages is None else tuple(packages)
+    return [argument for package in chosen for argument in ("-p", package)]
+
+
 def test_command(packages, nextest, environment):
     """The Rust test command: every test binary runs even after a failure, so one run reports them all.
 
     nextest runs each test in a process of its own, all binaries at once; it
     has no doc tests, and the workspace has none (the libraries set doctest =
-    false). It builds the whole workspace, so dependencies keep the features
-    the full gate builds them with, and runs only the tests of `packages`
-    (all when None); `cargo test` runs them all.
+    false). Both runners target only the tested Rust crates (`TESTED_PACKAGES`)
+    so `pyo3`/`napi` binding crates (which have no Rust tests) never skew
+    feature unification against `cargo build -p markitai-cli`.
     """
     if not nextest:
-        return ["cargo", "test", "--workspace", "--locked", "--no-fail-fast", *test_skips(environment)]
+        return ["cargo", "test", *package_flags(packages), "--locked", "--no-fail-fast", *test_skips(environment)]
     selection = [] if packages is None else ["-E", " | ".join(f"package({package})" for package in packages)]
-    return ["cargo", "nextest", "run", "--workspace", "--locked", "--no-fail-fast", *selection,
+    return ["cargo", "nextest", "run", *package_flags(None), "--locked", "--no-fail-fast", *selection,
             *test_skips(environment)]
 
 
 def archive_command(archive, target):
-    """Build every test binary of the workspace for `target` into a nextest archive."""
-    return ["cargo", "nextest", "archive", "--workspace", "--locked", "--target", target,
+    """Build every test binary of the tested crates for `target` into a nextest archive."""
+    return ["cargo", "nextest", "archive", *package_flags(None), "--locked", "--target", target,
             "--archive-file", str(archive)]
 
 
@@ -429,6 +439,17 @@ def affected_crates(files, crates):
         changed |= dependents
 
 
+def configure_fast_linker(environment):
+    """Use `lld-link` on Windows dev/test runs when installed and no linker is pinned."""
+    if sys.platform != "win32" or environment.get("MARKITAI_NO_FAST_LINKER"):
+        return
+    if not shutil.which("lld-link", path=environment.get("PATH", "")):
+        return
+    for key in ("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER",
+                "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER"):
+        environment.setdefault(key, "lld-link")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--quick", action="store_true",
@@ -451,6 +472,7 @@ def main(argv=None):
     local = root / ".local"
     environment = isolated_env(local / "test-user-home", local / "test-home")
     environment["PATH"] = unshimmed_path(os.environ.get("PATH", ""))
+    configure_fast_linker(environment)
 
     def command(*arguments, quiet=False):
         def action():

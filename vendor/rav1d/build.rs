@@ -331,6 +331,7 @@ mod asm {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "asm")]
     {
         asm::main();

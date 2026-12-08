@@ -1030,6 +1030,23 @@ class LicenseOverlayTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 verify_node_licenses(npm, files)
 
+    def test_upstream_files_prunes_permissive_source_archives_and_html_history(self):
+        files = upstream_files(self.repository, files=self.files)
+        # Required license texts, MPL-2.0 covered source, and index stay.
+        self.assertIn("licenses/upstream/README.md", files)
+        self.assertIn("licenses/upstream/manifest.json", files)
+        self.assertIn("licenses/upstream/source-archives/selectors-0.38.0.crate", files)
+        self.assertIn("licenses/upstream/overlay/licenses/objc2-0.6.5/LICENSE.md", files)
+        # Audit-only provenance (permissive .crate tarballs, scraped HTML, local-evidence) is excluded.
+        self.assertFalse(any(name.endswith(".html") for name in files))
+        self.assertFalse(any(name.startswith("licenses/upstream/history/") for name in files))
+        self.assertFalse(any(name.startswith("licenses/upstream/round30/") for name in files))
+        self.assertFalse(any(name.startswith("licenses/upstream/local-evidence/") for name in files))
+        self.assertFalse(any(name.startswith("licenses/upstream/upstream/") for name in files))
+        self.assertNotIn("licenses/upstream/source-archives/napi-3.15.0.crate", files)
+        self.assertNotIn("licenses/upstream/source-archives/objc2-0.6.5.crate", files)
+        self.assertNotIn("licenses/upstream/source-archives/jni-0.22.4.crate", files)
+
 
 if __name__ == "__main__":
     unittest.main()

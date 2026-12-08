@@ -67,8 +67,19 @@ fn pdf_local_ocr_preserves_native_page_and_records_blank_outcome() {
             .any(|w| w == "PDF page 3 (1 of 3): OCR found no text; it is blank in the output.")
     );
     assert!(result.screenshots.is_empty());
-    config["ocr"]["per_page_routing"] = json!(false);
-    let forced = run(&path, config, None).unwrap();
+}
+
+#[test]
+fn pdf_local_ocr_forced_reads_all_pages_when_per_page_routing_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = source(dir.path());
+    let mut config = cfg();
+    config["ocr"] = json!({"enabled":true,"per_page_routing":false});
+    let forced = run(&path, config, None);
+    if super::vision_unavailable_under_rosetta(&forced) {
+        return;
+    }
+    let forced = forced.unwrap();
     assert!(forced.markdown.contains("NATIVE PAGE ONE"));
     assert_eq!(forced.markdown.matches("<!-- Page number:").count(), 3);
 }

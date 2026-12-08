@@ -22,9 +22,10 @@ fn isolated(name: &str) -> bool {
     let dir = tempfile::tempdir().unwrap();
     let stdout = dir.path().join("stdout");
     let stderr = dir.path().join("stderr");
+    let exact = format!("least_busy::{name}");
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", name, "--nocapture"])
+        .args(["--exact", &exact, "--nocapture"])
         .env_clear()
         .env("MARKITAI_LEAST_BUSY_TEST", name)
         .env("MARKITAI_HOME", dir.path().join("state"))

@@ -145,10 +145,32 @@ fn a_model_without_its_key_is_left_out_with_one_warning() {
 #[test]
 fn doctor_names_the_variable_a_model_lacks() {
     let root = tempfile::tempdir().unwrap();
+    let empty_bin = root.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
     let cfg = json!({"llm":{"model_list":[
         {"model_name":"default","litellm_params":{"model":"deepseek/deepseek-flash"}},
         {"model_name":"default","litellm_params":{"model":"openai/x","api_key":"fake-test-key"}}]}});
-    let output = invoke(root.path(), cfg, &["doctor", "--json"], &[]);
+    let empty_bin_str = empty_bin.to_string_lossy().into_owned();
+    let absent_browser = root
+        .path()
+        .join("absent-browser")
+        .to_string_lossy()
+        .into_owned();
+    let empty_browsers = root
+        .path()
+        .join("browser-cache")
+        .to_string_lossy()
+        .into_owned();
+    let output = invoke(
+        root.path(),
+        cfg,
+        &["doctor", "--json"],
+        &[
+            ("PATH", empty_bin_str.as_str()),
+            ("MARKITAI_BROWSER_EXECUTABLE", absent_browser.as_str()),
+            ("PLAYWRIGHT_BROWSERS_PATH", empty_browsers.as_str()),
+        ],
+    );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     let text = report.to_string();
     assert!(

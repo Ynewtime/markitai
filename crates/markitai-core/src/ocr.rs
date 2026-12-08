@@ -2955,7 +2955,7 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_default_language_reads_chinese_japanese_and_korean_without_configuration() {
+    fn the_default_language_reads_chinese_without_configuration() {
         let chinese = [
             "含链接注释、图片、曲线标记或圆角裁剪的页面也能重建；",
             "宽度相同的边框块不再并入表格网格。",
@@ -2963,34 +2963,28 @@ pub(crate) mod tests {
         // Small and ordinary text, with the enlarged second reading.
         default_reads("Hiragino Sans GB", &chinese, 13, "zh-Hans", "zh");
         default_reads("Hiragino Sans GB", &chinese, 25, "zh-Hans", "zh");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_default_language_reads_japanese_without_configuration() {
         let japanese = [
             "キャッシュの保存先は環境変数で変更できます。テストの際",
             "には一時ディレクトリを指定してください。",
         ];
-        let korean = [
-            "오늘 아침은 조금 쌀쌀해서 역 앞 카페에서 따뜻한 라테를",
-            "주문했습니다. 직원이 새로운 메뉴도 있다고 알려 주어서",
-            "다음에는 유자차를 마셔 볼 생각입니다.",
-        ];
         if vision_recorded_on_a_later_macos() {
-            // What this release reads instead, under the default and the written language.
-            for (font, lines, size, explicit) in [
-                ("Hiragino Sans", &japanese[..], 16, "ja"),
-                ("Hiragino Sans", &japanese[..], 24, "ja"),
-                ("Arial Unicode MS", &korean[..], 24, "ko"),
-                ("Arial Unicode MS", &korean[..], 16, "ko"),
-            ] {
-                let image = system_font_lines(font, lines, size);
+            for size in [16, 24] {
+                let image = system_font_lines("Hiragino Sans", &japanese, size);
                 let default = recognize_rgb(image.clone(), &json!({"ocr":{"enabled":true}}));
                 log_vision_reading(
-                    &format!("{font} {size} px, default language"),
-                    lines,
+                    &format!("Hiragino Sans {size} px, default language"),
+                    &japanese,
                     &default,
                 );
-                let written = recognize_rgb(image, &json!({"ocr":{"lang":explicit}}));
+                let written = recognize_rgb(image, &json!({"ocr":{"lang":"ja"}}));
                 log_vision_reading(
-                    &format!("{font} {size} px, ocr.lang {explicit}"),
-                    lines,
+                    &format!("Hiragino Sans {size} px, ocr.lang ja"),
+                    &japanese,
                     &written,
                 );
             }
@@ -2999,6 +2993,34 @@ pub(crate) mod tests {
         // Kana: Japanese is read once more, with its own aids.
         default_reads("Hiragino Sans", &japanese, 16, "ja-JP", "ja");
         default_reads("Hiragino Sans", &japanese, 24, "ja-JP", "ja");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_default_language_reads_korean_without_configuration() {
+        let korean = [
+            "오늘 아침은 조금 쌀쌀해서 역 앞 카페에서 따뜻한 라테를",
+            "주문했습니다. 직원이 새로운 메뉴도 있다고 알려 주어서",
+            "다음에는 유자차를 마셔 볼 생각입니다.",
+        ];
+        if vision_recorded_on_a_later_macos() {
+            for size in [24, 16] {
+                let image = system_font_lines("Arial Unicode MS", &korean, size);
+                let default = recognize_rgb(image.clone(), &json!({"ocr":{"enabled":true}}));
+                log_vision_reading(
+                    &format!("Arial Unicode MS {size} px, default language"),
+                    &korean,
+                    &default,
+                );
+                let written = recognize_rgb(image, &json!({"ocr":{"lang":"ko"}}));
+                log_vision_reading(
+                    &format!("Arial Unicode MS {size} px, ocr.lang ko"),
+                    &korean,
+                    &written,
+                );
+            }
+            return;
+        }
         // Vision's Chinese recognizer makes Han of Hangul; Korean is read too.
         default_reads("Arial Unicode MS", &korean, 24, "ko-KR", "ko");
         default_reads("Arial Unicode MS", &korean, 16, "ko-KR", "ko");

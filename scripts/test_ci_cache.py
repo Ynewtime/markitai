@@ -151,6 +151,8 @@ class CacheTests(unittest.TestCase):
         source = self.root / "vendor" / "lib" / "lib.rs"
         ci_cache.restore(self.root, self.target)
         self.assertEqual(source.stat().st_mtime, ci_cache.OLD)
+        self.assertEqual(source.parent.stat().st_mtime, ci_cache.OLD)
+        self.assertEqual((self.root / "vendor").stat().st_mtime, ci_cache.OLD)
 
         source.write_text("pub fn b() {}\n")
         self.commit()

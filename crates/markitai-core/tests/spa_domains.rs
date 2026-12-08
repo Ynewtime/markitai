@@ -73,7 +73,7 @@ fn child(root: &Path, label: &str, source: &str, cfg: &Value, explicit: Option<&
     command
         .args([
             "--exact",
-            "browser_conversion_child",
+            "spa_domains::browser_conversion_child",
             "--ignored",
             "--nocapture",
         ])

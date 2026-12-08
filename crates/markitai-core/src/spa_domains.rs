@@ -504,7 +504,7 @@ mod tests {
         let unlinker = {
             let second = second.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(80));
                 std::fs::remove_file(second).unwrap();
             })
         };
@@ -514,7 +514,7 @@ mod tests {
         std::fs::hard_link(path(&cfg), &second).unwrap();
         let started = std::time::Instant::now();
         assert!(record_at(&cfg, &page, 12).is_err());
-        assert!(started.elapsed() >= Duration::from_secs(4));
+        assert!(started.elapsed() >= crate::store_retry::RETRY_WINDOW * 4 / 5);
     }
 
     /// SQLite's sharing does not allow a handle with delete access, as
@@ -537,7 +537,7 @@ mod tests {
             .open(path(&cfg))
             .unwrap();
         let holder = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(100));
             drop(held);
         });
         record_at(&cfg, &page, 11).unwrap();
@@ -561,7 +561,7 @@ mod tests {
                     .transaction_with_behavior(TransactionBehavior::Exclusive)
                     .unwrap();
                 locked.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(3500));
+                std::thread::sleep(Duration::from_millis(350));
                 transaction.commit().unwrap();
             }
         });
@@ -579,7 +579,7 @@ mod tests {
             )
         });
         holder.join().unwrap();
-        assert!(started.elapsed() >= Duration::from_secs(3));
+        assert!(started.elapsed() >= Duration::from_millis(250));
         // A lookup or listing that got the store before its table is a miss.
         assert!(hint.is_ok(), "{hint:?}");
         assert!(listed.is_ok_and(|rows| rows.len() <= 1));

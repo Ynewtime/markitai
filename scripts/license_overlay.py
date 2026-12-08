@@ -642,18 +642,49 @@ def _verified_overlay(source, destination, packages, files=DISK):
         "scope": "Reviewed exact-version declarations and full terms, including explicitly identified historical originals; byte provenance and delivery checks only, no legal review"}}, data
 
 
-def upstream_files(root, files=DISK):
-    """Return validated offline evidence for CLI, wheel and npm archive payloads.
+def _distribution_upstream_names(source, data, files=DISK):
+    """Subset of verified `licenses/upstream/` files shipped in end-user packages.
 
-    The source snapshot supplies version provenance here. Static-Go packaging
-    additionally passes the resolved Cargo packages to stage_overlay.
+    Full provenance (permissive `.crate` tarballs, scraped GitHub HTML history,
+    duplicate `upstream/` mirrors and `.cargo_vcs_info.json` audit snapshots) is
+    always validated by `_verified_overlay` against the repository, while end-user
+    archives and wheels ship only the verified license texts (`overlay/`),
+    weak-copyleft MPL-2.0 covered-source archives, and the index (`README.md`,
+    `manifest.json`).
+    """
+    manifest = _json(data["manifest.json"].decode("utf-8"))
+    mpl_packages = {
+        (entry["name"], entry["version"])
+        for entry in manifest["packages"]
+        if "MPL-2.0" in entry.get("declared_license", "")
+    }
+    mpl_archives = {
+        row["path"]
+        for row in manifest.get("source_archives", [])
+        if (row.get("package"), row.get("version")) in mpl_packages
+    }
+    return [
+        name
+        for name in sorted(data, key=Path)
+        if name in {"README.md", "manifest.json"}
+        or name.startswith("overlay/")
+        or name in mpl_archives
+    ]
+
+
+def upstream_files(root, files=DISK):
+    """Return validated offline notices and copyleft source for CLI, wheel and npm payloads.
+
+    Every provenance file in `licenses/upstream/` is verified first by
+    `_verified_overlay`, then pruned to end-user attribution (`overlay/` license
+    texts, MPL-2.0 covered source archives, `README.md`, and `manifest.json`).
+    Static-Go packaging additionally passes resolved Cargo packages to stage_overlay.
     """
     source = Path(root) / "licenses/upstream"
     if not files.exists(source):
         raise RuntimeError("Required upstream attribution directory is unavailable")
-    # The verified bytes stage_overlay would copy, in the order of the copied
-    # tree's sorted paths; nothing is written and read back.
     result, data = _verified_overlay(source, Path("package/licenses/upstream"), [], files)
     if result["record"]["status"] != "verified":
         raise RuntimeError("Upstream attribution did not validate")
-    return {"licenses/upstream/" + name: data[name] for name in sorted(data, key=Path)}
+    return {"licenses/upstream/" + name: data[name]
+            for name in _distribution_upstream_names(source, data, files)}

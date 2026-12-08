@@ -7,7 +7,7 @@ const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 const MAX_MODELS: usize = 1000;
 /// How long a discovery request may take (shorter under test).
 pub(super) const TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_secs(3)
+    Duration::from_millis(250)
 } else {
     Duration::from_secs(10)
 };

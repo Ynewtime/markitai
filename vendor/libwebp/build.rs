@@ -19,17 +19,43 @@ fn sources(directory: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn watch_files(root: &Path, directory: &str) {
+    let mut stack = vec![root.join(directory)];
+    let mut watched = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+        {
+            let path = entry.expect("vendored source entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("c" | "h")
+            ) {
+                watched.push(path);
+            }
+        }
+    }
+    watched.sort();
+    for path in watched {
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        println!("cargo:rerun-if-changed={}", rel.display());
+    }
+}
+
 fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH");
     let x86 = matches!(arch.as_str(), "x86" | "x86_64");
     let windows = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
     let mut files = vec![root.join("markitai_webp.c")];
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=markitai_webp.c");
+    watch_files(&root, "src");
+    watch_files(&root, "sharpyuv");
     for directory in ["src/enc", "src/dsp", "src/utils", "sharpyuv"] {
-        println!("cargo:rerun-if-changed={directory}");
         files.extend(sources(&root.join(directory)));
     }
-    println!("cargo:rerun-if-changed=markitai_webp.c");
 
     let build = || {
         let mut build = cc::Build::new();

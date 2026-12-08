@@ -5,10 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
+# One integration test binary: tests/integration.rs declares every tests/*.rs
+# as a module so the core test suite links once instead of 9x.
+autotests = false
 
 # No doc tests: the library has none, and rustdoc would still build one run.
 [lib]
 doctest = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 rayon = { version = "1.12", optional = true }

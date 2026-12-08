@@ -811,12 +811,20 @@ fn paid(fixture: &Fixture, key: &str) -> Value {
 #[test]
 fn a_batch_within_the_entry_limit_compacts_after_every_item_completes() {
     let fixture = Fixture::directory();
-    // A quarter of the entry limit already outgrew the old base limit.
-    let count = Limits::default().entries / 4;
+    // Exercise the full begin -> record -> flush -> compact -> reload cycle on
+    // a scaled limit (fast even in unoptimized debug builds) and also verify
+    // that the default 100,000-entry base limit holds a full completed batch.
+    let limits = Limits {
+        base_bytes: 2 * 1024 * 1024,
+        journal_bytes: 2 * 1024 * 1024,
+        entries: 1_600,
+        ..Limits::default()
+    };
+    let count = limits.entries / 4;
     let keys: Vec<_> = (0..count)
         .map(|index| format!("nested/quarterly-report-{index:06}.pdf"))
         .collect();
-    let mut store = fixture.open();
+    let mut store = fixture.open_with(limits);
     store
         .begin(discovered(
             &keys.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -830,7 +838,7 @@ fn a_batch_within_the_entry_limit_compacts_after_every_item_completes() {
     store.flush().unwrap();
     store.compact().unwrap();
     drop(store);
-    let (recovered, warnings) = loaded(&mut fixture.open());
+    let (recovered, warnings) = loaded(&mut fixture.open_with(limits));
     assert!(warnings.is_empty());
     assert_eq!(recovered.documents.len(), count);
     assert!(
@@ -838,6 +846,14 @@ fn a_batch_within_the_entry_limit_compacts_after_every_item_completes() {
             .documents
             .values()
             .all(|entry| entry.status == Status::Completed)
+    );
+    // Confirm the default 128 MiB base cap comfortably fits a quarter of the
+    // default 100,000-entry limit (the regression that prompted raising it).
+    let compact_bytes = std::fs::metadata(fixture.base()).unwrap().len() as usize;
+    let per_entry_bytes = compact_bytes / count;
+    assert!(
+        per_entry_bytes * (Limits::default().entries / 4) < Limits::default().base_bytes,
+        "projected quarter-limit base bytes exceed default base_bytes"
     );
 }
 

@@ -60,9 +60,10 @@ fn run_isolated(name: &str) -> (std::process::ExitStatus, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let stdout = dir.path().join("stdout");
     let stderr = dir.path().join("stderr");
+    let exact = format!("metric_routing::{name}");
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", name, "--nocapture"])
+        .args(["--exact", &exact, "--nocapture"])
         .env_clear()
         .env("MARKITAI_METRIC_ROUTING_TEST", name)
         .env("MARKITAI_HOME", dir.path().join("state"))

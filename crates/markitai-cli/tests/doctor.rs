@@ -115,7 +115,7 @@ fn missing_active_inline_and_linked_env_references_fail_but_disabled_models_do_n
 }
 
 #[test]
-fn configured_browser_and_subscription_provider_fail_without_attempting_repairs() {
+fn configured_browser_fails_without_attempting_repairs() {
     let dir = tempfile::tempdir().unwrap();
     let output = command(dir.path(), json!({"fetch":{"strategy":"playwright"}}))
         .arg("--json")
@@ -123,11 +123,21 @@ fn configured_browser_and_subscription_provider_fail_without_attempting_repairs(
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(decode(&output)["playwright"]["status"], "missing");
+}
+
+#[test]
+fn configured_subscription_provider_fails_without_attempting_repairs() {
+    let dir = tempfile::tempdir().unwrap();
     let output = command(dir.path(), json!({"llm":{"model_list":[{"model_name":"default","litellm_params":{"model":"copilot/example"}}]}})).arg("--json").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let value = decode(&output);
     assert_eq!(value["copilot-sdk"]["status"], "error");
     assert_eq!(value["copilot-auth"]["status"], "error");
+}
+
+#[test]
+fn doctor_fix_and_suggest_extras_refuse_without_starting_installers() {
+    let dir = tempfile::tempdir().unwrap();
     let output = command(dir.path(), json!({}))
         .arg("--fix")
         .output()

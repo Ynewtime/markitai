@@ -8,9 +8,21 @@ use std::time::{Duration, Instant};
 /// How long an operation is tried again after transient failures, counted
 /// from its first attempt. Lock waits have the store's own busy timeout inside
 /// each attempt, so an attempt that waited that long is not repeated.
-pub(crate) const RETRY_WINDOW: Duration = Duration::from_secs(5);
-const FIRST_RETRY_WAIT: Duration = Duration::from_millis(20);
-pub(crate) const LONGEST_RETRY_WAIT: Duration = Duration::from_millis(500);
+pub(crate) const RETRY_WINDOW: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(5)
+};
+const FIRST_RETRY_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_millis(20)
+};
+pub(crate) const LONGEST_RETRY_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(80)
+} else {
+    Duration::from_millis(500)
+};
 
 /// Why one attempt at a store failed. Only the operation's caller sees the
 /// store's fixed "unavailable" error; the cause decides whether the attempt is

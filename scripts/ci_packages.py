@@ -119,6 +119,52 @@ def windows_cli_build(root, target, environment):
     return command, cli_environment, directory / target / "release"
 
 
+def windows_shim_command(root, target, output_path):
+    """Compile the zero-CRT Win32 launcher shim (`mkai.exe` / `markitai-mcp.exe`)."""
+    if target not in WINDOWS_TARGETS:
+        raise ValueError("Windows launcher shim requires a supported Windows MSVC target")
+    source = Path(root) / "scripts" / "win_shim" / "markitai_shim.rs"
+    return [
+        "rustc",
+        "--edition", "2024",
+        "--crate-type", "bin",
+        "--target", target,
+        "-C", "opt-level=z",
+        "-C", "panic=abort",
+        "-C", "strip=symbols",
+        "-C", "link-arg=/NODEFAULTLIB",
+        "-C", "link-arg=/ENTRY:shim_entry",
+        "-C", "link-arg=/SUBSYSTEM:CONSOLE",
+        "-C", "link-arg=/OPT:REF",
+        "-C", "link-arg=/OPT:ICF",
+        "-C", "link-arg=/DEBUG:NONE",
+        "-o", str(output_path),
+        str(source),
+    ]
+
+
+def build_windows_shim(root, target, output_dir, environment):
+    """Build and verify the ~4 KiB native Win32 launcher shim beside `markitai.exe`."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    shim = output_dir / "markitai-shim.exe"
+    result = subprocess.run(
+        windows_shim_command(root, target, shim),
+        cwd=root,
+        env=environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Building Windows launcher shim failed (exit {result.returncode}):\n"
+                           f"{result.stdout}{result.stderr}")
+    verify_windows_cli_runtime(shim, target)
+    return shim
+
+
 def time_limits():
     """Minutes for all of a validation, one compiling stage and any other stage.
 
@@ -260,13 +306,15 @@ def identity(path):
     return {"bytes": path.stat().st_size, "sha256": digest.hexdigest()}
 
 
-def write_cli_zip(binary, alternate, archive, licenses, windows, documentation=None):
+def write_cli_zip(binary, alternate, archive, licenses, windows, documentation=None, mcp=None):
     """The MCP entry is a directly executable name on every supported host."""
     payloads = _cli_payloads(licenses, documentation)
-    for path in [binary, alternate]:
+    mcp_source = binary if mcp is None else mcp
+    inputs = [binary, alternate, mcp_source] if windows else [binary, alternate]
+    for path in inputs:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise RuntimeError("CLI ZIP inputs must be regular non-symlink files")
-    before = [identity(path) for path in [binary, alternate]]
+    before = [identity(path) for path in inputs]
     extension = ".exe" if windows else ""
     with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as bundle:
         bundle.write(binary, "markitai" + extension)
@@ -274,21 +322,22 @@ def write_cli_zip(binary, alternate, archive, licenses, windows, documentation=N
         for name, content in payloads.items():
             bundle.writestr(name, content)
         if windows:
-            # arg0 selects the MCP command in the shared executable. A copy
-            # needs no cmd.exe, shell quoting, extra process or new crate.
-            bundle.write(binary, "markitai-mcp.exe")
+            # Either the tiny native Win32 launcher shim (forwarding verbatim
+            # argv[0] to sibling markitai.exe) or a direct copy when mcp=None.
+            bundle.write(mcp_source, "markitai-mcp.exe")
         else:
             alias = zipfile.ZipInfo("markitai-mcp")
             alias.create_system = 3
             alias.external_attr = (0o120777 << 16)
             bundle.writestr(alias, b"markitai")
-    if before != [identity(path) for path in [binary, alternate]]:
+    if before != [identity(path) for path in inputs]:
         raise RuntimeError("CLI executable bytes changed during ZIP packaging")
 
 
-def extract_cli_zip(archive_path, destination, binary, alternate, licenses, windows, documentation=None):
+def extract_cli_zip(archive_path, destination, binary, alternate, licenses, windows, documentation=None, mcp=None):
     """Validate every member before creating a fresh extraction directory."""
     payloads = _cli_payloads(licenses, documentation)
+    mcp_source = binary if mcp is None else mcp
     extension = ".exe" if windows else ""
     executable_names = {"markitai" + extension: binary, "mkai" + extension: alternate}
     alias_name = "markitai-mcp" + extension
@@ -307,7 +356,7 @@ def extract_cli_zip(archive_path, destination, binary, alternate, licenses, wind
                 raise RuntimeError("CLI ZIP member is not a regular file")
             source = executable_names.get(item.filename)
             if item.filename == alias_name:
-                source = binary
+                source = mcp_source
             if source is None:
                 content = payloads[item.filename]
                 if item.file_size != len(content) or bundle.read(item) != content:
@@ -336,14 +385,15 @@ def extract_cli_zip(archive_path, destination, binary, alternate, licenses, wind
         for name, source in executable_names.items():
             if identity(destination / name) != identity(source):
                 raise RuntimeError("Extracted CLI executable differs from source")
-        if identity(destination / alias_name) != identity(binary):
+        if identity(destination / alias_name) != identity(mcp_source):
             raise RuntimeError("Extracted MCP alias differs from source")
         for name, content in payloads.items():
             if (destination / name).read_bytes() != content:
                 raise RuntimeError("Extracted CLI payload differs from source")
+    alias_kind = "symlink" if not windows else ("launcher_shim" if mcp is not None and mcp != binary else "executable_copy")
     return {"archive": identity(archive_path),
             "executables": {name: identity(destination / name) for name in executable_names},
-            "mcp_alias": {"kind": "executable_copy" if windows else "symlink", "target": "markitai" + extension,
+            "mcp_alias": {"kind": alias_kind, "target": "markitai" + extension,
                           "identity": identity(destination / alias_name)},
             "attribution": {name: identity(destination / name) for name in licenses},
             "documentation": {name: identity(destination / name) for name in (documentation or {})}}
@@ -703,12 +753,58 @@ def _cli_payloads(licenses, documentation):
     return payloads
 
 
+def tar_compression_mode(path, action):
+    """Map `.tar.gz`, `.tar.xz`, or `.tar.zst` to tarfile open mode (`r:*` or `x:*`)."""
+    name = Path(path).name
+    if name.endswith(".tar.gz"):
+        return f"{action}:gz"
+    if name.endswith(".tar.xz"):
+        return f"{action}:xz"
+    if name.endswith(".tar.zst"):
+        return f"{action}:zst"
+    raise RuntimeError(f"Unsupported Unix tar archive suffix: {name}")
+
+
+def _open_tar(path, action):
+    """Open `.tar.gz`, `.tar.xz`, or `.tar.zst` (using stdlib tarfile or zstd CLI fallback)."""
+    import contextlib
+    mode = tar_compression_mode(path, action)
+    if mode.endswith(":zst"):
+        try:
+            return tarfile.open(path, mode)
+        except tarfile.CompressionError:
+            pass
+
+        @contextlib.contextmanager
+        def zst_cli():
+            zstd = shutil.which("zstd")
+            if not zstd:
+                raise RuntimeError("zstd is required to handle .tar.zst on Python < 3.14")
+            if action == "x":
+                if Path(path).exists():
+                    raise FileExistsError(path)
+                buffer = io.BytesIO()
+                with tarfile.open(fileobj=buffer, mode="w") as archive:
+                    yield archive
+                subprocess.run([zstd, "-19", "-q", "-o", str(path)], input=buffer.getvalue(), check=True)
+            else:
+                raw = subprocess.check_output([zstd, "-dc", str(path)])
+                with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+                    yield archive
+
+        return zst_cli()
+    return tarfile.open(path, mode)
+
+
 def write_single_binary_tar(binary, destination, licenses, documentation=None):
-    """Unix delivery: one regular executable, relative aliases, exact attribution."""
+    """Unix delivery: one regular executable, relative aliases, exact attribution.
+
+    Supports `.tar.gz`, `.tar.xz`, and `.tar.zst` based on `destination` suffix.
+    """
     payloads = _cli_payloads(licenses, documentation)
     if binary.is_symlink() or not binary.is_file():
         raise RuntimeError("CLI delivery requires a regular executable")
-    with tarfile.open(destination, "x:gz") as archive:
+    with _open_tar(destination, "x") as archive:
         member = tarfile.TarInfo("markitai")
         member.size = binary.stat().st_size
         member.mode = 0o755
@@ -730,7 +826,7 @@ def write_single_binary_tar(binary, destination, licenses, documentation=None):
 def extract_single_binary_tar(archive_path, destination, binary, licenses, documentation=None):
     """Validate the complete inventory before extracting our narrowly shaped tar."""
     payloads = _cli_payloads(licenses, documentation)
-    with tarfile.open(archive_path, "r:gz") as archive:
+    with _open_tar(archive_path, "r") as archive:
         members = archive.getmembers()
         expected = {"markitai", "mkai", "markitai-mcp", *payloads}
         if len(members) != len(expected) or {m.name for m in members} != expected:
@@ -941,19 +1037,25 @@ def main():
         extension = ".exe" if sys.platform == "win32" else ""
         binary = cli_release / ("markitai" + extension)
         record["cli_executable"] = {**identity(binary), **verify_target_executable(binary, host)}
-        # Windows ZIP entries are ordinary copies selected by argv[0]. Build
-        # the shared CLI once instead of repeating whole-program optimization.
-        alternate = binary if host in WINDOWS_TARGETS else cli_release / "mkai"
+        # Windows ZIP aliases use a tiny (~4 KiB) zero-CRT Win32 launcher shim
+        # forwarding verbatim argv[0] to sibling markitai.exe instead of triplicating the binary.
+        if host in WINDOWS_TARGETS:
+            shim = build_windows_shim(root, host, cli_release, cli_environment)
+            alternate = shim
+            mcp_binary = shim
+        else:
+            alternate = cli_release / "mkai"
+            mcp_binary = None
         verify_target_executable(alternate, host)
         version = run("version", [binary, "--version"]).strip().split()[-1]
 
         cli_licenses = cli_attribution(root, licenses)
         cli_docs = cli_documentation(root)
         archive = output / f"markitai-{version}-{host}.zip"
-        write_cli_zip(binary, alternate, archive, cli_licenses, os.name == "nt", cli_docs)
+        write_cli_zip(binary, alternate, archive, cli_licenses, os.name == "nt", cli_docs, mcp=mcp_binary)
         artifact(archive)
         extracted = work / "CLI 安装 with spaces"
-        record["cli_zip"] = extract_cli_zip(archive, extracted, binary, alternate, cli_licenses, os.name == "nt", cli_docs)
+        record["cli_zip"] = extract_cli_zip(archive, extracted, binary, alternate, cli_licenses, os.name == "nt", cli_docs, mcp=mcp_binary)
         if os.name == "nt":
             record["windows_cli_runtime"] = {
                 name: verify_windows_cli_runtime(extracted / name, host)

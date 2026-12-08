@@ -16,6 +16,15 @@ def isolated_env(home, markitai_home, environ=None):
     original = Path.home()
     environment.setdefault("CARGO_HOME", str(original / ".cargo"))
     environment.setdefault("RUSTUP_HOME", str(original / ".rustup"))
+    if "sccache" in environment.get("RUSTC_WRAPPER", "").lower():
+        if sys.platform == "darwin":
+            default_sccache = original / "Library/Caches/Mozilla.sccache"
+        elif sys.platform == "win32":
+            local_app_data = Path(environment.get("LOCALAPPDATA", original / "AppData/Local"))
+            default_sccache = local_app_data / "Mozilla/sccache/cache"
+        else:
+            default_sccache = Path(environment.get("XDG_CACHE_HOME", original / ".cache")) / "sccache"
+        environment.setdefault("SCCACHE_DIR", str(default_sccache))
     home, markitai_home = Path(home).absolute(), Path(markitai_home).absolute()
     home.mkdir(parents=True, exist_ok=True)
     markitai_home.mkdir(parents=True, exist_ok=True)

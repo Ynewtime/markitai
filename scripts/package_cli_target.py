@@ -24,9 +24,10 @@ import subprocess
 import sys
 import tempfile
 
-from ci_packages import (cli_attribution, doctor_probe, extract_cli_zip, extract_single_binary_tar,
-                         identity, mcp_probe, package_attribution, source_snapshot, write_cli_zip,
-                         write_single_binary_tar, windows_cli_build, apply_path_remap, apply_target_flags)
+from ci_packages import (build_windows_shim, cli_attribution, doctor_probe, extract_cli_zip,
+                         extract_single_binary_tar, identity, mcp_probe, package_attribution,
+                         source_snapshot, write_cli_zip, write_single_binary_tar, windows_cli_build,
+                         apply_path_remap, apply_target_flags)
 from ci_process import run_logged
 from cli_documentation import cli_documentation
 from executable_identity import (MACHO, ELF, WINDOWS_TARGETS, executable_arch,
@@ -201,13 +202,13 @@ def main(argv=None):
         cli_docs = cli_documentation(root)
         unpacked = work / "CLI 安装 with spaces"
         if windows:
-            # All three Windows launchers share one optimized executable;
-            # argv[0] selects MCP mode and ordinary mkai retains CLI behavior.
-            alternate = binary
-            verify_target_executable(alternate, args.target)
+            # Tiny (~4 KiB) zero-CRT Win32 launcher shim for mkai.exe and markitai-mcp.exe
+            # forwards verbatim argv[0] to sibling markitai.exe without triplicating the binary.
+            shim = build_windows_shim(root, args.target, release, cli_environment)
+            verify_target_executable(shim, args.target)
             archive = output / f"markitai-{version}-{args.target}.zip"
-            write_cli_zip(binary, alternate, archive, cli_licenses, True, cli_docs)
-            record["cli_zip"] = extract_cli_zip(archive, unpacked, binary, alternate, cli_licenses, True, cli_docs)
+            write_cli_zip(binary, shim, archive, cli_licenses, True, cli_docs, mcp=shim)
+            record["cli_zip"] = extract_cli_zip(archive, unpacked, binary, shim, cli_licenses, True, cli_docs, mcp=shim)
             record["windows_cli_runtime"] = {
                 name: verify_windows_cli_runtime(unpacked / name, args.target)
                 for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe"]

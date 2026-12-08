@@ -9,9 +9,30 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use markitai_core::{ConvertContext, ConvertOptions};
+
+fn isolated(name: &str) -> bool {
+    const CHILD: &str = "MARKITAI_TEST_PUBLIC_FETCH_PROXY_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let exact = format!("public_fetch_proxy::{name}");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &exact, "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{exact}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
 
 /// An address outside every network, standing for a public host.
 const PUBLIC: &str = "198.51.100.7";
@@ -106,6 +127,9 @@ fn seen() -> Vec<String> {
 
 #[test]
 fn a_public_host_is_fetched_through_the_proxy() {
+    if isolated("a_public_host_is_fetched_through_the_proxy") {
+        return;
+    }
     let markdown = convert("/article").unwrap();
     assert!(markdown.contains("Through the proxy"), "{markdown}");
     assert!(
@@ -120,6 +144,9 @@ fn a_public_host_is_fetched_through_the_proxy() {
 
 #[test]
 fn a_redirect_into_a_private_address_is_refused_before_the_proxy() {
+    if isolated("a_redirect_into_a_private_address_is_refused_before_the_proxy") {
+        return;
+    }
     let error = convert("/redirect-private").unwrap_err();
     assert!(
         error
@@ -136,6 +163,9 @@ fn a_redirect_into_a_private_address_is_refused_before_the_proxy() {
 
 #[test]
 fn a_meta_refresh_into_a_private_address_is_refused_before_the_proxy() {
+    if isolated("a_meta_refresh_into_a_private_address_is_refused_before_the_proxy") {
+        return;
+    }
     let error = convert("/meta-private").unwrap_err();
     assert!(
         error

@@ -117,9 +117,19 @@ def restore(root, target):
     current = vendor_tree(root)
     reused = state.get("vendor") == current
     if reused:
+        directories = set()
         for name in git(root, "ls-files", "-z", "vendor").split("\0"):
             if name and (root / name).is_file() and not (root / name).is_symlink():
-                os.utime(root / name, (OLD, OLD))
+                path = root / name
+                os.utime(path, (OLD, OLD))
+                parent = path.parent
+                while parent != root and parent not in directories:
+                    directories.add(parent)
+                    parent = parent.parent
+        # Age directories deepest-first so updating a child never bumps its parent's mtime;
+        # build scripts watching directories (or without rerun-if-changed) stay cached.
+        for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+            os.utime(directory, (OLD, OLD))
         print(f"ci_cache: the cache was built from this vendor/ tree ({current[:12]}); its vendored crates are reused")
     elif state:
         print(f"ci_cache: the cache was built from vendor/ {state.get('vendor', '?')[:12]}, this is {current[:12]}; "

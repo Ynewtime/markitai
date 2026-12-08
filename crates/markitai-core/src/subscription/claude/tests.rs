@@ -206,55 +206,75 @@ fn callbacks_tools_and_model_switch_are_rejected_without_automatic_retry() {
         f.clean();
     }
 }
-#[test]
-fn deadlines_and_stderr_limit_stop_processes_and_preserve_paid_evidence() {
-    for mode in [
-        "hang-init",
-        "hang-paid",
-        "stderr-flood",
-        "stderr-after-terminal",
-    ] {
-        let flood = matches!(mode, "stderr-flood" | "stderr-after-terminal");
-        // A flooding process must be stopped by the stderr limit before any
-        // deadline can matter, so its deadline is far beyond the time even a
-        // loaded machine needs to start the process and read the megabyte: the
-        // outcome does not race. A hanging process is stopped by the deadline,
-        // but the paid call it made first shows only if it started before the
-        // deadline; a slow start (a scanner holding a new executable) is
-        // retried with a longer deadline.
-        let deadlines: &[u64] = if flood { &[60] } else { &[2, 10, 30] };
-        let mut paid_seen = false;
-        for &seconds in deadlines {
-            let timeout = Duration::from_secs(seconds);
-            let f = Fixture::new(mode);
-            let start = Instant::now();
-            let failure = complete(
-                &f.config,
-                Request {
-                    timeout,
-                    ..f.request("body")
-                },
-            )
-            .unwrap_err();
-            assert_eq!(
-                failure.kind,
-                if flood {
-                    FailureKind::ResourceLimit
-                } else {
-                    FailureKind::Timeout
-                },
-                "{mode}"
-            );
-            assert!(start.elapsed() < timeout + Duration::from_secs(4), "{mode}");
-            paid_seen = failure.usage.calls.len() == 1;
-            f.clean();
-            if mode != "hang-paid" || paid_seen {
-                paid_seen = true;
-                break;
-            }
+fn assert_deadline_or_stderr_limit(mode: &str) {
+    let flood = matches!(mode, "stderr-flood" | "stderr-after-terminal");
+    // A flooding process must be stopped by the stderr limit before any
+    // deadline can matter, so its deadline is far beyond the time even a
+    // loaded machine needs to start the process and read the megabyte: the
+    // outcome does not race. A hanging process is stopped by the deadline,
+    // but the paid call it made first shows only if it started before the
+    // deadline; a slow start (a scanner holding a new executable) is
+    // retried with a longer deadline.
+    let deadlines: &[Duration] = if flood {
+        &[Duration::from_secs(60)]
+    } else {
+        &[
+            Duration::from_millis(600),
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        ]
+    };
+    let mut paid_seen = false;
+    for &timeout in deadlines {
+        let f = Fixture::new(mode);
+        let start = Instant::now();
+        let failure = complete(
+            &f.config,
+            Request {
+                timeout,
+                ..f.request("body")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure.kind,
+            if flood {
+                FailureKind::ResourceLimit
+            } else {
+                FailureKind::Timeout
+            },
+            "{mode}"
+        );
+        assert!(start.elapsed() < timeout + Duration::from_secs(4), "{mode}");
+        paid_seen = failure.usage.calls.len() == 1;
+        f.clean();
+        if mode != "hang-paid" || paid_seen {
+            paid_seen = true;
+            break;
         }
-        assert!(paid_seen, "{mode}: no paid call before the deadline");
     }
+    assert!(paid_seen, "{mode}: no paid call before the deadline");
+}
+
+#[test]
+fn deadline_stops_hang_init() {
+    assert_deadline_or_stderr_limit("hang-init");
+}
+
+#[test]
+fn deadline_stops_hang_paid_and_preserves_paid_evidence() {
+    assert_deadline_or_stderr_limit("hang-paid");
+}
+
+#[test]
+fn stderr_limit_stops_stderr_flood() {
+    assert_deadline_or_stderr_limit("stderr-flood");
+}
+
+#[test]
+fn stderr_limit_stops_stderr_after_terminal() {
+    assert_deadline_or_stderr_limit("stderr-after-terminal");
 }
 #[test]
 fn cancellation_preflight_and_wrong_version_do_not_dispatch_paid_input() {

@@ -440,6 +440,28 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 extract_release_archive(bad, Path(directory) / "bad")
 
+    def test_archive_name_and_extract_support_xz_compression(self):
+        self.assertEqual(archive_name("2.0.0", "x86_64-unknown-linux-gnu", "xz"),
+                         "markitai-v2.0.0-x86_64-unknown-linux-gnu.tar.xz")
+        self.assertEqual(archive_name("2.0.0", "aarch64-apple-darwin", "zst"),
+                         "markitai-v2.0.0-aarch64-apple-darwin.tar.zst")
+        self.assertEqual(archive_name("2.0.0", "x86_64-pc-windows-msvc", "xz"),
+                         "markitai-v2.0.0-x86_64-pc-windows-msvc.zip")
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "markitai-v2.0.0-x86_64-unknown-linux-gnu.tar.xz"
+            with tarfile.open(archive, "w:xz") as bundle:
+                for name, kind, mode, content in GOOD:
+                    info = tarfile.TarInfo(name)
+                    info.mode = mode
+                    if kind == "link":
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = content
+                        bundle.addfile(info)
+                    else:
+                        info.size = len(content)
+                        bundle.addfile(info, io.BytesIO(content))
+            self.assertEqual(extract_release_archive(archive, Path(directory) / "out")["members"], len(GOOD))
+
 
 class CaptureTests(unittest.TestCase):
     def test_a_failed_probe_shows_what_it_printed(self):

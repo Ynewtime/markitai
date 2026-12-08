@@ -56,11 +56,13 @@ class ArchiveTests(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
-    def test_the_archive_is_built_for_the_target_from_the_whole_workspace(self):
+    def test_the_archive_is_built_for_the_target_from_the_tested_crates(self):
         command = check.archive_command(Path("a.tar.zst"), "x86_64-apple-darwin")
         self.assertEqual(command[:3], ["cargo", "nextest", "archive"])
-        for expected in ("--workspace", "--locked"):
-            self.assertIn(expected, command)
+        self.assertIn("--locked", command)
+        self.assertNotIn("--workspace", command)
+        for package in check.TESTED_PACKAGES:
+            self.assertIn(package, command)
         self.assertEqual(command[command.index("--target") + 1], "x86_64-apple-darwin")
 
     def test_the_archive_runs_against_the_checkout_and_one_partition(self):

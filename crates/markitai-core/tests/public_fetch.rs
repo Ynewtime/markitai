@@ -4,20 +4,40 @@
 //! network. The loopback fixture is treated as public through the debug-only
 //! `MARKITAI_TEST_PUBLIC_NET_ALLOW`; a target outside it is refused.
 //!
-//! Its own test binary: the allowlist is set once here and read by the fetch
-//! on its own threads, not shared with the rest of the suite.
+//! Each test re-execs itself in a child process with
+//! `MARKITAI_TEST_PUBLIC_NET_ALLOW=127.0.0.1` so the shared `integration`
+//! test binary's environment is never mutated.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::LazyLock;
+use std::process::Command;
 
 use markitai_core::{ConvertContext, ConvertOptions};
 
-/// Loopback counts as public for this binary only.
-static ALLOW: LazyLock<()> = LazyLock::new(|| {
-    // SAFETY: set once, before any fetch thread reads the variable.
-    unsafe { std::env::set_var("MARKITAI_TEST_PUBLIC_NET_ALLOW", "127.0.0.1") };
-});
+fn isolated(name: &str, ignored: bool) -> bool {
+    const CHILD: &str = "MARKITAI_TEST_PUBLIC_FETCH_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let exact = format!("public_fetch::{name}");
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", &exact, "--nocapture"]);
+    if ignored {
+        command.arg("--ignored");
+    }
+    let output = command
+        .env(CHILD, name)
+        .env("MARKITAI_TEST_PUBLIC_NET_ALLOW", "127.0.0.1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{exact}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
 
 /// A loopback server answering by path until it is dropped.
 struct Fixture {
@@ -116,7 +136,6 @@ fn convert(url: &str, public_only: bool) -> markitai_core::Result<String> {
 }
 
 fn convert_by(url: &str, public_only: bool, strategy: &str) -> markitai_core::Result<String> {
-    LazyLock::force(&ALLOW);
     let output = tempfile::tempdir().unwrap();
     let context = ConvertContext {
         public_only,
@@ -136,6 +155,12 @@ const REFUSED: &str =
 
 #[test]
 fn a_public_only_fetch_refuses_a_redirect_into_a_private_address() {
+    if isolated(
+        "a_public_only_fetch_refuses_a_redirect_into_a_private_address",
+        false,
+    ) {
+        return;
+    }
     let site = Fixture::new();
     let error = convert(&site.url("/redirect-private"), true).unwrap_err();
     assert!(error.to_string().contains(REFUSED), "{error}");
@@ -143,6 +168,12 @@ fn a_public_only_fetch_refuses_a_redirect_into_a_private_address() {
 
 #[test]
 fn a_public_only_fetch_refuses_a_meta_refresh_into_a_private_address() {
+    if isolated(
+        "a_public_only_fetch_refuses_a_meta_refresh_into_a_private_address",
+        false,
+    ) {
+        return;
+    }
     let site = Fixture::new();
     let error = convert(&site.url("/meta-private"), true).unwrap_err();
     assert!(error.to_string().contains(REFUSED), "{error}");
@@ -150,6 +181,12 @@ fn a_public_only_fetch_refuses_a_meta_refresh_into_a_private_address() {
 
 #[test]
 fn a_public_only_fetch_still_follows_a_public_redirect_and_reads_the_page() {
+    if isolated(
+        "a_public_only_fetch_still_follows_a_public_redirect_and_reads_the_page",
+        false,
+    ) {
+        return;
+    }
     let site = Fixture::new();
     let markdown = convert(&site.url("/redirect-ok"), true).unwrap();
     assert!(markdown.contains("Fixture"), "{markdown}");
@@ -157,6 +194,12 @@ fn a_public_only_fetch_still_follows_a_public_redirect_and_reads_the_page() {
 
 #[test]
 fn a_public_requested_host_cannot_redirect_inward_without_the_user_flag() {
+    if isolated(
+        "a_public_requested_host_cannot_redirect_inward_without_the_user_flag",
+        false,
+    ) {
+        return;
+    }
     // Not a user job (public_only false), but the requested host is public, so
     // a redirect into a private address is still refused (CLI and admin too).
     let site = Fixture::new();
@@ -166,6 +209,12 @@ fn a_public_requested_host_cannot_redirect_inward_without_the_user_flag() {
 
 #[test]
 fn a_users_private_address_is_refused_as_a_page_before_any_request() {
+    if isolated(
+        "a_users_private_address_is_refused_as_a_page_before_any_request",
+        false,
+    ) {
+        return;
+    }
     let error = convert("http://10.255.255.1/page", true).unwrap_err();
     assert!(error.to_string().contains(REFUSED), "{error}");
 }
@@ -175,6 +224,12 @@ fn a_users_private_address_is_refused_as_a_page_before_any_request() {
 #[test]
 #[ignore = "requires installed Chromium; loopback fixture only"]
 fn the_browser_names_a_refused_redirect_as_the_static_route_does() {
+    if isolated(
+        "the_browser_names_a_refused_redirect_as_the_static_route_does",
+        true,
+    ) {
+        return;
+    }
     let site = Fixture::new();
     let error = convert_by(&site.url("/redirect-private"), true, "playwright").unwrap_err();
     assert!(error.to_string().contains(REFUSED), "{error}");

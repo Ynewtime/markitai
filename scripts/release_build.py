@@ -48,8 +48,8 @@ import tarfile
 import tempfile
 import zipfile
 
-from ci_packages import (MACOS_MINIMUM, VISION_READER, apply_path_remap, apply_target_flags, cli_attribution, doctor_probe,
-                         identity, mcp_probe,
+from ci_packages import (MACOS_MINIMUM, VISION_READER, _open_tar, apply_path_remap, apply_target_flags,
+                         build_windows_shim, cli_attribution, doctor_probe, identity, mcp_probe,
                          package_attribution, pinned_maturin, supplement_wheel_licenses,
                          windows_cli_build, write_cli_zip, write_single_binary_tar)
 from cli_documentation import cli_documentation
@@ -307,8 +307,15 @@ def prepare_version(root, version, run_cargo=True):
           "(docs/ci.md#the-release-commit).")
 
 
-def archive_name(version, target):
-    return f"markitai-v{version}-{target}" + (".zip" if target in WINDOWS_TARGETS else ".tar.gz")
+UNIX_ARCHIVE_COMPRESSIONS = ("gz", "xz", "zst")
+
+
+def archive_name(version, target, compression="gz"):
+    if target in WINDOWS_TARGETS:
+        return f"markitai-v{version}-{target}.zip"
+    if compression not in UNIX_ARCHIVE_COMPRESSIONS:
+        raise ValueError(f"Unsupported archive compression: {compression}")
+    return f"markitai-v{version}-{target}.tar.{compression}"
 
 
 def glibc_requirement(path):
@@ -384,7 +391,7 @@ def check_macos_extension(wheel, target, minimum):
         raise SystemExit(f"{names[0]} records macOS {found}, not {minimum}")
 
 
-def build_cli(target, output):
+def build_cli(target, output, compression="gz"):
     if target not in TARGETS:
         raise SystemExit(f"Not a release target: {target}")
     check_build_host(target, host_target())
@@ -417,14 +424,16 @@ def build_cli(target, output):
                              f"{'.'.join(map(str, GLIBC_FLOOR))} (build in the manylinux_2_28 image)")
         info["glibc"] = ".".join(map(str, glibc))
     version = workspace_version((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-    archive = output / archive_name(version, target)
+    archive = output / archive_name(version, target, compression)
     if archive.exists():
         archive.unlink()
     licenses = release_attribution(ROOT)
     documentation = cli_documentation(ROOT)
     if windows:
-        # One optimized executable under all three names; argv[0] selects MCP mode.
-        write_cli_zip(binary, binary, archive, licenses, True, documentation)
+        # Tiny (~4 KiB) zero-CRT Win32 launcher shim for mkai.exe and markitai-mcp.exe
+        # avoids triplicating the full ~50 MB markitai.exe inside the non-solid ZIP.
+        shim = build_windows_shim(ROOT, target, release, environment)
+        write_cli_zip(binary, shim, archive, licenses, True, documentation, mcp=shim)
     else:
         write_single_binary_tar(binary, archive, licenses, documentation)
     print(json.dumps({"archive": archive.name, **identity(archive), "executable": {**identity(binary), **info}},
@@ -448,7 +457,7 @@ def archive_attribution(archive):
         with zipfile.ZipFile(archive) as bundle:
             return {item.filename: bundle.read(item) for item in bundle.infolist()
                     if not item.is_dir() and item.filename not in skip}
-    with tarfile.open(archive, "r:gz") as bundle:
+    with _open_tar(archive, "r") as bundle:
         return {member.name: bundle.extractfile(member).read() for member in bundle.getmembers()
                 if member.isfile() and member.name not in skip}
 
@@ -525,7 +534,7 @@ def extract_release_archive(archive, destination):
                     raise SystemExit("A Windows ZIP carries no links")
             bundle.extractall(destination)
         return {"members": len(names)}
-    with tarfile.open(archive, "r:gz") as bundle:
+    with _open_tar(archive, "r") as bundle:
         members = bundle.getmembers()
         names = [member.name for member in members]
         if len(names) != len(set(names)) or not all(_safe_member(name) for name in names):
@@ -573,7 +582,9 @@ def smoke_commands(markitai, mkai, mcp, version, work, environment, windows):
 
 def smoke_archive(archive, target):
     version = workspace_version((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-    if archive.name != archive_name(version, target):
+    allowed = ({archive_name(version, target)} if target in WINDOWS_TARGETS
+               else {archive_name(version, target, c) for c in UNIX_ARCHIVE_COMPRESSIONS})
+    if archive.name not in allowed:
         raise SystemExit(f"{archive.name} is not {archive_name(version, target)}")
     windows = target in WINDOWS_TARGETS
     with tempfile.TemporaryDirectory(prefix="markitai-smoke-") as directory:
@@ -788,6 +799,9 @@ def main(argv=None):
         command.add_argument("--target", required=True, help=target)
         command.add_argument("--output", type=Path, required=True, metavar="DIR",
                              help=f"the folder {what} is written to (made if missing)")
+        if name == "cli":
+            command.add_argument("--compression", choices=UNIX_ARCHIVE_COMPRESSIONS, default="gz",
+                                 help="Unix tar compression format (default: gz; xz/zst for smaller archives)")
     sdist = commands.add_parser("sdist")
     sdist.add_argument("--output", type=Path, required=True, metavar="DIR",
                        help="the folder the source distribution is written to (made if missing)")
@@ -829,7 +843,7 @@ def main(argv=None):
             return NO_NOTES
         args.output.write_text(body, encoding="utf-8")
     elif args.command == "cli":
-        build_cli(args.target, args.output.resolve())
+        build_cli(args.target, args.output.resolve(), compression=args.compression)
     elif args.command == "wheel":
         build_wheel(args.target, args.output.resolve())
     elif args.command == "sdist":
