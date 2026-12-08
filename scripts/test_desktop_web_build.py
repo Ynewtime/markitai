@@ -99,6 +99,7 @@ class StageTests(unittest.TestCase):
         return tar_archive(self.repo.archives / archive_name(version, target))
 
     def test_stage_places_the_program_and_every_licence(self):
+        # macOS uses the native C/ObjC shell (no Go runtime or licenses/go/).
         stamp = self.repo.stage(self.archive())
         program = self.repo.resources / "darwin-arm64/bin/markitai"
         if os.name != "nt":  # Windows files have no executable bit
@@ -108,6 +109,19 @@ class StageTests(unittest.TestCase):
         self.assertEqual(files, [
             ".stage.json",
             "darwin-arm64/bin/markitai",
+            "licenses/markitai/LICENSE",
+            "licenses/markitai/NOTICE",
+            "licenses/markitai/licenses/upstream/inventory.json",
+            "licenses/markitai/vendor/web/preact-LICENSE",
+        ])
+        self.assertEqual((stamp["version"], stamp["platform"]), (VERSION, "darwin/arm64"))
+
+        # Linux and Windows still ship the Go/mygo wrapper and carry licenses/go/.
+        linux_stamp = self.repo.stage(self.archive(target="x86_64-unknown-linux-gnu"))
+        linux_files = sorted(path.relative_to(self.repo.resources).as_posix()
+                             for path in self.repo.resources.rglob("*") if path.is_file())
+        self.assertEqual(linux_files, [
+            ".stage.json",
             "licenses/go/README.md",
             "licenses/go/github.com/egoist/mygo/LICENSE",
             "licenses/go/go/LICENSE",
@@ -116,10 +130,11 @@ class StageTests(unittest.TestCase):
             "licenses/markitai/NOTICE",
             "licenses/markitai/licenses/upstream/inventory.json",
             "licenses/markitai/vendor/web/preact-LICENSE",
+            "linux-amd64/bin/markitai",
         ])
         readme = (self.repo.resources / "licenses/go/README.md").read_text(encoding="utf-8")
         self.assertIn("github.com/egoist/mygo v0.7.4", readme)
-        self.assertEqual((stamp["version"], stamp["platform"]), (VERSION, "darwin/arm64"))
+        self.assertEqual((linux_stamp["version"], linux_stamp["platform"]), (VERSION, "linux/amd64"))
 
     def test_restage_starts_from_nothing(self):
         self.repo.stage(self.archive())
@@ -171,11 +186,13 @@ class StageTests(unittest.TestCase):
         bare.mkdir(parents=True)
         (bare / "README.md").write_bytes(b"no licence")
         with self.assertRaisesRegex(SystemExit, "example.com/bare v1.0.0: no licence file"):
-            self.repo.stage(self.archive(), modules=[*self.repo.modules, ("example.com/bare", "v1.0.0", str(bare))])
+            self.repo.stage(self.archive(target="x86_64-unknown-linux-gnu"),
+                            modules=[*self.repo.modules, ("example.com/bare", "v1.0.0", str(bare))])
 
     def test_a_module_without_a_directory_fails(self):
         with self.assertRaisesRegex(SystemExit, "example.com/vendored v1.0.0: go list gave no module directory"):
-            self.repo.stage(self.archive(), modules=[*self.repo.modules, ("example.com/vendored", "v1.0.0", "")])
+            self.repo.stage(self.archive(target="x86_64-unknown-linux-gnu"),
+                            modules=[*self.repo.modules, ("example.com/vendored", "v1.0.0", "")])
 
     def test_a_failed_stage_keeps_the_resources_staged_before(self):
         before = self.repo.stage(self.archive())
@@ -274,6 +291,21 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual((mygo["name"], mygo["slug"], mygo["identifier"]),
                          ("Markitai Web", "markitai-web", "dev.markitai.web"))
         self.assertFalse(mygo["slug"].startswith(desktop_web_build.CLI_ASSET_PREFIX))
+
+    def test_macos_native_plist_and_clang_command(self):
+        mygo = json.loads((ROOT / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
+        prod = desktop_web_build.macos_info_plist(mygo, "9.8.7", e2e=False)
+        self.assertEqual(prod["CFBundleIdentifier"], "dev.markitai.web")
+        self.assertEqual(prod["CFBundleShortVersionString"], "9.8.7")
+        self.assertEqual(prod["CFBundleLocalizations"], ["en", "zh-Hans", "ja"])
+        e2e = desktop_web_build.macos_info_plist(mygo, "9.8.7", e2e=True)
+        self.assertEqual(e2e["CFBundleIdentifier"], "dev.markitai.web.e2e")
+        rel_cmd = desktop_web_build.macos_clang_command(ROOT, "darwin/arm64", Path("out"), e2e=False)
+        self.assertIn("-flto", rel_cmd)
+        self.assertNotIn("-DMARKITAI_E2E=1", rel_cmd)
+        e2e_cmd = desktop_web_build.macos_clang_command(ROOT, "darwin/arm64", Path("out"), e2e=True)
+        self.assertIn("-DMARKITAI_E2E=1", e2e_cmd)
+        self.assertNotIn("-flto", e2e_cmd)
 
     def test_linux_packages_are_named_by_the_slug(self):
         app, program, packages = layout("linux/amd64", "2.3.2")

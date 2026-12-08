@@ -1,0 +1,595 @@
+#include "mw_core.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+void mw_env_free(mw_env_t *e) {
+    if (!e) return;
+    mw_strv_free(e->items, e->count);
+    e->items = NULL;
+    e->count = 0;
+}
+
+static bool env_push(mw_env_t *e, const char *kv) {
+    char **ni = (char **)realloc(e->items, (e->count + 2) * sizeof(char *));
+    if (!ni) return false;
+    e->items = ni;
+    e->items[e->count] = strdup(kv);
+    if (!e->items[e->count]) return false;
+    e->count++;
+    e->items[e->count] = NULL;
+    return true;
+}
+
+const char *mw_env_get(const mw_env_t *e, const char *key) {
+    if (!e || !key) return NULL;
+    size_t klen = strlen(key);
+    const char *found = NULL;
+    for (size_t i = 0; i < e->count; i++) {
+        const char *kv = e->items[i];
+        if (strncmp(kv, key, klen) == 0 && kv[klen] == '=') {
+            found = kv + klen + 1;
+        }
+    }
+    return found;
+}
+
+static void copy_current_env(mw_env_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!environ) return;
+    for (char **p = environ; *p; p++) {
+        env_push(out, *p);
+    }
+}
+
+bool mw_has_terminal(void) {
+    int fd = open("/dev/tty", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
+}
+
+static void clean_path(const char *in, char *out, size_t cap) {
+    /* Minimal slash normalization for absolute paths. */
+    if (!in || !out || cap == 0) return;
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 1 < cap; i++) {
+        if (in[i] == '/' && j > 0 && out[j - 1] == '/') continue;
+        out[j++] = in[i];
+    }
+    while (j > 1 && out[j - 1] == '/') j--;
+    out[j] = '\0';
+}
+
+void mw_markitai_home(const mw_env_t *env, const char *user_home, char *out, size_t cap) {
+    const char *val = mw_env_get(env, "MARKITAI_HOME");
+    char raw[1024];
+    if (!val || !val[0]) {
+        snprintf(raw, sizeof(raw), "%s/.markitai", user_home ? user_home : "");
+    } else if (val[0] == '~' && (val[1] == '\0' || val[1] == '/')) {
+        snprintf(raw, sizeof(raw), "%s%s", user_home ? user_home : "", val + 1);
+    } else if (val[0] == '/') {
+        snprintf(raw, sizeof(raw), "%s", val);
+    } else {
+        snprintf(raw, sizeof(raw), "%s/%s", user_home ? user_home : "", val);
+    }
+    clean_path(raw, out, cap);
+}
+
+static bool has_prefix_ci(const char *s, size_t slen, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (slen < plen) return false;
+    for (size_t i = 0; i < plen; i++) {
+        if (toupper((unsigned char)s[i]) != toupper((unsigned char)prefix[i])) return false;
+    }
+    return true;
+}
+
+static bool eq_ci_n(const char *s, size_t slen, const char *other) {
+    size_t olen = strlen(other);
+    if (slen != olen) return false;
+    for (size_t i = 0; i < slen; i++) {
+        if (toupper((unsigned char)s[i]) != toupper((unsigned char)other[i])) return false;
+    }
+    return true;
+}
+
+void mw_build_child_env(const mw_env_t *login, const char *token, const char *lang_code,
+                        const char *home, mw_env_t *out) {
+    memset(out, 0, sizeof(*out));
+    for (size_t i = 0; i < login->count; i++) {
+        const char *kv = login->items[i];
+        const char *eq = strchr(kv, '=');
+        size_t nlen = eq ? (size_t)(eq - kv) : strlen(kv);
+        if (has_prefix_ci(kv, nlen, "MARKITAI_SERVE_") ||
+            has_prefix_ci(kv, nlen, "MYGO_") ||
+            eq_ci_n(kv, nlen, "MARKITAI_HOME") ||
+            eq_ci_n(kv, nlen, "MARKITAI_READY_FD")) {
+            continue;
+        }
+        env_push(out, kv);
+    }
+    const char *orig_home = mw_env_get(login, "MARKITAI_HOME");
+    if (orig_home && orig_home[0]) {
+        char buf[1200];
+        snprintf(buf, sizeof(buf), "MARKITAI_HOME=%s", home ? home : "");
+        env_push(out, buf);
+    }
+    {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "MARKITAI_SERVE_TOKEN=%s", token ? token : "");
+        env_push(out, buf);
+    }
+    const char *v_lang = mw_env_get(login, "LANG");
+    const char *v_lcall = mw_env_get(login, "LC_ALL");
+    const char *v_lcmsg = mw_env_get(login, "LC_MESSAGES");
+    const char *v_mlang = mw_env_get(login, "MARKITAI_LANG");
+    if ((!v_lang || !v_lang[0]) && (!v_lcall || !v_lcall[0]) &&
+        (!v_lcmsg || !v_lcmsg[0]) && (!v_mlang || !v_mlang[0])) {
+        const char *loc = (lang_code && strcmp(lang_code, "zh") == 0) ? "zh_CN.UTF-8" : "en_US.UTF-8";
+        char buf[64];
+        snprintf(buf, sizeof(buf), "LANG=%s", loc);
+        env_push(out, buf);
+    }
+}
+
+void mw_build_fallback_env(mw_env_t *out) {
+    copy_current_env(out);
+    const char *cur_path = mw_env_get(out, "PATH");
+    char home[1024];
+    mw_user_home(home, sizeof(home));
+    char local_bin[1100];
+    snprintf(local_bin, sizeof(local_bin), "%s/.local/bin", home);
+
+    const char *extras[3] = {"/opt/homebrew/bin", "/usr/local/bin", local_bin};
+    mw_buf_t p;
+    mw_buf_init(&p);
+    mw_buf_append_str(&p, "PATH=");
+    if (cur_path && cur_path[0]) {
+        mw_buf_append_str(&p, cur_path);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (!extras[i][0]) continue;
+        bool present = false;
+        if (cur_path) {
+            const char *s = cur_path;
+            size_t elen = strlen(extras[i]);
+            while (*s) {
+                const char *colon = strchr(s, ':');
+                size_t seg = colon ? (size_t)(colon - s) : strlen(s);
+                if (seg == elen && strncmp(s, extras[i], elen) == 0) {
+                    present = true;
+                    break;
+                }
+                if (!colon) break;
+                s = colon + 1;
+            }
+        }
+        if (!present) {
+            if (p.len > 5) mw_buf_append_char(&p, ':');
+            mw_buf_append_str(&p, extras[i]);
+        }
+    }
+    env_push(out, p.data);
+    mw_buf_free(&p);
+}
+
+bool mw_parse_login_env(const char *data, size_t len, const char *marker, mw_env_t *out, char *err_buf, size_t err_cap) {
+    memset(out, 0, sizeof(*out));
+    size_t mlen = strlen(marker);
+    if (!data || len < mlen) {
+        if (err_buf) snprintf(err_buf, err_cap, "the login shell printed no environment");
+        return false;
+    }
+    /* Find start marker in raw bytes (data may contain embedded NULs). */
+    const char *start = NULL;
+    for (size_t i = 0; i + mlen <= len; i++) {
+        if (memcmp(data + i, marker, mlen) == 0) {
+            start = data + i + mlen;
+            break;
+        }
+    }
+    if (!start) {
+        if (err_buf) snprintf(err_buf, err_cap, "the login shell printed no environment");
+        return false;
+    }
+    const char *end = data + len;
+    const char *p = start;
+    while (p < end) {
+        const char *nul = (const char *)memchr(p, '\0', (size_t)(end - p));
+        size_t flen = nul ? (size_t)(nul - p) : (size_t)(end - p);
+        if (flen >= mlen && memcmp(p, marker, mlen) == 0) {
+            const char *path = mw_env_get(out, "PATH");
+            if (!path || !path[0]) {
+                mw_env_free(out);
+                if (err_buf) snprintf(err_buf, err_cap, "the login shell's environment has no PATH");
+                return false;
+            }
+            return true;
+        }
+        const char *eq = (const char *)memchr(p, '=', flen);
+        if (eq && eq > p) {
+            char *kv = (char *)malloc(flen + 1);
+            if (kv) {
+                memcpy(kv, p, flen);
+                kv[flen] = '\0';
+                env_push(out, kv);
+                free(kv);
+            }
+        }
+        if (!nul) break;
+        p = nul + 1;
+    }
+    mw_env_free(out);
+    if (err_buf) snprintf(err_buf, err_cap, "the login shell's environment was cut short");
+    return false;
+}
+
+static const char *login_shell_path(void) {
+    const char *sh = getenv("SHELL");
+    if (sh && sh[0]) return sh;
+#if defined(__APPLE__)
+    return "/bin/zsh";
+#else
+    return "/bin/sh";
+#endif
+}
+
+static char *shell_fingerprint(const char *home) {
+    const char *zdot = getenv("ZDOTDIR");
+    if (!zdot || !zdot[0]) zdot = home ? home : "";
+    const char *mkhome = getenv("MARKITAI_HOME");
+    if (!mkhome) mkhome = "";
+
+    mw_buf_t b;
+    mw_buf_init(&b);
+    mw_buf_append_str(&b, mkhome);
+    mw_buf_append_char(&b, '\t');
+    mw_buf_append_str(&b, zdot);
+
+    const char *sys_paths[5] = {
+        "/etc/paths", "/etc/zshenv", "/etc/zprofile", "/etc/zshrc", "/etc/profile"
+    };
+    const char *zdot_rel[4] = { ".zshenv", ".zprofile", ".zshrc", ".zlogin" };
+    const char *home_rel[7] = {
+        ".profile", ".bash_profile", ".bash_login", ".bashrc",
+        ".cshrc", ".login", ".config/fish/config.fish"
+    };
+
+    char paths[16][1024];
+    int npaths = 0;
+    for (int i = 0; i < 5; i++) snprintf(paths[npaths++], sizeof(paths[0]), "%s", sys_paths[i]);
+    if (home && home[0]) {
+        for (int i = 0; i < 4; i++) snprintf(paths[npaths++], sizeof(paths[0]), "%s/%s", zdot, zdot_rel[i]);
+        for (int i = 0; i < 7; i++) snprintf(paths[npaths++], sizeof(paths[0]), "%s/%s", home, home_rel[i]);
+    }
+    for (int i = 0; i < npaths; i++) {
+        mw_buf_append_char(&b, '|');
+        struct stat st;
+        if (stat(paths[i], &st) == 0) {
+#if defined(__APPLE__)
+            int64_t ns = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
+            int64_t ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
+            mw_buf_append_fmt(&b, "%llx:%llx", (unsigned long long)st.st_size, (unsigned long long)ns);
+        }
+    }
+    return mw_buf_detach(&b);
+}
+
+static bool read_env_cache(const char *path, const char *shell, const char *home, const char *key, mw_env_t *out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz <= 0 || sz > (2 << 20)) {
+        fclose(f);
+        return false;
+    }
+    fseek(f, 0, SEEK_SET);
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        return false;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[n] = '\0';
+
+    int ver = 0;
+    char c_shell[512], c_home[1024], c_key[2048];
+    bool ok = mw_json_get_int(buf, "version", &ver) && ver == 1 &&
+              mw_json_get_string(buf, "shell", c_shell, sizeof(c_shell)) && strcmp(c_shell, shell) == 0 &&
+              mw_json_get_string(buf, "home", c_home, sizeof(c_home)) && strcmp(c_home, home) == 0 &&
+              mw_json_get_string(buf, "key", c_key, sizeof(c_key)) && strcmp(c_key, key) == 0;
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    char **items = NULL;
+    size_t count = 0;
+    if (!mw_json_parse_string_array(buf, "env", &items, &count)) {
+        free(buf);
+        return false;
+    }
+    free(buf);
+    out->items = items;
+    out->count = count;
+    const char *p = mw_env_get(out, "PATH");
+    if (!p || !p[0]) {
+        mw_env_free(out);
+        return false;
+    }
+    return true;
+}
+
+static void write_env_cache(const char *path, const char *shell, const char *home, const char *key, const mw_env_t *env) {
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) {
+        *slash = '\0';
+        if (mw_mkdir_p(dir, 0700) != 0) return;
+    }
+    mw_buf_t b;
+    mw_buf_init(&b);
+    mw_buf_append_str(&b, "{\"version\":1,\"shell\":");
+    mw_buf_append_json_escaped(&b, shell);
+    mw_buf_append_str(&b, ",\"home\":");
+    mw_buf_append_json_escaped(&b, home);
+    mw_buf_append_str(&b, ",\"key\":");
+    mw_buf_append_json_escaped(&b, key);
+    mw_buf_append_str(&b, ",\"env\":[");
+    for (size_t i = 0; i < env->count; i++) {
+        if (i > 0) mw_buf_append_char(&b, ',');
+        mw_buf_append_json_escaped(&b, env->items[i]);
+    }
+    mw_buf_append_str(&b, "]}");
+
+    char tmp[1040];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        ssize_t wr = write(fd, b.data, b.len);
+        int rc = close(fd);
+        if (wr >= 0 && rc == 0) {
+            if (rename(tmp, path) != 0) unlink(tmp);
+        } else {
+            unlink(tmp);
+        }
+    }
+    mw_buf_free(&b);
+}
+
+static bool run_shell_env(const char *shell, volatile int *cancel_flag, mw_env_t *out, char *err_buf, size_t err_cap) {
+    char tok[MW_TOKEN_HEX_LEN + 1];
+    mw_new_token(tok);
+    char marker[48];
+    snprintf(marker, sizeof(marker), "markitai-env-%.16s", tok);
+
+    char script[256];
+    snprintf(script, sizeof(script), "printf %%s %s; env -0; printf %%s %s", marker, marker);
+
+    int out_pipe[2], err_pipe[2], in_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) {
+        snprintf(err_buf, err_cap, "pipe: %s", strerror(errno));
+        return false;
+    }
+    if (pipe(err_pipe) != 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        snprintf(err_buf, err_cap, "pipe: %s", strerror(errno));
+        return false;
+    }
+
+    const char *base = strrchr(shell, '/');
+    base = base ? base + 1 : shell;
+    bool is_csh = (strcmp(base, "csh") == 0 || strcmp(base, "tcsh") == 0);
+    if (is_csh && pipe(in_pipe) != 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        snprintf(err_buf, err_cap, "pipe: %s", strerror(errno));
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        if (is_csh) { close(in_pipe[0]); close(in_pipe[1]); }
+        snprintf(err_buf, err_cap, "fork: %s", strerror(errno));
+        return false;
+    }
+
+    if (pid == 0) {
+        /* Child: detach into new session so interactive shells never block on SIGTTIN/SIGTTOU. */
+        setsid();
+        if (is_csh) {
+            dup2(in_pipe[0], STDIN_FILENO);
+            close(in_pipe[0]); close(in_pipe[1]);
+        } else {
+            int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                close(devnull);
+            }
+        }
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        if (is_csh) {
+            execl(shell, shell, "-l", (char *)NULL);
+        } else {
+            execl(shell, shell, "-l", "-i", "-c", script, (char *)NULL);
+        }
+        _exit(127);
+    }
+
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    if (is_csh) {
+        close(in_pipe[0]);
+        mw_buf_t s;
+        mw_buf_init(&s);
+        mw_buf_append_fmt(&s, "%s\n", script);
+        (void)write(in_pipe[1], s.data, s.len);
+        mw_buf_free(&s);
+        close(in_pipe[1]);
+    }
+
+    fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
+
+    mw_buf_t stdout_buf, stderr_buf;
+    mw_buf_init(&stdout_buf);
+    mw_buf_init(&stderr_buf);
+
+    int64_t deadline = now_ms() + (int64_t)MW_LOGIN_TIMEOUT_SEC * 1000;
+    bool child_done = false;
+    int status = 0;
+    bool timed_out = false;
+    int64_t drain_end = 0;
+
+    while (out_pipe[0] >= 0 || err_pipe[0] >= 0 || !child_done) {
+        if (cancel_flag && *cancel_flag) {
+            kill(-pid, SIGKILL);
+            timed_out = true;
+            break;
+        }
+        int64_t now = now_ms();
+        if (!child_done) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) {
+                child_done = true;
+                kill(-pid, SIGKILL);
+                drain_end = now + 1000;
+            } else if (now >= deadline) {
+                kill(-pid, SIGKILL);
+                waitpid(pid, &status, 0);
+                child_done = true;
+                timed_out = true;
+                break;
+            }
+        } else if (now >= drain_end) {
+            break;
+        }
+
+        struct pollfd fds[2];
+        int nfds = 0;
+        if (out_pipe[0] >= 0) { fds[nfds].fd = out_pipe[0]; fds[nfds].events = POLLIN; nfds++; }
+        if (err_pipe[0] >= 0) { fds[nfds].fd = err_pipe[0]; fds[nfds].events = POLLIN; nfds++; }
+
+        if (nfds == 0) {
+            if (child_done) break;
+            usleep(10000);
+            continue;
+        }
+
+        int wait_ms = 50;
+        int64_t lim = child_done ? drain_end : deadline;
+        if (lim - now < wait_ms) wait_ms = (int)(lim - now);
+        if (wait_ms < 1) wait_ms = 1;
+
+        int pr = poll(fds, (nfds_t)nfds, wait_ms);
+        if (pr > 0) {
+            char tmp[4096];
+            for (int i = 0; i < nfds; i++) {
+                if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                    ssize_t r = read(fds[i].fd, tmp, sizeof(tmp));
+                    if (r > 0) {
+                        mw_buf_t *dst = (fds[i].fd == out_pipe[0]) ? &stdout_buf : &stderr_buf;
+                        if (dst->len < (2 << 20)) {
+                            mw_buf_append(dst, tmp, (size_t)r);
+                        }
+                    } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+                        if (fds[i].fd == out_pipe[0]) { close(out_pipe[0]); out_pipe[0] = -1; }
+                        else { close(err_pipe[0]); err_pipe[0] = -1; }
+                    }
+                }
+            }
+        }
+    }
+
+    if (out_pipe[0] >= 0) close(out_pipe[0]);
+    if (err_pipe[0] >= 0) close(err_pipe[0]);
+    if (!child_done) {
+        kill(-pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+
+    bool ok = false;
+    if (timed_out) {
+        snprintf(err_buf, err_cap, "its startup files did not finish within %ds", MW_LOGIN_TIMEOUT_SEC);
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        const char *last_line = "";
+        if (stderr_buf.data && stderr_buf.len > 0) {
+            size_t end = stderr_buf.len;
+            while (end > 0 && isspace((unsigned char)stderr_buf.data[end - 1])) end--;
+            stderr_buf.data[end] = '\0';
+            char *nl = strrchr(stderr_buf.data, '\n');
+            last_line = nl ? nl + 1 : stderr_buf.data;
+        }
+        if (last_line[0]) {
+            snprintf(err_buf, err_cap, "exit status %d: %s", WIFEXITED(status) ? WEXITSTATUS(status) : -1, last_line);
+        } else {
+            snprintf(err_buf, err_cap, "exit status %d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        }
+    } else {
+        ok = mw_parse_login_env(stdout_buf.data, stdout_buf.len, marker, out, err_buf, err_cap);
+    }
+
+    mw_buf_free(&stdout_buf);
+    mw_buf_free(&stderr_buf);
+    return ok;
+}
+
+bool mw_resolve_cached_login_env(const char *cache_path, volatile int *cancel_flag,
+                                 mw_env_t *out, char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (mw_has_terminal()) {
+        copy_current_env(out);
+        return true;
+    }
+    const char *shell = login_shell_path();
+    const char *home = getenv("HOME");
+    if (!home) home = "";
+    char *key = shell_fingerprint(home);
+    if (cache_path && cache_path[0] && home[0] && key) {
+        if (read_env_cache(cache_path, shell, home, key, out)) {
+            free(key);
+            return true;
+        }
+    }
+    char raw_err[512];
+    raw_err[0] = '\0';
+    if (run_shell_env(shell, cancel_flag, out, raw_err, sizeof(raw_err))) {
+        if (cache_path && cache_path[0] && home[0] && key) {
+            write_env_cache(cache_path, shell, home, key, out);
+        }
+        free(key);
+        return true;
+    }
+    free(key);
+    mw_build_fallback_env(out);
+    if (err_buf) snprintf(err_buf, err_cap, "%s: %s", shell, raw_err);
+    return false;
+}

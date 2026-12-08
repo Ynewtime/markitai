@@ -45,6 +45,7 @@ import io
 import json
 import os
 import platform as host
+import plistlib
 import re
 import shutil
 import subprocess
@@ -52,6 +53,7 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import time
 import tomllib
 
 from cli_documentation import DOCUMENTATION_PATHS
@@ -66,8 +68,31 @@ ARCHIVE_SOURCES = (".gitattributes", "Cargo.lock", "Cargo.toml", "LICENSE", "NOT
                    "licenses/", "scripts/", "tests/", "vendor/", *DOCUMENTATION_PATHS)
 # Scripts no archive is built with: the scripts' tests, the app's own, and the setup scripts the website serves.
 NOT_ARCHIVE_SOURCES = re.compile(r"scripts/(test_[^/]*\.py|desktop_web_[^/]*\.py|install/.*)")
-# The app's Go module and mygo project, from the checkout.
+# The app's Go module and mygo project (Linux & Windows), and native C/ObjC shell (macOS).
 APP_DIR = "desktop/web"
+NATIVE_DIR = "desktop/native"
+NATIVE_CORE_SOURCES = (
+    "core/mw_lifecycle.c",
+    "core/mw_messages.c",
+    "core/mw_view.c",
+    "core/mw_router.c",
+    "core/mw_look.c",
+    "core/mw_json.c",
+    "core/mw_memory.c",
+    "core/mw_port.c",
+    "core/mw_env.c",
+    "core/mw_http.c",
+    "core/mw_sidecar.c",
+    "core/mw_instance.c",
+)
+NATIVE_MACOS_SOURCES = (
+    "macos/mw_macos_app.m",
+    "macos/main_macos.m",
+)
+NATIVE_MACOS_E2E_SOURCES = (
+    "macos/mw_macos_e2e.m",
+)
+NATIVE_MACOS_FRAMEWORKS = ("Cocoa", "WebKit", "CoreFoundation", "UniformTypeIdentifiers")
 # mygo platform -> release target; the platform, "/" made "-", names mygo's
 # resource directory (resources/darwin-arm64).
 PLATFORMS = {
@@ -266,9 +291,10 @@ def stage(archive, sums=None, *, root=ROOT, modules=None, goroot=None, host_syst
             path = staged / "licenses/markitai" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        stage_go_licences(staged / "licenses/go",
-                          go_modules(root, platform) if modules is None else modules,
-                          go_root() if goroot is None else goroot)
+        if not platform.startswith("darwin/"):
+            stage_go_licences(staged / "licenses/go",
+                              go_modules(root, platform) if modules is None else modules,
+                              go_root() if goroot is None else goroot)
         stamp = {"version": version, "platform": platform, "archive": archive.name,
                  "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
         (staged / STAMP).write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
@@ -509,6 +535,170 @@ def finish_linux(out, version, root=ROOT):
         path.write_bytes(body)
 
 
+def run_cmd(command, cwd=None, environment=None):
+    print("+ " + " ".join(str(part) for part in command), flush=True)
+    result = subprocess.run([str(part) for part in command], cwd=cwd, env=environment, check=False, text=True)
+    if result.returncode:
+        raise SystemExit(f"{' '.join(str(part) for part in command)} exited {result.returncode}")
+
+
+def macos_clang_command(root, platform, output, e2e=False, min_version="13.0"):
+    """`clang` invocation compiling the native macOS C99/ObjC Markitai Web binary."""
+    _, goarch = platform.split("/")
+    clang_arch = {"arm64": "arm64", "amd64": "x86_64"}[goarch]
+    native = root / NATIVE_DIR
+    sources = [native / rel for rel in NATIVE_CORE_SOURCES + NATIVE_MACOS_SOURCES]
+    if e2e:
+        sources += [native / rel for rel in NATIVE_MACOS_E2E_SOURCES]
+    cmd = [
+        "clang",
+        "-target", f"{clang_arch}-apple-macos{min_version}",
+        "-Os",
+        "-fobjc-arc",
+        "-Wall", "-Wextra", "-Werror",
+        f"-I{native / 'core'}",
+        f"-I{native / 'macos'}",
+    ]
+    if e2e:
+        cmd.append("-DMARKITAI_E2E=1")
+    else:
+        cmd += ["-flto", "-Wl,-dead_strip"]
+    cmd += [str(s) for s in sources]
+    for fw in NATIVE_MACOS_FRAMEWORKS:
+        cmd += ["-framework", fw]
+    cmd += ["-o", str(output)]
+    return cmd
+
+
+def make_icns(png_path, icns_path):
+    """Build AppIcon.icns from a 1024x1024 PNG using macOS sips + iconutil."""
+    sizes = [
+        ("icon_16x16.png", 16), ("icon_16x16@2x.png", 32),
+        ("icon_32x32.png", 32), ("icon_32x32@2x.png", 64),
+        ("icon_128x128.png", 128), ("icon_128x128@2x.png", 256),
+        ("icon_256x256.png", 256), ("icon_256x256@2x.png", 512),
+        ("icon_512x512.png", 512), ("icon_512x512@2x.png", 1024),
+    ]
+    with tempfile.TemporaryDirectory() as work:
+        iconset = Path(work) / "AppIcon.iconset"
+        iconset.mkdir()
+        for name, px in sizes:
+            subprocess.run(["sips", "-z", str(px), str(px), str(png_path), "--out", str(iconset / name)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns_path)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def macos_info_plist(config, version, e2e=False):
+    """Build Contents/Info.plist dict matching mygo.json metadata."""
+    name = config["name"]
+    identifier = config["identifier"] + (E2E_IDENTIFIER if e2e else "")
+    macos = config.get("macos", {})
+    min_ver = macos.get("minimumSystemVersion", "13.0")
+    plist = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": name,
+        "CFBundleExecutable": name,
+        "CFBundleIconFile": "AppIcon.icns",
+        "CFBundleIdentifier": identifier,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": name,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
+        "LSMinimumSystemVersion": min_ver,
+        "NSHighResolutionCapable": True,
+        "NSHumanReadableCopyright": config.get("copyright", ""),
+        "NSPrincipalClass": "NSApplication",
+        "NSSupportsAutomaticGraphicsSwitching": True,
+    }
+    plist.update(macos.get("infoPlist", {}))
+    return plist
+
+
+def _run_retrying_busy(cmd, attempts=5):
+    for attempt in range(attempts):
+        res = subprocess.run([str(p) for p in cmd], capture_output=True, text=True)
+        if res.returncode == 0:
+            return
+        combined = (res.stdout + res.stderr).lower()
+        if attempt + 1 < attempts and ("resource busy" in combined or "temporarily unavailable" in combined):
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        raise SystemExit(f"{' '.join(str(p) for p in cmd)} exited {res.returncode}:\n{res.stderr or res.stdout}")
+
+
+def make_macos_dmg(app_bundle, dmg_path, volume_name, icon_icns=None):
+    """Build a read-only ULMO (LZMA) HFS+ DMG containing Markitai Web.app and /Applications symlink."""
+    with tempfile.TemporaryDirectory() as work:
+        src = Path(work) / "src"
+        src.mkdir()
+        shutil.copytree(app_bundle, src / app_bundle.name, symlinks=True)
+        (src / "Applications").symlink_to("/Applications")
+        if icon_icns and icon_icns.is_file():
+            shutil.copyfile(icon_icns, src / ".VolumeIcon.icns")
+        rw = Path(work) / "rw.dmg"
+        _run_retrying_busy(["hdiutil", "create", "-volname", volume_name, "-srcfolder", str(src),
+                            "-fs", "HFS+", "-format", "UDRW", "-ov", str(rw)])
+        if dmg_path.exists():
+            dmg_path.unlink()
+        if shutil.which("diskutil"):
+            res = subprocess.run(["diskutil", "image", "create", "from", "--format", "ULMO", str(rw), str(dmg_path)],
+                                 capture_output=True, text=True)
+            if res.returncode == 0 and dmg_path.is_file():
+                return
+        _run_retrying_busy(["hdiutil", "convert", str(rw), "-format", "ULMO", "-ov", "-o", str(dmg_path)])
+
+
+def build_macos_native(platform, version, e2e, root, out):
+    """Compile and package the native macOS C/ObjC Markitai Web.app (and ULMO .dmg when not e2e)."""
+    app_dir = root / APP_DIR
+    config = json.loads((app_dir / "mygo.json").read_text(encoding="utf-8"))
+    app_name = config["name"]
+    min_ver = config.get("macos", {}).get("minimumSystemVersion", "13.0")
+    goarch = platform.split("/")[1]
+
+    out.mkdir(parents=True, exist_ok=True)
+    bundle = out / f"{app_name}.app"
+    contents = bundle / "Contents"
+    macos_dir = contents / "MacOS"
+    res_dir = contents / "Resources"
+    bin_dir = res_dir / "bin"
+    macos_dir.mkdir(parents=True)
+    bin_dir.mkdir(parents=True)
+
+    exe_path = macos_dir / app_name
+    run_cmd(macos_clang_command(root, platform, exe_path, e2e=e2e, min_version=min_ver), cwd=root)
+    if not e2e:
+        run_cmd(["strip", "-x", str(exe_path)])
+    exe_path.chmod(0o755)
+
+    (contents / "PkgInfo").write_bytes(b"APPL????")
+    plist = macos_info_plist(config, version, e2e=e2e)
+    (contents / "Info.plist").write_bytes(plistlib.dumps(plist, fmt=plistlib.FMT_XML, sort_keys=True))
+
+    icon_src = (app_dir / config["icon"]).resolve()
+    icns_path = res_dir / "AppIcon.icns"
+    if icon_src.is_file():
+        make_icns(icon_src, icns_path)
+
+    staged_res = app_dir / "resources"
+    staged_cli = staged_res / resources_dir(platform) / "bin" / program_name(platform)
+    bundled_cli = bin_dir / program_name(platform)
+    shutil.copyfile(staged_cli, bundled_cli)
+    bundled_cli.chmod(0o755)
+
+    staged_licenses = staged_res / "licenses" / "markitai"
+    if staged_licenses.is_dir():
+        shutil.copytree(staged_licenses, res_dir / "licenses" / "markitai")
+
+    run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(bundle)])
+
+    if not e2e:
+        dmg_path = out / f"{SLUG}-{version}-{goarch}.dmg"
+        make_macos_dmg(bundle, dmg_path, app_name, icns_path if icns_path.is_file() else None)
+
+
 def build(platform, e2e=False, *, root=ROOT):
     if platform not in SHIPPED:
         raise SystemExit(f"This round builds {', '.join(sorted(SHIPPED))}, not {platform}")
@@ -520,13 +710,16 @@ def build(platform, e2e=False, *, root=ROOT):
         held = "nothing staged" if stamp is None else f"{stamp.get('platform')} {stamp.get('version')}"
         raise SystemExit(f"{APP_DIR}/resources holds {held}, not {platform} {version}; run: desktop_web_build.py "
                          f"stage --archive {archive_name(version, PLATFORMS[platform])}")
-    arguments, extra = mygo_build_command(platform, e2e, os.environ.get("GOFLAGS", ""))
     out = root / APP_DIR / ("build/e2e" if e2e else "build") / resources_dir(platform)
     if out.exists():
         shutil.rmtree(out)
-    if e2e:
-        e2e_project(root)
-    go(arguments, cwd=root / APP_DIR, environment=dict(os.environ, **extra))
+    if platform.startswith("darwin/"):
+        build_macos_native(platform, version, e2e, root, out)
+    else:
+        arguments, extra = mygo_build_command(platform, e2e, os.environ.get("GOFLAGS", ""))
+        if e2e:
+            e2e_project(root)
+        go(arguments, cwd=root / APP_DIR, environment=dict(os.environ, **extra))
     app, program, packages = layout(platform, version)
     if e2e:
         for name in packages:
@@ -545,7 +738,29 @@ def build(platform, e2e=False, *, root=ROOT):
     return out
 
 
+def vet_native(root=ROOT):
+    """Compile and run desktop/native/core unit tests (and macOS ObjC release+e2e compile check on macOS)."""
+    native = root / NATIVE_DIR
+    if not (native / "core/mw_test.c").is_file():
+        return
+    native_host = host_platform()
+    if not (native_host.startswith("darwin/") or native_host.startswith("linux/")):
+        return
+    cc = "clang" if native_host.startswith("darwin/") else (shutil.which("cc") or shutil.which("gcc") or "clang")
+    core_sources = [str(native / rel) for rel in NATIVE_CORE_SOURCES]
+    with tempfile.TemporaryDirectory() as work:
+        test_bin = Path(work) / "mw_test"
+        run_cmd([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                 f"-I{native / 'core'}", *core_sources, str(native / "core/mw_test.c"),
+                 "-lpthread", "-lm", "-o", str(test_bin)], cwd=root)
+        run_cmd([str(test_bin)], cwd=root)
+        if native_host.startswith("darwin/"):
+            run_cmd(macos_clang_command(root, native_host, Path(work) / "mw-release", e2e=False), cwd=root)
+            run_cmd(macos_clang_command(root, native_host, Path(work) / "mw-e2e", e2e=True), cwd=root)
+
+
 def vet(root=ROOT):
+    vet_native(root)
     app = root / APP_DIR
     gofmt = go_root() / "bin" / ("gofmt.exe" if os.name == "nt" else "gofmt")
     unformatted = subprocess.run([str(gofmt), "-l", "."], cwd=app, capture_output=True, text=True,

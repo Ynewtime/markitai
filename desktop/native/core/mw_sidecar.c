@@ -1,0 +1,807 @@
+#include "mw_core.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void signal_name_of(int sig, char *out, size_t cap) {
+    switch (sig) {
+        case SIGHUP:  snprintf(out, cap, "SIGHUP"); break;
+        case SIGINT:  snprintf(out, cap, "SIGINT"); break;
+        case SIGQUIT: snprintf(out, cap, "SIGQUIT"); break;
+        case SIGILL:  snprintf(out, cap, "SIGILL"); break;
+        case SIGTRAP: snprintf(out, cap, "SIGTRAP"); break;
+        case SIGABRT: snprintf(out, cap, "SIGABRT"); break;
+        case SIGBUS:  snprintf(out, cap, "SIGBUS"); break;
+        case SIGFPE:  snprintf(out, cap, "SIGFPE"); break;
+        case SIGKILL: snprintf(out, cap, "SIGKILL"); break;
+        case SIGUSR1: snprintf(out, cap, "SIGUSR1"); break;
+        case SIGSEGV: snprintf(out, cap, "SIGSEGV"); break;
+        case SIGUSR2: snprintf(out, cap, "SIGUSR2"); break;
+        case SIGPIPE: snprintf(out, cap, "SIGPIPE"); break;
+        case SIGALRM: snprintf(out, cap, "SIGALRM"); break;
+        case SIGTERM: snprintf(out, cap, "SIGTERM"); break;
+        default:      snprintf(out, cap, "signal %d", sig); break;
+    }
+}
+
+void mw_log_tail_format(const char *data, size_t len, bool cut, const char *token, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!data || len == 0) return;
+
+    const char *start = data;
+    size_t rem = len;
+    if (cut) {
+        const char *nl = (const char *)memchr(start, '\n', rem);
+        if (nl) {
+            rem -= (size_t)(nl + 1 - start);
+            start = nl + 1;
+        }
+    }
+    while (rem > 0 && isspace((unsigned char)*start)) {
+        start++;
+        rem--;
+    }
+    while (rem > 0 && isspace((unsigned char)start[rem - 1])) {
+        rem--;
+    }
+    if (rem == 0) return;
+
+    mw_buf_t b;
+    mw_buf_init(&b);
+    size_t tlen = (token && token[0]) ? strlen(token) : 0;
+    size_t i = 0;
+    while (i < rem) {
+        if (tlen > 0 && i + tlen <= rem && memcmp(start + i, token, tlen) == 0) {
+            mw_buf_append_str(&b, "[redacted]");
+            i += tlen;
+        } else {
+            mw_buf_append_char(&b, start[i]);
+            i++;
+        }
+    }
+    if (b.data) {
+        snprintf(out, cap, "%s", b.data);
+    }
+    mw_buf_free(&b);
+}
+
+#define EV_QUEUE_CAP 64
+#define MAX_PROCS 16
+
+typedef struct {
+    int pid;
+    int stdin_w;
+    volatile int cancel_ready;
+} proc_entry_t;
+
+struct mw_sidecar {
+    char program[1024];
+    char log_path[1024];
+    char env_cache_path[1024];
+    mw_memory_t *memory;
+    mw_texts_cb texts_fn;
+    void *texts_ctx;
+    mw_phase_cb show_fn;
+    void *show_ctx;
+    int ready_timeout_sec;
+
+    pthread_mutex_t mu;
+    pthread_cond_t ev_cond;
+    pthread_cond_t done_cond;
+
+    mw_event_t queue[EV_QUEUE_CAP];
+    size_t q_head;
+    size_t q_count;
+
+    mw_phase_t phase;
+    bool done;
+    bool started;
+    volatile int cancel_prepare;
+
+    /* Run thread only */
+    mw_env_t env;
+    char env_err[512];
+    bool rotated;
+    proc_entry_t procs[MAX_PROCS];
+    size_t proc_count;
+
+    pthread_t run_thread;
+};
+
+static void sidecar_post(mw_sidecar_t *sc, const mw_event_t *ev) {
+    pthread_mutex_lock(&sc->mu);
+    if (!sc->done && sc->q_count < EV_QUEUE_CAP) {
+        size_t idx = (sc->q_head + sc->q_count) % EV_QUEUE_CAP;
+        sc->queue[idx] = *ev;
+        sc->q_count++;
+        pthread_cond_signal(&sc->ev_cond);
+    }
+    pthread_mutex_unlock(&sc->mu);
+}
+
+static void sidecar_read_tail(mw_sidecar_t *sc, const char *token, off_t from, char *out, size_t cap) {
+    out[0] = '\0';
+    int fd = open(sc->log_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return;
+    }
+    off_t start = st.st_size > MW_TAIL_BYTES ? st.st_size - MW_TAIL_BYTES : 0;
+    if (start < from) start = from;
+    if (lseek(fd, start, SEEK_SET) < 0) {
+        close(fd);
+        return;
+    }
+    char buf[MW_TAIL_BYTES + 1];
+    ssize_t n = read(fd, buf, MW_TAIL_BYTES);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    mw_log_tail_format(buf, (size_t)n, start > from, token, out, cap);
+}
+
+typedef struct {
+    mw_sidecar_t *sc;
+    mw_child_t child;
+    off_t log_from;
+    int ready_r;
+    volatile int *cancel_flag;
+} await_ctx_t;
+
+static bool probe_ready(const mw_child_t *c) {
+    char auth[128];
+    snprintf(auth, sizeof(auth), "Bearer %s", c->token);
+    mw_buf_t body;
+    mw_buf_init(&body);
+    int rc = mw_http_get_json(c->port, "/api/capabilities", "Authorization", auth, 2000, &body);
+    bool ok = false;
+    if (rc == 0 && body.data) {
+        bool sup = false;
+        if (mw_json_get_bool(body.data, "supervised", &sup) && sup) {
+            ok = true;
+        }
+    }
+    mw_buf_free(&body);
+    return ok;
+}
+
+static void *await_ready_thread(void *arg) {
+    await_ctx_t *a = (await_ctx_t *)arg;
+    int64_t deadline = now_ms() + (int64_t)a->sc->ready_timeout_sec * 1000;
+    int delay_ms = 2;
+
+    if (!*a->cancel_flag && probe_ready(&a->child)) {
+        mw_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = MW_EV_READY;
+        ev.pid = a->child.pid;
+        sidecar_post(a->sc, &ev);
+        if (a->ready_r >= 0) close(a->ready_r);
+        free(a);
+        return NULL;
+    }
+
+    while (!*a->cancel_flag) {
+        int64_t now = now_ms();
+        if (now >= deadline) {
+            mw_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = MW_EV_NOT_READY;
+            ev.pid = a->child.pid;
+            sidecar_read_tail(a->sc, a->child.token, a->log_from, ev.tail, sizeof(ev.tail));
+            sidecar_post(a->sc, &ev);
+            break;
+        }
+        int wait_ms = delay_ms;
+        if (deadline - now < wait_ms) wait_ms = (int)(deadline - now);
+        if (wait_ms < 1) wait_ms = 1;
+
+        if (a->ready_r >= 0) {
+            struct pollfd pfd = { .fd = a->ready_r, .events = POLLIN, .revents = 0 };
+            int pr = poll(&pfd, 1, wait_ms);
+            if (pr > 0) {
+                char tmp[64];
+                ssize_t r = read(a->ready_r, tmp, sizeof(tmp));
+                if (r > 0) {
+                    close(a->ready_r);
+                    a->ready_r = -1;
+                    delay_ms = 2;
+                } else if (r == 0) {
+                    close(a->ready_r);
+                    a->ready_r = -1;
+                }
+            }
+        } else {
+            usleep((useconds_t)wait_ms * 1000);
+        }
+
+        if (*a->cancel_flag) break;
+        if (probe_ready(&a->child)) {
+            mw_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = MW_EV_READY;
+            ev.pid = a->child.pid;
+            sidecar_post(a->sc, &ev);
+            break;
+        }
+        delay_ms *= 2;
+        if (delay_ms > 100) delay_ms = 100;
+    }
+
+    if (a->ready_r >= 0) close(a->ready_r);
+    free(a);
+    return NULL;
+}
+
+typedef struct {
+    mw_sidecar_t *sc;
+    mw_child_t child;
+    off_t log_from;
+    volatile int *cancel_ready;
+} wait_ctx_t;
+
+static void *wait_child_thread(void *arg) {
+    wait_ctx_t *w = (wait_ctx_t *)arg;
+    int status = 0;
+    while (waitpid(w->child.pid, &status, 0) < 0 && errno == EINTR) {}
+    *w->cancel_ready = 1;
+
+    mw_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = MW_EV_EXITED;
+    ev.pid = w->child.pid;
+    ev.cause.kind = MW_CAUSE_EXITED;
+    if (WIFSIGNALED(status)) {
+        ev.cause.exit_code = -1;
+        signal_name_of(WTERMSIG(status), ev.cause.signal_name, sizeof(ev.cause.signal_name));
+    } else if (WIFEXITED(status)) {
+        ev.cause.exit_code = WEXITSTATUS(status);
+    } else {
+        ev.cause.exit_code = -1;
+    }
+    sidecar_read_tail(w->sc, w->child.token, w->log_from, ev.tail, sizeof(ev.tail));
+    sidecar_post(w->sc, &ev);
+    free(w);
+    return NULL;
+}
+
+typedef struct {
+    int pid;
+} kill_timer_ctx_t;
+
+static void *kill_grace_thread(void *arg) {
+    kill_timer_ctx_t *k = (kill_timer_ctx_t *)arg;
+    struct timespec ts = { .tv_sec = MW_KILL_GRACE_MS / 1000, .tv_nsec = (MW_KILL_GRACE_MS % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+    if (k->pid > 0) {
+        (void)kill(k->pid, SIGKILL);
+    }
+    free(k);
+    return NULL;
+}
+
+static void *prepare_thread(void *arg) {
+    mw_sidecar_t *sc = (mw_sidecar_t *)arg;
+    mw_env_t env;
+    char err[512];
+    err[0] = '\0';
+    (void)mw_resolve_cached_login_env(sc->env_cache_path, &sc->cancel_prepare, &env, err, sizeof(err));
+    sc->env = env;
+    snprintf(sc->env_err, sizeof(sc->env_err), "%s", err);
+
+    mw_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = MW_EV_PREPARED;
+    sidecar_post(sc, &ev);
+    return NULL;
+}
+
+static int open_serve_log(mw_sidecar_t *sc) {
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s", sc->log_path);
+    char *slash = strrchr(dir, '/');
+    if (slash) {
+        *slash = '\0';
+        if (mw_mkdir_p(dir, 0700) != 0) return -1;
+    }
+    if (!sc->rotated) {
+        sc->rotated = true;
+        char prev[1048];
+        size_t len = strlen(sc->log_path);
+        if (len > 4 && strcmp(sc->log_path + len - 4, ".log") == 0) {
+            snprintf(prev, sizeof(prev), "%.*s.previous.log", (int)(len - 4), sc->log_path);
+        } else {
+            snprintf(prev, sizeof(prev), "%s.previous.log", sc->log_path);
+        }
+        (void)rename(sc->log_path, prev);
+    }
+    return open(sc->log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+}
+
+static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
+    memset(out_ev, 0, sizeof(*out_ev));
+    struct stat st;
+    if (stat(sc->program, &st) != 0) {
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_NO_PROGRAM;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "%s", sc->program);
+        return true;
+    }
+
+    const char *user_home = mw_env_get(&sc->env, "HOME");
+    char home_buf[1024];
+    if (!user_home || !user_home[0]) {
+        mw_user_home(home_buf, sizeof(home_buf));
+        user_home = home_buf;
+    }
+    char mk_home[1024];
+    mw_markitai_home(&sc->env, user_home, mk_home, sizeof(mk_home));
+    if (mw_mkdir_p(mk_home, 0700) != 0) {
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "mkdir %s: %s", mk_home, strerror(errno));
+        return true;
+    }
+
+    uint16_t port = mw_pick_port(mw_memory_get(sc->memory).port);
+    if (port == 0) {
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "no free loopback port");
+        return true;
+    }
+
+    int log_fd = open_serve_log(sc);
+    if (log_fd < 0) {
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "open log: %s", strerror(errno));
+        return true;
+    }
+    struct stat lst;
+    off_t log_from = (fstat(log_fd, &lst) == 0) ? lst.st_size : 0;
+
+    const mw_texts_t *texts = sc->texts_fn ? sc->texts_fn(sc->texts_ctx) : mw_texts_for(MW_LANG_EN);
+    if (sc->env_err[0] != '\0') {
+        char note[1024];
+        mw_fmt_login_env_failed(texts, sc->env_err, note, sizeof(note));
+        (void)write(log_fd, note, strlen(note));
+        (void)write(log_fd, "\n", 1);
+    }
+
+    char token[MW_TOKEN_HEX_LEN + 1];
+    mw_new_token(token);
+
+    mw_env_t cenv;
+    mw_build_child_env(&sc->env, token, texts->lang_code, mk_home, &cenv);
+
+    /* Add MARKITAI_READY_FD=3 */
+    char **envp = (char **)malloc((cenv.count + 2) * sizeof(char *));
+    if (!envp) {
+        close(log_fd);
+        mw_env_free(&cenv);
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "out of memory");
+        return true;
+    }
+    for (size_t i = 0; i < cenv.count; i++) envp[i] = cenv.items[i];
+    envp[cenv.count] = (char *)"MARKITAI_READY_FD=3";
+    envp[cenv.count + 1] = NULL;
+
+    int stdin_pipe[2], ready_pipe[2];
+    if (pipe(stdin_pipe) != 0) {
+        free(envp);
+        close(log_fd);
+        mw_env_free(&cenv);
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "pipe: %s", strerror(errno));
+        return true;
+    }
+    if (pipe(ready_pipe) != 0) {
+        close(stdin_pipe[0]); close(stdin_pipe[1]);
+        free(envp);
+        close(log_fd);
+        mw_env_free(&cenv);
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "pipe: %s", strerror(errno));
+        return true;
+    }
+    fcntl(stdin_pipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC);
+
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(stdin_pipe[0]); close(stdin_pipe[1]);
+        close(ready_pipe[0]); close(ready_pipe[1]);
+        free(envp);
+        close(log_fd);
+        mw_env_free(&cenv);
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "fork: %s", strerror(errno));
+        return true;
+    }
+
+    if (pid == 0) {
+        setpgid(0, 0);
+        if (chdir(mk_home) != 0) _exit(126);
+        /* Avoid clobbering fd 3 if stdin/log/ready happen to sit on 0..3. */
+        int r_in = dup(stdin_pipe[0]);
+        int r_log = dup(log_fd);
+        int r_rdy = dup(ready_pipe[1]);
+        if (r_in < 0 || r_log < 0 || r_rdy < 0) _exit(126);
+        while (r_in <= 3) r_in = dup(r_in);
+        while (r_log <= 3) r_log = dup(r_log);
+        while (r_rdy <= 3) r_rdy = dup(r_rdy);
+        dup2(r_in, STDIN_FILENO);
+        dup2(r_log, STDOUT_FILENO);
+        dup2(r_log, STDERR_FILENO);
+        dup2(r_rdy, 3);
+        fcntl(STDIN_FILENO, F_SETFD, 0);
+        fcntl(STDOUT_FILENO, F_SETFD, 0);
+        fcntl(STDERR_FILENO, F_SETFD, 0);
+        fcntl(3, F_SETFD, 0);
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
+        for (int fd = 4; fd < (int)maxfd; fd++) close(fd);
+        char *argv[] = {
+            sc->program,
+            (char *)"serve",
+            (char *)"--supervised",
+            (char *)"--host",
+            (char *)"127.0.0.1",
+            (char *)"--port",
+            port_str,
+            NULL
+        };
+        execve(sc->program, argv, envp);
+        _exit(127);
+    }
+
+    close(stdin_pipe[0]);
+    close(ready_pipe[1]);
+    close(log_fd);
+    free(envp);
+    mw_env_free(&cenv);
+
+    mw_child_t child;
+    memset(&child, 0, sizeof(child));
+    child.pid = (int)pid;
+    child.port = port;
+    snprintf(child.token, sizeof(child.token), "%s", token);
+    snprintf(child.home, sizeof(child.home), "%s", mk_home);
+
+    volatile int *cancel_ready = (volatile int *)calloc(1, sizeof(int));
+    if (sc->proc_count < MAX_PROCS) {
+        sc->procs[sc->proc_count].pid = child.pid;
+        sc->procs[sc->proc_count].stdin_w = stdin_pipe[1];
+        sc->procs[sc->proc_count].cancel_ready = 0;
+        sc->proc_count++;
+    } else {
+        close(stdin_pipe[1]);
+    }
+
+    /* Spawn awaitReady and wait threads (detached). */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+    await_ctx_t *actx = (await_ctx_t *)malloc(sizeof(*actx));
+    actx->sc = sc;
+    actx->child = child;
+    actx->log_from = log_from;
+    actx->ready_r = ready_pipe[0];
+    actx->cancel_flag = cancel_ready;
+    pthread_t th_ready;
+    if (pthread_create(&th_ready, &attr, await_ready_thread, actx) != 0) {
+        close(ready_pipe[0]);
+        free(actx);
+    }
+
+    wait_ctx_t *wctx = (wait_ctx_t *)malloc(sizeof(*wctx));
+    wctx->sc = sc;
+    wctx->child = child;
+    wctx->log_from = log_from;
+    wctx->cancel_ready = cancel_ready;
+    pthread_t th_wait;
+    if (pthread_create(&th_wait, &attr, wait_child_thread, wctx) != 0) {
+        free(wctx);
+    }
+    pthread_attr_destroy(&attr);
+
+    out_ev->kind = MW_EV_SPAWNED;
+    out_ev->child = child;
+    return true;
+}
+
+static void sidecar_stop_pid(mw_sidecar_t *sc, int pid, mw_stop_mode_t mode) {
+    for (size_t i = 0; i < sc->proc_count; i++) {
+        if (sc->procs[i].pid == pid) {
+            int fd = sc->procs[i].stdin_w;
+            if (fd >= 0) {
+                const char *line = (mode == MW_STOP_WHEN_DONE) ? "drain\n" : "now\n";
+                (void)write(fd, line, strlen(line));
+            }
+            if (mode == MW_STOP_NOW) {
+                kill_timer_ctx_t *k = (kill_timer_ctx_t *)malloc(sizeof(*k));
+                if (k) {
+                    k->pid = pid;
+                    pthread_attr_t attr;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                    pthread_t th;
+                    if (pthread_create(&th, &attr, kill_grace_thread, k) != 0) {
+                        free(k);
+                    }
+                    pthread_attr_destroy(&attr);
+                }
+            }
+            return;
+        }
+    }
+}
+
+static void sidecar_remove_pid(mw_sidecar_t *sc, int pid) {
+    for (size_t i = 0; i < sc->proc_count; i++) {
+        if (sc->procs[i].pid == pid) {
+            if (sc->procs[i].stdin_w >= 0) {
+                close(sc->procs[i].stdin_w);
+            }
+            sc->procs[i] = sc->procs[sc->proc_count - 1];
+            sc->proc_count--;
+            return;
+        }
+    }
+}
+
+static void sidecar_apply(mw_sidecar_t *sc, const mw_phase_t *next_p, const mw_effect_t *eff,
+                          mw_event_t *follow_ev, bool *has_follow) {
+    *has_follow = false;
+    bool changed = false;
+    pthread_mutex_lock(&sc->mu);
+    if (!mw_phase_equal(&sc->phase, next_p)) {
+        sc->phase = *next_p;
+        changed = true;
+    }
+    pthread_mutex_unlock(&sc->mu);
+
+    if (changed && sc->show_fn) {
+        sc->show_fn(next_p, sc->show_ctx);
+    }
+
+    switch (eff->kind) {
+        case MW_EFF_PREPARE: {
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_t th;
+            (void)pthread_create(&th, &attr, prepare_thread, sc);
+            pthread_attr_destroy(&attr);
+            break;
+        }
+        case MW_EFF_SPAWN:
+            *has_follow = sidecar_spawn(sc, follow_ev);
+            break;
+        case MW_EFF_STOP:
+            sidecar_stop_pid(sc, eff->pid, eff->mode);
+            break;
+        case MW_EFF_REMEMBER:
+            mw_memory_set_port(sc->memory, eff->port);
+            (void)mw_memory_save(sc->memory);
+            break;
+        case MW_EFF_NONE:
+        default:
+            break;
+    }
+}
+
+static void *sidecar_run_thread(void *arg) {
+    mw_sidecar_t *sc = (mw_sidecar_t *)arg;
+
+    mw_phase_t p;
+    mw_effect_t eff;
+    mw_phase_start(&p, &eff);
+    if (sc->show_fn) {
+        sc->show_fn(&p, sc->show_ctx);
+    }
+    mw_event_t follow;
+    bool has_follow = false;
+    sidecar_apply(sc, &p, &eff, &follow, &has_follow);
+
+    for (;;) {
+        mw_event_t ev;
+        if (has_follow) {
+            ev = follow;
+            has_follow = false;
+        } else {
+            pthread_mutex_lock(&sc->mu);
+            if (sc->phase.kind == MW_PHASE_STOPPED) {
+                sc->cancel_prepare = 1;
+                sc->done = true;
+                pthread_cond_broadcast(&sc->done_cond);
+                pthread_mutex_unlock(&sc->mu);
+                return NULL;
+            }
+            while (sc->q_count == 0) {
+                pthread_cond_wait(&sc->ev_cond, &sc->mu);
+            }
+            ev = sc->queue[sc->q_head];
+            sc->q_head = (sc->q_head + 1) % EV_QUEUE_CAP;
+            sc->q_count--;
+            pthread_mutex_unlock(&sc->mu);
+        }
+
+        if (ev.kind == MW_EV_EXITED) {
+            sidecar_remove_pid(sc, ev.pid);
+        }
+
+        pthread_mutex_lock(&sc->mu);
+        mw_phase_t cur = sc->phase;
+        pthread_mutex_unlock(&sc->mu);
+
+        mw_phase_t np;
+        mw_effect_t neff;
+        mw_phase_next(&cur, &ev, &np, &neff);
+        sidecar_apply(sc, &np, &neff, &follow, &has_follow);
+    }
+}
+
+mw_sidecar_t *mw_sidecar_new(const mw_sidecar_cfg_t *cfg) {
+    mw_sidecar_t *sc = (mw_sidecar_t *)calloc(1, sizeof(*sc));
+    if (!sc) return NULL;
+    snprintf(sc->program, sizeof(sc->program), "%s", cfg->program ? cfg->program : "");
+    snprintf(sc->log_path, sizeof(sc->log_path), "%s", cfg->log_path ? cfg->log_path : "");
+    snprintf(sc->env_cache_path, sizeof(sc->env_cache_path), "%s", cfg->env_cache_path ? cfg->env_cache_path : "");
+    sc->memory = cfg->memory;
+    sc->texts_fn = cfg->texts_fn;
+    sc->texts_ctx = cfg->texts_ctx;
+    sc->show_fn = cfg->show_fn;
+    sc->show_ctx = cfg->show_ctx;
+    sc->ready_timeout_sec = cfg->ready_timeout_sec > 0 ? cfg->ready_timeout_sec : MW_READY_TIMEOUT_SEC;
+    sc->phase.kind = MW_PHASE_PREPARING;
+
+    pthread_mutex_init(&sc->mu, NULL);
+    pthread_cond_init(&sc->ev_cond, NULL);
+    pthread_cond_init(&sc->done_cond, NULL);
+    return sc;
+}
+
+void mw_sidecar_start(mw_sidecar_t *sc) {
+    if (!sc || sc->started) return;
+    sc->started = true;
+    (void)pthread_create(&sc->run_thread, NULL, sidecar_run_thread, sc);
+}
+
+void mw_sidecar_retry(mw_sidecar_t *sc) {
+    if (!sc) return;
+    mw_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = MW_EV_RETRY;
+    sidecar_post(sc, &ev);
+}
+
+void mw_sidecar_stop(mw_sidecar_t *sc, mw_stop_mode_t mode) {
+    if (!sc) return;
+    mw_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = MW_EV_STOP;
+    ev.mode = mode;
+    sidecar_post(sc, &ev);
+}
+
+mw_phase_t mw_sidecar_phase(mw_sidecar_t *sc) {
+    mw_phase_t p;
+    memset(&p, 0, sizeof(p));
+    if (!sc) return p;
+    pthread_mutex_lock(&sc->mu);
+    p = sc->phase;
+    pthread_mutex_unlock(&sc->mu);
+    return p;
+}
+
+bool mw_sidecar_wait_done(mw_sidecar_t *sc, int timeout_ms) {
+    if (!sc) return true;
+    pthread_mutex_lock(&sc->mu);
+    if (sc->done) {
+        pthread_mutex_unlock(&sc->mu);
+        return true;
+    }
+    if (timeout_ms < 0) {
+        while (!sc->done) {
+            pthread_cond_wait(&sc->done_cond, &sc->mu);
+        }
+        pthread_mutex_unlock(&sc->mu);
+        return true;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    while (!sc->done) {
+        int rc = pthread_cond_timedwait(&sc->done_cond, &sc->mu, &ts);
+        if (rc == ETIMEDOUT) break;
+    }
+    bool done = sc->done;
+    pthread_mutex_unlock(&sc->mu);
+    return done;
+}
+
+int mw_sidecar_unfinished(mw_sidecar_t *sc, int *out_n) {
+    if (out_n) *out_n = 0;
+    mw_phase_t p = mw_sidecar_phase(sc);
+    if (p.kind != MW_PHASE_READY) {
+        return 0;
+    }
+    char ctl_path[1100];
+    snprintf(ctl_path, sizeof(ctl_path), "%s/serve/control", p.child.home);
+    FILE *f = fopen(ctl_path, "rb");
+    if (!f) return -1;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+
+    int fmt = 0, pid = 0;
+    char secret[256];
+    if (!mw_json_get_int(buf, "format", &fmt) || fmt != 1 ||
+        !mw_json_get_int(buf, "pid", &pid) || pid != p.child.pid ||
+        !mw_json_get_string(buf, "secret", secret, sizeof(secret))) {
+        return -1;
+    }
+
+    mw_buf_t resp;
+    mw_buf_init(&resp);
+    int rc = mw_http_get_json(p.child.port, "/api/update/control", "X-Markitai-Control", secret, 1000, &resp);
+    int waiting = 0;
+    bool ok = (rc == 0 && resp.data && mw_json_get_int(resp.data, "waiting_jobs", &waiting));
+    mw_buf_free(&resp);
+    if (!ok) return -1;
+    if (out_n) *out_n = waiting;
+    return 0;
+}
+
+void mw_sidecar_destroy(mw_sidecar_t *sc) {
+    if (!sc) return;
+    if (sc->started) {
+        mw_sidecar_stop(sc, MW_STOP_NOW);
+        mw_sidecar_wait_done(sc, MW_KILL_GRACE_MS + 1000);
+        pthread_join(sc->run_thread, NULL);
+    }
+    for (size_t i = 0; i < sc->proc_count; i++) {
+        if (sc->procs[i].stdin_w >= 0) close(sc->procs[i].stdin_w);
+    }
+    mw_env_free(&sc->env);
+    pthread_mutex_destroy(&sc->mu);
+    pthread_cond_destroy(&sc->ev_cond);
+    pthread_cond_destroy(&sc->done_cond);
+    free(sc);
+}

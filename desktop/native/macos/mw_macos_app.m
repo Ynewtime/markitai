@@ -1,0 +1,1173 @@
+#import "mw_macos.h"
+#import <CoreFoundation/CoreFoundation.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ---- Custom WKWebView with filtered, localized context menu ---- */
+@interface MWWebView : WKWebView
+@property (nonatomic, weak) MWAppController *controller;
+@end
+
+@implementation MWWebView
+
+static NSString *mwContextLabelForItem(NSMenuItem *item, const mw_texts_t *t, BOOL *isEditItem, BOOL *isCopyItem) {
+    *isEditItem = NO;
+    *isCopyItem = NO;
+    NSString *ident = item.identifier ?: @"";
+    SEL act = item.action;
+
+    if ([ident isEqualToString:@"WKMenuItemIdentifierCopy"] || act == @selector(copy:)) {
+        *isEditItem = YES;
+        *isCopyItem = YES;
+        return [NSString stringWithUTF8String:t->ctx_copy];
+    }
+    if (act == @selector(undo:)) {
+        *isEditItem = YES;
+        return [NSString stringWithUTF8String:t->ctx_undo];
+    }
+    if (act == @selector(redo:)) {
+        *isEditItem = YES;
+        return [NSString stringWithUTF8String:t->ctx_redo];
+    }
+    if (act == @selector(cut:)) {
+        *isEditItem = YES;
+        return [NSString stringWithUTF8String:t->ctx_cut];
+    }
+    if ([ident isEqualToString:@"WKMenuItemIdentifierPaste"] || act == @selector(paste:)) {
+        *isEditItem = YES;
+        return [NSString stringWithUTF8String:t->ctx_paste];
+    }
+    if (act == @selector(pasteAsPlainText:)) {
+        *isEditItem = YES;
+        return [NSString stringWithUTF8String:t->ctx_paste_match];
+    }
+    if (act == @selector(delete:)) {
+        *isEditItem = YES;
+        return [NSString stringWithUTF8String:t->ctx_delete];
+    }
+    if (act == @selector(selectAll:)) {
+        *isEditItem = YES;
+        return [NSString stringWithUTF8String:t->ctx_select_all];
+    }
+    if ([ident isEqualToString:@"WKMenuItemIdentifierSpellingGuess"]) {
+        *isEditItem = YES;
+        return nil; /* keep WebKit's spelling guess title */
+    }
+    if (act == @selector(orderFrontCharacterPalette:)) {
+        *isEditItem = YES;
+        return [NSString stringWithUTF8String:t->ctx_emoji];
+    }
+    return nil;
+}
+
+- (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {
+    [super willOpenMenu:menu withEvent:event];
+    MWAppController *ctrl = self.controller;
+    if (!ctrl || !menu) return;
+
+    /* Detect whether menu is for an editable field (has paste/cut/undo/delete/spelling). */
+    BOOL editable = NO;
+    for (NSMenuItem *item in menu.itemArray) {
+        SEL act = item.action;
+        NSString *ident = item.identifier ?: @"";
+        if (act == @selector(paste:) || act == @selector(cut:) || act == @selector(undo:) ||
+            act == @selector(delete:) || [ident isEqualToString:@"WKMenuItemIdentifierPaste"] ||
+            [ident isEqualToString:@"WKMenuItemIdentifierSpellingGuess"]) {
+            editable = YES;
+            break;
+        }
+    }
+
+    const mw_texts_t *t = [ctrl currentTexts];
+    BOOL anyVisible = NO;
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.isSeparatorItem) continue;
+        BOOL isEdit = NO, isCopy = NO;
+        NSString *label = mwContextLabelForItem(item, t, &isEdit, &isCopy);
+        BOOL keep = editable ? isEdit : isCopy;
+        if (keep) {
+            anyVisible = YES;
+            if (label.length > 0) {
+                item.title = label;
+            }
+            item.hidden = NO;
+        } else {
+            item.hidden = YES;
+        }
+    }
+    if (!anyVisible) {
+        [menu removeAllItems];
+    }
+}
+
+@end
+
+/* ---- Sight & Print context ---- */
+typedef struct {
+    int paint;
+    char token[MW_TOKEN_HEX_LEN + 1];
+} mw_sight_t;
+
+static bool sight_equal(const mw_sight_t *a, const mw_sight_t *b) {
+    return a->paint == b->paint && strcmp(a->token, b->token) == 0;
+}
+
+typedef struct {
+    char temp_path[1024];
+    char title[512];
+    BOOL had_bg_pref;
+    BOOL prev_bg_pref;
+} mw_print_ctx_t;
+
+/* ---- MWAppController ---- */
+@interface MWAppController () {
+    mw_macos_config_t _cfg;
+    mw_instance_t *_inst;
+    mw_memory_t _memory;
+    mw_sidecar_t *_sidecar;
+
+    char _openPrint[128];
+    mw_lang_t _pageLang;
+    _Atomic int _choseLang;
+    _Atomic int _activeLang;
+    mw_theme_t _theme;
+    mw_reports_t _reports;
+
+    BOOL _leaving;
+    _Atomic bool _asking;
+    BOOL _hasPainted;
+    int _paints;
+    mw_sight_t _latest;
+    BOOL _settled;
+
+    BOOL _graceScheduled;
+    mw_phase_t _gracePhase;
+    BOOL _hasGracePhase;
+
+    dispatch_source_t _sigTerm;
+    dispatch_source_t _sigInt;
+#ifdef MARKITAI_E2E
+    MWAutomationServer *_automation;
+#endif
+}
+
+@property (nonatomic, strong, readwrite) NSWindow *window;
+@property (nonatomic, strong, readwrite) WKWebView *webView;
+@property (nonatomic, assign, readwrite) BOOL isReadyForAutomation;
+@property (nonatomic, strong) NSMutableSet<WKDownload *> *activeDownloads;
+@property (nonatomic, strong) NSPrintOperation *activePrintOp;
+
+- (void)showPhase:(mw_phase_t)phase;
+- (int)unfinishedCount:(int *)outN;
+
+@end
+
+static const mw_texts_t *cb_sidecar_texts(void *ctx) {
+    MWAppController *self = (__bridge MWAppController *)ctx;
+    return [self currentTexts];
+}
+
+static void cb_sidecar_show(const mw_phase_t *phase, void *ctx) {
+    MWAppController *self = (__bridge MWAppController *)ctx;
+    mw_phase_t copy = *phase;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self showPhase:copy];
+    });
+}
+
+static void cb_instance_cmd(mw_inst_cmd_t cmd, void *ctx) {
+    MWAppController *self = (__bridge MWAppController *)ctx;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self handleSecondInstanceCommand:cmd];
+    });
+}
+
+static int cb_unfinished(void *ctx, int *out_n) {
+    MWAppController *self = (__bridge MWAppController *)ctx;
+    return [self unfinishedCount:out_n];
+}
+
+static mw_lang_t detect_first_preferred_lang(void) {
+    CFArrayRef langs = CFLocaleCopyPreferredLanguages();
+    mw_lang_t result = MW_LANG_EN;
+    if (langs) {
+        if (CFArrayGetCount(langs) > 0) {
+            CFStringRef first = (CFStringRef)CFArrayGetValueAtIndex(langs, 0);
+            if (first && CFGetTypeID(first) == CFStringGetTypeID()) {
+                char buf[64];
+                if (CFStringGetCString(first, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                    result = mw_workbench_lang(buf);
+                }
+            }
+        }
+        CFRelease(langs);
+    }
+    return result;
+}
+
+static void persist_apple_language(const char *locale_tag) {
+    if (!locale_tag || !locale_tag[0]) return;
+    NSString *tag = [NSString stringWithUTF8String:locale_tag];
+    NSArray<NSString *> *arr = @[ tag ];
+    CFPreferencesSetValue(CFSTR("AppleLanguages"), (__bridge CFPropertyListRef)arr,
+                          kCFPreferencesCurrentApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPreferencesSynchronize(kCFPreferencesCurrentApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+}
+
+@implementation MWAppController
+
+- (instancetype)initWithConfig:(const mw_macos_config_t *)cfg instance:(mw_instance_t *)inst {
+    self = [super init];
+    if (!self) return nil;
+    _cfg = *cfg;
+    _inst = inst;
+    _activeDownloads = [NSMutableSet set];
+
+    char tok[MW_TOKEN_HEX_LEN + 1];
+    mw_new_token(tok);
+    snprintf(_openPrint, sizeof(_openPrint), "%s%s", MW_OPEN_PRINT_PREFIX, tok);
+
+    _pageLang = detect_first_preferred_lang();
+    atomic_store(&_choseLang, 0);
+    atomic_store(&_activeLang, (int)_pageLang);
+    mw_reports_init(&_reports);
+
+    char mem_path[1100];
+    snprintf(mem_path, sizeof(mem_path), "%s/web.json", _cfg.user_data_dir);
+    mw_memory_open(&_memory, mem_path);
+    _theme = mw_memory_get(&_memory).theme;
+
+    return self;
+}
+
+- (int)unfinishedCount:(int *)outN {
+    return mw_sidecar_unfinished(_sidecar, outN);
+}
+
+- (const mw_texts_t *)currentTexts {
+    int lang = atomic_load(&_choseLang) ? atomic_load(&_activeLang) : (int)_pageLang;
+    return mw_texts_for((mw_lang_t)lang);
+}
+
+- (NSColor *)defaultBackgroundColor {
+    return [NSColor colorWithName:@"MarkitaiWebBg" dynamicProvider:^NSColor *(NSAppearance *appearance) {
+        NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[
+            NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+        ]];
+        if ([match isEqualToString:NSAppearanceNameDarkAqua]) {
+            return [NSColor colorWithSRGBRed:0x09 / 255.0 green:0x09 / 255.0 blue:0x0b / 255.0 alpha:1.0];
+        }
+        return [NSColor colorWithSRGBRed:0xfa / 255.0 green:0xfa / 255.0 blue:0xfa / 255.0 alpha:1.0];
+    }];
+}
+
+- (void)applyTheme:(mw_theme_t)theme {
+    _theme = theme;
+    switch (theme) {
+        case MW_THEME_LIGHT:
+            NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+            break;
+        case MW_THEME_DARK:
+            NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+            break;
+        case MW_THEME_SYSTEM:
+        default:
+            NSApp.appearance = nil;
+            break;
+    }
+    if (self.window) {
+        self.window.backgroundColor = [self defaultBackgroundColor];
+    }
+}
+
+- (void)buildMainMenu {
+    const mw_texts_t *t = [self currentTexts];
+    NSString *appName = [NSString stringWithUTF8String:_cfg.app_name];
+
+    NSMenu *bar = [[NSMenu alloc] init];
+
+    /* App menu */
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    [bar addItem:appItem];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:appName];
+    appItem.submenu = appMenu;
+
+    char buf[256];
+    snprintf(buf, sizeof(buf), t->menu_about_fmt, _cfg.app_name);
+    [appMenu addItemWithTitle:[NSString stringWithUTF8String:buf]
+                       action:@selector(orderFrontStandardAboutPanel:)
+                keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *servicesItem = [appMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_services]
+                                                  action:nil
+                                           keyEquivalent:@""];
+    NSMenu *servicesMenu = [[NSMenu alloc] initWithTitle:servicesItem.title];
+    servicesItem.submenu = servicesMenu;
+    NSApp.servicesMenu = servicesMenu;
+    [appMenu addItem:[NSMenuItem separatorItem]];
+
+    snprintf(buf, sizeof(buf), t->menu_hide_fmt, _cfg.app_name);
+    [appMenu addItemWithTitle:[NSString stringWithUTF8String:buf]
+                       action:@selector(hide:)
+                keyEquivalent:@"h"];
+    NSMenuItem *hideOthers = [appMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_hide_others]
+                                                action:@selector(hideOtherApplications:)
+                                         keyEquivalent:@"h"];
+    hideOthers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [appMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_show_all]
+                       action:@selector(unhideAllApplications:)
+                keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+
+    snprintf(buf, sizeof(buf), t->menu_quit_fmt, _cfg.app_name);
+    [appMenu addItemWithTitle:[NSString stringWithUTF8String:buf]
+                       action:@selector(terminate:)
+                keyEquivalent:@"q"];
+
+    /* Edit menu */
+    NSMenuItem *editItem = [[NSMenuItem alloc] init];
+    [bar addItem:editItem];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:[NSString stringWithUTF8String:t->menu_edit]];
+    editItem.submenu = editMenu;
+    [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->ctx_undo] action:@selector(undo:) keyEquivalent:@"z"];
+    NSMenuItem *redoItem = [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->ctx_redo] action:@selector(redo:) keyEquivalent:@"Z"];
+    redoItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->ctx_cut] action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->ctx_copy] action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->ctx_paste] action:@selector(paste:) keyEquivalent:@"v"];
+    NSMenuItem *pasteMatch = [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->ctx_paste_match]
+                                                 action:@selector(pasteAsPlainText:)
+                                          keyEquivalent:@"V"];
+    pasteMatch.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagShift;
+    [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->ctx_delete] action:@selector(delete:) keyEquivalent:@""];
+    [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->ctx_select_all] action:@selector(selectAll:) keyEquivalent:@"a"];
+
+    /* View menu */
+    NSMenuItem *viewItem = [[NSMenuItem alloc] init];
+    [bar addItem:viewItem];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:[NSString stringWithUTF8String:t->menu_view]];
+    viewItem.submenu = viewMenu;
+    NSMenuItem *actualSize = [viewMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_actual_size]
+                                                 action:@selector(menuZoomReset:)
+                                          keyEquivalent:@"0"];
+    actualSize.target = self;
+    NSMenuItem *zoomIn = [viewMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_zoom_in]
+                                             action:@selector(menuZoomIn:)
+                                      keyEquivalent:@"+"];
+    zoomIn.target = self;
+    NSMenuItem *zoomOut = [viewMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_zoom_out]
+                                              action:@selector(menuZoomOut:)
+                                       keyEquivalent:@"-"];
+    zoomOut.target = self;
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *fullScreen = [viewMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_fullscreen]
+                                                 action:@selector(toggleFullScreen:)
+                                          keyEquivalent:@"f"];
+    fullScreen.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
+
+    /* Window menu */
+    NSMenuItem *winItem = [[NSMenuItem alloc] init];
+    [bar addItem:winItem];
+    NSMenu *winMenu = [[NSMenu alloc] initWithTitle:[NSString stringWithUTF8String:t->menu_window]];
+    winItem.submenu = winMenu;
+    [winMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_minimize] action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [winMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_zoom] action:@selector(performZoom:) keyEquivalent:@""];
+    [winMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_close_window] action:@selector(performClose:) keyEquivalent:@"w"];
+    [winMenu addItem:[NSMenuItem separatorItem]];
+    [winMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_bring_all] action:@selector(arrangeInFront:) keyEquivalent:@""];
+    NSApp.windowsMenu = winMenu;
+
+    NSApp.mainMenu = bar;
+}
+
+- (void)menuZoomReset:(id)sender {
+    (void)sender;
+    if (self.webView) self.webView.pageZoom = 1.0;
+}
+
+- (void)menuZoomIn:(id)sender {
+    (void)sender;
+    if (self.webView) self.webView.pageZoom = mw_next_zoom(self.webView.pageZoom, true);
+}
+
+- (void)menuZoomOut:(id)sender {
+    (void)sender;
+    if (self.webView) self.webView.pageZoom = mw_next_zoom(self.webView.pageZoom, false);
+}
+
+- (void)setupSignals {
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+
+    __weak typeof(self) weakSelf = self;
+    _sigTerm = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(_sigTerm, ^{
+        MWAppController *s = weakSelf;
+        if (s) [NSApp terminate:nil];
+    });
+    dispatch_resume(_sigTerm);
+
+    _sigInt = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(_sigInt, ^{
+        MWAppController *s = weakSelf;
+        if (s) [NSApp terminate:nil];
+    });
+    dispatch_resume(_sigInt);
+}
+
+- (void)startAfterDataReady {
+    [self setupSignals];
+    [self applyTheme:_theme];
+    [self buildMainMenu];
+
+    if (_inst) {
+        mw_instance_listen(_inst, cb_instance_cmd, (__bridge void *)self);
+    }
+
+    /* Window sizing clamped to main screen work area. */
+    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    int area_w = screen ? (int)screen.visibleFrame.size.width : 0;
+    int area_h = screen ? (int)screen.visibleFrame.size.height : 0;
+    int w = MW_START_WIDTH, h = MW_START_HEIGHT;
+    mw_fit_size(MW_START_WIDTH, MW_START_HEIGHT, area_w, area_h, &w, &h);
+
+    NSRect frame = NSMakeRect(0, 0, (CGFloat)w, (CGFloat)h);
+    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                              NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+    self.window = [[NSWindow alloc] initWithContentRect:frame
+                                              styleMask:style
+                                                backing:NSBackingStoreBuffered
+                                                  defer:NO];
+    self.window.title = @"Markitai Web";
+    self.window.minSize = NSMakeSize(MW_MIN_WIDTH, MW_MIN_HEIGHT);
+    self.window.backgroundColor = [self defaultBackgroundColor];
+    self.window.delegate = self;
+    [self.window center];
+    if (!_cfg.is_e2e) {
+        [self.window setFrameAutosaveName:@"MarkitaiWebMainWindow"];
+    }
+
+    /* Configure WKWebView */
+    WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
+    char *preload_c = mw_build_preload_script(_openPrint);
+    NSString *preload_ns = [NSString stringWithUTF8String:preload_c ?: ""];
+    free(preload_c);
+
+    WKUserScript *script = [[WKUserScript alloc] initWithSource:preload_ns
+                                                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                               forMainFrameOnly:NO];
+    [wcfg.userContentController addUserScript:script];
+    [wcfg.userContentController addScriptMessageHandler:self name:@"markitaiWeb"];
+    wcfg.preferences.javaScriptCanOpenWindowsAutomatically = YES;
+
+    MWWebView *wv = [[MWWebView alloc] initWithFrame:self.window.contentView.bounds configuration:wcfg];
+    wv.controller = self;
+    wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    wv.navigationDelegate = self;
+    wv.UIDelegate = self;
+    wv.allowsBackForwardNavigationGestures = NO;
+    [wv setValue:@NO forKey:@"drawsBackground"];
+#ifdef MARKITAI_E2E
+    if (@available(macOS 13.3, *)) {
+        wv.inspectable = YES;
+    }
+#endif
+    [wv addObserver:self forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:NULL];
+
+    self.webView = wv;
+    self.window.contentView = wv;
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    self.isReadyForAutomation = YES;
+
+    /* Start sidecar supervisor */
+    char log_path[1100], env_cache[1100];
+    snprintf(log_path, sizeof(log_path), "%s/serve.log", _cfg.logs_dir);
+    snprintf(env_cache, sizeof(env_cache), "%s/env-cache.json", _cfg.user_data_dir);
+
+    mw_sidecar_cfg_t scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.program = _cfg.program_path;
+    scfg.log_path = log_path;
+    scfg.env_cache_path = env_cache;
+    scfg.memory = &_memory;
+    scfg.texts_fn = cb_sidecar_texts;
+    scfg.texts_ctx = (__bridge void *)self;
+    scfg.show_fn = cb_sidecar_show;
+    scfg.show_ctx = (__bridge void *)self;
+    _sidecar = mw_sidecar_new(&scfg);
+    mw_sidecar_start(_sidecar);
+
+#ifdef MARKITAI_E2E
+    const char *sock_env = getenv("MYGO_AUTOMATION");
+    if (sock_env && sock_env[0]) {
+        _automation = [[MWAutomationServer alloc] initWithSocketPath:[NSString stringWithUTF8String:sock_env]
+                                                          controller:self];
+        [_automation start];
+    }
+#endif
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
+    if (_cfg.is_e2e) {
+        /* Clear WKWebView website data before first load so scenarios are isolated. */
+        NSSet<NSString *> *types = [WKWebsiteDataStore allWebsiteDataTypes];
+        NSDate *since = [NSDate dateWithTimeIntervalSince1970:0];
+        [[WKWebsiteDataStore defaultDataStore] removeDataOfTypes:types modifiedSince:since completionHandler:^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self startAfterDataReady];
+            });
+        }];
+    } else {
+        [self startAfterDataReady];
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    (void)change;
+    (void)context;
+    if (object == self.webView && [keyPath isEqualToString:@"title"]) {
+        NSString *raw = self.webView.title ?: @"";
+        char title[512];
+        mw_window_title(raw.UTF8String, title, sizeof(title));
+        self.window.title = [NSString stringWithUTF8String:title];
+    }
+}
+
+/* ---- Phase rendering with 150ms Starting grace timer ---- */
+
+- (void)drawPhase:(mw_phase_t)phase {
+    int paint = _paints + 1;
+    mw_page_t pg;
+    mw_render_page(&phase, [self currentTexts], paint, &pg);
+    if (!pg.url && !pg.html) {
+        mw_page_free(&pg);
+        return;
+    }
+
+    mw_sight_t s;
+    memset(&s, 0, sizeof(s));
+    if (pg.url) {
+        snprintf(s.token, sizeof(s.token), "%s", phase.child.token);
+    } else {
+        s.paint = paint;
+        if (paint > _paints) _paints = paint;
+    }
+    _hasPainted = YES;
+    _latest = s;
+    _settled = NO;
+
+    if (pg.url) {
+        NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:pg.url]];
+        if (u) {
+            [self.webView loadRequest:[NSURLRequest requestWithURL:u]];
+        }
+    } else {
+        NSString *html = [NSString stringWithUTF8String:pg.html];
+        [self.webView loadHTMLString:html baseURL:nil];
+    }
+    mw_page_free(&pg);
+}
+
+- (void)showPhase:(mw_phase_t)phase {
+    if (!self.webView) return;
+    BOOL firstPaint = (!_hasPainted && _paints == 0);
+    if (firstPaint && (phase.kind == MW_PHASE_PREPARING || phase.kind == MW_PHASE_STARTING)) {
+        _gracePhase = phase;
+        _hasGracePhase = YES;
+        if (!_graceScheduled) {
+            _graceScheduled = YES;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)MW_STARTING_GRACE_MS * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                MWAppController *s = weakSelf;
+                if (!s) return;
+                s->_graceScheduled = NO;
+                if (s->_hasGracePhase) {
+                    mw_phase_t pending = s->_gracePhase;
+                    s->_hasGracePhase = NO;
+                    [s drawPhase:pending];
+                }
+            });
+        }
+        return;
+    }
+    _hasGracePhase = NO;
+    [self drawPhase:phase];
+}
+
+/* ---- Preload JS message bridge ---- */
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    if (!message.frameInfo.isMainFrame) return;
+    if (![message.body isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *dict = (NSDictionary *)message.body;
+    NSString *method = dict[@"method"];
+    NSArray *args = [dict[@"args"] isKindOfClass:[NSArray class]] ? dict[@"args"] : @[];
+
+    if ([method isEqualToString:@"Shown"] && args.count >= 2) {
+        int paint = [args[0] respondsToSelector:@selector(intValue)] ? [args[0] intValue] : 0;
+        NSString *tok = [args[1] isKindOfClass:[NSString class]] ? args[1] : @"";
+        mw_sight_t s;
+        memset(&s, 0, sizeof(s));
+        s.paint = paint;
+        snprintf(s.token, sizeof(s.token), "%s", tok.UTF8String ?: "");
+
+        BOOL current = sight_equal(&s, &_latest);
+        BOOL stale = (_settled && !current);
+        _settled = current;
+        if (stale && _sidecar) {
+            [self showPhase:mw_sidecar_phase(_sidecar)];
+        }
+    } else if ([method isEqualToString:@"Look"] && args.count >= 4) {
+        NSString *lang = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
+        NSString *theme = [args[1] isKindOfClass:[NSString class]] ? args[1] : @"";
+        NSString *doc = [args[2] isKindOfClass:[NSString class]] ? args[2] : @"";
+        int n = [args[3] respondsToSelector:@selector(intValue)] ? [args[3] intValue] : 0;
+
+        if (!mw_reports_newer(&_reports, doc.UTF8String ?: "", n)) {
+            return;
+        }
+        mw_look_t l = mw_look_of(lang.UTF8String ?: "", theme.UTF8String ?: "");
+        if (l.has_lang) {
+            mw_lang_t cur = (mw_lang_t)atomic_load(&_activeLang);
+            atomic_store(&_activeLang, (int)l.lang);
+            atomic_store(&_choseLang, 1);
+            if (cur != l.lang) {
+                persist_apple_language(mw_texts_for(l.lang)->locale_tag);
+                [self buildMainMenu];
+            } else {
+                /* Still persist if not yet saved for next launch. */
+                persist_apple_language(mw_texts_for(l.lang)->locale_tag);
+            }
+        }
+        if (_theme != l.theme) {
+            [self applyTheme:l.theme];
+        }
+        mw_memory_set_theme(&_memory, l.theme);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            (void)mw_memory_save(&self->_memory);
+        });
+    }
+}
+
+/* ---- External URL & File dialogs ---- */
+
+- (void)openExternalURL:(NSString *)urlStr {
+    if (!urlStr || urlStr.length == 0) return;
+    if (_cfg.is_e2e) {
+        char path[1100];
+        snprintf(path, sizeof(path), "%s/external", _cfg.e2e_dir);
+        FILE *f = fopen(path, "ab");
+        if (f) {
+            fprintf(f, "%s\n", urlStr.UTF8String);
+            fclose(f);
+        }
+        return;
+    }
+    NSURL *u = [NSURL URLWithString:urlStr];
+    if (u) {
+        [[NSWorkspace sharedWorkspace] openURL:u];
+    }
+}
+
+- (void)showLogInFinder {
+    char log_path[1100];
+    snprintf(log_path, sizeof(log_path), "%s/serve.log", _cfg.logs_dir);
+    NSURL *u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:log_path]];
+    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ u ]];
+}
+
+- (void)showWarning:(NSString *)message detail:(NSString *)detail {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleWarning;
+        alert.messageText = message ?: @"";
+        alert.informativeText = detail ?: @"";
+        [alert beginSheetModalForWindow:self.window completionHandler:nil];
+    });
+}
+
+- (NSString *)saveAsSuggestedPath:(NSString *)suggested {
+    if (_cfg.is_e2e) {
+        const char *mode = getenv("MARKITAI_WEB_E2E_SAVE");
+        if (mode && strcmp(mode, "cancel") == 0) return nil;
+        char saved_dir[1100];
+        snprintf(saved_dir, sizeof(saved_dir), "%s/saved", _cfg.e2e_dir);
+        if (mw_mkdir_p(saved_dir, 0700) != 0) return nil;
+        NSString *base = suggested.lastPathComponent;
+        return [[NSString stringWithUTF8String:saved_dir] stringByAppendingPathComponent:base];
+    }
+
+    NSString *ext = suggested.pathExtension;
+    NSString *dotExt = ext.length > 0 ? [@"." stringByAppendingString:ext] : @"";
+    NSString *at = suggested;
+
+    for (;;) {
+        NSSavePanel *panel = [NSSavePanel savePanel];
+        panel.canCreateDirectories = YES;
+        panel.directoryURL = [NSURL fileURLWithPath:at.stringByDeletingLastPathComponent];
+        panel.nameFieldStringValue = at.lastPathComponent;
+        if (ext.length > 0) {
+            UTType *ut = [UTType typeWithFilenameExtension:ext];
+            if (ut) {
+                panel.allowedContentTypes = @[ ut ];
+            }
+        }
+        NSModalResponse res = [panel runModal];
+        if (res != NSModalResponseOK || !panel.URL) {
+            return nil;
+        }
+        NSString *chosen = panel.URL.path;
+        NSString *chosenExt = chosen.pathExtension.length > 0
+            ? [@"." stringByAppendingString:chosen.pathExtension]
+            : @"";
+        if (dotExt.length == 0 || mw_format_ext_matches(dotExt.UTF8String, chosenExt.UTF8String)) {
+            return chosen;
+        }
+        NSString *withExt = [chosen stringByAppendingString:dotExt];
+        struct stat st;
+        if (lstat(withExt.UTF8String, &st) != 0) {
+            return withExt;
+        }
+        const mw_texts_t *t = [self currentTexts];
+        char msg[512];
+        mw_fmt_exists(t, withExt.lastPathComponent.UTF8String, msg, sizeof(msg));
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleWarning;
+        alert.messageText = [NSString stringWithUTF8String:msg];
+        alert.informativeText = [NSString stringWithUTF8String:t->exists_detail];
+        NSButton *rep = [alert addButtonWithTitle:[NSString stringWithUTF8String:t->replace]];
+        if (@available(macOS 11.0, *)) rep.hasDestructiveAction = YES;
+        [alert addButtonWithTitle:[NSString stringWithUTF8String:t->cancel]];
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            return withExt;
+        }
+        at = withExt;
+    }
+}
+
+/* ---- Programmatic A4 PDF export (exact parity with desktop/web/window.go) ---- */
+
+- (void)exportPDF {
+    if (!self.webView || self.activePrintOp) return;
+    [self.webView evaluateJavaScript:@"document.title" completionHandler:^(id titleObj, NSError *err) {
+        (void)err;
+        NSString *title = [titleObj isKindOfClass:[NSString class]] ? titleObj : @"";
+        self.window.backgroundColor = [NSColor whiteColor];
+        [self.webView evaluateJavaScript:@"document.documentElement.style.setProperty('color-scheme', 'light', 'important')"
+                       completionHandler:^(id r, NSError *e) {
+            (void)r; (void)e;
+            [self runPrintOperationWithTitle:title];
+        }];
+    }];
+}
+
+- (void)runPrintOperationWithTitle:(NSString *)title {
+    NSString *tmpDir = NSTemporaryDirectory() ?: @"/tmp";
+    while (tmpDir.length > 1 && [tmpDir hasSuffix:@"/"]) {
+        tmpDir = [tmpDir substringToIndex:tmpDir.length - 1];
+    }
+    char tmpl[1024];
+    snprintf(tmpl, sizeof(tmpl), "%s/markitai-pdf-XXXXXX.pdf", tmpDir.UTF8String);
+    int fd = mkstemps(tmpl, 4);
+    if (fd < 0) {
+        [self restoreAfterPrint];
+        const mw_texts_t *t = [self currentTexts];
+        [self showWarning:[NSString stringWithUTF8String:t->save_failed] detail:@"could not create temporary file"];
+        return;
+    }
+    close(fd);
+
+    NSPrintInfo *info = [[NSPrintInfo sharedPrintInfo] copy];
+    info.jobDisposition = NSPrintSaveJob;
+    info.dictionary[NSPrintJobSavingURL] = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmpl]];
+    /* A4 = 8.27 x 11.69 inches (595.28 x 841.89 pt), margins 14mm top/bottom, 12mm left/right */
+    info.paperSize = NSMakeSize(595.28, 841.89);
+    info.orientation = NSPaperOrientationPortrait;
+    info.topMargin = (14.0 / 25.4) * 72.0;
+    info.bottomMargin = (14.0 / 25.4) * 72.0;
+    info.leftMargin = (12.0 / 25.4) * 72.0;
+    info.rightMargin = (12.0 / 25.4) * 72.0;
+    info.horizontalPagination = NSPrintingPaginationModeFit;
+    info.verticalPagination = NSPrintingPaginationModeAutomatic;
+    info.horizontallyCentered = NO;
+    info.verticallyCentered = NO;
+
+    mw_print_ctx_t *pctx = (mw_print_ctx_t *)calloc(1, sizeof(*pctx));
+    snprintf(pctx->temp_path, sizeof(pctx->temp_path), "%s", tmpl);
+    snprintf(pctx->title, sizeof(pctx->title), "%s", title.UTF8String ?: "");
+
+    WKPreferences *prefs = self.webView.configuration.preferences;
+    if ([prefs respondsToSelector:@selector(shouldPrintBackgrounds)] &&
+        [prefs respondsToSelector:@selector(setShouldPrintBackgrounds:)]) {
+        pctx->had_bg_pref = YES;
+        pctx->prev_bg_pref = [[prefs valueForKey:@"shouldPrintBackgrounds"] boolValue];
+        [prefs setValue:@YES forKey:@"shouldPrintBackgrounds"];
+    }
+
+    NSPrintOperation *op = [self.webView printOperationWithPrintInfo:info];
+    op.showsPrintPanel = NO;
+    op.showsProgressPanel = NO;
+    op.view.frame = self.webView.bounds;
+    self.activePrintOp = op;
+    [op runOperationModalForWindow:self.window
+                          delegate:self
+                    didRunSelector:@selector(printOperationDidRun:success:contextInfo:)
+                       contextInfo:pctx];
+}
+
+- (void)restoreAfterPrint {
+    self.window.backgroundColor = [self defaultBackgroundColor];
+    [self.webView evaluateJavaScript:
+        @"document.documentElement.style.removeProperty('color-scheme'); dispatchEvent(new Event('afterprint'))"
+                   completionHandler:nil];
+}
+
+- (void)printOperationDidRun:(NSPrintOperation *)op success:(BOOL)success contextInfo:(void *)contextInfo {
+    (void)op;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.activePrintOp = nil;
+        mw_print_ctx_t *pctx = (mw_print_ctx_t *)contextInfo;
+        if (pctx && pctx->had_bg_pref) {
+            [self.webView.configuration.preferences setValue:@(pctx->prev_bg_pref) forKey:@"shouldPrintBackgrounds"];
+        }
+        [self restoreAfterPrint];
+        if (!pctx) return;
+
+        NSString *tempPath = [NSString stringWithUTF8String:pctx->temp_path];
+        NSData *pdf = [NSData dataWithContentsOfFile:tempPath];
+        unlink(pctx->temp_path);
+
+        char safe_name[256];
+        mw_file_name(pctx->title, safe_name, sizeof(safe_name));
+        free(pctx);
+
+        const mw_texts_t *t = [self currentTexts];
+        if (!success || pdf.length == 0) {
+            fprintf(stderr, "markitai web: print to PDF failed (success=%d len=%lu)\n",
+                    (int)success, (unsigned long)pdf.length);
+            [self showWarning:[NSString stringWithUTF8String:t->save_failed] detail:@"printing to PDF failed"];
+            return;
+        }
+
+        NSString *suggested = [[NSString stringWithUTF8String:self->_cfg.downloads_dir]
+            stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.pdf", safe_name]];
+        NSString *dest = [self saveAsSuggestedPath:suggested];
+        if (!dest) return;
+
+        NSError *writeErr = nil;
+        if (![pdf writeToFile:dest options:NSDataWritingAtomic error:&writeErr]) {
+            fprintf(stderr, "markitai web: write PDF failed: %s\n",
+                    writeErr ? writeErr.localizedDescription.UTF8String : "unknown");
+            [self showWarning:[NSString stringWithUTF8String:t->save_failed]
+                       detail:writeErr.localizedDescription ?: @"write failed"];
+        }
+    });
+}
+
+/* ---- WKNavigationDelegate & WKUIDelegate & WKDownloadDelegate ---- */
+
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    if (navigationAction.shouldPerformDownload) {
+        decisionHandler(WKNavigationActionPolicyDownload);
+        return;
+    }
+    if (!navigationAction.targetFrame || !navigationAction.targetFrame.isMainFrame) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    NSString *urlStr = navigationAction.request.URL.absoluteString ?: @"";
+    mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+    if (mw_stays(&p, urlStr.UTF8String)) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    decisionHandler(WKNavigationActionPolicyCancel);
+    BOOL userInitiated = (navigationAction.navigationType == WKNavigationTypeLinkActivated);
+    if (userInitiated && mw_route(urlStr.UTF8String, _openPrint) == MW_REQ_EXTERNAL) {
+        [self openExternalURL:urlStr];
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+                      decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    (void)webView;
+    if (!navigationResponse.canShowMIMEType) {
+        decisionHandler(WKNavigationResponsePolicyDownload);
+        return;
+    }
+    if ([navigationResponse.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        NSHTTPURLResponse *http = (NSHTTPURLResponse *)navigationResponse.response;
+        NSString *disp = http.allHeaderFields[@"Content-Disposition"] ?: http.allHeaderFields[@"content-disposition"];
+        if (disp && [disp.lowercaseString containsString:@"attachment"]) {
+            decisionHandler(WKNavigationResponsePolicyDownload);
+            return;
+        }
+    }
+    decisionHandler(WKNavigationResponsePolicyAllow);
+}
+
+- (void)webView:(WKWebView *)webView navigationAction:(WKNavigationAction *)navigationAction didBecomeDownload:(WKDownload *)download {
+    (void)webView; (void)navigationAction;
+    download.delegate = self;
+    [self.activeDownloads addObject:download];
+}
+
+- (void)webView:(WKWebView *)webView navigationResponse:(WKNavigationResponse *)navigationResponse didBecomeDownload:(WKDownload *)download {
+    (void)webView; (void)navigationResponse;
+    download.delegate = self;
+    [self.activeDownloads addObject:download];
+}
+
+- (void)download:(WKDownload *)download
+    decideDestinationUsingResponse:(NSURLResponse *)response
+                 suggestedFilename:(NSString *)suggestedFilename
+                 completionHandler:(void (^)(NSURL * _Nullable))completionHandler {
+    (void)download;
+    NSString *name = suggestedFilename.length > 0 ? suggestedFilename : (response.suggestedFilename ?: @"download");
+    NSString *suggested = [[NSString stringWithUTF8String:_cfg.downloads_dir] stringByAppendingPathComponent:name];
+    NSString *dest = [self saveAsSuggestedPath:suggested];
+    if (!dest) {
+        completionHandler(nil);
+        return;
+    }
+    /* WKDownload fails if destination already exists; remove after user confirmed overwrite. */
+    unlink(dest.UTF8String);
+    completionHandler([NSURL fileURLWithPath:dest]);
+}
+
+- (void)downloadDidFinish:(WKDownload *)download {
+    [self.activeDownloads removeObject:download];
+}
+
+- (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)resumeData {
+    (void)resumeData;
+    [self.activeDownloads removeObject:download];
+    if (error && !([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled)) {
+        const mw_texts_t *t = [self currentTexts];
+        [self showWarning:[NSString stringWithUTF8String:t->download_failed]
+                   detail:error.localizedDescription ?: @"download error"];
+    }
+}
+
+- (WKWebView *)webView:(WKWebView *)webView
+    createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+               forNavigationAction:(WKNavigationAction *)navigationAction
+                    windowFeatures:(WKWindowFeatures *)windowFeatures {
+    (void)webView; (void)configuration; (void)windowFeatures;
+    NSString *urlStr = navigationAction.request.URL.absoluteString ?: @"";
+    mw_req_t req = mw_route(urlStr.UTF8String, _openPrint);
+    if (req == MW_REQ_EXTERNAL) {
+        if (navigationAction.navigationType == WKNavigationTypeLinkActivated) {
+            [self openExternalURL:urlStr];
+        }
+        return nil;
+    }
+    mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+    if (!mw_phase_offers(&p, req)) {
+        return nil;
+    }
+    switch (req) {
+        case MW_REQ_PRINT: {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self exportPDF];
+            });
+            break;
+        }
+        case MW_REQ_RETRY:
+            if (_sidecar) mw_sidecar_retry(_sidecar);
+            break;
+        case MW_REQ_STOP_NOW:
+            if (_sidecar) mw_sidecar_stop(_sidecar, MW_STOP_NOW);
+            break;
+        case MW_REQ_SHOW_LOG:
+            [self showLogInFinder];
+            break;
+        default:
+            break;
+    }
+    return nil;
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    (void)webView;
+    if (_sidecar) {
+        [self showPhase:mw_sidecar_phase(_sidecar)];
+    }
+}
+
+/* ---- Quit gate & Second instance & Window lifecycle ---- */
+
+- (void)focusWindow {
+    if (!self.window) return;
+    if (self.window.isMiniaturized) {
+        [self.window deminiaturize:nil];
+    }
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)handleSecondInstanceCommand:(mw_inst_cmd_t)cmd {
+    if (cmd == MW_INST_QUIT_NOW) {
+        if (!_sidecar) {
+            _leaving = YES;
+            [NSApp terminate:nil];
+            return;
+        }
+        atomic_store(&_asking, true);
+        mw_sidecar_stop(_sidecar, MW_STOP_NOW);
+        [self quitWhenSidecarStopped];
+    } else if (cmd == MW_INST_FOCUS) {
+        [self focusWindow];
+    }
+}
+
+- (void)quitWhenSidecarStopped {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        mw_sidecar_wait_done(self->_sidecar, -1);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_leaving = YES;
+            [NSApp terminate:nil];
+        });
+    });
+}
+
+typedef enum {
+    MW_QUIT_WHEN_DONE = 0,
+    MW_QUIT_STOP_NOW,
+    MW_QUIT_CANCEL
+} mw_quit_choice_t;
+
+- (mw_quit_choice_t)askQuitBusy:(mw_busy_t)b {
+    if (_cfg.is_e2e) {
+        char asked_path[1100];
+        snprintf(asked_path, sizeof(asked_path), "%s/asked", _cfg.e2e_dir);
+        FILE *f = fopen(asked_path, "wb");
+        if (f) {
+            if (b.known) fprintf(f, "%d", b.n);
+            else fprintf(f, "unknown");
+            fclose(f);
+        }
+        const char *ans = getenv("MARKITAI_WEB_E2E_QUIT");
+        if (ans && strcmp(ans, "now") == 0) return MW_QUIT_STOP_NOW;
+        if (ans && strcmp(ans, "cancel") == 0) return MW_QUIT_CANCEL;
+        return MW_QUIT_WHEN_DONE;
+    }
+
+    const mw_texts_t *t = [self currentTexts];
+    char msg[512];
+    mw_fmt_unfinished(t, b, msg, sizeof(msg));
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = [NSString stringWithUTF8String:msg];
+    alert.informativeText = [NSString stringWithUTF8String:t->quit_detail];
+    [alert addButtonWithTitle:[NSString stringWithUTF8String:t->quit_when_done]];
+    NSButton *stopBtn = [alert addButtonWithTitle:[NSString stringWithUTF8String:t->stop_and_quit]];
+    if (@available(macOS 11.0, *)) stopBtn.hasDestructiveAction = YES;
+    [alert addButtonWithTitle:[NSString stringWithUTF8String:t->cancel]];
+
+    NSModalResponse res = [alert runModal];
+    if (res == NSAlertFirstButtonReturn) return MW_QUIT_WHEN_DONE;
+    if (res == NSAlertSecondButtonReturn) return MW_QUIT_STOP_NOW;
+    return MW_QUIT_CANCEL;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    if (_leaving || !_sidecar) {
+        _leaving = YES;
+        return NSTerminateNow;
+    }
+    mw_phase_t p = mw_sidecar_phase(_sidecar);
+    mw_busy_t b;
+    mw_gate_t g = mw_quit_gate(&p, atomic_load(&_asking), false, cb_unfinished, (__bridge void *)self, &b);
+    switch (g) {
+        case MW_GATE_LEAVE:
+            _leaving = YES;
+            return NSTerminateNow;
+        case MW_GATE_DRAIN:
+            mw_sidecar_stop(_sidecar, MW_STOP_WHEN_DONE);
+            if (mw_sidecar_wait_done(_sidecar, MW_IDLE_STOP_MS)) {
+                _leaving = YES;
+                return NSTerminateNow;
+            }
+            atomic_store(&_asking, true);
+            [self quitWhenSidecarStopped];
+            return NSTerminateCancel;
+        case MW_GATE_ASK: {
+            atomic_store(&_asking, true);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                mw_quit_choice_t choice = [self askQuitBusy:b];
+                if (choice == MW_QUIT_CANCEL) {
+                    atomic_store(&self->_asking, false);
+                    return;
+                }
+                mw_sidecar_stop(self->_sidecar, choice == MW_QUIT_STOP_NOW ? MW_STOP_NOW : MW_STOP_WHEN_DONE);
+                [self quitWhenSidecarStopped];
+            });
+            return NSTerminateCancel;
+        }
+        case MW_GATE_FOCUS:
+            [self focusWindow];
+            return NSTerminateCancel;
+        case MW_GATE_WAIT:
+            [self quitWhenSidecarStopped];
+            return NSTerminateCancel;
+    }
+    return NSTerminateNow;
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    if (_leaving) return YES;
+    [NSApp terminate:nil];
+    return NO;
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender; (void)flag;
+    [self focusWindow];
+    return YES;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+#ifdef MARKITAI_E2E
+    [_automation stop];
+    _automation = nil;
+#endif
+    if (self.webView) {
+        [self.webView removeObserver:self forKeyPath:@"title"];
+    }
+    if (_sidecar) {
+        mw_sidecar_destroy(_sidecar);
+        _sidecar = NULL;
+    }
+    mw_memory_destroy(&_memory);
+    if (_inst) {
+        mw_instance_release(_inst);
+        _inst = NULL;
+    }
+}
+
+@end
