@@ -77,9 +77,9 @@ def apply_target_flags(environment, target):
     Arm64 macOS builds keep LLVM's machine outliner off. The dependencies are compiled for size,
     which is where arm64 outlines, and the linker of Xcode 16.4 (ld-1167.5, on the macos-15
     runners) refuses a link in which an outlined function reads CoreFoundation's
-    `_kCFAllocatorDefault` ("cannot delay-init"). Whether one does depends on what LLVM inlined:
-    a build with thin link-time optimization failed there, and the shipped one passed by that
-    accident alone. The CLI is about 1 MB larger for it.
+    `_kCFAllocatorDefault` ("cannot delay-init"). Keeping the outliner off also makes LZMA
+    release packages (`.tar.xz` and `ULMO` `.dmg`) ~350 KiB smaller because unique outlined
+    branch offsets compress worse than repeated instruction sequences.
     """
     if target == MACOS_ARM64:
         flags = [flag for flag in environment.get("CARGO_ENCODED_RUSTFLAGS", "").split("\x1f") if flag]

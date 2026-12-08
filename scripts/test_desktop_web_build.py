@@ -332,6 +332,53 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn("-flto", e2e_cmd)
         self.assertTrue(any(p.endswith("mw_linux_e2e.c") for p in e2e_cmd))
 
+    def test_repack_ulmo_dmg_coalesces_adjacent_chunks_losslessly(self):
+        import plistlib
+        import struct
+
+        block = bytes((i * 131 + (i >> 5)) & 0xFF for i in range(64 * 1024))
+        p1, p2, p3 = block, block, block[::-1]
+        c1, c2, c3 = (lzma.compress(p, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE, preset=6) for p in (p1, p2, p3))
+        # Non-zero blkx DataOffset (as `hdiutil convert` may write) + 3 adjacent ULMO chunks + terminator.
+        base_off = 16
+        data_fork = b"\x00" * base_off + c1 + c2 + c3
+        header = bytearray(200)
+        header[0:4] = b"mish"
+        struct.pack_into(">I", header, 4, 1)
+        struct.pack_into(">Q", header, 24, base_off)
+        chunks = [
+            (0x80000008, 0, 0, len(p1) // 512, 0, len(c1)),
+            (0x80000008, 0, len(p1) // 512, len(p2) // 512, len(c1), len(c2)),
+            (0x80000008, 0, (len(p1) + len(p2)) // 512, len(p3) // 512, len(c1) + len(c2), len(c3)),
+            (0xFFFFFFFF, 0, (len(p1) + len(p2) + len(p3)) // 512, 0, 0, 0),
+        ]
+        blkx = bytes(header) + struct.pack(">I", len(chunks)) + b"".join(struct.pack(">IIQQQQ", *c) for c in chunks)
+        xml = plistlib.dumps({"resource-fork": {"blkx": [{"Name": "disk image", "Data": blkx}]}}, fmt=plistlib.FMT_XML)
+        koly = bytearray(512)
+        koly[0:4] = b"koly"
+        struct.pack_into(">QQ", koly, 24, 0, len(data_fork))
+        struct.pack_into(">QQ", koly, 216, len(data_fork), len(xml))
+        with tempfile.TemporaryDirectory() as work:
+            src, dst = Path(work) / "in.dmg", Path(work) / "out.dmg"
+            src.write_bytes(data_fork + xml + bytes(koly))
+            # max_sectors = 256 (128 KiB): merges p1+p2 into 1 chunk, keeps p3 separate.
+            self.assertTrue(desktop_web_build.repack_ulmo_dmg(src, dst, max_sectors=256))
+            out = dst.read_bytes()
+            out_koly = out[-512:]
+            self.assertEqual(out_koly[:4], b"koly")
+            x_off, x_len = struct.unpack(">QQ", out_koly[216:232])
+            out_blkx = plistlib.loads(out[x_off:x_off + x_len])["resource-fork"]["blkx"][0]["Data"]
+            self.assertEqual(struct.unpack(">Q", out_blkx[24:32])[0], 0)
+            out_count = struct.unpack(">I", out_blkx[200:204])[0]
+            self.assertEqual(out_count, 3)  # 2 ULMO chunks + terminator
+            rebuilt = b""
+            for i in range(out_count - 1):
+                kind, _, _, _, co, cl = struct.unpack(">IIQQQQ", out_blkx[204 + i * 40:204 + (i + 1) * 40])
+                self.assertEqual(kind, 0x80000008)
+                rebuilt += lzma.decompress(out[co:co + cl])
+            self.assertEqual(rebuilt, p1 + p2 + p3)
+            self.assertLess(len(out), src.stat().st_size)
+
     def test_linux_packages_are_named_by_the_slug(self):
         app, program, packages = layout("linux/amd64", "2.3.2")
         self.assertEqual((app, program), ("markitai-web", "bin/markitai"))

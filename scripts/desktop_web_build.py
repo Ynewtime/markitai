@@ -43,6 +43,7 @@ import argparse
 import hashlib
 import io
 import json
+import lzma
 import os
 import platform as host
 import plistlib
@@ -638,26 +639,113 @@ def _run_retrying_busy(cmd, attempts=5):
         raise SystemExit(f"{' '.join(str(p) for p in cmd)} exited {res.returncode}:\n{res.stderr or res.stdout}")
 
 
-def make_macos_dmg(app_bundle, dmg_path, volume_name, icon_icns=None):
-    """Build a read-only ULMO (LZMA) HFS+ DMG containing Markitai Web.app and /Applications symlink."""
+# UDIF chunk types inside a `blkx` (`mish`) partition table.
+_UDIF_ULMO = 0x80000008
+_UDIF_DATA_TYPES = {0x00000001, 0x80000004, 0x80000005, 0x80000006, 0x80000007}
+
+
+def repack_ulmo_dmg(src_path, dst_path, max_sectors=8192, preset=6):
+    """Coalesce adjacent 1 MiB ULMO (XZ) UDIF chunks into larger chunks (up to
+    `max_sectors` 512-byte sectors, default 4 MiB — DiskImages2's limit) using
+    pure LZMA2 (`CHECK_NONE`), shrinking the DMG by ~280 KiB with identical
+    partition bytes and checksums."""
+    data = Path(src_path).read_bytes()
+    if len(data) < 512 or data[-512:-508] != b"koly":
+        return False
+    koly = bytearray(data[-512:])
+    xml_off, xml_len = struct.unpack(">QQ", koly[216:232])
+    if xml_off + xml_len > len(data) - 512:
+        return False
+    plist = plistlib.loads(data[xml_off:xml_off + xml_len])
+    blkx_entries = plist.get("resource-fork", {}).get("blkx")
+    if not blkx_entries:
+        return False
+    new_data = bytearray()
+    for entry in blkx_entries:
+        blkx = entry.get("Data")
+        if not isinstance(blkx, (bytes, bytearray)) or len(blkx) < 204 or blkx[:4] != b"mish":
+            return False
+        base_off = struct.unpack(">Q", blkx[24:32])[0]
+        count = struct.unpack(">I", blkx[200:204])[0]
+        if len(blkx) < 204 + count * 40:
+            return False
+        chunks = [struct.unpack(">IIQQQQ", blkx[204 + i * 40:204 + (i + 1) * 40]) for i in range(count)]
+        new_chunks = []
+        i = 0
+        while i < len(chunks):
+            kind, comment, s_start, s_cnt, c_off, c_len = chunks[i]
+            if kind == _UDIF_ULMO:
+                run_start, run_sectors, run_raw = s_start, 0, bytearray()
+                while i < len(chunks) and chunks[i][0] == _UDIF_ULMO:
+                    _, _, st, sc, co, cl = chunks[i]
+                    if run_sectors > 0 and (st != run_start + run_sectors or run_sectors + sc > max_sectors):
+                        break
+                    abs_off = base_off + co
+                    run_raw.extend(lzma.decompress(data[abs_off:abs_off + cl]))
+                    run_sectors += sc
+                    i += 1
+                comp = lzma.compress(bytes(run_raw), format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE, preset=preset)
+                out_off = len(new_data)
+                new_data.extend(comp)
+                new_chunks.append((_UDIF_ULMO, comment, run_start, run_sectors, out_off, len(comp)))
+            elif kind in _UDIF_DATA_TYPES:
+                abs_off = base_off + c_off
+                raw_chunk = data[abs_off:abs_off + c_len]
+                out_off = len(new_data)
+                new_data.extend(raw_chunk)
+                new_chunks.append((kind, comment, s_start, s_cnt, out_off, len(raw_chunk)))
+                i += 1
+            else:
+                new_chunks.append((kind, comment, s_start, s_cnt, 0, 0))
+                i += 1
+        new_blkx = bytearray(blkx[:200])
+        struct.pack_into(">Q", new_blkx, 24, 0)
+        new_blkx.extend(struct.pack(">I", len(new_chunks)))
+        for ch in new_chunks:
+            new_blkx.extend(struct.pack(">IIQQQQ", *ch))
+        entry["Data"] = bytes(new_blkx)
+    xml_bytes = plistlib.dumps(plist, fmt=plistlib.FMT_XML)
+    new_xml_off = len(new_data)
+    struct.pack_into(">QQ", koly, 24, 0, new_xml_off)
+    struct.pack_into(">QQ", koly, 216, new_xml_off, len(xml_bytes))
+    Path(dst_path).write_bytes(bytes(new_data) + xml_bytes + bytes(koly))
+    return True
+
+
+def make_macos_dmg(app_bundle, dmg_path, volume_name):
+    """Build a read-only ULMO (LZMA) APFS DMG containing Markitai Web.app and /Applications symlink."""
     with tempfile.TemporaryDirectory() as work:
         src = Path(work) / "src"
         src.mkdir()
         shutil.copytree(app_bundle, src / app_bundle.name, symlinks=True)
         (src / "Applications").symlink_to("/Applications")
-        if icon_icns and icon_icns.is_file():
-            shutil.copyfile(icon_icns, src / ".VolumeIcon.icns")
-        rw = Path(work) / "rw.dmg"
-        _run_retrying_busy(["hdiutil", "create", "-volname", volume_name, "-srcfolder", str(src),
-                            "-fs", "HFS+", "-format", "UDRW", "-ov", str(rw)])
         if dmg_path.exists():
             dmg_path.unlink()
+        created = False
         if shutil.which("diskutil"):
-            res = subprocess.run(["diskutil", "image", "create", "from", "--format", "ULMO", str(rw), str(dmg_path)],
-                                 capture_output=True, text=True)
+            res = subprocess.run(
+                ["diskutil", "image", "create", "from", "--format", "ULMO",
+                 "--volumeName", volume_name, str(src), str(dmg_path)],
+                capture_output=True, text=True)
             if res.returncode == 0 and dmg_path.is_file():
-                return
-        _run_retrying_busy(["hdiutil", "convert", str(rw), "-format", "ULMO", "-ov", "-o", str(dmg_path)])
+                created = True
+            else:
+                dmg_path.unlink(missing_ok=True)
+        if not created:
+            rw = Path(work) / "rw.dmg"
+            _run_retrying_busy(["hdiutil", "create", "-volname", volume_name, "-srcfolder", str(src),
+                                "-fs", "APFS", "-format", "UDRW", "-ov", str(rw)])
+            _run_retrying_busy(["hdiutil", "convert", str(rw), "-format", "ULMO", "-ov", "-o", str(dmg_path)])
+        # Coalesce 1 MiB ULMO chunks up to DiskImages2's 4 MiB limit (falling back to 2 MiB
+        # or keeping the original DMG if `hdiutil verify` rejects a larger chunk on an older OS).
+        for max_sectors in (8192, 4096):
+            repacked = Path(work) / f"repacked-{max_sectors}.dmg"
+            if (repack_ulmo_dmg(dmg_path, repacked, max_sectors=max_sectors)
+                    and repacked.stat().st_size < dmg_path.stat().st_size
+                    and subprocess.run(["hdiutil", "verify", str(repacked)],
+                                       capture_output=True).returncode == 0):
+                shutil.move(str(repacked), str(dmg_path))
+                break
 
 
 def build_macos_native(platform, version, e2e, root, out):
@@ -697,6 +785,9 @@ def build_macos_native(platform, version, e2e, root, out):
     bundled_cli = bin_dir / program_name(platform)
     shutil.copyfile(staged_cli, bundled_cli)
     bundled_cli.chmod(0o755)
+    # Sign the nested CLI with native 16 KiB arm64 page hashes before signing the outer bundle
+    # (Apple `ld` emits 4 KiB ad-hoc hashes ~147 KiB larger, and `--deep` skips `Resources/bin/`).
+    run_cmd(["codesign", "--force", "--sign", "-", str(bundled_cli)])
 
     staged_licenses = staged_res / "licenses" / "markitai"
     if staged_licenses.is_dir():
@@ -706,7 +797,7 @@ def build_macos_native(platform, version, e2e, root, out):
 
     if not e2e:
         dmg_path = out / f"{SLUG}-{version}-{goarch}.dmg"
-        make_macos_dmg(bundle, dmg_path, app_name, icns_path if icns_path.is_file() else None)
+        make_macos_dmg(bundle, dmg_path, app_name)
 
 
 def linux_cc_command(root, output, e2e=False, cc=None):
