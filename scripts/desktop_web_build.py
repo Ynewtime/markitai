@@ -696,6 +696,8 @@ def repack_ulmo_dmg(src_path, dst_path, max_sectors=8192, preset=6):
                 new_chunks.append((kind, comment, s_start, s_cnt, out_off, len(raw_chunk)))
                 i += 1
             else:
+                if c_len != 0:
+                    return False
                 new_chunks.append((kind, comment, s_start, s_cnt, 0, 0))
                 i += 1
         new_blkx = bytearray(blkx[:200])
@@ -707,6 +709,11 @@ def repack_ulmo_dmg(src_path, dst_path, max_sectors=8192, preset=6):
     xml_bytes = plistlib.dumps(plist, fmt=plistlib.FMT_XML)
     new_xml_off = len(new_data)
     struct.pack_into(">QQ", koly, 24, 0, new_xml_off)
+    df_crc_type, df_crc_bits = struct.unpack(">II", koly[80:88])
+    if (df_crc_type, df_crc_bits) == (2, 32):
+        struct.pack_into(">I", koly, 88, zlib.crc32(new_data) & 0xFFFFFFFF)
+    elif df_crc_type != 0:
+        return False
     struct.pack_into(">QQ", koly, 216, new_xml_off, len(xml_bytes))
     Path(dst_path).write_bytes(bytes(new_data) + xml_bytes + bytes(koly))
     return True

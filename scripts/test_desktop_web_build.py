@@ -335,6 +335,7 @@ class RegistryTests(unittest.TestCase):
     def test_repack_ulmo_dmg_coalesces_adjacent_chunks_losslessly(self):
         import plistlib
         import struct
+        import zlib
 
         block = bytes((i * 131 + (i >> 5)) & 0xFF for i in range(64 * 1024))
         p1, p2, p3 = block, block, block[::-1]
@@ -357,6 +358,7 @@ class RegistryTests(unittest.TestCase):
         koly = bytearray(512)
         koly[0:4] = b"koly"
         struct.pack_into(">QQ", koly, 24, 0, len(data_fork))
+        struct.pack_into(">III", koly, 80, 2, 32, zlib.crc32(data_fork) & 0xFFFFFFFF)
         struct.pack_into(">QQ", koly, 216, len(data_fork), len(xml))
         with tempfile.TemporaryDirectory() as work:
             src, dst = Path(work) / "in.dmg", Path(work) / "out.dmg"
@@ -367,6 +369,7 @@ class RegistryTests(unittest.TestCase):
             out_koly = out[-512:]
             self.assertEqual(out_koly[:4], b"koly")
             x_off, x_len = struct.unpack(">QQ", out_koly[216:232])
+            self.assertEqual(struct.unpack(">I", out_koly[88:92])[0], zlib.crc32(out[:x_off]) & 0xFFFFFFFF)
             out_blkx = plistlib.loads(out[x_off:x_off + x_len])["resource-fork"]["blkx"][0]["Data"]
             self.assertEqual(struct.unpack(">Q", out_blkx[24:32])[0], 0)
             out_count = struct.unpack(">I", out_blkx[200:204])[0]
@@ -378,6 +381,20 @@ class RegistryTests(unittest.TestCase):
                 rebuilt += lzma.decompress(out[co:co + cl])
             self.assertEqual(rebuilt, p1 + p2 + p3)
             self.assertLess(len(out), src.stat().st_size)
+            # Unknown non-empty chunk type must be rejected rather than silently dropped.
+            bad_chunks = [(0x80000009, 0, 0, 1, 0, 16), (0xFFFFFFFF, 0, 1, 0, 0, 0)]
+            bad_blkx = (bytes(header) + struct.pack(">I", len(bad_chunks))
+                        + b"".join(struct.pack(">IIQQQQ", *c) for c in bad_chunks))
+            bad_xml = plistlib.dumps({"resource-fork": {"blkx": [{"Name": "disk image", "Data": bad_blkx}]}},
+                                     fmt=plistlib.FMT_XML)
+            bad_fork = b"\x00" * 32
+            bad_koly = bytearray(512)
+            bad_koly[0:4] = b"koly"
+            struct.pack_into(">QQ", bad_koly, 24, 0, len(bad_fork))
+            struct.pack_into(">QQ", bad_koly, 216, len(bad_fork), len(bad_xml))
+            bad_src = Path(work) / "bad.dmg"
+            bad_src.write_bytes(bad_fork + bad_xml + bytes(bad_koly))
+            self.assertFalse(desktop_web_build.repack_ulmo_dmg(bad_src, Path(work) / "bad-out.dmg"))
 
     def test_linux_packages_are_named_by_the_slug(self):
         app, program, packages = layout("linux/amd64", "2.3.2")
