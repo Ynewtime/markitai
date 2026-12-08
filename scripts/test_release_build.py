@@ -552,10 +552,15 @@ class CrossBuildTests(unittest.TestCase):
             out = work / "dist"
             calls = []
 
+            # 128 KiB payload repeating a 40 KiB pseudo-random block (>32 KiB gzip window,
+            # well inside xz's dictionary) so .tar.xz is deterministically smaller on every host.
+            block = bytes((i * 131 + (i >> 5)) & 0xFF for i in range(40 * 1024))
+            fake_binary = b"\x7fELF" + block * 3 + b"GLIBC_2.28\x00"
+
             def fake_run(command, **kwargs):
                 calls.append((command, kwargs["env"]))
                 binary.parent.mkdir(parents=True, exist_ok=True)
-                binary.write_bytes(b"\x7fELF" + b"payload" * 2048 + b"GLIBC_2.28\x00")
+                binary.write_bytes(fake_binary)
                 binary.chmod(0o755)
 
             licenses = {"LICENSE": b"MIT", "NOTICE": b"notice"}
@@ -571,7 +576,11 @@ class CrossBuildTests(unittest.TestCase):
             self.assertEqual(calls[0][1]["LIBSQLITE3_FLAGS"].split(), list(ci_packages.SQLITE_TRIM_FLAGS))
             xz = out / gz.name.replace(".tar.gz", ".tar.xz")
             self.assertTrue(gz.is_file() and xz.is_file())
+            self.assertTrue(xz.read_bytes().startswith(b"\xfd7zXZ\x00"))
             self.assertLess(xz.stat().st_size, gz.stat().st_size)
+            with tarfile.open(xz, "r:xz") as bundle:
+                self.assertEqual(bundle.extractfile("markitai").read(), fake_binary)
+                self.assertEqual(bundle.extractfile("LICENSE").read(), b"MIT")
             summary = json.loads(printed.getvalue())
             self.assertEqual(summary["extra_archives"][0]["archive"], xz.name)
 
