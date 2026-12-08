@@ -19,11 +19,12 @@ import unittest
 import pathlib
 import zipfile
 
-from ci_packages import (apply_path_remap, _sbom_without_local_paths, npm_command, packed_filename, source_snapshot, stage_node_licenses, supplement_wheel_licenses,
+from ci_packages import (apply_path_remap, apply_sqlite_trim_flags, _sbom_without_local_paths, npm_command,
+                         packed_filename, source_snapshot, stage_node_licenses, supplement_wheel_licenses,
                          verify_node_licenses, write_cli_zip, extract_cli_zip, doctor_probe, mcp_probe, identity, package_attribution,
                          write_single_binary_tar, extract_single_binary_tar, windows_cli_build, time_limits, main, pinned_maturin,
                          install_bundle, BUNDLE, BUNDLE_BUILD_MINUTES, BUNDLE_PROGRAMS, BUNDLE_TEST_MINUTES,
-                         apply_target_flags, MACOS_ARM64, NO_MACHINE_OUTLINER)
+                         apply_target_flags, MACOS_ARM64, NO_MACHINE_OUTLINER, SQLITE_TRIM_FLAGS)
 from cli_documentation import DOCUMENTATION_PATHS
 import bounded_run
 
@@ -169,6 +170,7 @@ class PackageValidationTests(unittest.TestCase):
         self.assertNotIn("--exclude", cargo)
         self.assertEqual(environments[1], environments[2])
         self.assertEqual(environments[1]["CARGO_RESOLVER_FEATURE_UNIFICATION"], "workspace")
+        self.assertEqual(environments[1]["LIBSQLITE3_FLAGS"].split(), list(SQLITE_TRIM_FLAGS))
         self.assertEqual(environments[1]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")[-4:],
                          ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"])
         release = self.root / "installed/release"
@@ -253,6 +255,20 @@ class PackageValidationTests(unittest.TestCase):
         self.assertEqual(apply_target_flags(dict(environment), MACOS_ARM64), environment)
         self.assertEqual(apply_target_flags({}, MACOS_ARM64), {"CARGO_ENCODED_RUSTFLAGS": NO_MACHINE_OUTLINER})
         self.assertEqual(NO_MACHINE_OUTLINER, "-Cllvm-args=--enable-machine-outliner=never")
+
+    def test_sqlite_trim_flags_preserve_caller_flags_and_stay_idempotent(self):
+        env = apply_sqlite_trim_flags({})
+        flags = env["LIBSQLITE3_FLAGS"].split()
+        self.assertEqual(flags, list(SQLITE_TRIM_FLAGS))
+        # Every token uses -D/-U syntax required by libsqlite3-sys's build.rs (cc translates for MSVC).
+        self.assertTrue(all(flag.startswith(("-D", "-U")) for flag in flags))
+        self.assertIn("-DSQLITE_OMIT_LOAD_EXTENSION", flags)
+        self.assertIn("-USQLITE_ENABLE_FTS5", flags)
+        # Idempotent on repeated calls and preserves existing caller flags first.
+        self.assertEqual(apply_sqlite_trim_flags(dict(env)), env)
+        custom = apply_sqlite_trim_flags({"LIBSQLITE3_FLAGS": "-DSQLITE_MAX_EXPR_DEPTH=200 -USQLITE_ENABLE_FTS5"})
+        self.assertEqual(custom["LIBSQLITE3_FLAGS"].split()[0], "-DSQLITE_MAX_EXPR_DEPTH=200")
+        self.assertEqual(custom["LIBSQLITE3_FLAGS"].split().count("-USQLITE_ENABLE_FTS5"), 1)
 
     def test_sbom_loses_every_local_path(self):
         # Synthetic build users the repository privacy check accepts. Cargo writes path
@@ -355,6 +371,8 @@ class PackageValidationTests(unittest.TestCase):
         self.assertNotIn("RUSTFLAGS", cli_environment)
         self.assertEqual(cli_environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"),
                          ["-Cdebuginfo=1", *remap, "-Ctarget-feature=+crt-static"])
+        self.assertEqual(binding_environment["LIBSQLITE3_FLAGS"].split(), list(SQLITE_TRIM_FLAGS))
+        self.assertEqual(cli_environment["LIBSQLITE3_FLAGS"].split(), list(SQLITE_TRIM_FLAGS))
         verify.assert_called_once_with(root / "target/cli-static-crt" / host / "release/markitai.exe", host)
         record = json.loads((output / "evidence.json").read_text())
         self.assertEqual(record["error"], "stop before execution")

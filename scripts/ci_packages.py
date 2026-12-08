@@ -88,6 +88,33 @@ def apply_target_flags(environment, target):
     return environment
 
 
+# Bundled libsqlite3-sys enables optional SQLite extensions that Markitai never
+# uses (loadable extensions, FTS3/FTS5, R-Tree, STAT4, Soundex, dbstat vtab).
+# libsqlite3-sys's build.rs requires `-D`/`-U` tokens in LIBSQLITE3_FLAGS and
+# forwards them through `cc`, which translates them to `/D`/`/U` for MSVC cl.exe.
+SQLITE_TRIM_FLAGS = (
+    "-USQLITE_ENABLE_LOAD_EXTENSION",
+    "-DSQLITE_OMIT_LOAD_EXTENSION",
+    "-USQLITE_ENABLE_FTS3",
+    "-USQLITE_ENABLE_FTS5",
+    "-USQLITE_ENABLE_RTREE",
+    "-USQLITE_ENABLE_STAT4",
+    "-USQLITE_SOUNDEX",
+    "-USQLITE_ENABLE_DBSTAT_VTAB",
+)
+
+
+def apply_sqlite_trim_flags(environment):
+    """Trim unused SQLite features from bundled libsqlite3-sys (~312 KiB stripped)."""
+    existing = environment.get("LIBSQLITE3_FLAGS", "").split()
+    merged = list(existing)
+    for flag in SQLITE_TRIM_FLAGS:
+        if flag not in merged:
+            merged.append(flag)
+    environment["LIBSQLITE3_FLAGS"] = " ".join(merged)
+    return environment
+
+
 def windows_cli_build(root, target, environment):
     """Isolate the static CRT to CLI target artifacts, never binding/host builds.
 
@@ -209,6 +236,7 @@ def build_bundle(root, target, output):
     workflow's `smoke-intel`. Nothing built here runs here.
     """
     environment = apply_path_remap(dict(os.environ, PYO3_PYTHON=sys.executable), root)
+    apply_sqlite_trim_flags(environment)
     environment.setdefault("MACOSX_DEPLOYMENT_TARGET", MACOS_MINIMUM)
     compile_dependencies_once(environment, target.endswith("-apple-darwin"))
     deadline = time.monotonic() + BUNDLE_BUILD_MINUTES * 60
@@ -906,6 +934,7 @@ def main():
     # Every cargo build below (workspace, the static-CRT CLI, maturin's wheel)
     # inherits this, so none ships local build paths.
     apply_path_remap(environment, root)
+    apply_sqlite_trim_flags(environment)
     compile_dependencies_once(environment, sys.platform == "darwin")
     for key in ["PYTHONPATH", "PYTHONHOME", "NODE_PATH", "NODE_OPTIONS"]:
         environment.pop(key, None)

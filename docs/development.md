@@ -30,6 +30,15 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release --locked -p markitai-cli
 ```
 
+## Fast local builds (opt-in)
+
+| Speedup | Setup / Usage |
+|---|---|
+| Affected-only gate | `python3.13 scripts/check.py --quick` (changed crates + helper tests) |
+| Parallel test runner | `cargo install cargo-nextest --locked` (auto-detected by `scripts/check.py`) |
+| Compiler cache | `RUSTC_WRAPPER=sccache` (install `sccache` to share crates across worktrees) |
+| Faster linker | Linux: `RUSTFLAGS="-C link-arg=-fuse-ld=mold"` (or `lld`); Windows: `RUSTFLAGS="-C linker=lld-link"` |
+
 ## Intel macOS from Apple silicon
 
 With `rustup target add x86_64-apple-darwin`, pass `--target x86_64-apple-darwin` to `clippy`, `test`, and `build --release`. Under Rosetta 2, Vision OCR fails without an error, CoreGraphics may crash on malformed PDFs (affected tests handle/skip with stderr notes), and AVX/AVX2 paths are absent.

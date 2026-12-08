@@ -500,6 +500,170 @@ fn archive_error(error: impl std::fmt::Display) -> Error {
     Error::Archive(error.to_string())
 }
 
+/// How this host stream-decompresses `.tar.xz` archives into `tar::Archive`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum XzExtractor {
+    /// `xz -dc -- <archive>` writes the raw uncompressed tar stream to stdout.
+    Xz,
+    /// `tar -P -cf - @<archive>` (bsdtar linked with liblzma, e.g. macOS
+    /// `/usr/bin/tar`) re-emits the archive as an uncompressed tar stream to
+    /// stdout without touching disk while preserving raw entry names for audit.
+    Bsdtar,
+}
+
+/// Whether this host can stream-decompress `.tar.xz` archives.
+pub(crate) fn can_extract_xz() -> bool {
+    xz_extractor().is_some()
+}
+
+pub(crate) fn xz_extractor() -> Option<XzExtractor> {
+    static DETECTED: std::sync::OnceLock<Option<XzExtractor>> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(detect_xz_extractor)
+}
+
+fn detect_xz_extractor() -> Option<XzExtractor> {
+    if std::process::Command::new("xz")
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return Some(XzExtractor::Xz);
+    }
+    let output = std::process::Command::new("tar")
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        if text.contains("bsdtar") && text.contains("liblzma") {
+            return Some(XzExtractor::Bsdtar);
+        }
+    }
+    None
+}
+
+fn unpack_tar<R: Read>(
+    reader: R,
+    destination: &Path,
+    account: &mut dyn FnMut(u64) -> Result<(), Error>,
+    written_error: &dyn Fn(io::Error) -> Error,
+) -> Result<(), Error> {
+    let mut archive = tar::Archive::new(reader);
+    for entry in archive.entries().map_err(archive_error)? {
+        let mut entry = entry.map_err(archive_error)?;
+        let raw = entry.path().map_err(archive_error)?.into_owned();
+        let name = safe_relative(&raw)
+            .ok_or_else(|| Error::Archive(format!("unsafe member {}", raw.display())))?;
+        let target = destination.join(&name);
+        match entry.header().entry_type() {
+            tar::EntryType::Directory => {
+                std::fs::create_dir_all(&target).map_err(written_error)?;
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                account(entry.size())?;
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(written_error)?;
+                }
+                let mut output = std::fs::File::create(&target)
+                    .and_then(|output| fault("unpack").map(|()| output))
+                    .map_err(written_error)?;
+                io::copy(&mut (&mut entry).take(UNPACKED_LIMIT), &mut output)
+                    .map_err(written_error)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = entry.header().mode().unwrap_or(0o644);
+                    let mode = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
+                    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
+                        .map_err(archive_error)?;
+                }
+            }
+            tar::EntryType::Symlink
+                if matches!(name.to_str(), Some("mkai" | "markitai-mcp"))
+                    && entry
+                        .link_name()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|link| link.as_os_str() == "markitai") => {}
+            other => {
+                return Err(Error::Archive(format!(
+                    "member {} of type {other:?}",
+                    raw.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_tar_xz(
+    archive: &Path,
+    destination: &Path,
+    account: &mut dyn FnMut(u64) -> Result<(), Error>,
+    written_error: &dyn Fn(io::Error) -> Error,
+) -> Result<(), Error> {
+    let extractor = xz_extractor()
+        .ok_or_else(|| Error::Archive("xz decompression is not available on this system".into()))?;
+    let mut command = match extractor {
+        XzExtractor::Xz => {
+            let mut cmd = std::process::Command::new("xz");
+            cmd.args(["-dc", "--"]).arg(archive);
+            cmd
+        }
+        XzExtractor::Bsdtar => {
+            let mut at_archive = OsString::from("@");
+            at_archive.push(archive.as_os_str());
+            let mut cmd = std::process::Command::new("tar");
+            cmd.args(["-P", "-cf", "-"]).arg(at_archive);
+            cmd
+        }
+    };
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(archive_error)?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Archive("missing decompressor stdout".into()))?;
+    let stderr_handle = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = err.take(4096).read_to_string(&mut text);
+            text
+        })
+    });
+    let unpack_result = unpack_tar(stdout, destination, account, written_error);
+    if unpack_result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    let stderr = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    unpack_result?;
+    match status {
+        Ok(exit) if exit.success() => Ok(()),
+        Ok(exit) => {
+            let detail = stderr.trim();
+            let reason = if detail.is_empty() {
+                format!("xz decompressor exited with {exit}")
+            } else {
+                detail.to_owned()
+            };
+            Err(Error::Archive(reason))
+        }
+        Err(error) => Err(archive_error(error)),
+    }
+}
+
 /// Unpack the archive into `work/unpacked`: plain files and folders only
 /// (the Unix archive's `mkai`/`markitai-mcp` links are left out: the install
 /// keeps its own), within size limits. Returns the unpacked folder.
@@ -526,7 +690,6 @@ pub(crate) fn unpack(work: &Work, downloaded: &Downloaded) -> Result<PathBuf, Er
         }
     };
     std::fs::create_dir(&destination).map_err(written_error)?;
-    let file = std::fs::File::open(&downloaded.archive).map_err(archive_error)?;
     let mut written = 0u64;
     let mut count = 0usize;
     let mut account = |size: u64| -> Result<(), Error> {
@@ -537,7 +700,9 @@ pub(crate) fn unpack(work: &Work, downloaded: &Downloaded) -> Result<PathBuf, Er
         }
         Ok(())
     };
-    if downloaded.archive.to_string_lossy().ends_with(".zip") {
+    let archive_name = downloaded.archive.to_string_lossy();
+    if archive_name.ends_with(".zip") {
+        let file = std::fs::File::open(&downloaded.archive).map_err(archive_error)?;
         let mut archive = zip::ZipArchive::new(file).map_err(archive_error)?;
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).map_err(archive_error)?;
@@ -570,52 +735,21 @@ pub(crate) fn unpack(work: &Work, downloaded: &Downloaded) -> Result<PathBuf, Er
                 return Err(Error::Archive(format!("short member {shown}")));
             }
         }
+    } else if archive_name.ends_with(".tar.xz") {
+        unpack_tar_xz(
+            &downloaded.archive,
+            &destination,
+            &mut account,
+            &written_error,
+        )?;
     } else {
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        for entry in archive.entries().map_err(archive_error)? {
-            let mut entry = entry.map_err(archive_error)?;
-            let raw = entry.path().map_err(archive_error)?.into_owned();
-            let name = safe_relative(&raw)
-                .ok_or_else(|| Error::Archive(format!("unsafe member {}", raw.display())))?;
-            let target = destination.join(&name);
-            match entry.header().entry_type() {
-                tar::EntryType::Directory => {
-                    std::fs::create_dir_all(&target).map_err(written_error)?;
-                }
-                tar::EntryType::Regular | tar::EntryType::Continuous => {
-                    account(entry.size())?;
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent).map_err(written_error)?;
-                    }
-                    let mut output = std::fs::File::create(&target)
-                        .and_then(|output| fault("unpack").map(|()| output))
-                        .map_err(written_error)?;
-                    io::copy(&mut (&mut entry).take(UNPACKED_LIMIT), &mut output)
-                        .map_err(written_error)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let mode = entry.header().mode().unwrap_or(0o644);
-                        let mode = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
-                            .map_err(archive_error)?;
-                    }
-                }
-                tar::EntryType::Symlink
-                    if matches!(name.to_str(), Some("mkai" | "markitai-mcp"))
-                        && entry
-                            .link_name()
-                            .ok()
-                            .flatten()
-                            .is_some_and(|link| link.as_os_str() == "markitai") => {}
-                other => {
-                    return Err(Error::Archive(format!(
-                        "member {} of type {other:?}",
-                        raw.display()
-                    )));
-                }
-            }
-        }
+        let file = std::fs::File::open(&downloaded.archive).map_err(archive_error)?;
+        unpack_tar(
+            flate2::read::GzDecoder::new(file),
+            &destination,
+            &mut account,
+            &written_error,
+        )?;
     }
     let _ = std::fs::remove_file(&downloaded.archive);
     Ok(destination)
@@ -1734,6 +1868,129 @@ pub(crate) mod tests {
             program(&unpacked, Script::Shell),
             Err(Error::Archive(_))
         ));
+    }
+
+    fn tar_raw(files: &[(&str, &[u8], u32)], links: &[(&str, &str)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, bytes, mode) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(*mode);
+            header.set_entry_type(tar::EntryType::Regular);
+            // Written raw: the builder itself refuses the unsafe names tests need.
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            builder.append(&header, *bytes).unwrap();
+        }
+        for (name, target) in links {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            builder.append_link(&mut header, name, target).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn tar_xz_bytes(files: &[(&str, &[u8], u32)], links: &[(&str, &str)]) -> Option<Vec<u8>> {
+        let raw = tar_raw(files, links);
+        match xz_extractor()? {
+            XzExtractor::Xz => {
+                let mut child = std::process::Command::new("xz")
+                    .args(["-c", "-1"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok()?;
+                child.stdin.take()?.write_all(&raw).ok()?;
+                let output = child.wait_with_output().ok()?;
+                output.status.success().then_some(output.stdout)
+            }
+            XzExtractor::Bsdtar => {
+                let tmp = tempfile::tempdir().ok()?;
+                let raw_path = tmp.path().join("in.tar");
+                let xz_path = tmp.path().join("out.tar.xz");
+                std::fs::write(&raw_path, &raw).ok()?;
+                let mut at_raw = OsString::from("@");
+                at_raw.push(raw_path.as_os_str());
+                let status = std::process::Command::new("tar")
+                    .args(["-P", "-cJf"])
+                    .arg(&xz_path)
+                    .arg(at_raw)
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .ok()?;
+                status
+                    .success()
+                    .then(|| std::fs::read(&xz_path).ok())
+                    .flatten()
+            }
+        }
+    }
+
+    #[test]
+    fn tar_xz_archives_unpack_with_the_same_safety_checks_as_tar_gz() {
+        let Some(bytes) = tar_xz_bytes(
+            &[
+                ("markitai", b"#!/bin/sh\necho markitai 2.4.0\n", 0o755),
+                ("docs/index.md", b"docs", 0o644),
+            ],
+            &[("mkai", "markitai"), ("markitai-mcp", "markitai")],
+        ) else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let install = shell_install(root.path());
+        let work = prepare(&install).unwrap();
+        let archive = work.path.join("a.tar.xz");
+        std::fs::write(&archive, &bytes).unwrap();
+        let unpacked = unpack(
+            &work,
+            &Downloaded {
+                archive,
+                size: bytes.len() as u64,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            program(&unpacked, Script::Shell).unwrap(),
+            unpacked.join("markitai")
+        );
+        assert_eq!(read(&unpacked.join("docs/index.md")), "docs");
+        assert!(!unpacked.join("mkai").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(unpacked.join("markitai"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        // Unsafe paths and unexpected symlinks are refused inside .tar.xz too.
+        for (files, links) in [
+            (vec![], vec![("docs", "/etc")]),
+            (vec![("../escape", b"x".as_slice(), 0o644)], vec![]),
+            (vec![("/abs", b"x".as_slice(), 0o644)], vec![]),
+        ] {
+            let work = prepare(&install).unwrap();
+            let archive = work.path.join("bad.tar.xz");
+            std::fs::write(&archive, tar_xz_bytes(&files, &links).unwrap()).unwrap();
+            let result = unpack(&work, &Downloaded { archive, size: 0 });
+            assert!(matches!(result, Err(Error::Archive(_))), "{result:?}");
+        }
+        // Corrupted .tar.xz fails cleanly as an Archive error.
+        let work = prepare(&install).unwrap();
+        let corrupt = work.path.join("corrupt.tar.xz");
+        std::fs::write(&corrupt, b"not a valid xz stream").unwrap();
+        let result = unpack(
+            &work,
+            &Downloaded {
+                archive: corrupt,
+                size: 21,
+            },
+        );
+        assert!(matches!(result, Err(Error::Archive(_))), "{result:?}");
     }
 
     #[test]

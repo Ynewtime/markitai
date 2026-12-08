@@ -6,8 +6,8 @@
 #   curl -fsSL https://markitai.dev/setup.sh | sh                    # install or update
 #   curl -fsSL https://markitai.dev/setup.sh | sh -s -- --uninstall  # remove it
 #
-# It downloads markitai-v<version>-<target>.tar.gz and the release's SHA256SUMS,
-# checks the archive against it, and installs `markitai` with its `mkai` and
+# It downloads markitai-v<version>-<target>.tar.xz (or .tar.gz fallback) and the release's
+# SHA256SUMS, checks the archive against it, and installs `markitai` with its `mkai` and
 # `markitai-mcp` links into ~/.local/bin; the license notices and offline guides
 # the archive carries go to ~/.local/share/markitai/current. No root needed.
 #
@@ -309,8 +309,16 @@ check_hash_tool() {
         command -v openssl >/dev/null 2>&1 || fail "$(msg error_hash_tool)"
 }
 
+# True when this host can extract .tar.xz: either `xz` is on PATH (GNU tar /
+# bsdtar) or `tar` itself is linked against liblzma (stock macOS bsdtar).
+can_extract_xz() {
+    command -v xz >/dev/null 2>&1 && return 0
+    tar --version 2>/dev/null | grep -qi 'liblzma'
+}
+
 # Sets VERSION and ARCHIVE from the release's SHA256SUMS (the latest
-# release's, unless MARKITAI_VERSION names one).
+# release's, unless MARKITAI_VERSION names one). Prefers .tar.xz when the host
+# can extract it and the release ships one, falling back cleanly to .tar.gz.
 resolve_release() {
     if [ -n "${MARKITAI_VERSION:-}" ]; then
         _wanted=${MARKITAI_VERSION#v}
@@ -324,12 +332,21 @@ resolve_release() {
         _sums_url="$BASE/latest/download/SHA256SUMS"
     fi
     download "$_sums_url" "$WORK/SHA256SUMS" 2>"$WORK/error" || fail "$(msg error_download)" "$_sums_url"
-    _line=$(grep -E "^[0-9a-f]{64}  markitai-v[^ ]+-$TARGET\.tar\.gz\$" "$WORK/SHA256SUMS" | head -n 1) || true
+    _line=""
+    if can_extract_xz; then
+        _line=$(grep -E "^[0-9a-f]{64}  markitai-v[^ ]+-$TARGET\.tar\.xz\$" "$WORK/SHA256SUMS" | head -n 1) || true
+    fi
+    if [ -z "$_line" ]; then
+        _line=$(grep -E "^[0-9a-f]{64}  markitai-v[^ ]+-$TARGET\.tar\.gz\$" "$WORK/SHA256SUMS" | head -n 1) || true
+    fi
     [ -n "$_line" ] || fail "$(msg error_no_asset)" "$TARGET ($_sums_url)"
     EXPECTED_SHA256=${_line%% *}
     ARCHIVE=${_line#*  }
     VERSION=${ARCHIVE#markitai-v}
-    VERSION=${VERSION%-"$TARGET".tar.gz}
+    case "$ARCHIVE" in
+        *.tar.xz) VERSION=${VERSION%-"$TARGET".tar.xz} ;;
+        *) VERSION=${VERSION%-"$TARGET".tar.gz} ;;
+    esac
     if [ -n "${MARKITAI_VERSION:-}" ] && [ "$VERSION" != "$_wanted" ]; then
         fail "$(msg error_no_asset)" "$ARCHIVE"
     fi
@@ -378,7 +395,14 @@ link_alias() {
 install_release() {
     _unpacked="$WORK/unpacked"
     mkdir "$_unpacked"
-    tar -xzf "$WORK/$ARCHIVE" -C "$_unpacked" 2>"$WORK/error" || fail "tar -xzf $ARCHIVE" "$(cat "$WORK/error")"
+    case "$ARCHIVE" in
+        *.tar.xz)
+            tar -xJf "$WORK/$ARCHIVE" -C "$_unpacked" 2>"$WORK/error" || fail "tar -xJf $ARCHIVE" "$(cat "$WORK/error")"
+            ;;
+        *)
+            tar -xzf "$WORK/$ARCHIVE" -C "$_unpacked" 2>"$WORK/error" || fail "tar -xzf $ARCHIVE" "$(cat "$WORK/error")"
+            ;;
+    esac
     [ -f "$_unpacked/markitai" ] || fail "$(msg error_run)" "markitai is missing from $ARCHIVE"
     if ! _reported=$("$_unpacked/markitai" --version 2>&1); then
         fail "$(msg error_run)" "$_reported"

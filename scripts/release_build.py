@@ -48,8 +48,8 @@ import tarfile
 import tempfile
 import zipfile
 
-from ci_packages import (MACOS_MINIMUM, VISION_READER, _open_tar, apply_path_remap, apply_target_flags,
-                         build_windows_shim, cli_attribution, doctor_probe, identity, mcp_probe,
+from ci_packages import (MACOS_MINIMUM, VISION_READER, _open_tar, apply_path_remap, apply_sqlite_trim_flags,
+                         apply_target_flags, build_windows_shim, cli_attribution, doctor_probe, identity, mcp_probe,
                          package_attribution, pinned_maturin, supplement_wheel_licenses,
                          windows_cli_build, write_cli_zip, write_single_binary_tar)
 from cli_documentation import cli_documentation
@@ -346,6 +346,7 @@ def build_environment():
     if "SOURCE_DATE_EPOCH" not in environment:
         environment["SOURCE_DATE_EPOCH"] = capture(["git", "log", "-1", "--format=%ct"], cwd=ROOT).strip()
     apply_path_remap(environment, ROOT)
+    apply_sqlite_trim_flags(environment)
     return environment
 
 
@@ -391,7 +392,7 @@ def check_macos_extension(wheel, target, minimum):
         raise SystemExit(f"{names[0]} records macOS {found}, not {minimum}")
 
 
-def build_cli(target, output, compression="gz"):
+def build_cli(target, output, compression="gz", also_xz=False):
     if target not in TARGETS:
         raise SystemExit(f"Not a release target: {target}")
     check_build_host(target, host_target())
@@ -429,6 +430,7 @@ def build_cli(target, output, compression="gz"):
         archive.unlink()
     licenses = release_attribution(ROOT)
     documentation = cli_documentation(ROOT)
+    extra_archives = []
     if windows:
         # Tiny (~4 KiB) zero-CRT Win32 launcher shim for mkai.exe and markitai-mcp.exe
         # avoids triplicating the full ~50 MB markitai.exe inside the non-solid ZIP.
@@ -436,8 +438,16 @@ def build_cli(target, output, compression="gz"):
         write_cli_zip(binary, shim, archive, licenses, True, documentation, mcp=shim)
     else:
         write_single_binary_tar(binary, archive, licenses, documentation)
-    print(json.dumps({"archive": archive.name, **identity(archive), "executable": {**identity(binary), **info}},
-                     indent=2), flush=True)
+        if also_xz and compression != "xz":
+            xz_archive = output / archive_name(version, target, "xz")
+            if xz_archive.exists():
+                xz_archive.unlink()
+            write_single_binary_tar(binary, xz_archive, licenses, documentation)
+            extra_archives.append(xz_archive)
+    summary = {"archive": archive.name, **identity(archive), "executable": {**identity(binary), **info}}
+    if extra_archives:
+        summary["extra_archives"] = [{"archive": extra.name, **identity(extra)} for extra in extra_archives]
+    print(json.dumps(summary, indent=2), flush=True)
     return archive
 
 
@@ -488,20 +498,24 @@ def check_release_licenses(directory, version=None):
     expected = release_attribution(ROOT)
     problems, checked = [], []
     for target, tag in TARGETS.items():
-        archive = directory / archive_name(version, target)
+        candidates = ([directory / archive_name(version, target)] if target in WINDOWS_TARGETS
+                      else [directory / archive_name(version, target, c) for c in UNIX_ARCHIVE_COMPRESSIONS])
         wheel = directory / f"markitai-{python_version(version)}-cp310-abi3-{tag}.whl"
         sets = {}
-        if archive.is_file():
-            sets[archive.name] = archive_attribution(archive)
+        for archive in candidates:
+            if archive.is_file():
+                sets[archive.name] = archive_attribution(archive)
         if wheel.is_file():
             sets[wheel.name] = wheel_attribution(wheel)
         for name, found in sets.items():
             problems += attribution_differences(name, found, expected)
             checked.append(name)
-        if len(sets) == 2:
-            first, second = sets.values()
-            if first != second:
-                problems.append(f"{archive.name} and {wheel.name} carry different license sets")
+        if len(sets) >= 2:
+            items = list(sets.items())
+            first_name, first_set = items[0]
+            for other_name, other_set in items[1:]:
+                if first_set != other_set:
+                    problems.append(f"{first_name} and {other_name} carry different license sets")
     if not checked:
         raise SystemExit(f"No release archives or wheels for {version} in {directory}")
     if problems:
@@ -754,17 +768,19 @@ NOTES_ASSET = "RELEASE-NOTES.md"
 NOTES_ZH_ASSET = "RELEASE-NOTES.zh.md"
 
 
-def expected_assets(version):
+def expected_assets(version, include_xz=False):
     """Every file a release carries besides SHA256SUMS: archives, wheels, the sdist, the notes."""
     python = python_version(version)
     names = {archive_name(version, target) for target in TARGETS}
+    if include_xz:
+        names |= {archive_name(version, target, "xz") for target in TARGETS if target not in WINDOWS_TARGETS}
     names |= {f"markitai-{python}-cp310-abi3-{tag}.whl" for tag in TARGETS.values()}
     names.add(f"markitai-{python}.tar.gz")
     names |= {NOTES_ASSET, NOTES_ZH_ASSET}
     return names
 
 
-def write_sums(directory, version=None):
+def write_sums(directory, version=None, include_xz=False):
     """`sha256sum -c`-compatible lines for every file but SHA256SUMS itself;
     with `version`, exactly the assets that release carries."""
     files = sorted(path for path in directory.iterdir() if path.is_file() and path.name != "SHA256SUMS")
@@ -772,7 +788,7 @@ def write_sums(directory, version=None):
         raise SystemExit(f"No release assets in {directory}")
     if version is not None:
         found = {path.name for path in files}
-        expected = expected_assets(version)
+        expected = expected_assets(version, include_xz=include_xz)
         if found != expected:
             raise SystemExit(f"Release assets differ: missing {sorted(expected - found)}, "
                              f"unexpected {sorted(found - expected)}")
@@ -802,12 +818,15 @@ def main(argv=None):
         if name == "cli":
             command.add_argument("--compression", choices=UNIX_ARCHIVE_COMPRESSIONS, default="gz",
                                  help="Unix tar compression format (default: gz; xz/zst for smaller archives)")
+            command.add_argument("--also-xz", action="store_true",
+                                 help="also emit a companion .tar.xz alongside a Unix .tar.gz archive")
     sdist = commands.add_parser("sdist")
     sdist.add_argument("--output", type=Path, required=True, metavar="DIR",
                        help="the folder the source distribution is written to (made if missing)")
     smoke = commands.add_parser("smoke", description="Extract a release archive and exercise the installed CLI.")
     smoke.add_argument("--target", required=True, help="the archive's target triple")
-    smoke.add_argument("archive", type=Path, help="a markitai-v<version>-<target> archive that `cli` wrote")
+    smoke.add_argument("archives", nargs="+", type=Path,
+                       help="one or more markitai-v<version>-<target> archives that `cli` wrote")
     wheel_smoke = commands.add_parser("smoke-wheel")
     wheel_smoke.add_argument("--python", default=sys.executable)
     wheel_smoke.add_argument("--no-tests", action="store_true", help="skip bindings/python/tests")
@@ -820,6 +839,8 @@ def main(argv=None):
     licenses.add_argument("directory", type=Path)
     sums = commands.add_parser("sums")
     sums.add_argument("--version", help="require exactly this release's assets")
+    sums.add_argument("--dual-xz", action="store_true",
+                      help="require both .tar.gz and .tar.xz for Unix targets")
     sums.add_argument("directory", type=Path)
     args = parser.parse_args(argv)
 
@@ -843,13 +864,14 @@ def main(argv=None):
             return NO_NOTES
         args.output.write_text(body, encoding="utf-8")
     elif args.command == "cli":
-        build_cli(args.target, args.output.resolve(), compression=args.compression)
+        build_cli(args.target, args.output.resolve(), compression=args.compression, also_xz=args.also_xz)
     elif args.command == "wheel":
         build_wheel(args.target, args.output.resolve())
     elif args.command == "sdist":
         build_sdist(args.output.resolve())
     elif args.command == "smoke":
-        smoke_archive(args.archive.resolve(), args.target)
+        for archive in args.archives:
+            smoke_archive(archive.resolve(), args.target)
     elif args.command == "smoke-wheel":
         smoke_wheel(args.wheel.resolve(), args.python, not args.no_tests)
     elif args.command == "smoke-sdist":
@@ -857,7 +879,7 @@ def main(argv=None):
     elif args.command == "licenses":
         check_release_licenses(args.directory, args.version)
     elif args.command == "sums":
-        write_sums(args.directory, args.version)
+        write_sums(args.directory, args.version, include_xz=args.dual_xz)
     return 0
 
 

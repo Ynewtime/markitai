@@ -202,6 +202,11 @@ class AssetTests(unittest.TestCase):
         self.assertIn("RELEASE-NOTES.zh.md", assets)
         self.assertIn("markitai-2.0.0-cp310-abi3-manylinux_2_28_aarch64.whl", assets)
         self.assertIn("markitai-2.0.0.tar.gz", assets)
+        dual = expected_assets("2.0.0", include_xz=True)
+        self.assertEqual(len(dual), 19)
+        self.assertIn("markitai-v2.0.0-aarch64-apple-darwin.tar.xz", dual)
+        self.assertIn("markitai-v2.0.0-x86_64-unknown-linux-gnu.tar.xz", dual)
+        self.assertNotIn("markitai-v2.0.0-x86_64-pc-windows-msvc.tar.xz", dual)
 
     def test_sums_require_the_release_assets(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -216,6 +221,14 @@ class AssetTests(unittest.TestCase):
             (folder / "stray.txt").write_text("x")
             with self.assertRaises(SystemExit):
                 write_sums(folder, "2.0.0")
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for name in expected_assets("2.0.0", include_xz=True):
+                (folder / name).write_bytes(name.encode())
+            with contextlib.redirect_stdout(io.StringIO()):
+                write_sums(folder, "2.0.0", include_xz=True)
+            lines = (folder / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 19)
 
     def test_workflow_and_setup_scripts_use_the_release_targets(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -363,6 +376,25 @@ class LicenseSetTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as printed:
                 release_build.check_release_licenses(folder, "9.8.7")
             self.assertIn("2 packages", printed.getvalue())
+            # Companion .tar.xz archive is checked alongside .tar.gz and the wheel.
+            xz = folder / archive_name("9.8.7", "aarch64-unknown-linux-gnu", "xz")
+            members = [("markitai", "file", 0o755, b"\x7fELF"), ("mkai", "link", 0o777, "markitai"),
+                       ("README.md", "file", 0o644, b"# guide"),
+                       *((name, "file", 0o644, value) for name, value in licenses.items())]
+            with tarfile.open(xz, "w:xz") as bundle:
+                for name, kind, mode, value in members:
+                    info = tarfile.TarInfo(name)
+                    info.mode = mode
+                    if kind == "link":
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = value
+                        bundle.addfile(info)
+                    else:
+                        info.size = len(value)
+                        bundle.addfile(info, io.BytesIO(value))
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                release_build.check_release_licenses(folder, "9.8.7")
+            self.assertIn("3 packages", printed.getvalue())
         with tempfile.TemporaryDirectory() as directory:
             self.write(Path(directory), "9.8.7", licenses, drop="vendor/web/Inter-OFL.txt")
             with self.assertRaises(SystemExit) as raised:
@@ -504,6 +536,44 @@ class CrossBuildTests(unittest.TestCase):
                       inspect.getsource(package_cli_target.main))
         self.assertIs(release_build.apply_target_flags, ci_packages.apply_target_flags)
         self.assertIn("aarch64-apple-darwin", TARGETS)
+
+    def test_build_environment_sets_sqlite_trim_flags(self):
+        with patch.dict(os.environ, {"HOME": str(ROOT), "USERPROFILE": str(ROOT),
+                                     "SOURCE_DATE_EPOCH": "1700000000"}, clear=True):
+            env = release_build.build_environment()
+        self.assertEqual(env["LIBSQLITE3_FLAGS"].split(), list(ci_packages.SQLITE_TRIM_FLAGS))
+
+    def test_build_cli_also_xz_writes_both_archives_from_one_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            target = "x86_64-unknown-linux-gnu"
+            target_dir = work / "target"
+            binary = target_dir / target / "release" / "markitai"
+            out = work / "dist"
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append((command, kwargs["env"]))
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.write_bytes(b"\x7fELF" + b"payload" * 2048 + b"GLIBC_2.28\x00")
+                binary.chmod(0o755)
+
+            licenses = {"LICENSE": b"MIT", "NOTICE": b"notice"}
+            with (patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target_dir), "SOURCE_DATE_EPOCH": "1700000000"}),
+                  patch.object(release_build, "host_target", return_value=target),
+                  patch.object(release_build, "run", side_effect=fake_run),
+                  patch.object(release_build, "verify_target_executable", return_value={"arch": "x86_64"}),
+                  patch.object(release_build, "release_attribution", return_value=licenses),
+                  patch.object(release_build, "cli_documentation", return_value=None),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                gz = release_build.build_cli(target, out, compression="gz", also_xz=True)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1]["LIBSQLITE3_FLAGS"].split(), list(ci_packages.SQLITE_TRIM_FLAGS))
+            xz = out / gz.name.replace(".tar.gz", ".tar.xz")
+            self.assertTrue(gz.is_file() and xz.is_file())
+            self.assertLess(xz.stat().st_size, gz.stat().st_size)
+            summary = json.loads(printed.getvalue())
+            self.assertEqual(summary["extra_archives"][0]["archive"], xz.name)
 
     def test_a_macos_wheel_extension_names_its_target_and_minimum(self):
         def bundle(cpu, minimum):

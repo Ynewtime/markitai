@@ -115,6 +115,38 @@ impl Releases {
         );
     }
 
+    /// A dual-format Unix release carrying both `.tar.xz` and `.tar.gz` in SHA256SUMS.
+    #[cfg(unix)]
+    fn publish_dual_xz(&self, version: &str, program: &str) -> bool {
+        let target = target();
+        let gz_name = format!("markitai-v{version}-{target}.tar.gz");
+        let xz_name = format!("markitai-v{version}-{target}.tar.xz");
+        let files = [
+            ("markitai", program.as_bytes(), 0o755),
+            ("LICENSE", b"MIT\n".as_slice(), 0o644),
+            ("docs/index.md", format!("# {version}\n").as_bytes(), 0o644),
+        ];
+        let Some(xz_archive) = tar_xz(&files) else {
+            return false;
+        };
+        let gz_archive = tar_gz(&files);
+        let gz_digest = hex(&<sha2::Sha256 as sha2::Digest>::digest(&gz_archive));
+        let xz_digest = hex(&<sha2::Sha256 as sha2::Digest>::digest(&xz_archive));
+        self.put(version, &gz_name, gz_archive);
+        self.put(version, &xz_name, xz_archive);
+        self.put(
+            version,
+            "SHA256SUMS",
+            format!("{gz_digest}  {gz_name}\n{xz_digest}  {xz_name}\n").into_bytes(),
+        );
+        self.put(
+            version,
+            "RELEASE-NOTES.md",
+            b"Smaller xz archive.\n".to_vec(),
+        );
+        true
+    }
+
     /// A Windows release laid out as the real zip (release_build.py: the
     /// three EXEs, LICENSE, NOTICE): this binary as `markitai.exe`, posed as
     /// `version` by its pose file, which also says whether it fails to start.
@@ -256,6 +288,52 @@ fn tar_gz(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
         builder.append_link(&mut header, link, "markitai").unwrap();
     }
     builder.into_inner().unwrap().finish().unwrap()
+}
+
+#[cfg(unix)]
+fn tar_xz(files: &[(&str, &[u8], u32)]) -> Option<Vec<u8>> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, bytes, mode) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(*mode);
+        builder.append_data(&mut header, name, *bytes).unwrap();
+    }
+    for link in ["mkai", "markitai-mcp"] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        builder.append_link(&mut header, link, "markitai").unwrap();
+    }
+    let raw = builder.into_inner().unwrap();
+    if let Ok(mut child) = Command::new("xz")
+        .args(["-c", "-1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+    {
+        child.stdin.take()?.write_all(&raw).ok()?;
+        let output = child.wait_with_output().ok()?;
+        if output.status.success() {
+            return Some(output.stdout);
+        }
+    }
+    let tmp = tempfile::tempdir().ok()?;
+    let raw_path = tmp.path().join("in.tar");
+    let xz_path = tmp.path().join("out.tar.xz");
+    std::fs::write(&raw_path, &raw).ok()?;
+    let mut at_raw = std::ffi::OsString::from("@");
+    at_raw.push(raw_path.as_os_str());
+    let status = Command::new("tar")
+        .args(["-P", "-cJf"])
+        .arg(&xz_path)
+        .arg(at_raw)
+        .status()
+        .ok()?;
+    status
+        .success()
+        .then(|| std::fs::read(&xz_path).ok())
+        .flatten()
 }
 
 /// An isolated home; `program` is the markitai the commands run.
@@ -722,10 +800,11 @@ fn a_copy_no_setup_script_installed_gets_the_setup_command_and_changes_nothing()
     assert!(stderr.contains("markitai.dev/setup."), "{stderr}");
     // Only the check and the notes were asked for: no archive.
     assert!(
-        releases
-            .requests()
-            .iter()
-            .all(|request| !request.contains(".tar.gz") && !request.contains(".zip")),
+        releases.requests().iter().all(|request| {
+            !request.contains(".tar.gz")
+                && !request.contains(".tar.xz")
+                && !request.contains(".zip")
+        }),
         "{:?}",
         releases.requests()
     );
@@ -842,6 +921,37 @@ mod unix {
             .collect();
         names.sort();
         assert_eq!(names, ["markitai", "markitai-mcp", "mkai"]);
+    }
+
+    #[test]
+    fn a_setup_install_prefers_tar_xz_over_tar_gz_when_available() {
+        let releases = Releases::start("2.2.0");
+        if !releases.publish_dual_xz("2.2.0", "#!/bin/sh\necho \"markitai 2.2.0\"\n") {
+            return;
+        }
+        let home = Home::setup_sh("2.1.0");
+        let (stdout, stderr, code) = text(&home.run(&releases, &["update", "--json"], &[]));
+        assert_eq!(code, 0, "{stderr}");
+        let answer: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            (&answer["method"], &answer["action"]),
+            (&json!("setup"), &json!("updated"))
+        );
+        let requests = releases.requests();
+        assert!(
+            requests.iter().any(|r| r.contains(".tar.xz")),
+            "expected .tar.xz request, got {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|r| !r.contains(".tar.gz")),
+            "should not fetch .tar.gz when .tar.xz is available: {requests:?}"
+        );
+        let program = home.path("home/.local/bin/markitai");
+        let version = Command::new(&program).arg("--version").output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&version.stdout).trim(),
+            "markitai 2.2.0"
+        );
     }
 
     #[test]

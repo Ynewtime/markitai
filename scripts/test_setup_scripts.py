@@ -83,9 +83,9 @@ def shell_target():
     return f"{machine}-{system}"
 
 
-def release_tar(version, target):
+def release_tar(version, target, compression="gz"):
     data = io.BytesIO()
-    with tarfile.open(fileobj=data, mode="w:gz") as bundle:
+    with tarfile.open(fileobj=data, mode=f"w:{compression}") as bundle:
         script = FAKE_MARKITAI.replace("@VERSION@", version).encode()
         members = [("markitai", 0o755, script), ("LICENSE", 0o644, b"MIT\n"), ("NOTICE", 0o644, b"notice\n"),
                    ("licenses/example/LICENSE", 0o644, b"x\n"), ("llms.txt", 0o644, b"# guide\n")]
@@ -443,6 +443,54 @@ class SetupShTests(unittest.TestCase):
         self.assertEqual((bin_dir / "mkai").read_bytes(), b"\x7fELF someone else's tool")
         self.assertEqual(os.readlink(bin_dir / "markitai-mcp"), "markitai")
         self.assertFalse((bin_dir / "markitai").is_symlink())
+
+    def test_prefers_tar_xz_when_available_and_falls_back_to_tar_gz(self):
+        # Publish a dual-format release with both .tar.xz and .tar.gz.
+        self.releases.publish("2.1.0", {
+            f"markitai-v2.1.0-{self.target}.tar.gz": release_tar("2.1.0", self.target, "gz"),
+            f"markitai-v2.1.0-{self.target}.tar.xz": release_tar("2.1.0", self.target, "xz"),
+        }, latest=True)
+        # Host supports xz (either xz binary or liblzma bsdtar): prefers .tar.xz.
+        result = self.run_setup(MARKITAI_INSTALL_OPTIONAL="0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"markitai-v2.1.0-{self.target}.tar.xz", result.stdout)
+        self.assertEqual(
+            bounded_run.output([self.home / ".local/bin/markitai", "--version"], text=True).strip(),
+            "markitai 2.1.0",
+        )
+        # Simulated minimal host without xz or liblzma tar: falls back cleanly to .tar.gz.
+        no_xz_tools = self.work / "no-xz-tools"
+        no_xz_tools.mkdir()
+        real_tar = shutil.which("tar")
+        for name in ["awk", "cat", "chmod", "cp", "curl", "cut", "env", "getconf", "grep", "gzip", "head",
+                     "id", "ln", "ls", "mkdir", "mktemp", "mv", "openssl", "readlink", "rm", "sed", "sh",
+                     "sha256sum", "shasum", "sysctl", "tr", "uname", "wget"]:
+            found = shutil.which(name)
+            if found:
+                (no_xz_tools / name).symlink_to(found)
+        # Fake tar wrapper reporting GNU tar without liblzma (so can_extract_xz fails)
+        # while delegating real extraction to the system tar.
+        (no_xz_tools / "tar").write_text(
+            f'#!/bin/sh\nif [ "${{1:-}}" = --version ]; then echo "tar (GNU tar) 1.35"; exit 0; fi\n'
+            f'exec "{real_tar}" "$@"\n',
+            encoding="utf-8",
+        )
+        (no_xz_tools / "tar").chmod(0o755)
+        fallback = self.run_setup(PATH=str(no_xz_tools), MARKITAI_INSTALL_OPTIONAL="0")
+        self.assertEqual(fallback.returncode, 0, fallback.stdout + fallback.stderr)
+        self.assertIn(f"markitai-v2.1.0-{self.target}.tar.gz", fallback.stdout)
+        self.assertNotIn(".tar.xz", fallback.stdout)
+        # .tar.xz-only release works cleanly on xz-capable hosts.
+        self.releases.publish("2.1.1", {
+            f"markitai-v2.1.1-{self.target}.tar.xz": release_tar("2.1.1", self.target, "xz"),
+        }, latest=True)
+        xz_only = self.run_setup(MARKITAI_INSTALL_OPTIONAL="0")
+        self.assertEqual(xz_only.returncode, 0, xz_only.stdout + xz_only.stderr)
+        self.assertIn(f"markitai-v2.1.1-{self.target}.tar.xz", xz_only.stdout)
+        self.assertEqual(
+            bounded_run.output([self.home / ".local/bin/markitai", "--version"], text=True).strip(),
+            "markitai 2.1.1",
+        )
 
 
 PS_LOAD = r"""

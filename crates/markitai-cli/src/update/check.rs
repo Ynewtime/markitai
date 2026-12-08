@@ -397,25 +397,43 @@ pub(crate) fn sums(base: &Base, version: &Version, timeouts: Timeouts) -> Result
 }
 
 /// The archive line for `target` in a SHA256SUMS: its digest and name.
+/// On Unix targets, prefers `.tar.xz` when available and extractable on this
+/// host, falling back cleanly to `.tar.gz` for older releases or minimal hosts.
 pub(crate) fn archive_line(
     sums: &str,
     version: &Version,
     target: &str,
 ) -> Option<(String, String)> {
-    let extension = if target.contains("windows") {
-        "zip"
+    archive_line_with_xz(sums, version, target, super::install::can_extract_xz())
+}
+
+pub(crate) fn archive_line_with_xz(
+    sums: &str,
+    version: &Version,
+    target: &str,
+    allow_xz: bool,
+) -> Option<(String, String)> {
+    let extensions: &[&str] = if target.contains("windows") {
+        &["zip"]
+    } else if allow_xz {
+        &["tar.xz", "tar.gz"]
     } else {
-        "tar.gz"
+        &["tar.gz"]
     };
-    let wanted = format!("markitai-v{version}-{target}.{extension}");
-    sums.lines().find_map(|line| {
-        let (digest, name) = line.trim_end_matches('\r').split_once("  ")?;
-        let digest = digest.trim();
-        (name == wanted
-            && digest.len() == 64
-            && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| (digest.to_ascii_lowercase(), wanted.clone()))
-    })
+    for extension in extensions {
+        let wanted = format!("markitai-v{version}-{target}.{extension}");
+        if let Some(found) = sums.lines().find_map(|line| {
+            let (digest, name) = line.trim_end_matches('\r').split_once("  ")?;
+            let digest = digest.trim();
+            (name == wanted
+                && digest.len() == 64
+                && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| (digest.to_ascii_lowercase(), wanted.clone()))
+        }) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// The release's one-line description, from its `RELEASE-NOTES.md` (or
@@ -826,5 +844,44 @@ pub(crate) mod tests {
             "markitai-v2.2.0-x86_64-unknown-linux-gnu.tar.gz"
         );
         assert_eq!(archive_line(&sums, &version, "aarch64-apple-darwin"), None);
+    }
+
+    #[test]
+    fn archive_line_prefers_tar_xz_when_supported_and_falls_back_to_tar_gz() {
+        let version = Version::parse("2.4.0").unwrap();
+        let target = "aarch64-apple-darwin";
+        let xz_digest = "1".repeat(64);
+        let gz_digest = "2".repeat(64);
+        let dual_sums = format!(
+            "{gz_digest}  markitai-v2.4.0-{target}.tar.gz\n{xz_digest}  markitai-v2.4.0-{target}.tar.xz\n"
+        );
+        assert_eq!(
+            archive_line_with_xz(&dual_sums, &version, target, true),
+            Some((
+                xz_digest.clone(),
+                format!("markitai-v2.4.0-{target}.tar.xz")
+            ))
+        );
+        assert_eq!(
+            archive_line_with_xz(&dual_sums, &version, target, false),
+            Some((
+                gz_digest.clone(),
+                format!("markitai-v2.4.0-{target}.tar.gz")
+            ))
+        );
+        let gz_only = format!("{gz_digest}  markitai-v2.4.0-{target}.tar.gz\n");
+        assert_eq!(
+            archive_line_with_xz(&gz_only, &version, target, true),
+            Some((gz_digest, format!("markitai-v2.4.0-{target}.tar.gz")))
+        );
+        let xz_only = format!("{xz_digest}  markitai-v2.4.0-{target}.tar.xz\n");
+        assert_eq!(
+            archive_line_with_xz(&xz_only, &version, target, true),
+            Some((xz_digest, format!("markitai-v2.4.0-{target}.tar.xz")))
+        );
+        assert_eq!(
+            archive_line_with_xz(&xz_only, &version, target, false),
+            None
+        );
     }
 }
