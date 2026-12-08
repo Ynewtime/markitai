@@ -77,6 +77,8 @@ struct mw_linux_app {
     bool leaving;
     _Atomic bool asking;
     _Atomic bool ending;
+    bool quit_waiter_started;
+    pthread_t quit_waiter_thread;
     bool has_painted;
     int paints;
     mw_sight_t latest;
@@ -351,29 +353,32 @@ static void apply_theme(mw_linux_app_t *app, mw_theme_t theme) {
     }
 }
 
-static bool extract_portal_dark_from_variant(gpointer v) {
-    if (!v) return false;
+static bool extract_portal_dark_from_variant(gpointer v, bool *out_dark) {
+    if (!v || !out_dark) return false;
     gpointer u_type = g_gtk.g_variant_type_new("u");
+    gpointer v_type = g_gtk.g_variant_type_new("v");
     gpointer cur = v;
     gpointer owned1 = NULL, owned2 = NULL;
-    /* Unwrap nested variants: Read returns (v) where v wraps v(u) or u */
-    if (!g_gtk.g_variant_is_of_type(cur, u_type)) {
+    /* Unwrap nested variants safely: Read returns (v) where v wraps v(u) or u */
+    if (g_gtk.g_variant_is_of_type(cur, v_type)) {
         owned1 = g_gtk.g_variant_get_variant(cur);
         if (owned1) cur = owned1;
     }
-    if (!g_gtk.g_variant_is_of_type(cur, u_type)) {
+    if (g_gtk.g_variant_is_of_type(cur, v_type)) {
         owned2 = g_gtk.g_variant_get_variant(cur);
         if (owned2) cur = owned2;
     }
-    bool dark = false;
+    bool ok = false;
     if (g_gtk.g_variant_is_of_type(cur, u_type)) {
         guint32 scheme = g_gtk.g_variant_get_uint32(cur);
-        dark = (scheme == 1); /* 1 = Prefer Dark */
+        *out_dark = (scheme == 1); /* 1 = Prefer Dark */
+        ok = true;
     }
     if (owned2) g_gtk.g_variant_unref(owned2);
     if (owned1) g_gtk.g_variant_unref(owned1);
+    g_gtk.g_variant_type_free(v_type);
     g_gtk.g_variant_type_free(u_type);
-    return dark;
+    return ok;
 }
 
 static void on_portal_setting_changed(gpointer conn, const gchar *sender, const gchar *obj_path,
@@ -382,13 +387,31 @@ static void on_portal_setting_changed(gpointer conn, const gchar *sender, const 
     (void)conn; (void)sender; (void)obj_path; (void)iface; (void)sig_name;
     mw_linux_app_t *app = (mw_linux_app_t *)user_data;
     if (!app || !params) return;
-    /* params is (ssv): namespace, key, value */
+    /* params is (ssv): namespace, key, value — filter strictly for key == "color-scheme". */
+    gpointer key_v = g_gtk.g_variant_get_child_value(params, 1);
+    if (!key_v) return;
+    gpointer s_type = g_gtk.g_variant_type_new("s");
+    bool is_color_scheme = false;
+    if (g_gtk.g_variant_is_of_type(key_v, s_type)) {
+        const gchar *key = g_gtk.g_variant_get_string(key_v, NULL);
+        if (key && strcmp(key, "color-scheme") == 0) {
+            is_color_scheme = true;
+        }
+    }
+    g_gtk.g_variant_type_free(s_type);
+    g_gtk.g_variant_unref(key_v);
+    if (!is_color_scheme) return;
+
     gpointer v = g_gtk.g_variant_get_child_value(params, 2);
     if (v) {
-        app->system_dark = extract_portal_dark_from_variant(v);
+        bool dark = false;
+        bool ok = extract_portal_dark_from_variant(v, &dark);
         g_gtk.g_variant_unref(v);
-        if (app->theme == MW_THEME_SYSTEM) {
-            apply_theme(app, MW_THEME_SYSTEM);
+        if (ok) {
+            app->system_dark = dark;
+            if (app->theme == MW_THEME_SYSTEM) {
+                apply_theme(app, MW_THEME_SYSTEM);
+            }
         }
     }
 }
@@ -405,7 +428,10 @@ static void init_portal_theme_watch(mw_linux_app_t *app) {
                           "org.freedesktop.portal.Settings", "Read", params, 300, &reply)) {
         gpointer child0 = g_gtk.g_variant_get_child_value(reply, 0);
         if (child0) {
-            app->system_dark = extract_portal_dark_from_variant(child0);
+            bool dark = false;
+            if (extract_portal_dark_from_variant(child0, &dark)) {
+                app->system_dark = dark;
+            }
             g_gtk.g_variant_unref(child0);
         }
         g_gtk.g_variant_unref(reply);
@@ -1070,14 +1096,12 @@ static void *wait_stopped_thread(void *arg) {
 }
 
 static void quit_when_sidecar_stopped(mw_linux_app_t *app) {
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t th;
-    if (pthread_create(&th, &attr, wait_stopped_thread, app) != 0) {
+    if (app->quit_waiter_started) return;
+    if (pthread_create(&app->quit_waiter_thread, NULL, wait_stopped_thread, app) == 0) {
+        app->quit_waiter_started = true;
+    } else {
         g_gtk.g_idle_add(idle_finish_quit, app);
     }
-    pthread_attr_destroy(&attr);
 }
 
 typedef enum {
@@ -1304,12 +1328,6 @@ static const char *find_args_array(const char *json) {
     return skip_ws(p + 1);
 }
 
-static void *save_memory_thread(void *arg) {
-    mw_linux_app_t *app = (mw_linux_app_t *)arg;
-    (void)mw_memory_save(&app->memory);
-    return NULL;
-}
-
 static void handle_preload_message(mw_linux_app_t *app, const char *json) {
     char method[32];
     if (!mw_json_get_string(json, "method", method, sizeof(method))) return;
@@ -1364,12 +1382,7 @@ static void handle_preload_message(mw_linux_app_t *app, const char *json) {
             apply_theme(app, l.theme);
         }
         mw_memory_set_theme(&app->memory, l.theme);
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_t th;
-        (void)pthread_create(&th, &attr, save_memory_thread, app);
-        pthread_attr_destroy(&attr);
+        (void)mw_memory_save(&app->memory);
     } else if (strcmp(method, "Key") == 0) {
         char name[32];
         if (!parse_json_str_elem(args, name, sizeof(name))) return;
@@ -1852,11 +1865,15 @@ int mw_linux_run(const mw_linux_config_t *cfg, mw_instance_t *inst) {
     char err[256];
     if (!mw_gtk_load(err, sizeof(err))) {
         fprintf(stderr, "markitai web: %s\n", err);
+        if (inst) mw_instance_release(inst);
         return 1;
     }
 
     mw_linux_app_t *app = (mw_linux_app_t *)calloc(1, sizeof(*app));
-    if (!app) return 1;
+    if (!app) {
+        if (inst) mw_instance_release(inst);
+        return 1;
+    }
     app->cfg = *cfg;
     app->inst = inst;
     g_app = app;
@@ -1898,6 +1915,7 @@ int mw_linux_run(const mw_linux_config_t *cfg, mw_instance_t *inst) {
     if (!g_gtk.gtk_init_check(&gtk_argc, &gtk_argv)) {
         fprintf(stderr, "markitai web: cannot open display (GTK init failed)\n");
         mw_memory_destroy(&app->memory);
+        if (app->inst) mw_instance_release(app->inst);
         free(app);
         return 1;
     }
@@ -1956,6 +1974,16 @@ int mw_linux_run(const mw_linux_config_t *cfg, mw_instance_t *inst) {
     if (app->web_ctx) g_gtk.g_object_unref(app->web_ctx);
     if (app->data_mgr) g_gtk.g_object_unref(app->data_mgr);
 
+    if (app->quit_waiter_started) {
+        if (app->sidecar) {
+            mw_phase_t p = mw_sidecar_phase(app->sidecar);
+            if (p.kind != MW_PHASE_STOPPED) {
+                mw_sidecar_stop(app->sidecar, MW_STOP_NOW);
+            }
+        }
+        pthread_join(app->quit_waiter_thread, NULL);
+        app->quit_waiter_started = false;
+    }
     if (app->sidecar) {
         mw_sidecar_destroy(app->sidecar);
         app->sidecar = NULL;

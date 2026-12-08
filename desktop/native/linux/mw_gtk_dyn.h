@@ -165,6 +165,7 @@ typedef struct {
     void (*g_variant_unref)(gpointer value);
     gpointer (*g_variant_get_child_value)(gpointer value, gsize index);
     gpointer (*g_variant_get_variant)(gpointer value);
+    const gchar *(*g_variant_get_string)(gpointer value, gsize *length);
     guint32 (*g_variant_get_uint32)(gpointer value);
     gboolean (*g_variant_is_of_type)(gpointer value, gpointer type);
 

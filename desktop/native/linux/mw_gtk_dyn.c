@@ -95,6 +95,7 @@ bool mw_gtk_load(char *err_buf, size_t err_cap) {
     REQ(glib, g_variant_unref);
     REQ(glib, g_variant_get_child_value);
     REQ(glib, g_variant_get_variant);
+    REQ(glib, g_variant_get_string);
     REQ(glib, g_variant_get_uint32);
     REQ(glib, g_variant_is_of_type);
 
