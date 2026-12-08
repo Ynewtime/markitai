@@ -27,18 +27,35 @@ enum Fence {
 #[must_use = "staged synchronization must be committed before publication is acknowledged"]
 pub(crate) struct SyncGroup {
     inner: Group<System>,
+    #[cfg(target_os = "linux")]
+    deferred: Vec<File>,
 }
+
+#[cfg(target_os = "linux")]
+const MAX_DEFERRED_LINUX_SYNCS: usize = 96;
 
 impl SyncGroup {
     pub(crate) fn new() -> Self {
         Self {
             inner: Group::new(System),
+            #[cfg(target_os = "linux")]
+            deferred: Vec::new(),
         }
     }
 
     /// Flush this object's data/attributes to the device. The group still needs
     /// a commit before a later phase may depend on stable media contents.
     pub(crate) fn stage(&mut self, file: &File) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.deferred.len() < MAX_DEFERRED_LINUX_SYNCS {
+                return self.inner.guard(|| {
+                    let cloned = file.try_clone()?;
+                    self.deferred.push(cloned);
+                    Ok(())
+                });
+            }
+        }
         self.inner.stage(file)
     }
 
@@ -98,6 +115,14 @@ impl SyncGroup {
             .guard(|| markitai_core::platform::sync_renamed_path(path))
     }
 
+    /// Stage a regular file path for durability/ordering flush.
+    pub(crate) fn stage_file_path(&mut self, path: &Path) -> io::Result<()> {
+        match markitai_core::platform::open_for_sync(path) {
+            Ok(file) => self.stage(&file),
+            Err(error) => self.inner.guard(|| Err(error)),
+        }
+    }
+
     /// Complete all staged volume fences durably, or fail without issuing a
     /// success acknowledgement. Some earlier volumes may already be durable on
     /// failure. A durable fence also persists every write that an earlier
@@ -105,7 +130,15 @@ impl SyncGroup {
     pub(crate) fn commit(self) -> io::Result<()> {
         #[cfg(test)]
         record(Fence::Durable);
-        self.inner.commit(Fence::Durable)
+        #[cfg(target_os = "linux")]
+        let Self { inner, deferred } = self;
+        #[cfg(not(target_os = "linux"))]
+        let Self { inner } = self;
+        #[cfg(target_os = "linux")]
+        if !inner.poisoned {
+            flush_linux_deferred(deferred)?;
+        }
+        inner.commit(Fence::Durable)
     }
 
     /// Order every staged object before any later write to its device, without
@@ -117,8 +150,104 @@ impl SyncGroup {
     pub(crate) fn commit_ordered(self) -> io::Result<()> {
         #[cfg(test)]
         record(Fence::Ordered);
-        self.inner.commit(Fence::Ordered)
+        #[cfg(target_os = "linux")]
+        let Self { inner, deferred } = self;
+        #[cfg(not(target_os = "linux"))]
+        let Self { inner } = self;
+        #[cfg(target_os = "linux")]
+        if !inner.poisoned {
+            flush_linux_deferred(deferred)?;
+        }
+        inner.commit(Fence::Ordered)
     }
+}
+
+/// Persistent 4-worker Linux `fsync` pool so concurrent ext4/xfs JBD2 commits
+/// coalesce across staged descriptors with zero per-window thread spawn overhead.
+#[cfg(target_os = "linux")]
+struct LinuxSyncPool {
+    sender: std::sync::mpsc::Sender<(File, std::sync::mpsc::Sender<io::Result<()>>)>,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_sync_pool() -> &'static LinuxSyncPool {
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    static POOL: OnceLock<LinuxSyncPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(File, mpsc::Sender<io::Result<()>>)>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..4 {
+            let rx = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name("markitai-sync".into())
+                .spawn(move || {
+                    loop {
+                        let job = match rx.lock() {
+                            Ok(guard) => guard.recv(),
+                            Err(_) => break,
+                        };
+                        let Ok((file, reply)) = job else { break };
+                        let _ = reply.send(file.sync_all());
+                    }
+                });
+        }
+        LinuxSyncPool { sender: tx }
+    })
+}
+
+/// Flush all staged Linux descriptors with full `fsync()` (`sync_all`). When
+/// multiple descriptors are staged in one fence, start kernel writeback across
+/// all of them first and run `sync_all()` concurrently across the persistent
+/// 4-worker pool so ext4/xfs journal commits coalesce with zero thread churn.
+#[cfg(target_os = "linux")]
+fn flush_linux_deferred(files: Vec<File>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::sync::mpsc;
+    if files.is_empty() {
+        return Ok(());
+    }
+    if files.len() <= 2 {
+        for file in &files {
+            file.sync_all()?;
+        }
+        return Ok(());
+    }
+    for file in &files {
+        // Best-effort async writeback kick; directories/special files ignore it,
+        // and the mandatory `sync_all()` below enforces durability.
+        // SAFETY: `as_raw_fd()` borrows a live descriptor for this syscall.
+        unsafe {
+            libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE);
+        }
+    }
+    let pool = linux_sync_pool();
+    let count = files.len();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    for file in files {
+        if let Err(err) = pool.sender.send((file, reply_tx.clone())) {
+            // Fallback inline if pool shut down.
+            err.0.0.sync_all()?;
+            let _ = err.0.1.send(Ok(()));
+        }
+    }
+    drop(reply_tx);
+    let mut first_error = None;
+    for _ in 0..count {
+        match reply_rx.recv() {
+            Ok(Ok(())) => (),
+            Ok(Err(error)) => {
+                first_error.get_or_insert(error);
+            }
+            Err(_) => {
+                first_error.get_or_insert_with(|| io::Error::other("sync worker disconnected"));
+                break;
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

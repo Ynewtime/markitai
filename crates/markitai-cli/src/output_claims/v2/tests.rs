@@ -164,17 +164,17 @@ fn killed_acquisition_and_cleanup_never_split_the_lock_domain() {
             assert_eq!(observer.family_keys(&[names("x")]).unwrap()[0].len(), 2);
             drop(observer);
             assert!(matches!(
-                MemberLeases::acquire(root.path(), &names("x"), false),
+                MemberLeases::acquire_v2(root.path(), &names("x"), false),
                 Err(Error::Busy)
             ));
-            let other = MemberLeases::acquire(root.path(), &names("y"), false).unwrap();
+            let other = MemberLeases::acquire_v2(root.path(), &names("y"), false).unwrap();
             drop(other);
         }
         child.kill().unwrap();
         child.wait().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let held = loop {
-            match MemberLeases::acquire(root.path(), &names("x"), false) {
+            match MemberLeases::acquire_v2(root.path(), &names("x"), false) {
                 Err(Error::Busy) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
@@ -341,7 +341,7 @@ fn publication_refuses_a_replaced_probe_and_preserves_existing_bytes() {
     use crate::output_claims::{Claim, Policy};
     use markitai_core::output::Publication;
     let root = tempfile::tempdir().unwrap();
-    let leases = MemberLeases::acquire(root.path(), &["x.md".into()], false).unwrap();
+    let leases = MemberLeases::acquire_v2(root.path(), &["x.md".into()], false).unwrap();
     let document = leases.parent().join("x.md");
     fs::write(&document, b"existing authored bytes").unwrap();
     let claim = Claim::new(leases, None, Policy::Overwrite, false).unwrap();

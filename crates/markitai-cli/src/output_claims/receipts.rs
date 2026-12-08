@@ -1,6 +1,6 @@
 //! A synced prepared receipt survives publication without a second metadata commit.
 pub(super) mod group;
-use super::{Error, MemberLeases, Owner, Policy, Result, sync_group::SyncGroup};
+use super::{Error, MemberLeases, Owner, Policy, Result, ledger, sync_group::SyncGroup};
 use markitai_core::platform::{self, Status};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -116,6 +116,13 @@ fn validate_owner(owner: &Owner, parent: &Path) -> Result<()> {
 }
 
 fn member_paths(leases: &MemberLeases) -> Result<BTreeMap<String, PathBuf>> {
+    member_paths_in(leases, &mut super::leases::PathStep::default())
+}
+
+fn member_paths_in(
+    leases: &MemberLeases,
+    step: &mut super::leases::PathStep,
+) -> Result<BTreeMap<String, PathBuf>> {
     if leases.members().is_empty() || leases.members().len() > 2 {
         return Err(Error::Invalid(
             "a document claim needs one or two members".into(),
@@ -126,7 +133,7 @@ fn member_paths(leases: &MemberLeases) -> Result<BTreeMap<String, PathBuf>> {
         .iter()
         .map(|name| leases.parent().join(name))
         .collect();
-    let validated = leases.validate_members(requested.iter().map(PathBuf::as_path))?;
+    let validated = leases.validate_members_in(requested.iter().map(PathBuf::as_path), step)?;
     let mut paths = BTreeMap::new();
     for (name, path) in leases.members().iter().zip(validated) {
         if paths.insert(name.clone(), path).is_some() {
@@ -136,19 +143,15 @@ fn member_paths(leases: &MemberLeases) -> Result<BTreeMap<String, PathBuf>> {
     Ok(paths)
 }
 
-fn receipt_path(
+fn receipt_locator(
     leases: &MemberLeases,
     owner: &Owner,
     paths: &BTreeMap<String, PathBuf>,
-) -> Result<PathBuf> {
-    locator_path(leases.parent(), owner, paths)
+) -> Result<String> {
+    locator_key(leases.parent(), owner, paths)
 }
 
-fn locator_path(
-    parent: &Path,
-    owner: &Owner,
-    paths: &BTreeMap<String, PathBuf>,
-) -> Result<PathBuf> {
+fn locator_key(parent: &Path, owner: &Owner, paths: &BTreeMap<String, PathBuf>) -> Result<String> {
     #[derive(Serialize)]
     struct Locator<'a> {
         owner: &'a Owner,
@@ -165,11 +168,13 @@ fn locator_path(
         },
     )
     .map_err(|_| Error::Invalid("publication owner exceeds the receipt limit".into()))?;
-    let name = format!(
-        "{}.json",
-        markitai_core::hex(Sha256::digest(&encoded.bytes))
-    );
-    Ok(parent.join(".markitai/ownership/records").join(name))
+    Ok(markitai_core::hex(Sha256::digest(&encoded.bytes)))
+}
+
+fn legacy_json_path(parent: &Path, locator: &str) -> PathBuf {
+    parent
+        .join(".markitai/ownership/records")
+        .join(format!("{locator}.json"))
 }
 
 fn validate_proof(proof: &Proof) -> Result<()> {
@@ -246,8 +251,8 @@ fn validate_receipt(
 pub(crate) fn verify_owned(leases: &MemberLeases, owner: &Owner) -> Result<()> {
     validate_owner(owner, leases.parent())?;
     let paths = member_paths(leases)?;
-    let path = receipt_path(leases, owner, &paths)?;
-    let receipt = read_receipt(leases, &path)?;
+    let locator = receipt_locator(leases, owner, &paths)?;
+    let receipt = read_receipt(leases, &locator)?;
     if let Some(receipt) = &receipt {
         validate_receipt(receipt, leases.parent(), owner, &paths)?;
     }
@@ -258,8 +263,8 @@ pub(crate) fn verify_owned(leases: &MemberLeases, owner: &Owner) -> Result<()> {
 pub(crate) fn evidence_digest(leases: &MemberLeases, owner: &Owner) -> Result<String> {
     validate_owner(owner, leases.parent())?;
     let paths = member_paths(leases)?;
-    let path = receipt_path(leases, owner, &paths)?;
-    let receipt = read_receipt(leases, &path)?
+    let locator = receipt_locator(leases, owner, &paths)?;
+    let receipt = read_receipt(leases, &locator)?
         .ok_or_else(|| mismatch("publication has no native receipt"))?;
     validate_receipt(&receipt, leases.parent(), owner, &paths)?;
     verify_members(&paths, Some(&receipt))?;
@@ -290,10 +295,10 @@ pub(crate) fn adopt_owner(leases: &MemberLeases, previous: &Owner, next: &Owner)
     validate_owner(next, leases.parent())?;
     verify_owned(leases, previous)?;
     let paths = member_paths(leases)?;
-    let previous_path = receipt_path(leases, previous, &paths)?;
-    let next_path = receipt_path(leases, next, &paths)?;
-    let previous_receipt = read_receipt(leases, &previous_path)?;
-    let next_receipt = read_receipt(leases, &next_path)?;
+    let previous_locator = receipt_locator(leases, previous, &paths)?;
+    let next_locator = receipt_locator(leases, next, &paths)?;
+    let previous_receipt = read_receipt(leases, &previous_locator)?;
+    let next_receipt = read_receipt(leases, &next_locator)?;
     if let Some(receipt) = &next_receipt {
         validate_receipt(receipt, leases.parent(), next, &paths)?;
     }
@@ -313,17 +318,30 @@ pub(crate) fn adopt_owner(leases: &MemberLeases, previous: &Owner, next: &Owner)
             return Err(mismatch("named owner has different publication evidence"));
         }
         // An earlier attempt may have installed the receipt but failed its sync.
-        // One durable fence covers the receipt and its directory entry.
+        // One durable fence covers the ledger/receipt and its directory entry.
         let mut durable = SyncGroup::new();
-        durable.stage(&platform::open_for_sync(&next_path)?)?;
-        durable.stage_directory(next_path.parent().expect("receipt has a parent"))?;
+        let directory = records_directory(leases, false)?
+            .ok_or_else(|| mismatch("publication receipt directory disappeared"))?;
+        let ledger_db = directory.join("ledger.db");
+        let ledger_wal = directory.join("ledger.db-wal");
+        if ledger_wal.is_file() {
+            durable.stage_file_path(&ledger_wal)?;
+        }
+        if ledger_db.is_file() {
+            durable.stage_file_path(&ledger_db)?;
+        }
+        let legacy = legacy_json_path(leases.parent(), &next_locator);
+        if legacy.is_file() {
+            durable.stage_file_path(&legacy)?;
+        }
+        durable.stage_directory(&directory)?;
         durable.commit()?;
         return Ok(());
     }
     receipt.owner = next.clone();
     // The merged checkpoint saved next may live on another volume, so this
     // copy is durable before returning rather than merely ordered.
-    write_receipt(leases, &next_path, &receipt, SyncGroup::new(), true)
+    write_receipt(leases, &next_locator, &receipt, SyncGroup::new(), true)
 }
 
 fn verify_members(paths: &BTreeMap<String, PathBuf>, receipt: Option<&Receipt>) -> Result<()> {
@@ -393,8 +411,8 @@ pub(crate) fn reservation_members(
                 (member, target)
             },
         ));
-        let location = locator_path(&parent, owner, &paths)?;
-        let Some(receipt) = read_receipt_at(&parent, &location)? else {
+        let locator = locator_key(&parent, owner, &paths)?;
+        let Some(receipt) = read_receipt_at(&parent, &locator)? else {
             continue;
         };
         validate_receipt(&receipt, &parent, owner, &paths)?;
@@ -488,18 +506,18 @@ fn prepare<'a>(
     let target = leases.validate_member(path)?;
     let paths = member_paths(leases)?;
     let mut existing = None;
-    let mut record_path = None;
+    let mut record_locator = None;
     if let Some(owner) = owner {
         validate_owner(owner, leases.parent())?;
-        let path = receipt_path(leases, owner, &paths)?;
-        existing = read_receipt(leases, &path)?;
+        let locator = receipt_locator(leases, owner, &paths)?;
+        existing = read_receipt(leases, &locator)?;
         if let Some(receipt) = &existing {
             validate_receipt(receipt, leases.parent(), owner, &paths)?;
         }
         if policy == Policy::RetryOwned {
             verify_members(&paths, existing.as_ref())?;
         }
-        record_path = Some(path);
+        record_locator = Some(locator);
     }
     let expected = observe(&target)?;
     if policy == Policy::RetryOwned
@@ -549,7 +567,7 @@ fn prepare<'a>(
         staged,
         expected,
     };
-    if let (Some(owner), Some(record_path)) = (owner, record_path) {
+    if let (Some(owner), Some(locator)) = (owner, record_locator) {
         let mut receipt = existing.unwrap_or_else(|| Receipt {
             version: 1,
             owner: owner.clone(),
@@ -600,9 +618,9 @@ fn prepare<'a>(
                 .to_owned(),
             proof: pending.staged.clone(),
         });
-        // The receipt's installation and directory entry are ordered before
-        // the document rename; finish() makes all of them durable.
-        write_receipt(leases, &record_path, &receipt, ordered, false)?;
+        // The receipt's ledger commit is ordered before the document rename;
+        // finish() makes all of them durable.
+        write_receipt(leases, &locator, &receipt, ordered, false)?;
     } else {
         ordered.commit_ordered()?;
     }
@@ -738,21 +756,22 @@ fn check_record(record: &Status, directory: &Status) -> Result<()> {
     Ok(())
 }
 
-fn read_receipt(leases: &MemberLeases, path: &Path) -> Result<Option<Receipt>> {
-    read_receipt_at(leases.parent(), path)
-}
-
-fn read_receipt_at(parent: &Path, path: &Path) -> Result<Option<Receipt>> {
-    let Some(directory) = records_directory_at(parent, false)? else {
+fn read_legacy_json_bytes(
+    directory: &Path,
+    dir_status: &Status,
+    locator: &str,
+) -> Result<Option<Vec<u8>>> {
+    if !ledger::has_legacy_json_receipts(directory, dir_status)? {
         return Ok(None);
-    };
-    let before = match platform::status(path) {
+    }
+    let path = directory.join(format!("{locator}.json"));
+    let before = match platform::status(&path) {
         Ok(status) => status,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    check_record(&before, &platform::followed_status(&directory)?)?;
-    let file = File::open(path)?;
+    check_record(&before, dir_status)?;
+    let file = platform::open_read(&path, false)?;
     if !same_observation(&before, &platform::file_status(&file)?) {
         return Err(mismatch("publication receipt changed while opening"));
     }
@@ -762,24 +781,95 @@ fn read_receipt_at(parent: &Path, path: &Path) -> Result<Option<Receipt>> {
         .read_to_end(&mut bytes)?;
     if bytes.len() > RECEIPT_LIMIT
         || !same_observation(&before, &platform::file_status(&file)?)
-        || !same_observation(&before, &platform::status(path)?)
+        || !same_observation(&before, &platform::status(&path)?)
     {
         return Err(mismatch("publication receipt changed while reading"));
     }
+    Ok(Some(bytes))
+}
+
+fn records_directory_in(
+    parent: &Path,
+    create: bool,
+    step: &mut super::leases::PathStep,
+) -> Result<Option<(PathBuf, Status)>> {
+    if let Some((dir, status)) = step.cached_records_dir(parent) {
+        return Ok(Some((dir.to_owned(), status.clone())));
+    }
+    let Some(dir) = records_directory_at(parent, create)? else {
+        return Ok(None);
+    };
+    let status = platform::followed_status(&dir)?;
+    step.cache_records_dir(parent.to_owned(), dir.clone(), status.clone());
+    Ok(Some((dir, status)))
+}
+
+fn read_receipts_bytes_batch_in(
+    parent: &Path,
+    locators: &[&str],
+    step: &mut super::leases::PathStep,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let Some((directory, dir_status)) = records_directory_in(parent, false, step)? else {
+        return Ok(vec![None; locators.len()]);
+    };
+    let mut results = ledger::read_receipts_batch(&directory, &dir_status, locators)?;
+    if ledger::has_legacy_json_receipts(&directory, &dir_status)? {
+        for (slot, &locator) in results.iter_mut().zip(locators) {
+            if slot.is_none() {
+                *slot = read_legacy_json_bytes(&directory, &dir_status, locator)?;
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn read_receipt_bytes_in(
+    parent: &Path,
+    locator: &str,
+    step: &mut super::leases::PathStep,
+) -> Result<Option<Vec<u8>>> {
+    let Some((directory, dir_status)) = records_directory_in(parent, false, step)? else {
+        return Ok(None);
+    };
+    if let Some(bytes) = ledger::read_receipt_bytes(&directory, &dir_status, locator)? {
+        return Ok(Some(bytes));
+    }
+    read_legacy_json_bytes(&directory, &dir_status, locator)
+}
+
+fn read_receipt_bytes_at(parent: &Path, locator: &str) -> Result<Option<Vec<u8>>> {
+    let Some(directory) = records_directory_at(parent, false)? else {
+        return Ok(None);
+    };
+    let dir_status = platform::followed_status(&directory)?;
+    if let Some(bytes) = ledger::read_receipt_bytes(&directory, &dir_status, locator)? {
+        return Ok(Some(bytes));
+    }
+    read_legacy_json_bytes(&directory, &dir_status, locator)
+}
+
+fn read_receipt(leases: &MemberLeases, locator: &str) -> Result<Option<Receipt>> {
+    read_receipt_at(leases.parent(), locator)
+}
+
+fn read_receipt_at(parent: &Path, locator: &str) -> Result<Option<Receipt>> {
+    let Some(bytes) = read_receipt_bytes_at(parent, locator)? else {
+        return Ok(None);
+    };
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|_| mismatch("publication receipt is malformed"))
 }
 
-/// Install a receipt by atomic replacement. Its bytes, together with anything
-/// already staged in `data` (the prepared document), are ordered before the
-/// receipt name; the name is then ordered before whatever the caller does next,
-/// or made durable when `durable` is set.
+/// Commit a receipt to the v3 SQLite WAL ledger. Anything already staged in
+/// `data` (the prepared document) is ordered before the ledger commit; the
+/// ledger WAL/DB is then ordered before whatever the caller does next, or made
+/// durable when `durable` is set.
 fn write_receipt(
     leases: &MemberLeases,
-    path: &Path,
+    locator: &str,
     receipt: &Receipt,
-    mut data: SyncGroup,
+    data: SyncGroup,
     durable: bool,
 ) -> Result<()> {
     let mut bytes = Bounded::new(RECEIPT_LIMIT);
@@ -787,18 +877,14 @@ fn write_receipt(
         .map_err(|_| mismatch("publication receipt cannot be encoded within its size limit"))?;
     let directory = records_directory(leases, true)?
         .ok_or_else(|| mismatch("publication receipt directory disappeared"))?;
-    match platform::status(path) {
-        Ok(status) => check_record(&status, &platform::followed_status(&directory)?)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error.into()),
-    }
-    let mut stage = tempfile::NamedTempFile::new_in(&directory)?;
-    stage.write_all(&bytes.bytes)?;
-    data.stage(stage.as_file())?;
+    let dir_status = platform::followed_status(&directory)?;
     data.commit_ordered()?;
-    let installed = platform::persist(stage, path).map_err(|error| Error::Io(error.error))?;
+    let sync_paths =
+        ledger::write_receipts_batch(&directory, &dir_status, &[(locator, &bytes.bytes)])?;
     let mut name = SyncGroup::new();
-    name.stage_renamed(&installed)?;
+    for path in &sync_paths {
+        name.stage_file_path(path)?;
+    }
     name.stage_directory(&directory)?;
     if durable {
         name.commit()?;
@@ -871,8 +957,24 @@ mod tests {
         (directory, leases, owner)
     }
 
-    fn record(leases: &MemberLeases, owner: &Owner) -> PathBuf {
-        receipt_path(leases, owner, &member_paths(leases).unwrap()).unwrap()
+    fn record(leases: &MemberLeases, owner: &Owner) -> String {
+        receipt_locator(leases, owner, &member_paths(leases).unwrap()).unwrap()
+    }
+
+    fn record_bytes(leases: &MemberLeases, owner: &Owner) -> Option<Vec<u8>> {
+        read_receipt_bytes_at(leases.parent(), &record(leases, owner)).unwrap()
+    }
+
+    fn overwrite_ledger_receipt(leases: &MemberLeases, owner: &Owner, bytes: &[u8]) {
+        let locator = record(leases, owner);
+        let db = ledger::receipt_ledger_path(leases.parent());
+        ledger::checkpoint_and_close_all();
+        let conn = markitai_core::rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO receipts (locator, receipt_json) VALUES (?1, ?2)",
+            markitai_core::rusqlite::params![locator, bytes],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -958,13 +1060,12 @@ mod tests {
             b"published",
         )
         .unwrap();
-        let receipt_path = record(&leases, &owner);
-        let before = fs::read(&receipt_path).unwrap();
+        let before = record_bytes(&leases, &owner).unwrap();
         assert!(!path.exists());
         let staged_inode = pending.staged.identity.as_ref().unwrap().inode;
         pending.install().unwrap(); // Deliberately stop before the final directory sync.
         assert_eq!(file_id(&path), staged_inode);
-        assert_eq!(fs::read(receipt_path).unwrap(), before);
+        assert_eq!(record_bytes(&leases, &owner).unwrap(), before);
         verify_owned(&leases, &owner).unwrap();
         publish(&leases, Some(&owner), Policy::RetryOwned, &path, b"retry").unwrap();
         assert_eq!(fs::read(path).unwrap(), b"retry");
@@ -1267,13 +1368,7 @@ mod tests {
         let path = leases.parent().join("note.md");
         publish(&leases, Some(&owner), Policy::NoClobber, &path, b"owned").unwrap();
         assert!(verify_owned(&leases, &other).is_err());
-        assert!(
-            !named
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .contains("secret")
-        );
+        assert!(!named.contains("secret"));
     }
 
     #[test]
@@ -1281,11 +1376,10 @@ mod tests {
         let (_dir, leases, owner) = setup();
         let path = leases.parent().join("note.md");
         publish(&leases, Some(&owner), Policy::NoClobber, &path, b"owned").unwrap();
-        let location = record(&leases, &owner);
         let mut value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&location).unwrap()).unwrap();
+            serde_json::from_slice(&record_bytes(&leases, &owner).unwrap()).unwrap();
         value["owner"]["key"] = serde_json::json!("https://example.test/?private=credential");
-        fs::write(&location, serde_json::to_vec(&value).unwrap()).unwrap();
+        overwrite_ledger_receipt(&leases, &owner, &serde_json::to_vec(&value).unwrap());
         let error = verify_owned(&leases, &owner).unwrap_err().to_string();
         assert!(!error.contains("credential"));
         assert!(!error.contains("example.test"));
@@ -1307,12 +1401,11 @@ mod tests {
         let (_dir, leases, owner) = setup();
         let path = leases.parent().join("note.md");
         publish(&leases, Some(&owner), Policy::NoClobber, &path, b"owned").unwrap();
-        let location = record(&leases, &owner);
         for bytes in [
             b"{\"private=credential".to_vec(),
             vec![b' '; RECEIPT_LIMIT + 1],
         ] {
-            fs::write(&location, bytes).unwrap();
+            overwrite_ledger_receipt(&leases, &owner, &bytes);
             let error = verify_owned(&leases, &owner).unwrap_err().to_string();
             assert!(!error.contains("credential"));
             assert!(
@@ -1353,13 +1446,14 @@ mod tests {
         let (_dir, leases, owner) = setup();
         let path = leases.parent().join("note.md");
         publish(&leases, Some(&owner), Policy::NoClobber, &path, b"owned").unwrap();
-        let location = record(&leases, &owner);
-        fs::set_permissions(&location, fs::Permissions::from_mode(0o644)).unwrap();
+        ledger::checkpoint_and_close_all();
+        let db = ledger::receipt_ledger_path(leases.parent());
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(verify_owned(&leases, &owner).is_err());
-        fs::set_permissions(&location, fs::Permissions::from_mode(0o600)).unwrap();
-        let elsewhere = leases.parent().join("elsewhere.json");
-        fs::rename(&location, &elsewhere).unwrap();
-        symlink(&elsewhere, &location).unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+        let elsewhere = leases.parent().join("elsewhere.db");
+        fs::rename(&db, &elsewhere).unwrap();
+        symlink(&elsewhere, &db).unwrap();
         assert!(verify_owned(&leases, &owner).is_err());
         assert!(publish(&leases, Some(&owner), Policy::RetryOwned, &path, b"no").is_err());
         assert_eq!(fs::read(path).unwrap(), b"owned");
@@ -1487,14 +1581,14 @@ mod tests {
             b"partial base",
         )
         .unwrap();
-        let before = fs::read(record(&leases, &previous)).unwrap();
+        let before = record_bytes(&leases, &previous).unwrap();
         adopt_owner(&leases, &previous, &next).unwrap();
-        let named_before = fs::read(record(&leases, &next)).unwrap();
+        let named_before = record_bytes(&leases, &next).unwrap();
         verify_owned(&leases, &previous).unwrap();
         verify_owned(&leases, &next).unwrap();
-        assert_eq!(fs::read(record(&leases, &previous)).unwrap(), before);
+        assert_eq!(record_bytes(&leases, &previous).unwrap(), before);
         adopt_owner(&leases, &previous, &next).unwrap();
-        assert_eq!(fs::read(record(&leases, &next)).unwrap(), named_before);
+        assert_eq!(record_bytes(&leases, &next).unwrap(), named_before);
         publish(
             &leases,
             Some(&next),
@@ -1504,7 +1598,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(output).unwrap(), b"named retry");
-        assert_eq!(fs::read(record(&leases, &previous)).unwrap(), before);
+        assert_eq!(record_bytes(&leases, &previous).unwrap(), before);
     }
 
     #[test]
@@ -1522,7 +1616,7 @@ mod tests {
         .unwrap();
         fs::write(&output, b"edit").unwrap();
         assert!(adopt_owner(&leases, &previous, &next).is_err());
-        assert!(!record(&leases, &next).exists());
+        assert!(record_bytes(&leases, &next).is_none());
         assert_eq!(fs::read(&output).unwrap(), b"edit");
         fs::remove_file(&output).unwrap();
         publish(
@@ -1534,15 +1628,14 @@ mod tests {
         )
         .unwrap();
         adopt_owner(&leases, &previous, &next).unwrap();
-        let named_path = record(&leases, &next);
         let mut value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&named_path).unwrap()).unwrap();
+            serde_json::from_slice(&record_bytes(&leases, &next).unwrap()).unwrap();
         value["members"]["note.md"]["prepared"]["proof"]["sha256"] =
             serde_json::json!("0".repeat(64));
         let conflicting = serde_json::to_vec(&value).unwrap();
-        fs::write(&named_path, &conflicting).unwrap();
+        overwrite_ledger_receipt(&leases, &next, &conflicting);
         assert!(adopt_owner(&leases, &previous, &next).is_err());
-        assert_eq!(fs::read(named_path).unwrap(), conflicting);
+        assert_eq!(record_bytes(&leases, &next).unwrap(), conflicting);
         assert_eq!(fs::read(output).unwrap(), b"restored");
     }
 
@@ -1551,8 +1644,8 @@ mod tests {
         let (_dir, leases, owner) = setup();
         let (previous, next) = url_owners(&owner);
         adopt_owner(&leases, &previous, &next).unwrap();
-        assert!(!record(&leases, &previous).exists());
-        assert!(!record(&leases, &next).exists());
+        assert!(record_bytes(&leases, &previous).is_none());
+        assert!(record_bytes(&leases, &next).is_none());
         let mut invalid = next.clone();
         invalid.generation = uuid::Uuid::new_v4().to_string();
         assert!(adopt_owner(&leases, &previous, &invalid).is_err());
@@ -1564,6 +1657,99 @@ mod tests {
         assert!(adopt_owner(&leases, &previous, &invalid).is_err());
         fs::write(leases.parent().join("note.md"), b"unowned").unwrap();
         assert!(adopt_owner(&leases, &previous, &next).is_err());
-        assert!(!record(&leases, &previous).exists());
+        assert!(record_bytes(&leases, &previous).is_none());
+    }
+
+    #[test]
+    fn v2_legacy_json_receipts_are_honored_on_retry_reservation_and_adoption() {
+        let (_dir, leases, owner) = setup();
+        let path = leases.parent().join("note.md");
+        fs::write(&path, b"v2 generated").unwrap();
+        let proof = observe(&path).unwrap().unwrap();
+        let paths = member_paths(&leases).unwrap();
+        let locator = receipt_locator(&leases, &owner, &paths).unwrap();
+        let v2_receipt = Receipt {
+            version: 1,
+            owner: owner.clone(),
+            parent: leases.parent().to_owned(),
+            members: crate::sort::map([
+                (
+                    "note.md".into(),
+                    Member {
+                        target: path.clone(),
+                        prior: None,
+                        prepared: Some(Prepared {
+                            temporary: ".markitai-stage-v2".into(),
+                            proof,
+                        }),
+                    },
+                ),
+                (
+                    "note.llm.md".into(),
+                    Member {
+                        target: leases.parent().join("note.llm.md"),
+                        prior: None,
+                        prepared: None,
+                    },
+                ),
+            ]),
+        };
+        let records_dir = records_directory(&leases, true).unwrap().unwrap();
+        let v2_path = records_dir.join(format!("{locator}.json"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        platform::private_file(&mut opts)
+            .open(&v2_path)
+            .unwrap()
+            .write_all(&serde_json::to_vec(&v2_receipt).unwrap())
+            .unwrap();
+        platform::restrict_to_owner(&v2_path).unwrap();
+
+        // Zero ledger.db yet — v3 seamlessly honors the v2 JSON receipt.
+        assert!(!ledger::receipt_ledger_path(leases.parent()).exists());
+        verify_owned(&leases, &owner).unwrap();
+        assert_eq!(
+            reservation_members(leases.parent(), &owner, &path).unwrap(),
+            Some(vec!["note.llm.md".into(), "note.md".into()])
+        );
+        // Retry upgrades seamlessly into v3 ledger without migration friction.
+        publish(
+            &leases,
+            Some(&owner),
+            Policy::RetryOwned,
+            &path,
+            b"v3 retried",
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"v3 retried");
+        assert!(ledger::receipt_ledger_path(leases.parent()).is_file());
+        verify_owned(&leases, &owner).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_legacy_json_tampering_public_mode_and_symlinks_are_still_rejected() {
+        let (_dir, leases, owner) = setup();
+        let path = leases.parent().join("note.md");
+        fs::write(&path, b"v2 owned").unwrap();
+        let paths = member_paths(&leases).unwrap();
+        let locator = receipt_locator(&leases, &owner, &paths).unwrap();
+        let records_dir = records_directory(&leases, true).unwrap().unwrap();
+        let v2_path = records_dir.join(format!("{locator}.json"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        platform::private_file(&mut opts)
+            .open(&v2_path)
+            .unwrap()
+            .write_all(b"{\"corrupt")
+            .unwrap();
+        assert!(verify_owned(&leases, &owner).is_err());
+        fs::set_permissions(&v2_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(verify_owned(&leases, &owner).is_err());
+        let elsewhere = leases.parent().join("elsewhere.json");
+        fs::rename(&v2_path, &elsewhere).unwrap();
+        symlink(&elsewhere, &v2_path).unwrap();
+        assert!(verify_owned(&leases, &owner).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"v2 owned");
     }
 }

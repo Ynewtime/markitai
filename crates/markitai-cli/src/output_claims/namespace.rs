@@ -215,11 +215,27 @@ pub(crate) struct PreparedNamespaces {
 
 impl PreparedNamespaces {
     pub(crate) fn validate(&self, parent: &Path, allow_symlinks: bool) -> Result<()> {
-        let parent = leases::planned_namespace_parent(parent, allow_symlinks)?;
+        self.validate_in(parent, allow_symlinks, &mut leases::PathStep::default())
+    }
+
+    pub(crate) fn validate_in(
+        &self,
+        parent: &Path,
+        allow_symlinks: bool,
+        step: &mut leases::PathStep,
+    ) -> Result<()> {
+        let parent = leases::planned_namespace_parent_in(parent, allow_symlinks, step)?;
         self.parents
             .get(&parent)
             .ok_or_else(|| invalid("output parent was not prepared in this namespace window"))?
             .validate()
+    }
+
+    pub(crate) fn validate_all(&self) -> Result<()> {
+        for namespace in self.parents.values() {
+            namespace.validate()?;
+        }
+        Ok(())
     }
 }
 

@@ -329,25 +329,27 @@ fn committed_namespace_keeps_cross_process_member_exclusion_and_kill_release() {
     let parent = root.path().join("out");
     let mut child = helper(root.path(), "held");
     ready(&mut child, root.path());
-    let lock = parent.join(".markitai/ownership/names-v2/document.md");
-    let epoch = super::super::v2::Epoch::new(
-        super::super::v2::Parent::open(&platform::canonicalize(&parent).unwrap()).unwrap(),
-    )
-    .unwrap();
-    let before = platform::status(&lock).unwrap().id();
     let mut batch = NamespaceBatch::new();
     batch.prepare(&parent, false).unwrap();
     let ready = batch.commit().unwrap();
     ready.validate(&parent, false).unwrap();
+    // Child holds v3 lease on `document.md` / `document.llm.md` with zero files in `names-v2/`.
+    assert_eq!(
+        fs::read_dir(parent.join(".markitai/ownership/names-v2"))
+            .unwrap()
+            .count(),
+        0
+    );
     assert!(matches!(
         MemberLeases::acquire(&parent, &names(), false),
         Err(Error::Busy)
     ));
+    // Independent members can still be claimed concurrently across processes.
+    let independent = MemberLeases::acquire(&parent, &["other.md".into()], false).unwrap();
+    drop(independent);
     drop(child);
     let lease = acquire_after_release(&parent);
-    assert_eq!(platform::status(&lock).unwrap().id(), before);
     assert_eq!(lease.keys().len(), 2);
-    drop(epoch);
 }
 
 #[test]

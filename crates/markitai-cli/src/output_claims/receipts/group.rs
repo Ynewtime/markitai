@@ -60,22 +60,12 @@ fn observe_regular_bounded(path: &Path, limit: u64) -> Result<Option<Proof>> {
         sha256: markitai_core::hex(digest.finalize()),
     }))
 }
-fn record_proof(leases: &MemberLeases, path: &Path) -> Result<Option<Proof>> {
-    let Some(directory) = records_directory(leases, false)? else {
-        return Ok(None);
-    };
-    match platform::status(path) {
-        Ok(status) => check_record(&status, &platform::followed_status(&directory)?)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
-    observe_regular_bounded(path, RECEIPT_LIMIT as u64)
-}
 
 /// Owns a temporary name only while its exact original object still exists.
 struct StagedFile {
     file: Option<tempfile::NamedTempFile>,
     proof: Proof,
+    initial_status: Status,
 }
 impl StagedFile {
     /// Documents follow the umask like other outputs; receipts stay private.
@@ -106,6 +96,7 @@ impl StagedFile {
         Ok(Self {
             file: Some(file),
             proof,
+            initial_status: named,
         })
     }
     fn file(&self) -> &tempfile::NamedTempFile {
@@ -114,9 +105,15 @@ impl StagedFile {
             .expect("prepared file has not been installed")
     }
     fn verify(&self) -> Result<()> {
-        if observe_regular_bounded(self.file().path(), self.proof.bytes)?.as_ref()
-            != Some(&self.proof)
+        let temp = self.file();
+        let held = platform::file_status(temp.as_file())?;
+        let named = platform::status(temp.path())?;
+        if same_observation(&self.initial_status, &held)
+            && same_observation(&self.initial_status, &named)
         {
+            return Ok(());
+        }
+        if observe_regular_bounded(temp.path(), self.proof.bytes)?.as_ref() != Some(&self.proof) {
             return Err(mismatch("prepared file changed before publication"));
         }
         Ok(())
@@ -170,9 +167,9 @@ struct StagedMember {
 pub(crate) struct PreparedDocument {
     claim: Arc<Claim>,
     members: Vec<StagedMember>,
-    receipt_target: PathBuf,
-    receipt_expected: Option<Proof>,
-    receipt: StagedFile,
+    receipt_locator: String,
+    receipt_expected: Option<Vec<u8>>,
+    receipt_bytes: Vec<u8>,
     bytes: usize,
 }
 impl PreparedDocument {
@@ -195,21 +192,19 @@ impl PreparedDocument {
             .ok_or_else(|| Error::Invalid("group preparation requires a native owner".into()))?;
         let leases = &claim.leases;
         validate_owner(owner, leases.parent())?;
-        let paths = member_paths(leases)?;
-        let receipt_target = receipt_path(leases, owner, &paths)?;
-        let receipt_expected = record_proof(leases, &receipt_target)?;
-        let existing = if receipt_expected.is_some() {
-            let existing = read_receipt(leases, &receipt_target)?;
-            if record_proof(leases, &receipt_target)? != receipt_expected {
-                return Err(mismatch("publication receipt changed during preparation"));
+        let mut step = PathStep::default();
+        let paths = member_paths_in(leases, &mut step)?;
+        let receipt_locator = receipt_locator(leases, owner, &paths)?;
+        let receipt_expected = read_receipt_bytes_in(leases.parent(), &receipt_locator, &mut step)?;
+        let existing = match &receipt_expected {
+            Some(bytes) => {
+                let parsed: Receipt = serde_json::from_slice(bytes)
+                    .map_err(|_| mismatch("publication receipt is malformed"))?;
+                validate_receipt(&parsed, leases.parent(), owner, &paths)?;
+                Some(parsed)
             }
-            existing
-        } else {
-            None
+            None => None,
         };
-        if let Some(receipt) = &existing {
-            validate_receipt(receipt, leases.parent(), owner, &paths)?;
-        }
         if claim.policy == Policy::RetryOwned {
             verify_members(&paths, existing.as_ref())?;
         }
@@ -231,7 +226,7 @@ impl PreparedDocument {
         let mut members = Vec::with_capacity(rendered.len());
         let mut seen = BTreeSet::new();
         for rendered in rendered {
-            let target = leases.validate_member(&rendered.path)?;
+            let target = leases.validate_member_in(&rendered.path, &mut step)?;
             if !seen.insert(target.clone()) {
                 return Err(Error::Invalid(
                     "prepared document repeats a claimed member".into(),
@@ -290,22 +285,19 @@ impl PreparedDocument {
                 stage,
             });
         }
-        let directory = records_directory(leases, true)?
+        // Verify the records directory is valid (cached in `step` when already
+        // observed above) without creating any per-item receipt temp file.
+        let _directory = records_directory_in(leases.parent(), true, &mut step)?
             .ok_or_else(|| mismatch("publication receipt directory disappeared"))?;
         let mut encoded = Bounded::new(RECEIPT_LIMIT);
         serde_json::to_writer(&mut encoded, &receipt)
             .map_err(|_| mismatch("publication receipt exceeds its size limit"))?;
-        let stage = StagedFile::create(&directory, ".markitai-receipt-", &encoded.bytes, false)?;
-        check_record(
-            &platform::status(stage.file().path())?,
-            &platform::followed_status(&directory)?,
-        )?;
         Ok(Self {
             claim,
             members,
-            receipt_target,
+            receipt_locator,
             receipt_expected,
-            receipt: stage,
+            receipt_bytes: encoded.bytes,
             bytes,
         })
     }
@@ -313,31 +305,58 @@ impl PreparedDocument {
         self.bytes
     }
 
-    fn validate_in(&self, step: &mut PathStep, verify_stages: bool) -> Result<()> {
+    fn validate_members_in(&self, step: &mut PathStep, verify_stages: bool) -> Result<()> {
         let leases = &self.claim.leases;
         for member in &self.members {
             let path = leases.validate_member_in(&member.target, step)?;
-            if observe(&path)? != member.expected {
+            let matches = if member.expected.is_none()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                !step.leaf_exists(leases.parent(), name)?
+            } else {
+                observe(&path)? == member.expected
+            };
+            if !matches {
                 return Err(mismatch("output changed after group preparation"));
             }
             if verify_stages {
                 member.stage.verify()?;
             }
         }
-        let directory = records_directory(leases, false)?
-            .ok_or_else(|| mismatch("publication receipt directory disappeared"))?;
-        if self.receipt_target.parent() != Some(directory.as_path())
-            || record_proof(leases, &self.receipt_target)? != self.receipt_expected
-        {
-            return Err(mismatch(
-                "publication receipt changed after group preparation",
-            ));
-        }
-        if let Ok(status) = platform::status(&self.receipt_target) {
-            check_record(&status, &platform::followed_status(&directory)?)?;
-        }
-        self.receipt.verify()
+        Ok(())
     }
+}
+
+fn validate_group_in(
+    documents: &[PreparedDocument],
+    step: &mut PathStep,
+    verify_stages: bool,
+) -> Result<()> {
+    let mut by_parent: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    for (index, document) in documents.iter().enumerate() {
+        document.validate_members_in(step, verify_stages)?;
+        by_parent
+            .entry(document.claim.parent().to_owned())
+            .or_default()
+            .push(index);
+    }
+    for (parent, indices) in &by_parent {
+        let _directory = records_directory_in(parent, false, step)?
+            .ok_or_else(|| mismatch("publication receipt directory disappeared"))?;
+        let locators: Vec<&str> = indices
+            .iter()
+            .map(|&idx| documents[idx].receipt_locator.as_str())
+            .collect();
+        let observed = read_receipts_bytes_batch_in(parent, &locators, step)?;
+        for (&idx, found) in indices.iter().zip(observed) {
+            if found != documents[idx].receipt_expected {
+                return Err(mismatch(
+                    "publication receipt changed after group preparation",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Bound both outstanding file claims and staged Markdown bytes. This is an
@@ -393,25 +412,15 @@ impl PublicationGroup {
         if self.documents.is_empty() {
             return Ok(Vec::new());
         }
-        let mut step = PathStep::default();
-        for document in &self.documents {
-            document.validate_in(&mut step, true)?;
-        }
+        let mut step = PathStep::for_batch();
+        validate_group_in(&self.documents, &mut step, true)?;
         let mut data = SyncGroup::new();
         let mut stage_parents = BTreeSet::new();
         for document in &self.documents {
             for member in &document.members {
                 data.stage(member.stage.file().as_file())?;
             }
-            data.stage(document.receipt.file().as_file())?;
             stage_parents.insert(document.claim.parent().to_owned());
-            stage_parents.insert(
-                document
-                    .receipt_target
-                    .parent()
-                    .expect("receipt has parent")
-                    .to_owned(),
-            );
         }
         // Order temporary names too; recovery never depends on a lucky
         // background directory write between the data and receipt phases.
@@ -422,37 +431,65 @@ impl PublicationGroup {
         data.commit_ordered()?;
         boundary(Boundary::DataOrdered)?;
 
+        // Phase 2: Fresh path validation, then commit receipts atomically per
+        // output parent into the v3 SQLite WAL ledger (one transaction per
+        // parent instead of N temp files + N fsyncs + N renames).
+        let mut phase2_step = PathStep::for_batch();
+        validate_group_in(&self.documents, &mut phase2_step, false)?;
+        let mut by_parent: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+        for (index, document) in self.documents.iter().enumerate() {
+            by_parent
+                .entry(document.claim.parent().to_owned())
+                .or_default()
+                .push(index);
+        }
         let mut receipts = SyncGroup::new();
         let mut receipt_parents = BTreeSet::new();
-        for (index, document) in self.documents.iter_mut().enumerate() {
-            document.validate_in(&mut PathStep::default(), false)?;
-            let installed = document.receipt.install_verified(
-                &document.receipt_target,
-                document.receipt_expected.is_some(),
-            )?;
-            receipts.stage_renamed(&installed)?;
-            receipt_parents.insert(
-                document
-                    .receipt_target
-                    .parent()
-                    .expect("receipt has parent")
-                    .to_owned(),
-            );
-            boundary(Boundary::ReceiptInstalled(index))?;
+        for (parent, indices) in &by_parent {
+            let (directory, dir_status) = records_directory_in(parent, true, &mut phase2_step)?
+                .ok_or_else(|| mismatch("publication receipt directory disappeared"))?;
+            let batch: Vec<(&str, &[u8])> = indices
+                .iter()
+                .map(|&idx| {
+                    let doc = &self.documents[idx];
+                    (doc.receipt_locator.as_str(), doc.receipt_bytes.as_slice())
+                })
+                .collect();
+            let sync_paths = ledger::write_receipts_batch(&directory, &dir_status, &batch)?;
+            for path in &sync_paths {
+                receipts.stage_file_path(path)?;
+            }
+            receipt_parents.insert(directory);
+            for &idx in indices {
+                boundary(Boundary::ReceiptInstalled(idx))?;
+            }
         }
-        // No document name can reach the media before its installed receipt.
+        // No document name can reach the media before its committed WAL receipt.
         for parent in receipt_parents {
             receipts.stage_directory(&parent)?;
         }
         receipts.commit_ordered()?;
         boundary(Boundary::ReceiptsOrdered)?;
 
+        // Phase 3: Fresh path validation, then install staged documents and
+        // execute the single durable acknowledgement fence.
+        let mut phase3_step = PathStep::for_batch();
         let mut outputs = SyncGroup::new();
         let mut output_parents = BTreeSet::new();
         for (document_index, document) in self.documents.iter_mut().enumerate() {
             for (member_index, member) in document.members.iter_mut().enumerate() {
-                let target = document.claim.leases.validate_member(&member.target)?;
-                if observe(&target)? != member.expected {
+                let target = document
+                    .claim
+                    .leases
+                    .validate_member_in(&member.target, &mut phase3_step)?;
+                let matches = if member.expected.is_none()
+                    && let Some(name) = target.file_name().and_then(|n| n.to_str())
+                {
+                    !phase3_step.leaf_exists(document.claim.parent(), name)?
+                } else {
+                    observe(&target)? == member.expected
+                };
+                if !matches {
                     return Err(mismatch("output changed before group installation"));
                 }
                 let installed = member.stage.install(&target, member.expected.is_some())?;
@@ -522,13 +559,16 @@ mod tests {
         ];
         PreparedDocument::prepare(claim, rendered).unwrap()
     }
-    fn record(claim: &Claim) -> PathBuf {
-        receipt_path(
+    fn record(claim: &Claim) -> String {
+        receipt_locator(
             &claim.leases,
             claim.owner.as_ref().unwrap(),
             &member_paths(&claim.leases).unwrap(),
         )
         .unwrap()
+    }
+    fn record_bytes(claim: &Claim) -> Option<Vec<u8>> {
+        read_receipt_bytes_at(claim.parent(), &record(claim)).unwrap()
     }
 
     #[test]
@@ -542,7 +582,7 @@ mod tests {
             .map(|member| member.stage.file().path().to_owned())
             .collect();
         assert!(!claim.parent().join("a.md").exists());
-        assert!(!record(&claim).exists());
+        assert!(record_bytes(&claim).is_none());
         assert!(matches!(
             MemberLeases::acquire(directory.path(), &["a.md".into()], false),
             Err(Error::Busy)
@@ -641,7 +681,6 @@ mod tests {
         let root = platform::canonicalize(temp.path()).unwrap();
         let parent = root.join("tree/out");
         let claim = claim(&parent, "a", None, Policy::NoClobber);
-        let receipt = record(&claim);
         let mut group = PublicationGroup::new();
         group.push(prepared(claim.clone(), "a")).unwrap();
         fs::rename(root.join("tree"), root.join("moved")).unwrap();
@@ -654,7 +693,7 @@ mod tests {
         let moved = root.join("moved/out");
         assert!(!moved.join("a.md").exists());
         assert!(!moved.join("a.llm.md").exists());
-        assert!(!moved.join(receipt.strip_prefix(&parent).unwrap()).exists());
+        assert!(!ledger::receipt_ledger_path(&moved).exists());
     }
 
     #[test]
@@ -683,7 +722,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            let old_receipt = fs::read(record(&initial)).unwrap();
+            let old_receipt = record_bytes(&initial).unwrap();
             drop(initial);
             let retry = claim(directory.path(), "a", Some(owner), Policy::RetryOwned);
             let mut group = PublicationGroup::new();
@@ -699,7 +738,7 @@ mod tests {
             );
             verify_owned(&retry.leases, retry.owner.as_ref().unwrap()).unwrap();
             if stop == Boundary::DataOrdered {
-                assert_eq!(fs::read(record(&retry)).unwrap(), old_receipt);
+                assert_eq!(record_bytes(&retry).unwrap(), old_receipt);
             }
             for (name, old, new) in [
                 ("a.md", b"old base".as_slice(), b"base".as_slice()),
@@ -748,7 +787,7 @@ mod tests {
         group.push(document).unwrap();
         assert!(group.commit().is_err());
         assert_eq!(fs::read(path).unwrap(), b"foreign replacement");
-        assert!(!record(&claim).exists());
+        assert!(record_bytes(&claim).is_none());
     }
 
     #[test]
@@ -761,7 +800,7 @@ mod tests {
         assert!(group.push(prepared(claim.clone(), "a")).is_err());
         assert_eq!(group.documents.len(), 1);
         assert!(!claim.parent().join("a.md").exists());
-        assert!(!record(&claim).exists());
+        assert!(record_bytes(&claim).is_none());
         drop(group);
     }
 
@@ -782,8 +821,7 @@ mod tests {
                 })
                 .is_err()
         );
-        assert!(record(&a).is_file());
-        assert!(!record(&b).exists());
+        assert!(record_bytes(&a).is_some());
         for claim in [&a, &b] {
             for name in claim.leases.members() {
                 assert!(!claim.parent().join(name).exists());
@@ -919,7 +957,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let claim = claim(directory.path(), "a", None, Policy::NoClobber);
         records_directory(&claim.leases, true).unwrap();
-        let path = record(&claim);
+        let path = legacy_json_path(claim.parent(), &record(&claim));
         let file = File::create(&path).unwrap();
         #[cfg(unix)]
         {
@@ -942,5 +980,32 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(STAGE_PREFIX)
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_swapped_for_symlink_between_commit_phases_installs_nothing() {
+        for swap_at in [Boundary::DataOrdered, Boundary::ReceiptsOrdered] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = platform::canonicalize(temp.path()).unwrap();
+            let parent = root.join("tree/out");
+            let claim = claim(&parent, "a", None, Policy::NoClobber);
+            let mut group = PublicationGroup::new();
+            group.push(prepared(claim.clone(), "a")).unwrap();
+            let result = group.commit_with(|phase| {
+                if phase == swap_at {
+                    fs::rename(root.join("tree"), root.join("moved"))?;
+                    std::os::unix::fs::symlink(root.join("moved"), root.join("tree"))?;
+                }
+                Ok(())
+            });
+            assert!(
+                result.is_err(),
+                "swap at {swap_at:?} must fail via fresh DirCache/PathStep"
+            );
+            let moved = root.join("moved/out");
+            assert!(!moved.join("a.md").exists());
+            assert!(!moved.join("a.llm.md").exists());
+        }
     }
 }

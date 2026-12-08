@@ -1,4 +1,4 @@
-use super::{Error, Result};
+use super::{CoordinationEpoch, Error, Result, dir_cache::DirCache, ledger};
 use markitai_core::platform::{self, FileId, Status};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -66,6 +66,7 @@ impl MemberLeases {
                 files: Vec::new(),
                 allow_symlinks,
                 v2: None,
+                v3: None,
             },
         })
     }
@@ -78,19 +79,92 @@ impl MemberLeases {
         parent: &Path,
         members: &[String],
         allow_symlinks: bool,
-        epoch: Option<std::sync::Arc<super::v2::Epoch>>,
+        epoch: Option<CoordinationEpoch>,
+    ) -> Result<Self> {
+        Self::acquire_with_epoch_in(
+            parent,
+            members,
+            allow_symlinks,
+            epoch,
+            &mut PathStep::default(),
+        )
+    }
+
+    pub(crate) fn acquire_with_epoch_in(
+        parent: &Path,
+        members: &[String],
+        allow_symlinks: bool,
+        epoch: Option<CoordinationEpoch>,
+        step: &mut PathStep,
     ) -> Result<Self> {
         let mut prepared =
-            PreparedMembers::open_with_epoch(parent, members, allow_symlinks, epoch, true)?;
+            PreparedMembers::open_with_epoch(parent, members, allow_symlinks, epoch, true, step)?;
         for member in &mut prepared.files {
             member.acquire()?;
         }
-        prepared.check_paths()?;
+        prepared.check_paths_in(step)?;
         Ok(Self { prepared })
     }
 
-    pub(crate) fn epoch(&self) -> Option<std::sync::Arc<super::v2::Epoch>> {
-        self.prepared.v2.as_ref().map(super::v2::Lease::epoch)
+    #[cfg(test)]
+    pub(crate) fn acquire_v2(
+        parent: &Path,
+        members: &[String],
+        allow_symlinks: bool,
+    ) -> Result<Self> {
+        let original = std::path::absolute(parent)?;
+        prepare_claim_directories(&original, allow_symlinks)?;
+        let resolved = prepare_namespace_parent(&original, allow_symlinks)?;
+        let epoch = super::v2::Epoch::new(super::v2::Parent::open(&resolved)?)?;
+        Self::acquire_with_epoch(
+            parent,
+            members,
+            allow_symlinks,
+            Some(CoordinationEpoch::V2(epoch)),
+        )
+    }
+
+    pub(super) fn from_v3_lease(
+        original_parent: PathBuf,
+        members: Vec<String>,
+        allow_symlinks: bool,
+        v3_lease: ledger::V3Lease,
+        step: &mut PathStep,
+    ) -> Result<Self> {
+        let epoch = v3_lease.epoch();
+        let parent = epoch.parent().to_owned();
+        let parent_identity = epoch.parent_id();
+        let mut members_sorted = members;
+        crate::sort::by(&mut members_sorted, String::cmp);
+        members_sorted.dedup();
+        let prepared = PreparedMembers {
+            original_parent,
+            parent,
+            parent_identity,
+            members: members_sorted,
+            directories: Vec::new(),
+            files: Vec::new(),
+            allow_symlinks,
+            v2: None,
+            v3: Some(v3_lease),
+        };
+        prepared.check_paths_in(step)?;
+        Ok(Self { prepared })
+    }
+
+    pub(super) fn v3_lease(&self) -> Option<&ledger::V3Lease> {
+        self.prepared.v3.as_ref()
+    }
+
+    pub(crate) fn epoch(&self) -> Option<CoordinationEpoch> {
+        if let Some(lease) = &self.prepared.v3 {
+            Some(CoordinationEpoch::V3(lease.epoch()))
+        } else {
+            self.prepared
+                .v2
+                .as_ref()
+                .map(|lease| CoordinationEpoch::V2(lease.epoch()))
+        }
     }
 
     pub(crate) fn parent(&self) -> &Path {
@@ -113,18 +187,27 @@ impl MemberLeases {
         self.prepared.validate_member_in(path, step)
     }
 
+    pub(crate) fn validate_members_in<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a Path>,
+        step: &mut PathStep,
+    ) -> Result<Vec<PathBuf>> {
+        paths
+            .into_iter()
+            .map(|path| self.prepared.validate_member_in(path, step))
+            .collect()
+    }
+
     /// Validate several members as one step, in order, with the same checks
     /// and errors as [`Self::validate_member`] on each. Only the parent chain
     /// observed earlier within this call is reused, never across calls.
+    #[cfg(test)]
     pub(crate) fn validate_members<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a Path>,
     ) -> Result<Vec<PathBuf>> {
         let mut step = PathStep::default();
-        paths
-            .into_iter()
-            .map(|path| self.prepared.validate_member_in(path, &mut step))
-            .collect()
+        self.validate_members_in(paths, &mut step)
     }
 }
 
@@ -185,19 +268,36 @@ struct PreparedMembers {
     files: Vec<MemberFile>,
     allow_symlinks: bool,
     v2: Option<super::v2::Lease>,
+    v3: Option<ledger::V3Lease>,
+}
+
+fn should_use_v2_leases(parent: &Path) -> Result<bool> {
+    #[cfg(test)]
+    if std::env::var_os("MARKITAI_V2_PAUSE").is_some() {
+        return Ok(true);
+    }
+    ledger::has_active_v2_probes(parent)
 }
 
 impl PreparedMembers {
     fn open(parent: &Path, members: &[String], allow_symlinks: bool) -> Result<Self> {
-        Self::open_with_epoch(parent, members, allow_symlinks, None, false)
+        Self::open_with_epoch(
+            parent,
+            members,
+            allow_symlinks,
+            None,
+            false,
+            &mut PathStep::default(),
+        )
     }
 
     fn open_with_epoch(
         parent: &Path,
         members: &[String],
         allow_symlinks: bool,
-        epoch: Option<std::sync::Arc<super::v2::Epoch>>,
+        epoch: Option<CoordinationEpoch>,
         acquire: bool,
+        step: &mut PathStep,
     ) -> Result<Self> {
         if members.is_empty() || members.len() > MAX_MEMBERS {
             return Err(Error::Invalid(
@@ -214,6 +314,43 @@ impl PreparedMembers {
         if epoch.is_none() {
             prepare_claim_directories(&original_parent, allow_symlinks)?;
         }
+        let mut members_sorted = members.to_vec();
+        crate::sort::by(&mut members_sorted, String::cmp);
+        members_sorted.dedup();
+
+        // Fast path when a verified v3 epoch is already pinned for this parent
+        // (the common batch admission path): skip redundant directory walks.
+        if acquire && let Some(CoordinationEpoch::V3(v3_epoch)) = &epoch {
+            let resolved = step.resolve(&original_parent, allow_symlinks, check_policy)?;
+            let parent_identity = step
+                .dir_identity(&resolved)
+                .map_or_else(|| directory_metadata(&resolved, false).map(|s| s.id()), Ok)?;
+            if v3_epoch.parent_id() != parent_identity {
+                return Err(Error::Invalid(
+                    "reservation epoch belongs to another parent".into(),
+                ));
+            }
+            if !same_parent(&resolved, v3_epoch.parent())? {
+                return Err(Error::Invalid(
+                    "reservation epoch belongs to another parent".into(),
+                ));
+            }
+            let v3_lease = v3_epoch.acquire(&members_sorted)?;
+            let prepared = Self {
+                original_parent,
+                parent: v3_epoch.parent().to_owned(),
+                parent_identity,
+                members: members_sorted,
+                directories: Vec::new(),
+                files: Vec::new(),
+                allow_symlinks,
+                v2: None,
+                v3: Some(v3_lease),
+            };
+            prepared.check_paths_in(step)?;
+            return Ok(prepared);
+        }
+
         let parent = prepare_namespace_parent(&original_parent, allow_symlinks)?;
         let parent_identity = directory_metadata(&parent, false)?.id();
         let mut directories = Vec::with_capacity(3);
@@ -233,18 +370,16 @@ impl PreparedMembers {
                 private,
             });
         }
-        let mut members = members.to_vec();
-        crate::sort::by(&mut members, String::cmp);
-        members.dedup();
         let mut prepared = Self {
             original_parent,
             parent,
             parent_identity,
-            members,
+            members: members_sorted,
             directories,
             files: Vec::with_capacity(MAX_MEMBERS),
             allow_symlinks,
             v2: None,
+            v3: None,
         };
         metadata_path.push("members");
         if platform::status(&metadata_path)?.metadata().is_file() {
@@ -253,19 +388,35 @@ impl PreparedMembers {
                     "v2 reservations require a retained epoch".into(),
                 ));
             }
-            let epoch = match epoch {
-                Some(epoch) => {
+            match epoch {
+                Some(CoordinationEpoch::V2(epoch)) => {
                     if epoch.parent().identity() != parent_identity {
                         return Err(Error::Invalid(
                             "reservation epoch belongs to another parent".into(),
                         ));
                     }
-                    epoch
+                    prepared.v2 = Some(super::v2::Lease::acquire(epoch, &prepared.members)?);
                 }
-                None => super::v2::Epoch::new(super::v2::Parent::open(&prepared.parent)?)?,
-            };
-            prepared.v2 = Some(super::v2::Lease::acquire(epoch, &prepared.members)?);
-            prepared.check_paths()?;
+                Some(CoordinationEpoch::V3(epoch)) => {
+                    if epoch.parent_id() != parent_identity {
+                        return Err(Error::Invalid(
+                            "reservation epoch belongs to another parent".into(),
+                        ));
+                    }
+                    prepared.v3 = Some(epoch.acquire(&prepared.members)?);
+                }
+                None => {
+                    if should_use_v2_leases(&prepared.parent)? {
+                        let epoch =
+                            super::v2::Epoch::new(super::v2::Parent::open(&prepared.parent)?)?;
+                        prepared.v2 = Some(super::v2::Lease::acquire(epoch, &prepared.members)?);
+                    } else {
+                        let epoch = ledger::V3Epoch::open(&prepared.parent)?;
+                        prepared.v3 = Some(epoch.acquire(&prepared.members)?);
+                    }
+                }
+            }
+            prepared.check_paths_in(step)?;
             return Ok(prepared);
         }
         let member_directory = directory_metadata(&metadata_path, true)?;
@@ -321,15 +472,18 @@ impl PreparedMembers {
                 acquired: false,
             });
         }
-        prepared.check_paths()?;
+        prepared.check_paths_in(step)?;
         Ok(prepared)
     }
 
     fn keys(&self) -> Vec<FileId> {
-        self.v2.as_ref().map_or_else(
-            || self.files.iter().map(|member| member.identity).collect(),
-            super::v2::Lease::keys,
-        )
+        if let Some(lease) = &self.v3 {
+            lease.keys()
+        } else if let Some(lease) = &self.v2 {
+            lease.keys()
+        } else {
+            self.files.iter().map(|member| member.identity).collect()
+        }
     }
 
     /// Resolve the parent only: a permitted leaf symlink remains the entry a
@@ -361,17 +515,31 @@ impl PreparedMembers {
         Ok(self.parent.join(name))
     }
 
-    fn check_paths(&self) -> Result<()> {
-        self.check_paths_in(&mut PathStep::default())
-    }
-
     fn check_paths_in(&self, step: &mut PathStep) -> Result<()> {
-        if !same_parent(
-            &step.resolve(&self.original_parent, self.allow_symlinks, check_policy)?,
-            &self.parent,
-        )? || directory_metadata(&self.parent, false)?.id() != self.parent_identity
-        {
+        let resolved = step.resolve(&self.original_parent, self.allow_symlinks, check_policy)?;
+        if !same_parent(&resolved, &self.parent)? {
             return Err(Error::Invalid("claimed output parent changed".into()));
+        }
+        let observed_id = step.dir_identity(&self.parent).map_or_else(
+            || directory_metadata(&self.parent, false).map(|s| s.id()),
+            Ok,
+        )?;
+        if observed_id != self.parent_identity {
+            return Err(Error::Invalid("claimed output parent changed".into()));
+        }
+        if let Some(lease) = &self.v3 {
+            if !step.is_v3_validated(self.parent_identity) {
+                for directory in &self.directories {
+                    if directory_metadata(&directory.path, directory.private)?.id()
+                        != directory.identity
+                    {
+                        return Err(Error::Invalid("output claim directory changed".into()));
+                    }
+                }
+                lease.validate()?;
+                step.mark_v3_validated(self.parent_identity);
+            }
+            return Ok(());
         }
         for directory in &self.directories {
             if directory_metadata(&directory.path, directory.private)?.id() != directory.identity {
@@ -436,9 +604,68 @@ pub(crate) type PolicyCheck = fn(&Path, bool) -> Result<()>;
 #[derive(Default)]
 pub(crate) struct PathStep {
     plain: Vec<PathBuf>,
+    use_dir_cache: bool,
+    dirs: DirCache,
+    validated_v3_parents: Vec<FileId>,
+    planned_parents: Vec<(PathBuf, PathBuf)>,
+    records_dirs: Vec<(PathBuf, PathBuf, Status)>,
 }
 
 impl PathStep {
+    /// Create a `PathStep` optimized for multi-item batch steps (admission
+    /// windows and publication phases) using the Unix `openat(O_NOFOLLOW)`
+    /// `DirCache` so repeated parent/leaf checks share verified directory FDs.
+    pub(crate) fn for_batch() -> Self {
+        Self {
+            use_dir_cache: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn dir_identity(&mut self, canonical_dir: &Path) -> Option<FileId> {
+        if self.use_dir_cache {
+            self.dirs.validate_dir(canonical_dir)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn cached_records_dir(&self, parent: &Path) -> Option<(&Path, &Status)> {
+        self.records_dirs
+            .iter()
+            .find(|(p, _, _)| p == parent)
+            .map(|(_, dir, status)| (dir.as_path(), status))
+    }
+
+    pub(crate) fn cache_records_dir(&mut self, parent: PathBuf, dir: PathBuf, status: Status) {
+        if !self.records_dirs.iter().any(|(p, _, _)| p == &parent) {
+            self.records_dirs.push((parent, dir, status));
+        }
+    }
+
+    pub(crate) fn leaf_exists(&mut self, canonical_parent: &Path, name: &str) -> Result<bool> {
+        if self.use_dir_cache
+            && let Some(result) = self.dirs.leaf_exists(canonical_parent, name)
+        {
+            return Ok(result?);
+        }
+        match fs::symlink_metadata(canonical_parent.join(name)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn is_v3_validated(&self, id: FileId) -> bool {
+        self.validated_v3_parents.contains(&id)
+    }
+
+    pub(crate) fn mark_v3_validated(&mut self, id: FileId) {
+        if !self.validated_v3_parents.contains(&id) {
+            self.validated_v3_parents.push(id);
+        }
+    }
+
     /// `policy(path, allow)` followed by `resolve_path(path)`.
     pub(crate) fn resolve(
         &mut self,
@@ -468,11 +695,20 @@ impl PathStep {
             (std::path::absolute(path), std::path::absolute(requested))
             && absolute.parent() == Some(parent.as_path())
             && canonical(&absolute)
-            // The policy rejects a symbolic-link leaf even when root-owned.
-            && (allow_symlinks || !is_symlink(&absolute))
-            && self.plain(&parent)
         {
-            return Ok(parent);
+            let leaf_ok = if allow_symlinks {
+                true
+            } else if self.use_dir_cache
+                && let Some(name) = absolute.file_name().and_then(OsStr::to_str)
+                && let Some(is_link) = self.dirs.is_leaf_symlink(&parent, name)
+            {
+                !is_link
+            } else {
+                !is_symlink(&absolute)
+            };
+            if leaf_ok && self.plain(&parent) {
+                return Ok(parent);
+            }
         }
         policy(path, allow_symlinks)?;
         Ok(crate::report_store::resolve_path(requested)?)
@@ -484,6 +720,15 @@ impl PathStep {
     fn plain(&mut self, absolute: &Path) -> bool {
         if !canonical(absolute) {
             return false;
+        }
+        // In batch mode, validate via Unix `openat(O_NOFOLLOW)` directory-FD
+        // cache so repeated checks on the same output tree do zero ancestor
+        // walks; in single-shot mode, avoid `openat+fstat+close` overhead.
+        if self.use_dir_cache && self.dirs.validate_dir(absolute).is_some() {
+            if !self.plain.iter().any(|known| known == absolute) {
+                self.plain.push(absolute.to_owned());
+            }
+            return true;
         }
         let known = self
             .plain
@@ -569,21 +814,53 @@ fn same_parent(a: &Path, b: &Path) -> Result<bool> {
 /// Preserve the native spelling of an existing parent even on Unix filesystems
 /// whose canonical path differs only in case or Unicode normalization.
 pub(crate) fn planned_namespace_parent(parent: &Path, allow: bool) -> Result<PathBuf> {
-    let planned = PathStep::default().resolve(parent, allow, check_policy)?;
-    match platform::status(&planned) {
-        Ok(status) if status.metadata().is_dir() => Ok(platform::canonicalize(&planned)?),
-        Ok(_) => Ok(planned),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(planned),
-        Err(error) => Err(error.into()),
+    planned_namespace_parent_in(parent, allow, &mut PathStep::default())
+}
+
+pub(crate) fn planned_namespace_parent_in(
+    parent: &Path,
+    allow: bool,
+    step: &mut PathStep,
+) -> Result<PathBuf> {
+    if let Some((_, cached)) = step
+        .planned_parents
+        .iter()
+        .find(|(requested, _)| requested == parent)
+    {
+        return Ok(cached.clone());
     }
+    let planned = step.resolve(parent, allow, check_policy)?;
+    let resolved = if cfg!(target_os = "linux") && step.dir_identity(&planned).is_some() {
+        // On Linux, `openat(O_NOFOLLOW | O_DIRECTORY)` on every component
+        // guarantees exact canonical spelling (no case/Unicode respelling).
+        planned
+    } else {
+        match platform::status(&planned) {
+            Ok(status) if status.metadata().is_dir() => platform::canonicalize(&planned)?,
+            Ok(_) => planned,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => planned,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    step.planned_parents
+        .push((parent.to_owned(), resolved.clone()));
+    Ok(resolved)
 }
 
 // Shared only with namespace preparation. Ancestor creation keeps the original
 // immediate synchronization path; the grouped path begins below this parent.
 pub(crate) fn prepare_namespace_parent(parent: &Path, allow_symlinks: bool) -> Result<PathBuf> {
     let original_parent = std::path::absolute(parent)?;
-    let planned_parent = planned_namespace_parent(&original_parent, allow_symlinks)?;
-    create_output_directory(&planned_parent, &mut sync_new_directory)?;
+    let mut step = PathStep::default();
+    let planned_parent = planned_namespace_parent_in(&original_parent, allow_symlinks, &mut step)?;
+    let mut created = false;
+    create_output_directory(&planned_parent, &mut |dir| {
+        created = true;
+        sync_new_directory(dir)
+    })?;
+    if !created && step.plain(&original_parent) && original_parent == planned_parent {
+        return Ok(planned_parent);
+    }
     check_policy(&original_parent, allow_symlinks)?;
     let parent = platform::canonicalize(&original_parent)?;
     if parent != planned_parent {

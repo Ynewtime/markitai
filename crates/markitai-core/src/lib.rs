@@ -49,6 +49,8 @@ pub use preparation::{
 #[doc(hidden)]
 pub mod provider_batch;
 pub mod provider_management;
+#[doc(hidden)]
+pub use rusqlite;
 pub mod spa_domains;
 mod store_retry;
 pub mod subscription;

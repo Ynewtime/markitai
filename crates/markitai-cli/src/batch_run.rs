@@ -1,9 +1,9 @@
 //! The coordinator owns recovery mutations and admits work only after durable claims.
 use super::*;
 use crate::output_claims::{
-    Claim, Error as ClaimError, MAX_NAMESPACE_PARENTS, MemberLeases, NamespaceBatch, Owner, Policy,
-    PreparedDocument, PreparedNamespaces, PublicationGroup, RenderedMember, adopt_owner,
-    reservation_members,
+    Claim, Error as ClaimError, MAX_NAMESPACE_PARENTS, MemberLeases, NamespaceBatch, Owner,
+    PathStep, Policy, PreparedDocument, PreparedNamespaces, PublicationGroup, RenderedMember,
+    adopt_owner, ledger, release_v3_claims, reservation_members,
 };
 use crate::run_state::{
     self, Entry, ItemKey, Limits, LoadOutcome, Mode, Scope, Snapshot, StateStore, Status, codec,
@@ -54,12 +54,10 @@ fn stem(task: &Task, cfg: &Value) -> String {
 fn members(stem: &str) -> [String; 2] {
     [format!("{stem}.md"), format!("{stem}.llm.md")]
 }
-fn present(path: &Path) -> Result<bool, ClaimError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+
+fn check_dir_policy(path: &Path, allow: bool) -> Result<(), ClaimError> {
+    markitai_core::output::check_user_directory(path, allow)
+        .map_err(|error| ClaimError::Invalid(error.to_string()))
 }
 
 /// A prior target grants no overwrite authority; the receipt must prove it.
@@ -69,6 +67,17 @@ pub(super) fn claim(
     owner: Option<Owner>,
     retry: Option<&Path>,
     reserved: &Reservations,
+) -> Result<Option<Claim>, ClaimError> {
+    claim_in(task, cfg, owner, retry, reserved, &mut PathStep::default())
+}
+
+fn claim_in(
+    task: &mut Task,
+    cfg: &Value,
+    owner: Option<Owner>,
+    retry: Option<&Path>,
+    reserved: &Reservations,
+    step: &mut PathStep,
 ) -> Result<Option<Claim>, ClaimError> {
     let Some(directory) = task.output.as_deref() else {
         return Ok(None);
@@ -106,18 +115,18 @@ pub(super) fn claim(
         };
         let names = members(&candidate);
         if retry.is_none() && matches!(mode, "rename" | "skip") {
-            markitai_core::output::check_user_directory(directory, allow)
-                .map_err(|error| ClaimError::Invalid(error.to_string()))?;
-            let parent = crate::report_store::resolve_path(directory)?;
-            let occupied = names
-                .iter()
-                .map(|name| present(&parent.join(name)))
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .any(|yes| yes)
+            let parent = step.resolve(directory, allow, check_dir_policy)?;
+            let mut occupied = false;
+            for name in &names {
+                if step.leaf_exists(&parent, name)? {
+                    occupied = true;
+                    break;
+                }
+            }
+            if !occupied && document_output::wanted(cfg) {
                 // The JSON document of an earlier run is not overwritten either.
-                || (document_output::wanted(cfg)
-                    && present(&parent.join(format!("{candidate}.json")))?);
+                occupied = step.leaf_exists(&parent, &format!("{candidate}.json"))?;
+            }
             if occupied && mode == "rename" {
                 continue;
             }
@@ -135,14 +144,15 @@ pub(super) fn claim(
                 return Claim::skipped(directory, allow).map(Some);
             }
         }
-        let epoch = reserved.epoch(directory, allow)?;
-        let leases = match MemberLeases::acquire_with_epoch(directory, &names, allow, epoch) {
-            Ok(leases) => leases,
-            Err(ClaimError::Busy) if retry.is_none() && mode == "rename" => continue,
-            Err(error) => return Err(error),
-        };
+        let epoch = reserved.epoch_in(directory, allow, step)?;
+        let leases =
+            match MemberLeases::acquire_with_epoch_in(directory, &names, allow, epoch, step) {
+                Ok(leases) => leases,
+                Err(ClaimError::Busy) if retry.is_none() && mode == "rename" => continue,
+                Err(error) => return Err(error),
+            };
         let identity = item_key(task);
-        let blocked = reserved.blocks_keys(leases.parent(), &leases.keys(), &identity)?;
+        let blocked = reserved.blocks_keys_in(leases.parent(), &leases.keys(), &identity, step)?;
         if blocked {
             if retry.is_some() {
                 return Err(ClaimError::Ownership(
@@ -151,12 +161,13 @@ pub(super) fn claim(
             }
             continue;
         }
-        let occupied = names
-            .iter()
-            .map(|name| present(&leases.parent().join(name)))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .any(|yes| yes);
+        let mut occupied = false;
+        for name in &names {
+            if step.leaf_exists(leases.parent(), name)? {
+                occupied = true;
+                break;
+            }
+        }
         if retry.is_none() && mode == "rename" && occupied {
             continue;
         }
@@ -478,10 +489,10 @@ fn publication_window() -> usize {
         // SAFETY: `getrlimit` writes into our valid stack-allocated `rlimit`.
         if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
             let soft = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
-            // Reserve 96 descriptors for stdio, state journal, workers and
-            // temporary opens; each prepared document holds at most 5 FDs
-            // (2 writer leases + up to 2 staged outputs + 1 staged receipt).
-            return (soft.saturating_sub(96) / 5)
+            // Reserve 96 descriptors for stdio, state journal, SQLite WAL
+            // ledgers, workers and temporary opens; each v3 prepared document
+            // holds at most 2 staged-output FDs (zero per-item lease/receipt FDs).
+            return (soft.saturating_sub(96) / 3)
                 .clamp(PUBLICATION_WINDOW_MIN, PUBLICATION_WINDOW_MAX);
         }
     }
@@ -631,6 +642,8 @@ impl PendingPublications {
                 }
                 // Group-returned claims are additionally retained through every
                 // terminal projection; each Work also owned its own Arc.
+                // Batch-release all v3 leases in one WAL transaction per parent.
+                release_v3_claims(&claims);
                 drop(claims);
             }
             failure => {
@@ -691,8 +704,26 @@ impl PendingPublications {
 // and a stable state lock does not grant permission to rewrite old work.
 fn reject_package_members(snapshot: &Snapshot, scope: &Scope) -> CliResult<()> {
     let mut checked = std::collections::HashMap::<PathBuf, bool>::new();
+    let mut resolved_parents = std::collections::HashMap::<PathBuf, PathBuf>::new();
     let mut inspect = |source: PathBuf| -> CliResult<()> {
-        let resolved = crate::report_store::resolve_path(&source).map_err(runtime)?;
+        let resolved = if let (Some(parent), Some(name)) = (source.parent(), source.file_name()) {
+            let parent_resolved = if let Some(cached) = resolved_parents.get(parent) {
+                cached.clone()
+            } else {
+                let r = crate::report_store::resolve_path(parent).map_err(runtime)?;
+                resolved_parents.insert(parent.to_owned(), r.clone());
+                r
+            };
+            let leaf = parent_resolved.join(name);
+            // Only re-resolve the leaf if it is itself a symlink.
+            if std::fs::symlink_metadata(&leaf).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                crate::report_store::resolve_path(&source).map_err(runtime)?
+            } else {
+                leaf
+            }
+        } else {
+            crate::report_store::resolve_path(&source).map_err(runtime)?
+        };
         for path in [&source, &resolved] {
             for ancestor in path.ancestors().skip(1) {
                 let package = *checked
@@ -736,12 +767,15 @@ struct AdmissionSlots {
 }
 
 fn select_admission_indices(
+    tasks: &[Task],
     files: &mut VecDeque<usize>,
     urls: &mut VecDeque<usize>,
     mut slots: AdmissionSlots,
     limit: usize,
+    max_parents: usize,
 ) -> Vec<usize> {
     let mut selected = Vec::with_capacity(limit);
+    let mut parents: Vec<&Path> = Vec::with_capacity(max_parents);
     while selected.len() < limit && crate::signals::interrupted().is_none() {
         let file = files.front().copied();
         let url = urls.front().copied();
@@ -764,6 +798,19 @@ fn select_admission_indices(
                 (None, None) => break,
             },
         };
+        let next_idx = if prefer_file {
+            file.expect("selected pending file exists")
+        } else {
+            url.expect("selected pending URL exists")
+        };
+        if let Some(parent) = tasks[next_idx].output.as_deref()
+            && !parents.contains(&parent)
+        {
+            if parents.len() >= max_parents {
+                break;
+            }
+            parents.push(parent);
+        }
         let index = if prefer_file {
             slots.files += 1;
             files.pop_front().expect("selected pending file exists")
@@ -869,6 +916,13 @@ fn run_with_namespace(
         history,
         links,
     } = destination;
+    // Normalize away trailing empty components (e.g. `scope.output.join("")`)
+    // so `task.output` uses canonical spelling for DirCache and PathStep.
+    for task in &mut tasks {
+        if let Some(out) = task.output.take() {
+            task.output = Some(out.components().collect());
+        }
+    }
     let scope = Scope::new(
         if mode == RunMode::Directory {
             Mode::Directory
@@ -1239,20 +1293,27 @@ fn run_with_namespace(
         .partition(|&index| is_url(&tasks[index].source));
     let mut pending_urls: VecDeque<_> = pending_urls_vec.into();
     // Schedule larger files first when running concurrently (LPT) so heavy
-    // PDFs/XLSX start immediately instead of creating a long tail. Result order
-    // is still determined by `record.index` and pre-reserved stems.
+    // PDFs/XLSX start immediately instead of creating a long tail. Only sort
+    // when files actually include heavy inputs (>= 64 KiB); keeping small-file
+    // batches in natural directory order preserves parent-directory locality
+    // across publication and namespace windows.
     if file_limit > 1 && pending_files_vec.len() > file_limit {
+        let mut max_len = 0_u64;
         let mut sized: Vec<(usize, u64)> = pending_files_vec
-            .into_iter()
+            .iter()
+            .copied()
             .map(|index| {
                 let len = std::fs::metadata(config::expand_home(Path::new(&tasks[index].source)))
                     .map(|meta| meta.len())
                     .unwrap_or(0);
+                max_len = max_len.max(len);
                 (index, len)
             })
             .collect();
-        sized.sort_by(|&(ia, la), &(ib, lb)| lb.cmp(&la).then_with(|| ia.cmp(&ib)));
-        pending_files_vec = sized.into_iter().map(|(index, _)| index).collect();
+        if max_len >= 64 * 1024 {
+            sized.sort_by(|&(ia, la), &(ib, lb)| lb.cmp(&la).then_with(|| ia.cmp(&ib)));
+            pending_files_vec = sized.into_iter().map(|(index, _)| index).collect();
+        }
     }
     let mut pending_files: VecDeque<_> = pending_files_vec.into();
     // An absent task class cannot use workers reserved for its concurrency cap.
@@ -1378,13 +1439,16 @@ fn run_with_namespace(
                         if crate::signals::interrupted().is_some() || occupied >= admission_window {
                             break;
                         }
-                        // This subwindow bounds namespace descriptors, not worker count.
-                        // Several subwindows can share the one durable admission flush.
+                        // This subwindow bounds distinct namespace parents (not item count)
+                        // so up to a full publication window of items sharing <= 16
+                        // parents share one namespace fence and one admission flush.
                         let selected = select_admission_indices(
+                            &tasks,
                             &mut pending_files,
                             &mut pending_urls,
                             slots,
-                            (admission_window - occupied).min(MAX_NAMESPACE_PARENTS),
+                            admission_window - occupied,
+                            MAX_NAMESPACE_PARENTS,
                         );
                         if selected.is_empty() {
                             break;
@@ -1411,6 +1475,90 @@ fn run_with_namespace(
                                 break 'admission;
                             }
                         };
+                        let mut admission_step = PathStep::for_batch();
+                        // Pre-acquire v3 leases in ONE SQLite WAL transaction per
+                        // parent for ordinary non-retry, non-skip items in this window.
+                        let mode_str = cfg["output"]["on_conflict"].as_str().unwrap_or("rename");
+                        let json_wanted = document_output::wanted(cfg);
+                        let mut pre_acquired: HashMap<usize, (String, MemberLeases)> =
+                            HashMap::new();
+                        if mode_str != "skip" && indices.len() >= 2 {
+                            type ParentCandidates = (PathBuf, Vec<(usize, String, Vec<String>)>);
+                            let mut by_parent: Vec<ParentCandidates> = Vec::new();
+                            for &index in &indices {
+                                if retries[index].is_some() {
+                                    continue;
+                                }
+                                let Some(dir) = tasks[index].output.as_deref() else {
+                                    continue;
+                                };
+                                let candidate = stem(&tasks[index], cfg);
+                                let names = members(&candidate);
+                                // Only batch-acquire candidates that appear free on disk;
+                                // occupied rename candidates fall back to the version loop.
+                                if mode_str == "rename" {
+                                    let Ok(resolved) =
+                                        admission_step.resolve(dir, allow, check_dir_policy)
+                                    else {
+                                        continue;
+                                    };
+                                    let occupied = names.iter().any(|n| {
+                                        admission_step.leaf_exists(&resolved, n).unwrap_or(true)
+                                    }) || (json_wanted
+                                        && admission_step
+                                            .leaf_exists(&resolved, &format!("{candidate}.json"))
+                                            .unwrap_or(true));
+                                    if occupied {
+                                        continue;
+                                    }
+                                }
+                                let family = names.to_vec();
+                                if let Some((_, list)) =
+                                    by_parent.iter_mut().find(|(p, _)| p == dir)
+                                {
+                                    list.push((index, candidate, family));
+                                } else {
+                                    by_parent
+                                        .push((dir.to_owned(), vec![(index, candidate, family)]));
+                                }
+                            }
+                            for (dir, items) in by_parent {
+                                if items.len() < 2 {
+                                    continue;
+                                }
+                                if let Ok(Some(epoch)) =
+                                    reserved.epoch_in(&dir, allow, &mut admission_step)
+                                {
+                                    let families: Vec<Vec<String>> =
+                                        items.iter().map(|(_, _, f)| f.clone()).collect();
+                                    if let Some(Ok(results)) = epoch.acquire_v3_batch(
+                                        &dir,
+                                        &families,
+                                        allow,
+                                        &mut admission_step,
+                                    ) {
+                                        for ((index, candidate, _), res) in
+                                            items.into_iter().zip(results)
+                                        {
+                                            if let Ok(leases) = res {
+                                                pre_acquired.insert(index, (candidate, leases));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut window_ready_ok = true;
+                        if let Some(ready) = &ready
+                            && let Err(error) = ready.validate_all()
+                        {
+                            fatal = Some(error.to_string());
+                            window_ready_ok = false;
+                        }
+                        if !window_ready_ok {
+                            drop(pre_acquired);
+                            break 'admission;
+                        }
                         for index in indices {
                             if crate::signals::interrupted().is_some() {
                                 break 'admission;
@@ -1421,28 +1569,41 @@ fn run_with_namespace(
                                     .clone();
                             let identity = owner(&scope, &generation, &tasks[index]);
                             let claimed: Result<Option<Claim>, ClaimError> = (|| {
-                                let parent =
-                                    tasks[index].output.as_deref().expect("batch output parent");
-                                if let Some(ready) = &ready {
-                                    ready.validate(parent, allow)?;
+                                if let Some((candidate, leases)) = pre_acquired.remove(&index) {
+                                    let item_id = item_key(&tasks[index]);
+                                    let blocked = reserved.blocks_keys_in(
+                                        leases.parent(),
+                                        &leases.keys(),
+                                        &item_id,
+                                        &mut admission_step,
+                                    )?;
+                                    let mut occupied = false;
+                                    for name in leases.members() {
+                                        if admission_step.leaf_exists(leases.parent(), name)? {
+                                            occupied = true;
+                                            break;
+                                        }
+                                    }
+                                    if !blocked && !(mode_str == "rename" && occupied) {
+                                        let policy = if mode_str == "overwrite" {
+                                            Policy::Overwrite
+                                        } else {
+                                            Policy::NoClobber
+                                        };
+                                        tasks[index].reserved_stem = Some(candidate);
+                                        return Claim::new(leases, Some(identity), policy, false)
+                                            .map(Some);
+                                    }
+                                    drop(leases);
                                 }
-                                let claim = claim(
+                                claim_in(
                                     &mut tasks[index],
                                     cfg,
                                     Some(identity),
                                     retries[index].as_deref(),
                                     &reserved,
-                                )?;
-                                if let Some(ready) = &ready {
-                                    ready.validate(
-                                        tasks[index]
-                                            .output
-                                            .as_deref()
-                                            .expect("batch output parent"),
-                                        allow,
-                                    )?;
-                                }
-                                Ok(claim)
+                                    &mut admission_step,
+                                )
                             })(
                             );
                             let claim = match claimed {
@@ -1491,7 +1652,11 @@ fn run_with_namespace(
                                 }
                                 continue;
                             }
-                            if let Err(error) = reserved.retain(&claim, item_key(&tasks[index])) {
+                            if let Err(error) = reserved.retain_in(
+                                &claim,
+                                item_key(&tasks[index]),
+                                &mut admission_step,
+                            ) {
                                 fatal = Some(error.to_string());
                                 break 'admission;
                             }
@@ -1506,6 +1671,13 @@ fn run_with_namespace(
                                 claim: Arc::new(claim),
                                 previous,
                             });
+                        }
+                        if fatal.is_none()
+                            && let Some(ready) = &ready
+                            && let Err(error) = ready.validate_all()
+                        {
+                            fatal = Some(error.to_string());
+                            break 'admission;
                         }
                     }
                 }
@@ -1624,6 +1796,8 @@ fn run_with_namespace(
         });
     }
     status.finish();
+    drop(reserved);
+    ledger::checkpoint_and_close_all();
     if signal.is_none()
         && let Some(received) = crate::signals::interrupted()
     {
@@ -2771,21 +2945,21 @@ mod namespace_coordination_tests {
                     let mut commits = 0;
                     let code = execute(&cli, &cfg, tasks, &output, RunMode::UrlList, |batch| {
                         commits += 1;
-                        if fault == "namespace" && commits == 2 {
+                        if fault == "namespace" && commits == 1 {
                             return Err(ClaimError::Io(io::Error::other(
                                 "injected namespace media-fence failure",
                             )));
                         }
                         let ready = batch.commit()?;
-                        if fault == "journal" && commits == 2 {
+                        if fault == "journal" && commits == 1 {
                             fs::create_dir(&journal)?;
                         }
                         Ok(ready)
                     });
                     assert_eq!(code, 1);
                     assert_eq!(
-                        commits, 2,
-                        "seventeen configured slots span both bounded namespace windows"
+                        commits, 1,
+                        "seventeen URLs sharing one output parent commit in one bounded namespace window"
                     );
                     assert_eq!(
                         observer.finish(),
