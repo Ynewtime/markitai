@@ -33,11 +33,11 @@ debug = "line-tables-only"
 debug = false
 opt-level = 1
 
-# Workspace crates optimize for size (`"s"` for markitai-core to keep small-fn
-# inlining/vectorization; `"z"` for markitai-cli); the conversion hot path
-# stays at `opt-level = 3`, and every other dependency uses `"z"`.
+# Workspace libraries (markitai-core, bindings, vision helper) and the
+# conversion hot path optimize for speed (`opt-level = 3`); `markitai-cli` and
+# every other dependency optimize for size (`"z"`).
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true

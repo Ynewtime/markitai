@@ -201,7 +201,7 @@ impl MemberLeases {
     /// Validate several members as one step, in order, with the same checks
     /// and errors as [`Self::validate_member`] on each. Only the parent chain
     /// observed earlier within this call is reused, never across calls.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn validate_members<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a Path>,
