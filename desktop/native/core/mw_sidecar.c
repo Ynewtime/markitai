@@ -86,9 +86,28 @@ void mw_log_tail_format(const char *data, size_t len, bool cut, const char *toke
 #define MAX_PROCS 16
 
 typedef struct {
+    _Atomic int cancelled;
+    _Atomic int refs;
+} ready_cancel_t;
+
+static ready_cancel_t *ready_cancel_new(int refs) {
+    ready_cancel_t *rc = (ready_cancel_t *)calloc(1, sizeof(*rc));
+    if (!rc) return NULL;
+    atomic_init(&rc->cancelled, 0);
+    atomic_init(&rc->refs, refs);
+    return rc;
+}
+
+static void ready_cancel_release(ready_cancel_t *rc) {
+    if (rc && atomic_fetch_sub(&rc->refs, 1) == 1) {
+        free(rc);
+    }
+}
+
+typedef struct {
     int pid;
     int stdin_w;
-    volatile int cancel_ready;
+    ready_cancel_t *cancel;
 } proc_entry_t;
 
 struct mw_sidecar {
@@ -105,6 +124,8 @@ struct mw_sidecar {
     pthread_mutex_t mu;
     pthread_cond_t ev_cond;
     pthread_cond_t done_cond;
+    pthread_cond_t workers_cond;
+    int active_workers;
 
     mw_event_t queue[EV_QUEUE_CAP];
     size_t q_head;
@@ -113,7 +134,7 @@ struct mw_sidecar {
     mw_phase_t phase;
     bool done;
     bool started;
-    volatile int cancel_prepare;
+    _Atomic int cancel_prepare;
 
     /* Run thread only */
     mw_env_t env;
@@ -124,6 +145,21 @@ struct mw_sidecar {
 
     pthread_t run_thread;
 };
+
+static void sidecar_worker_enter(mw_sidecar_t *sc) {
+    pthread_mutex_lock(&sc->mu);
+    sc->active_workers++;
+    pthread_mutex_unlock(&sc->mu);
+}
+
+static void sidecar_worker_exit(mw_sidecar_t *sc) {
+    pthread_mutex_lock(&sc->mu);
+    sc->active_workers--;
+    if (sc->active_workers == 0) {
+        pthread_cond_broadcast(&sc->workers_cond);
+    }
+    pthread_mutex_unlock(&sc->mu);
+}
 
 static void sidecar_post(mw_sidecar_t *sc, const mw_event_t *ev) {
     pthread_mutex_lock(&sc->mu);
@@ -164,7 +200,7 @@ typedef struct {
     mw_child_t child;
     off_t log_from;
     int ready_r;
-    volatile int *cancel_flag;
+    ready_cancel_t *cancel;
 } await_ctx_t;
 
 static bool probe_ready(const mw_child_t *c) {
@@ -186,29 +222,32 @@ static bool probe_ready(const mw_child_t *c) {
 
 static void *await_ready_thread(void *arg) {
     await_ctx_t *a = (await_ctx_t *)arg;
-    int64_t deadline = now_ms() + (int64_t)a->sc->ready_timeout_sec * 1000;
+    mw_sidecar_t *sc = a->sc;
+    int64_t deadline = now_ms() + (int64_t)sc->ready_timeout_sec * 1000;
     int delay_ms = 2;
 
-    if (!*a->cancel_flag && probe_ready(&a->child)) {
+    if (!atomic_load(&a->cancel->cancelled) && probe_ready(&a->child)) {
         mw_event_t ev;
         memset(&ev, 0, sizeof(ev));
         ev.kind = MW_EV_READY;
         ev.pid = a->child.pid;
-        sidecar_post(a->sc, &ev);
+        sidecar_post(sc, &ev);
         if (a->ready_r >= 0) close(a->ready_r);
+        ready_cancel_release(a->cancel);
         free(a);
+        sidecar_worker_exit(sc);
         return NULL;
     }
 
-    while (!*a->cancel_flag) {
+    while (!atomic_load(&a->cancel->cancelled)) {
         int64_t now = now_ms();
         if (now >= deadline) {
             mw_event_t ev;
             memset(&ev, 0, sizeof(ev));
             ev.kind = MW_EV_NOT_READY;
             ev.pid = a->child.pid;
-            sidecar_read_tail(a->sc, a->child.token, a->log_from, ev.tail, sizeof(ev.tail));
-            sidecar_post(a->sc, &ev);
+            sidecar_read_tail(sc, a->child.token, a->log_from, ev.tail, sizeof(ev.tail));
+            sidecar_post(sc, &ev);
             break;
         }
         int wait_ms = delay_ms;
@@ -234,13 +273,13 @@ static void *await_ready_thread(void *arg) {
             usleep((useconds_t)wait_ms * 1000);
         }
 
-        if (*a->cancel_flag) break;
+        if (atomic_load(&a->cancel->cancelled)) break;
         if (probe_ready(&a->child)) {
             mw_event_t ev;
             memset(&ev, 0, sizeof(ev));
             ev.kind = MW_EV_READY;
             ev.pid = a->child.pid;
-            sidecar_post(a->sc, &ev);
+            sidecar_post(sc, &ev);
             break;
         }
         delay_ms *= 2;
@@ -248,7 +287,9 @@ static void *await_ready_thread(void *arg) {
     }
 
     if (a->ready_r >= 0) close(a->ready_r);
+    ready_cancel_release(a->cancel);
     free(a);
+    sidecar_worker_exit(sc);
     return NULL;
 }
 
@@ -256,14 +297,15 @@ typedef struct {
     mw_sidecar_t *sc;
     mw_child_t child;
     off_t log_from;
-    volatile int *cancel_ready;
+    ready_cancel_t *cancel;
 } wait_ctx_t;
 
 static void *wait_child_thread(void *arg) {
     wait_ctx_t *w = (wait_ctx_t *)arg;
+    mw_sidecar_t *sc = w->sc;
     int status = 0;
     while (waitpid(w->child.pid, &status, 0) < 0 && errno == EINTR) {}
-    *w->cancel_ready = 1;
+    atomic_store(&w->cancel->cancelled, 1);
 
     mw_event_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -278,9 +320,11 @@ static void *wait_child_thread(void *arg) {
     } else {
         ev.cause.exit_code = -1;
     }
-    sidecar_read_tail(w->sc, w->child.token, w->log_from, ev.tail, sizeof(ev.tail));
-    sidecar_post(w->sc, &ev);
+    sidecar_read_tail(sc, w->child.token, w->log_from, ev.tail, sizeof(ev.tail));
+    sidecar_post(sc, &ev);
+    ready_cancel_release(w->cancel);
     free(w);
+    sidecar_worker_exit(sc);
     return NULL;
 }
 
@@ -312,6 +356,7 @@ static void *prepare_thread(void *arg) {
     memset(&ev, 0, sizeof(ev));
     ev.kind = MW_EV_PREPARED;
     sidecar_post(sc, &ev);
+    sidecar_worker_exit(sc);
     return NULL;
 }
 
@@ -455,9 +500,9 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
         int r_log = dup(log_fd);
         int r_rdy = dup(ready_pipe[1]);
         if (r_in < 0 || r_log < 0 || r_rdy < 0) _exit(126);
-        while (r_in <= 3) r_in = dup(r_in);
-        while (r_log <= 3) r_log = dup(r_log);
-        while (r_rdy <= 3) r_rdy = dup(r_rdy);
+        while (r_in <= 3) { r_in = dup(r_in); if (r_in < 0) _exit(126); }
+        while (r_log <= 3) { r_log = dup(r_log); if (r_log < 0) _exit(126); }
+        while (r_rdy <= 3) { r_rdy = dup(r_rdy); if (r_rdy < 0) _exit(126); }
         dup2(r_in, STDIN_FILENO);
         dup2(r_log, STDOUT_FILENO);
         dup2(r_log, STDERR_FILENO);
@@ -496,40 +541,59 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
     snprintf(child.token, sizeof(child.token), "%s", token);
     snprintf(child.home, sizeof(child.home), "%s", mk_home);
 
-    volatile int *cancel_ready = (volatile int *)calloc(1, sizeof(int));
+    /* 3 refs: proc_entry_t + await_ready_thread + wait_child_thread. */
+    ready_cancel_t *rc = ready_cancel_new(3);
     if (sc->proc_count < MAX_PROCS) {
         sc->procs[sc->proc_count].pid = child.pid;
         sc->procs[sc->proc_count].stdin_w = stdin_pipe[1];
-        sc->procs[sc->proc_count].cancel_ready = 0;
+        sc->procs[sc->proc_count].cancel = rc;
         sc->proc_count++;
     } else {
         close(stdin_pipe[1]);
+        ready_cancel_release(rc);
     }
 
-    /* Spawn awaitReady and wait threads (detached). */
+    /* Spawn awaitReady and wait threads (detached, tracked via active_workers). */
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
     await_ctx_t *actx = (await_ctx_t *)malloc(sizeof(*actx));
-    actx->sc = sc;
-    actx->child = child;
-    actx->log_from = log_from;
-    actx->ready_r = ready_pipe[0];
-    actx->cancel_flag = cancel_ready;
-    pthread_t th_ready;
-    if (pthread_create(&th_ready, &attr, await_ready_thread, actx) != 0) {
+    if (actx && rc) {
+        actx->sc = sc;
+        actx->child = child;
+        actx->log_from = log_from;
+        actx->ready_r = ready_pipe[0];
+        actx->cancel = rc;
+        sidecar_worker_enter(sc);
+        pthread_t th_ready;
+        if (pthread_create(&th_ready, &attr, await_ready_thread, actx) != 0) {
+            sidecar_worker_exit(sc);
+            close(ready_pipe[0]);
+            ready_cancel_release(rc);
+            free(actx);
+        }
+    } else {
         close(ready_pipe[0]);
+        ready_cancel_release(rc);
         free(actx);
     }
 
     wait_ctx_t *wctx = (wait_ctx_t *)malloc(sizeof(*wctx));
-    wctx->sc = sc;
-    wctx->child = child;
-    wctx->log_from = log_from;
-    wctx->cancel_ready = cancel_ready;
-    pthread_t th_wait;
-    if (pthread_create(&th_wait, &attr, wait_child_thread, wctx) != 0) {
+    if (wctx && rc) {
+        wctx->sc = sc;
+        wctx->child = child;
+        wctx->log_from = log_from;
+        wctx->cancel = rc;
+        sidecar_worker_enter(sc);
+        pthread_t th_wait;
+        if (pthread_create(&th_wait, &attr, wait_child_thread, wctx) != 0) {
+            sidecar_worker_exit(sc);
+            ready_cancel_release(rc);
+            free(wctx);
+        }
+    } else {
+        ready_cancel_release(rc);
         free(wctx);
     }
     pthread_attr_destroy(&attr);
@@ -572,6 +636,10 @@ static void sidecar_remove_pid(mw_sidecar_t *sc, int pid) {
             if (sc->procs[i].stdin_w >= 0) {
                 close(sc->procs[i].stdin_w);
             }
+            if (sc->procs[i].cancel) {
+                atomic_store(&sc->procs[i].cancel->cancelled, 1);
+                ready_cancel_release(sc->procs[i].cancel);
+            }
             sc->procs[i] = sc->procs[sc->proc_count - 1];
             sc->proc_count--;
             return;
@@ -596,11 +664,14 @@ static void sidecar_apply(mw_sidecar_t *sc, const mw_phase_t *next_p, const mw_e
 
     switch (eff->kind) {
         case MW_EFF_PREPARE: {
+            sidecar_worker_enter(sc);
             pthread_attr_t attr;
             pthread_attr_init(&attr);
             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
             pthread_t th;
-            (void)pthread_create(&th, &attr, prepare_thread, sc);
+            if (pthread_create(&th, &attr, prepare_thread, sc) != 0) {
+                sidecar_worker_exit(sc);
+            }
             pthread_attr_destroy(&attr);
             break;
         }
@@ -641,7 +712,7 @@ static void *sidecar_run_thread(void *arg) {
         } else {
             pthread_mutex_lock(&sc->mu);
             if (sc->phase.kind == MW_PHASE_STOPPED) {
-                sc->cancel_prepare = 1;
+                atomic_store(&sc->cancel_prepare, 1);
                 sc->done = true;
                 pthread_cond_broadcast(&sc->done_cond);
                 pthread_mutex_unlock(&sc->mu);
@@ -688,6 +759,8 @@ mw_sidecar_t *mw_sidecar_new(const mw_sidecar_cfg_t *cfg) {
     pthread_mutex_init(&sc->mu, NULL);
     pthread_cond_init(&sc->ev_cond, NULL);
     pthread_cond_init(&sc->done_cond, NULL);
+    pthread_cond_init(&sc->workers_cond, NULL);
+    atomic_init(&sc->cancel_prepare, 0);
     return sc;
 }
 
@@ -791,6 +864,7 @@ int mw_sidecar_unfinished(mw_sidecar_t *sc, int *out_n) {
 
 void mw_sidecar_destroy(mw_sidecar_t *sc) {
     if (!sc) return;
+    atomic_store(&sc->cancel_prepare, 1);
     if (sc->started) {
         mw_sidecar_stop(sc, MW_STOP_NOW);
         mw_sidecar_wait_done(sc, MW_KILL_GRACE_MS + 1000);
@@ -798,10 +872,28 @@ void mw_sidecar_destroy(mw_sidecar_t *sc) {
     }
     for (size_t i = 0; i < sc->proc_count; i++) {
         if (sc->procs[i].stdin_w >= 0) close(sc->procs[i].stdin_w);
+        if (sc->procs[i].cancel) {
+            atomic_store(&sc->procs[i].cancel->cancelled, 1);
+            ready_cancel_release(sc->procs[i].cancel);
+            sc->procs[i].cancel = NULL;
+        }
+        if (sc->procs[i].pid > 0) {
+            (void)kill(sc->procs[i].pid, SIGKILL);
+        }
     }
+    sc->proc_count = 0;
+
+    /* Wait for all detached worker threads to stop referencing sc before freeing. */
+    pthread_mutex_lock(&sc->mu);
+    while (sc->active_workers > 0) {
+        pthread_cond_wait(&sc->workers_cond, &sc->mu);
+    }
+    pthread_mutex_unlock(&sc->mu);
+
     mw_env_free(&sc->env);
     pthread_mutex_destroy(&sc->mu);
     pthread_cond_destroy(&sc->ev_cond);
     pthread_cond_destroy(&sc->done_cond);
+    pthread_cond_destroy(&sc->workers_cond);
     free(sc);
 }

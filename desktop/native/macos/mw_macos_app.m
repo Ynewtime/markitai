@@ -451,9 +451,13 @@ static void persist_apple_language(const char *locale_tag) {
     self.window.backgroundColor = [self defaultBackgroundColor];
     self.window.delegate = self;
     [self.window center];
+#ifdef MARKITAI_E2E
     if (!_cfg.is_e2e) {
         [self.window setFrameAutosaveName:@"MarkitaiWebMainWindow"];
     }
+#else
+    [self.window setFrameAutosaveName:@"MarkitaiWebMainWindow"];
+#endif
 
     /* Configure WKWebView */
     WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
@@ -518,6 +522,7 @@ static void persist_apple_language(const char *locale_tag) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
+#ifdef MARKITAI_E2E
     if (_cfg.is_e2e) {
         /* Clear WKWebView website data before first load so scenarios are isolated. */
         NSSet<NSString *> *types = [WKWebsiteDataStore allWebsiteDataTypes];
@@ -527,9 +532,10 @@ static void persist_apple_language(const char *locale_tag) {
                 [self startAfterDataReady];
             });
         }];
-    } else {
-        [self startAfterDataReady];
+        return;
     }
+#endif
+    [self startAfterDataReady];
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath
@@ -669,6 +675,7 @@ static void persist_apple_language(const char *locale_tag) {
 
 - (void)openExternalURL:(NSString *)urlStr {
     if (!urlStr || urlStr.length == 0) return;
+#ifdef MARKITAI_E2E
     if (_cfg.is_e2e) {
         char path[1100];
         snprintf(path, sizeof(path), "%s/external", _cfg.e2e_dir);
@@ -679,6 +686,7 @@ static void persist_apple_language(const char *locale_tag) {
         }
         return;
     }
+#endif
     NSURL *u = [NSURL URLWithString:urlStr];
     if (u) {
         [[NSWorkspace sharedWorkspace] openURL:u];
@@ -703,6 +711,7 @@ static void persist_apple_language(const char *locale_tag) {
 }
 
 - (NSString *)saveAsSuggestedPath:(NSString *)suggested {
+#ifdef MARKITAI_E2E
     if (_cfg.is_e2e) {
         const char *mode = getenv("MARKITAI_WEB_E2E_SAVE");
         if (mode && strcmp(mode, "cancel") == 0) return nil;
@@ -712,6 +721,7 @@ static void persist_apple_language(const char *locale_tag) {
         NSString *base = suggested.lastPathComponent;
         return [[NSString stringWithUTF8String:saved_dir] stringByAppendingPathComponent:base];
     }
+#endif
 
     NSString *ext = suggested.pathExtension;
     NSString *dotExt = ext.length > 0 ? [@"." stringByAppendingString:ext] : @"";
@@ -1058,6 +1068,7 @@ typedef enum {
 } mw_quit_choice_t;
 
 - (mw_quit_choice_t)askQuitBusy:(mw_busy_t)b {
+#ifdef MARKITAI_E2E
     if (_cfg.is_e2e) {
         char asked_path[1100];
         snprintf(asked_path, sizeof(asked_path), "%s/asked", _cfg.e2e_dir);
@@ -1072,6 +1083,7 @@ typedef enum {
         if (ans && strcmp(ans, "cancel") == 0) return MW_QUIT_CANCEL;
         return MW_QUIT_WHEN_DONE;
     }
+#endif
 
     const mw_texts_t *t = [self currentTexts];
     char msg[512];

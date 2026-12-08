@@ -369,9 +369,23 @@ static void write_env_cache(const char *path, const char *shell, const char *hom
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd >= 0) {
-        ssize_t wr = write(fd, b.data, b.len);
+        size_t written = 0;
+        bool write_ok = true;
+        while (written < b.len) {
+            ssize_t wr = write(fd, b.data + written, b.len - written);
+            if (wr < 0) {
+                if (errno == EINTR) continue;
+                write_ok = false;
+                break;
+            }
+            if (wr == 0) {
+                write_ok = false;
+                break;
+            }
+            written += (size_t)wr;
+        }
         int rc = close(fd);
-        if (wr >= 0 && rc == 0) {
+        if (write_ok && rc == 0) {
             if (rename(tmp, path) != 0) unlink(tmp);
         } else {
             unlink(tmp);
@@ -380,7 +394,7 @@ static void write_env_cache(const char *path, const char *shell, const char *hom
     mw_buf_free(&b);
 }
 
-static bool run_shell_env(const char *shell, volatile int *cancel_flag, mw_env_t *out, char *err_buf, size_t err_cap) {
+static bool run_shell_env(const char *shell, const _Atomic int *cancel_flag, mw_env_t *out, char *err_buf, size_t err_cap) {
     char tok[MW_TOKEN_HEX_LEN + 1];
     mw_new_token(tok);
     char marker[48];
@@ -470,7 +484,7 @@ static bool run_shell_env(const char *shell, volatile int *cancel_flag, mw_env_t
     int64_t drain_end = 0;
 
     while (out_pipe[0] >= 0 || err_pipe[0] >= 0 || !child_done) {
-        if (cancel_flag && *cancel_flag) {
+        if (cancel_flag && atomic_load(cancel_flag)) {
             kill(-pid, SIGKILL);
             timed_out = true;
             break;
@@ -562,7 +576,7 @@ static bool run_shell_env(const char *shell, volatile int *cancel_flag, mw_env_t
     return ok;
 }
 
-bool mw_resolve_cached_login_env(const char *cache_path, volatile int *cancel_flag,
+bool mw_resolve_cached_login_env(const char *cache_path, const _Atomic int *cancel_flag,
                                  mw_env_t *out, char *err_buf, size_t err_cap) {
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
     if (mw_has_terminal()) {

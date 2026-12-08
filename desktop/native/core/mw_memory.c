@@ -141,10 +141,24 @@ int mw_memory_save(mw_memory_t *m) {
         pthread_mutex_unlock(&m->saving);
         return -1;
     }
-    ssize_t wr = write(fd, b.data, b.len);
+    size_t written = 0;
+    bool write_ok = true;
+    while (written < b.len) {
+        ssize_t wr = write(fd, b.data + written, b.len - written);
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            write_ok = false;
+            break;
+        }
+        if (wr == 0) {
+            write_ok = false;
+            break;
+        }
+        written += (size_t)wr;
+    }
     int close_rc = close(fd);
     mw_buf_free(&b);
-    if (wr < 0 || close_rc != 0) {
+    if (!write_ok || close_rc != 0) {
         unlink(tmp);
         pthread_mutex_unlock(&m->saving);
         return -1;

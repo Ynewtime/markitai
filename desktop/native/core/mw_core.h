@@ -2,6 +2,7 @@
 #define MW_CORE_H
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <pthread.h>
@@ -340,7 +341,7 @@ bool mw_parse_login_env(const char *data, size_t len, const char *marker, mw_env
 void mw_build_child_env(const mw_env_t *login, const char *token, const char *lang_code,
                         const char *home, mw_env_t *out);
 void mw_build_fallback_env(mw_env_t *out);
-bool mw_resolve_cached_login_env(const char *cache_path, volatile int *cancel_flag,
+bool mw_resolve_cached_login_env(const char *cache_path, const _Atomic int *cancel_flag,
                                  mw_env_t *out, char *err_buf, size_t err_cap);
 
 /* ---- Loopback HTTP/1.1 client ---- */
