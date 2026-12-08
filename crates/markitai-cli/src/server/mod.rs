@@ -824,10 +824,7 @@ fn router(state: &Arc<State>) -> Router {
     router_with_gate(state, None)
 }
 
-fn router_with_gate(
-    state: &Arc<State>,
-    rehydrate_gate: Option<watch::Receiver<bool>>,
-) -> Router {
+fn router_with_gate(state: &Arc<State>, rehydrate_gate: Option<watch::Receiver<bool>>) -> Router {
     let mut router = Router::new()
         .merge(web::routes())
         .merge(settings::routes())

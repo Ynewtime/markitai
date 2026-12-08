@@ -460,6 +460,7 @@ fn admit_window(
 // Bound retained claims independently of configured concurrency. A conversion
 // slot is released when preparation finishes, so serial batches can share a
 // durability fence without keeping a worker blocked on publication.
+#[cfg(unix)]
 const PUBLICATION_WINDOW_MIN: usize = 16;
 const PUBLICATION_WINDOW_MAX: usize = crate::output_claims::MAX_DOCUMENTS;
 const PUBLICATION_DELAY: Duration = Duration::from_millis(100);

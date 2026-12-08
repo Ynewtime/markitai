@@ -497,14 +497,17 @@ fn read_signed_in_cache(fingerprint: &str) -> Option<Vec<SignedIn>> {
 }
 
 fn write_signed_in_cache(fingerprint: &str, found: &[SignedIn]) {
+    write_signed_in_cache_at(&signed_in_cache_path(), fingerprint, found);
+}
+
+fn write_signed_in_cache_at(path: &Path, fingerprint: &str, found: &[SignedIn]) {
     let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return;
     };
-    let path = signed_in_cache_path();
     let Some(dir) = path.parent() else {
         return;
     };
-    if crate::output::create_private_dir(dir).is_err() {
+    if !dir.is_dir() {
         return;
     }
     let cache = SignedInCache {
@@ -531,7 +534,7 @@ fn write_signed_in_cache(fingerprint: &str, found: &[SignedIn]) {
     if std::io::Write::write_all(&mut tmp, &bytes).is_err() {
         return;
     }
-    let _ = crate::platform::persist(tmp, &path);
+    let _ = crate::platform::persist(tmp, path);
 }
 
 #[derive(Clone, Debug, Serialize)]

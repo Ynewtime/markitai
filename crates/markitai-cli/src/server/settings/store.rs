@@ -43,11 +43,12 @@ pub(super) enum Mutation {
     },
 }
 impl Store {
+    #[cfg(test)]
     pub fn new(base: Value, source: SettingsSource) -> ApiResult<Self> {
         Self::build_store(base, source, false).map(|(store, _)| store)
     }
 
-    /// Like [`Store::new`], but defers slow external subscription CLI discovery
+    /// Creates a store while deferring slow external subscription CLI discovery
     /// (`automatic()`) so `markitai serve` can bind and start serving HTTP
     /// immediately. Returns `(store, needs_automatic)`; when `needs_automatic`
     /// is true, the caller should invoke [`Store::populate_automatic`] on a

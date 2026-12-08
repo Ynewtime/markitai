@@ -173,24 +173,23 @@ fn verify_metadata(path: &Path, expected: &Metadata) -> Result<()> {
 }
 
 fn same_metadata(expected: &Metadata, actual: &Metadata) -> bool {
-    if expected.file_type() != actual.file_type()
-        || expected.len() != actual.len()
-        || expected.modified().ok() != actual.modified().ok()
-    {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if expected.dev() != actual.dev()
-            || expected.ino() != actual.ino()
-            || expected.ctime() != actual.ctime()
-            || expected.ctime_nsec() != actual.ctime_nsec()
-        {
-            return false;
-        }
+        expected.file_type() == actual.file_type()
+            && expected.len() == actual.len()
+            && expected.modified().ok() == actual.modified().ok()
+            && expected.dev() == actual.dev()
+            && expected.ino() == actual.ino()
+            && expected.ctime() == actual.ctime()
+            && expected.ctime_nsec() == actual.ctime_nsec()
     }
-    true
+    #[cfg(not(unix))]
+    {
+        expected.file_type() == actual.file_type()
+            && expected.len() == actual.len()
+            && expected.modified().ok() == actual.modified().ok()
+    }
 }
 
 #[cfg(test)]

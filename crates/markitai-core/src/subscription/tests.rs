@@ -635,3 +635,30 @@ fn installed_runtime_detection_uses_only_program_locations() {
         assert!(installed_runtimes(&env).is_empty());
     }
 }
+
+#[test]
+fn signed_in_cache_skips_missing_home_and_writes_when_present() {
+    let root = tempfile::tempdir().unwrap();
+    let missing_dir = root.path().join("missing-home");
+    let cache_path = missing_dir.join("subscription-cache.json");
+    let entries = [SignedIn {
+        provider: "chatgpt",
+        label: "ChatGPT (Codex)",
+        model: "chatgpt/gpt-5.4".into(),
+    }];
+
+    write_signed_in_cache_at(&cache_path, "fp-test", &entries);
+    assert!(!missing_dir.exists());
+    assert!(!cache_path.exists());
+
+    std::fs::create_dir(&missing_dir).unwrap();
+    write_signed_in_cache_at(&cache_path, "fp-test", &entries);
+    assert!(cache_path.is_file());
+    let bytes = std::fs::read(&cache_path).unwrap();
+    let saved: SignedInCache = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved.version, 1);
+    assert_eq!(saved.fingerprint, "fp-test");
+    assert_eq!(saved.entries.len(), 1);
+    assert_eq!(saved.entries[0].provider, "chatgpt");
+    assert_eq!(saved.entries[0].model, "chatgpt/gpt-5.4");
+}
