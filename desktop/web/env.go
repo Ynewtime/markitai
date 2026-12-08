@@ -6,15 +6,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // appEnv holds the variables the app, or mygo for WebKitGTK as it starts,
 // sets for the toolkit (toolkit_linux.go), each with the value the user's
 // environment gave it, nil for none: serve, the login shell and the
 // programs the app opens get those back (userEnv).
-var appEnv = map[string]*string{}
+var (
+	appEnvMu sync.RWMutex
+	appEnv   = map[string]*string{}
+)
 
-// setAppEnv sets key for the app's own use, before anything else runs.
+// setAppEnv sets key for the app's own use, before anything else runs or on
+// the main thread.
 func setAppEnv(key, value string) {
 	noteUserEnv(key)
 	os.Setenv(key, value)
@@ -23,6 +28,8 @@ func setAppEnv(key, value string) {
 // noteUserEnv keeps the user's value of key, which the toolkit is about to
 // set for itself, for serve and the programs the app opens.
 func noteUserEnv(key string) {
+	appEnvMu.Lock()
+	defer appEnvMu.Unlock()
 	if _, ok := appEnv[key]; ok {
 		return
 	}
@@ -36,6 +43,8 @@ func noteUserEnv(key string) {
 // userEnv is env with the user's values of the variables the app set for
 // itself (appEnv).
 func userEnv(env []string) []string {
+	appEnvMu.RLock()
+	defer appEnvMu.RUnlock()
 	if len(appEnv) == 0 {
 		return env
 	}
@@ -73,7 +82,7 @@ func childEnv(login []string, token Token, lang, home string) []string {
 	for _, kv := range login {
 		name, _, _ := strings.Cut(kv, "=")
 		upper := strings.ToUpper(name)
-		if strings.HasPrefix(upper, "MARKITAI_SERVE_") || strings.HasPrefix(upper, "MYGO_") || upper == "MARKITAI_HOME" {
+		if strings.HasPrefix(upper, "MARKITAI_SERVE_") || strings.HasPrefix(upper, "MYGO_") || upper == "MARKITAI_HOME" || upper == "MARKITAI_READY_FD" {
 			continue
 		}
 		env = append(env, kv)

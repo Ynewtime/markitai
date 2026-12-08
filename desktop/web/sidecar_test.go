@@ -99,6 +99,13 @@ func fakeServe(mode string, args []string) int {
 		return 1
 	}
 	go func() { _ = http.Serve(l, mux) }()
+	if fdStr := os.Getenv("MARKITAI_READY_FD"); fdStr != "" {
+		if fd, err := strconv.Atoi(fdStr); err == nil && fd >= 3 {
+			f := os.NewFile(uintptr(fd), "ready")
+			_, _ = f.WriteString("ready\n")
+			_ = f.Close()
+		}
+	}
 	ctl, _ := json.Marshal(control{Format: 1, PID: os.Getpid(), Secret: secret})
 	if os.MkdirAll("serve", 0o700) != nil || os.WriteFile(filepath.Join("serve", "control"), ctl, 0o600) != nil {
 		fmt.Fprintln(os.Stderr, "fake serve: cannot write the control file")
@@ -544,5 +551,33 @@ func TestLogTail(t *testing.T) {
 	}
 	if got := logTail([]byte("first\nAccess token: abc\n"), false, "abc"); got != "first\nAccess token: [redacted]" {
 		t.Errorf("tail = %q", got)
+	}
+}
+
+func TestLoopbackGetSupportsChunkedTransferEncoding(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = bufio.NewReader(conn).ReadString('\n')
+		// Chunked response without Content-Length.
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n13\r\n{\"supervised\":true}\r\n0\r\n\r\n"))
+	}()
+	c := child{Port: Port(l.Addr().(*net.TCPAddr).Port)}
+	var caps struct {
+		Supervised bool `json:"supervised"`
+	}
+	if err := get(context.Background(), c, "/api/capabilities", "Authorization", "Bearer test", &caps); err != nil {
+		t.Fatalf("get chunked: %v", err)
+	}
+	if !caps.Supervised {
+		t.Error("expected supervised=true")
 	}
 }

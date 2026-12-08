@@ -255,3 +255,43 @@ test("progress redraws are throttled, keep the latest value and never drop compl
   ]);
   report.cancel();
 });
+
+test("primeBoot prefetches initial workbench endpoints once and lets subsequent calls refetch", async () => {
+  const originalLocation = (globalThis as { location?: unknown }).location;
+  const realFetch = globalThis.fetch;
+  (globalThis as { location?: unknown }).location = { origin: ORIGIN, href: `${ORIGIN}/` };
+  const requested: string[] = [];
+  try {
+    globalThis.fetch = (async (url: URL) => {
+      const target = String(url);
+      requested.push(target);
+      if (target.endsWith("/api/capabilities")) {
+        return new Response('{"version":"2.3.2"}', { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (target.includes("/api/history")) {
+        return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (target.endsWith("/api/convert-defaults")) {
+        return new Response('{"defaults":{}}', { status: 200, headers: { "content-type": "application/json" } });
+      }
+      throw new Error(`unexpected ${target}`);
+    }) as typeof fetch;
+    const { fetchCapabilities, fetchConvertDefaults, fetchHistory, primeBoot } = await import("./client.ts");
+    primeBoot();
+    assert.deepEqual(requested, [
+      `${ORIGIN}/api/capabilities`,
+      `${ORIGIN}/api/history?include=items`,
+      `${ORIGIN}/api/convert-defaults`,
+    ]);
+    const [caps, hist, defs] = await Promise.all([fetchCapabilities(), fetchHistory(true), fetchConvertDefaults()]);
+    assert.equal(caps.version, "2.3.2");
+    assert.deepEqual(hist, []);
+    assert.deepEqual(defs.defaults, {});
+    assert.equal(requested.length, 3, "consuming primed responses must not duplicate requests");
+    await fetchCapabilities();
+    assert.equal(requested.length, 4, "subsequent calls must fetch fresh data");
+  } finally {
+    globalThis.fetch = realFetch;
+    (globalThis as { location?: unknown }).location = originalLocation;
+  }
+});

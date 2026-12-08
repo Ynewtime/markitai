@@ -103,7 +103,7 @@ func (a *app) start() {
 		LogPath: logPath,
 		Memory:  a.mem,
 		Texts:   shownTexts,
-		Env:     loginEnv,
+		Env:     cachedLoginEnv(filepath.Join(filepath.Dir(a.mem.path), "env-cache.json")),
 	}, func(p Phase) { a.win.Show(p) })
 	a.win = openWindow(a.sc, a.mem, logPath, downloads)
 	a.win.w.OnClose(a.close)

@@ -176,3 +176,63 @@ func TestLoginEnvGivesUpOnASlowShell(t *testing.T) {
 		t.Errorf("the fallback environment has no PATH: %q", env)
 	}
 }
+
+func TestCachedLoginEnvHitsWithoutShellAndInvalidatesOnChange(t *testing.T) {
+	withTerminal(t, false)
+	shell := "/bin/sh"
+	if _, err := os.Stat(shell); err != nil {
+		t.Skipf("%s is not installed", shell)
+	}
+	home := t.TempDir()
+	profile := filepath.Join(home, ".profile")
+	countFile := filepath.Join(home, "runs.txt")
+	writeProfile := func(val string) {
+		body := "export MARKITAI_CACHED=" + val + "\necho run >> \"" + countFile + "\"\n"
+		if err := os.WriteFile(profile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeProfile("v1")
+	t.Setenv("HOME", home)
+	t.Setenv("MARKITAI_HOME", filepath.Join(home, "markitai-home"))
+	t.Setenv("SHELL", shell)
+	t.Setenv("TERM", "")
+	for _, name := range []string{"ENV", "ZDOTDIR", "BASH_ENV"} {
+		unsetenv(t, name)
+	}
+	cachePath := filepath.Join(t.TempDir(), "env-cache.json")
+	resolve := cachedLoginEnv(cachePath)
+
+	env1, err := resolve(context.Background())
+	if err != nil || value(env1, "MARKITAI_CACHED") != "v1" {
+		t.Fatalf("first resolve: %v, %q", err, value(env1, "MARKITAI_CACHED"))
+	}
+	info, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("cache file missing: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("cache file mode = %o; want 0600", info.Mode().Perm())
+	}
+
+	// Second call must hit cache without spawning the shell again.
+	env2, err := resolve(context.Background())
+	if err != nil || value(env2, "MARKITAI_CACHED") != "v1" {
+		t.Fatalf("cached resolve: %v, %q", err, value(env2, "MARKITAI_CACHED"))
+	}
+	runs, _ := os.ReadFile(countFile)
+	if got := len(strings.Split(strings.TrimSpace(string(runs)), "\n")); got != 1 {
+		t.Fatalf("shell ran %d times across 2 launches; want 1 (cache hit)", got)
+	}
+
+	// Editing .profile changes its size/mtime and invalidates the cache.
+	writeProfile("v2-updated")
+	env3, err := resolve(context.Background())
+	if err != nil || value(env3, "MARKITAI_CACHED") != "v2-updated" {
+		t.Fatalf("invalidated resolve: %v, %q", err, value(env3, "MARKITAI_CACHED"))
+	}
+	runs, _ = os.ReadFile(countFile)
+	if got := len(strings.Split(strings.TrimSpace(string(runs)), "\n")); got != 2 {
+		t.Fatalf("shell ran %d times after edit; want 2", got)
+	}
+}

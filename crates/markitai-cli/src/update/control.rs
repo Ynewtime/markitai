@@ -52,14 +52,16 @@ pub(crate) fn path(home: &Path) -> PathBuf {
     home.join("serve").join("control")
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_private(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     markitai_core::output::create_private_dir(dir)?;
     let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
     // Before the secret is written: 0600 on Unix, the user's own ACL on Windows.
     markitai_core::platform::restrict_to_owner(temporary.path())?;
     io::Write::write_all(&mut temporary, bytes)?;
-    temporary.as_file().sync_all()?;
+    if sync {
+        temporary.as_file().sync_all()?;
+    }
     markitai_core::platform::persist(temporary, path)
         .map(drop)
         .map_err(|error| error.error)
@@ -104,9 +106,12 @@ impl Control {
     }
 
     pub(crate) fn write(&self, home: &Path) -> io::Result<()> {
+        // Ephemeral runtime PID/port/secret file removed on exit: atomic rename
+        // provides visibility without paying a startup F_FULLFSYNC disk flush.
         write_private(
             &path(home),
             &serde_json::to_vec_pretty(self).map_err(io::Error::other)?,
+            false,
         )
     }
 
@@ -306,6 +311,7 @@ impl Pending {
         write_private(
             &home.join(PENDING),
             &serde_json::to_vec_pretty(self).map_err(io::Error::other)?,
+            true,
         )
     }
 
@@ -337,6 +343,7 @@ impl Pending {
         let _ = write_private(
             &home.join(FAILED),
             &serde_json::to_vec_pretty(&failed).map_err(io::Error::other)?,
+            true,
         );
         restored
     }

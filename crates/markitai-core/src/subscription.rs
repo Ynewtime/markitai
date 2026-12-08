@@ -11,11 +11,11 @@ mod supervisor;
 mod tests;
 
 pub use copilot::{complete, models, status};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const COPILOT_PROTOCOL: u64 = 3;
 pub const COPILOT_CLI_VERSION: &str = "1.0.90-2";
@@ -323,6 +323,16 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
     if let Some(found) = known.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return found.clone();
     }
+    let disk_fingerprint = (!cfg!(test)).then(|| signed_in_disk_fingerprint(env, &key));
+    if let Some(fp) = disk_fingerprint.as_deref()
+        && let Some(found) = read_signed_in_cache(fp)
+    {
+        known
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, found.clone());
+        return found;
+    }
     let timeout = Duration::from_secs(15);
     let (claude, copilot, chatgpt) = std::thread::scope(|scope| {
         let claude = scope.spawn(|| {
@@ -365,11 +375,163 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
         )
     });
     let found: Vec<SignedIn> = [claude, copilot, chatgpt].into_iter().flatten().collect();
+    if let Some(fp) = disk_fingerprint.as_deref() {
+        write_signed_in_cache(fp, &found);
+    }
     known
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, found.clone());
     found
+}
+
+const SIGNED_IN_CACHE_TTL_SECS: u64 = 600;
+
+#[derive(Serialize, Deserialize)]
+struct SignedInCache {
+    version: u32,
+    fingerprint: String,
+    recorded_at: u64,
+    entries: Vec<CachedSignedIn>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedSignedIn {
+    provider: String,
+    model: String,
+}
+
+fn signed_in_cache_path() -> PathBuf {
+    crate::config::home().join("subscription-cache.json")
+}
+
+fn stat_token(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            format!("{}:{}:{mtime}", path.display(), meta.len())
+        }
+        Err(_) => format!("{}:missing", path.display()),
+    }
+}
+
+/// Stat-fingerprints the resolved subscription CLI binaries and their auth
+/// directories so warm launches reuse `signed_in()` in <1 ms without spawning
+/// `claude`/`copilot`/`codex`, while any install, upgrade or login invalidates
+/// the entry immediately.
+fn signed_in_disk_fingerprint(env: &HashMap<String, String>, env_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(env_key.as_bytes());
+    for (explicit, program, label) in [
+        ("CLAUDE_CLI_PATH", "claude", "Claude"),
+        ("COPILOT_CLI_PATH", "copilot", "Copilot"),
+        ("CODEX_CLI_PATH", "codex", "Codex"),
+    ] {
+        digest.update(b"\0");
+        if let Ok(path) = locate(env, explicit, program, label, "") {
+            digest.update(stat_token(&path).as_bytes());
+        } else {
+            digest.update(b"none");
+        }
+    }
+    let home = variable(env, "HOME")
+        .or_else(|| variable(env, "USERPROFILE"))
+        .map(PathBuf::from);
+    let mut watch: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = variable(env, "CLAUDE_CONFIG_DIR").map(PathBuf::from) {
+        watch.push(dir);
+    } else if let Some(home) = &home {
+        watch.push(home.join(".claude"));
+        watch.push(home.join(".claude.json"));
+    }
+    if let Some(dir) = variable(env, "CODEX_HOME").map(PathBuf::from) {
+        watch.push(dir.join("auth.json"));
+        watch.push(dir);
+    } else if let Some(home) = &home {
+        watch.push(home.join(".codex").join("auth.json"));
+        watch.push(home.join(".codex"));
+    }
+    if let Some(dir) = variable(env, "COPILOT_HOME").map(PathBuf::from) {
+        watch.push(dir);
+    } else if let Some(home) = &home {
+        watch.push(home.join(".config").join("gh").join("hosts.yml"));
+        watch.push(home.join(".copilot"));
+    }
+    for path in &watch {
+        digest.update(b"\0");
+        digest.update(stat_token(path).as_bytes());
+    }
+    crate::hex(digest.finalize())
+}
+
+fn read_signed_in_cache(fingerprint: &str) -> Option<Vec<SignedIn>> {
+    let bytes = std::fs::read(signed_in_cache_path()).ok()?;
+    let cached: SignedInCache = serde_json::from_slice(&bytes).ok()?;
+    if cached.version != 1 || cached.fingerprint != fingerprint {
+        return None;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    if now.saturating_sub(cached.recorded_at) > SIGNED_IN_CACHE_TTL_SECS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cached.entries.len());
+    for entry in cached.entries {
+        let (provider, label) = match entry.provider.as_str() {
+            "claude-agent" => ("claude-agent", "Claude Code"),
+            "copilot" => ("copilot", "GitHub Copilot"),
+            "chatgpt" => ("chatgpt", "ChatGPT (Codex)"),
+            _ => return None,
+        };
+        out.push(SignedIn {
+            provider,
+            label,
+            model: entry.model,
+        });
+    }
+    Some(out)
+}
+
+fn write_signed_in_cache(fingerprint: &str, found: &[SignedIn]) {
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let path = signed_in_cache_path();
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if crate::output::create_private_dir(dir).is_err() {
+        return;
+    }
+    let cache = SignedInCache {
+        version: 1,
+        fingerprint: fingerprint.to_owned(),
+        recorded_at: now.as_secs(),
+        entries: found
+            .iter()
+            .map(|entry| CachedSignedIn {
+                provider: entry.provider.to_owned(),
+                model: entry.model.clone(),
+            })
+            .collect(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&cache) else {
+        return;
+    };
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) else {
+        return;
+    };
+    if crate::platform::restrict_to_owner(tmp.path()).is_err() {
+        return;
+    }
+    if std::io::Write::write_all(&mut tmp, &bytes).is_err() {
+        return;
+    }
+    let _ = crate::platform::persist(tmp, &path);
 }
 
 #[derive(Clone, Debug, Serialize)]

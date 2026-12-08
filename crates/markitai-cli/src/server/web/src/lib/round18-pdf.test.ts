@@ -278,13 +278,13 @@ test("block outlines sit in page percentages, so linking holds at every zoom", (
   assert.match(source, /left: `\$\{\(box\[0\] \/ size\.width\) \* 100\}%`/);
 });
 
-test("the viewer's words exist in every language and its stylesheet is pulled into app.css", () => {
+test("the viewer's words exist in every language and its stylesheet is lazily loaded", () => {
   const keys = Object.keys(en).filter((key) => key.startsWith("pdf"));
   assert.ok(keys.length >= 25);
   for (const pack of [zh, ja]) for (const key of keys) assert.ok(key in pack, key);
   assert.equal(zh.pdfPageInput(492), "页码，1 至 492");
-  const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8");
-  assert.match(css, /^@import "\.\/pdf-viewer\.css";$/m);
+  const component = readFileSync(new URL("../components/pdf-viewer.tsx", import.meta.url), "utf8");
+  assert.match(component, /\/ui\/pdf-viewer\.css/);
   const viewer = readFileSync(new URL("../styles/pdf-viewer.css", import.meta.url), "utf8");
   // Only the scale's tokens: no raw font sizes or durations.
   assert.ok(!/font-size:\s*\d|\d+m?s\b/.test(viewer.replace(/\/\*[\s\S]*?\*\//g, "")));

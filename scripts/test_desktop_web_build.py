@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import io
 import json
+import lzma
 import os
 import re
 import shutil
@@ -393,15 +394,17 @@ def tar_gz(members, prefix="", owner=""):
 
 
 def read_tar(data):
-    """name -> (mode, bytes, or None for a directory, or a link target str) of a .tar.gz."""
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as bundle:
+    """name -> (mode, bytes, or None for a directory, or a link target str) of a .tar.gz or .tar.xz."""
+    mode = "r:xz" if data.startswith(b"\xfd7zXZ\x00") else "r:gz"
+    with tarfile.open(fileobj=io.BytesIO(data), mode=mode) as bundle:
         return {member.name: (member.mode, bundle.extractfile(member).read() if member.isfile()
                               else member.linkname if member.issym() else None) for member in bundle.getmembers()}
 
 
 def tar_flags(data):
-    """The type flag of each header of a .tar.gz, those of long names and extended headers among them."""
-    raw, at, flags = gzip.decompress(data), 0, []
+    """The type flag of each header of a .tar.gz or .tar.xz, those of long names and extended headers among them."""
+    raw = lzma.decompress(data) if data.startswith(b"\xfd7zXZ\x00") else gzip.decompress(data)
+    at, flags = 0, []
     while raw[at:at + 512].strip(b"\0"):
         flags.append(raw[at + 156:at + 157].decode("ascii"))
         at += 512 + -(-int(raw[at + 124:at + 136].rstrip(b"\0 ") or b"0", 8) // 512) * 512
@@ -552,7 +555,7 @@ class LinuxPackageTests(unittest.TestCase):
 
         members = read_ar((out / f"markitai-web_{VERSION}_amd64.deb").read_bytes(), "deb")
         self.assertEqual([header[:16].strip() for header, _ in members],
-                         [b"debian-binary", b"control.tar.gz", b"data.tar.gz"])
+                         [b"debian-binary", b"control.tar.gz", b"data.tar.xz"])
         control, data = read_tar(members[1][1]), read_tar(members[2][1])
         self.assertNotIn("./usr/share/applications/markitai-web.desktop", data)
         self.assert_entry(data["./usr/share/applications/dev.markitai.web.desktop"][1],

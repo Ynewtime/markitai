@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo"
@@ -243,8 +244,31 @@ func (w *window) Show(p Phase) {
 	w.phases <- p
 }
 
+// startingGrace holds off painting the throwaway Starting HTML page on
+// initial launch: when serve becomes Ready within this window (the warm path),
+// the WebView navigates directly to the workbench URL without parsing and
+// tearing down an intermediate about:blank document.
+var startingGrace = 150 * time.Millisecond
+
 func (w *window) paint() {
-	for p := range w.phases {
+	var grace *time.Timer
+	var graceC <-chan time.Time
+	var pending Phase
+	stopGrace := func() {
+		if grace != nil {
+			if !grace.Stop() {
+				select {
+				case <-grace.C:
+				default:
+				}
+			}
+			grace = nil
+			graceC = nil
+			pending = nil
+		}
+	}
+	defer stopGrace()
+	draw := func(p Phase) {
 		w.mu.Lock()
 		paint := w.paints + 1
 		w.mu.Unlock()
@@ -256,7 +280,7 @@ func (w *window) paint() {
 		case pg.HTML != "":
 			s = sight{Paint: paint}
 		default:
-			continue
+			return
 		}
 		w.mu.Lock()
 		w.paints = max(w.paints, s.Paint)
@@ -267,6 +291,36 @@ func (w *window) paint() {
 			_ = w.w.Page().LoadURL(pg.URL)
 		} else {
 			w.w.Page().LoadHTML(pg.HTML, "")
+		}
+	}
+	for {
+		select {
+		case p, ok := <-w.phases:
+			if !ok {
+				return
+			}
+			w.mu.Lock()
+			firstPaint := w.paints == 0 && w.latest == (sight{})
+			w.mu.Unlock()
+			switch p.(type) {
+			case Preparing, Starting:
+				if firstPaint && startingGrace > 0 {
+					pending = p
+					if grace == nil {
+						grace = time.NewTimer(startingGrace)
+						graceC = grace.C
+					}
+					continue
+				}
+			}
+			stopGrace()
+			draw(p)
+		case <-graceC:
+			p := pending
+			grace, graceC, pending = nil, nil, nil
+			if p != nil {
+				draw(p)
+			}
 		}
 	}
 }

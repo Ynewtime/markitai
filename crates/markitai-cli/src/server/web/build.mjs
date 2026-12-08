@@ -90,10 +90,81 @@ async function mathStyles() {
   return Buffer.from(result.code);
 }
 
+async function buildAppSplit() {
+  const result = await esbuild.build({
+    entryPoints: { app: join(here, "src/main.tsx") },
+    bundle: true,
+    splitting: true,
+    write: false,
+    minify: true,
+    metafile: true,
+    format: "esm",
+    jsx: "automatic",
+    jsxImportSource: "preact",
+    target,
+    charset: "utf8",
+    legalComments: "none",
+    logLevel: "warning",
+    external: ["/ui/*"],
+    outdir: dist,
+  });
+  const rawFiles = new Map();
+  for (const file of result.outputFiles) {
+    rawFiles.set(relative(dist, file.path).split("\\").join("/"), Buffer.from(file.contents).toString("utf8"));
+  }
+  const outputsMeta = result.metafile.outputs;
+  const norm = (p) => relative(dist, join(here, p)).split("\\").join("/");
+  // Classify each emitted chunk by its role so dist/ and web.rs use stable,
+  // deterministic filenames without content hashes.
+  const rename = new Map();
+  let appRaw = null, settingsRaw = null, viewersRaw = null;
+  for (const name of rawFiles.keys()) {
+    if (name === "app.js") { appRaw = name; rename.set(name, "app.js"); }
+    else if (name.startsWith("settings-")) { settingsRaw = name; rename.set(name, "settings.js"); }
+    else if (name.startsWith("viewers-")) { viewersRaw = name; rename.set(name, "viewers.js"); }
+  }
+  if (!appRaw || !settingsRaw || !viewersRaw) {
+    throw new Error(`expected app, settings, viewers chunks; got ${[...rawFiles.keys()].join(", ")}`);
+  }
+  const importedBy = (target) => {
+    const owners = [];
+    for (const [label, owner] of [["app", appRaw], ["settings", settingsRaw], ["viewers", viewersRaw]]) {
+      const meta = outputsMeta[`dist/${owner}`] ?? outputsMeta[relative(here, join(dist, owner)).split("\\").join("/")];
+      if (meta?.imports?.some((imp) => !imp.external && norm(imp.path) === target)) owners.push(label);
+    }
+    return owners.join("+");
+  };
+  const roleNames = {
+    "app+settings+viewers": "shared.js",
+    "settings+viewers": "shared-lazy.js",
+    "app+viewers": "shared-jobs.js",
+    "app+settings": "shared-settings.js",
+  };
+  for (const name of [...rawFiles.keys()].sort()) {
+    if (rename.has(name)) continue;
+    const role = importedBy(name);
+    const stable = roleNames[role];
+    if (!stable) throw new Error(`unexpected split chunk ${name} imported by [${role}]`);
+    rename.set(name, stable);
+  }
+  const files = new Map();
+  for (const [rawName, text] of rawFiles) {
+    let rewritten = text;
+    for (const [from, to] of rename) {
+      if (from !== to) rewritten = rewritten.replaceAll(`./${from}`, `./${to}`);
+    }
+    files.set(rename.get(rawName), Buffer.from(rewritten, "utf8"));
+  }
+  return files;
+}
+
 async function build() {
   const outputs = new Map();
-  outputs.set("app.js", await bundle("src/main.tsx", { format: "esm", jsx: "automatic", jsxImportSource: "preact" }));
+  const splitFiles = await buildAppSplit();
+  const splitNames = [...splitFiles.keys()].sort();
+  for (const name of splitNames) outputs.set(name, splitFiles.get(name));
   outputs.set("app.css", await bundle("src/styles/app.css", { loader: { ".css": "css" } }));
+  outputs.set("pdf-viewer.css", await bundle("src/styles/pdf-viewer.css", { loader: { ".css": "css" } }));
   outputs.set("highlight.js", await bundle("src/highlight/main.ts", { format: "esm" }));
   outputs.set("brands.js", await bundle("src/components/brand-marks.ts", { format: "esm" }));
   // Mathematics: KaTeX's renderer, and its stylesheet with the fonts read from /ui/ (woff2 only).
@@ -104,7 +175,9 @@ async function build() {
   // Language packs: data only, loaded for a reader of that language.
   for (const locale of ["zh", "ja"]) outputs.set(`i18n-${locale}.js`, await bundle(`src/i18n/pack-${locale}.ts`, { format: "esm" }));
   for (const name of ["index.html", "boot.js", "logo.svg"]) outputs.set(name, readFileSync(join(here, "public", name)));
-  for (const name of ["app.js", "app.css", "highlight.js", "brands.js", "math.js", "math.css", "mermaid.js", "i18n-zh.js", "i18n-ja.js"]) outputs.set(`${name}.gz`, gzip(outputs.get(name)));
+  for (const name of [...splitNames, "app.css", "pdf-viewer.css", "highlight.js", "brands.js", "math.js", "math.css", "mermaid.js", "i18n-zh.js", "i18n-ja.js"]) {
+    outputs.set(`${name}.gz`, gzip(outputs.get(name)));
+  }
   for (const name of ["marked.js", "purify.js"]) outputs.set(`${name}.gz`, gzip(readFileSync(join(vendor, name))));
   const version = (name) => JSON.parse(readFileSync(join(here, "node_modules", name, "package.json"), "utf8")).version;
   const manifest = {
@@ -146,5 +219,5 @@ if (check) {
   mkdirSync(dist, { recursive: true });
   for (const [name, bytes] of outputs) writeFileSync(join(dist, name), bytes);
   const size = (name) => `${name} ${outputs.get(name).length} B`;
-  console.log(["app.js", "app.js.gz", "app.css", "app.css.gz", "highlight.js.gz", "brands.js.gz", "math.js.gz", "math.css.gz", "mermaid.js", "mermaid.js.gz", "i18n-zh.js.gz", "i18n-ja.js.gz", "marked.js.gz", "purify.js.gz"].map(size).join(" · "));
+  console.log([...outputs.keys()].filter((k) => k.endsWith(".js") || k.endsWith(".js.gz") || k.endsWith(".css") || k.endsWith(".css.gz")).sort().map(size).join(" · "));
 }

@@ -7,15 +7,11 @@ import { ApiError, documentPath, fetchBlob, fetchCapabilities, fetchOriginal, fi
 import { setToken } from "./api/token.ts";
 import type { Capabilities, ConvertDefaultsView, JobOptions } from "./api/types.ts";
 import { CloudflareDialog } from "./components/cloudflare-dialog.tsx";
-import { ConversionsPage } from "./components/conversions-page.tsx";
 import { ConvertPage } from "./components/convert-page.tsx";
 import { DropOverlay } from "./components/drop-overlay.tsx";
 import { MAX_NOTES, NoticeStack, type Note } from "./components/notes.tsx";
 import { onToast, toast, withLead } from "./lib/toast.ts";
 import { OptionsPanel } from "./components/options-panel.tsx";
-import { AccessSettings, AppearanceSettings, SettingsIndex } from "./components/settings-page.tsx";
-import { ConfigSettings } from "./components/settings-config.tsx";
-import { ModelsSettings } from "./components/settings-models.tsx";
 import { Shell, useSidebar } from "./components/shell.tsx";
 import type { PanelState } from "./components/conversions-page.tsx";
 import { StateBlock } from "./components/state-block.tsx";
@@ -70,6 +66,38 @@ const resendable = (error: unknown) =>
   error instanceof NetworkError || error instanceof NoAnswerError || (error instanceof ApiError && (error.status >= 500 || error.status === 408 || error.status === 429));
 
 let noteSequence = 0;
+
+type SettingsChunk = typeof import("./chunks/settings.ts");
+type ViewersChunk = typeof import("./chunks/viewers.ts");
+
+let cachedSettings: SettingsChunk | null = null;
+let cachedViewers: ViewersChunk | null = null;
+let loadingSettings: Promise<SettingsChunk> | null = null;
+let loadingViewers: Promise<ViewersChunk> | null = null;
+
+function loadSettingsChunk(): Promise<SettingsChunk> {
+  if (cachedSettings !== null) return Promise.resolve(cachedSettings);
+  loadingSettings ??= import("./chunks/settings.ts").then((mod) => {
+    cachedSettings = mod;
+    return mod;
+  });
+  loadingSettings.catch(() => {
+    loadingSettings = null;
+  });
+  return loadingSettings;
+}
+
+function loadViewersChunk(): Promise<ViewersChunk> {
+  if (cachedViewers !== null) return Promise.resolve(cachedViewers);
+  loadingViewers ??= import("./chunks/viewers.ts").then((mod) => {
+    cachedViewers = mod;
+    return mod;
+  });
+  loadingViewers.catch(() => {
+    loadingViewers = null;
+  });
+  return loadingViewers;
+}
 
 export function App() {
   const [locale, setLocale] = useState<Locale>(() => detectLocale());
@@ -224,6 +252,34 @@ export function App() {
   // ---- routes
   const [route, setRoute] = useState<Route>(() => parseRoute(location.pathname));
   const [listState, setListState] = useState(() => parseListState(location.search));
+  const [settingsChunk, setSettingsChunk] = useState<SettingsChunk | null>(() => cachedSettings);
+  const [viewersChunk, setViewersChunk] = useState<ViewersChunk | null>(() => cachedViewers);
+  useEffect(() => {
+    if (route.view === "settings" && settingsChunk === null) {
+      let active = true;
+      void loadSettingsChunk().then(
+        (mod) => {
+          if (active) setSettingsChunk(mod);
+        },
+        () => undefined,
+      );
+      return () => {
+        active = false;
+      };
+    }
+    if (route.view === "jobs" && viewersChunk === null) {
+      let active = true;
+      void loadViewersChunk().then(
+        (mod) => {
+          if (active) setViewersChunk(mod);
+        },
+        () => undefined,
+      );
+      return () => {
+        active = false;
+      };
+    }
+  }, [route.view, settingsChunk, viewersChunk]);
   const navigate = useCallback((next: Route) => {
     const path = routePath(next);
     const narrowed = next.view === "jobs" ? onlyRef.current : null;
@@ -875,7 +931,8 @@ export function App() {
 
   let page;
   if (route.view === "jobs") {
-    page = (
+    const ConversionsPage = viewersChunk?.ConversionsPage;
+    page = ConversionsPage ? (
       <ConversionsPage
         t={t}
         locale={locale}
@@ -959,6 +1016,10 @@ export function App() {
           note({ tone: "error", text: words.deletedSome(removed, failed.length, first ? displayName(first.item.name) : "", why) });
         }}
       />
+    ) : (
+      <div class="page">
+        <p class="pane-note">{t.loading}</p>
+      </div>
     );
   } else if (route.view === "missing") {
     page = (
@@ -975,71 +1036,80 @@ export function App() {
     );
   } else if (route.view === "settings") {
     const section = route.section ?? (phone ? null : "appearance");
-    page =
-      section === null ? (
-        <div class="page">
-          <SettingsIndex t={t} version={versionInfo} sourceUrl={sourceUrl} sections={sections} user={role === "user"} updateCheck={caps?.update ? <UpdateCheck t={t} update={update} place="phone" /> : undefined} onNavigate={navigate} />
-        </div>
-      ) : caps === null && !unauthorized && ADMIN_SECTIONS.has(section) ? (
-        // Who is asking is not known yet: an admin page waits rather than ask as the wrong one.
+    if (settingsChunk === null) {
+      page = (
         <div class="page">
           <p class="pane-note">{t.loading}</p>
         </div>
-      ) : !sections.includes(section) ? (
-        <div class="page">
-          <StateBlock
-            heading="h1"
-            icon="Key"
-            title={role === "user" ? t.adminOnlyTitle : t.notFoundTitle}
-            text={role === "user" ? t.adminOnlyText : t.notFoundText(routePath(route))}
-            primary={{ label: t.navAppearanceShort, run: () => navigate({ view: "settings", section: "appearance" }) }}
-          />
-        </div>
-      ) : section === "config" ? (
-        <div class="page">
-          <ConfigSettings key={role} t={t} scope={role === "user" ? "user" : "admin"} describe={describe} onSaved={refreshCaps} />
-        </div>
-      ) : section === "models" ? (
-        <div class="page">
-          <ModelsSettings
-            key={role}
-            t={t}
-            locale={locale}
-            scope={role === "user" ? "user" : "admin"}
-            canShare={role === "admin" && userModels}
-            onSaved={refreshCaps}
-            announce={announce}
-            describe={describe}
-          />
-        </div>
-      ) : section === "appearance" ? (
-        <div class="page">
-          <AppearanceSettings
-            t={t}
-            locale={locale}
-            onLocale={chooseLocale}
-            userAccess={role === "user" ? { label: caps?.access?.label ?? null } : null}
-          />
-        </div>
-      ) : (
-        <div class="page">
-          <AccessSettings
-            t={t}
-            locale={locale}
-            unauthorized={unauthorized}
-            canRegenerate={features?.token_regenerate === true}
-            userTokens={features?.user_tokens === true && role === "admin" && !unauthorized}
-            describe={describe}
-            onToken={() => {
-              setUnauthorized(false);
-              conversions.clearSubmitError();
-              refreshCaps();
-              void conversions.refresh();
-              void conversions.retryRestore();
-            }}
-          />
-        </div>
       );
+    } else {
+      const { SettingsIndex, ConfigSettings, ModelsSettings, AppearanceSettings, AccessSettings } = settingsChunk;
+      page =
+        section === null ? (
+          <div class="page">
+            <SettingsIndex t={t} version={versionInfo} sourceUrl={sourceUrl} sections={sections} user={role === "user"} updateCheck={caps?.update ? <UpdateCheck t={t} update={update} place="phone" /> : undefined} onNavigate={navigate} />
+          </div>
+        ) : caps === null && !unauthorized && ADMIN_SECTIONS.has(section) ? (
+          // Who is asking is not known yet: an admin page waits rather than ask as the wrong one.
+          <div class="page">
+            <p class="pane-note">{t.loading}</p>
+          </div>
+        ) : !sections.includes(section) ? (
+          <div class="page">
+            <StateBlock
+              heading="h1"
+              icon="Key"
+              title={role === "user" ? t.adminOnlyTitle : t.notFoundTitle}
+              text={role === "user" ? t.adminOnlyText : t.notFoundText(routePath(route))}
+              primary={{ label: t.navAppearanceShort, run: () => navigate({ view: "settings", section: "appearance" }) }}
+            />
+          </div>
+        ) : section === "config" ? (
+          <div class="page">
+            <ConfigSettings key={role} t={t} scope={role === "user" ? "user" : "admin"} describe={describe} onSaved={refreshCaps} />
+          </div>
+        ) : section === "models" ? (
+          <div class="page">
+            <ModelsSettings
+              key={role}
+              t={t}
+              locale={locale}
+              scope={role === "user" ? "user" : "admin"}
+              canShare={role === "admin" && userModels}
+              onSaved={refreshCaps}
+              announce={announce}
+              describe={describe}
+            />
+          </div>
+        ) : section === "appearance" ? (
+          <div class="page">
+            <AppearanceSettings
+              t={t}
+              locale={locale}
+              onLocale={chooseLocale}
+              userAccess={role === "user" ? { label: caps?.access?.label ?? null } : null}
+            />
+          </div>
+        ) : (
+          <div class="page">
+            <AccessSettings
+              t={t}
+              locale={locale}
+              unauthorized={unauthorized}
+              canRegenerate={features?.token_regenerate === true}
+              userTokens={features?.user_tokens === true && role === "admin" && !unauthorized}
+              describe={describe}
+              onToken={() => {
+                setUnauthorized(false);
+                conversions.clearSubmitError();
+                refreshCaps();
+                void conversions.refresh();
+                void conversions.retryRestore();
+              }}
+            />
+          </div>
+        );
+    }
   } else {
     page = (
       <ConvertPage

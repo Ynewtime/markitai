@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net/http"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +21,9 @@ import (
 
 const (
 	readyTimeout = 60 * time.Second
-	readyPoll    = 100 * time.Millisecond
+	// readyPollMax caps the fallback probe interval when a child does not write
+	// to MARKITAI_READY_FD (Windows or an older markitai binary).
+	readyPollMax = 100 * time.Millisecond
 	// killGrace is how long a child told "now" has to exit before it is
 	// killed outright, as a hung one would not.
 	killGrace = 5 * time.Second
@@ -199,13 +202,23 @@ func (s *Sidecar) spawn() event {
 	if err != nil {
 		return failed(err)
 	}
+	readyR, readyW := attachReadyPipe(cmd)
 	if err := cmd.Start(); err != nil {
+		if readyR != nil {
+			_ = readyR.Close()
+		}
+		if readyW != nil {
+			_ = readyW.Close()
+		}
 		return failed(err)
+	}
+	if readyW != nil {
+		_ = readyW.Close()
 	}
 	c := child{PID: cmd.Process.Pid, Port: port, Token: token, Home: home}
 	s.procs[c.PID] = &proc{cmd: cmd, stdin: stdin}
 	ctx, cancel := context.WithCancel(s.ctx)
-	go s.awaitReady(ctx, c, from)
+	go s.awaitReady(ctx, c, from, readyR)
 	go func() {
 		exit := exitOf(cmd.Wait())
 		cancel()
@@ -232,28 +245,71 @@ func (s *Sidecar) openLog() (*os.File, error) {
 
 // awaitReady posts evReady once the child answers its capabilities with the
 // token and says it is supervised: only our child knows the token, so no
-// localized startup text is parsed. It posts evNotReady after ReadyTimeout,
-// with the child's part of the log from offset from.
-func (s *Sidecar) awaitReady(ctx context.Context, c child, from int64) {
-	deadline := time.After(s.cfg.ReadyTimeout)
-	tick := time.NewTicker(readyPoll)
-	defer tick.Stop()
+// localized startup text is parsed. When the child writes to MARKITAI_READY_FD
+// (readyR), awaitReady wakes immediately without waiting for a poll tick; else
+// it probes from t=0 with fast exponential backoff (2 ms -> 100 ms). It posts
+// evNotReady after ReadyTimeout, with the child's part of the log from from.
+func (s *Sidecar) awaitReady(ctx context.Context, c child, from int64, readyR *os.File) {
+	var readySig chan struct{}
+	if readyR != nil {
+		readySig = make(chan struct{}, 1)
+		go func() {
+			defer readyR.Close()
+			var buf [64]byte
+			if n, _ := readyR.Read(buf[:]); n > 0 {
+				select {
+				case readySig <- struct{}{}:
+				default:
+				}
+			}
+		}()
+	}
+	probe := func() bool {
+		var caps struct {
+			Supervised bool `json:"supervised"`
+		}
+		if get(ctx, c, "/api/capabilities", "Authorization", "Bearer "+string(c.Token), &caps) == nil &&
+			caps.Supervised {
+			s.post(evReady{PID: c.PID})
+			return true
+		}
+		return false
+	}
+	if probe() {
+		return
+	}
+	deadline := time.NewTimer(s.cfg.ReadyTimeout)
+	defer deadline.Stop()
+	delay := 2 * time.Millisecond
+	wait := time.NewTimer(delay)
+	defer wait.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-deadline:
+		case <-deadline.C:
 			s.post(evNotReady{PID: c.PID, Tail: s.tail(c.Token, from)})
 			return
-		case <-tick.C:
-			var caps struct {
-				Supervised bool `json:"supervised"`
-			}
-			if get(ctx, c, "/api/capabilities", "Authorization", "Bearer "+string(c.Token), &caps) == nil &&
-				caps.Supervised {
-				s.post(evReady{PID: c.PID})
+		case <-readySig:
+			// Signal arrived: disable channel and verify immediately.
+			readySig = nil
+			if probe() {
 				return
 			}
+			delay = 2 * time.Millisecond
+			if !wait.Stop() {
+				select {
+				case <-wait.C:
+				default:
+				}
+			}
+			wait.Reset(delay)
+		case <-wait.C:
+			if probe() {
+				return
+			}
+			delay = min(delay*2, readyPollMax)
+			wait.Reset(delay)
 		}
 	}
 }
@@ -405,23 +461,122 @@ func waiting(ctx context.Context, c child) (int, error) {
 	return status.WaitingJobs, err
 }
 
-// api talks to our child only, on loopback: never through a proxy.
-var api = &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 2 * time.Second}
+// loopbackDialer talks to our child only, on 127.0.0.1: never through a proxy
+// and never pulling net/http (TLS/HTTP2) into the desktop wrapper.
+var loopbackDialer = &net.Dialer{Timeout: 2 * time.Second}
 
-// get decodes the answer to GET path on c, authorized by header.
-func get(ctx context.Context, c child, path, header, value string, v any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin()+path, nil)
+// get decodes the JSON answer to GET path on c, authorized by header, using a
+// minimal loopback HTTP/1.1 client.
+func get(ctx context.Context, c child, path, header, val string, v any) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	addr := "127.0.0.1:" + c.Port.String()
+	conn, err := loopbackDialer.DialContext(ctx, "tcp4", addr)
 	if err != nil {
 		return err
 	}
-	req.Header.Set(header, value)
-	resp, err := api.Do(req)
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	var req strings.Builder
+	req.WriteString("GET ")
+	req.WriteString(path)
+	req.WriteString(" HTTP/1.1\r\nHost: ")
+	req.WriteString(addr)
+	req.WriteString("\r\n")
+	req.WriteString(header)
+	req.WriteString(": ")
+	req.WriteString(val)
+	req.WriteString("\r\nConnection: close\r\n\r\n")
+	if _, err := io.WriteString(conn, req.String()); err != nil {
+		return err
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s: %s", path, resp.Status)
+	statusLine = strings.TrimRight(statusLine, "\r\n")
+	_, rest, ok := strings.Cut(statusLine, " ")
+	if !ok {
+		return fmt.Errorf("GET %s: bad response %q", path, statusLine)
 	}
-	return json.NewDecoder(resp.Body).Decode(v)
+	codeText, _, _ := strings.Cut(rest, " ")
+	if codeText != "200" {
+		return fmt.Errorf("GET %s: %s", path, rest)
+	}
+	contentLen := int64(-1)
+	chunked := false
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			break
+		}
+		k, fv, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		fv = strings.TrimSpace(fv)
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "content-length":
+			if n, err := strconv.ParseInt(fv, 10, 64); err == nil && n >= 0 {
+				contentLen = n
+			}
+		case "transfer-encoding":
+			if strings.Contains(strings.ToLower(fv), "chunked") {
+				chunked = true
+			}
+		}
+	}
+	const maxBody = 4 << 20
+	var body []byte
+	switch {
+	case chunked:
+		body, err = readChunked(br, maxBody)
+	case contentLen >= 0:
+		if contentLen > maxBody {
+			return fmt.Errorf("GET %s: response too large", path)
+		}
+		body = make([]byte, contentLen)
+		_, err = io.ReadFull(br, body)
+	default:
+		body, err = io.ReadAll(io.LimitReader(br, maxBody))
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, v)
+}
+
+func readChunked(br *bufio.Reader, limit int64) ([]byte, error) {
+	var out bytes.Buffer
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		hexLen, _, _ := strings.Cut(strings.TrimSpace(line), ";")
+		n, err := strconv.ParseInt(strings.TrimSpace(hexLen), 16, 64)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid chunk size %q", hexLen)
+		}
+		if n == 0 {
+			return out.Bytes(), nil
+		}
+		if int64(out.Len())+n > limit {
+			return nil, errors.New("chunked response too large")
+		}
+		if _, err := io.CopyN(&out, br, n); err != nil {
+			return nil, err
+		}
+		// Consume trailing CRLF after chunk payload.
+		if _, err := br.ReadString('\n'); err != nil {
+			return nil, err
+		}
+	}
 }

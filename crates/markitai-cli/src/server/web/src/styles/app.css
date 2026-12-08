@@ -10,7 +10,7 @@
  * its place in the original.
  */
 
-@import "./pdf-viewer.css";
+/* pdf-viewer.css is built as /ui/pdf-viewer.css and loaded lazily when PdfViewer mounts. */
 
 @font-face {
   font-family: "Inter Variable";

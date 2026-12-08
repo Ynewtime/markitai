@@ -484,7 +484,7 @@ fn say_restart_failed(to: &str, current: &str, reason: &str) {
 fn preflight(cfg: Value, source: SettingsSource) -> Result<(), String> {
     let serve_home = markitai_core::config::home().join("serve");
     let root = serve_home.join("jobs");
-    settings::Store::new(cfg, source).map_err(|error| error.detail)?;
+    settings::Store::new_deferred(cfg, source).map_err(|error| error.detail)?;
     access::Access::load(serve_home.join("access.json"))?;
     settings::Users::new(serve_home.join("user-models")).check_formats()?;
     if root.exists() {
@@ -492,6 +492,43 @@ fn preflight(cfg: Value, source: SettingsSource) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Awaited by `/api/jobs*` and `/api/history*` while background history
+/// rehydration runs concurrently with `axum::serve` startup in supervised mode.
+async fn await_rehydrate(
+    axum::extract::State(mut rx): axum::extract::State<watch::Receiver<bool>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    if (path.starts_with("/api/jobs") || path.starts_with("/api/history")) && !*rx.borrow() {
+        let _ = rx.wait_for(|done| *done).await;
+    }
+    next.run(request).await
+}
+
+/// Signals the supervising desktop wrapper via `MARKITAI_READY_FD` right
+/// before `axum::serve` enters its accept loop so readiness has zero polling
+/// delay.
+#[cfg(unix)]
+fn signal_ready() {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    let Some(fd) = std::env::var("MARKITAI_READY_FD")
+        .ok()
+        .and_then(|s| s.parse::<std::os::fd::RawFd>().ok())
+        .filter(|&fd| fd >= 3)
+    else {
+        return;
+    };
+    // SAFETY: the supervising parent (`Markitai Web`) passed this dedicated
+    // write-end pipe descriptor via `ExtraFiles` and `MARKITAI_READY_FD`.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let _ = file.write_all(b"ready\n");
+}
+
+#[cfg(not(unix))]
+fn signal_ready() {}
 
 async fn serve(
     cfg: Value,
@@ -592,8 +629,10 @@ async fn serve(
         update.undone.is_none()
             && Some(from.as_str()) != update.current.as_ref().map(ToString::to_string).as_deref()
     });
+    let (settings_store, needs_automatic) =
+        settings::Store::new_deferred(cfg, source).map_err(|error| error.detail)?;
     let state = Arc::new(State {
-        settings: settings::Store::new(cfg, source).map_err(|error| error.detail)?,
+        settings: settings_store,
         root,
         jobs: Mutex::new(HashMap::new()),
         file_slots: Arc::new(Semaphore::new(file_count)),
@@ -620,14 +659,44 @@ async fn serve(
     if state.access.tokens_read() {
         state.users.sweep(|id| state.access.exists(id));
     }
-    store::rehydrate(&state.root, &state.jobs).map_err(|e| e.to_string())?;
     // Under the lifetime lock: no other server sweeps this history.
     let _ = &service_lock;
-    if let Err(error) = retention::sweep(&state.root, &state.jobs, std::time::SystemTime::now()) {
-        eprintln!("Warning: Serve: history retention sweep failed: {error}");
-    }
+    let rehydrate_gate = if options.supervised {
+        let (tx, rx) = watch::channel(false);
+        let bg_state = state.clone();
+        let task = crate::task::spawn(async move {
+            let _ = crate::task::blocking(move || {
+                if let Err(error) = store::rehydrate(&bg_state.root, &bg_state.jobs) {
+                    eprintln!("Warning: Serve: history rehydration failed: {error}");
+                }
+                let _ = tx.send(true);
+                if let Err(error) =
+                    retention::sweep(&bg_state.root, &bg_state.jobs, std::time::SystemTime::now())
+                {
+                    eprintln!("Warning: Serve: history retention sweep failed: {error}");
+                }
+            })
+            .await;
+        });
+        state.tasks.lock().unwrap().push(task);
+        Some(rx)
+    } else {
+        store::rehydrate(&state.root, &state.jobs).map_err(|e| e.to_string())?;
+        if let Err(error) = retention::sweep(&state.root, &state.jobs, std::time::SystemTime::now())
+        {
+            eprintln!("Warning: Serve: history retention sweep failed: {error}");
+        }
+        None
+    };
     retention::start(&state);
-    let router = router(&state);
+    if needs_automatic {
+        let auto_state = state.clone();
+        let task = crate::task::spawn(async move {
+            let _ = crate::task::blocking(move || auto_state.settings.populate_automatic()).await;
+        });
+        state.tasks.lock().unwrap().push(task);
+    }
+    let router = router_with_gate(&state, rehydrate_gate);
     let _ = state.address.set(address);
     // Ready: the new version of an update stays, the old files go (unless
     // the watchdog has just undone it).
@@ -683,6 +752,9 @@ async fn serve(
     }
     let shutdown_state = state.clone();
     let mut restart_requested = state.update.restart.subscribe();
+    if options.supervised {
+        signal_ready();
+    }
     let outcome = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -747,7 +819,15 @@ async fn serve(
 }
 
 /// Every route this server serves: the web update's only on a loopback server.
+#[cfg_attr(not(test), allow(dead_code))]
 fn router(state: &Arc<State>) -> Router {
+    router_with_gate(state, None)
+}
+
+fn router_with_gate(
+    state: &Arc<State>,
+    rehydrate_gate: Option<watch::Receiver<bool>>,
+) -> Router {
     let mut router = Router::new()
         .merge(web::routes())
         .merge(settings::routes())
@@ -758,6 +838,9 @@ fn router(state: &Arc<State>) -> Router {
         .merge(update::control_routes::api_routes());
     if state.update.web {
         router = router.merge(update::api_routes());
+    }
+    if let Some(gate) = rehydrate_gate {
+        router = router.layer(middleware::from_fn_with_state(gate, await_rehydrate));
     }
     router
         .fallback(http::missing)

@@ -353,7 +353,14 @@ pub(super) fn rehydrate(
             continue;
         }
         let folder = entry.path();
-        if let Some(version) = newer(&folder) {
+        // Read and parse meta.json once per job folder (instead of up to three
+        // times across newer(), transaction::recover(), and load()).
+        let preloaded = read_meta(&folder);
+        if let Some(version) = preloaded
+            .as_ref()
+            .and_then(|value| value["version"].as_u64())
+            .filter(|version| *version > FORMAT)
+        {
             // Not read, recovered, rewritten or swept: this one would drop
             // what it does not know.
             static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -368,7 +375,7 @@ pub(super) fn rehydrate(
         }
         // One damaged job folder must not hide every other job or stop the
         // server. It stays in place and is tried again on the next scan.
-        let data = match load(&folder, &id) {
+        let data = match load(&folder, &id, preloaded) {
             Ok(Some(data)) => data,
             Ok(None) => continue,
             Err(error) => {
@@ -393,39 +400,59 @@ pub(super) fn rehydrate(
 /// The format number (`version`) of the job records this build writes.
 const FORMAT: u64 = 2;
 
-/// The format number of the job saved in `folder` when a newer markitai
-/// wrote it.
-pub(super) fn newer(folder: &Path) -> Option<u64> {
+/// Reads and parses `folder/meta.json` if it is a regular private file within
+/// the 16 MiB limit.
+fn read_meta(folder: &Path) -> Option<Value> {
     let path = safe_file(folder, "meta.json").ok()?;
     if fs::metadata(&path).ok()?.len() > 16 * 1024 * 1024 {
         return None;
     }
-    let value: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// The format number of the job saved in `folder` when a newer markitai
+/// wrote it.
+pub(super) fn newer(folder: &Path) -> Option<u64> {
+    let value = read_meta(folder)?;
     value["version"]
         .as_u64()
         .filter(|version| *version > FORMAT)
 }
 
+/// Whether `folder` holds any staged `.retry-*` transaction directory that
+/// needs crash recovery before `meta.json` is trusted.
+fn has_pending_transaction(folder: &Path) -> std::io::Result<bool> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".retry-"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Reads one job folder; `None` for folders that are not saved jobs.
-fn load(folder: &Path, id: &str) -> std::io::Result<Option<JobData>> {
+fn load(folder: &Path, id: &str, preloaded: Option<Value>) -> std::io::Result<Option<JobData>> {
     if !fs::symlink_metadata(folder)?.is_dir()
         || markitai_core::output::check_path(folder, false).is_err()
     {
         return Ok(None);
     }
-    super::transaction::recover(folder)?;
-    let Ok(path) = safe_file(folder, "meta.json") else {
-        return Ok(None);
-    };
-    if fs::metadata(&path)?.len() > 16 * 1024 * 1024 {
-        return Ok(None);
-    }
-    let value: Value = match fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
-        Some(value) => value,
-        None => return Ok(None),
+    let value = if has_pending_transaction(folder)? {
+        super::transaction::recover(folder)?;
+        match read_meta(folder) {
+            Some(value) => value,
+            None => return Ok(None),
+        }
+    } else {
+        match preloaded {
+            Some(value) => value,
+            None => return Ok(None),
+        }
     };
     let interrupted = value["status"] == "running";
     if value["status"] != "done" && !interrupted {

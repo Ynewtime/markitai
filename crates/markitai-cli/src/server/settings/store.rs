@@ -43,7 +43,24 @@ pub(super) enum Mutation {
     },
 }
 impl Store {
-    pub fn new(base: Value, mut source: SettingsSource) -> ApiResult<Self> {
+    pub fn new(base: Value, source: SettingsSource) -> ApiResult<Self> {
+        Self::build_store(base, source, false).map(|(store, _)| store)
+    }
+
+    /// Like [`Store::new`], but defers slow external subscription CLI discovery
+    /// (`automatic()`) so `markitai serve` can bind and start serving HTTP
+    /// immediately. Returns `(store, needs_automatic)`; when `needs_automatic`
+    /// is true, the caller should invoke [`Store::populate_automatic`] on a
+    /// background blocking task.
+    pub fn new_deferred(base: Value, source: SettingsSource) -> ApiResult<(Self, bool)> {
+        Self::build_store(base, source, true)
+    }
+
+    fn build_store(
+        base: Value,
+        mut source: SettingsSource,
+        defer_automatic: bool,
+    ) -> ApiResult<(Self, bool)> {
         if !source.path.is_absolute() {
             source.path = std::env::current_dir()
                 .map_err(|_| failure())?
@@ -58,7 +75,8 @@ impl Store {
         let read_only = source.overrides.as_ref().is_some_and(|v| {
             v.pointer("/llm/model_list").is_some() || v.pointer("/llm/providers").is_some()
         });
-        let detected = if models.is_empty() {
+        let needs_automatic = models.is_empty() && !cfg!(test);
+        let detected = if models.is_empty() && !defer_automatic {
             automatic()
         } else {
             Vec::new()
@@ -75,17 +93,46 @@ impl Store {
             )?
         };
         let revision = identity::revision(&models, &providers);
-        Ok(Self {
-            source,
-            inner: Mutex::new(Data {
-                cfg: Arc::new(cfg),
-                models,
-                providers,
-                detected,
-                revision,
-            }),
-            read_only,
-        })
+        Ok((
+            Self {
+                source,
+                inner: Mutex::new(Data {
+                    cfg: Arc::new(cfg),
+                    models,
+                    providers,
+                    detected,
+                    revision,
+                }),
+                read_only,
+            },
+            defer_automatic && needs_automatic,
+        ))
+    }
+
+    /// Runs automatic model/subscription discovery off-lock and merges the
+    /// result into the store if no explicit `model_list` has been saved since
+    /// startup.
+    pub fn populate_automatic(&self) {
+        let detected = automatic();
+        if detected.is_empty() {
+            return;
+        }
+        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !data.models.is_empty() {
+            return;
+        }
+        if !self.read_only
+            && let Ok(cfg) = runtime(
+                &data.cfg,
+                &data.models,
+                &data.providers,
+                &detected,
+                self.source.origin == PROJECT,
+            )
+        {
+            data.cfg = Arc::new(cfg);
+        }
+        data.detected = detected;
     }
     pub fn snapshot(&self) -> Arc<Value> {
         self.inner

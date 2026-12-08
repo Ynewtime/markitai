@@ -51,11 +51,7 @@ func prepareToolkit() {
 	setAppEnv("LANGUAGE", toolkitLanguage(mygo.App.Locale()))
 	nameToPortal()
 	if os.Getenv("GTK_USE_PORTAL") == "" {
-		if err := portalFileChooser(); err != nil {
-			log.Printf("file chooser: GTK's own, as the portal has none: %v", err)
-		} else {
-			setAppEnv("GTK_USE_PORTAL", "1")
-		}
+		noteUserEnv("GTK_USE_PORTAL")
 	}
 	// Main thread only. A change is applied after GTK's notification
 	// returns: setting the source from inside it, which calls GTK from a
@@ -143,6 +139,22 @@ func toolkitReady() {
 	gtk.classRef(gtk.widgetType())
 	sizeFileChoosers()
 	watchDrops()
+	if os.Getenv("GTK_USE_PORTAL") == "" {
+		go func() {
+			if err := portalFileChooser(); err != nil {
+				log.Printf("file chooser: GTK's own, as the portal has none: %v", err)
+				return
+			}
+			// Set GTK_USE_PORTAL on the GTK main thread so it never races
+			// with C getenv() calls inside GTK; GTK 3 reads it lazily when
+			// the first native file chooser dialog opens.
+			mygo.RunOnMain(func() {
+				if os.Getenv("GTK_USE_PORTAL") == "" {
+					setAppEnv("GTK_USE_PORTAL", "1")
+				}
+			})
+		}()
+	}
 }
 
 // workArea is the size of the work area of the monitor a new window opens

@@ -321,7 +321,29 @@ export async function downloadTicket(path: string): Promise<string> {
   return parsed.pathname + parsed.search;
 }
 
-export const fetchCapabilities = () => json<Capabilities>("/api/capabilities");
+export const fetchCapabilities = () => {
+  if (bootCaps !== null) {
+    const pending = bootCaps;
+    bootCaps = null;
+    return pending;
+  }
+  return json<Capabilities>("/api/capabilities");
+};
+
+let bootCaps: Promise<Capabilities> | null = null;
+let bootHistory: Promise<HistoryEntry[]> | null = null;
+let bootDefaults: Promise<ConvertDefaultsView> | null = null;
+
+/** Start the three startup API calls in parallel right after initToken() so
+ * they overlap with locale loading instead of cascading sequentially after mount. */
+export function primeBoot(): void {
+  bootCaps ??= json<Capabilities>("/api/capabilities");
+  bootHistory ??= json<HistoryEntry[]>("/api/history?include=items");
+  bootDefaults ??= json<ConvertDefaultsView>("/api/convert-defaults");
+  bootCaps.catch(() => undefined);
+  bootHistory.catch(() => undefined);
+  bootDefaults.catch(() => undefined);
+}
 
 /** null when the service no longer knows the job. */
 export async function fetchSnapshot(job: string): Promise<JobSnapshot | null> {
@@ -360,7 +382,14 @@ export const fetchResult = (job: string, item: string, maxBytes?: number) =>
   json<ItemResult>(`/api/jobs/${enc(job)}/items/${enc(item)}/result${maxBytes === undefined ? "" : `?max_bytes=${maxBytes}`}`);
 
 /** `items`: ask for every entry's item list in the same answer. */
-export const fetchHistory = (items = false) => json<HistoryEntry[]>(items ? "/api/history?include=items" : "/api/history");
+export const fetchHistory = (items = false) => {
+  if (bootHistory !== null) {
+    const pending = bootHistory;
+    bootHistory = null;
+    if (items) return pending;
+  }
+  return json<HistoryEntry[]>(items ? "/api/history?include=items" : "/api/history");
+};
 
 const itemPath = (job: string, item: string) => `/api/jobs/${enc(job)}/items/${enc(item)}`;
 export const fetchOriginal = (job: string, item: string) => json<OriginalDescriptor>(`${itemPath(job, item)}/original`);
@@ -399,7 +428,14 @@ export const revokeUserToken = (id: string) => json<null>(`/api/access-tokens/${
 /** The admin's config file (`/api/settings/config`), or v1.16 a user token's own models document (`/api/me/config`). */
 export type ConfigScope = "admin" | "user";
 const CONFIG_PATH: Record<ConfigScope, string> = { admin: "/api/settings/config", user: "/api/me/config" };
-export const fetchConvertDefaults = () => json<ConvertDefaultsView>("/api/convert-defaults");
+export const fetchConvertDefaults = () => {
+  if (bootDefaults !== null) {
+    const pending = bootDefaults;
+    bootDefaults = null;
+    return pending;
+  }
+  return json<ConvertDefaultsView>("/api/convert-defaults");
+};
 /** `defaults: null` (a user only): follow the server's defaults again. */
 export const saveConvertDefaults = (revision: string, defaults: ConvertDefaults | null) =>
   json<ConvertDefaultsView>("/api/convert-defaults", { method: "PUT", body: { expected_revision: revision, defaults } });

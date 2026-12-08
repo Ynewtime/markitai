@@ -86,7 +86,14 @@ macro_rules! vendor {
 const JS: &str = "text/javascript; charset=utf-8";
 static INDEX: Asset = Asset::raw(dist!("index.html"), "text/html; charset=utf-8");
 static APP_JS: Asset = Asset::gzip(dist!("app.js.gz"), JS);
+static SHARED_JS: Asset = Asset::gzip(dist!("shared.js.gz"), JS);
+static SHARED_JOBS_JS: Asset = Asset::gzip(dist!("shared-jobs.js.gz"), JS);
+static SHARED_SETTINGS_JS: Asset = Asset::gzip(dist!("shared-settings.js.gz"), JS);
+static SHARED_LAZY_JS: Asset = Asset::gzip(dist!("shared-lazy.js.gz"), JS);
+static SETTINGS_JS: Asset = Asset::gzip(dist!("settings.js.gz"), JS);
+static VIEWERS_JS: Asset = Asset::gzip(dist!("viewers.js.gz"), JS);
 static APP_CSS: Asset = Asset::gzip(dist!("app.css.gz"), "text/css; charset=utf-8");
+static PDF_VIEWER_CSS: Asset = Asset::gzip(dist!("pdf-viewer.css.gz"), "text/css; charset=utf-8");
 static BOOT_JS: Asset = Asset::raw(dist!("boot.js"), JS);
 static HIGHLIGHT_JS: Asset = Asset::gzip(dist!("highlight.js.gz"), JS);
 static BRANDS_JS: Asset = Asset::gzip(dist!("brands.js.gz"), JS);
@@ -253,7 +260,14 @@ pub(super) fn routes() -> Router<Arc<State>> {
         .route("/settings/access", route(&INDEX))
         .route("/settings/config", route(&INDEX))
         .route("/ui/app.js", route(&APP_JS))
+        .route("/ui/shared.js", route(&SHARED_JS))
+        .route("/ui/shared-jobs.js", route(&SHARED_JOBS_JS))
+        .route("/ui/shared-settings.js", route(&SHARED_SETTINGS_JS))
+        .route("/ui/shared-lazy.js", route(&SHARED_LAZY_JS))
+        .route("/ui/settings.js", route(&SETTINGS_JS))
+        .route("/ui/viewers.js", route(&VIEWERS_JS))
         .route("/ui/app.css", route(&APP_CSS))
+        .route("/ui/pdf-viewer.css", route(&PDF_VIEWER_CSS))
         .route("/ui/boot.js", route(&BOOT_JS))
         .route("/ui/highlight.js", route(&HIGHLIGHT_JS))
         .route("/ui/brands.js", route(&BRANDS_JS))
@@ -329,7 +343,14 @@ mod tests {
         assert!(!not_modified(&list, &other));
         for asset in [
             &APP_JS,
+            &SHARED_JS,
+            &SHARED_JOBS_JS,
+            &SHARED_SETTINGS_JS,
+            &SHARED_LAZY_JS,
+            &SETTINGS_JS,
+            &VIEWERS_JS,
             &APP_CSS,
+            &PDF_VIEWER_CSS,
             &HIGHLIGHT_JS,
             &BRANDS_JS,
             &MATH_JS,

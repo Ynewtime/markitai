@@ -154,6 +154,7 @@ func launchAsUser(uri string) error {
 	}
 	ctx := glib.launchContextNew()
 	defer glib.objectUnref(ctx)
+	appEnvMu.RLock()
 	for key, user := range appEnv {
 		if user == nil {
 			glib.launchContextUnset(ctx, key)
@@ -161,6 +162,7 @@ func launchAsUser(uri string) error {
 			glib.launchContextSetenv(ctx, key, *user)
 		}
 	}
+	appEnvMu.RUnlock()
 	var gerr *gError
 	if glib.launchDefaultForURI(uri, ctx, &gerr) == 0 {
 		return takeError(gerr)

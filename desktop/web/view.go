@@ -2,14 +2,29 @@ package main
 
 import (
 	_ "embed"
-	"html/template"
+	"html"
+	"strconv"
 	"strings"
 )
 
 //go:embed status.html
 var statusSource string
 
-var statusPage = template.Must(template.New("status").Parse(statusSource))
+// statusHead is the fixed <head>...</head> CSS/shell prefix of status.html,
+// split once at startup so rendering uses html.EscapeString + strings.Builder
+// without linking html/template + text/template into the binary.
+var statusHead = func() string {
+	const marker = "<body"
+	_, rest, ok := strings.Cut(statusSource, "<head>")
+	if !ok {
+		panic("status.html missing <head>")
+	}
+	head, _, ok := strings.Cut(rest, marker)
+	if !ok {
+		panic("status.html missing <body>")
+	}
+	return "<head>" + head
+}()
 
 // page is what the window shows for a phase: the workbench at its own origin
 // (URL), or a status document (HTML). Both empty: leave the window as it is.
@@ -34,9 +49,8 @@ type status struct {
 
 type button struct {
 	Label string
-	// Href is a markitai-web: request (route in window.go); template.URL,
-	// as html/template rewrites other schemes than http(s) and mailto.
-	Href    template.URL
+	// Href is a markitai-web: request (route in window.go).
+	Href    string
 	Primary bool
 }
 
@@ -105,8 +119,45 @@ func render(p Phase, t Texts, paint int) page {
 		}
 	}
 	var b strings.Builder
-	if err := statusPage.Execute(&b, s); err != nil {
-		panic(err)
+	b.Grow(len(statusHead) + 512)
+	b.WriteString("<!doctype html>\n<html lang=\"")
+	b.WriteString(html.EscapeString(s.Lang))
+	b.WriteString("\">\n")
+	b.WriteString(statusHead)
+	b.WriteString(`<body data-phase="`)
+	b.WriteString(html.EscapeString(s.Phase))
+	b.WriteString(`" data-cause="`)
+	b.WriteString(html.EscapeString(s.Cause))
+	b.WriteString(`" data-paint="`)
+	b.WriteString(strconv.Itoa(s.Paint))
+	b.WriteString("\">\n<main>\n  <div class=\"spinner\"></div>\n  <h1>")
+	b.WriteString(html.EscapeString(s.Title))
+	b.WriteString("</h1>\n")
+	for _, para := range s.Body {
+		b.WriteString("  <p>")
+		b.WriteString(html.EscapeString(para))
+		b.WriteString("</p>\n")
 	}
+	if s.Tail != "" {
+		b.WriteString("  <pre>")
+		b.WriteString(html.EscapeString(s.Tail))
+		b.WriteString("</pre>\n")
+	}
+	if len(s.Buttons) > 0 {
+		b.WriteString("  <div class=\"actions\">\n")
+		for _, btn := range s.Buttons {
+			b.WriteString(`    <a href="`)
+			b.WriteString(html.EscapeString(btn.Href))
+			b.WriteString(`" target="_blank"`)
+			if btn.Primary {
+				b.WriteString(` class="primary"`)
+			}
+			b.WriteString(">")
+			b.WriteString(html.EscapeString(btn.Label))
+			b.WriteString("</a>\n")
+		}
+		b.WriteString("  </div>\n")
+	}
+	b.WriteString("</main>\n</body>\n</html>\n")
 	return page{HTML: b.String()}
 }

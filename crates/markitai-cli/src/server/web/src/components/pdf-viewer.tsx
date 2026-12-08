@@ -55,6 +55,17 @@ import {
 import type { SessionItem } from "../lib/session.ts";
 import { Icon } from "./icons.tsx";
 
+function ensurePdfStyles(): void {
+  if (typeof document === "undefined") return;
+  if (!document.querySelector('link[data-pdf-viewer="true"]')) {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = "/ui/pdf-viewer.css";
+    link.setAttribute("data-pdf-viewer", "true");
+    document.head.append(link);
+  }
+}
+
 /** The block linked across the two sides. */
 export interface Linked {
   id: string;
@@ -187,6 +198,9 @@ export function PdfViewer({
   /** The original's header, holding the viewer's tools. */
   header: (tools: ComponentChildren) => VNode;
 }) {
+  useEffect(() => {
+    ensurePdfStyles();
+  }, []);
   const sizes = useMemo(() => usableSizes(descriptor.pages), [descriptor]);
   const count = sizes.length;
   const root = useRef<HTMLDivElement>(null);
