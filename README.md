@@ -1,79 +1,43 @@
 # Markitai
 
-Markitai converts documents, web pages and images to Markdown. A single Rust
-core powers the `markitai` command (alias `mkai`), a local REST service with a
-browser workspace, an MCP server, and in-process Node.js, Python and Go
-bindings. The CLI executable needs no Python, Node.js or Go runtime; language
-bindings need their respective language runtime.
-
-Markitai 2.0 is the Rust rewrite of Python markitai 1.2. See the
-[changelog](CHANGELOG.md) and
-[compatibility contracts](docs/compatibility.md).
+Markitai 2.0 converts documents, web pages, and images to Markdown from one native Rust core: the `markitai` CLI (alias `mkai`), a local REST/browser workbench (`markitai serve`), a stdio MCP server (`markitai mcp`), and in-process Python, Node.js, and Go bindings. The CLI needs no Python, Node.js, or Go runtime. See [CHANGELOG.md](CHANGELOG.md) and [compatibility contracts](docs/compatibility.md).
 
 ## Install
 
-macOS and Linux:
-
 ```sh
+# macOS and Linux
 curl -fsSL https://markitai.dev/setup.sh | sh
 ```
 
-Windows (PowerShell):
-
 ```powershell
+# Windows (PowerShell)
 powershell -ExecutionPolicy ByPass -c "irm https://markitai.dev/setup.ps1 | iex"
 ```
 
-The setup scripts download the release archive for your machine from
-[GitHub Releases](https://github.com/Ynewtime/markitai/releases), check it
-against the release's `SHA256SUMS`, and install `markitai`, `mkai` and
-`markitai-mcp` for the current user, without administrator rights. Releases
-cover macOS 11+ (Apple silicon, Intel), Linux with glibc 2.28+ (x86-64,
-ARM64) and Windows (x64, ARM64). Python users can instead run
-`pip install markitai` or `uv tool install markitai` (Python 3.10+). PyPI has
-wheels for these six platforms only and no 1.x any more: elsewhere pip has
-nothing to install and leaves an installed 1.x as it is. Manual downloads,
-updates, uninstalling and going back to 1.x are in the
-[installation steps](docs/quickstart.md#1-install).
+Setup scripts download and SHA-256 verify the platform archive from [GitHub Releases](https://github.com/Ynewtime/markitai/releases) for macOS 11+ (Apple silicon, Intel), Linux glibc 2.28+ (x86-64, ARM64), and Windows (x64, ARM64), installing `markitai`, `mkai`, and `markitai-mcp` without admin rights. Python users can also install six-platform wheels via `pip install markitai` or `uv tool install markitai` (Python 3.10+).
 
-The archives include license notices and selected Markdown guides for offline
-use. OCR models, Chromium and LibreOffice are optional separate components.
-See [platform support](docs/quickstart.md#platform-support) for requirements,
-[unsigned macOS builds](docs/quickstart.md#unsigned-builds-on-macos) for Gatekeeper,
-and [bindings](docs/bindings.md#installation) for language packages.
+See [installation steps](docs/quickstart.md#1-install) (manual archives, uninstall, 1.x rollback), [platform support](docs/quickstart.md#platform-support), [unsigned macOS builds](docs/quickstart.md#unsigned-builds-on-macos), and [language bindings](docs/bindings.md#installation).
 
 ## Quick start
 
 ```sh
 markitai report.docx -o out/                  # writes out/report.docx.md
-markitai ./documents -o out/                  # whole folder, with a report
-markitai scan.png --ocr -o out/               # local OCR; models may need preparation
-markitai report.docx -o out/ --json           # structured result for automation
-markitai doctor                              # inspect optional components
-markitai --help                              # commands, options and examples
-markitai serve                               # browser workspace on 127.0.0.1:3600
+markitai ./documents -o out/                  # recursive folder + batch report
+markitai scan.png --ocr -o out/               # local OCR (prepare Paddle models with doctor --fix)
+markitai report.docx -o out/ --json           # structured JSON result envelope
+markitai doctor                               # inspect optional components
+markitai serve                                # browser workspace on 127.0.0.1:3600
+markitai --help                               # commands, options and examples
 ```
 
-For a separate trial state, set `MARKITAI_HOME` before using the CLI:
-`export MARKITAI_HOME="$PWD/.local/try-home"`. Plain document conversion does
-not need a model connection. Existing configuration still applies; use
-`--no-llm -b native` for local document processing without model enhancement.
-URL inputs still need the network, even with `--no-remote-fetch`. Local OCR uses the portable Paddle engine on every
-platform (macOS Vision with `MARKITAI_OCR_BACKEND=vision`); `doctor --fix` can prepare missing Paddle
-models before offline use. JavaScript pages need Chrome/Chromium; Office page
-images need LibreOffice. Model enhancement (`--llm`) uses configured provider
-credentials or a subscription runtime.
+Set `MARKITAI_HOME="$PWD/.local/try-home"` to isolate trial state. Local document conversion needs no model connection (use `--no-llm -b native` to bypass configured LLMs; URL inputs still access the network even with `--no-remote-fetch`). Local OCR defaults to portable Paddle (`MARKITAI_OCR_BACKEND=vision` on macOS); JavaScript pages need Chrome/Chromium; Office page images need LibreOffice; `--llm` uses configured API keys or subscription CLIs.
 
 ## Documentation
 
-- [Quick start](docs/quickstart.md): installation and the first ten tasks.
-- [CLI](docs/cli.md) and [MCP](docs/mcp.md): command and Agent contracts.
-- [Agent index](llms.txt) and [standalone Agent guide](llms-full.txt): plain
-  Markdown entry points, also included in CLI archives.
-- [Documentation index](docs/index.md): the full source-checkout documentation.
-  The offline archive contains selected guides; other topic links require this
-  repository checkout.
+- **Website (EN & 中文):** [markitai.dev](https://markitai.dev/) · [中文文档](https://markitai.dev/zh/)
+- **Offline CLI archive guides:** [Quick start](docs/quickstart.md) · [CLI](docs/cli.md) · [MCP](docs/mcp.md) · [Agent index](llms.txt) · [Standalone Agent guide](llms-full.txt)
+- **Full repository reference:** [Documentation index](docs/index.md)
 
 ## License
 
-MIT; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+MIT — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

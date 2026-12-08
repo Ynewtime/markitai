@@ -1,144 +1,37 @@
 # Compatibility and migration
 
-Markitai 2.0 is the Rust rewrite of Markitai 1.2.0. It is released as
-executables with setup scripts on GitHub Releases and as wheels on PyPI for
-six platforms (see [bindings](bindings.md#installation)).
-Output quality takes precedence over byte-for-byte equality with the Python
-implementation. A supported extension or passing build is not a promise of
-complete format fidelity. What later releases may change is in
-[versioning](versioning.md).
+Markitai 2.0 is the Rust rewrite of Python Markitai 1.2.0, distributed as standalone executables (with setup scripts) and six-platform PyPI wheels ([bindings](bindings.md#installation)). Output quality takes precedence over byte-for-byte parity with 1.x; release compatibility rules are in [versioning](versioning.md).
 
 ## Commands and configuration
 
-The entry points remain `markitai`, `mkai` and `markitai-mcp` (`markitai mcp`),
-from the executables and from the Python wheel, whose extras (`ocr`, `serve`,
-`mcp`, `claude-agent` and the rest) remain as names that add nothing (see
-[bindings](bindings.md#python)).
-Existing public option spellings and configuration keys are retained where
-implemented; unavailable requests return an explicit error. See the current
-[CLI guide](cli.md), [configuration](configuration.md), and `markitai --help`
-for actual accepted arguments and defaults. Exit codes are documented in
-[troubleshooting](troubleshooting.md#exit-status).
+Entry points remain `markitai`, `mkai`, and `markitai-mcp` (`markitai mcp`). Python wheel extras (`ocr`, `serve`, `mcp`, `claude-agent`, etc.) remain accepted no-op names. One config file is loaded per run; `MARKITAI_HOME` isolates Markitai state (not external subscription CLI login stores). Unsupported requests return explicit errors.
 
-Only one configuration file is selected; explicit CLI overrides and presets
-apply over that file. `MARKITAI_HOME` isolates Markitai state. It does not redirect
-an official subscription runtime's independent login store. Keep credentials in
-configuration or the process environment, not in task content or published logs.
+## Deliberate differences (2.0 vs 1.2)
 
-## Deliberate differences
-
-- **Local conversion:** parsers run in Rust without a Python installation.
-  Optional dynamic browsing and Office page capture still require Chromium and
-  LibreOffice respectively; portable OCR uses separately downloaded model weights.
-- **Document output:** Markdown structure and metadata aim to retain useful
-  information, while fixing reference defects. Dynamic times and host paths
-  vary. See [formats](formats.md), [output](output.md) and [reports](reports.md).
-- **Images on stdout:** referenced assets persist under the selected Markitai
-  home by default, with content-addressed `file://` links. No reference-style
-  source symlink index is created; failed persistence keeps references and warns.
-  See [images](images.md#images-on-stdout).
-- **Office capture:** complete-sheet screenshots include hidden and empty sheets
-  for supported workbooks. They are a full sheet canvas, not printed pagination.
-  Numbers remains a table reader rather than a page renderer.
-- **PDF and OCR:** text layout, hidden-text checks and OCR routing use native
-  decisions. OCR success does not certify exact code, punctuation or numbers.
-  See [PDF](pdf.md), [OCR](ocr.md) and [Office rendering](office-rendering.md).
-- **Service authentication:** the startup token is required for all API clients,
-  including loopback, unless the operator explicitly chooses `--no-auth`.
-  Python markitai let a client on the same computer call the API without it; a
-  local script now sends `Authorization: Bearer <token>` (or `?token=`), with the
-  token printed at startup or fixed through `MARKITAI_SERVE_TOKEN` (see
-  [serve](serve.md#network-and-file-boundaries)). Workbench connection IDs can reuse server
-  credentials only under the
-  [settings endpoint restrictions](service-settings.md#credentials-and-partial-updates).
-- **Cloud processing:** `serve` requires fresh request authorization for selected
-  Cloudflare work; a saved selection is not consent. Known model cost excludes
-  Cloudflare charges. CLI/core remote-fetch policy is described in [fetch](fetch.md).
-- **Remote fetch fallback:** Python markitai's built-in `fetch.remote_consent:
-  always` let `auto` send a URL the local strategies could not read to
-  defuddle.md, Jina Reader or Cloudflare. Here remote fetching stays opt-in: the
-  same default keeps `auto` local, and the default `fetch.fallback_patterns`
-  list has no effect. To keep Python's behaviour, write
-  `fetch.remote_consent: always` in your configuration (`markitai config set
-  fetch.remote_consent always`); a failure a remote reader could have repaired
-  says so. A `serve` job a user token owns never uses a remote service, as in
-  Python 1.3.0. See [fetch](fetch.md#consent).
-- **Output recovery:** the CLI verifies native ownership evidence before replacing
-  earlier batch results. A matching filename or digest alone is insufficient.
-  Current-user directory aliases can be accepted; linked document leaves are
-  refused by default. A folder batch therefore skips the symbolic links in the
-  folder that Python markitai followed, and names them in its summary and
-  `--json` (`skip_reason: "symlink"`); `output.allow_symlinks: true` follows
-  them. See [ownership](output-ownership.md).
-- **Caching:** native entries preserve their own content/model/prompt identity;
-  older reference rows can remain inspectable without being reusable as new typed
-  answers. Cache hits do not imply a fresh provider request or current model output.
-- **ChatGPT subscription:** Python markitai signed in to ChatGPT itself
-  (LiteLLM's device-code login, stored in `~/.config/litellm/chatgpt/`); this
-  build uses the official Codex CLI instead and implements no private OAuth.
-  Install Codex (`npm install -g @openai/codex`) and run `markitai auth chatgpt
-  login` once; the Python login is not reused. `chatgpt/<model>` takes any model
-  the installed Codex offers (`gpt-6-luna`, Python's default, included);
-  [ChatGPT](subscription-chatgpt.md) has the details.
-- **Bindings:** Python, Node and Go share the conversion envelope but their
-  convenience functions and error types differ. Windows Go/cgo packages are not
-  delivered. See [bindings](bindings.md) and [MCP](mcp.md).
+| Area | Markitai 2.0 behavior |
+|---|---|
+| **Runtime** | Pure Rust core (no Python needed). Optional JS rendering needs Chrome/Chromium; Office page images need LibreOffice; local OCR uses Paddle models (or macOS Vision). |
+| **Stdout images** | Persisted under `MARKITAI_HOME/assets/blobs/` with `file://` links; no source symlink index ([images](images.md#images-on-stdout)). |
+| **Office & PDF** | Complete-sheet workbook screenshots include hidden/empty sheets (not print pagination); Numbers is table-only. Native PDF layout, hidden-text sanitization, and OCR routing ([PDF](pdf.md), [OCR](ocr.md)). |
+| **`serve` auth** | Startup bearer token required for **all** API clients including loopback unless `--no-auth` is passed ([serve](serve.md)). |
+| **Remote fetch** | Opt-in: built-in `fetch.remote_consent: always` keeps `auto` local unless explicitly written in config (`markitai config set fetch.remote_consent always`); default `fetch.fallback_patterns` is inactive. User-token jobs never use remote services ([fetch](fetch.md#strategy-order-and-remote-fallback)). |
+| **Cloudflare** | `serve` requires explicit per-request consent; Cloudflare charges are excluded from LLM cost totals. |
+| **Output & symlinks** | Native ownership receipts protect concurrent batches. Directory batches skip symlinks by default (`skip_reason: "symlink"`); set `output.allow_symlinks: true` to follow ([output](output.md#atomic-publication-and-ownership)). |
+| **Caching** | Content/model/prompt-keyed native cache; legacy 1.x rows remain inspectable but are not reused as typed answers. |
+| **ChatGPT login** | Uses official Codex CLI (`npm install -g @openai/codex` + `markitai auth chatgpt login`), not LiteLLM's `~/.config/litellm/chatgpt/` device-code login ([ChatGPT](subscription-chatgpt.md)). |
+| **Bindings** | Python, Node.js, and Go share the core conversion envelope with idiomatic APIs; Windows Go/cgo packages are not delivered ([bindings](bindings.md)). |
 
 ## Coming from Python markitai 1.2
 
-Besides the differences above, scripts written for Python markitai notice these:
+Scripts written for 1.2 should check these changes:
 
-- **Page and slide markers:** Python always wrote `<!-- Page number: N -->` (PDF)
-  and `<!-- Slide number: N -->` (presentations), with no switch. They are left
-  out by default here; `--page-markers` or `"output": {"page_markers": true}`
-  keeps them, for scripts that split a document by page. The `rag` profile
-  writes its own `<!-- page: N -->` either way. See [formats](formats.md).
-- **Exit status and streams:** a usage error (unknown option, missing value)
-  exits 2, where Python exited 0 or 1. An image converted without `--ocr` or
-  `--llm` is skipped with a warning and exit 0 (Python: 1). `--llm` with no
-  usable model stops with exit 1 before converting (Python wrote the base
-  Markdown and exited 0); `--dry-run` warns about it. The `✓ Wrote out/a.md`
-  line goes to stderr, so stdout holds only document output (Python printed
-  the written path on stdout). See [troubleshooting](troubleshooting.md#exit-status).
-- **Batch-only options on other inputs:** Python ignored them; here they stop
-  the run before anything is converted, so a wrapper that always passes them
-  breaks on single files. `--resume` with a single file or URL exits 1 (only
-  directory and `.urls` batches save progress). `-g`/`--glob` and
-  `--max-depth` need a directory input and exit 2 otherwise, a `.urls` list
-  included. `--llm-batch-timeout` without `--llm-batch` exits 2, for a
-  directory too. `--llm-batch` on anything but a directory exits 2 (Python: 1),
-  and `--llm-batch-collect` with an input argument exits 2. Pass these options
-  only to the runs they apply to. See [CLI](cli.md).
-- **Asset names:** extracted pictures are named by their content
-  (`.markitai/assets/510f5d9476ab159c03ccda77.jpg`, so a picture used twice is
-  stored once) instead of numbered `<document>.0001.<ext>` names, and with
-  `image.compress` on (the default) PNG and HEIC pictures are written as `.jpg`. Presentation
-  screenshots are `<deck>.pptx.page0001.jpg`, not `slide0001`. Read the names
-  from the Markdown, `images.json` or `-f json` rather than guessing them.
-- **Slide and page images of Office files:** only an installed LibreOffice
-  draws them, on every system; Python could also drive an installed Microsoft
-  Office (PowerPoint through COM on Windows, through AppleScript on macOS with
-  `office.macos_fallback`, which is accepted here with a warning that it has no
-  effect). Without LibreOffice the text is converted and a warning says to
-  install it. See [Office rendering](office-rendering.md).
-- **Knobs that are gone:** `markitai doctor --timings` and `doctor
-  --suggest-extras` (there are no extras to install; `doctor` names what is
-  missing), `MARKITAI_PDF_WORKERS` (PDFs are read in process, without worker
-  processes), `MARKITAI_STATIC_HTTP` (one static HTTP client), inline terminal
-  images (`image.stdout_fetch_external` has no effect; pictures on stdout are
-  kept as files, see [images](images.md#images-on-stdout)) and
-  `batch.heavy_task_limit` (warned as having no effect; use `-j`/
-  `batch.concurrency`). See [configuration](configuration.md).
+- **Page & slide markers:** Omitted by default (1.2 always wrote `<!-- Page number: N -->` / `<!-- Slide number: N -->`). Pass `--page-markers` or set `output.page_markers: true` (`rag` profile always keeps `<!-- page: N -->`).
+- **Exit codes & streams:** Usage errors exit `2` (was `0`/`1`). Standalone images without `--ocr`/`--llm` skip with exit `0` (was `1`). `--llm` with no usable model fails fast with exit `1` before converting (`--dry-run` warns). `✓ Wrote ...` prints to **stderr** so stdout stays clean ([exit codes](troubleshooting.md#exit-status)).
+- **Batch-only flags:** Fail fast on incompatible inputs instead of being ignored: `--resume` on single file/URL exits `1`; `-g`/`--max-depth` on non-directory exits `2`; `--llm-batch` on non-directory, `--llm-batch-timeout` without `--llm-batch`, or `--llm-batch-collect` with an input exits `2`.
+- **Asset & screenshot names:** Extracted images are content-hashed (`.markitai/assets/<hash>.jpg`, PNG/HEIC compressed to `.jpg` when `image.compress` is on); slide screenshots use `<deck>.pptx.page0001.jpg`. Read names from Markdown, `images.json`, or `-f json`.
+- **Office screenshots:** Requires LibreOffice on all platforms (`office.macos_fallback` is a warned no-op; no COM/AppleScript Office automation).
+- **Removed knobs:** `doctor --timings`, `doctor --suggest-extras`, `MARKITAI_PDF_WORKERS`, `MARKITAI_STATIC_HTTP`, `image.stdout_fetch_external` (warned no-op), `batch.heavy_task_limit` (warned no-op; use `-j`).
 
 ## Limits and validation
 
-Unsupported formats or options fail explicitly; a nonempty result is not proof
-that every element was recovered. Warnings identify omitted or normalized content.
-Use retained source documents and screenshots to check important output, especially
-scans, formulas, legacy Office files and complex PDF layouts.
-
-Real provider login, subscription inference and billing require their own account
-and entitlement checks; fixture success does not establish them. Tests and recorded
-measurements apply only to their named source, package, platform and corpus.
-An older reference audit or a guide's example command does not establish
-verification of a different version or platform.
+Unsupported options fail explicitly; non-empty output does not guarantee every element was recovered (inspect warnings and screenshots for scans, formulas, and complex layouts). Fixture tests do not certify live provider credentials, entitlements, or performance on other corpora.

@@ -25,6 +25,6 @@ is not ownership proof. Missing historical usage is unknown, not a newly measure
 zero. Reports, state and archives may retain paths, URLs and content; they are not
 encrypted merely because filenames contain hashes.
 
-Current contracts and platform/crash boundaries are maintained in [Reports](../reports.md),
-[Recovery](../state-storage.md), [History](../history.md) and
-[Output ownership](../output-ownership.md).
+Current contracts and platform/crash boundaries are maintained in [Reports](../state-storage.md#run-reports),
+[Recovery](../state-storage.md), [History](../state-storage.md#history-archives) and
+[Output ownership](../output.md#atomic-publication-and-ownership).

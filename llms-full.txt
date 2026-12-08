@@ -1,128 +1,55 @@
 # Markitai: Agent guide
 
-> Plain Markdown for AI assistants, included in CLI archives for offline use.
+> Plain Markdown reference for AI assistants, bundled in CLI archives for offline use.
 
-Markitai converts local documents, images and HTTP(S) pages to Markdown and
-assets. The CLI needs no Python, Node.js or Go runtime. Recognized formats have
-fidelity limits; see [Quick start](docs/quickstart.md) for formats and backends.
+Markitai converts local documents, images, and HTTP(S) pages to Markdown/JSON and assets with no Python, Node.js, or Go runtime. Format fidelity limits are in [Quick start](docs/quickstart.md).
 
-## Inputs and state
+## Inputs, state and CLI machine output
 
-Use the caller's authorized inputs, an absolute executable path and a specific
-output directory. Set `MARKITAI_HOME` to isolate state instead of the default
-`~/.markitai`. Configuration also comes from the working directory and
-environment; control those when isolation matters.
-
-For local document text without OCR, model enhancement or third-party services:
+Always pass absolute executable/output paths and set `MARKITAI_HOME` to isolate state from `~/.markitai`. For purely local text extraction without OCR, LLMs, or third-party fetch services:
 
 ```sh
-markitai /absolute/path/report.docx -o /absolute/path/output -b native --no-llm --no-ocr --no-remote-fetch --json
+markitai /abs/report.docx -o /abs/out -b native --no-llm --no-ocr --no-remote-fetch --json
 ```
 
-Windows uses `markitai.exe` and Windows absolute paths. Archives also provide
-`mkai` and `markitai-mcp` (`.exe` on Windows). An Agent may not inherit an
-interactive shell's PATH; configure the executable's full path.
+*(Windows: `markitai.exe`, `mkai.exe`, `markitai-mcp.exe`.)*
 
-## CLI machine output
+| Contract | Rule |
+|---|---|
+| `--json` | Requires `-o`; writes `{version, ok, error, batch, items, totals}` to stdout (diagnostics on stderr). Inspect `ok`/`error` and each item's `status`, `skip_reason`, `output`, `warnings`. Standalone images without OCR/LLM skip as `image_only`. |
+| `-f json` | Outputs versioned `schema_version: "1.0"` document JSON (with `-o`: `<name>.json` + `markitai.index.json`; all keys always present, `null` when inapplicable; [JSON output](docs/json-output.md)). |
+| Exit codes | `0` ok/skip · `1` single/runtime error · `2` usage error (stderr only, no JSON) or pending provider batch · `10` batch has failed items · `130`/`143` interrupt/term. |
+| Key flags | Default conflict policy is `rename` (`.v2`). `--pure` omits frontmatter (does **not** disable `--llm`; use `--no-llm`). `--page-markers` keeps PDF/slide comments (default off). `--resume` supports directory/`.urls` batches on all OSes (not single inputs). Reports write to `output/.markitai/reports/`. |
 
-`--json` requires `-o` and writes a result envelope to stdout; diagnostics go
-to stderr. Without either option, stdout is Markdown and asset links can be
-persistent absolute `file://` URIs under Markitai state.
+Full CLI options: [CLI](docs/cli.md).
 
-Read top-level `ok` / `error` and each item's `status`, `skip_reason`, output
-paths and warnings. Empty stdout does not establish success. A standalone
-image without OCR or LLM extraction is skipped as `image_only`.
+## MCP (`markitai mcp` / `markitai-mcp`)
 
-Exit codes are 0 for success or supported skips, 1 for a single failure,
-2 for invalid arguments or a still-pending provider batch, and 10 for batch
-item failures. Argument errors can precede JSON creation: inspect stderr too.
-Reports under `output/.markitai/reports/` supplement the envelope.
+Stdio only (protocol frames on stdout, diagnostics on stderr; no HTTP MCP endpoint):
 
-Choose a conflict policy for retries; the default is `rename`. `--pure`
-suppresses generated frontmatter; it does not disable configured model calls.
-Use `--no-llm` to disable model processing. Directory and `.urls` batches support
-`--resume` on macOS, Linux and Windows; single inputs do not.
-Final Markdown omits PDF page and slide-number comments by default; `--page-markers`
-keeps them, and the equivalent configuration is `output.page_markers=true`.
-`-f json` prints each document as JSON with stable fields instead of Markdown (with
-`-o`, `<name>.json` beside each Markdown file plus `markitai.index.json` for a batch):
-`schema_version`, `source` (path or URL, type, size, sha256), `title`, `properties`,
-`markdown.base`/`markdown.llm`, `text`, `pages`, `images`, `tables`, `notices` (stable
-`code`, `level`, `message`, `items`), `usage`, `timings`, `outputs`. Every key is always
-present (null when not applicable) and 1.x versions only add keys; see
-[JSON output](docs/json-output.md).
-See [CLI](docs/cli.md) for options and the complete envelope.
+| Tool | Inputs & Notes |
+|---|---|
+| `convert_document` | Absolute local `path` (`~` expanded); modern `.numbers` dirs count as one doc; ordinary dirs rejected |
+| `convert_url` | HTTP(S) URL; uses core fetch policy (`auto` never falls back remotely in MCP) |
+| `batch_convert` | Nonempty list of abs paths/URLs (+ optional `concurrency`, default `10`); returns `{job_id}` |
+| `job_status` | Poll in same server process until `completed`/`cancelled`; inspect per-item errors |
 
-## MCP
+- Single-input tools accept `output_dir`, `llm`, `ocr`, `screenshot`, `alt`, `desc`, `profile` (omitted/`null` inherits config; pass `false` to disable). Omitted/`null`/`""` `output_dir` creates a retained temp dir (`markitai-mcp-*`) the caller must clean up.
+- Responses return `structuredContent` + JSON text block (`truncated: true` → read `markdown_file`). Expected failures carry `isError: true`. Details: [MCP](docs/mcp.md).
 
-Start `markitai mcp` or `markitai-mcp` over stdio (`.exe` on Windows), using an
-absolute executable path and isolated state when needed. Protocol messages
-use stdout, diagnostics use stderr; there is no HTTP MCP endpoint.
+## Offline prerequisites and optional components
 
-- `convert_document`: an absolute local `path` (`~` is expanded). Ordinary directories are not documents; modern `.numbers` packages are.
-- `convert_url`: an HTTP(S) URL; may use the network or browser.
-- `batch_convert`: a nonempty list of paths and/or URLs; returns a job ID.
-- `job_status`: poll in the same server process until `completed` or `cancelled`, then inspect individual failures. A completed job can contain failed items.
+- **Local OCR:** Portable Paddle on all platforms (`MARKITAI_OCR_BACKEND=vision` on macOS). Check with `markitai doctor --json`; pre-download Paddle models with `markitai doctor --fix` before going offline (never bypass unsafe-path errors).
+- **Rendering & codecs:** PDF rendering uses CoreGraphics (macOS) or built-in `hayro` (Windows/Linux); HEIF/HEIC and AVIF decode natively everywhere.
+- **External optional tools:** JS pages/web screenshots need Chrome/Chromium; Office page screenshots/VLM OCR need LibreOffice (`--ocr` alone does not OCR Office pages; spreadsheet screenshots export all sheets incl. hidden/empty as single-page canvases and fail pixel caps rather than cropping; Numbers is text-only).
+- **Network boundaries:** `--no-remote-fetch` blocks third-party fetch services (not direct URLs, browsers, or LLMs); `--no-llm` disables model calls. Self-contained static Go packages target macOS arm64 and Linux x86-64 glibc only.
 
-Single-input tools accept `output_dir`, `llm`, `ocr`, `screenshot`, `alt`,
-`desc` and `profile`. Omitted/null feature flags follow configuration; use
-explicit false to disable them. `output_dir` must be absolute; omitted, null
-or empty creates a retained temporary directory. Keep it while using assets
-and delete it when finished, including after server shutdown.
+## HTTP service (`markitai serve`)
 
-Results include `structuredContent` and a JSON text block. When `truncated`
-is true, read `markdown_file` for the complete output. Expected conversion
-errors carry `isError: true`; do not parse progress text as tool results.
-[MCP](docs/mcp.md) documents schemas and host configuration.
+Listens on loopback by default; browser URL carries `#token=` in the fragment (keep out of shared logs). Authenticated API requests require `Authorization: Bearer` (or `?token=`) even locally; downloads use single-use `?ticket=` URLs.
 
-## Offline and optional components
-
-Local text conversion needs no provider access. Local OCR uses the portable
-Paddle engine on every platform; on macOS `MARKITAI_OCR_BACKEND=vision` picks the
-Vision framework instead, which also reads when the Paddle models cannot be
-downloaded. Windows/Linux use built-in hayro PDF rendering. Paddle models
-are separate downloads. `markitai doctor --json` checks readiness;
-`doctor --fix` can download missing models and repair safely managed corrupt
-models. Prepare them before going offline; never bypass an unsafe-path error.
-
-HEIF/HEIC and AVIF decode on every platform (macOS ImageIO; on Windows/Linux
-built-in decoders: heifer for HEVC, rav1d for AV1).
-JavaScript pages and browser screenshots need Chrome/Chromium. Office page
-images (and vision OCR with an LLM) need LibreOffice; native text readers do
-not, and `--ocr` alone adds no OCR of Office pages.
-Spreadsheet screenshots include hidden and empty sheets, one page per sheet,
-ignoring print areas and manual pagination. Oversized sheets fail the pixel
-budget rather than being cropped. Numbers text extraction is supported;
-Numbers screenshots are not.
-
-Model enhancement can send content to configured providers or subscription
-runtimes. `--no-llm` disables that step. `--no-remote-fetch` blocks third-party
-fetch services, not direct HTTP(S) downloads or browser requests. Offline work
-must also avoid URLs, remote resources and unprepared components.
-
-Bindings need their language runtimes. Windows Go/cgo packages are outside
-the supported delivery scope; self-contained Go packages target macOS arm64
-and Linux x86-64 (glibc).
-
-## Workbench and HTTP callers
-
-`markitai serve` listens on loopback by default. Its printed browser URL holds
-the access token in a fragment. With authentication enabled, API callers need
-the token even locally; one-use tickets can authorize designated downloads.
-Keep token-bearing URLs out of shared logs. CLI and MCP do not need this service.
-
-Cloudflare needs server configuration and explicit user consent for every
-create, retry or enhancement request. Select its strategy or backend and set
-`remote_processing: "cloudflare"` in that request's options. `Item.options`
-and history are saved choices, not consent. Server hard-off and `never`
-policy still apply; credentials and endpoints stay on the server.
-
-Readiness checks local configuration, not cloud permissions or quota. A request
-marker does not prove cloud execution. External charges are excluded from the
-LLM subtotal; inspect cost warnings before interpreting zero as free.
+Cloudflare routes require server config **and** explicit `remote_processing: "cloudflare"` in every create, retry, or enhance request (`Item.options` and history are never consent). External Cloudflare charges are excluded from LLM cost subtotals; check cost warnings before reading `$0` as free.
 
 ## Further documentation
 
-[README](README.md), [quick start](docs/quickstart.md), [CLI](docs/cli.md) and
-[MCP](docs/mcp.md) are included offline. The [index](docs/index.md) links other
-guides, including the full HTTP contract, which require the repository checkout.
+Offline in archives: [README](README.md), [Quick start](docs/quickstart.md), [CLI](docs/cli.md), [MCP](docs/mcp.md). Full repository topics: [index](docs/index.md).

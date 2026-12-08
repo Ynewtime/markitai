@@ -25,5 +25,5 @@ The database itself is plaintext and can contain credential-bearing URLs; hashed
 keys provide no confidentiality or separation between callers' authority.
 
 Current admission rules, controls and HTTP limitations are maintained in
-[URL fetching](../fetch.md#stored-results-and-identity); management commands are
-in [Cache](../cache.md#inspection).
+[URL fetching](../fetch.md#extracted-page-cache); management commands are
+in [Cache](../cache.md#storage-coalescing-and-cli-inspection).
