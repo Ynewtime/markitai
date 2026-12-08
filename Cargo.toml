@@ -33,14 +33,19 @@ debug = "line-tables-only"
 debug = false
 opt-level = 1
 
-# Workspace crates and the conversion hot path are optimized for speed; every
-# other dependency (server, network/TLS, CLI parsing, fonts/SVG, ...) for size.
+# Workspace crates optimize for size (`"s"` for markitai-core to keep small-fn
+# inlining/vectorization; `"z"` for markitai-cli); the conversion hot path
+# stays at `opt-level = 3`, and every other dependency uses `"z"`.
 [profile.release]
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
 
 [profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.markitai-cli]
 opt-level = "z"
 
 [profile.release.package.pdf-inspector]

@@ -963,3 +963,23 @@ failed by name as the 1.25.1 copy (1,727 passed).
 crate is a workspace of its own wherever the checkout sits. Without it Cargo
 looks past the root that excludes this crate, and a checkout inside another
 Cargo workspace (a worktree under `.claude/worktrees`) fails.
+
+## Binary size compaction (Wave 3A)
+
+- `build.rs`, `Cargo.toml`, `src/tounicode.rs`: replaced `include_dir!` over
+  `external/bcmaps/` (~1.14 MiB uncompressed) with a build-time solid Brotli
+  archive (`OUT_DIR/bcmaps.br`, `quality = 10`, `lgwin = 22` in release,
+  ~378 KiB; `quality = 6` in debug) and zero-relocation byte-sorted index
+  (`OUT_DIR/bcmaps_index.rs`), decompressed lazily once via `OnceLock` using
+  `brotli-decompressor 6` (already linked by `lopdf`/`reqwest`). Removed
+  `include_dir` and `include_dir_macros`.
+- `src/glyph_names.rs`, `src/glyph_names/lookup.rs`,
+  `src/glyph_names/delta_names.rs`: replaced the second ~70 KiB Adobe Glyph
+  List table with a 451-entry delta table (`~5.5 KiB`, overrides + extras +
+  `0xFFFF` tombstones) falling back to `lopdf::glyph_code_from_name`.
+  `sorted_names.rs` stays under `#[cfg(test)]` so `scripts/sorted_glyph_names.py
+  --check` remains green; all 248,737 probes in `glyph_names::lookup::tests`
+  pass identically.
+
+  Run in the isolated copy (`--lib`), before and after both give 1,745 passed
+  and the exact same 21 failed by name.

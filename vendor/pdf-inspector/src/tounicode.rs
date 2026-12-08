@@ -12,15 +12,49 @@ use std::sync::Arc;
 
 use crate::glyph_names::glyph_name_to_string;
 
-/// pdf.js built-in CMaps, compiled into the binary.
+/// pdf.js built-in CMaps, Brotli-compressed into a single solid blob at build
+/// time and decompressed once on first predefined-CMap lookup.
 ///
 /// `cargo install` bakes `CARGO_MANIFEST_DIR` in as the registry (or a
 /// temporary) checkout and does not keep that directory around as a
 /// resource root. Reading the maps from disk at that path fails once the
 /// checkout is gone, so the files are embedded and the directory is only
 /// consulted when `PDF_INSPECTOR_BCMAPS_DIR` points at a replacement.
-static BUILTIN_CMAPS: include_dir::Dir<'_> =
-    include_dir::include_dir!("$CARGO_MANIFEST_DIR/external/bcmaps");
+mod builtin_cmaps {
+    use std::io::Read;
+    use std::sync::OnceLock;
+
+    include!(concat!(env!("OUT_DIR"), "/bcmaps_index.rs"));
+
+    static COMPRESSED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bcmaps.br"));
+    static RAW: OnceLock<Box<[u8]>> = OnceLock::new();
+
+    fn raw() -> &'static [u8] {
+        RAW.get_or_init(|| {
+            let mut out = Vec::with_capacity(RAW_LEN);
+            let mut decoder = brotli_decompressor::Decompressor::new(COMPRESSED, 4096);
+            decoder
+                .read_to_end(&mut out)
+                .expect("embedded built-in CMaps must decompress");
+            debug_assert_eq!(out.len(), RAW_LEN);
+            out.into_boxed_slice()
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn count() -> usize {
+        ENTRIES.len()
+    }
+
+    pub(super) fn get_file(name: &str) -> Option<&'static [u8]> {
+        let needle = name.as_bytes();
+        let idx = ENTRIES
+            .binary_search_by(|&(ns, ne, _, _)| NAMES[ns as usize..ne as usize].cmp(needle))
+            .ok()?;
+        let (_, _, ds, de) = ENTRIES[idx];
+        Some(&raw()[ds as usize..de as usize])
+    }
+}
 
 /// A parsed ToUnicode CMap mapping CIDs to Unicode strings
 #[derive(Debug, Default, Clone)]
@@ -3408,9 +3442,7 @@ fn read_builtin_cmap_file(name: &str) -> Option<Cow<'static, [u8]>> {
     if let Some(bytes) = read_bcmap_override(name) {
         return Some(Cow::Owned(bytes));
     }
-    BUILTIN_CMAPS
-        .get_file(name)
-        .map(|file| Cow::Borrowed(file.contents()))
+    builtin_cmaps::get_file(name).map(Cow::Borrowed)
 }
 
 /// The reading of a Type0 font whose encoding is a CMap other than
@@ -4482,7 +4514,7 @@ mod tests {
     fn builtin_cmaps_are_embedded_in_the_binary() {
         // cargo install must not need external/bcmaps on disk. The bytes
         // compiled in are the files shipped with the crate.
-        assert!(BUILTIN_CMAPS.files().count() >= 100);
+        assert!(builtin_cmaps::count() >= 100);
         for name in [
             "Adobe-Japan1-UCS2.bcmap",
             "Adobe-GB1-UCS2.bcmap",
@@ -4494,10 +4526,8 @@ mod tests {
             // prefers PDF_INSPECTOR_BCMAPS_DIR, so a set override would
             // compare that directory to the source tree and never check
             // the bytes in the binary.
-            let embedded = BUILTIN_CMAPS
-                .get_file(name)
-                .unwrap_or_else(|| panic!("{name} was not embedded"))
-                .contents();
+            let embedded = builtin_cmaps::get_file(name)
+                .unwrap_or_else(|| panic!("{name} was not embedded"));
             let disk = std::fs::read(format!(
                 "{}/external/bcmaps/{name}",
                 env!("CARGO_MANIFEST_DIR")
@@ -4505,7 +4535,7 @@ mod tests {
             .unwrap_or_else(|err| panic!("reading {name}: {err}"));
             assert_eq!(embedded, disk.as_slice(), "{name}");
         }
-        assert!(BUILTIN_CMAPS.get_file("does-not-exist.bcmap").is_none());
+        assert!(builtin_cmaps::get_file("does-not-exist.bcmap").is_none());
     }
 
     #[test]

@@ -203,3 +203,17 @@ empty `assets/example.pdf`: 333 and 339 passed (the six added tests), the same
 crate is a workspace of its own wherever the checkout sits. Without it Cargo
 looks past the root that excludes this crate, and a checkout inside another
 Cargo workspace (a worktree under `.claude/worktrees`) fails.
+
+## Binary size & dependency deduplication (Wave 3A)
+
+- `Cargo.toml`: aligned `brotli-decompressor` to `"6"` (unifying with `reqwest`),
+  `flate2` to `default-features = false, features = ["zlib-rs"]` (unifying with
+  `markitai-core`/`markitai-cli` and dropping `miniz_oxide` fallback), and
+  `weezl` to `"0.1"` (unifying with `gif`/`tiff`).
+- `src/encodings/glyphnames/lookup.rs`: replaced flat `NAME_BYTES` +
+  `NAME_BOUNDS` with compile-time 16-entry block front-coding (`~47 KiB` vs
+  `~70 KiB`, zero relocations, zero heap); all 251,701 probes in `lookup::tests`
+  pass.
+- `src/lib.rs`: exposed `pub fn glyph_code_from_name(name: &[u8]) -> Option<u16>`
+  so `pdf-inspector` reuses lopdf's packed Adobe Glyph List without duplicating
+  the ~70 KiB table.

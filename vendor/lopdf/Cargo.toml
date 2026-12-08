@@ -366,7 +366,9 @@ version = "0.9"
 version = "2.13"
 
 [dependencies.brotli-decompressor]
-version = "5.0"
+version = "6"
+default-features = false
+features = ["std"]
 
 [dependencies.cbc]
 version = "0.2"
@@ -385,6 +387,8 @@ version = "0.8"
 
 [dependencies.flate2]
 version = "1.1"
+default-features = false
+features = ["zlib-rs"]
 
 [dependencies.getrandom]
 version = "0.4"
@@ -457,7 +461,7 @@ features = [
 optional = true
 
 [dependencies.weezl]
-version = "0.2"
+version = "0.1"
 
 [dev-dependencies.clap]
 version = "4.6"
@@ -468,6 +472,8 @@ version = "0.11"
 
 [dev-dependencies.flate2]
 version = "1.1"
+default-features = false
+features = ["zlib-rs"]
 
 [dev-dependencies.serde_json]
 version = "1.0"

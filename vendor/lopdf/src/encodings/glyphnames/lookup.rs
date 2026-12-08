@@ -1,31 +1,40 @@
-//! markitai: glyph name lookup by binary search.
+//! markitai: glyph name lookup by block-front-coded binary search.
 //!
 //! `sorted_names.rs`, generated from the `glyphs!` list by
 //! `scripts/sorted_glyph_names.py`, holds every name with its code in byte
 //! order. At compile time the list is checked to be strictly ascending and
-//! packed into one byte string with 16-bit bounds and a parallel code array,
-//! so the table holds no pointers for a position-independent executable to
-//! relocate at load.
+//! packed into 16-entry front-coded blocks with 16-bit block offsets and a
+//! parallel code array, so the table holds no pointers to relocate at load and
+//! shared prefixes are not repeated.
 
 use core::cmp::Ordering;
 
 use super::sorted_names::SORTED_GLYPH_NAMES as NAMES;
 
 const COUNT: usize = NAMES.len();
+const BLOCK: usize = 16;
+const BLOCKS: usize = COUNT.div_ceil(BLOCK);
+const ESCAPE: u8 = 0xFF;
 
-/// The length of all names together.
-const NAME_BYTES_LEN: usize = {
-    let mut total = 0;
+const fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let mut i = 0;
-    while i < COUNT {
-        total += NAMES[i].0.len();
+    while i < a.len() && i < b.len() && a[i] == b[i] {
         i += 1;
     }
-    total
-};
+    i
+}
 
-// `NAME_BOUNDS` holds 16-bit offsets.
-const _: () = assert!(NAME_BYTES_LEN <= u16::MAX as usize);
+/// Whether `a` sorts strictly before `b`, comparing bytes.
+const fn precedes(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
 
 // Binary search needs strictly ascending names, which also rules out a name
 // listed twice.
@@ -40,34 +49,83 @@ const _: () = {
     }
 };
 
-/// Every name, concatenated in table order.
-static NAME_BYTES: [u8; NAME_BYTES_LEN] = {
-    let mut bytes = [0; NAME_BYTES_LEN];
-    let mut at = 0;
+const MAX_NAME_LEN: usize = {
+    let mut max = 0;
+    let mut i = 0;
+    while i < COUNT {
+        let len = NAMES[i].0.len();
+        assert!(len > 0 && len <= u8::MAX as usize, "invalid glyph name length");
+        if len > max {
+            max = len;
+        }
+        i += 1;
+    }
+    max
+};
+
+const fn entry_header_len(prefix: usize, suffix_len: usize) -> usize {
+    if prefix < 15 && suffix_len < 15 { 1 } else { 3 }
+}
+
+const STREAM_LEN: usize = {
+    let mut total = 0;
     let mut i = 0;
     while i < COUNT {
         let name = NAMES[i].0.as_bytes();
-        let mut j = 0;
+        let prefix = if i % BLOCK == 0 {
+            0
+        } else {
+            common_prefix_len(NAMES[i - 1].0.as_bytes(), name)
+        };
+        let suffix_len = name.len() - prefix;
+        total += entry_header_len(prefix, suffix_len) + suffix_len;
+        i += 1;
+    }
+    total
+};
+
+// `BLOCK_OFFSETS` holds 16-bit offsets into `STREAM`.
+const _: () = assert!(STREAM_LEN <= u16::MAX as usize);
+
+const PACKED: ([u8; STREAM_LEN], [u16; BLOCKS]) = {
+    let mut stream = [0u8; STREAM_LEN];
+    let mut offsets = [0u16; BLOCKS];
+    let mut at = 0;
+    let mut i = 0;
+    while i < COUNT {
+        if i % BLOCK == 0 {
+            offsets[i / BLOCK] = at as u16;
+        }
+        let name = NAMES[i].0.as_bytes();
+        let prefix = if i % BLOCK == 0 {
+            0
+        } else {
+            common_prefix_len(NAMES[i - 1].0.as_bytes(), name)
+        };
+        let suffix_len = name.len() - prefix;
+        if prefix < 15 && suffix_len < 15 {
+            stream[at] = ((prefix as u8) << 4) | (suffix_len as u8);
+            at += 1;
+        } else {
+            stream[at] = ESCAPE;
+            stream[at + 1] = prefix as u8;
+            stream[at + 2] = suffix_len as u8;
+            at += 3;
+        }
+        let mut j = prefix;
         while j < name.len() {
-            bytes[at] = name[j];
+            stream[at] = name[j];
             at += 1;
             j += 1;
         }
         i += 1;
     }
-    bytes
+    assert!(at == STREAM_LEN);
+    (stream, offsets)
 };
 
-/// Name `i` is `NAME_BYTES[NAME_BOUNDS[i]..NAME_BOUNDS[i + 1]]`.
-static NAME_BOUNDS: [u16; COUNT + 1] = {
-    let mut bounds = [0; COUNT + 1];
-    let mut i = 0;
-    while i < COUNT {
-        bounds[i + 1] = bounds[i] + NAMES[i].0.len() as u16;
-        i += 1;
-    }
-    bounds
-};
+static STREAM: [u8; STREAM_LEN] = PACKED.0;
+static BLOCK_OFFSETS: [u16; BLOCKS] = PACKED.1;
 
 /// The code of name `i`.
 static CODES: [u16; COUNT] = {
@@ -80,29 +138,62 @@ static CODES: [u16; COUNT] = {
     codes
 };
 
-/// Whether `a` sorts strictly before `b`, comparing bytes.
-const fn precedes(a: &[u8], b: &[u8]) -> bool {
-    let mut i = 0;
-    while i < a.len() && i < b.len() {
-        if a[i] != b[i] {
-            return a[i] < b[i];
-        }
-        i += 1;
-    }
-    a.len() < b.len()
+#[inline]
+fn decode_entry(pos: &mut usize) -> (usize, &'static [u8]) {
+    let tag = STREAM[*pos];
+    *pos += 1;
+    let (prefix, suffix_len) = if tag == ESCAPE {
+        let p = STREAM[*pos] as usize;
+        let s = STREAM[*pos + 1] as usize;
+        *pos += 2;
+        (p, s)
+    } else {
+        ((tag >> 4) as usize, (tag & 0x0F) as usize)
+    };
+    let suffix = &STREAM[*pos..*pos + suffix_len];
+    *pos += suffix_len;
+    (prefix, suffix)
+}
+
+#[inline]
+fn block_head(block: usize) -> &'static [u8] {
+    let mut pos = BLOCK_OFFSETS[block] as usize;
+    let (prefix, suffix) = decode_entry(&mut pos);
+    debug_assert_eq!(prefix, 0);
+    suffix
 }
 
 /// The code of the glyph named `name`, if the list has that name.
 pub(super) fn code_of(name: &[u8]) -> Option<u16> {
+    if name.is_empty() || name.len() > MAX_NAME_LEN {
+        return None;
+    }
     let mut low = 0;
-    let mut high = COUNT;
+    let mut high = BLOCKS;
     while low < high {
         let mid = low + (high - low) / 2;
-        let candidate = &NAME_BYTES[NAME_BOUNDS[mid] as usize..NAME_BOUNDS[mid + 1] as usize];
-        match candidate.cmp(name) {
+        match block_head(mid).cmp(name) {
+            Ordering::Equal => return Some(CODES[mid * BLOCK]),
             Ordering::Less => low = mid + 1,
             Ordering::Greater => high = mid,
-            Ordering::Equal => return Some(CODES[mid]),
+        }
+    }
+    if low == 0 {
+        return None;
+    }
+    let block = low - 1;
+    let start = block * BLOCK;
+    let end = (start + BLOCK).min(COUNT);
+    let mut pos = BLOCK_OFFSETS[block] as usize;
+    let mut buf = [0u8; MAX_NAME_LEN];
+    for &code in &CODES[start..end] {
+        let (prefix, suffix) = decode_entry(&mut pos);
+        let len = prefix + suffix.len();
+        buf[prefix..len].copy_from_slice(suffix);
+        match buf[..len].cmp(name) {
+            Ordering::Equal => return Some(code),
+            Ordering::Greater => return None,
+            Ordering::Less => {}
         }
     }
     None

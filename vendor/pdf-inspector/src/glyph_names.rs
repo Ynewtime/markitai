@@ -14,7 +14,9 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::LazyLock;
 
+mod delta_names;
 mod lookup;
+#[cfg(test)]
 mod sorted_names;
 
 #[cfg(test)] // markitai: the table's source; see above.

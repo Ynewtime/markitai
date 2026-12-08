@@ -50,6 +50,11 @@ pub use encryption::{EncryptionState, EncryptionVersion, Permissions};
 pub use error::{DecompressError, Error, ParseError, Result};
 pub use incremental_document::IncrementalDocument;
 pub use budget::{DecompressBudget, current_decompress_budget, with_current_decompress_budget, with_decompress_budget};
+/// markitai: shared Adobe Glyph List lookup so downstream PDF crates reuse
+/// lopdf's packed table instead of embedding a second 70 KiB copy.
+pub fn glyph_code_from_name(name: &[u8]) -> Option<u16> {
+    encodings::Glyph::from_name(name).map(|glyph| glyph.utf16_code_unit())
+}
 pub use load_options::{FilterFunc, LoadOptions};
 pub use object_stream::{ObjectStream, ObjectStreamBuilder, ObjectStreamConfig};
 pub use outlines::Outline;

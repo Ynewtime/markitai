@@ -15,8 +15,9 @@ rust-version = "1.88"
 name = "pdf-inspector"
 version = "1.25.2"
 authors = ["Firecrawl Team"]
-build = false
+build = "build.rs"
 include = [
+    "/build.rs",
     "/src/**",
     "/external/bcmaps/**",
     "/docs/rust-api.md",
@@ -87,8 +88,15 @@ path = "src/bin/detect_pdf.rs"
 name = "dump_ops"
 path = "src/bin/dump_ops.rs"
 
-[dependencies.include_dir]
-version = "0.7"
+[dependencies.brotli-decompressor]
+version = "6"
+default-features = false
+features = ["std"]
+
+[build-dependencies.brotli]
+version = "9"
+default-features = false
+features = ["std"]
 
 [dependencies.log]
 version = "0.4"
