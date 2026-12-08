@@ -969,8 +969,9 @@ def _ar_header(name, size):
     return f"{name:<16}{1790000000:<12}{0:<6}{0:<6}{'100644':<8}{size:<10}`\n".encode("ascii")
 
 
-def _walk_tree_entries(base_dir, prefix=""):
+def _walk_tree_entries(base_dir, prefix="", executables: set[str] | None = None):
     """Yield sorted (tar_name, mode, bytes_or_None) for every directory and file under base_dir."""
+    exec_paths = executables or set()
     entries = []
     for path in sorted(base_dir.rglob("*")):
         rel = path.relative_to(base_dir).as_posix()
@@ -978,7 +979,8 @@ def _walk_tree_entries(base_dir, prefix=""):
         if path.is_dir():
             entries.append((tname, 0o755, None))
         elif path.is_file():
-            mode = 0o755 if os.access(path, os.X_OK) else 0o644
+            is_exec = (rel in exec_paths) or (os.name != "nt" and bool(path.stat().st_mode & 0o111))
+            mode = 0o755 if is_exec else 0o644
             entries.append((tname, mode, path.read_bytes()))
     return entries
 
@@ -1110,7 +1112,7 @@ def build_linux_native(platform, version, e2e, root, out):
         icons[f"{size}x{size}"] = icon_out.read_bytes()
 
     # Build .tar.gz archive (GNU tar format)
-    app_entries = _walk_tree_entries(out)
+    app_entries = _walk_tree_entries(out, executables={SLUG, f"bin/{program_name(platform)}"})
     archive_name_str = f"{SLUG}-{version}-linux-{goarch}.tar.gz"
     tar_entries = [(name, mode, body) for name, mode, body in app_entries
                    if name not in {f"{SLUG}-256x256.png", f"{SLUG}-512x512.png"}]

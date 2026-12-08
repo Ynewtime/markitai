@@ -13,6 +13,7 @@ import shutil
 import stat
 import tarfile
 import tempfile
+import types
 import unittest
 import zipfile
 
@@ -738,6 +739,56 @@ class LinuxPackageTests(unittest.TestCase):
         # The archive install.sh and makepkg read is the same kind of tar.
         self.assertLessEqual(set(tar_flags(archive)), {"0", "2", "5", "L", "K"})
         self.assertIn("L", tar_flags(archive))
+
+    def test_walk_tree_entries_respects_explicit_executables_on_windows(self):
+        tree = self.directory / "walk_tree"
+        (tree / "bin").mkdir(parents=True)
+        (tree / "licenses").mkdir(parents=True)
+        app_bin = tree / "markitai-web"
+        cli_bin = tree / "bin/markitai"
+        regular = tree / "licenses/LICENSE"
+        script = tree / "extra-exec"
+        app_bin.write_bytes(b"\x7fELF")
+        cli_bin.write_bytes(b"#!/bin/sh\n")
+        regular.write_bytes(b"MIT")
+        script.write_bytes(b"#!/bin/sh\n")
+        if os.name != "nt":
+            app_bin.chmod(0o644)
+            cli_bin.chmod(0o644)
+            regular.chmod(0o644)
+            script.chmod(0o755)
+
+        # Simulated Windows: only explicit executables get 0o755; regular files get 0o644.
+        with mock.patch.object(desktop_web_build, "os", types.SimpleNamespace(name="nt")):
+            entries = {
+                name: (mode, body)
+                for name, mode, body in desktop_web_build._walk_tree_entries(
+                    tree, executables={"markitai-web", "bin/markitai"}
+                )
+            }
+            default_entries = {
+                name: mode
+                for name, mode, _ in desktop_web_build._walk_tree_entries(tree)
+            }
+        self.assertEqual(entries["bin"], (0o755, None))
+        self.assertEqual(entries["markitai-web"], (0o755, b"\x7fELF"))
+        self.assertEqual(entries["bin/markitai"], (0o755, b"#!/bin/sh\n"))
+        self.assertEqual(entries["licenses/LICENSE"], (0o644, b"MIT"))
+        self.assertEqual(entries["extra-exec"], (0o644, b"#!/bin/sh\n"))
+        self.assertEqual(default_entries["markitai-web"], 0o644)
+        self.assertEqual(default_entries["licenses/LICENSE"], 0o644)
+
+        # On POSIX, real execute bits are preserved alongside explicit executables.
+        if os.name != "nt":
+            posix_entries = {
+                name: mode
+                for name, mode, _ in desktop_web_build._walk_tree_entries(
+                    tree, executables={"markitai-web"}
+                )
+            }
+            self.assertEqual(posix_entries["markitai-web"], 0o755)
+            self.assertEqual(posix_entries["extra-exec"], 0o755)
+            self.assertEqual(posix_entries["licenses/LICENSE"], 0o644)
 
     def test_the_e2e_build_keeps_the_app_and_no_package(self):
         out = self.build(e2e=True)
