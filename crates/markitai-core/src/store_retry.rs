@@ -205,7 +205,7 @@ mod tests {
             .is_err()
         );
         assert!(calls > 3, "{calls}");
-        assert!(started.elapsed() < RETRY_WINDOW + LONGEST_RETRY_WAIT);
+        assert!(started.elapsed() < RETRY_WINDOW + Duration::from_secs(1));
     }
 
     #[test]
