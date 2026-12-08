@@ -171,6 +171,7 @@ pub(crate) fn compute_key(inputs: &KeyInputs<'_>) -> String {
     // Include effective local conversion settings (never credentials or paths).
     for pointer in [
         "/pdf",
+        "/security/pdf_sanitize",
         "/image/compress",
         "/image/format",
         "/image/quality",
@@ -314,20 +315,38 @@ fn decode(bytes: &[u8]) -> Option<CachedConversion> {
     })
 }
 
+const WAL_SIZE_LIMIT_BYTES: i64 = 4 * 1024 * 1024;
+const WAL_CHECKPOINT_SINGLE_BYTES: usize = 256 * 1024;
+const WAL_CHECKPOINT_ACCUMULATED_BYTES: usize = 1024 * 1024;
+
+struct PooledConn {
+    conn: Connection,
+    uncheckpointed_bytes: usize,
+}
+
 /// Process-local pool of open SQLite WAL connections keyed by DB path so batch
 /// conversions pay connection setup once per process instead of once per file.
-static CONNECTIONS: OnceLock<Mutex<HashMap<PathBuf, Connection>>> = OnceLock::new();
+static CONNECTIONS: OnceLock<Mutex<HashMap<PathBuf, PooledConn>>> = OnceLock::new();
 
-fn connections() -> &'static Mutex<HashMap<PathBuf, Connection>> {
+fn connections() -> &'static Mutex<HashMap<PathBuf, PooledConn>> {
     CONNECTIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn open_connection(path: &Path, create: bool) -> Option<Connection> {
+fn restrict_db_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(suffix);
+        let candidate = PathBuf::from(p);
+        if candidate.is_file() {
+            let _ = platform::restrict_to_owner(&candidate);
+        }
+    }
+}
+
+fn open_connection(path: &Path, create: bool) -> Option<PooledConn> {
     let parent = path.parent()?;
     if create {
-        if !parent.exists() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        crate::output::create_private_dir(parent).ok()?;
     } else if !path.is_file() {
         return None;
     }
@@ -342,22 +361,21 @@ fn open_connection(path: &Path, create: bool) -> Option<Connection> {
     let _ = conn.busy_timeout(Duration::from_millis(2000));
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
     let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    let _ = conn.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT_BYTES);
     if create {
         conn.execute_batch(SCHEMA).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-        let _ = platform::status(path);
+        restrict_db_files(path);
     }
-    Some(conn)
+    Some(PooledConn {
+        conn,
+        uncheckpointed_bytes: 0,
+    })
 }
 
 fn with_conn<T>(
     path: &Path,
     create: bool,
-    f: impl FnOnce(&mut Connection) -> Option<T>,
+    f: impl FnOnce(&mut PooledConn) -> Option<T>,
 ) -> Option<T> {
     let mut guard = connections().lock().ok()?;
     // If the file was removed externally (e.g., `cache clear`), drop the stale handle.
@@ -365,11 +383,11 @@ fn with_conn<T>(
         guard.remove(path);
     }
     if !guard.contains_key(path) {
-        let conn = open_connection(path, create)?;
-        guard.insert(path.to_owned(), conn);
+        let pooled = open_connection(path, create)?;
+        guard.insert(path.to_owned(), pooled);
     }
-    let conn = guard.get_mut(path)?;
-    f(conn)
+    let pooled = guard.get_mut(path)?;
+    f(pooled)
 }
 
 const ACCESS_TOUCH_INTERVAL_SECS: i64 = 3600;
@@ -377,7 +395,8 @@ const ACCESS_TOUCH_INTERVAL_SECS: i64 = 3600;
 /// Look up a cached local conversion. Returns `None` on miss or any I/O error.
 pub(crate) fn get(cfg: &Value, key: &str) -> Option<CachedConversion> {
     let path = db_path(cfg);
-    let blob: Vec<u8> = with_conn(&path, false, |conn| {
+    let blob: Vec<u8> = with_conn(&path, false, |pooled| {
+        let conn = &mut pooled.conn;
         let row: Option<(Vec<u8>, i64)> = conn
             .query_row(
                 "SELECT payload, accessed_at FROM conversion_cache WHERE key = ?1",
@@ -427,7 +446,8 @@ pub(crate) fn put(
         return;
     }
     let path = db_path(cfg);
-    let _ = with_conn(&path, true, |conn| {
+    let _ = with_conn(&path, true, |pooled| {
+        let conn = &mut pooled.conn;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .ok()?;
@@ -477,6 +497,17 @@ pub(crate) fn put(
             }
         }
         tx.commit().ok()?;
+        // Static pooled connections do not drop at process exit, so truncate
+        // the WAL after large writes (or 1 MiB accumulated) to prevent WAL
+        // bloat from slowing subsequent CLI opens.
+        pooled.uncheckpointed_bytes = pooled.uncheckpointed_bytes.saturating_add(payload.len());
+        if payload.len() >= WAL_CHECKPOINT_SINGLE_BYTES
+            || pooled.uncheckpointed_bytes >= WAL_CHECKPOINT_ACCUMULATED_BYTES
+        {
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            pooled.uncheckpointed_bytes = 0;
+        }
+        restrict_db_files(&path);
         Some(())
     });
 }
@@ -605,8 +636,45 @@ mod tests {
                 cfg,
             })
         };
+        let mut cfg3 = cfg1.clone();
+        cfg3["security"]["pdf_sanitize"] = json!("remove");
+        let mut cfg4 = cfg1.clone();
+        cfg4["security"]["pdf_sanitize"] = json!("off");
         assert_ne!(base(&sha1, &cfg1), base(&sha2, &cfg1));
         assert_ne!(base(&sha1, &cfg1), base(&sha1, &cfg2));
+        assert_ne!(base(&sha1, &cfg1), base(&sha1, &cfg3));
+        assert_ne!(base(&sha1, &cfg3), base(&sha1, &cfg4));
+    }
+
+    #[test]
+    fn large_write_truncates_wal_and_restricts_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("private-cache");
+        let cfg = test_cfg(&nested);
+        let doc = Document {
+            markdown: "x".repeat(300 * 1024),
+            metadata: Map::new(),
+            assets: Vec::new(),
+            warnings: Vec::new(),
+        };
+        put(&cfg, "big", &doc, &[], true);
+        let db = db_path(&cfg);
+        assert!(db.is_file());
+        let mut wal_os = db.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal = PathBuf::from(wal_os);
+        if wal.is_file() {
+            assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            let db_mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(db_mode, 0o600);
+        }
+        clear(&cfg);
     }
 
     #[test]
