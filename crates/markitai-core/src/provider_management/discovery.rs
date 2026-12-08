@@ -5,9 +5,12 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, io::Read, time::Duration};
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 const MAX_MODELS: usize = 1000;
-/// How long a discovery request may take (shorter under test).
-pub(super) const TIMEOUT: Duration = if cfg!(test) {
+/// How long a discovery request may take (shorter under test; Windows keeps 3s
+/// so loopback `WSAECONNREFUSED` arrives before the request times out).
+pub(super) const TIMEOUT: Duration = if cfg!(all(test, not(windows))) {
     Duration::from_millis(250)
+} else if cfg!(test) {
+    Duration::from_secs(3)
 } else {
     Duration::from_secs(10)
 };
