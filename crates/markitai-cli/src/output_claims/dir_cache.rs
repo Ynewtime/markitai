@@ -51,7 +51,7 @@ pub(crate) struct DirCache {
 }
 
 impl DirCache {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn new() -> Self {
         Self::default()
     }
