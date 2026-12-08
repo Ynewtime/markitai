@@ -981,22 +981,22 @@ pub fn resolve_optional(
 pub fn environment() -> HashMap<String, String> {
     let project = PathBuf::from(".env");
     let own = home().join(".env");
-    let trusted_here = matches!(
-        (project.canonicalize(), own.canonicalize()),
-        (Ok(here), Ok(home)) if here == home
-    );
-    let (vars, ignored) = environment_from(
-        std::env::vars(),
-        dotenvy::from_path_iter(&project)
-            .ok()
-            .map(|iter| iter.flatten().collect())
-            .unwrap_or_default(),
-        trusted_here,
-        dotenvy::from_path_iter(&own)
-            .ok()
-            .map(|iter| iter.flatten().collect())
-            .unwrap_or_default(),
-    );
+    let project_pairs: Vec<(String, String)> = dotenvy::from_path_iter(&project)
+        .ok()
+        .map(|iter| iter.flatten().collect())
+        .unwrap_or_default();
+    let own_pairs: Vec<(String, String)> = dotenvy::from_path_iter(&own)
+        .ok()
+        .map(|iter| iter.flatten().collect())
+        .unwrap_or_default();
+    // Only pay for canonicalize() when ./.env actually contributed entries.
+    let trusted_here = !project_pairs.is_empty()
+        && matches!(
+            (project.canonicalize(), own.canonicalize()),
+            (Ok(here), Ok(home)) if here == home
+        );
+    let (vars, ignored) =
+        environment_from(std::env::vars(), project_pairs, trusted_here, own_pairs);
     if !ignored.is_empty() {
         warn_once(format!(
             "Warning: Ignored {} from ./.env: a folder's .env may not set programs, paths, endpoints, proxies, home folders or credential files; set them in your environment or in {}",

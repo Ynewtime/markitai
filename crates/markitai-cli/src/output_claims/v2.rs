@@ -145,7 +145,6 @@ impl Parent {
     }
 
     fn gate(&self, nonblocking: bool) -> Result<Gate> {
-        self.validate()?;
         let (file, id) = open_checked(&self.location("members"), self.identity.volume, false)?;
         if id != self.gate {
             return Err(invalid("v2 gate changed"));
@@ -153,10 +152,15 @@ impl Parent {
         #[cfg(test)]
         let waiting = std::time::Instant::now();
         let guard = Gate { file };
-        if nonblocking {
-            guard.file.try_lock().map_err(lock_error)?;
-        } else {
-            guard.file.lock()?;
+        match guard.file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) if !nonblocking => {
+                // Validate before blocking on a contended gate so a mutated
+                // namespace fails fast instead of waiting indefinitely.
+                self.validate()?;
+                guard.file.lock()?;
+            }
+            Err(error) => return Err(lock_error(error)),
         }
         #[cfg(test)]
         {
@@ -228,7 +232,6 @@ impl Parent {
             if checked_file(&path, self.identity.volume)?.id() != id {
                 return Err(invalid("v2 cleanup entry changed"));
             }
-            self.validate()?;
             checkpoint("cleanup");
             fs::remove_file(path)?;
             removed += 1;
@@ -289,13 +292,17 @@ impl Epoch {
         &self.parent
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
-        self.parent.validate()?;
+    pub(crate) fn validate_fd(&self) -> Result<()> {
         if platform::file_status(self.file.as_ref().expect("live epoch"))?.id() != self.parent.epoch
         {
             return Err(invalid("v2 held epoch changed"));
         }
         Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.parent.validate()?;
+        self.validate_fd()
     }
 
     pub(crate) fn family_keys(&self, families: &[Vec<String>]) -> Result<Vec<Vec<FileId>>> {
@@ -355,7 +362,8 @@ pub(super) struct Lease {
 impl Lease {
     pub(super) fn acquire(epoch: Arc<Epoch>, members: &[String]) -> Result<Self> {
         let _gate = epoch.parent.gate(false)?;
-        epoch.validate()?;
+        // gate() just validated `epoch.parent`, so only the held epoch fd needs checking here.
+        epoch.validate_fd()?;
         let mut writers: Vec<Writer> = Vec::with_capacity(members.len());
         let mut probes = Vec::with_capacity(members.len());
         for member in members {
@@ -405,6 +413,15 @@ impl Lease {
 
     pub(super) fn validate(&self) -> Result<()> {
         self.epoch.validate()?;
+        self.validate_probes_and_writers()
+    }
+
+    fn validate_under_gate(&self) -> Result<()> {
+        self.epoch.validate_fd()?;
+        self.validate_probes_and_writers()
+    }
+
+    fn validate_probes_and_writers(&self) -> Result<()> {
         for (path, id) in &self.probes {
             if checked_file(path, self.epoch.parent.identity.volume)?.id() != *id {
                 return Err(invalid("held v2 probe was replaced"));
@@ -428,7 +445,7 @@ impl Drop for Lease {
         let cleanup = match self.epoch.parent.gate(false) {
             Ok(_gate) => {
                 let result = (|| -> Result<()> {
-                    self.validate()?;
+                    self.validate_under_gate()?;
                     for writer in &mut self.writers {
                         let file = writer.file.as_ref().expect("live writer");
                         file.unlock()?;

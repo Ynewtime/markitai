@@ -1274,8 +1274,10 @@ pub(crate) fn extract_presentation_count(bytes: &[u8]) -> Result<usize> {
         if !paths.insert(path.clone()) || paths.len() > MAX_SLIDES {
             return Err(error("duplicate slide reference or slide limit exceeded"));
         }
-        let slide = package.tree(&path)?;
-        if !slide.is(Ns::Presentation, "sld") {
+        let bytes = package
+            .read(&path, MAX_PART)?
+            .ok_or_else(|| error(format!("missing part {path}")))?;
+        if !is_slide_root(&bytes)? {
             return Err(error("slide relationship does not identify a slide"));
         }
     }
@@ -1283,6 +1285,26 @@ pub(crate) fn extract_presentation_count(bytes: &[u8]) -> Result<usize> {
         return Err(error("presentation has no slides"));
     }
     Ok(paths.len())
+}
+
+/// Fast streaming root-element check for a slide XML part without building a
+/// full DOM tree. Rejects DocType declarations just like `xml()`.
+fn is_slide_root(bytes: &[u8]) -> Result<bool> {
+    let mut reader = quick_xml::NsReader::from_reader(bytes);
+    loop {
+        match reader.read_event().map_err(error)? {
+            Event::Start(event) | Event::Empty(event) => {
+                let ns = match reader.resolver().resolve_element(event.name()).0 {
+                    ResolveResult::Bound(uri) => namespace(uri.into_inner().as_bytes()),
+                    _ => Ns::Other,
+                };
+                return Ok(ns == Ns::Presentation && event.local_name().into_inner() == "sld");
+            }
+            Event::DocType(_) => return Err(error("document types are not accepted")),
+            Event::Eof => return Err(error("XML must contain one complete root element")),
+            _ => {}
+        }
+    }
 }
 
 pub(super) fn extract_presentation(bytes: &[u8]) -> Result<Document> {

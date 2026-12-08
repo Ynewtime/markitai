@@ -1,6 +1,7 @@
 //! Deterministic cleanup applied to normal output; pure output bypasses it.
 
 use regex::Regex;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -36,26 +37,42 @@ static DELIMITER_ROW: LazyLock<Regex> =
 /// Prose without the delimiter rows (`| --- | --- |`) a table already has. A
 /// pipe table has one, right after its header; a model rewriting a table
 /// sometimes repeats it, and the repeat would show as a row of dashes.
-fn without_stray_delimiters(text: &str) -> String {
+fn without_stray_delimiters<'a>(text: &'a str) -> Cow<'a, str> {
     if !text.contains("---") || !text.contains('|') {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     // The current line's place in its run of table lines.
     let mut row = 0usize;
-    let mut output = String::with_capacity(text.len());
+    let mut output: Option<String> = None;
+    let mut copied_up_to = 0usize;
+    let mut offset = 0usize;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\n', '\r']);
-        if !content.trim_start().starts_with('|') {
+        let skip = if !content.trim_start().starts_with('|') {
             row = 0;
+            false
         } else {
             row += 1;
-            if row > 2 && DELIMITER_ROW.is_match(content) {
-                continue;
+            row > 2 && content.contains("---") && DELIMITER_ROW.is_match(content)
+        };
+        if skip {
+            let buf = output.get_or_insert_with(|| String::with_capacity(text.len()));
+            if copied_up_to < offset {
+                buf.push_str(&text[copied_up_to..offset]);
             }
+            copied_up_to = offset + line.len();
         }
-        output.push_str(line);
+        offset += line.len();
     }
-    output
+    match output {
+        Some(mut buf) => {
+            if copied_up_to < text.len() {
+                buf.push_str(&text[copied_up_to..]);
+            }
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 /// Prose lines without the hard breaks content removed after rendering
@@ -90,7 +107,7 @@ fn trimmed_lines(text: &str) -> Vec<&str> {
         !next.is_empty()
             && !next.starts_with(|ch| ('\u{fdd0}'..='\u{fdef}').contains(&ch))
             && !next.starts_with('#')
-            && !SLIDE.is_match(next)
+            && !(next.starts_with("<!--") && SLIDE.is_match(next))
     };
     lines
         .iter()
@@ -205,7 +222,10 @@ fn edge_indices(lines: &[&str]) -> Vec<usize> {
 /// Text before the first marker, and documents of fewer than
 /// [`RUNNING_MIN_PAGES`] pages, are left alone; nothing elsewhere in a page
 /// is removed.
-fn clean_running_lines(source: String) -> String {
+fn clean_running_lines<'a>(source: Cow<'a, str>) -> Cow<'a, str> {
+    if !source.contains("<!-- ") {
+        return source;
+    }
     let markers: Vec<_> = PAGE.find_iter(&source).collect();
     if markers.len() < RUNNING_MIN_PAGES {
         return source;
@@ -338,7 +358,7 @@ fn clean_running_lines(source: String) -> String {
             output.push_str(next.as_str());
         }
     }
-    output
+    Cow::Owned(output)
 }
 
 // A fence's source range is retained separately from all prose transformations.
@@ -437,7 +457,35 @@ fn closes_fence(line: &str, fence: Fence) -> bool {
 }
 
 impl<'a> Literals<'a> {
-    fn protect(source: &'a str) -> (Self, String) {
+    fn protect(source: &'a str) -> (Self, Cow<'a, str>) {
+        // Fast scan for fenced code blocks before doing any noncharacter count
+        // or string copy: documents without fences borrow `source` directly.
+        let mut ranges = Vec::new();
+        let mut opened: Option<(usize, Fence)> = None;
+        let mut offset = 0;
+        if source.contains("```") || source.contains("~~~") {
+            for line in source.split_inclusive('\n') {
+                let content = line.strip_suffix('\n').unwrap_or(line);
+                if let Some((start, fence)) = opened {
+                    if closes_fence(content, fence) {
+                        ranges.push(start..offset + content.len());
+                        opened = None;
+                    }
+                } else if let Some(fence) = opening_fence(content) {
+                    opened = Some((offset, fence));
+                }
+                offset += line.len();
+            }
+            if let Some((start, _)) = opened {
+                // Leave one final LF to the normal document-ending convention. Any
+                // preceding empty lines and all trailing spaces remain in the block.
+                let end = source.len() - usize::from(source.ends_with('\n'));
+                ranges.push(start..end);
+            }
+        }
+        if ranges.is_empty() {
+            return (Self { blocks: Vec::new() }, Cow::Borrowed(source));
+        }
         let mut counts = [0usize; 32];
         for ch in source.chars() {
             if (0xfdd0..=0xfdef).contains(&(ch as u32)) {
@@ -449,27 +497,6 @@ impl<'a> Literals<'a> {
             .unwrap()
             .to_string()
             .repeat(count + 1);
-        let mut ranges = Vec::new();
-        let mut opened: Option<(usize, Fence)> = None;
-        let mut offset = 0;
-        for line in source.split_inclusive('\n') {
-            let content = line.strip_suffix('\n').unwrap_or(line);
-            if let Some((start, fence)) = opened {
-                if closes_fence(content, fence) {
-                    ranges.push(start..offset + content.len());
-                    opened = None;
-                }
-            } else if let Some(fence) = opening_fence(content) {
-                opened = Some((offset, fence));
-            }
-            offset += line.len();
-        }
-        if let Some((start, _)) = opened {
-            // Leave one final LF to the normal document-ending convention. Any
-            // preceding empty lines and all trailing spaces remain in the block.
-            let end = source.len() - usize::from(source.ends_with('\n'));
-            ranges.push(start..end);
-        }
         let mut blocks = Vec::with_capacity(ranges.len());
         let mut masked = String::with_capacity(source.len());
         let mut offset = 0;
@@ -483,11 +510,21 @@ impl<'a> Literals<'a> {
             offset = range.end;
         }
         masked.push_str(&source[offset..]);
-        (Self { blocks }, masked)
+        (Self { blocks }, Cow::Owned(masked))
     }
 
-    fn prose(&self, text: &str, transform: impl Fn(&str) -> String) -> String {
-        let mut remaining = text;
+    fn prose<'b>(
+        &self,
+        text: Cow<'b, str>,
+        transform: impl Fn(&str) -> Cow<'_, str>,
+    ) -> Cow<'b, str> {
+        if self.blocks.is_empty() {
+            return match transform(&text) {
+                Cow::Borrowed(_) => text,
+                Cow::Owned(changed) => Cow::Owned(changed),
+            };
+        }
+        let mut remaining = text.as_ref();
         let mut output = String::with_capacity(text.len());
         for (marker, _) in &self.blocks {
             let (before, after) = remaining
@@ -504,11 +541,14 @@ impl<'a> Literals<'a> {
             remaining = after;
         }
         output.push_str(&transform(remaining));
-        output
+        Cow::Owned(output)
     }
 
-    fn restore(&self, text: &str) -> String {
-        let mut remaining = text;
+    fn restore(&self, text: String) -> String {
+        if self.blocks.is_empty() {
+            return text;
+        }
+        let mut remaining = text.as_str();
         let mut output = String::with_capacity(text.len());
         for (marker, literal) in &self.blocks {
             let (before, after) = remaining
@@ -525,47 +565,51 @@ impl<'a> Literals<'a> {
 
 pub(crate) fn normalize(source: &str) -> String {
     let (literals, masked) = Literals::protect(source);
-    let mut text = literals.prose(&masked, |part| {
-        let mut text = part.to_owned();
+    let mut text = literals.prose(masked, |part| {
+        if !part.contains("](") {
+            return Cow::Borrowed(part);
+        }
+        let mut text = Cow::Borrowed(part);
         loop {
             let repaired = Cell::new(false);
-            let next = BROKEN_LINK
-                .replace_all(&text, |captures: &regex::Captures<'_>| {
-                    if !captures[1].is_empty() {
-                        return captures[0].to_owned();
-                    }
-                    // A bracket written as text (`\[`, `\]`) is no link: the
-                    // repair would join a hard break's lines into one and drop
-                    // the second.
-                    let start = captures.get(0).map_or(0, |found| found.start());
-                    if escaped_at(&text, start) || ends_escaped(&captures[3]) {
-                        return captures[0].to_owned();
-                    }
-                    repaired.set(true);
-                    format!("[{}]({})", captures[2].trim(), &captures[4])
-                })
-                .into_owned();
+            let next = BROKEN_LINK.replace_all(&text, |captures: &regex::Captures<'_>| {
+                if !captures[1].is_empty() {
+                    return captures[0].to_owned();
+                }
+                // A bracket written as text (`\[`, `\]`) is no link: the
+                // repair would join a hard break's lines into one and drop
+                // the second.
+                let start = captures.get(0).map_or(0, |found| found.start());
+                if escaped_at(&text, start) || ends_escaped(&captures[3]) {
+                    return captures[0].to_owned();
+                }
+                repaired.set(true);
+                format!("[{}]({})", captures[2].trim(), &captures[4])
+            });
             if !repaired.get() {
                 break;
             }
-            text = next;
+            text = Cow::Owned(next.into_owned());
         }
         text
     });
     text = clean_running_lines(text);
-    text = literals.prose(&text, |part| {
-        let mut text = part.to_owned();
+    text = literals.prose(text, |part| {
+        let mut text = Cow::Borrowed(part);
         if text.contains("__MARKITAI_") {
-            text = PLACEHOLDER_LINE.replace_all(&text, "").into_owned();
-            text = PLACEHOLDER_IMAGE.replace_all(&text, "").into_owned();
-            text = PLACEHOLDER.replace_all(&text, "").into_owned();
+            text = Cow::Owned(PLACEHOLDER_LINE.replace_all(&text, "").into_owned());
+            text = Cow::Owned(PLACEHOLDER_IMAGE.replace_all(&text, "").into_owned());
+            text = Cow::Owned(PLACEHOLDER.replace_all(&text, "").into_owned());
         }
         if text.contains("![") {
-            text = DOUBLE_ALT.replace_all(&text, "$1").into_owned();
-            text = EMPTY_IMAGE.replace_all(&text, "").into_owned();
-            text = EXTRA_PAREN.replace_all(&text, "$1").into_owned();
+            text = Cow::Owned(DOUBLE_ALT.replace_all(&text, "$1").into_owned());
+            text = Cow::Owned(EMPTY_IMAGE.replace_all(&text, "").into_owned());
+            text = Cow::Owned(EXTRA_PAREN.replace_all(&text, "$1").into_owned());
         }
-        without_stray_delimiters(&text)
+        match without_stray_delimiters(&text) {
+            Cow::Borrowed(_) => text,
+            Cow::Owned(changed) => Cow::Owned(changed),
+        }
     });
     let lines = without_dangling_breaks(trimmed_lines(&text));
     let mut output: Vec<&str> = Vec::with_capacity(lines.len());
@@ -576,7 +620,7 @@ pub(crate) fn normalize(source: &str) -> String {
                 .chars()
                 .next()
                 .is_none_or(char::is_whitespace);
-        if heading || SLIDE.is_match(line) {
+        if heading || (line.starts_with("<!--") && SLIDE.is_match(line)) {
             if output.last().is_some_and(|line| !line.is_empty()) {
                 output.push("");
             }
@@ -595,8 +639,20 @@ pub(crate) fn normalize(source: &str) -> String {
             output[index] = output[index].trim_end();
         }
     }
-    let joined = output.join("\n");
-    literals.restore(&format!("{}\n", BLANKS.replace_all(joined.trim(), "\n\n")))
+    let mut joined = output.join("\n");
+    let trimmed = joined.trim();
+    let final_text = if trimmed.contains("\n\n\n") {
+        format!("{}\n", BLANKS.replace_all(trimmed, "\n\n"))
+    } else if trimmed.len() == joined.len() {
+        joined.push('\n');
+        joined
+    } else {
+        let mut s = String::with_capacity(trimmed.len() + 1);
+        s.push_str(trimmed);
+        s.push('\n');
+        s
+    };
+    literals.restore(final_text)
 }
 
 #[cfg(test)]
@@ -756,7 +812,7 @@ mod tests {
             })
             .collect();
         let output = marker_pages(&bodies, "Page number");
-        assert_eq!(clean_running_lines(output.clone()), output);
+        assert_eq!(clean_running_lines(Cow::Borrowed(&output)), output);
     }
 
     #[test]

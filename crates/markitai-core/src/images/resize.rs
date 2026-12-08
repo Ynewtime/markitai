@@ -8,6 +8,7 @@ use image::RgbImage;
 use std::f32::consts::PI;
 
 /// Most threads one resize uses.
+#[cfg(test)]
 const THREADS: usize = 4;
 
 fn sinc(t: f32) -> f32 {
@@ -72,13 +73,31 @@ pub(super) fn fit(from: (u32, u32), width: u32, height: u32) -> (u32, u32) {
 
 /// `pixels` (`width` x `height`, `channels` bytes per pixel, the first three
 /// of them red, green and blue) resized to `new_width` x `new_height`.
-pub(super) fn lanczos3_rgb(
+#[cfg(test)]
+pub(crate) fn lanczos3_rgb(
     pixels: &[u8],
     width: u32,
     height: u32,
     channels: usize,
     new_width: u32,
     new_height: u32,
+) -> RgbImage {
+    lanczos3_rgb_with_threads(
+        pixels, width, height, channels, new_width, new_height, THREADS,
+    )
+}
+
+/// Same as [`lanczos3_rgb`] with an explicit cap on worker threads (callers
+/// already running one image per thread pass `1` to avoid nested thread-pool
+/// oversubscription).
+pub(crate) fn lanczos3_rgb_with_threads(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    channels: usize,
+    new_width: u32,
+    new_height: u32,
+    max_threads: usize,
 ) -> RgbImage {
     let vertical = taps(height, new_height);
     let horizontal = taps(width, new_width);
@@ -87,46 +106,52 @@ pub(super) fn lanczos3_rgb(
     let mut out = vec![0u8; row_bytes * new_height as usize];
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .min(THREADS)
+        .min(max_threads.max(1))
         .min(new_height as usize / 16 + 1);
-    let rows_each = (new_height as usize).div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (band, rows) in out.chunks_mut(rows_each * row_bytes).enumerate() {
-            let (vertical, horizontal) = (&vertical, &horizontal);
-            scope.spawn(move || {
-                let mut column = vec![0f32; width as usize * 3];
-                for (n, row) in rows.chunks_mut(row_bytes).enumerate() {
-                    column.fill(0.0);
-                    let tap = &vertical[band * rows_each + n];
-                    for (i, weight) in tap.weights.iter().enumerate() {
-                        let source = &pixels[(tap.left + i) * stride..][..stride];
-                        for (sum, pixel) in column
-                            .as_chunks_mut::<3>()
-                            .0
-                            .iter_mut()
-                            .zip(source.chunks_exact(channels))
-                        {
-                            sum[0] += f32::from(pixel[0]) * weight;
-                            sum[1] += f32::from(pixel[1]) * weight;
-                            sum[2] += f32::from(pixel[2]) * weight;
-                        }
-                    }
-                    for (out, tap) in row.as_chunks_mut::<3>().0.iter_mut().zip(horizontal) {
-                        let mut t = [0f32; 3];
-                        for (i, weight) in tap.weights.iter().enumerate() {
-                            let at = (tap.left + i) * 3;
-                            t[0] += column[at] * weight;
-                            t[1] += column[at + 1] * weight;
-                            t[2] += column[at + 2] * weight;
-                        }
-                        for (byte, value) in out.iter_mut().zip(t) {
-                            *byte = value.clamp(0.0, 255.0).round() as u8;
-                        }
-                    }
+    let render_band = |band_start: usize, rows: &mut [u8]| {
+        let mut column = vec![0f32; width as usize * 3];
+        for (n, row) in rows.chunks_mut(row_bytes).enumerate() {
+            column.fill(0.0);
+            let tap = &vertical[band_start + n];
+            for (i, &weight) in tap.weights.iter().enumerate() {
+                let source = &pixels[(tap.left + i) * stride..][..stride];
+                for (sum, pixel) in column
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(source.chunks_exact(channels))
+                {
+                    sum[0] += f32::from(pixel[0]) * weight;
+                    sum[1] += f32::from(pixel[1]) * weight;
+                    sum[2] += f32::from(pixel[2]) * weight;
                 }
-            });
+            }
+            for (out, tap) in row.as_chunks_mut::<3>().0.iter_mut().zip(&horizontal) {
+                let mut t = [0f32; 3];
+                for (i, &weight) in tap.weights.iter().enumerate() {
+                    let at = (tap.left + i) * 3;
+                    t[0] += column[at] * weight;
+                    t[1] += column[at + 1] * weight;
+                    t[2] += column[at + 2] * weight;
+                }
+                for (byte, value) in out.iter_mut().zip(t) {
+                    *byte = value.clamp(0.0, 255.0).round() as u8;
+                }
+            }
         }
-    });
+    };
+    if threads <= 1 {
+        render_band(0, &mut out);
+    } else {
+        let rows_each = (new_height as usize).div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (band, rows) in out.chunks_mut(rows_each * row_bytes).enumerate() {
+                let band_start = band * rows_each;
+                let render_band = &render_band;
+                scope.spawn(move || render_band(band_start, rows));
+            }
+        });
+    }
     RgbImage::from_raw(new_width, new_height, out).expect("rows fill the buffer")
 }
 

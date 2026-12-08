@@ -250,13 +250,13 @@ fn encode_attempt(
         exceeded: false,
     };
     let result = match format {
-        Encoding::Jpeg => image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-            .write_image(
-                image.as_raw(),
-                image.width(),
-                image.height(),
-                image::ExtendedColorType::Rgb8,
-            ),
+        Encoding::Jpeg => crate::images::jpeg::encode_rgb(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            quality,
+            &mut out,
+        ),
         Encoding::Png => image::codecs::png::PngEncoder::new_with_quality(
             &mut out,
             image::codecs::png::CompressionType::Fast,
@@ -392,6 +392,16 @@ fn encode_screenshot(
     limit: usize,
     repaired_floor: Option<u32>,
 ) -> Result<EncodedShot> {
+    encode_screenshot_with_threads(rgb, cfg, limit, repaired_floor, 4)
+}
+
+fn encode_screenshot_with_threads(
+    rgb: &RgbImage,
+    cfg: &Value,
+    limit: usize,
+    repaired_floor: Option<u32>,
+    resize_threads: usize,
+) -> Result<EncodedShot> {
     let max_width = positive_dimension(cfg, "/image/max_width", 1920)?;
     let max_height = positive_dimension(cfg, "/image/max_height", 99_999)?;
     let quality = cfg
@@ -427,19 +437,30 @@ fn encode_screenshot(
         // shrinking. OCR below still owns the original complete page pixels.
         let view = image::imageops::crop_imm(rgb, 0, 0, retained_width, rgb.height());
         prepared = if size != (retained_width, rgb.height()) {
-            image::imageops::resize(
-                &*view,
+            let cropped = view.to_image();
+            crate::images::resize::lanczos3_rgb_with_threads(
+                cropped.as_raw(),
+                cropped.width(),
+                cropped.height(),
+                3,
                 size.0,
                 size.1,
-                image::imageops::FilterType::Lanczos3,
+                resize_threads,
             )
         } else {
             view.to_image()
         };
         &prepared
     } else if size != rgb.dimensions() {
-        prepared =
-            image::imageops::resize(rgb, size.0, size.1, image::imageops::FilterType::Lanczos3);
+        prepared = crate::images::resize::lanczos3_rgb_with_threads(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            3,
+            size.0,
+            size.1,
+            resize_threads,
+        );
         &prepared
     } else {
         rgb
@@ -478,8 +499,15 @@ fn encode_screenshot(
     let size = fit(image.width(), image.height(), 1024, 1024);
     let reduced;
     let image = if size != image.dimensions() {
-        reduced =
-            image::imageops::resize(image, size.0, size.1, image::imageops::FilterType::Lanczos3);
+        reduced = crate::images::resize::lanczos3_rgb_with_threads(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            3,
+            size.0,
+            size.1,
+            resize_threads,
+        );
         &reduced
     } else {
         image
@@ -693,31 +721,98 @@ pub(crate) fn capture_external_pdf(
         budget.pixels(size.0, size.1)?;
         sizes.push((size, dpi));
     }
-    for (index, (size, dpi)) in sizes.into_iter().enumerate() {
-        let page = index + 1;
-        let pixels = session.render(page, dpi)?;
-        if pixels.dimensions() != size {
-            return Err(failure(
-                "rendered dimensions changed after budget validation",
-            ));
-        }
-        let encoded = encode_screenshot(
-            &pixels,
-            cfg,
-            MAX_SHOT_BYTES,
-            screenshot_floor(repaired_min_widths_pt.get(index).copied().flatten()),
-        )?;
-        budget.screenshot(encoded.bytes.len())?;
-        if encoded.fallback {
-            captured.warnings.push(format!(
-                "Office page {page}: screenshot size required {} compression fallback.",
-                encoded.format.name()
-            ));
-        }
-        captured.screenshots.push(Asset {
-            name: format!("{prefix}.page{page:04}.{}", encoded.format.extension()),
-            bytes: encoded.bytes,
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+        .min(sizes.len());
+    if workers >= 2 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Result<EncodedShot>>>> = (0..sizes.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next = &next;
+                let sizes = &sizes;
+                let slots = &slots;
+                scope.spawn(move || {
+                    let local_session = PdfRasterSession::open(bytes);
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= sizes.len() {
+                            break;
+                        }
+                        let (size, dpi) = sizes[index];
+                        let page = index + 1;
+                        let outcome = match &local_session {
+                            Ok(session) => session.render(page, dpi).and_then(|pixels| {
+                                if pixels.dimensions() != size {
+                                    return Err(failure(
+                                        "rendered dimensions changed after budget validation",
+                                    ));
+                                }
+                                encode_screenshot_with_threads(
+                                    &pixels,
+                                    cfg,
+                                    MAX_SHOT_BYTES,
+                                    screenshot_floor(
+                                        repaired_min_widths_pt.get(index).copied().flatten(),
+                                    ),
+                                    1,
+                                )
+                            }),
+                            Err(err) => Err(failure(err)),
+                        };
+                        *slots[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                    }
+                });
+            }
         });
+        for (index, slot) in slots.into_iter().enumerate() {
+            let page = index + 1;
+            let encoded = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("every page slot filled")?;
+            budget.screenshot(encoded.bytes.len())?;
+            if encoded.fallback {
+                captured.warnings.push(format!(
+                    "Office page {page}: screenshot size required {} compression fallback.",
+                    encoded.format.name()
+                ));
+            }
+            captured.screenshots.push(Asset {
+                name: format!("{prefix}.page{page:04}.{}", encoded.format.extension()),
+                bytes: encoded.bytes,
+            });
+        }
+    } else {
+        for (index, (size, dpi)) in sizes.into_iter().enumerate() {
+            let page = index + 1;
+            let pixels = session.render(page, dpi)?;
+            if pixels.dimensions() != size {
+                return Err(failure(
+                    "rendered dimensions changed after budget validation",
+                ));
+            }
+            let encoded = encode_screenshot(
+                &pixels,
+                cfg,
+                MAX_SHOT_BYTES,
+                screenshot_floor(repaired_min_widths_pt.get(index).copied().flatten()),
+            )?;
+            budget.screenshot(encoded.bytes.len())?;
+            if encoded.fallback {
+                captured.warnings.push(format!(
+                    "Office page {page}: screenshot size required {} compression fallback.",
+                    encoded.format.name()
+                ));
+            }
+            captured.screenshots.push(Asset {
+                name: format!("{prefix}.page{page:04}.{}", encoded.format.extension()),
+                bytes: encoded.bytes,
+            });
+        }
     }
     Ok(captured)
 }
@@ -1043,98 +1138,176 @@ fn prepare_with(
             "VLM OCR is disabled; only locally extracted text is used for PDF LLM enhancement."
         }.into());
     }
-    // Pages are rendered here, in order (a session stays on its thread), and
-    // recognized on up to `ocr_pages_at_once` threads at once: the next page
-    // starts as soon as any recognition ends, not only the oldest. Each page's
-    // diagnostics are written in page order once its recognition is in.
+    // Screenshot-only PDFs (no local OCR) render and encode pages in parallel
+    // with one PdfRasterSession per worker thread (zero copy over the input
+    // bytes) so multi-page documents scale cleanly across CPU cores.
     let mut read = ReadPages::default();
-    let at_once = ocr_pages_at_once();
-    std::thread::scope(|scope| -> Result<()> {
-        let mut pending: std::collections::VecDeque<Pending<'_>> =
-            std::collections::VecDeque::new();
-        let (ended, endings) = std::sync::mpsc::channel::<()>();
-        let mut running = 0usize;
-        for (&index, &(size, dpi)) in render_indices.iter().zip(&sizes) {
+    let render_bytes = drawn.as_deref().unwrap_or(bytes);
+    let any_recognize = render_indices.iter().any(|&index| plan.recognize[index]);
+    let parallel_shots = if plan.screenshots && !any_recognize && render_indices.len() >= 2 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+            .min(render_indices.len())
+    } else {
+        1
+    };
+    if parallel_shots >= 2 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Result<EncodedShot>>>> = (0..render_indices.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|scope| {
+            for _ in 0..parallel_shots {
+                let next = &next;
+                let render_indices = &render_indices;
+                let sizes = &sizes;
+                let pages_ref = &pages.pages;
+                let slots = &slots;
+                scope.spawn(move || {
+                    let local_session = PdfRasterSession::open(render_bytes);
+                    loop {
+                        let slot_idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if slot_idx >= render_indices.len() {
+                            break;
+                        }
+                        let page_index = render_indices[slot_idx];
+                        let number = pages_ref[page_index].number;
+                        let (size, dpi) = sizes[slot_idx];
+                        let outcome = match &local_session {
+                            Ok(session) => session.render(number, dpi).and_then(|pixels| {
+                                if pixels.dimensions() != size {
+                                    return Err(failure(
+                                        "rendered dimensions changed after budget validation",
+                                    ));
+                                }
+                                encode_screenshot_with_threads(
+                                    &pixels,
+                                    cfg,
+                                    MAX_SHOT_BYTES,
+                                    None,
+                                    1,
+                                )
+                            }),
+                            Err(err) => Err(failure(err)),
+                        };
+                        *slots[slot_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                    }
+                });
+            }
+        });
+        for (&index, slot) in render_indices.iter().zip(slots) {
             let number = pages.pages[index].number;
-            let mut lap = ocr::trace::Lap::start();
-            let pixels = session
-                .as_ref()
-                .expect("render indices require a session")
-                .render(number, dpi)?;
-            ocr::trace::set_page(number);
-            ocr::trace::line(format_args!(
-                "render={:.0}ms size={}x{}",
-                lap.ms(),
-                pixels.width(),
-                pixels.height()
-            ));
-            // This thread goes on to other documents' images.
-            ocr::trace::clear_page();
-            if pixels.dimensions() != size {
-                return Err(failure(
-                    "rendered dimensions changed after budget validation",
+            let encoded = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("every screenshot slot filled")?;
+            budget.screenshot(encoded.bytes.len())?;
+            if encoded.fallback {
+                pages.document.warnings.push(format!(
+                    "PDF page {number}: screenshot size required {} compression fallback.",
+                    encoded.format.name()
                 ));
             }
-            let mut warnings = Vec::new();
-            if plan.screenshots {
-                let encoded = encode_screenshot(&pixels, cfg, MAX_SHOT_BYTES, None)?;
-                budget.screenshot(encoded.bytes.len())?;
-                if encoded.fallback {
-                    warnings.push(format!(
-                        "PDF page {number}: screenshot size required {} compression fallback.",
-                        encoded.format.name()
+            screenshots.push(Asset {
+                name: format!("{prefix}.page{number:04}.{}", encoded.format.extension()),
+                bytes: encoded.bytes,
+            });
+            screenshot_pages.push(index);
+        }
+    } else {
+        // Pages are rendered here, in order (a session stays on its thread), and
+        // recognized on up to `ocr_pages_at_once` threads at once: the next page
+        // starts as soon as any recognition ends, not only the oldest. Each page's
+        // diagnostics are written in page order once its recognition is in.
+        let at_once = ocr_pages_at_once();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut pending: std::collections::VecDeque<Pending<'_>> =
+                std::collections::VecDeque::new();
+            let (ended, endings) = std::sync::mpsc::channel::<()>();
+            let mut running = 0usize;
+            for (&index, &(size, dpi)) in render_indices.iter().zip(&sizes) {
+                let number = pages.pages[index].number;
+                let mut lap = ocr::trace::Lap::start();
+                let pixels = session
+                    .as_ref()
+                    .expect("render indices require a session")
+                    .render(number, dpi)?;
+                ocr::trace::set_page(number);
+                ocr::trace::line(format_args!(
+                    "render={:.0}ms size={}x{}",
+                    lap.ms(),
+                    pixels.width(),
+                    pixels.height()
+                ));
+                // This thread goes on to other documents' images.
+                ocr::trace::clear_page();
+                if pixels.dimensions() != size {
+                    return Err(failure(
+                        "rendered dimensions changed after budget validation",
                     ));
                 }
-                screenshots.push(Asset {
-                    name: format!("{prefix}.page{number:04}.{}", encoded.format.extension()),
-                    bytes: encoded.bytes,
-                });
-                screenshot_pages.push(index);
-            }
-            // Wait for a recognition to end only when another would exceed
-            // the limit: the next page renders while the others run.
-            if plan.recognize[index] {
-                running -= endings.try_iter().count();
-                while running >= at_once {
-                    // A sender stays here, so this waits for an ending.
-                    let _ = endings.recv();
-                    running -= 1;
+                let mut warnings = Vec::new();
+                if plan.screenshots {
+                    let encoded = encode_screenshot(&pixels, cfg, MAX_SHOT_BYTES, None)?;
+                    budget.screenshot(encoded.bytes.len())?;
+                    if encoded.fallback {
+                        warnings.push(format!(
+                            "PDF page {number}: screenshot size required {} compression fallback.",
+                            encoded.format.name()
+                        ));
+                    }
+                    screenshots.push(Asset {
+                        name: format!("{prefix}.page{number:04}.{}", encoded.format.extension()),
+                        bytes: encoded.bytes,
+                    });
+                    screenshot_pages.push(index);
                 }
-                while pending.len() >= OCR_PAGES_QUEUED {
+                // Wait for a recognition to end only when another would exceed
+                // the limit: the next page renders while the others run.
+                if plan.recognize[index] {
+                    running -= endings.try_iter().count();
+                    while running >= at_once {
+                        // A sender stays here, so this waits for an ending.
+                        let _ = endings.recv();
+                        running -= 1;
+                    }
+                    while pending.len() >= OCR_PAGES_QUEUED {
+                        let next = pending.pop_front().expect("a page is pending");
+                        apply_page(&mut pages, &mut counts, next, cfg, &mut read)?;
+                    }
+                }
+                let recognition = plan.recognize[index].then(|| {
+                    counts.attempted += 1;
+                    running += 1;
+                    let ended = Ended(ended.clone());
+                    scope.spawn(move || {
+                        let _ended = ended;
+                        ocr::trace::set_page(number);
+                        recognize(pixels, cfg)
+                    })
+                });
+                pending.push_back(Pending {
+                    index,
+                    warnings,
+                    recognition,
+                    dpi,
+                });
+                while pending.front().is_some_and(|p| {
+                    p.recognition
+                        .as_ref()
+                        .is_none_or(std::thread::ScopedJoinHandle::is_finished)
+                }) {
                     let next = pending.pop_front().expect("a page is pending");
                     apply_page(&mut pages, &mut counts, next, cfg, &mut read)?;
                 }
             }
-            let recognition = plan.recognize[index].then(|| {
-                counts.attempted += 1;
-                running += 1;
-                let ended = Ended(ended.clone());
-                scope.spawn(move || {
-                    let _ended = ended;
-                    ocr::trace::set_page(number);
-                    recognize(pixels, cfg)
-                })
-            });
-            pending.push_back(Pending {
-                index,
-                warnings,
-                recognition,
-                dpi,
-            });
-            while pending.front().is_some_and(|p| {
-                p.recognition
-                    .as_ref()
-                    .is_none_or(std::thread::ScopedJoinHandle::is_finished)
-            }) {
-                let next = pending.pop_front().expect("a page is pending");
+            while let Some(next) = pending.pop_front() {
                 apply_page(&mut pages, &mut counts, next, cfg, &mut read)?;
             }
-        }
-        while let Some(next) = pending.pop_front() {
-            apply_page(&mut pages, &mut counts, next, cfg, &mut read)?;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
+    }
     level_headings(&mut pages, read.pages);
     let total = pages.pages.len();
     pages

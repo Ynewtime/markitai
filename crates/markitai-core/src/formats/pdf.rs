@@ -1708,11 +1708,10 @@ fn extract_pages_inner(
     let mut inspections = BTreeMap::new();
     let mut shapes = BTreeMap::new();
     let mut chart_candidates = BTreeMap::new();
-    for (&number, &id) in &page_ids {
+    let inspect_one = |number: u32, id: ObjectId| {
         let (inspection, content) = inspect_page(pdf, id);
-        if let (Some(loaded), Some(content)) = (shared, content.as_ref()) {
-            loaded.keep_page_runs(number, id, &content.streams, &content.operations);
-        }
+        let mut page_shapes = None;
+        let mut page_charts = Vec::new();
         if inspection.signals.is_empty()
             && inspection.warnings.is_empty()
             && let Some(frame) = geometry::frame(pdf, id)
@@ -1721,22 +1720,78 @@ fn extract_pages_inner(
             let resources = geometry::rule_resources(pdf, id);
             let (grids, marks, charts) =
                 geometry::page_shapes_with_charts(&content.operations, frame, &resources);
-            let charts = if !preserve_charts
-                || inspection.incomplete
-                || !inspection.visibility_unknown.is_empty()
+            if preserve_charts && !inspection.incomplete && inspection.visibility_unknown.is_empty()
             {
-                Vec::new()
-            } else {
-                charts
-            };
-            if !charts.is_empty() {
-                chart_candidates.insert(number, charts);
+                page_charts = charts;
             }
-            shapes.insert(number, (frame, grids, marks));
+            page_shapes = Some((frame, grids, marks));
         }
-        // Retain only bounded table coordinates across pages, never their
-        // expanded streams or parsed operation trees.
-        inspections.insert(number, inspection);
+        (number, id, inspection, content, page_shapes, page_charts)
+    };
+    let parallel_workers = if page_ids.len() >= 16 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(4)
+            .min(page_ids.len() / 8)
+    } else {
+        1
+    };
+    if parallel_workers > 1 {
+        let entries: Vec<(u32, ObjectId)> = page_ids.iter().map(|(&n, &id)| (n, id)).collect();
+        let chunk_size = entries.len().div_ceil(parallel_workers);
+        let budget = lopdf::current_decompress_budget();
+        let chunks = std::thread::scope(|scope| {
+            let handles: Vec<_> = entries
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let budget = budget.clone();
+                    let inspect_one = &inspect_one;
+                    scope.spawn(move || {
+                        lopdf::with_current_decompress_budget(budget, || {
+                            chunk
+                                .iter()
+                                .map(|&(number, id)| inspect_one(number, id))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("page inspection worker"))
+                .collect::<Vec<_>>()
+        });
+        for chunk in chunks {
+            for (number, id, inspection, content, page_shapes, page_charts) in chunk {
+                if let (Some(loaded), Some(content)) = (shared, content.as_ref()) {
+                    loaded.keep_page_runs(number, id, &content.streams, &content.operations);
+                }
+                if !page_charts.is_empty() {
+                    chart_candidates.insert(number, page_charts);
+                }
+                if let Some(page_shapes) = page_shapes {
+                    shapes.insert(number, page_shapes);
+                }
+                inspections.insert(number, inspection);
+            }
+        }
+    } else {
+        for (&number, &id) in &page_ids {
+            let (number, id, inspection, content, page_shapes, page_charts) =
+                inspect_one(number, id);
+            if let (Some(loaded), Some(content)) = (shared, content.as_ref()) {
+                loaded.keep_page_runs(number, id, &content.streams, &content.operations);
+            }
+            if !page_charts.is_empty() {
+                chart_candidates.insert(number, page_charts);
+            }
+            if let Some(page_shapes) = page_shapes {
+                shapes.insert(number, page_shapes);
+            }
+            // Retain only bounded table coordinates across pages, never their
+            // expanded streams or parsed operation trees.
+            inspections.insert(number, inspection);
+        }
     }
     let painted = |page: u32| {
         shapes
@@ -1891,17 +1946,17 @@ fn extract_pages_inner(
             }
         }
     }
-    let mut layout = if layout_pages.is_empty() {
-        None
-    } else {
-        match layout::Layout::read(loaded.as_ref().ok(), &layout_pages, &page_geometry) {
-            Ok(layout) => Some(layout),
-            Err(reason) => {
-                document.warnings.push(format!("PDF layout refinement was skipped ({reason}); the original page reader's output is retained."));
-                None
-            }
-        }
-    };
+    // The document's Info title, checked early so we skip prominent-title
+    // extraction (and any background rasterization it might trigger) when
+    // Info already names the document.
+    let info_title = pdf
+        .trailer
+        .get(b"Info")
+        .and_then(Object::as_reference)
+        .and_then(|id| pdf.get_dictionary(id))
+        .ok()
+        .and_then(|info| info.get(b"Title").and_then(lopdf::decode_text_string).ok())
+        .and_then(|title| crate::titles::usable_title(&title, true));
     // Where each image of a page read from its text goes in that text.
     let image_pages: HashSet<u32> = inspections
         .iter()
@@ -1914,48 +1969,81 @@ fn extract_pages_inner(
         })
         .map(|(&number, _)| number)
         .collect();
-    let mut image_places = match &loaded {
-        Ok(loaded) if !image_pages.is_empty() => loaded
-            .text_with_positions_and_rotations(
-                Some(&image_pages),
-                pdf_inspector::PositionOptions::new(),
-            )
-            .map(|(items, _)| placement::places(pdf, &page_ids, &items))
-            .unwrap_or_default(),
-        _ => BTreeMap::new(),
-    };
-    // The most prominent text of the first pages, upright ones only (as the
-    // layout reader reads them), for the document's title.
-    let prominent_title = loaded.as_ref().ok().and_then(|loaded| {
-        let frames: BTreeMap<u32, geometry::Frame> = page_ids
+    let title_frames: BTreeMap<u32, geometry::Frame> = if info_title.is_none() {
+        page_ids
             .iter()
             .take(layout::TITLE_PAGES)
             .filter_map(|(&number, &id)| Some((number, geometry::frame(pdf, id)?)))
-            .collect();
-        let selected: HashSet<u32> = frames.keys().copied().collect();
-        if selected.is_empty() {
-            return None;
-        }
-        let (items, rotations) = loaded
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let title_pages: HashSet<u32> = title_frames.keys().copied().collect();
+    // Share ONE positioned-text extraction across layout, image placement,
+    // prominent title, running headers/footers and annotations.
+    let mut positioned_pages = layout_pages.clone();
+    positioned_pages.extend(&image_pages);
+    positioned_pages.extend(&title_pages);
+    let positioned = match &loaded {
+        Ok(loaded) if !positioned_pages.is_empty() => loaded
             .text_with_positions_and_rotations(
-                Some(&selected),
-                pdf_inspector::PositionOptions::new(),
+                Some(&positioned_pages),
+                pdf_inspector::PositionOptions::new().bold_from_weight(true),
             )
-            .ok()?;
-        let items = items
-            .into_iter()
-            .filter(|item| !rotations.contains_key(&item.page))
-            .collect();
-        let mut background = Background::new(bytes);
-        layout::title(items, &mut |item| {
-            frames
-                .get(&item.page)
-                .is_some_and(|frame| !background.hides(item, frame))
-        })
-    });
-    // The layout reader was the last to read the pages' text.
-    if let Ok(loaded) = &loaded {
-        loaded.forget_page_runs();
+            .ok(),
+        _ => None,
+    };
+    let mut cached_rotations: HashSet<u32> = HashSet::new();
+    let mut image_places = BTreeMap::new();
+    let mut prominent_title = None;
+    let mut layout = None;
+    if let Some((all_items, rotations)) = positioned {
+        cached_rotations.extend(rotations.keys().copied());
+        if !image_pages.is_empty() {
+            let image_items: Vec<pdf_inspector::TextItem> = all_items
+                .iter()
+                .filter(|item| image_pages.contains(&item.page))
+                .cloned()
+                .collect();
+            image_places = placement::places(pdf, &page_ids, &image_items);
+        }
+        if !title_pages.is_empty() {
+            let title_items: Vec<pdf_inspector::TextItem> = all_items
+                .iter()
+                .filter(|item| {
+                    title_pages.contains(&item.page) && !rotations.contains_key(&item.page)
+                })
+                .cloned()
+                .collect();
+            let mut background = Background::new(bytes);
+            prominent_title = layout::title(title_items, &mut |item| {
+                title_frames
+                    .get(&item.page)
+                    .is_some_and(|frame| !background.hides(item, frame))
+            });
+        }
+        if !layout_pages.is_empty() {
+            let layout_items = if layout_pages.len() == positioned_pages.len() {
+                all_items
+            } else {
+                all_items
+                    .into_iter()
+                    .filter(|item| layout_pages.contains(&item.page))
+                    .collect()
+            };
+            match layout::Layout::from_items(layout_items, &rotations, &page_geometry) {
+                Ok(built) => layout = Some(built),
+                Err(reason) => {
+                    document.warnings.push(format!(
+                        "PDF layout refinement was skipped ({reason}); the original page reader's output is retained."
+                    ));
+                }
+            }
+        }
+    } else if !layout_pages.is_empty() {
+        document.warnings.push(
+            "PDF layout refinement was skipped (positioned text could not be decoded); the original page reader's output is retained.".into(),
+        );
     }
     // Read only when a page shows a table drawn without rules.
     let tagged_tables = std::cell::OnceCell::new();
@@ -2121,26 +2209,46 @@ fn extract_pages_inner(
     }
     // Running page headers and footers go like the page numbers the reader
     // removes. A page read from its OCR layer has no positioned text to
-    // confirm one.
+    // confirm one. Reuse the positioned items already extracted for layout
+    // whenever possible; only uncached pages query `loaded` (whose page runs
+    // are still warm).
+    let fetch_positioned = |pages: &HashSet<u32>| -> (Vec<pdf_inspector::TextItem>, HashSet<u32>) {
+        let mut items = Vec::new();
+        let mut rotated = HashSet::new();
+        let mut missing = HashSet::new();
+        for &page in pages {
+            if layout.is_some() && layout_pages.contains(&page) {
+                if cached_rotations.contains(&page) {
+                    rotated.insert(page);
+                } else if let Some(cached) = layout.as_ref().and_then(|l| l.page_items(page)) {
+                    items.extend_from_slice(cached);
+                }
+            } else {
+                missing.insert(page);
+            }
+        }
+        if !missing.is_empty()
+            && let Ok(loaded) = &loaded
+            && let Ok((extra, extra_rot)) = loaded.text_with_positions_and_rotations(
+                Some(&missing),
+                pdf_inspector::PositionOptions::new(),
+            )
+        {
+            rotated.extend(extra_rot.into_keys());
+            items.extend(extra);
+        }
+        (items, rotated)
+    };
     let position = |pages: &HashSet<u32>| {
-        loaded
-            .as_ref()
-            .ok()
-            .and_then(|loaded| {
-                loaded
-                    .text_with_positions_and_rotations(
-                        Some(pages),
-                        pdf_inspector::PositionOptions::new(),
-                    )
-                    .ok()
-            })
-            .map(|(items, rotations)| {
-                items
-                    .into_iter()
-                    .filter(|item| !rotations.contains_key(&item.page))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let (items, rotations) = fetch_positioned(pages);
+        if rotations.is_empty() {
+            items
+        } else {
+            items
+                .into_iter()
+                .filter(|item| !rotations.contains(&item.page))
+                .collect()
+        }
     };
     for edge in [running::Edge::Top, running::Edge::Bottom] {
         let text_pages: Vec<(u32, &str)> = extracted_pages
@@ -2164,37 +2272,14 @@ fn extract_pages_inner(
         }
     }
     // Reviewers' comments follow their pages.
-    let comments = annotations::sections(pdf, &page_ids, &|pages| {
-        loaded
-            .as_ref()
-            .ok()
-            .and_then(|loaded| {
-                loaded
-                    .text_with_positions_and_rotations(
-                        Some(pages),
-                        pdf_inspector::PositionOptions::new(),
-                    )
-                    .ok()
-            })
-            .map(|(items, rotations)| (items, rotations.into_keys().collect()))
-            .unwrap_or_default()
-    });
+    let comments = annotations::sections(pdf, &page_ids, &fetch_positioned);
+    // All positioned-text readers are finished; release cached decoded runs.
+    if let Ok(loaded) = &loaded {
+        loaded.forget_page_runs();
+    }
     document
         .metadata
         .insert("converter".into(), "pdf-inspector".into());
-    // The document's title: its Info title when that names it (not a file
-    // name the producer copied, `Microsoft Word - x.doc`, `Untitled`,
-    // `Document1`, a number or an id), else the most prominent text of its
-    // first pages (`layout::Layout::title`). Without either, the output
-    // takes the first heading that names it, then the file name.
-    let info_title = pdf
-        .trailer
-        .get(b"Info")
-        .and_then(Object::as_reference)
-        .and_then(|id| pdf.get_dictionary(id))
-        .ok()
-        .and_then(|info| info.get(b"Title").and_then(lopdf::decode_text_string).ok())
-        .and_then(|title| crate::titles::usable_title(&title, true));
     if let Some(title) = info_title.or(prominent_title) {
         document.metadata.insert("title".into(), title.into());
     }

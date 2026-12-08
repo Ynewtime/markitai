@@ -109,6 +109,10 @@ impl MemberLeases {
         self.prepared.validate_member(path)
     }
 
+    pub(crate) fn validate_member_in(&self, path: &Path, step: &mut PathStep) -> Result<PathBuf> {
+        self.prepared.validate_member_in(path, step)
+    }
+
     /// Validate several members as one step, in order, with the same checks
     /// and errors as [`Self::validate_member`] on each. Only the parent chain
     /// observed earlier within this call is reused, never across calls.

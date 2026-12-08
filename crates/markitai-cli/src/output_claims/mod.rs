@@ -4,7 +4,9 @@ mod namespace;
 mod receipts;
 pub(crate) mod sync_group;
 pub(crate) mod v2;
-pub(crate) use receipts::group::{PreparedDocument, PublicationGroup, RenderedMember};
+pub(crate) use receipts::group::{
+    MAX_DOCUMENTS, PreparedDocument, PublicationGroup, RenderedMember,
+};
 
 pub(crate) use leases::{
     MemberLeases, existing_keys, prepare_namespace_parent, prepare_output_ancestors, reserve_keys,

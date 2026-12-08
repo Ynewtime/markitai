@@ -460,12 +460,73 @@ fn admit_window(
 // Bound retained claims independently of configured concurrency. A conversion
 // slot is released when preparation finishes, so serial batches can share a
 // durability fence without keeping a worker blocked on publication.
-const PUBLICATION_WINDOW: usize = 16;
+const PUBLICATION_WINDOW_MIN: usize = 16;
+const PUBLICATION_WINDOW_MAX: usize = crate::output_claims::MAX_DOCUMENTS;
 const PUBLICATION_DELAY: Duration = Duration::from_millis(100);
+
+/// Size the publication window to the process file-descriptor budget so batches
+/// never hit `EMFILE` under a conservative `RLIMIT_NOFILE` (e.g. macOS 256)
+/// while amortizing durability fences when more descriptors are available.
+fn publication_window() -> usize {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes into our valid stack-allocated `rlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+            let soft = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
+            // Reserve 96 descriptors for stdio, state journal, workers and
+            // temporary opens; each prepared document holds at most 5 FDs
+            // (2 writer leases + up to 2 staged outputs + 1 staged receipt).
+            return (soft.saturating_sub(96) / 5)
+                .clamp(PUBLICATION_WINDOW_MIN, PUBLICATION_WINDOW_MAX);
+        }
+    }
+    32.min(PUBLICATION_WINDOW_MAX)
+}
+
+enum WorkerOutput {
+    Grouped(Box<PreparedDocument>, Box<PreparedItem>),
+    Immediate(Box<PreparedItem>),
+    PreparedFailed(Box<PreparedItem>, String),
+    Panicked(Box<RunItem>),
+}
 
 struct Completion {
     work: Work,
-    result: Result<PreparedItem, RunItem>,
+    output: WorkerOutput,
+}
+
+impl Completion {
+    fn from_prepared(work: Work, mut item: PreparedItem) -> Self {
+        let bytes = item
+            .conversion
+            .members()
+            .iter()
+            .try_fold(0_usize, |sum, member| sum.checked_add(member.bytes.len()));
+        let output = if item.conversion.members().is_empty()
+            || !bytes.is_some_and(|bytes| PublicationGroup::new().can_fit(bytes))
+        {
+            WorkerOutput::Immediate(Box::new(item))
+        } else {
+            let members = item
+                .conversion
+                .take_members()
+                .into_iter()
+                .map(|member| RenderedMember {
+                    path: member.path,
+                    bytes: member.bytes,
+                })
+                .collect();
+            match PreparedDocument::prepare(Arc::clone(&work.claim), members) {
+                Ok(document) => WorkerOutput::Grouped(Box::new(document), Box::new(item)),
+                Err(error) => WorkerOutput::PreparedFailed(Box::new(item), error.to_string()),
+            }
+        };
+        Self { work, output }
+    }
 }
 
 struct CompletionSink<'a> {
@@ -516,13 +577,19 @@ struct PendingPublications {
     group: PublicationGroup,
     items: Vec<(Work, PreparedItem)>,
     opened: Option<Instant>,
+    window: usize,
 }
 impl PendingPublications {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_window(publication_window())
+    }
+    fn with_window(window: usize) -> Self {
         Self {
             group: PublicationGroup::new(),
             items: Vec::new(),
             opened: None,
+            window,
         }
     }
     fn len(&self) -> usize {
@@ -532,7 +599,7 @@ impl PendingPublications {
         self.items.is_empty()
     }
     fn due(&self) -> bool {
-        self.len() >= PUBLICATION_WINDOW
+        self.len() >= self.window
             || self
                 .opened
                 .is_some_and(|opened| opened.elapsed() >= PUBLICATION_DELAY)
@@ -582,56 +649,38 @@ impl PendingPublications {
     }
 
     fn accept(&mut self, completion: Completion, sink: &mut CompletionSink<'_>) {
-        let Completion { work, result } = completion;
-        let mut item = match result {
-            Ok(item) => item,
-            Err(record) => {
-                sink.record(work, record);
-                return;
+        let Completion { work, output } = completion;
+        match output {
+            WorkerOutput::Panicked(record) => {
+                sink.record(work, *record);
             }
-        };
-        let bytes = item
-            .conversion
-            .members()
-            .iter()
-            .try_fold(0_usize, |sum, member| sum.checked_add(member.bytes.len()));
-        if item.conversion.members().is_empty()
-            || !bytes.is_some_and(|bytes| PublicationGroup::new().can_fit(bytes))
-        {
-            self.commit(sink);
-            let claim = Arc::clone(&work.claim);
-            sink.finish(work, item, |conversion| {
-                conversion.publish_immediately(claim.as_ref())
-            });
-            return;
-        }
-        let bytes = bytes.expect("bounded document size was checked");
-        if !self.group.can_fit(bytes) {
-            self.commit(sink);
-        }
-        let members = item
-            .conversion
-            .take_members()
-            .into_iter()
-            .map(|member| RenderedMember {
-                path: member.path,
-                bytes: member.bytes,
-            })
-            .collect();
-        let prepared =
-            PreparedDocument::prepare(Arc::clone(&work.claim), members).and_then(|document| {
-                debug_assert_eq!(document.staged_bytes(), bytes);
-                self.group.push(document)
-            });
-        match prepared {
-            Ok(()) => {
-                self.opened.get_or_insert_with(Instant::now);
-                self.items.push((work, item));
+            WorkerOutput::Immediate(item) => {
+                self.commit(sink);
+                let claim = Arc::clone(&work.claim);
+                sink.finish(work, *item, |conversion| {
+                    conversion.publish_immediately(claim.as_ref())
+                });
             }
-            Err(error) => sink.finish(work, item, |conversion| {
-                Err(conversion
-                    .fail_publication(markitai_core::Error::Conversion(error.to_string())))
-            }),
+            WorkerOutput::PreparedFailed(item, message) => {
+                sink.finish(work, *item, |conversion| {
+                    Err(conversion.fail_publication(markitai_core::Error::Conversion(message)))
+                });
+            }
+            WorkerOutput::Grouped(document, item) => {
+                if !self.group.can_fit(document.staged_bytes()) {
+                    self.commit(sink);
+                }
+                match self.group.push(*document) {
+                    Ok(()) => {
+                        self.opened.get_or_insert_with(Instant::now);
+                        self.items.push((work, *item));
+                    }
+                    Err(error) => sink.finish(work, *item, |conversion| {
+                        Err(conversion
+                            .fail_publication(markitai_core::Error::Conversion(error.to_string())))
+                    }),
+                }
+            }
         }
     }
 }
@@ -1120,58 +1169,62 @@ fn run_with_namespace(
         .generation
         .clone();
     let reserved = Reservations::new();
-    let snapshot = store.snapshot().unwrap();
-    for (kind, key, entry) in snapshot
-        .documents
-        .iter()
-        .map(|(key, entry)| ("file", key, entry))
-        .chain(snapshot.urls.iter().map(|(key, entry)| ("url", key, entry)))
-        .filter(|(_, _, entry)| entry.status == Status::Completed)
-    {
-        let Some(path) = &entry.output else { continue };
-        let Some(parent) = path.parent() else {
-            continue;
-        };
-        let identity = Owner {
-            generation: generation.clone(),
-            mode: if scope.mode == Mode::Directory {
-                "directory"
-            } else {
-                "url_list"
-            }
-            .into(),
-            input: scope.input.clone(),
-            output: scope.output.clone(),
-            kind: kind.into(),
-            key: key.clone(),
-        };
-        let names = match reservation_members(parent, &identity, path).map_err(runtime)? {
-            Some(names) => names,
-            None => {
-                // Legacy state lacks publication family evidence. Protect both interpretations of an .llm.md result.
-                let Some(base) = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| name.strip_suffix(".md"))
-                else {
-                    continue;
-                };
-                let mut names = crate::sort::set(members(base));
-                if let Some(base) = base.strip_suffix(".llm") {
-                    names.extend(members(base));
+    // Only populate ownership reservations when there is actually pending work
+    // that will claim output names; a 100%-complete --resume has nothing to admit.
+    if !pending.is_empty() {
+        let snapshot = store.snapshot().unwrap();
+        for (kind, key, entry) in snapshot
+            .documents
+            .iter()
+            .map(|(key, entry)| ("file", key, entry))
+            .chain(snapshot.urls.iter().map(|(key, entry)| ("url", key, entry)))
+            .filter(|(_, _, entry)| entry.status == Status::Completed)
+        {
+            let Some(path) = &entry.output else { continue };
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let identity = Owner {
+                generation: generation.clone(),
+                mode: if scope.mode == Mode::Directory {
+                    "directory"
+                } else {
+                    "url_list"
                 }
-                names.into_iter().collect()
+                .into(),
+                input: scope.input.clone(),
+                output: scope.output.clone(),
+                kind: kind.into(),
+                key: key.clone(),
+            };
+            let names = match reservation_members(parent, &identity, path).map_err(runtime)? {
+                Some(names) => names,
+                None => {
+                    // Legacy state lacks publication family evidence. Protect both interpretations of an .llm.md result.
+                    let Some(base) = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| name.strip_suffix(".md"))
+                    else {
+                        continue;
+                    };
+                    let mut names = crate::sort::set(members(base));
+                    if let Some(base) = base.strip_suffix(".llm") {
+                        names.extend(members(base));
+                    }
+                    names.into_iter().collect()
+                }
+            };
+            let item = if kind == "file" {
+                ItemKey::File(key.clone())
+            } else {
+                ItemKey::Url(key.clone())
+            };
+            for names in names.chunks(2) {
+                reserved
+                    .reserve(parent, names, item.clone(), allow)
+                    .map_err(runtime)?;
             }
-        };
-        let item = if kind == "file" {
-            ItemKey::File(key.clone())
-        } else {
-            ItemKey::Url(key.clone())
-        };
-        for names in names.chunks(2) {
-            reserved
-                .reserve(parent, names, item.clone(), allow)
-                .map_err(runtime)?;
         }
     }
     let file_limit = cfg["batch"]["concurrency"].as_u64().unwrap_or(10) as usize;
@@ -1180,15 +1233,34 @@ fn run_with_namespace(
     // a record are the ones it never got to.
     let planned = pending.clone();
     // Separate queues avoid rescanning every blocked item whenever one worker finishes.
-    let (mut pending_urls, mut pending_files): (VecDeque<_>, VecDeque<_>) = pending
+    let (pending_urls_vec, mut pending_files_vec): (Vec<_>, Vec<_>) = pending
         .into_iter()
         .partition(|&index| is_url(&tasks[index].source));
+    let mut pending_urls: VecDeque<_> = pending_urls_vec.into();
+    // Schedule larger files first when running concurrently (LPT) so heavy
+    // PDFs/XLSX start immediately instead of creating a long tail. Result order
+    // is still determined by `record.index` and pre-reserved stems.
+    if file_limit > 1 && pending_files_vec.len() > file_limit {
+        let mut sized: Vec<(usize, u64)> = pending_files_vec
+            .into_iter()
+            .map(|index| {
+                let len = std::fs::metadata(config::expand_home(Path::new(&tasks[index].source)))
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                (index, len)
+            })
+            .collect();
+        sized.sort_by(|&(ia, la), &(ib, lb)| lb.cmp(&la).then_with(|| ia.cmp(&ib)));
+        pending_files_vec = sized.into_iter().map(|(index, _)| index).collect();
+    }
+    let mut pending_files: VecDeque<_> = pending_files_vec.into();
     // An absent task class cannot use workers reserved for its concurrency cap.
     let count = file_limit
         .min(pending_files.len())
         .saturating_add(url_limit.min(pending_urls.len()))
         .max(1);
-    let admission_window = PUBLICATION_WINDOW.max(count);
+    let pub_window = publication_window();
+    let admission_window = pub_window.max(count);
     let seconds = cfg["batch"]["state_flush_interval_seconds"]
         .as_u64()
         .unwrap_or(0);
@@ -1196,7 +1268,7 @@ fn run_with_namespace(
     let (jobs, job_receiver) = mpsc::channel::<Work>();
     let job_receiver = Arc::new(Mutex::new(job_receiver));
     let (finished, receiver) = mpsc::channel::<Completion>();
-    let mut publications = PendingPublications::new();
+    let mut publications = PendingPublications::with_window(pub_window);
     let mut queued = VecDeque::<Work>::new();
     let mut records = Vec::new();
     let mut fatal = None;
@@ -1224,143 +1296,191 @@ fn run_with_namespace(
         progress::wanted(cli.quiet, cli.json),
     );
     let mut current = String::new();
-    std::thread::scope(|threads| {
-        for _ in 0..count {
-            let jobs = Arc::clone(&job_receiver);
-            let finished = finished.clone();
-            threads.spawn(move || {
-                loop {
-                    let work = match jobs.lock() {
-                        Ok(receiver) => receiver.recv(),
-                        Err(_) => break,
-                    };
-                    let Ok(work) = work else { break };
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        prepare_item(&work.task, cfg, context, work.claim.as_ref())
-                    }))
-                    .map_err(|_| {
-                        failure(&work.task, work.index, "Conversion worker panicked".into())
-                    });
-                    if finished.send(Completion { work, result }).is_err() {
-                        break;
+    if !pending_files.is_empty() || !pending_urls.is_empty() {
+        std::thread::scope(|threads| {
+            for _ in 0..count {
+                let jobs = Arc::clone(&job_receiver);
+                let finished = finished.clone();
+                threads.spawn(move || {
+                    loop {
+                        let work = match jobs.lock() {
+                            Ok(receiver) => receiver.recv(),
+                            Err(_) => break,
+                        };
+                        let Ok(work) = work else { break };
+                        let completion =
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                prepare_item(&work.task, cfg, context, work.claim.as_ref())
+                            })) {
+                                Ok(item) => Completion::from_prepared(work, item),
+                                Err(_) => {
+                                    let record = failure(
+                                        &work.task,
+                                        work.index,
+                                        "Conversion worker panicked".into(),
+                                    );
+                                    Completion {
+                                        work,
+                                        output: WorkerOutput::Panicked(Box::new(record)),
+                                    }
+                                }
+                            };
+                        if finished.send(completion).is_err() {
+                            break;
+                        }
                     }
-                }
-            });
-        }
-        drop(finished);
-        loop {
-            if signal.is_none() && fatal.is_none() {
-                status.update(records.len(), &current);
+                });
             }
-            if signal.is_none()
-                && let Some(received) = crate::signals::interrupted()
-            {
-                signal = Some(received);
-                say!(
-                    "Interrupted: stopping new work and waiting for active conversions.",
-                    "Interrupted: 不再派发新任务，等待正在进行的转换完成。"
-                );
-                if let Err(error) = store.flush() {
-                    fatal.get_or_insert_with(|| error.to_string());
+            drop(finished);
+            loop {
+                if signal.is_none() && fatal.is_none() {
+                    status.update(records.len(), &current);
                 }
-            }
-            if signal.is_some() || fatal.is_some() {
-                for work in queued.drain(..) {
-                    restore_unsent(work, &mut store, &mut fatal);
-                }
-            }
-            let mut admitted = Vec::new();
-            if signal.is_none() && fatal.is_none() {
-                // Already-reserved work occupies its class even before dispatch.
-                // Refill the other class when completed publication frees space,
-                // rather than waiting for a long queued class to empty first.
-                let queued_urls = queued
-                    .iter()
-                    .filter(|work| is_url(&work.task.source))
-                    .count();
-                let mut slots = AdmissionSlots {
-                    files: active_files + queued.len() - queued_urls,
-                    urls: active_urls + queued_urls,
-                    file_limit,
-                    url_limit,
-                };
-                'admission: loop {
-                    let occupied = active_files
-                        + active_urls
-                        + publications.len()
-                        + queued.len()
-                        + admitted.len();
-                    if crate::signals::interrupted().is_some() || occupied >= admission_window {
-                        break;
-                    }
-                    // This subwindow bounds namespace descriptors, not worker count.
-                    // Several subwindows can share the one durable admission flush.
-                    let selected = select_admission_indices(
-                        &mut pending_files,
-                        &mut pending_urls,
-                        slots,
-                        (admission_window - occupied).min(MAX_NAMESPACE_PARENTS),
+                if signal.is_none()
+                    && let Some(received) = crate::signals::interrupted()
+                {
+                    signal = Some(received);
+                    say!(
+                        "Interrupted: stopping new work and waiting for active conversions.",
+                        "Interrupted: 不再派发新任务，等待正在进行的转换完成。"
                     );
-                    if selected.is_empty() {
-                        break;
+                    if let Err(error) = store.flush() {
+                        fatal.get_or_insert_with(|| error.to_string());
                     }
-                    let NamespaceWindow {
-                        indices,
-                        failures,
-                        ready,
-                    } = prepare_namespace_window(&tasks, &selected, cfg, &mut commit);
-                    for (index, error) in failures {
-                        let record = failure(&tasks[index], index, error.to_string());
-                        if let Err(error) = terminal(&mut store, &tasks[index], &record) {
-                            fatal = Some(error.to_string());
-                        }
-                        records.push(record);
-                        if fatal.is_some() {
-                            break 'admission;
-                        }
+                }
+                if signal.is_some() || fatal.is_some() {
+                    for work in queued.drain(..) {
+                        restore_unsent(work, &mut store, &mut fatal);
                     }
-                    let ready = match ready {
-                        Ok(ready) => ready,
-                        Err(error) => {
-                            fatal = Some(error.to_string());
-                            break 'admission;
-                        }
+                }
+                let mut admitted = Vec::new();
+                if signal.is_none() && fatal.is_none() {
+                    // Already-reserved work occupies its class even before dispatch.
+                    // Refill the other class when completed publication frees space,
+                    // rather than waiting for a long queued class to empty first.
+                    let queued_urls = queued
+                        .iter()
+                        .filter(|work| is_url(&work.task.source))
+                        .count();
+                    let mut slots = AdmissionSlots {
+                        files: active_files + queued.len() - queued_urls,
+                        urls: active_urls + queued_urls,
+                        file_limit,
+                        url_limit,
                     };
-                    for index in indices {
-                        if crate::signals::interrupted().is_some() {
+                    'admission: loop {
+                        let occupied = active_files
+                            + active_urls
+                            + publications.len()
+                            + queued.len()
+                            + admitted.len();
+                        if crate::signals::interrupted().is_some() || occupied >= admission_window {
+                            break;
+                        }
+                        // This subwindow bounds namespace descriptors, not worker count.
+                        // Several subwindows can share the one durable admission flush.
+                        let selected = select_admission_indices(
+                            &mut pending_files,
+                            &mut pending_urls,
+                            slots,
+                            (admission_window - occupied).min(MAX_NAMESPACE_PARENTS),
+                        );
+                        if selected.is_empty() {
+                            break;
+                        }
+                        let NamespaceWindow {
+                            indices,
+                            failures,
+                            ready,
+                        } = prepare_namespace_window(&tasks, &selected, cfg, &mut commit);
+                        for (index, error) in failures {
+                            let record = failure(&tasks[index], index, error.to_string());
+                            if let Err(error) = terminal(&mut store, &tasks[index], &record) {
+                                fatal = Some(error.to_string());
+                            }
+                            records.push(record);
+                            if fatal.is_some() {
+                                break 'admission;
+                            }
+                        }
+                        let ready = match ready {
+                            Ok(ready) => ready,
+                            Err(error) => {
+                                fatal = Some(error.to_string());
+                                break 'admission;
+                            }
+                        };
+                        for index in indices {
+                            if crate::signals::interrupted().is_some() {
+                                break 'admission;
+                            }
+                            let previous =
+                                entry(store.snapshot().unwrap(), &item_key(&tasks[index]))
+                                    .unwrap()
+                                    .clone();
+                            let identity = owner(&scope, &generation, &tasks[index]);
+                            let claimed: Result<Option<Claim>, ClaimError> = (|| {
+                                let parent =
+                                    tasks[index].output.as_deref().expect("batch output parent");
+                                if let Some(ready) = &ready {
+                                    ready.validate(parent, allow)?;
+                                }
+                                let claim = claim(
+                                    &mut tasks[index],
+                                    cfg,
+                                    Some(identity),
+                                    retries[index].as_deref(),
+                                    &reserved,
+                                )?;
+                                if let Some(ready) = &ready {
+                                    ready.validate(
+                                        tasks[index]
+                                            .output
+                                            .as_deref()
+                                            .expect("batch output parent"),
+                                        allow,
+                                    )?;
+                                }
+                                Ok(claim)
+                            })(
+                            );
+                            let claim = match claimed {
+                                Ok(Some(claim)) => claim,
+                                Ok(None) => unreachable!("batch always writes"),
+                                Err(error) => {
+                                    let record = failure(&tasks[index], index, error.to_string());
+                                    if let Err(error) = terminal(&mut store, &tasks[index], &record)
+                                    {
+                                        fatal = Some(error.to_string());
+                                    }
+                                    records.push(record);
+                                    if fatal.is_some() {
+                                        break 'admission;
+                                    }
+                                    continue;
+                                }
+                            };
+                            let target = claim.parent().join(format!(
+                                "{}.md",
+                                tasks[index].reserved_stem.as_ref().unwrap()
+                            ));
+                            if let Err(error) = store.record(
+                            item_key(&tasks[index]),
+                            json!({"status":"in_progress","target":target,"output":null,"error":null,"diagnostics":null}),
+                        ) {
+                            fatal = Some(error.to_string());
                             break 'admission;
                         }
-                        let previous = entry(store.snapshot().unwrap(), &item_key(&tasks[index]))
-                            .unwrap()
-                            .clone();
-                        let identity = owner(&scope, &generation, &tasks[index]);
-                        let claimed: Result<Option<Claim>, ClaimError> = (|| {
-                            let parent =
-                                tasks[index].output.as_deref().expect("batch output parent");
-                            if let Some(ready) = &ready {
-                                ready.validate(parent, allow)?;
-                            }
-                            let claim = claim(
-                                &mut tasks[index],
-                                cfg,
-                                Some(identity),
-                                retries[index].as_deref(),
-                                &reserved,
-                            )?;
-                            if let Some(ready) = &ready {
-                                ready.validate(
-                                    tasks[index].output.as_deref().expect("batch output parent"),
-                                    allow,
-                                )?;
-                            }
-                            Ok(claim)
-                        })(
-                        );
-                        let claim = match claimed {
-                            Ok(Some(claim)) => claim,
-                            Ok(None) => unreachable!("batch always writes"),
-                            Err(error) => {
-                                let record = failure(&tasks[index], index, error.to_string());
+                            if claim.is_skip() {
+                                // A skip performs no provider work and owns no output name after its short check.
+                                if let Err(error) = store.flush() {
+                                    fatal = Some(error.to_string());
+                                    break 'admission;
+                                }
+                                last_flush = Instant::now();
+                                let record =
+                                    convert_item(&tasks[index], index, cfg, context, Some(&claim))
+                                        .0;
                                 if let Err(error) = terminal(&mut store, &tasks[index], &record) {
                                     fatal = Some(error.to_string());
                                 }
@@ -1370,161 +1490,138 @@ fn run_with_namespace(
                                 }
                                 continue;
                             }
-                        };
-                        let target = claim.parent().join(format!(
-                            "{}.md",
-                            tasks[index].reserved_stem.as_ref().unwrap()
-                        ));
-                        if let Err(error) = store.record(
-                            item_key(&tasks[index]),
-                            json!({"status":"in_progress","target":target,"output":null,"error":null,"diagnostics":null}),
-                        ) {
-                            fatal = Some(error.to_string());
-                            break 'admission;
-                        }
-                        if claim.is_skip() {
-                            // A skip performs no provider work and owns no output name after its short check.
-                            if let Err(error) = store.flush() {
+                            if let Err(error) = reserved.retain(&claim, item_key(&tasks[index])) {
                                 fatal = Some(error.to_string());
                                 break 'admission;
                             }
-                            last_flush = Instant::now();
-                            let record =
-                                convert_item(&tasks[index], index, cfg, context, Some(&claim)).0;
-                            if let Err(error) = terminal(&mut store, &tasks[index], &record) {
-                                fatal = Some(error.to_string());
+                            if is_url(&tasks[index].source) {
+                                slots.urls += 1;
+                            } else {
+                                slots.files += 1;
                             }
-                            records.push(record);
-                            if fatal.is_some() {
-                                break 'admission;
+                            admitted.push(Work {
+                                index,
+                                task: tasks[index].clone(),
+                                claim: Arc::new(claim),
+                                previous,
+                            });
+                        }
+                    }
+                }
+                if !admitted.is_empty() {
+                    admit_window(admitted, &mut queued, &mut store, &mut fatal);
+                    last_flush = Instant::now();
+                }
+                // Claims and all in_progress reservations are durable before this
+                // queue is dispatched. Selection still obeys both independent
+                // conversion caps, rather than starting the entire reserved window.
+                while signal.is_none() && fatal.is_none() && crate::signals::interrupted().is_none()
+                {
+                    let Some(position) = queued.iter().position(|work| {
+                        if is_url(&work.task.source) {
+                            active_urls < url_limit
+                        } else {
+                            active_files < file_limit
+                        }
+                    }) else {
+                        break;
+                    };
+                    let work = queued
+                        .remove(position)
+                        .expect("selected reserved work exists");
+                    let url = is_url(&work.task.source);
+                    let name = work.task.display.clone();
+                    match jobs.send(work) {
+                        Ok(()) => {
+                            current = name;
+                            if url {
+                                active_urls += 1;
+                            } else {
+                                active_files += 1;
                             }
-                            continue;
                         }
-                        if let Err(error) = reserved.retain(&claim, item_key(&tasks[index])) {
-                            fatal = Some(error.to_string());
-                            break 'admission;
+                        Err(error) => {
+                            fatal.get_or_insert(
+                                "Conversion worker queue closed unexpectedly".into(),
+                            );
+                            restore_unsent(error.0, &mut store, &mut fatal);
                         }
-                        if is_url(&tasks[index].source) {
-                            slots.urls += 1;
-                        } else {
-                            slots.files += 1;
-                        }
-                        admitted.push(Work {
-                            index,
-                            task: tasks[index].clone(),
-                            claim: Arc::new(claim),
-                            previous,
-                        });
                     }
                 }
-            }
-            if !admitted.is_empty() {
-                admit_window(admitted, &mut queued, &mut store, &mut fatal);
-                last_flush = Instant::now();
-            }
-            // Claims and all in_progress reservations are durable before this
-            // queue is dispatched. Selection still obeys both independent
-            // conversion caps, rather than starting the entire reserved window.
-            while signal.is_none() && fatal.is_none() && crate::signals::interrupted().is_none() {
-                let Some(position) = queued.iter().position(|work| {
-                    if is_url(&work.task.source) {
-                        active_urls < url_limit
-                    } else {
-                        active_files < file_limit
-                    }
-                }) else {
-                    break;
-                };
-                let work = queued
-                    .remove(position)
-                    .expect("selected reserved work exists");
-                let url = is_url(&work.task.source);
-                let name = work.task.display.clone();
-                match jobs.send(work) {
-                    Ok(()) => {
-                        current = name;
-                        if url {
-                            active_urls += 1;
-                        } else {
-                            active_files += 1;
-                        }
-                    }
-                    Err(error) => {
-                        fatal.get_or_insert("Conversion worker queue closed unexpectedly".into());
-                        restore_unsent(error.0, &mut store, &mut fatal);
-                    }
-                }
-            }
-            if fatal.is_some() || signal.is_some() || crate::signals::interrupted().is_some() {
-                for work in queued.drain(..) {
-                    restore_unsent(work, &mut store, &mut fatal);
-                }
-            }
-            let draining = signal.is_some() || fatal.is_some();
-            let queues_empty =
-                pending_files.is_empty() && pending_urls.is_empty() && queued.is_empty();
-            if publications.due() || draining || (queues_empty && active_files + active_urls == 0) {
-                publications.commit(&mut CompletionSink {
-                    cfg,
-                    store: &mut store,
-                    records: &mut records,
-                    fatal: &mut fatal,
-                });
-            }
-            if active_files + active_urls == 0 && (queues_empty || draining) {
-                break;
-            }
-            // A finished preparation opens a conversion slot even while its
-            // staged output awaits the next group fence. Never wait for a
-            // completion when the only remaining work has not been dispatched.
-            if active_files + active_urls == 0 {
-                continue;
-            }
-            match receiver.recv_timeout(publications.wait()) {
-                Ok(first) => {
-                    let mut ready = Some(first);
-                    while let Some(completion) = ready {
-                        if is_url(&completion.work.task.source) {
-                            active_urls -= 1;
-                        } else {
-                            active_files -= 1;
-                        }
-                        publications.accept(
-                            completion,
-                            &mut CompletionSink {
-                                cfg,
-                                store: &mut store,
-                                records: &mut records,
-                                fatal: &mut fatal,
-                            },
-                        );
-                        ready = receiver.try_recv().ok();
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => (),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    fatal.get_or_insert("Conversion workers stopped unexpectedly".into());
+                if fatal.is_some() || signal.is_some() || crate::signals::interrupted().is_some() {
                     for work in queued.drain(..) {
                         restore_unsent(work, &mut store, &mut fatal);
                     }
+                }
+                let draining = signal.is_some() || fatal.is_some();
+                let queues_empty =
+                    pending_files.is_empty() && pending_urls.is_empty() && queued.is_empty();
+                if publications.due()
+                    || draining
+                    || (queues_empty && active_files + active_urls == 0)
+                {
                     publications.commit(&mut CompletionSink {
                         cfg,
                         store: &mut store,
                         records: &mut records,
                         fatal: &mut fatal,
                     });
+                }
+                if active_files + active_urls == 0 && (queues_empty || draining) {
                     break;
                 }
-            }
-            if last_flush.elapsed() >= interval {
-                if let Err(error) = store.flush() {
-                    fatal.get_or_insert_with(|| error.to_string());
+                // A finished preparation opens a conversion slot even while its
+                // staged output awaits the next group fence. Never wait for a
+                // completion when the only remaining work has not been dispatched.
+                if active_files + active_urls == 0 {
+                    continue;
                 }
-                last_flush = Instant::now();
+                match receiver.recv_timeout(publications.wait()) {
+                    Ok(first) => {
+                        let mut ready = Some(first);
+                        while let Some(completion) = ready {
+                            if is_url(&completion.work.task.source) {
+                                active_urls -= 1;
+                            } else {
+                                active_files -= 1;
+                            }
+                            publications.accept(
+                                completion,
+                                &mut CompletionSink {
+                                    cfg,
+                                    store: &mut store,
+                                    records: &mut records,
+                                    fatal: &mut fatal,
+                                },
+                            );
+                            ready = receiver.try_recv().ok();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        fatal.get_or_insert("Conversion workers stopped unexpectedly".into());
+                        for work in queued.drain(..) {
+                            restore_unsent(work, &mut store, &mut fatal);
+                        }
+                        publications.commit(&mut CompletionSink {
+                            cfg,
+                            store: &mut store,
+                            records: &mut records,
+                            fatal: &mut fatal,
+                        });
+                        break;
+                    }
+                }
+                if last_flush.elapsed() >= interval {
+                    if let Err(error) = store.flush() {
+                        fatal.get_or_insert_with(|| error.to_string());
+                    }
+                    last_flush = Instant::now();
+                }
             }
-        }
-        drop(jobs);
-    });
+            drop(jobs);
+        });
+    }
     status.finish();
     if signal.is_none()
         && let Some(received) = crate::signals::interrupted()
@@ -1810,10 +1907,7 @@ mod publication_tests {
             expected.push((member.path.clone(), member.bytes.clone()));
             fs::remove_file(&work.task.source).unwrap();
             pending.accept(
-                Completion {
-                    work,
-                    result: Ok(prepared),
-                },
+                Completion::from_prepared(work, prepared),
                 &mut fixture.sink(&mut records, &mut fatal),
             );
             assert!(records.is_empty());
@@ -1881,10 +1975,7 @@ mod publication_tests {
             let prepared = prepare(&work, &fixture.cfg);
             paths.push(prepared.conversion.members()[0].path.clone());
             pending.accept(
-                Completion {
-                    work,
-                    result: Ok(prepared),
-                },
+                Completion::from_prepared(work, prepared),
                 &mut fixture.sink(&mut records, &mut fatal),
             );
         }
@@ -1924,10 +2015,7 @@ mod publication_tests {
         let bytes = prepared.conversion.members()[0].bytes.clone();
         fs::remove_file(&a.task.source).unwrap();
         pending.accept(
-            Completion {
-                work: a,
-                result: Ok(prepared),
-            },
+            Completion::from_prepared(a, prepared),
             &mut fixture.sink(&mut records, &mut fatal),
         );
         let b = fixture.work(1);
@@ -1935,10 +2023,7 @@ mod publication_tests {
         let prepared = prepare(&b, &fixture.cfg);
         assert!(prepared.conversion.members().is_empty());
         pending.accept(
-            Completion {
-                work: b,
-                result: Ok(prepared),
-            },
+            Completion::from_prepared(b, prepared),
             &mut fixture.sink(&mut records, &mut fatal),
         );
         assert!(pending.is_empty());
@@ -1965,10 +2050,7 @@ mod publication_tests {
         let mut records = Vec::new();
         let mut fatal = None;
         pending.accept(
-            Completion {
-                work,
-                result: Ok(prepared),
-            },
+            Completion::from_prepared(work, prepared),
             &mut fixture.sink(&mut records, &mut fatal),
         );
         assert!(claim.upgrade().is_some());

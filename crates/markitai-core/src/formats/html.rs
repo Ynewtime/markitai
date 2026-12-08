@@ -3973,8 +3973,8 @@ fn render_with_footnotes<'a>(
             }
         }
     }
-    if prune_chrome {
-        markdown = drop_empty_sections(&markdown);
+    if prune_chrome && let std::borrow::Cow::Owned(pruned) = drop_empty_sections(&markdown) {
+        markdown = pruned;
     }
     Ok(markdown.trim().to_owned())
 }
@@ -3984,7 +3984,7 @@ fn render_with_footnotes<'a>(
 /// blocks leave such orphans; a heading over deeper headings is not one, unless
 /// they are orphans too. The page's first heading, when it is a title, stays
 /// even over a section of its own level. Fenced code is never read as headings.
-fn drop_empty_sections(markdown: &str) -> String {
+fn drop_empty_sections(markdown: &str) -> std::borrow::Cow<'_, str> {
     #[derive(Clone, Copy, PartialEq)]
     enum Line {
         Blank,
@@ -3993,7 +3993,11 @@ fn drop_empty_sections(markdown: &str) -> String {
         Heading(usize, bool),
         Content,
     }
+    if !markdown.as_bytes().contains(&b'#') {
+        return std::borrow::Cow::Borrowed(markdown);
+    }
     let mut lines: Vec<&str> = markdown.split('\n').collect();
+    let mut changed = false;
     loop {
         let mut fence: Option<(char, usize)> = None;
         let kinds: Vec<Line> = lines
@@ -4018,7 +4022,7 @@ fn drop_empty_sections(markdown: &str) -> String {
                     fence = marker.map(|marker| (marker, run));
                     return Line::Content;
                 }
-                let level = line.chars().take_while(|ch| *ch == '#').count();
+                let level = line.bytes().take_while(|&b| b == b'#').count();
                 if line.trim().is_empty() {
                     Line::Blank
                 } else if (1..=6).contains(&level) && line[level..].starts_with(' ') {
@@ -4031,7 +4035,7 @@ fn drop_empty_sections(markdown: &str) -> String {
         let title = kinds
             .iter()
             .position(|kind| matches!(kind, Line::Heading(..)));
-        let empty: Vec<usize> = (0..lines.len())
+        let empty: HashSet<usize> = (0..lines.len())
             .filter(|&index| {
                 let Line::Heading(level, false) = kinds[index] else {
                     return false;
@@ -4047,8 +4051,13 @@ fn drop_empty_sections(markdown: &str) -> String {
             })
             .collect();
         if empty.is_empty() {
-            return lines.join("\n");
+            return if changed {
+                std::borrow::Cow::Owned(lines.join("\n"))
+            } else {
+                std::borrow::Cow::Borrowed(markdown)
+            };
         }
+        changed = true;
         let mut kept = Vec::with_capacity(lines.len());
         let mut index = 0;
         while index < lines.len() {
@@ -4325,7 +4334,13 @@ fn without_controls(markdown: &str) -> std::borrow::Cow<'_, str> {
     };
     let control =
         |ch: char| separator(ch) || (ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'));
-    if !markdown.contains(control) {
+    // Fast byte scan: C0 controls (except \t/\n/\r), DEL (0x7f), C1 controls
+    // (0xC2 0x80..0x9F), and U+2028/U+2029 (0xE2 0x80 0xA8..0xA9) all contain
+    // one of these lead bytes.
+    let maybe_control = markdown.as_bytes().iter().any(|&b| {
+        (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || matches!(b, 0x7f | 0xc2 | 0xe2)
+    });
+    if !maybe_control || !markdown.contains(control) {
         return std::borrow::Cow::Borrowed(markdown);
     }
     let mut output = String::with_capacity(markdown.len());

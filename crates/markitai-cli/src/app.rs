@@ -87,7 +87,7 @@ use crate::report::{
 use crate::term::{Mark, Stream, Style, Tone};
 use chrono::{Local, SecondsFormat};
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
-use markitai_core::{ConversionOutput, ConversionUsage, ConvertContext, ConvertOptions, config};
+use markitai_core::{ConversionOutput, ConversionUsage, ConvertContext, config};
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -653,6 +653,15 @@ pub fn run(mut arguments: Vec<std::ffi::OsString>) -> i32 {
     if launcher {
         arguments.insert(1, "mcp".into());
     }
+    if !launcher
+        && arguments.len() == 2
+        && matches!(arguments[1].to_str(), Some("-V" | "--version"))
+    {
+        println!("markitai {}", crate::update::shown_version());
+        let code = settle_stdout(0);
+        notice_after_display(&arguments, launcher);
+        return code;
+    }
     if arguments.len() == 1 {
         print_root_help();
         let code = settle_stdout(0);
@@ -820,6 +829,9 @@ fn long_run(cli: &Cli, brief: bool) -> bool {
 /// a command (`markitai config -h`). Nothing waits: a due check is handed to
 /// the background as after any run.
 fn notice_after_display(arguments: &[std::ffi::OsString], launcher: bool) {
+    if !io::stderr().is_terminal() {
+        return;
+    }
     let rest = arguments.iter().filter(|argument| {
         !matches!(
             argument.to_str(),
@@ -1944,19 +1956,6 @@ fn reserve_batch_names(tasks: &mut [Task], cfg: &Value) -> CliResult<()> {
     Ok(())
 }
 
-fn task_config(task: &Task, cfg: &Value) -> Value {
-    let mut cfg = cfg.clone();
-    if let Some(name) = &task.reserved_stem {
-        cfg["output"]["reserved_stem"] = json!(name);
-        if cfg["output"]["filename"].is_string() {
-            cfg["output"]["filename"] = json!(format!("{name}.md"));
-        }
-    } else if let Some(name) = &task.filename {
-        cfg["output"]["reserved_stem"] = json!(name.strip_suffix(".md").unwrap_or(name));
-    }
-    cfg
-}
-
 /// A local image with neither OCR nor a model can only end as a skip ("no text
 /// to extract") or as an error ("not a valid image") before anything is
 /// published. It therefore needs no output claim: no ownership files, no
@@ -1988,6 +1987,14 @@ fn image_only_result(
     })
 }
 
+fn task_reserved_stem(task: &Task) -> Option<&str> {
+    task.reserved_stem.as_deref().or_else(|| {
+        task.filename
+            .as_deref()
+            .map(|name| name.strip_suffix(".md").unwrap_or(name))
+    })
+}
+
 fn convert_task(
     task: &Task,
     cfg: &Value,
@@ -1996,13 +2003,11 @@ fn convert_task(
 ) -> markitai_core::DetailedResult<ConversionOutput> {
     image_only_result(
         task,
-        markitai_core::convert_with_publication_detailed(
+        markitai_core::convert_with_normalized_config_detailed(
             &task.source,
-            ConvertOptions {
-                output_dir: task.output.clone(),
-                config: Some(task_config(task, cfg)),
-                ..Default::default()
-            },
+            task.output.clone(),
+            cfg,
+            task_reserved_stem(task),
             context,
             publication,
         ),
@@ -2047,13 +2052,11 @@ fn prepare_item(
     publication: &dyn markitai_core::output::Publication,
 ) -> PreparedItem {
     let progress = begin_item(task, cfg);
-    let conversion = markitai_core::prepare_with_publication(
+    let conversion = markitai_core::prepare_with_normalized_config(
         &task.source,
-        ConvertOptions {
-            output_dir: task.output.clone(),
-            config: Some(task_config(task, cfg)),
-            ..Default::default()
-        },
+        task.output.clone(),
+        cfg,
+        task_reserved_stem(task),
         context,
         publication,
     );
@@ -3416,6 +3419,7 @@ fn cache_command(command: &CacheCommand, cfg: &Value) -> CliResult<i32> {
                     "已清理 LLM 缓存（{llm_count} 条）；URL 抓取缓存清理失败：{error}"
                 ))
             })?;
+            markitai_core::conversion_cache::clear(cfg);
             let cleared = llm_count.saturating_add(fetch_count);
             let spa_count = if *include_spa_domains {
                 Some(markitai_core::spa_domains::clear(cfg).map_err(|error| {

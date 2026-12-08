@@ -82,6 +82,7 @@ struct Tables<'a> {
 impl Layout {
     /// The selected pages' positioned text from the document the page
     /// reader loaded; `None` when it could not load the file.
+    #[cfg(test)]
     pub(super) fn read(
         pdf: Option<&pdf_inspector::LoadedPdf>,
         selected: &HashSet<u32>,
@@ -95,6 +96,17 @@ impl Layout {
         }) else {
             return Err("positioned text could not be decoded");
         };
+        Self::from_items(items, &rotations, geometry)
+    }
+
+    /// Build layout state from already-extracted positioned items so the PDF
+    /// reader shares one positioned-text pass across layout, image placement,
+    /// title selection, running headers/footers and annotations.
+    pub(super) fn from_items(
+        items: Vec<TextItem>,
+        rotations: &std::collections::HashMap<u32, pdf_inspector::PageRotation>,
+        geometry: &BTreeMap<u32, (Frame, Vec<Grid>, Vec<Mark>)>,
+    ) -> std::result::Result<Self, &'static str> {
         if items.len() > MAX_ITEMS || items.iter().map(|i| i.text.len()).sum::<usize>() > MAX_TEXT {
             return Err("positioned text exceeds the layout budget");
         }
@@ -192,6 +204,11 @@ impl Layout {
         self.figures = figures;
     }
 
+    /// Borrow a non-rotated page's positioned text items retained after layout.
+    pub(super) fn page_items(&self, number: u32) -> Option<&[TextItem]> {
+        self.pages.get(&number).map(Vec::as_slice)
+    }
+
     /// Pages are rendered in ascending order: a table ending one page may
     /// continue at the top of the next. `tagged` tells whether the page's
     /// structure tree holds table cells; it is asked only when a borderless
@@ -207,7 +224,7 @@ impl Layout {
         tagged: &dyn Fn() -> bool,
     ) -> Option<(String, bool)> {
         let figures = std::mem::take(&mut self.figures);
-        let items = self.pages.remove(&number)?;
+        let items = self.pages.get(&number)?.clone();
         let continued = self
             .carry
             .table

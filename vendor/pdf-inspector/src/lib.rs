@@ -5437,14 +5437,27 @@ const PARALLEL_LOAD_MIN_BYTES: usize = 256 * 1024;
 fn load_document_bytes(buf: &[u8], password: Option<&str>) -> Result<Document, lopdf::Error> {
     #[cfg(not(target_arch = "wasm32"))]
     if buf.len() < PARALLEL_LOAD_MIN_BYTES {
-        if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(1).build() {
-            // The pool's thread loads for this one, under its decompression
-            // budget (markitai).
-            let budget = lopdf::current_decompress_budget();
-            return pool.install(|| {
-                lopdf::with_current_decompress_budget(budget, || load_document_bytes_here(buf, password))
-            });
+        thread_local! {
+            static SINGLE_THREAD_POOL: std::cell::OnceCell<Option<rayon::ThreadPool>> =
+                const { std::cell::OnceCell::new() };
         }
+        return SINGLE_THREAD_POOL.with(|cell| {
+            let pool = cell.get_or_init(|| {
+                rayon::ThreadPoolBuilder::new().num_threads(1).build().ok()
+            });
+            if let Some(pool) = pool {
+                // The pool's thread loads for this one, under its decompression
+                // budget (markitai).
+                let budget = lopdf::current_decompress_budget();
+                pool.install(|| {
+                    lopdf::with_current_decompress_budget(budget, || {
+                        load_document_bytes_here(buf, password)
+                    })
+                })
+            } else {
+                load_document_bytes_here(buf, password)
+            }
+        });
     }
     load_document_bytes_here(buf, password)
 }

@@ -457,11 +457,38 @@ fn class(encoding: &'static Encoding, lead: u8, trail: u8) -> Class {
 /// the rows after it together as one paragraph).
 pub(super) const LINE_BREAKS: [char; 6] = ['\n', '\r', '\u{0b}', '\u{85}', '\u{2028}', '\u{2029}'];
 
+/// Whether `value` has no characters that require escaping or line-splitting
+/// in a Markdown table cell (`\`, `|`, `<`, CR, LF, VT, or UTF-8 lead bytes
+/// `0xC2`/`0xE2` that could start U+0085, U+2028, or U+2029).
+#[inline]
+fn is_plain_cell(value: &str) -> bool {
+    !value
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\\' | b'|' | b'<' | b'\n' | b'\r' | 0x0b | 0xc2 | 0xe2))
+}
+
+/// Append a plain value (a CSV field, a slide's table cell) directly into `out`
+/// as one Markdown table cell without intermediate allocations on the common
+/// single-line path.
+#[inline]
+fn write_cell(out: &mut String, value: &str) {
+    if is_plain_cell(value) {
+        out.push_str(value.trim());
+    } else {
+        let escaped = literal_breaks(&value.replace('\\', "\\\\").replace('|', "\\|"));
+        out.push_str(&joined_lines(&escaped, false));
+    }
+}
+
 /// A plain value (a CSV field, a slide's table cell) as one Markdown table
 /// cell: `\` and `|` are escaped, a `<br>` written in the value stays text,
 /// and its lines (see [`LINE_BREAKS`]; an Alt+Enter in a sheet) are joined
 /// with `<br>` (see [`cell_lines`]).
 pub(super) fn cell(value: &str) -> String {
+    if is_plain_cell(value) {
+        return value.trim().to_owned();
+    }
     let escaped = literal_breaks(&value.replace('\\', "\\\\").replace('|', "\\|"));
     joined_lines(&escaped, false)
 }
@@ -586,50 +613,132 @@ pub(super) fn table(rows: &[Vec<String>], header: bool) -> String {
     let cells: usize = rows.iter().map(Vec::len).sum();
     let padding = rows.len().saturating_mul(width) - cells;
     let pad = padding <= cells.saturating_mul(4).max(PADDING_FLOOR);
-    let row_text = |row: &[String], width: usize| {
-        format!(
-            "| {} |\n",
-            (0..width)
-                .map(|i| row.get(i).cloned().unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(" | ")
-        )
+    let cell_bytes: usize = rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(String::len)
+        .sum();
+    let total_rows = rows.len() + if header { 1 } else { 2 };
+    let mut output = String::with_capacity(
+        cell_bytes
+            .saturating_add(cells.saturating_mul(3))
+            .saturating_add(total_rows.saturating_mul(5))
+            .saturating_add(width.saturating_mul(6)),
+    );
+    let write_row = |out: &mut String, row: &[String], row_width: usize| {
+        out.push_str("| ");
+        for i in 0..row_width {
+            if i > 0 {
+                out.push_str(" | ");
+            }
+            if let Some(cell) = row.get(i) {
+                out.push_str(cell);
+            }
+        }
+        out.push_str(" |\n");
     };
-    let mut output = String::new();
-    let (first, rest) = if header {
-        (rows[0].clone(), &rows[1..])
+    let rest = if header {
+        write_row(&mut output, &rows[0], width);
+        &rows[1..]
     } else {
-        (vec![String::new(); width], rows)
+        write_row(&mut output, &[], width);
+        rows
     };
-    output.push_str(&row_text(&first, width));
-    output.push_str(&row_text(&vec!["---".into(); width], width));
+    output.push_str("| ");
+    for i in 0..width {
+        if i > 0 {
+            output.push_str(" | ");
+        }
+        output.push_str("---");
+    }
+    output.push_str(" |\n");
     for row in rest {
-        output.push_str(&row_text(row, if pad { width } else { row.len().max(1) }));
+        write_row(&mut output, row, if pad { width } else { row.len().max(1) });
     }
     output
 }
 
 pub(super) fn delimited(source: &str, delimiter: u8) -> Result<Document> {
+    // Pass 1: zero-allocation scan with one reused ByteRecord to compute table
+    // width and total cell count (needed for ragged-table padding policy).
+    let mut record = csv::ByteRecord::new();
+    let mut width = 0usize;
+    let mut row_count = 0usize;
+    let mut total_cells = 0usize;
+    {
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(source.as_bytes());
+        while reader
+            .read_byte_record(&mut record)
+            .map_err(|e| Error::Conversion(format!("Invalid delimited text: {e}")))?
+        {
+            row_count += 1;
+            let len = record.len();
+            if len > width {
+                width = len;
+            }
+            total_cells = total_cells.saturating_add(len);
+        }
+    }
+    if width == 0 || row_count == 0 {
+        return Ok(Document::default());
+    }
+    let padding = row_count.saturating_mul(width).saturating_sub(total_cells);
+    let pad = padding <= total_cells.saturating_mul(4).max(PADDING_FLOOR);
+
+    // Pass 2: stream records directly into one pre-sized Markdown buffer with
+    // zero per-cell String allocations on the common path.
+    let estimated = source
+        .len()
+        .saturating_add(total_cells.saturating_mul(3))
+        .saturating_add(row_count.saturating_mul(5))
+        .saturating_add(width.saturating_mul(6));
+    let mut markdown = String::with_capacity(estimated);
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(false)
         .flexible(true)
         .from_reader(source.as_bytes());
-    let rows = reader
-        .records()
-        .map(|row| {
-            row.map(|row| row.iter().map(cell).collect::<Vec<_>>())
-                .map_err(|e| Error::Conversion(format!("Invalid delimited text: {e}")))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // The reference cuts CSV rows to the header's width and leaves `|` and line
-    // breaks raw, which loses fields and breaks the table; every row is kept
-    // whole and escaped instead.
-    let markdown = table(&rows, true)
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut index = 0usize;
+    while reader
+        .read_byte_record(&mut record)
+        .map_err(|e| Error::Conversion(format!("Invalid delimited text: {e}")))?
+    {
+        if index > 0 {
+            markdown.push('\n');
+        }
+        let target_width = if index == 0 || pad {
+            width
+        } else {
+            record.len().max(1)
+        };
+        markdown.push_str("| ");
+        for col in 0..target_width {
+            if col > 0 {
+                markdown.push_str(" | ");
+            }
+            if let Some(bytes) = record.get(col) {
+                let value = std::str::from_utf8(bytes)
+                    .map_err(|e| Error::Conversion(format!("Invalid delimited text: {e}")))?;
+                write_cell(&mut markdown, value);
+            }
+        }
+        markdown.push_str(" |");
+        if index == 0 {
+            markdown.push_str("\n| ");
+            for col in 0..width {
+                if col > 0 {
+                    markdown.push_str(" | ");
+                }
+                markdown.push_str("---");
+            }
+            markdown.push_str(" |");
+        }
+        index += 1;
+    }
     Ok(Document {
         markdown,
         ..Document::default()
@@ -692,7 +801,10 @@ fn json_within(source: &str, limit: usize) -> Result<Document> {
         }
     }
     let value: Value = serde_json::from_str(source)?;
-    let mut pretty = Limited(Vec::new(), limit);
+    let mut pretty = Limited(
+        Vec::with_capacity(source.len().saturating_mul(2).min(limit)),
+        limit,
+    );
     let mut warnings = Vec::new();
     let text = if serde_json::to_writer_pretty(&mut pretty, &value).is_ok() {
         String::from_utf8(pretty.0).map_err(|e| Error::Conversion(e.to_string()))?

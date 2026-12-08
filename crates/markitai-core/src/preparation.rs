@@ -23,12 +23,47 @@ pub fn prepare_with_publication(
     context: ConvertContext<'_>,
     publication: &dyn output::Publication,
 ) -> PreparedConversion {
+    prepare_inner(source, options, None, context, publication)
+}
+
+/// Like [`prepare_with_publication`], reusing an already-normalized configuration
+/// and optional per-task `reserved_stem` so batches skip re-normalizing the full
+/// configuration schema on every document.
+#[doc(hidden)]
+pub fn prepare_with_normalized_config(
+    source: &str,
+    output_dir: Option<PathBuf>,
+    normalized_config: &Value,
+    reserved_stem: Option<&str>,
+    context: ConvertContext<'_>,
+    publication: &dyn output::Publication,
+) -> PreparedConversion {
+    prepare_inner(
+        source,
+        ConvertOptions {
+            output_dir,
+            ..Default::default()
+        },
+        Some((normalized_config, reserved_stem)),
+        context,
+        publication,
+    )
+}
+
+fn prepare_inner(
+    source: &str,
+    options: ConvertOptions,
+    pre_normalized: Option<(&Value, Option<&str>)>,
+    context: ConvertContext<'_>,
+    publication: &dyn output::Publication,
+) -> PreparedConversion {
     let started = Instant::now();
     let mut scope = None;
     let mut plan = output::PreparedOutput::default();
     let result = convert_inner(
         source,
         options,
+        pre_normalized,
         context,
         Some(publication),
         &mut scope,

@@ -1,13 +1,16 @@
 //! Bounded image decoding and shared asset preparation.
 
 mod heif;
-mod resize;
+pub(crate) mod jpeg;
+pub(crate) mod resize;
 mod svg;
 mod tiff;
 pub(crate) mod webp;
 
 use crate::{Asset, Document, Error, Result, config, output_profiles};
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgb, RgbImage};
+#[cfg(test)]
+use image::Rgb;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -141,13 +144,33 @@ fn rgb_on_white(image: &DynamicImage) -> RgbImage {
         return image.to_rgb8();
     }
     let rgba = image.to_rgba8();
-    RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
-        let pixel = rgba.get_pixel(x, y).0;
-        let alpha = u32::from(pixel[3]);
-        Rgb([0, 1, 2].map(|channel| {
-            ((u32::from(pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
-        }))
-    })
+    let (width, height) = rgba.dimensions();
+    let mut out = vec![0u8; (width as usize) * (height as usize) * 3];
+    for (src, dst) in rgba
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<3>().0.iter_mut())
+    {
+        let alpha = src[3];
+        if alpha == 255 {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        } else if alpha == 0 {
+            dst[0] = 255;
+            dst[1] = 255;
+            dst[2] = 255;
+        } else {
+            let a = u32::from(alpha);
+            let inv = 255 * (255 - a) + 127;
+            dst[0] = ((u32::from(src[0]) * a + inv) / 255) as u8;
+            dst[1] = ((u32::from(src[1]) * a + inv) / 255) as u8;
+            dst[2] = ((u32::from(src[2]) * a + inv) / 255) as u8;
+        }
+    }
+    RgbImage::from_raw(width, height, out).expect("pixels fill the buffer")
 }
 
 fn encode(
@@ -155,7 +178,7 @@ fn encode(
     cfg: &Value,
     force_png: bool,
 ) -> Result<(Vec<u8>, &'static str, &'static str)> {
-    encode_limited(image, cfg, force_png, tiff::MAX_ENCODED)
+    encode_with_threads(image, cfg, force_png, tiff::MAX_ENCODED, 4)
 }
 
 fn encode_limited(
@@ -163,6 +186,16 @@ fn encode_limited(
     cfg: &Value,
     force_png: bool,
     limit: usize,
+) -> Result<(Vec<u8>, &'static str, &'static str)> {
+    encode_with_threads(image, cfg, force_png, limit, 4)
+}
+
+fn encode_with_threads(
+    image: &DynamicImage,
+    cfg: &Value,
+    force_png: bool,
+    limit: usize,
+    resize_threads: usize,
 ) -> Result<(Vec<u8>, &'static str, &'static str)> {
     let width = dimension(cfg, "/image/max_width", 1920).max(1);
     let height = dimension(cfg, "/image/max_height", 99999).max(1);
@@ -183,22 +216,26 @@ fn encode_limited(
         let (new_width, new_height) = resize::fit((image.width(), image.height()), width, height);
         let lossy = lossy && (new_width, new_height) != (image.width(), image.height());
         resized = match image {
-            DynamicImage::ImageRgb8(rgb) if lossy => DynamicImage::ImageRgb8(resize::lanczos3_rgb(
-                rgb.as_raw(),
-                rgb.width(),
-                rgb.height(),
-                3,
-                new_width,
-                new_height,
-            )),
+            DynamicImage::ImageRgb8(rgb) if lossy => {
+                DynamicImage::ImageRgb8(resize::lanczos3_rgb_with_threads(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    3,
+                    new_width,
+                    new_height,
+                    resize_threads,
+                ))
+            }
             DynamicImage::ImageRgba8(rgba) if lossy && opaque_rgba(image) => {
-                DynamicImage::ImageRgb8(resize::lanczos3_rgb(
+                DynamicImage::ImageRgb8(resize::lanczos3_rgb_with_threads(
                     rgba.as_raw(),
                     rgba.width(),
                     rgba.height(),
                     4,
                     new_width,
                     new_height,
+                    resize_threads,
                 ))
             }
             _ => image.resize(width, height, image::imageops::FilterType::Lanczos3),
@@ -223,9 +260,22 @@ fn encode_limited(
             ("webp", "image/webp")
         }
         _ => {
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, quality)
-                .encode_image(&rgb_on_white(image))
-                .map_err(error)?;
+            let owned;
+            let rgb = match image {
+                DynamicImage::ImageRgb8(rgb) => rgb,
+                _ => {
+                    owned = rgb_on_white(image);
+                    &owned
+                }
+            };
+            jpeg::encode_rgb(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                quality,
+                &mut buffer,
+            )
+            .map_err(error)?;
             ("jpg", "image/jpeg")
         }
     };
@@ -467,6 +517,10 @@ enum Outcome {
 
 /// `None` when the image cannot be decoded within the native limits.
 fn convert(bytes: &[u8], cfg: &Value) -> Option<Converted> {
+    convert_with_threads(bytes, cfg, 4)
+}
+
+fn convert_with_threads(bytes: &[u8], cfg: &Value, resize_threads: usize) -> Option<Converted> {
     let (image, format) = decode(bytes).ok()?;
     let (heif, raster) = match format {
         DecodedFormat::Heif(info) => (Some(info), None),
@@ -481,7 +535,7 @@ fn convert(bytes: &[u8], cfg: &Value) -> Option<Converted> {
     let compress = config::enabled(cfg, "/image/compress");
     let outcome = match raster {
         Some(format) if !compress => Outcome::Relabeled(format.extensions_str()[0]),
-        _ => match encode(&image, cfg, !compress) {
+        _ => match encode_with_threads(&image, cfg, !compress, tiff::MAX_ENCODED, resize_threads) {
             Ok((bytes, extension, _)) => Outcome::Encoded(bytes, extension),
             Err(_) => Outcome::EncodeFailed,
         },
@@ -490,39 +544,49 @@ fn convert(bytes: &[u8], cfg: &Value) -> Option<Converted> {
 }
 
 /// Images decoded at once: each holds its decoded pixels (up to
-/// `MAX_DECODED`) while it is converted.
-const CONVERT_THREADS: usize = 4;
+/// `MAX_DECODED`) while it is converted. Flattened with single-threaded resize
+/// inside each worker so multi-image documents scale cleanly without nested
+/// thread-pool contention.
+const CONVERT_THREADS: usize = 8;
 
 /// The conversions of the assets that will reach [`convert`], by index, made
-/// on several threads (decoding, resizing and encoding dominate a document
-/// with pictures, and each image is independent). A duplicate of an earlier
-/// asset and a TIFF are left to the caller, which converts them on demand
-/// with the same function, so the results are those of a serial run.
-fn convert_ahead(assets: &[Asset], cfg: &Value) -> HashMap<usize, Option<Converted>> {
+/// on several threads, along with the SHA-256 digests already computed for
+/// deduplication so `prepare_assets` does not hash every image twice.
+fn convert_ahead(
+    assets: &[Asset],
+    cfg: &Value,
+) -> (HashMap<usize, Option<Converted>>, HashMap<usize, [u8; 32]>) {
     let deduplicate = config::enabled(cfg, "/image/filter/deduplicate");
     let mut seen = HashSet::new();
-    let todo: Vec<usize> = assets
-        .iter()
-        .enumerate()
-        .filter(|(_, asset)| {
-            let extension = Path::new(&asset.name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            (is_image_extension(extension)
-                || image::guess_format(&asset.bytes).is_ok()
-                || heif::signature(&asset.bytes))
-                && !tiff::signature(&asset.bytes)
-                && (!deduplicate || seen.insert(Sha256::digest(&asset.bytes)))
-        })
-        .map(|(index, _)| index)
-        .collect();
+    let mut digests = HashMap::new();
+    let mut todo = Vec::new();
+    for (index, asset) in assets.iter().enumerate() {
+        let extension = Path::new(&asset.name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !(is_image_extension(extension)
+            || image::guess_format(&asset.bytes).is_ok()
+            || heif::signature(&asset.bytes))
+            || tiff::signature(&asset.bytes)
+        {
+            continue;
+        }
+        if deduplicate {
+            let digest: [u8; 32] = Sha256::digest(&asset.bytes).into();
+            digests.insert(index, digest);
+            if !seen.insert(digest) {
+                continue;
+            }
+        }
+        todo.push(index);
+    }
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(CONVERT_THREADS)
         .min(todo.len());
     if workers < 2 {
-        return HashMap::new();
+        return (HashMap::new(), digests);
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(HashMap::with_capacity(todo.len()));
@@ -532,7 +596,8 @@ fn convert_ahead(assets: &[Asset], cfg: &Value) -> HashMap<usize, Option<Convert
                 while let Some(&index) =
                     todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
-                    let converted = convert(&assets[index].bytes, cfg);
+                    // One resize thread per worker avoids nested 4x8 oversubscription.
+                    let converted = convert_with_threads(&assets[index].bytes, cfg, 1);
                     done.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(index, converted);
@@ -540,7 +605,10 @@ fn convert_ahead(assets: &[Asset], cfg: &Value) -> HashMap<usize, Option<Convert
             });
         }
     });
-    done.into_inner().unwrap_or_else(|e| e.into_inner())
+    (
+        done.into_inner().unwrap_or_else(|e| e.into_inner()),
+        digests,
+    )
 }
 
 /// `emf` or `wmf` when `bytes` are a Windows metafile: an Enhanced Metafile
@@ -609,10 +677,11 @@ pub(crate) fn prepare_assets(doc: &mut Document, cfg: &Value) {
     let mut seen: HashMap<_, String> = HashMap::new();
     let mut replacements = HashMap::with_capacity(doc.assets.len());
     let assets = std::mem::take(&mut doc.assets);
-    let mut ahead = convert_ahead(&assets, cfg);
+    let (mut ahead, mut digests) = convert_ahead(&assets, cfg);
     let mut metafiles = 0;
     for (index, mut asset) in assets.into_iter().enumerate() {
         let from = format!(".markitai/assets/{}", asset.name);
+        let mut metafile_rewritten = false;
         // A Windows metafile (a Word chart) is drawn as a PNG by LibreOffice,
         // when it is installed, so that it can be analysed like any picture.
         // Without it the file is kept as it was, with no notice.
@@ -627,6 +696,7 @@ pub(crate) fn prepare_assets(doc: &mut Document, cfg: &Value) {
                         name: format!("{}.png", asset.name),
                         bytes: trim_page(png),
                     };
+                    metafile_rewritten = true;
                 }
                 Ok(None) => {}
                 Err(_) => notice(
@@ -647,7 +717,13 @@ pub(crate) fn prepare_assets(doc: &mut Document, cfg: &Value) {
             prepared.push(asset);
             continue;
         }
-        let digest = Sha256::digest(&asset.bytes);
+        let digest: [u8; 32] = if metafile_rewritten {
+            Sha256::digest(&asset.bytes).into()
+        } else {
+            digests
+                .remove(&index)
+                .unwrap_or_else(|| Sha256::digest(&asset.bytes).into())
+        };
         if config::enabled(cfg, "/image/filter/deduplicate")
             && let Some(target) = seen.get(&digest)
         {
@@ -839,9 +915,8 @@ fn within_vision_limit(image: VisionImage, name: &str) -> VisionImage {
                 .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
                 .is_ok()
         } else {
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
-                .encode_image(&scaled.to_rgb8())
-                .is_ok()
+            let rgb = scaled.to_rgb8();
+            jpeg::encode_rgb(rgb.as_raw(), rgb.width(), rgb.height(), quality, &mut bytes).is_ok()
         };
         if !encoded {
             return image;

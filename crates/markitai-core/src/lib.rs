@@ -5,6 +5,7 @@ mod browser_runtime;
 pub mod build_info;
 pub mod config;
 pub mod console;
+pub mod conversion_cache;
 pub mod document_json;
 mod fetch;
 pub mod fetch_cache;
@@ -42,7 +43,9 @@ pub mod sort;
 mod titles;
 pub mod url_list;
 #[doc(hidden)]
-pub use preparation::{PreparedConversion, prepare_with_publication};
+pub use preparation::{
+    PreparedConversion, prepare_with_normalized_config, prepare_with_publication,
+};
 #[doc(hidden)]
 pub mod provider_batch;
 pub mod provider_management;
@@ -299,7 +302,29 @@ pub fn convert_with_publication_detailed(
     context: ConvertContext<'_>,
     publication: Option<&dyn output::Publication>,
 ) -> DetailedResult<ConversionOutput> {
-    convert_scoped(source, options, context, publication, None)
+    convert_scoped(source, options, None, context, publication, None)
+}
+
+#[doc(hidden)]
+pub fn convert_with_normalized_config_detailed(
+    source: &str,
+    output_dir: Option<PathBuf>,
+    normalized_config: &Value,
+    reserved_stem: Option<&str>,
+    context: ConvertContext<'_>,
+    publication: Option<&dyn output::Publication>,
+) -> DetailedResult<ConversionOutput> {
+    convert_scoped(
+        source,
+        ConvertOptions {
+            output_dir,
+            ..Default::default()
+        },
+        Some((normalized_config, reserved_stem)),
+        context,
+        publication,
+        None,
+    )
 }
 
 /// [`convert_with_context_detailed`] that also keeps, at `html_snapshot`, the
@@ -315,7 +340,7 @@ pub fn convert_with_html_snapshot(
     html_snapshot: &Path,
 ) -> DetailedResult<ConversionOutput> {
     let mut capture = page_capture::PageCapture::default();
-    let result = convert_scoped(source, options, context, None, Some(&mut capture));
+    let result = convert_scoped(source, options, None, context, None, Some(&mut capture));
     if let Some(html) = &capture.html {
         keep_html(html_snapshot, html);
     }
@@ -337,12 +362,13 @@ pub fn convert_with_page_capture(
     context: ConvertContext<'_>,
     capture: &mut page_capture::PageCapture,
 ) -> DetailedResult<ConversionOutput> {
-    convert_scoped(source, options, context, None, Some(capture))
+    convert_scoped(source, options, None, context, None, Some(capture))
 }
 
 fn convert_scoped(
     source: &str,
     options: ConvertOptions,
+    pre_normalized: Option<(&Value, Option<&str>)>,
     context: ConvertContext<'_>,
     publication: Option<&dyn output::Publication>,
     capture: Option<&mut page_capture::PageCapture>,
@@ -351,6 +377,7 @@ fn convert_scoped(
     let result = convert_inner(
         source,
         options,
+        pre_normalized,
         context,
         publication,
         &mut scope,
@@ -366,9 +393,11 @@ fn convert_scoped(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn convert_inner(
     source: &str,
     options: ConvertOptions,
+    pre_normalized: Option<(&Value, Option<&str>)>,
     context: ConvertContext<'_>,
     publication: Option<&dyn output::Publication>,
     document_scope: &mut Option<llm::DocumentScope>,
@@ -384,6 +413,15 @@ fn convert_inner(
             return Err(Error::Config("config must be an object".into()));
         }
         config::normalize(&value)?
+    } else if let Some((normalized, reserved_stem)) = pre_normalized {
+        let mut cfg = normalized.clone();
+        if let Some(stem) = reserved_stem {
+            cfg["output"]["reserved_stem"] = json!(stem);
+            if cfg["output"]["filename"].is_string() {
+                cfg["output"]["filename"] = json!(format!("{stem}.md"));
+            }
+        }
+        cfg
     } else {
         config::load(None, None)?
     };
@@ -442,9 +480,14 @@ fn convert_inner(
     } else {
         office_render::kind(document_extension)
     };
-    let vlm_disabled = config::environment()
-        .get("MARKITAI_NO_VLM_OCR")
-        .is_some_and(|value| config::env_opt_out(value));
+    let vlm_disabled =
+        if config::enabled(&cfg, "/ocr/enabled") && config::enabled(&cfg, "/llm/enabled") {
+            config::environment()
+                .get("MARKITAI_NO_VLM_OCR")
+                .is_some_and(|value| config::env_opt_out(value))
+        } else {
+            false
+        };
     // An Office document's pages are rendered for screenshots, and with OCR
     // only for a vision model: as in Python markitai, `--ocr` adds no local
     // OCR of pages that show the document's own text.
@@ -466,6 +509,7 @@ fn convert_inner(
     let office_ocr_without_renderer =
         office_media_wanted && !office_numbers && !office_render_available();
     let mut office_media_requested = office_media_wanted && !office_ocr_without_renderer;
+    let mut input_file_len = None;
     if !is_url {
         let path = &input_path;
         output::check_user_path(path, config::enabled(&cfg, "/output/allow_symlinks"))?;
@@ -491,6 +535,7 @@ fn convert_inner(
             ));
         }
         if meta.is_file() {
+            input_file_len = Some(meta.len());
             formats::check_not_empty(path, &name_extension)?;
         }
     }
@@ -574,7 +619,68 @@ fn convert_inner(
         && config::enabled(&cfg, "/ocr/enabled")
         && (!config::enabled(&cfg, "/llm/enabled") || vlm_disabled);
     let mut original_attachments = std::collections::HashSet::new();
-    let mut doc = if cloudflare_backend {
+    let has_asset_dest = output_dir.is_some() || stdout_assets.is_some();
+    let pre_asset_stage = (matches!(document_extension, "html" | "htm" | "xhtml")
+        && has_asset_dest)
+        || image_enrichment::enabled(source, &cfg);
+    let local_cache_eligible = !is_url
+        && !cloudflare_backend
+        && !image_input
+        && !office_media_requested
+        && !config::enabled(&cfg, "/ocr/enabled")
+        && conversion_cache::enabled(&cfg, source)
+        && input_file_len.is_some_and(|len| {
+            conversion_cache::worth_caching(document_extension, len, pdf_media_requested)
+        });
+    let mut cached_pdf_bytes: Option<Vec<u8>> = None;
+    let local_cache_key = if local_cache_eligible {
+        let sha = if pdf_media_requested || document_extension == "pdf" {
+            let bytes = std::fs::read(&input_path)?;
+            let sha = conversion_cache::sha256_bytes(&bytes);
+            cached_pdf_bytes = Some(bytes);
+            Some(sha)
+        } else {
+            conversion_cache::sha256_file(&input_path)
+        };
+        sha.map(|input_sha256| {
+            conversion_cache::compute_key(&conversion_cache::KeyInputs {
+                stage: if pre_asset_stage {
+                    "pre-assets"
+                } else {
+                    "post-assets"
+                },
+                input_sha256: &input_sha256,
+                name_extension: &name_extension,
+                document_extension,
+                file_name: pdf_media_requested.then_some(name.as_str()),
+                has_output_dir: output_dir.is_some(),
+                has_asset_dest,
+                pdf_media_requested,
+                office_ocr_without_renderer,
+                cloudflare_wanted_unmet: cloudflare_wanted && !cloudflare_backend,
+                cfg: &cfg,
+            })
+        })
+    } else {
+        None
+    };
+    let mut local_cache_hit = false;
+    let mut doc = if let Some(cached) = local_cache_key
+        .as_deref()
+        .and_then(|key| conversion_cache::get(&cfg, key))
+    {
+        local_cache_hit = true;
+        pdf_has_reliable_text = cached.pdf_has_reliable_text;
+        screenshots = cached.screenshots;
+        let mut document = cached.doc;
+        if cached.had_source {
+            document.metadata.insert(
+                "source".into(),
+                input_path.to_string_lossy().as_ref().into(),
+            );
+        }
+        document
+    } else if cloudflare_backend {
         fetch::cloudflare::convert_file(&input_path, cloudflare_extension, &cfg)?
     } else if image_input {
         let (document, images) = images::extract(&input_path, &cfg, local_ocr)?;
@@ -648,14 +754,13 @@ fn convert_inner(
             }
         }
     } else if pdf_media_requested {
-        let (mut document, captured, reliable) = prepare_pdf_media(
-            &std::fs::read(&input_path)?,
-            &name,
-            output_dir.as_deref(),
-            &cfg,
-            vlm_disabled,
-        )
-        .map_err(formats::explain_damage)?;
+        let pdf_bytes = match cached_pdf_bytes.take() {
+            Some(bytes) => bytes,
+            None => std::fs::read(&input_path)?,
+        };
+        let (mut document, captured, reliable) =
+            prepare_pdf_media(&pdf_bytes, &name, output_dir.as_deref(), &cfg, vlm_disabled)
+                .map_err(formats::explain_damage)?;
         pdf_has_reliable_text = reliable;
         screenshots = captured;
         document.metadata.insert(
@@ -665,8 +770,12 @@ fn convert_inner(
         document.metadata.insert("format".into(), "PDF".into());
         document
     } else if document_extension == "pdf" {
-        let mut document = formats::extract_pdf_with_config(&std::fs::read(&input_path)?, &cfg)
-            .map_err(formats::explain_damage)?;
+        let pdf_bytes = match cached_pdf_bytes.take() {
+            Some(bytes) => bytes,
+            None => std::fs::read(&input_path)?,
+        };
+        let mut document =
+            formats::extract_pdf_with_config(&pdf_bytes, &cfg).map_err(formats::explain_damage)?;
         document.metadata.insert(
             "source".into(),
             input_path.to_string_lossy().as_ref().into(),
@@ -685,29 +794,31 @@ fn convert_inner(
         original_attachments = originals;
         document
     };
-    if let Some(real) = real_extension {
-        doc.warnings
-            .push(formats::retyped_warning(&name_extension, real));
-    }
-    if cloudflare_wanted && !cloudflare_backend {
-        doc.warnings.push("The Cloudflare backend was not used for this file: OCR and screenshots need the native reader's pages, so it was converted natively.".into());
-    }
-    if office_ocr_without_renderer {
-        // The page renderer is built in; LibreOffice alone decides this, so
-        // the notice names only it, with this system's install command.
-        let install = install_libreoffice();
-        let warning = match (config::enabled(&cfg, "/screenshot/enabled"), office_vlm_ocr) {
-            (true, true) => format!(
-                "Page screenshots and OCR of Office pages need LibreOffice (soffice on PATH); the document's own text was converted without them. {install}, or pass --no-screenshot and --no-ocr to skip them."
-            ),
-            (true, false) => format!(
-                "Page screenshots of Office documents need LibreOffice (soffice on PATH); the document's own text was converted without them. {install}, or pass --no-screenshot to skip them."
-            ),
-            _ => format!(
-                "OCR of Office pages needs LibreOffice (soffice on PATH); the document's own text was converted without page OCR. {install}, or pass --no-ocr to skip it."
-            ),
-        };
-        doc.warnings.push(warning);
+    if !local_cache_hit {
+        if let Some(real) = real_extension {
+            doc.warnings
+                .push(formats::retyped_warning(&name_extension, real));
+        }
+        if cloudflare_wanted && !cloudflare_backend {
+            doc.warnings.push("The Cloudflare backend was not used for this file: OCR and screenshots need the native reader's pages, so it was converted natively.".into());
+        }
+        if office_ocr_without_renderer {
+            // The page renderer is built in; LibreOffice alone decides this, so
+            // the notice names only it, with this system's install command.
+            let install = install_libreoffice();
+            let warning = match (config::enabled(&cfg, "/screenshot/enabled"), office_vlm_ocr) {
+                (true, true) => format!(
+                    "Page screenshots and OCR of Office pages need LibreOffice (soffice on PATH); the document's own text was converted without them. {install}, or pass --no-screenshot and --no-ocr to skip them."
+                ),
+                (true, false) => format!(
+                    "Page screenshots of Office documents need LibreOffice (soffice on PATH); the document's own text was converted without them. {install}, or pass --no-screenshot to skip them."
+                ),
+                _ => format!(
+                    "OCR of Office pages needs LibreOffice (soffice on PATH); the document's own text was converted without page OCR. {install}, or pass --no-ocr to skip it."
+                ),
+            };
+            doc.warnings.push(warning);
+        }
     }
     if office_media_requested {
         match office_media::prepare(
@@ -761,7 +872,14 @@ fn convert_inner(
         && !pdf_input
         && config::enabled(&cfg, "/screenshot/screenshot_only")
         && !(config::enabled(&cfg, "/llm/enabled") && config::enabled(&cfg, "/llm/pure"));
-    if !screenshot_only {
+    if !local_cache_hit
+        && pre_asset_stage
+        && let Some(key) = local_cache_key.as_deref()
+    {
+        conversion_cache::put(&cfg, key, &doc, &screenshots, pdf_has_reliable_text);
+    }
+    let skip_asset_pass = local_cache_hit && !pre_asset_stage;
+    if !screenshot_only && !skip_asset_pass {
         // Inline data images become owned assets wherever assets are kept.
         image_enrichment::prepare(
             &mut doc,
@@ -770,12 +888,18 @@ fn convert_inner(
             output_dir.is_some() || stdout_assets.is_some(),
         )?;
     }
-    if !image_input {
+    if !image_input && !skip_asset_pass {
         if original_attachments.is_empty() {
             images::prepare_assets(&mut doc, &cfg);
         } else {
             images::prepare_mail_assets(&mut doc, &cfg, &original_attachments);
         }
+    }
+    if !local_cache_hit
+        && !pre_asset_stage
+        && let Some(key) = local_cache_key.as_deref()
+    {
+        conversion_cache::put(&cfg, key, &doc, &screenshots, pdf_has_reliable_text);
     }
     let fetch_strategy = if is_url {
         doc.metadata
@@ -1126,7 +1250,7 @@ fn convert_inner(
                             &name,
                             &mut result,
                             if text_only { &[] } else { &doc.assets },
-                            if pdf_input || office_media_requested {
+                            if (pdf_input || office_media_requested) && !local_cache_hit {
                                 output::Screenshots::PublishedPages(&screenshots)
                             } else {
                                 output::Screenshots::New(&screenshots)
@@ -1192,7 +1316,7 @@ fn convert_inner(
                         &name,
                         &mut result,
                         if text_only { &[] } else { &doc.assets },
-                        if pdf_input || office_media_requested {
+                        if (pdf_input || office_media_requested) && !local_cache_hit {
                             output::Screenshots::PublishedPages(&screenshots)
                         } else {
                             output::Screenshots::New(&screenshots)
@@ -1261,7 +1385,7 @@ fn convert_inner(
             &name,
             &mut result,
             assets,
-            if pdf_input || office_media_requested {
+            if (pdf_input || office_media_requested) && !local_cache_hit {
                 output::Screenshots::PublishedPages(&screenshots)
             } else {
                 output::Screenshots::New(&screenshots)

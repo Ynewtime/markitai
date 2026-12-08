@@ -1,10 +1,10 @@
 //! Bounded document preparation with three ordered phases and one durable acknowledgement.
-use super::super::{Claim, sync_group::SyncGroup};
+use super::super::{Claim, leases::PathStep, sync_group::SyncGroup};
 use super::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-pub(crate) const MAX_DOCUMENTS: usize = 16;
+pub(crate) const MAX_DOCUMENTS: usize = 64;
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 
 /// A final rendered Markdown member; paths must already belong to the claim.
@@ -87,14 +87,22 @@ impl StagedFile {
         };
         let mut file = builder.prefix(prefix).tempfile_in(parent)?;
         file.write_all(bytes)?;
-        let proof = observe_regular_bounded(file.path(), bytes.len() as u64)?
-            .ok_or_else(|| mismatch("prepared file disappeared"))?;
-        if proof.kind != Kind::Regular
-            || proof.bytes != bytes.len() as u64
-            || proof.sha256 != markitai_core::hex(Sha256::digest(bytes))
+        let held = platform::file_status(file.as_file())?;
+        let named = platform::status(file.path())?;
+        let expected_len = bytes.len() as u64;
+        if !same_observation(&named, &held)
+            || !held.metadata().is_file()
+            || held.metadata().file_type().is_symlink()
+            || held.metadata().len() != expected_len
         {
             return Err(mismatch("prepared file differs from its rendered bytes"));
         }
+        let proof = Proof {
+            identity: identity(&named),
+            kind: Kind::Regular,
+            bytes: expected_len,
+            sha256: markitai_core::hex(Sha256::digest(bytes)),
+        };
         Ok(Self {
             file: Some(file),
             proof,
@@ -115,6 +123,9 @@ impl StagedFile {
     }
     fn install(&mut self, target: &Path, replace: bool) -> Result<File> {
         self.verify()?;
+        self.install_verified(target, replace)
+    }
+    fn install_verified(&mut self, target: &Path, replace: bool) -> Result<File> {
         let file = self.file.take().expect("verified prepared file exists");
         let result = if replace {
             platform::persist(file, target)
@@ -187,10 +198,15 @@ impl PreparedDocument {
         let paths = member_paths(leases)?;
         let receipt_target = receipt_path(leases, owner, &paths)?;
         let receipt_expected = record_proof(leases, &receipt_target)?;
-        let existing = read_receipt(leases, &receipt_target)?;
-        if record_proof(leases, &receipt_target)? != receipt_expected {
-            return Err(mismatch("publication receipt changed during preparation"));
-        }
+        let existing = if receipt_expected.is_some() {
+            let existing = read_receipt(leases, &receipt_target)?;
+            if record_proof(leases, &receipt_target)? != receipt_expected {
+                return Err(mismatch("publication receipt changed during preparation"));
+            }
+            existing
+        } else {
+            None
+        };
         if let Some(receipt) = &existing {
             validate_receipt(receipt, leases.parent(), owner, &paths)?;
         }
@@ -297,14 +313,16 @@ impl PreparedDocument {
         self.bytes
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate_in(&self, step: &mut PathStep, verify_stages: bool) -> Result<()> {
         let leases = &self.claim.leases;
         for member in &self.members {
-            let path = leases.validate_member(&member.target)?;
+            let path = leases.validate_member_in(&member.target, step)?;
             if observe(&path)? != member.expected {
                 return Err(mismatch("output changed after group preparation"));
             }
-            member.stage.verify()?;
+            if verify_stages {
+                member.stage.verify()?;
+            }
         }
         let directory = records_directory(leases, false)?
             .ok_or_else(|| mismatch("publication receipt directory disappeared"))?;
@@ -375,8 +393,9 @@ impl PublicationGroup {
         if self.documents.is_empty() {
             return Ok(Vec::new());
         }
+        let mut step = PathStep::default();
         for document in &self.documents {
-            document.validate()?;
+            document.validate_in(&mut step, true)?;
         }
         let mut data = SyncGroup::new();
         let mut stage_parents = BTreeSet::new();
@@ -406,8 +425,8 @@ impl PublicationGroup {
         let mut receipts = SyncGroup::new();
         let mut receipt_parents = BTreeSet::new();
         for (index, document) in self.documents.iter_mut().enumerate() {
-            document.validate()?;
-            let installed = document.receipt.install(
+            document.validate_in(&mut PathStep::default(), false)?;
+            let installed = document.receipt.install_verified(
                 &document.receipt_target,
                 document.receipt_expected.is_some(),
             )?;
