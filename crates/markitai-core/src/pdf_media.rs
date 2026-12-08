@@ -721,10 +721,7 @@ pub(crate) fn capture_external_pdf(
         budget.pixels(size.0, size.1)?;
         sizes.push((size, dpi));
     }
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8)
-        .min(sizes.len());
+    let workers = crate::available_parallelism().min(8).min(sizes.len());
     if workers >= 2 {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let slots: Vec<std::sync::Mutex<Option<Result<EncodedShot>>>> = (0..sizes.len())
@@ -1145,8 +1142,7 @@ fn prepare_with(
     let render_bytes = drawn.as_deref().unwrap_or(bytes);
     let any_recognize = render_indices.iter().any(|&index| plan.recognize[index]);
     let parallel_shots = if plan.screenshots && !any_recognize && render_indices.len() >= 2 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
+        crate::available_parallelism()
             .min(8)
             .min(render_indices.len())
     } else {

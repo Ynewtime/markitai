@@ -75,14 +75,34 @@ pub fn check_user_directory(path: &Path, allow_symlinks: bool) -> Result<()> {
 }
 
 fn check_user_paths(paths: &[&Path], allow_symlinks: bool, directory: bool) -> Result<()> {
+    let mut checked = Vec::new();
+    check_user_paths_with_checked(paths, allow_symlinks, directory, &mut checked)
+}
+
+fn check_user_paths_with_checked(
+    paths: &[&Path],
+    allow_symlinks: bool,
+    directory: bool,
+    checked: &mut Vec<PathBuf>,
+) -> Result<()> {
     if allow_symlinks {
         return Ok(());
     }
-    let mut checked = Vec::new();
     for path in paths {
-        check_user_links(path, directory, &mut checked, &mut Vec::new())?;
+        check_user_links(path, directory, checked, &mut Vec::new())?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct DirCheck {
+    /// Whether the target directory itself was observed as an existing
+    /// non-symlink directory.
+    existing_dir: bool,
+    /// Whether every lexical ancestor of the target directory also satisfies
+    /// strict [`check_path`] (no symlink at the target, and no non-root symlink
+    /// above it).
+    strict_ok: bool,
 }
 
 fn link_policy_error(path: &Path, reason: &str) -> Error {
@@ -98,11 +118,22 @@ fn check_user_links(
     checked: &mut Vec<std::path::PathBuf>,
     resolving: &mut Vec<crate::platform::FileId>,
 ) -> Result<()> {
+    check_user_links_observed(path, directory, checked, resolving, None)
+}
+
+fn check_user_links_observed(
+    path: &Path,
+    directory: bool,
+    checked: &mut Vec<std::path::PathBuf>,
+    resolving: &mut Vec<crate::platform::FileId>,
+    mut dir_check: Option<&mut DirCheck>,
+) -> Result<()> {
     let absolute = std::path::absolute(path)?;
     for ancestor in absolute.ancestors() {
+        let is_target = ancestor == absolute;
         // Check a document leaf even when an earlier member walked through it
         // as a directory. Only trusted directory observations are reusable.
-        let leaf = ancestor == absolute && !directory;
+        let leaf = is_target && !directory;
         if !leaf && checked.iter().any(|seen| seen == ancestor) {
             continue;
         }
@@ -113,6 +144,12 @@ fn check_user_links(
             Err(_) => continue,
         };
         if !metadata.file_type().is_symlink() {
+            if is_target
+                && metadata.is_dir()
+                && let Some(check) = dir_check.as_deref_mut()
+            {
+                check.existing_dir = true;
+            }
             if !leaf {
                 checked.push(ancestor.to_owned());
             }
@@ -130,6 +167,11 @@ fn check_user_links(
             ));
         }
         let root_owned = crate::platform::root_owned(&metadata);
+        if (is_target || !root_owned)
+            && let Some(check) = dir_check.as_deref_mut()
+        {
+            check.strict_ok = false;
+        }
         if !root_owned && !status.owned_by_current_user() {
             return Err(link_policy_error(
                 ancestor,
@@ -163,7 +205,7 @@ fn check_user_links(
             ancestor.parent().unwrap_or(Path::new("")).join(target)
         };
         resolving.push(status.id());
-        let result = check_user_links(&target, true, checked, resolving);
+        let result = check_user_links_observed(&target, true, checked, resolving, None);
         resolving.pop();
         result?;
         checked.push(ancestor.to_owned());
@@ -179,10 +221,17 @@ pub(crate) fn check_paths(paths: &[&Path], allow_symlinks: bool) -> Result<()> {
     if allow_symlinks {
         return Ok(());
     }
+    let mut observed: Vec<(PathBuf, Option<bool>)> = Vec::new();
+    check_paths_observed(paths, paths.len() > 1, &mut observed)
+}
+
+fn check_paths_observed(
+    paths: &[&Path],
+    cache: bool,
+    observed: &mut Vec<(PathBuf, Option<bool>)>,
+) -> Result<()> {
     // (ancestor, symbolic link owned by root); `None` is an ordinary entry or
     // a failed lookup, which this policy has always ignored.
-    let mut observed: Vec<(std::path::PathBuf, Option<bool>)> = Vec::new();
-    let shared = paths.len() > 1;
     for path in paths {
         let absolute = std::path::absolute(path)?;
         for ancestor in absolute.ancestors() {
@@ -193,7 +242,7 @@ pub(crate) fn check_paths(paths: &[&Path], allow_symlinks: bool) -> Result<()> {
                         .ok()
                         .filter(|metadata| metadata.file_type().is_symlink())
                         .map(|metadata| crate::platform::root_owned(&metadata));
-                    if shared {
+                    if cache {
                         observed.push((ancestor.to_owned(), link));
                     }
                     link
@@ -1121,16 +1170,38 @@ pub(crate) fn write_document_mode(
         .lock()
         .map_err(|_| Error::Conversion("Output lock poisoned".into()))?;
     let allow_symlinks = config::enabled(cfg, "/output/allow_symlinks");
-    check_user_directory(dir, allow_symlinks)?;
+    let mut checked_dirs = Vec::new();
+    let mut dir_check = DirCheck {
+        existing_dir: false,
+        strict_ok: true,
+    };
+    if !allow_symlinks {
+        check_user_links_observed(
+            dir,
+            true,
+            &mut checked_dirs,
+            &mut Vec::new(),
+            Some(&mut dir_check),
+        )?;
+    }
     let explicit_name = cfg.pointer("/output/filename").and_then(Value::as_str);
     let name = resolved_stem(name, cfg)?;
-    std::fs::create_dir_all(dir)?;
+    if !dir_check.existing_dir {
+        std::fs::create_dir_all(dir)?;
+    }
     // User aliases end at this boundary. Asset and image-index metadata below
     // the physical parent retains its strict no-follow path policy.
-    let physical_dir = check_path(dir, allow_symlinks)
-        .is_err()
-        .then(|| crate::platform::canonicalize(dir))
-        .transpose()?;
+    let physical_dir = if allow_symlinks || (dir_check.existing_dir && dir_check.strict_ok) {
+        None
+    } else {
+        check_path(dir, allow_symlinks)
+            .is_err()
+            .then(|| crate::platform::canonicalize(dir))
+            .transpose()?
+    };
+    if physical_dir.is_some() || !dir_check.existing_dir {
+        checked_dirs.clear();
+    }
     let dir = physical_dir.as_deref().unwrap_or(dir);
     let mode = cfg
         .pointer("/output/on_conflict")
@@ -1141,7 +1212,12 @@ pub(crate) fn write_document_mode(
     loop {
         let base = dir.join(format!("{stem}.md"));
         let enhanced = dir.join(format!("{stem}.llm.md"));
-        check_user_paths(&[&base, &enhanced], allow_symlinks, false)?;
+        check_user_paths_with_checked(
+            &[&base, &enhanced],
+            allow_symlinks,
+            false,
+            &mut checked_dirs,
+        )?;
         if publication.is_some() || !base.exists() && !enhanced.exists() || mode == "overwrite" {
             break;
         }
@@ -1164,29 +1240,43 @@ pub(crate) fn write_document_mode(
     };
     let mut replacements = HashMap::with_capacity(assets.len());
     let mut published: Vec<(PathBuf, &Vec<u8>)> = Vec::new();
-    for asset in assets {
-        let extension = Path::new(&asset.name)
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("bin");
-        let safe_extension: String = extension
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .take(12)
-            .collect();
-        let digest = crate::hex(Sha256::digest(&asset.bytes));
-        let filename = format!("{}.{}", &digest[..24], safe_extension);
-        let path = join_relative(dir, asset_prefix).join(&filename);
-        check_path(&path, allow_symlinks)?;
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        if !result.assets.contains(&path) {
-            published.push((path.clone(), &asset.bytes));
+    if !assets.is_empty() {
+        let asset_dir = join_relative(dir, asset_prefix);
+        let mut observed_assets: Vec<(PathBuf, Option<bool>)> = Vec::new();
+        if !allow_symlinks {
+            check_paths_observed(&[&asset_dir], true, &mut observed_assets)?;
         }
-        let before = format!("{asset_prefix}/{}", asset.name);
-        let after = format!("{asset_prefix}/{filename}");
-        replacements.entry(before).or_insert(after);
-        if !result.assets.contains(&path) {
-            result.assets.push(path);
+        let asset_dir_ready = std::fs::symlink_metadata(&asset_dir)
+            .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_dir());
+        if !asset_dir_ready {
+            std::fs::create_dir_all(&asset_dir)?;
+            observed_assets.clear();
+        }
+        for asset in assets {
+            let extension = Path::new(&asset.name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("bin");
+            let safe_extension: String = extension
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(12)
+                .collect();
+            let digest = crate::hex(Sha256::digest(&asset.bytes));
+            let filename = format!("{}.{}", &digest[..24], safe_extension);
+            let path = asset_dir.join(&filename);
+            if !allow_symlinks {
+                check_paths_observed(&[&path], true, &mut observed_assets)?;
+            }
+            if !result.assets.contains(&path) {
+                published.push((path.clone(), &asset.bytes));
+            }
+            let before = format!("{asset_prefix}/{}", asset.name);
+            let after = format!("{asset_prefix}/{filename}");
+            replacements.entry(before).or_insert(after);
+            if !result.assets.contains(&path) {
+                result.assets.push(path);
+            }
         }
     }
     crate::asset_store::insert_or_verify_all(&published)?;
@@ -1315,15 +1405,33 @@ pub(crate) fn publish_page_screenshots(
         .lock()
         .map_err(|_| Error::Conversion("Output publication lock poisoned".into()))?;
     let allow_symlinks = config::enabled(cfg, "/output/allow_symlinks");
-    check_user_directory(dir, allow_symlinks)?;
+    let mut dir_check = DirCheck {
+        existing_dir: false,
+        strict_ok: true,
+    };
+    if !allow_symlinks {
+        check_user_links_observed(
+            dir,
+            true,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(&mut dir_check),
+        )?;
+    }
     if screenshots.is_empty() {
         return Ok(());
     }
-    std::fs::create_dir_all(dir)?;
-    let physical_dir = check_path(dir, allow_symlinks)
-        .is_err()
-        .then(|| crate::platform::canonicalize(dir))
-        .transpose()?;
+    if !dir_check.existing_dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    let physical_dir = if allow_symlinks || (dir_check.existing_dir && dir_check.strict_ok) {
+        None
+    } else {
+        check_path(dir, allow_symlinks)
+            .is_err()
+            .then(|| crate::platform::canonicalize(dir))
+            .transpose()?
+    };
     let dir = physical_dir.as_deref().unwrap_or(dir);
     for screenshot in screenshots {
         let path = publish_screenshot(dir, screenshot, allow_symlinks)?;
@@ -2761,6 +2869,110 @@ mod path_check_tests {
         assert!(check_path(system, false).is_err());
         assert!(check_paths(&[&below, system], false).is_err());
         check_paths(&[&below, &below], false).unwrap();
+    }
+
+    #[test]
+    fn write_document_mode_preserves_leaf_and_asset_symlink_protection_with_dir_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonicalize(temp.path()).unwrap();
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = root.join("alias");
+        symlink(&real, &alias).unwrap();
+
+        // Leaf symlink inside an existing plain directory is still rejected.
+        let target_file = root.join("outside.md");
+        std::fs::write(&target_file, b"outside").unwrap();
+        symlink(&target_file, real.join("doc.md")).unwrap();
+        let cfg = config::defaults();
+        let mut result = ConversionOutput {
+            source: "doc.txt".into(),
+            markdown: "hello".into(),
+            ..Default::default()
+        };
+        let err = write_document_mode(
+            &real,
+            "doc",
+            &mut result,
+            &[],
+            Screenshots::New(&[]),
+            &cfg,
+            WritePolicy {
+                publication: None,
+                prepared: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("document leaf is a link"), "{err}");
+
+        // User-owned directory symlink resolves to its physical parent for outputs & assets.
+        let mut via_alias = ConversionOutput {
+            source: "fresh.txt".into(),
+            markdown: "![a](.markitai/assets/a.bin) ![b](.markitai/assets/b.bin)".into(),
+            ..Default::default()
+        };
+        let assets = [
+            Asset {
+                name: "a.bin".into(),
+                bytes: b"asset-a".to_vec(),
+            },
+            Asset {
+                name: "b.bin".into(),
+                bytes: b"asset-b".to_vec(),
+            },
+        ];
+        write_document_mode(
+            &alias,
+            "fresh",
+            &mut via_alias,
+            &assets,
+            Screenshots::New(&[]),
+            &cfg,
+            WritePolicy {
+                publication: None,
+                prepared: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            via_alias.output_path.as_deref(),
+            Some(real.join("fresh.md").as_path())
+        );
+        assert_eq!(via_alias.assets.len(), 2);
+        assert!(
+            via_alias
+                .assets
+                .iter()
+                .all(|p| p.starts_with(&real) && p.is_file())
+        );
+
+        // Symlink asset directory is still rejected before creating or writing assets.
+        let bad = root.join("bad");
+        std::fs::create_dir_all(bad.join(".markitai")).unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, bad.join(".markitai/assets")).unwrap();
+        let mut bad_result = ConversionOutput {
+            source: "bad.txt".into(),
+            markdown: "![a](.markitai/assets/a.bin)".into(),
+            ..Default::default()
+        };
+        let err = write_document_mode(
+            &bad,
+            "bad",
+            &mut bad_result,
+            &assets[..1],
+            Screenshots::New(&[]),
+            &cfg,
+            WritePolicy {
+                publication: None,
+                prepared: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Symlink access is disabled"), "{err}");
     }
 }
 

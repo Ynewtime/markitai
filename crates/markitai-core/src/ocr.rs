@@ -386,7 +386,7 @@ pub(crate) fn thread_budget() -> usize {
     *BUDGET.get_or_init(|| {
         budget_from(
             std::env::var(THREADS_VARIABLE).ok().as_deref(),
-            std::thread::available_parallelism().map_or(1, |n| n.get()),
+            crate::available_parallelism(),
         )
     })
 }

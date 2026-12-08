@@ -97,6 +97,16 @@ pub fn newer_format(found: &str, current: &str) -> bool {
         .is_some_and(|(found, current)| found > current)
 }
 
+/// Cached logical parallelism for worker pools inside this process.
+///
+/// Calling `std::thread::available_parallelism()` repeatedly executes
+/// `sched_getaffinity` and reads `/proc/self/cgroup` on Linux on every call.
+pub(crate) fn available_parallelism() -> usize {
+    static PARALLELISM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PARALLELISM
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+}
+
 /// Lowercase hexadecimal spelling of digest bytes, as `{:x}` rendered them
 /// before `sha2` 0.11 (whose output arrays do not implement `LowerHex`).
 #[doc(hidden)]

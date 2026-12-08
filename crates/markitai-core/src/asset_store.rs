@@ -27,8 +27,12 @@ const PUBLISH_THREADS: usize = 4;
 /// threads when there are several. The error of the earliest failing asset is
 /// returned, as it would be one by one; later assets may have been published.
 pub(crate) fn insert_or_verify_all(assets: &[(PathBuf, &Vec<u8>)]) -> Result<()> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
+    if assets.len() < 2 {
+        return assets
+            .iter()
+            .try_for_each(|(path, bytes)| insert_or_verify(path, bytes));
+    }
+    let threads = crate::available_parallelism()
         .min(PUBLISH_THREADS)
         .min(assets.len());
     if threads < 2 {

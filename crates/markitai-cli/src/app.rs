@@ -1861,27 +1861,35 @@ fn check_llm_keys(cfg: &Value, cli: &Cli) -> CliResult<()> {
 fn reserve_batch_names(tasks: &mut [Task], cfg: &Value) -> CliResult<()> {
     use std::collections::{HashMap, HashSet};
     let mut claimed = HashSet::<(PathBuf, String)>::new();
+    let mut prepared_parents = HashMap::<PathBuf, PathBuf>::new();
     let mut case_rules = HashMap::<PathBuf, bool>::new();
     let mut next_versions = HashMap::<(PathBuf, String), u64>::new();
     let mode = cfg["output"]["on_conflict"].as_str().unwrap_or("rename");
+    let allow_symlinks = config::enabled(cfg, "/output/allow_symlinks");
+    let json = document_output::wanted(cfg);
     // Durable creation of every missing output directory shares one media
-    // fence per volume; the per-task preparation below then finds them.
+    // fence per volume; the per-parent preparation below then validates each
+    // unique directory once before name probing.
     crate::output_claims::prepare_output_ancestors(
         tasks.iter().filter_map(|task| task.output.as_deref()),
-        config::enabled(cfg, "/output/allow_symlinks"),
+        allow_symlinks,
     )
     .map_err(runtime)?;
     for task in tasks {
-        let Some(directory) = task.output.as_deref() else {
+        let Some(raw_directory) = task.output.as_deref() else {
             continue;
         };
         // Name probing must not create unsynchronized output ancestors that
         // later claim acquisition would mistake for an established directory.
-        let directory = crate::output_claims::prepare_namespace_parent(
-            directory,
-            config::enabled(cfg, "/output/allow_symlinks"),
-        )
-        .map_err(runtime)?;
+        let directory = if let Some(prepared) = prepared_parents.get(raw_directory) {
+            prepared.clone()
+        } else {
+            let prepared =
+                crate::output_claims::prepare_namespace_parent(raw_directory, allow_symlinks)
+                    .map_err(runtime)?;
+            prepared_parents.insert(raw_directory.to_owned(), prepared.clone());
+            prepared
+        };
         let folds = *case_rules.entry(directory.clone()).or_insert_with(|| {
             tempfile::Builder::new()
                 .prefix(".MarkitaiCaseProbe-")
@@ -1918,7 +1926,6 @@ fn reserve_batch_names(tasks: &mut [Task], cfg: &Value) -> CliResult<()> {
                 },
             )
         };
-        let json = document_output::wanted(cfg);
         let occupied = |stem: &str| {
             [".md", ".llm.md", ".json"].iter().any(|suffix| {
                 (json || *suffix != ".json")
@@ -4026,5 +4033,48 @@ mod tests {
             );
             assert!(!dir.path().join("shared.md").exists());
         }
+    }
+
+    #[test]
+    fn reservations_deduplicate_parents_across_distinct_and_shared_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub_a = dir.path().join("a");
+        let sub_b = dir.path().join("b");
+        let mut tasks = vec![
+            Task {
+                source: "a1.txt".into(),
+                display: "a1.txt".into(),
+                report_key: "a/a1.txt".into(),
+                output: Some(sub_a.clone()),
+                filename: Some("doc.md".into()),
+                reserved_stem: None,
+                source_file: None,
+            },
+            Task {
+                source: "a2.txt".into(),
+                display: "a2.txt".into(),
+                report_key: "a/a2.txt".into(),
+                output: Some(sub_a.clone()),
+                filename: Some("doc.md".into()),
+                reserved_stem: None,
+                source_file: None,
+            },
+            Task {
+                source: "b1.txt".into(),
+                display: "b1.txt".into(),
+                report_key: "b/b1.txt".into(),
+                output: Some(sub_b.clone()),
+                filename: Some("doc.md".into()),
+                reserved_stem: None,
+                source_file: None,
+            },
+        ];
+        let cfg = config::defaults();
+        reserve_batch_names(&mut tasks, &cfg).unwrap();
+        assert_eq!(tasks[0].reserved_stem.as_deref(), Some("doc"));
+        assert_eq!(tasks[1].reserved_stem.as_deref(), Some("doc.v2"));
+        assert_eq!(tasks[2].reserved_stem.as_deref(), Some("doc"));
+        assert!(sub_a.is_dir());
+        assert!(sub_b.is_dir());
     }
 }

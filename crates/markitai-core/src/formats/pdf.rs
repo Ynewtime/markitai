@@ -1729,8 +1729,7 @@ fn extract_pages_inner(
         (number, id, inspection, content, page_shapes, page_charts)
     };
     let parallel_workers = if page_ids.len() >= 16 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
+        crate::available_parallelism()
             .min(4)
             .min(page_ids.len() / 8)
     } else {

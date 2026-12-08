@@ -992,12 +992,22 @@ fn updated_entry(
     Ok(Some(entry))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prepare_event(
+    snapshot: &Snapshot,
+    event: Event,
+    scope: &Scope,
+    allow_symlinks: bool,
+) -> Result<Event> {
+    prepare_event_with_entry(snapshot, event, scope, allow_symlinks).map(|(event, _)| event)
+}
+
+pub(super) fn prepare_event_with_entry(
     snapshot: &Snapshot,
     mut event: Event,
     scope: &Scope,
     allow_symlinks: bool,
-) -> Result<Event> {
+) -> Result<(Event, Entry)> {
     // One consistent filesystem observation for this pure validation.
     let _paths = super::paths::Scope::enter();
     let entry = updated_entry(snapshot, &event, scope, allow_symlinks)?
@@ -1009,15 +1019,14 @@ pub(crate) fn prepare_event(
     // Move the supplied event instead of cloning an arbitrary data payload.
     // Only explicit paths are changed; absent fields and clear operations keep
     // their distinct replay meanings.
-    for (field, path) in [("output", entry.output), ("target", entry.target)] {
+    for (field, path) in [("output", &entry.output), ("target", &entry.target)] {
         if data.contains_key(field)
             && let Some(path) = path
         {
             let text = path
-                .into_os_string()
-                .into_string()
-                .map_err(|_| invalid("journal destination is not UTF-8"))?;
-            data.insert(field.into(), Value::String(text));
+                .to_str()
+                .ok_or_else(|| invalid("journal destination is not UTF-8"))?;
+            data.insert(field.into(), Value::String(text.to_owned()));
         }
     }
     if matches!(event.key, ItemKey::Url(_))
@@ -1039,7 +1048,21 @@ pub(crate) fn prepare_event(
             .map_err(|_| invalid("journal URL source is not UTF-8"))?;
         data.insert("source_file".into(), Value::String(source));
     }
-    Ok(event)
+    Ok((event, entry))
+}
+
+pub(super) fn commit_prepared_entry(snapshot: &mut Snapshot, event: &Event, entry: Entry) {
+    match &event.key {
+        ItemKey::File(key) => {
+            snapshot.documents.insert(key.clone(), entry);
+        }
+        ItemKey::Url(key) => {
+            snapshot.urls.insert(key.clone(), entry);
+        }
+    }
+    if let (Some(checkpoint), Some(fence)) = (&mut snapshot.checkpoint, &event.fence) {
+        checkpoint.applied_sequence = fence.sequence;
+    }
 }
 
 pub(crate) fn prepare_checkpoint(

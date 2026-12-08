@@ -104,8 +104,7 @@ pub(crate) fn lanczos3_rgb_with_threads(
     let stride = width as usize * channels;
     let row_bytes = new_width as usize * 3;
     let mut out = vec![0u8; row_bytes * new_height as usize];
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
+    let threads = crate::available_parallelism()
         .min(max_threads.max(1))
         .min(new_height as usize / 16 + 1);
     let render_band = |band_start: usize, rows: &mut [u8]| {

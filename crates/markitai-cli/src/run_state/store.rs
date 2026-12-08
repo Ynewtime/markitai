@@ -26,8 +26,8 @@ pub(crate) struct StateStore {
     allow_symlinks: bool,
     limits: Limits,
     snapshot: Option<Snapshot>,
-    pending: Vec<Vec<u8>>,
-    pending_bytes: usize,
+    pending: Vec<u8>,
+    pending_events: usize,
     journal_bytes: usize,
     // Set only after the current journal entry and data are durably synced.
     journal_synced_identity: Option<FileId>,
@@ -133,7 +133,7 @@ impl StateStore {
             limits,
             snapshot: None,
             pending: Vec::new(),
-            pending_bytes: 0,
+            pending_events: 0,
             journal_bytes: 0,
             journal_synced_identity: None,
             durable_sequence: 0,
@@ -168,6 +168,7 @@ impl StateStore {
             self.allow_symlinks,
             self.limits.journal_bytes,
         )? {
+            let _paths = super::paths::Scope::enter();
             let exceeded = bytes.len() > self.limits.journal_bytes;
             if exceeded {
                 bytes.truncate(self.limits.journal_bytes);
@@ -317,8 +318,12 @@ impl StateStore {
                 scope: self.scope.clone(),
             });
         }
-        let snapshot = codec::prepare_checkpoint(snapshot, &self.scope, self.allow_symlinks)?;
-        let bytes = codec::encode(&snapshot, &self.scope, self.allow_symlinks, self.limits)?;
+        let (snapshot, bytes) = {
+            let _paths = super::paths::Scope::enter();
+            let snapshot = codec::prepare_checkpoint(snapshot, &self.scope, self.allow_symlinks)?;
+            let bytes = codec::encode(&snapshot, &self.scope, self.allow_symlinks, self.limits)?;
+            (snapshot, bytes)
+        };
         // Refuse a batch whose finished state could not be compacted now,
         // before any paid work, instead of at its final compaction.
         let unfinished = snapshot
@@ -391,33 +396,40 @@ impl StateStore {
         // Preparing and applying this event validate the same paths: one
         // observation serves both, unless compaction writes in between.
         let mut paths = Some(super::paths::Scope::enter());
-        let event = codec::prepare_event(snapshot, event, &self.scope, self.allow_symlinks)?;
-        let mut line = codec::encode_event_limited(&event, self.limits.line_bytes)?;
+        let (event, entry) =
+            codec::prepare_event_with_entry(snapshot, event, &self.scope, self.allow_symlinks)?;
+        let line = codec::encode_event_limited(&event, self.limits.line_bytes)?;
         if line.len() > self.limits.line_bytes {
             return Err(Error::Limit("journal line"));
         }
-        line.push(b'\n');
-        if line.len() > self.limits.journal_bytes {
+        let line_with_newline = line.len().saturating_add(1);
+        if line_with_newline > self.limits.journal_bytes {
             return Err(Error::Limit("journal bytes"));
         }
-        if self
+        let compacted = self
             .journal_bytes
-            .saturating_add(self.pending_bytes)
-            .saturating_add(line.len())
-            > self.limits.journal_bytes
-        {
+            .saturating_add(self.pending.len())
+            .saturating_add(line_with_newline)
+            > self.limits.journal_bytes;
+        if compacted {
             drop(paths.take());
             // The next flush completes this compaction's durable fence.
             self.compact_with(Commit::Ordered)?;
             paths = Some(super::paths::Scope::enter());
         }
         let snapshot = self.snapshot.as_mut().unwrap();
-        if !codec::apply_event(snapshot, &event, &self.scope, self.allow_symlinks)? {
-            return Err(Error::Invalid("state mutation was not applied".into()));
+        if compacted {
+            if !codec::apply_event(snapshot, &event, &self.scope, self.allow_symlinks)? {
+                return Err(Error::Invalid("state mutation was not applied".into()));
+            }
+        } else {
+            codec::commit_prepared_entry(snapshot, &event, entry);
         }
         drop(paths);
-        self.pending_bytes += line.len();
-        self.pending.push(line);
+        self.pending.reserve(line_with_newline);
+        self.pending.extend_from_slice(&line);
+        self.pending.push(b'\n');
+        self.pending_events += 1;
         Ok(sequence)
     }
 
@@ -507,13 +519,15 @@ impl StateStore {
         }
         #[cfg(test)]
         if self.take_fault(FaultPoint::PartialJournalAppend) {
-            let first = &self.pending[0];
-            file.write_all(&first[..first.len() / 2])?;
+            let first_len = self
+                .pending
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(self.pending.len(), |index| index + 1);
+            file.write_all(&self.pending[..first_len / 2])?;
             return Err(injected_error());
         }
-        for line in &self.pending {
-            file.write_all(line)?;
-        }
+        file.write_all(&self.pending)?;
         file.flush()?;
         #[cfg(test)]
         self.fail_at(FaultPoint::BeforeJournalSync)?;
@@ -533,9 +547,9 @@ impl StateStore {
         }
         fence.durable()?;
         self.journal_synced_identity = identity;
-        self.journal_bytes += self.pending_bytes;
-        self.pending_bytes = 0;
+        self.journal_bytes += self.pending.len();
         self.pending.clear();
+        self.pending_events = 0;
         Ok(self.fenced())
     }
 
@@ -609,8 +623,8 @@ impl StateStore {
         }
         self.journal_synced_identity = None;
         self.journal_bytes = 0;
-        self.pending_bytes = 0;
         self.pending.clear();
+        self.pending_events = 0;
         match commit {
             Commit::Durable => {
                 self.fenced();
@@ -1359,7 +1373,7 @@ mod tests {
         store.inject_fault(FaultPoint::BeforeJournalSync);
         assert!(store.flush().is_err());
         assert_eq!(store.durable_sequence, 0);
-        assert_eq!(store.pending.len(), 1);
+        assert_eq!(store.pending_events, 1);
         assert!(store.begin(store.snapshot().unwrap().clone()).is_err());
         assert!(store.flush().is_err());
     }

@@ -581,8 +581,10 @@ fn convert_ahead(
         }
         todo.push(index);
     }
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
+    if todo.len() < 2 {
+        return (HashMap::new(), digests);
+    }
+    let workers = crate::available_parallelism()
         .min(CONVERT_THREADS)
         .min(todo.len());
     if workers < 2 {
