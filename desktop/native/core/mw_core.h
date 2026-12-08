@@ -1,6 +1,10 @@
 #ifndef MW_CORE_H
 #define MW_CORE_H
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -292,7 +296,13 @@ mw_theme_t mw_theme_parse(const char *s);
 void mw_reports_init(mw_reports_t *r);
 bool mw_reports_newer(mw_reports_t *r, const char *doc, int n);
 double mw_next_zoom(double f, bool up);
+typedef struct {
+    double n;
+} mw_wheel_t;
+int mw_wheel_add_linux(mw_wheel_t *w, double delta);
+const char *mw_toolkit_language(const char *locale_tag);
 char *mw_build_preload_script(const char *open_print);
+char *mw_build_preload_script_linux(const char *open_print);
 
 /* ---- Minimal JSON helpers ---- */
 bool mw_json_get_string(const char *json, const char *key, char *out, size_t cap);
@@ -341,6 +351,11 @@ bool mw_parse_login_env(const char *data, size_t len, const char *marker, mw_env
 void mw_build_child_env(const mw_env_t *login, const char *token, const char *lang_code,
                         const char *home, mw_env_t *out);
 void mw_build_fallback_env(mw_env_t *out);
+typedef void (*mw_app_env_cb)(const char *key, const char *orig_value, bool had_orig, void *ctx);
+void mw_app_env_note(const char *key);
+void mw_app_env_set(const char *key, const char *value);
+void mw_app_env_for_each(mw_app_env_cb cb, void *ctx);
+
 bool mw_resolve_cached_login_env(const char *cache_path, const _Atomic int *cancel_flag,
                                  mw_env_t *out, char *err_buf, size_t err_cap);
 

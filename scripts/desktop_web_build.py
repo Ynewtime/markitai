@@ -48,6 +48,7 @@ import platform as host
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -55,6 +56,7 @@ import tempfile
 import textwrap
 import time
 import tomllib
+import zlib
 
 from cli_documentation import DOCUMENTATION_PATHS
 from package_cli_target import workspace_version
@@ -93,6 +95,14 @@ NATIVE_MACOS_E2E_SOURCES = (
     "macos/mw_macos_e2e.m",
 )
 NATIVE_MACOS_FRAMEWORKS = ("Cocoa", "WebKit", "CoreFoundation", "UniformTypeIdentifiers")
+NATIVE_LINUX_SOURCES = (
+    "linux/mw_gtk_dyn.c",
+    "linux/mw_linux_app.c",
+    "linux/main_linux.c",
+)
+NATIVE_LINUX_E2E_SOURCES = (
+    "linux/mw_linux_e2e.c",
+)
 # mygo platform -> release target; the platform, "/" made "-", names mygo's
 # resource directory (resources/darwin-arm64).
 PLATFORMS = {
@@ -291,7 +301,7 @@ def stage(archive, sums=None, *, root=ROOT, modules=None, goroot=None, host_syst
             path = staged / "licenses/markitai" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        if not platform.startswith("darwin/"):
+        if not platform.startswith(("darwin/", "linux/")):
             stage_go_licences(staged / "licenses/go",
                               go_modules(root, platform) if modules is None else modules,
                               go_root() if goroot is None else goroot)
@@ -699,6 +709,415 @@ def build_macos_native(platform, version, e2e, root, out):
         make_macos_dmg(bundle, dmg_path, app_name, icns_path if icns_path.is_file() else None)
 
 
+def linux_cc_command(root, output, e2e=False, cc=None):
+    """C11 compiler invocation for the native dlopen GTK3/WebKitGTK Linux Markitai Web binary."""
+    compiler = cc or shutil.which("cc") or shutil.which("gcc") or "clang"
+    native = root / NATIVE_DIR
+    sources = [native / rel for rel in NATIVE_CORE_SOURCES + NATIVE_LINUX_SOURCES]
+    if e2e:
+        sources += [native / rel for rel in NATIVE_LINUX_E2E_SOURCES]
+    cmd = [
+        compiler,
+        "-std=c11",
+        "-Os",
+        "-Wall", "-Wextra", "-Werror",
+        f"-I{native / 'core'}",
+        f"-I{native / 'linux'}",
+    ]
+    if e2e:
+        cmd.append("-DMARKITAI_E2E=1")
+    else:
+        cmd += ["-flto", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
+    cmd += [str(s) for s in sources]
+    cmd += ["-ldl", "-lpthread", "-lm", "-o", str(output)]
+    return cmd
+
+
+def _png_chunk(kind, body):
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+
+
+def resize_rgba_png(src_path, dst_path, target_size):
+    """Downscale an 8-bit RGBA PNG (such as desktop/icon.png) to target_size x target_size in pure Python."""
+    raw = src_path.read_bytes()
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        shutil.copyfile(src_path, dst_path)
+        return
+    pos, width, height, depth, color_type = 8, 0, 0, 0, 0
+    idat = bytearray()
+    while pos + 8 <= len(raw):
+        length = struct.unpack(">I", raw[pos:pos + 4])[0]
+        kind = raw[pos + 4:pos + 8]
+        body = raw[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, depth, color_type = struct.unpack(">IIBB", body[:10])
+        elif kind == b"IDAT":
+            idat += body
+        elif kind == b"IEND":
+            break
+    if depth != 8 or color_type != 6 or width <= 0 or height <= 0:
+        shutil.copyfile(src_path, dst_path)
+        return
+    if width == target_size and height == target_size:
+        shutil.copyfile(src_path, dst_path)
+        return
+    bpp = 4
+    stride = width * bpp
+    inflated = zlib.decompress(bytes(idat))
+    rows = []
+    prev = bytearray(stride)
+    idx = 0
+    for _ in range(height):
+        flt = inflated[idx]
+        idx += 1
+        cur = bytearray(inflated[idx:idx + stride])
+        idx += stride
+        if flt == 1:
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif flt == 2:
+            for i in range(stride):
+                cur[i] = (cur[i] + prev[i]) & 0xFF
+        elif flt == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif flt == 4:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                cur[i] = (cur[i] + pr) & 0xFF
+        rows.append(cur)
+        prev = cur
+
+    out_scanlines = bytearray()
+    for dy in range(target_size):
+        sy0 = (dy * height) // target_size
+        sy1 = max(sy0 + 1, ((dy + 1) * height) // target_size)
+        out_scanlines.append(0)
+        for dx in range(target_size):
+            sx0 = (dx * width) // target_size
+            sx1 = max(sx0 + 1, ((dx + 1) * width) // target_size)
+            count = (sy1 - sy0) * (sx1 - sx0)
+            r = g = b = a = 0
+            for sy in range(sy0, sy1):
+                row = rows[sy]
+                for sx in range(sx0, sx1):
+                    off = sx * 4
+                    r += row[off]
+                    g += row[off + 1]
+                    b += row[off + 2]
+                    a += row[off + 3]
+            out_scanlines.extend((r // count, g // count, b // count, a // count))
+    ihdr = struct.pack(">IIBBBBB", target_size, target_size, 8, 6, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(bytes(out_scanlines), 9)) + _png_chunk(b"IEND", b"")
+    dst_path.write_bytes(png)
+
+
+def linux_desktop_entry(config, exec_cmd):
+    """Full Linux .desktop entry including localized comment, keywords, StartupNotify and StartupWMClass."""
+    linux = config["linux"]
+    categories = ";".join(linux["categories"]) + ";"
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={config['name']}",
+        f"Comment={linux['comment']}",
+        "Comment[zh_CN]=" + ENTRY_KEYS["Comment[zh_CN]"],
+        f"Exec={exec_cmd}",
+        f"Icon={SLUG}",
+        f"Categories={categories}",
+        "Terminal=false",
+        f"Keywords={ENTRY_KEYS['Keywords']}",
+        f"StartupNotify={ENTRY_KEYS['StartupNotify']}",
+        f"StartupWMClass={APP_ID}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _build_gnu_tar(entries, compression="gz", owner="root"):
+    """Build a GNU-format tar (.tar.gz or .tar.xz) from (name, mode, body_or_none_or_symlink) tuples."""
+    out = io.BytesIO()
+    writer_args = {"compresslevel": 9} if compression == "gz" else {"preset": 6}
+    mtime = int(os.environ.get("SOURCE_DATE_EPOCH", "1790000000"))
+    with tarfile.open(fileobj=out, mode=f"w:{compression}", format=tarfile.GNU_FORMAT, **writer_args) as tar:
+        for name, mode, data in entries:
+            info = tarfile.TarInfo(name)
+            info.mode = mode
+            info.mtime = mtime
+            info.uname = owner
+            info.gname = owner
+            info.uid = 0
+            info.gid = 0
+            if data is None:
+                info.type = tarfile.DIRTYPE
+                tar.addfile(info)
+            elif isinstance(data, str):
+                info.type = tarfile.SYMTYPE
+                info.linkname = data
+                tar.addfile(info)
+            else:
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+    return out.getvalue()
+
+
+def _ar_header(name, size):
+    return f"{name:<16}{1790000000:<12}{0:<6}{0:<6}{'100644':<8}{size:<10}`\n".encode("ascii")
+
+
+def _walk_tree_entries(base_dir, prefix=""):
+    """Yield sorted (tar_name, mode, bytes_or_None) for every directory and file under base_dir."""
+    entries = []
+    for path in sorted(base_dir.rglob("*")):
+        rel = path.relative_to(base_dir).as_posix()
+        tname = f"{prefix}{rel}"
+        if path.is_dir():
+            entries.append((tname, 0o755, None))
+        elif path.is_file():
+            mode = 0o755 if os.access(path, os.X_OK) else 0o644
+            entries.append((tname, mode, path.read_bytes()))
+    return entries
+
+
+def linux_install_sh(config, version, goarch):
+    """Self-contained POSIX install.sh installing/uninstalling the Linux .tar.gz beside it."""
+    app_name = config["name"]
+    archive = f"{SLUG}-{version}-linux-{goarch}.tar.gz"
+    return (
+        "#!/bin/sh\n"
+        "set -eu\n\n"
+        f"app_name='{app_name}'\n"
+        f"name='{SLUG}'\n"
+        f"archive_name='{archive}'\n\n"
+        "fail() {\n"
+        '\techo "install.sh: $*" >&2\n'
+        "\texit 1\n"
+        "}\n\n"
+        "main() {\n"
+        '\tlinux "$@"\n'
+        "}\n\n"
+        "linux() {\n"
+        '\tapp_dir="$HOME/.local/$name.app"\n'
+        '\tbin_dir="$HOME/.local/bin"\n'
+        '\tdata_home="${XDG_DATA_HOME:-$HOME/.local/share}"\n'
+        f'\tdesktop_file="$data_home/applications/{APP_ID}.desktop"\n'
+        '\tmime_file="$data_home/mime/packages/$name.xml"\n'
+        '\tif [ "${1:-}" = --uninstall ]; then\n'
+        "\t\tuninstall\n"
+        "\t\treturn\n"
+        "\tfi\n"
+        "\tscript_dir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
+        '\tarchive="$script_dir/$archive_name"\n'
+        '\t[ -f "$archive" ] || fail "archive not found: $archive"\n'
+        '\tmkdir -p "$HOME/.local" "$bin_dir" "$data_home/applications"\n'
+        '\trm -rf "$app_dir"\n'
+        '\tmkdir -p "$app_dir"\n'
+        '\ttar -xzf "$archive" -C "$app_dir"\n'
+        '\tchmod +x "$app_dir/$name" "$app_dir/bin/markitai"\n'
+        '\tln -sfn "$app_dir/$name" "$bin_dir/$name"\n'
+        '\tif [ -f "$app_dir/$name.desktop" ]; then\n'
+        "\t\tsed -e \"s|^Exec=.*|Exec=\\\"$app_dir/$name\\\"|\" "
+        "-e \"s|^Icon=.*|Icon=$app_dir/$name.png|\" "
+        '"$app_dir/$name.desktop" > "$desktop_file"\n'
+        "\tfi\n"
+        "\tupdate_databases\n"
+        '\techo "Installed $app_name in $app_dir."\n'
+        "}\n\n"
+        "uninstall() {\n"
+        '\t[ -d "$app_dir" ] || fail "$app_name is not installed in $app_dir"\n'
+        '\tif [ -L "$bin_dir/$name" ]; then\n'
+        '\t\trm -f "$bin_dir/$name"\n'
+        "\tfi\n"
+        '\tif [ -f "$desktop_file" ] && grep -qF "$app_dir/" "$desktop_file"; then\n'
+        '\t\trm -f "$desktop_file" "$mime_file"\n'
+        "\tfi\n"
+        '\trm -rf "$app_dir"\n'
+        "\tupdate_databases\n"
+        "\t# update-desktop-database, as install.sh ran it, made the cache; with no entry left that\n"
+        "\t# lists a type, it holds only its header.\n"
+        '\tcache="$data_home/applications/mimeinfo.cache"\n'
+        "\tif [ -f \"$cache\" ] && [ \"$(cat \"$cache\")\" = '[MIME Cache]' ]; then\n"
+        '\t\trm -f "$cache"\n'
+        "\tfi\n"
+        '\techo "Uninstalled $app_name. Its settings and data are still in place."\n'
+        "}\n\n"
+        "update_databases() {\n"
+        "\tif command -v update-desktop-database >/dev/null 2>&1; then\n"
+        '\t\tupdate-desktop-database "$data_home/applications" >/dev/null 2>&1 || true\n'
+        "\tfi\n"
+        "}\n\n"
+        'main "$@"\n'
+    )
+
+
+def build_linux_native(platform, version, e2e, root, out):
+    """Compile and package the native C11 dlopen GTK3/WebKitGTK Markitai Web for Linux."""
+    app_dir = root / APP_DIR
+    config = json.loads((app_dir / "mygo.json").read_text(encoding="utf-8"))
+    linux = config["linux"]
+    maintainer = linux.get("maintainer", "")
+    if not re.fullmatch(r"[^<>\n]+ <[^<>@\s]+@[^<>\s]+>", maintainer):
+        raise SystemExit(f"linux.maintainer is not 'Name <email>': set linux.maintainer of {APP_DIR}/mygo.json")
+    with open(root / "Cargo.toml", "rb") as file:
+        licence = tomllib.load(file)["workspace"]["package"]["license"]
+    goarch = platform.split("/")[1]
+    arch_map = {"amd64": "x86_64", "arm64": "aarch64"}
+
+    out.mkdir(parents=True, exist_ok=True)
+    exe_path = out / SLUG
+    run_cmd(linux_cc_command(root, exe_path, e2e=e2e), cwd=root)
+    if not e2e and shutil.which("strip"):
+        run_cmd(["strip", "--strip-all", str(exe_path)])
+    exe_path.chmod(0o755)
+
+    staged_res = app_dir / "resources"
+    staged_cli = staged_res / resources_dir(platform) / "bin" / program_name(platform)
+    bin_dir = out / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    bundled_cli = bin_dir / program_name(platform)
+    shutil.copyfile(staged_cli, bundled_cli)
+    bundled_cli.chmod(0o755)
+
+    staged_licenses = staged_res / "licenses" / "markitai"
+    if staged_licenses.is_dir():
+        shutil.copytree(staged_licenses, out / "licenses" / "markitai")
+    else:
+        (out / "licenses" / "markitai").mkdir(parents=True, exist_ok=True)
+
+    icon_src = (app_dir / config["icon"]).resolve()
+    app_icon = out / f"{SLUG}.png"
+    if icon_src.is_file():
+        shutil.copyfile(icon_src, app_icon)
+    else:
+        app_icon.write_bytes(b"")
+
+    (out / f"{SLUG}.desktop").write_text(linux_desktop_entry(config, SLUG), encoding="utf-8")
+
+    if e2e:
+        return
+
+    icons = {}
+    for size in (256, 512):
+        icon_out = out / f"{SLUG}-{size}x{size}.png"
+        if icon_src.is_file():
+            resize_rgba_png(icon_src, icon_out, size)
+        else:
+            icon_out.write_bytes(b"")
+        icons[f"{size}x{size}"] = icon_out.read_bytes()
+
+    # Build .tar.gz archive (GNU tar format)
+    app_entries = _walk_tree_entries(out)
+    archive_name_str = f"{SLUG}-{version}-linux-{goarch}.tar.gz"
+    tar_entries = [(name, mode, body) for name, mode, body in app_entries
+                   if name not in {f"{SLUG}-256x256.png", f"{SLUG}-512x512.png"}]
+    archive_bytes = _build_gnu_tar(tar_entries, compression="gz", owner="")
+    (out / archive_name_str).write_bytes(archive_bytes)
+
+    # Write install.sh
+    install_path = out / "install.sh"
+    install_path.write_text(linux_install_sh(config, version, goarch), encoding="utf-8")
+    install_path.chmod(0o755)
+
+    # Build .deb (ar archive with control.tar.gz + data.tar.xz in GNU tar format)
+    installed_entry_bytes = linux_desktop_entry(config, f"/opt/{SLUG}/{SLUG}").encode("utf-8")
+    deb_data = [
+        ("./opt", 0o755, None),
+        (f"./opt/{SLUG}", 0o755, None),
+    ]
+    for name, mode, body in tar_entries:
+        if name in (f"{SLUG}.desktop", f"{SLUG}.png"):
+            continue
+        deb_data.append((f"./opt/{SLUG}/{name}", mode, body))
+    deb_data += [
+        ("./usr", 0o755, None),
+        ("./usr/bin", 0o755, None),
+        (f"./usr/bin/{SLUG}", 0o777, f"../../opt/{SLUG}/{SLUG}"),
+        ("./usr/share", 0o755, None),
+        ("./usr/share/applications", 0o755, None),
+        (f"./usr/share/applications/{APP_ID}.desktop", 0o644, installed_entry_bytes),
+        ("./usr/share/icons", 0o755, None),
+        ("./usr/share/icons/hicolor", 0o755, None),
+    ]
+    for sz, body in icons.items():
+        deb_data += [
+            (f"./usr/share/icons/hicolor/{sz}", 0o755, None),
+            (f"./usr/share/icons/hicolor/{sz}/apps", 0o755, None),
+            (f"./usr/share/icons/hicolor/{sz}/apps/{SLUG}.png", 0o644, body),
+        ]
+    data_xz = _build_gnu_tar(deb_data, compression="xz", owner="root")
+
+    total_bytes = sum(len(body) for _, _, body in deb_data if isinstance(body, bytes))
+    installed_kib = max(1, (total_bytes + 1023) // 1024)
+    md5sums = "".join(
+        f"{hashlib.md5(body).hexdigest()}  {name.removeprefix('./')}\n"
+        for name, _, body in deb_data if isinstance(body, bytes)
+    ).encode("utf-8")
+    description = "".join(f" {line}\n" for line in textwrap.wrap(DEB_DESCRIPTION, 76))
+    control_txt = (
+        f"Package: {SLUG}\n"
+        f"Version: {deb_version(version)}\n"
+        f"Architecture: {goarch}\n"
+        f"Maintainer: {maintainer}\n"
+        f"Installed-Size: {installed_kib}\n"
+        "Depends: libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0\n"
+        f"Recommends: {DEB_RECOMMENDS}\n"
+        "Section: utils\n"
+        "Priority: optional\n"
+        f"Description: {linux['comment']}\n"
+        f"{description}"
+    ).encode("utf-8")
+    control_gz = _build_gnu_tar([("./control", 0o644, control_txt), ("./md5sums", 0o644, md5sums)],
+                                compression="gz", owner="root")
+    deb_bin = b"2.0\n"
+    deb_bytes = write_ar([
+        (_ar_header("debian-binary", len(deb_bin)), deb_bin),
+        (_ar_header("control.tar.gz", len(control_gz)), control_gz),
+        (_ar_header("data.tar.xz", len(data_xz)), data_xz),
+    ])
+    (out / f"{SLUG}_{deb_version(version)}_{goarch}.deb").write_bytes(deb_bytes)
+
+    # Write PKGBUILD
+    quoted_entry = installed_entry_bytes.decode("utf-8").replace("'", "'\\''")
+    sources = [(archive_name_str, archive_bytes),
+               *((f"{SLUG}-{sz}.png", body) for sz, body in icons.items())]
+    pkgbuild = (
+        f"# Maintainer: {maintainer}\n"
+        f"pkgname='{SLUG}'\n"
+        f"pkgver='{version}'\n"
+        "pkgrel=1\n"
+        f"pkgdesc='{linux['comment']}'\n"
+        f"arch=('{arch_map.get(goarch, goarch)}')\n"
+        f"license=('{licence}')\n"
+        "depends=('gtk3' 'webkit2gtk-4.1')\n"
+        "options=('!strip' '!debug')\n"
+        f"source=({' '.join(repr(name) for name, _ in sources)})\n"
+        f"sha256sums=({' '.join(repr(hashlib.sha256(body).hexdigest()) for _, body in sources)})\n\n"
+        "package() {\n"
+        '\tcd "$srcdir"\n'
+        f'\tinstall -d "$pkgdir"/opt/{SLUG}\n'
+        f'\tcp -dR -- bin licenses {SLUG} "$pkgdir"/opt/{SLUG}/\n'
+        '\tinstall -d "$pkgdir"/usr/share/licenses\n'
+        f'\tln -s ../../../opt/{SLUG}/licenses "$pkgdir"/usr/share/licenses/{SLUG}\n'
+        f'\tfind "$pkgdir"/opt/{SLUG} -type d -exec chmod 755 {{}} +\n'
+        '\tinstall -d "$pkgdir"/usr/bin\n'
+        f'\tln -s ../../opt/{SLUG}/{SLUG} "$pkgdir"/usr/bin/{SLUG}\n'
+        f"\tprintf '%s' '{quoted_entry}' |\n"
+        f'\t\tinstall -Dm644 /dev/stdin "$pkgdir"/usr/share/applications/{APP_ID}.desktop\n'
+        + "".join(
+            f'\tinstall -Dm644 {SLUG}-{sz}.png "$pkgdir"/usr/share/icons/hicolor/{sz}/apps/{SLUG}.png\n'
+            for sz in icons
+        )
+        + "}\n"
+    )
+    (out / "PKGBUILD").write_text(pkgbuild, encoding="utf-8")
+
+
 def build(platform, e2e=False, *, root=ROOT):
     if platform not in SHIPPED:
         raise SystemExit(f"This round builds {', '.join(sorted(SHIPPED))}, not {platform}")
@@ -715,6 +1134,8 @@ def build(platform, e2e=False, *, root=ROOT):
         shutil.rmtree(out)
     if platform.startswith("darwin/"):
         build_macos_native(platform, version, e2e, root, out)
+    elif platform.startswith("linux/"):
+        build_linux_native(platform, version, e2e, root, out)
     else:
         arguments, extra = mygo_build_command(platform, e2e, os.environ.get("GOFLAGS", ""))
         if e2e:
@@ -731,15 +1152,13 @@ def build(platform, e2e=False, *, root=ROOT):
     bundled = out / program
     if not os.access(bundled, os.X_OK):
         raise SystemExit(f"{bundled} is missing or not executable")
-    if platform.startswith("linux/") and not e2e:
-        finish_linux(out, version, root)
     for name in names:
         print(out / name)
     return out
 
 
 def vet_native(root=ROOT):
-    """Compile and run desktop/native/core unit tests (and macOS ObjC release+e2e compile check on macOS)."""
+    """Compile and run desktop/native/core unit tests and native host shell compile checks."""
     native = root / NATIVE_DIR
     if not (native / "core/mw_test.c").is_file():
         return
@@ -757,6 +1176,9 @@ def vet_native(root=ROOT):
         if native_host.startswith("darwin/"):
             run_cmd(macos_clang_command(root, native_host, Path(work) / "mw-release", e2e=False), cwd=root)
             run_cmd(macos_clang_command(root, native_host, Path(work) / "mw-e2e", e2e=True), cwd=root)
+        elif native_host.startswith("linux/"):
+            run_cmd(linux_cc_command(root, Path(work) / "mw-release", e2e=False, cc=cc), cwd=root)
+            run_cmd(linux_cc_command(root, Path(work) / "mw-e2e", e2e=True, cc=cc), cwd=root)
 
 
 def vet(root=ROOT):

@@ -116,11 +116,25 @@ class StageTests(unittest.TestCase):
         ])
         self.assertEqual((stamp["version"], stamp["platform"]), (VERSION, "darwin/arm64"))
 
-        # Linux and Windows still ship the Go/mygo wrapper and carry licenses/go/.
+        # Linux also uses the native C11 dlopen shell (no Go runtime or licenses/go/).
         linux_stamp = self.repo.stage(self.archive(target="x86_64-unknown-linux-gnu"))
         linux_files = sorted(path.relative_to(self.repo.resources).as_posix()
                              for path in self.repo.resources.rglob("*") if path.is_file())
         self.assertEqual(linux_files, [
+            ".stage.json",
+            "licenses/markitai/LICENSE",
+            "licenses/markitai/NOTICE",
+            "licenses/markitai/licenses/upstream/inventory.json",
+            "licenses/markitai/vendor/web/preact-LICENSE",
+            "linux-amd64/bin/markitai",
+        ])
+        self.assertEqual((linux_stamp["version"], linux_stamp["platform"]), (VERSION, "linux/amd64"))
+
+        # Windows still ships the Go/mygo wrapper and carries licenses/go/.
+        win_stamp = self.repo.stage(zip_archive(self.repo.archives / archive_name(VERSION, "x86_64-pc-windows-msvc")))
+        win_files = sorted(path.relative_to(self.repo.resources).as_posix()
+                           for path in self.repo.resources.rglob("*") if path.is_file())
+        self.assertEqual(win_files, [
             ".stage.json",
             "licenses/go/README.md",
             "licenses/go/github.com/egoist/mygo/LICENSE",
@@ -128,13 +142,11 @@ class StageTests(unittest.TestCase):
             "licenses/go/go/PATENTS",
             "licenses/markitai/LICENSE",
             "licenses/markitai/NOTICE",
-            "licenses/markitai/licenses/upstream/inventory.json",
-            "licenses/markitai/vendor/web/preact-LICENSE",
-            "linux-amd64/bin/markitai",
+            "windows-amd64/bin/markitai.exe",
         ])
         readme = (self.repo.resources / "licenses/go/README.md").read_text(encoding="utf-8")
         self.assertIn("github.com/egoist/mygo v0.7.4", readme)
-        self.assertEqual((linux_stamp["version"], linux_stamp["platform"]), (VERSION, "linux/amd64"))
+        self.assertEqual((win_stamp["version"], win_stamp["platform"]), (VERSION, "windows/amd64"))
 
     def test_restage_starts_from_nothing(self):
         self.repo.stage(self.archive())
@@ -186,12 +198,12 @@ class StageTests(unittest.TestCase):
         bare.mkdir(parents=True)
         (bare / "README.md").write_bytes(b"no licence")
         with self.assertRaisesRegex(SystemExit, "example.com/bare v1.0.0: no licence file"):
-            self.repo.stage(self.archive(target="x86_64-unknown-linux-gnu"),
+            self.repo.stage(zip_archive(self.repo.archives / archive_name(VERSION, "x86_64-pc-windows-msvc")),
                             modules=[*self.repo.modules, ("example.com/bare", "v1.0.0", str(bare))])
 
     def test_a_module_without_a_directory_fails(self):
         with self.assertRaisesRegex(SystemExit, "example.com/vendored v1.0.0: go list gave no module directory"):
-            self.repo.stage(self.archive(target="x86_64-unknown-linux-gnu"),
+            self.repo.stage(zip_archive(self.repo.archives / archive_name(VERSION, "x86_64-pc-windows-msvc")),
                             modules=[*self.repo.modules, ("example.com/vendored", "v1.0.0", "")])
 
     def test_a_failed_stage_keeps_the_resources_staged_before(self):
@@ -306,6 +318,19 @@ class RegistryTests(unittest.TestCase):
         e2e_cmd = desktop_web_build.macos_clang_command(ROOT, "darwin/arm64", Path("out"), e2e=True)
         self.assertIn("-DMARKITAI_E2E=1", e2e_cmd)
         self.assertNotIn("-flto", e2e_cmd)
+
+    def test_linux_native_cc_command(self):
+        rel_cmd = desktop_web_build.linux_cc_command(ROOT, Path("out"), e2e=False, cc="gcc")
+        self.assertEqual(rel_cmd[0], "gcc")
+        self.assertIn("-flto", rel_cmd)
+        self.assertIn("-Wl,--gc-sections", rel_cmd)
+        self.assertIn("-ldl", rel_cmd)
+        self.assertNotIn("-DMARKITAI_E2E=1", rel_cmd)
+        self.assertFalse(any(p.endswith("mw_linux_e2e.c") for p in rel_cmd))
+        e2e_cmd = desktop_web_build.linux_cc_command(ROOT, Path("out"), e2e=True, cc="gcc")
+        self.assertIn("-DMARKITAI_E2E=1", e2e_cmd)
+        self.assertNotIn("-flto", e2e_cmd)
+        self.assertTrue(any(p.endswith("mw_linux_e2e.c") for p in e2e_cmd))
 
     def test_linux_packages_are_named_by_the_slug(self):
         app, program, packages = layout("linux/amd64", "2.3.2")
@@ -544,13 +569,32 @@ class LinuxPackageTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.repo = Checkout(directory.name)
+        shutil.copyfile(ROOT / "desktop/icon.png", self.repo.root / "desktop/icon.png")
         self.repo.resources.mkdir()
         (self.repo.resources / STAMP).write_text(json.dumps({"version": VERSION, "platform": "linux/amd64"}),
                                                  encoding="utf-8")
+        cli = self.repo.resources / "linux-amd64/bin/markitai"
+        cli.parent.mkdir(parents=True)
+        cli.write_bytes(b"#!/bin/sh\n")
+        cli.chmod(0o755)
+        lic = self.repo.resources / "licenses/markitai/LICENSE"
+        lic.parent.mkdir(parents=True)
+        lic.write_bytes(b"MIT")
+        long_file = self.repo.resources / LONG_NAME
+        long_file.parent.mkdir(parents=True)
+        long_file.write_bytes(b"[package]")
 
-    def build(self, e2e=False, tail=""):
-        self.mygo = MygoLinux(self.repo.root, tail)
-        with mock.patch.object(desktop_web_build, "go", self.mygo), contextlib.redirect_stdout(io.StringIO()):
+    def build(self, e2e=False):
+        def fake_run_cmd(cmd, cwd=None, environment=None):
+            if cmd and str(cmd[0]) == "strip":
+                return
+            out_idx = cmd.index("-o") + 1
+            out_bin = Path(cmd[out_idx])
+            out_bin.write_bytes(b"\x7fELF")
+            out_bin.chmod(0o755)
+
+        with mock.patch.object(desktop_web_build, "run_cmd", side_effect=fake_run_cmd), \
+             contextlib.redirect_stdout(io.StringIO()):
             return build("linux/amd64", e2e, root=self.repo.root)
 
     def assert_entry(self, data, run):
@@ -566,11 +610,19 @@ class LinuxPackageTests(unittest.TestCase):
         out = self.build()
         self.assert_entry((out / "markitai-web.desktop").read_bytes(), "markitai-web")
 
+        # Icons are valid downscaled PNGs at 256x256 and 512x512.
+        for size in (256, 512):
+            raw = (out / f"markitai-web-{size}x{size}.png").read_bytes()
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+            w, h = int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
+            self.assertEqual((w, h), (size, size))
+
         archive = (out / f"markitai-web-{VERSION}-linux-amd64.tar.gz").read_bytes()
         files = read_tar(archive)
         self.assert_entry(files["markitai-web.desktop"][1], "markitai-web")
         self.assertEqual(files["bin/markitai"], (0o755, b"#!/bin/sh\n"))
         self.assertEqual(files["licenses/markitai"], (0o755, None))
+        self.assertNotIn("licenses/go", files)
 
         script = (out / "install.sh").read_text(encoding="utf-8")
         self.assertIn('desktop_file="$data_home/applications/dev.markitai.web.desktop"', script)
@@ -619,7 +671,7 @@ class LinuxPackageTests(unittest.TestCase):
         self.assertEqual(read_tar(members[2][1])[installed], (0o644, b"[package]"))
         archive = (out / f"markitai-web-{VERSION}-linux-amd64.tar.gz").read_bytes()
         self.assertEqual(read_tar(archive)[LONG_NAME], (0o644, b"[package]"))
-        # The archive install.sh, makepkg and mygo's updater read is the same kind of tar.
+        # The archive install.sh and makepkg read is the same kind of tar.
         self.assertLessEqual(set(tar_flags(archive)), {"0", "2", "5", "L", "K"})
         self.assertIn("L", tar_flags(archive))
 
@@ -630,26 +682,12 @@ class LinuxPackageTests(unittest.TestCase):
                          ["bin", "licenses", "markitai-web", "markitai-web.desktop", "markitai-web.png"])
         self.assertTrue((out / "bin/markitai").is_file())
 
-    def test_a_package_mygo_writes_differently_fails_and_stays_as_written(self):
-        cases = {
-            "Maintainer is not 'Name <email>'": ("linux", "maintainer", "Markitai Web"),
-        }
-        production = (self.repo.root / APP_DIR / "mygo.json").read_text(encoding="utf-8")
-        for message, (section, key, value) in cases.items():
-            with self.subTest(message):
-                config = json.loads(production)
-                config[section][key] = value
-                (self.repo.root / APP_DIR / "mygo.json").write_text(json.dumps(config), encoding="utf-8")
-                with self.assertRaisesRegex(SystemExit, re.escape(message)):
-                    self.build()
-                out = self.repo.root / APP_DIR / "build/linux-amd64"
-                self.assertEqual({path.name: path.read_bytes() for path in out.iterdir() if path.is_file()},
-                                 self.mygo.made)
-        (self.repo.root / APP_DIR / "mygo.json").write_text(production, encoding="utf-8")
-        with self.assertRaisesRegex(SystemExit, "mygo build now writes StartupWMClass"):
-            self.build(tail="StartupWMClass=markitai-web\n")
-        with self.assertRaisesRegex(SystemExit, "the desktop entry has 2 Comment lines, not one"):
-            self.build(tail="Comment=Again\n")
+    def test_invalid_maintainer_fails(self):
+        config = json.loads((self.repo.root / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
+        config["linux"]["maintainer"] = "Markitai Web"
+        (self.repo.root / APP_DIR / "mygo.json").write_text(json.dumps(config), encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "Maintainer is not 'Name <email>'|maintainer is not 'Name <email>'"):
+            self.build()
 
     def test_uninstall_removes_the_mime_cache_it_leaves_with_no_type(self):
         if os.name == "nt" or not shutil.which("sh"):

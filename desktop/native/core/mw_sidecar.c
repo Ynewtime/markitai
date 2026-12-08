@@ -403,7 +403,7 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
     if (mw_mkdir_p(mk_home, 0700) != 0) {
         out_ev->kind = MW_EV_SPAWN_FAILED;
         out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
-        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "mkdir %s: %s", mk_home, strerror(errno));
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "mkdir %.900s: %.96s", mk_home, strerror(errno));
         return true;
     }
 
@@ -429,8 +429,8 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
     if (sc->env_err[0] != '\0') {
         char note[1024];
         mw_fmt_login_env_failed(texts, sc->env_err, note, sizeof(note));
-        (void)write(log_fd, note, strlen(note));
-        (void)write(log_fd, "\n", 1);
+        if (write(log_fd, note, strlen(note)) < 0) {}
+        if (write(log_fd, "\n", 1) < 0) {}
     }
 
     char token[MW_TOKEN_HEX_LEN + 1];
@@ -609,7 +609,7 @@ static void sidecar_stop_pid(mw_sidecar_t *sc, int pid, mw_stop_mode_t mode) {
             int fd = sc->procs[i].stdin_w;
             if (fd >= 0) {
                 const char *line = (mode == MW_STOP_WHEN_DONE) ? "drain\n" : "now\n";
-                (void)write(fd, line, strlen(line));
+                if (write(fd, line, strlen(line)) < 0) {}
             }
             if (mode == MW_STOP_NOW) {
                 kill_timer_ctx_t *k = (kill_timer_ctx_t *)malloc(sizeof(*k));

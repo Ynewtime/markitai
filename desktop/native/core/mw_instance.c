@@ -37,13 +37,13 @@ static bool send_to_existing(const char *sock_path, mw_inst_cmd_t cmd) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
         return false;
     }
     const char *msg = cmd_wire(cmd);
-    (void)write(fd, msg, strlen(msg));
+    if (write(fd, msg, strlen(msg)) < 0) {}
     close(fd);
     return true;
 }
@@ -89,7 +89,7 @@ mw_instance_t *mw_instance_acquire(const char *lock_dir, mw_inst_cmd_t cmd_if_he
             struct sockaddr_un addr;
             memset(&addr, 0, sizeof(addr));
             addr.sun_family = AF_UNIX;
-            snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", inst->sock_path);
+            memcpy(addr.sun_path, inst->sock_path, strlen(inst->sock_path) + 1);
             if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(srv, 8) == 0) {
                 inst->srv_fd = srv;
             } else {
@@ -163,7 +163,7 @@ void mw_instance_release(mw_instance_t *inst) {
     if (!inst) return;
     if (inst->wake_pipe[1] >= 0) {
         char b = 1;
-        (void)write(inst->wake_pipe[1], &b, 1);
+        if (write(inst->wake_pipe[1], &b, 1) < 0) {}
     }
     if (inst->listening) {
         pthread_join(inst->thread, NULL);

@@ -31,7 +31,11 @@ static bool write_all_timed(int fd, const char *data, size_t len, int64_t deadli
     size_t sent = 0;
     while (sent < len) {
         if (!wait_fd(fd, POLLOUT, deadline)) return false;
-        ssize_t w = send(fd, data + sent, len - sent, 0);
+        int sflags = 0;
+#ifdef MSG_NOSIGNAL
+        sflags = MSG_NOSIGNAL;
+#endif
+        ssize_t w = send(fd, data + sent, len - sent, sflags);
         if (w < 0) {
             if (errno == EINTR || errno == EAGAIN) continue;
             return false;

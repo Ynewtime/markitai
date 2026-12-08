@@ -243,6 +243,26 @@ TEST(look_reports_and_zoom) {
     assert(strstr(preload, "markitai-web:print?tok") != NULL);
     assert(strstr(preload, "markitai.service-token") != NULL);
     free(preload);
+
+    char *preload_lin = mw_build_preload_script_linux("markitai-web:print?tok2");
+    assert(preload_lin != NULL);
+    assert(strstr(preload_lin, "markitai-web:print?tok2") != NULL);
+    assert(strstr(preload_lin, "markitai:drag") != NULL);
+    assert(strstr(preload_lin, "full-screen") != NULL);
+    free(preload_lin);
+
+    mw_wheel_t wh = {0};
+    assert(mw_wheel_add_linux(&wh, 60.0) == 0);
+    assert(mw_wheel_add_linux(&wh, 60.0) == 1);
+    assert(mw_wheel_add_linux(&wh, -180.0) == -1);
+    assert(mw_wheel_add_linux(&wh, -60.0) == 0);
+    assert(mw_wheel_add_linux(&wh, 120.0) == 1);
+
+    assert(strcmp(mw_toolkit_language("zh-Hans"), "zh_CN") == 0);
+    assert(strcmp(mw_toolkit_language("zh-Hant"), "zh_TW") == 0);
+    assert(strcmp(mw_toolkit_language("zh_HK"), "zh_TW") == 0);
+    assert(strcmp(mw_toolkit_language("ja-JP"), "ja") == 0);
+    assert(strcmp(mw_toolkit_language("en_US"), "en") == 0);
 }
 
 TEST(json_and_memory) {
@@ -324,8 +344,8 @@ static void *mini_http_server(void *arg) {
     int cfd = accept(s->srv_fd, NULL, NULL);
     if (cfd >= 0) {
         char req[1024];
-        (void)read(cfd, req, sizeof(req));
-        (void)write(cfd, s->response, strlen(s->response));
+        if (read(cfd, req, sizeof(req)) < 0) {}
+        if (write(cfd, s->response, strlen(s->response)) < 0) {}
         close(cfd);
     }
     return NULL;
