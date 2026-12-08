@@ -35,6 +35,8 @@ name = "update"
 path = "tests/update.rs"
 
 [features]
+portable-ocr = ["markitai-core/portable-ocr"]
+portable-pdf-render = ["markitai-core/portable-pdf-render"]
 portable-media = ["markitai-core/portable-media"]
 
 [dependencies]
@@ -53,11 +55,10 @@ indexmap = { version = "2", features = ["serde"] }
 sha2 = "0.11"
 caseless = "0.2.2"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "multipart", "query", "tokio"] }
-rmcp = { version = "3.5", default-features = false, features = ["server", "transport-io"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "time", "fs", "io-util", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "time", "fs", "io-std", "io-util", "macros"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 url = "2"
-zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # The same backend as zip: no new code. Decompresses the gzip-embedded web assets.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # The update check and `markitai update` (src/update/): the core's client, and
@@ -70,6 +71,9 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Shell"] }
+
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

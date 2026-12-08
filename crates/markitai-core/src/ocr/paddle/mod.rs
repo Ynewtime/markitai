@@ -1,7 +1,8 @@
 //! Portable local OCR: PaddleOCR's PP-OCR models (text detection, line
 //! direction and line recognition), run in this process by the pure-Rust
-//! `tract` inference engine. Windows and Linux use it; macOS builds it only
-//! with the `portable-media` feature, where Vision stays the default.
+//! `qppocr` inference engine (`qppocr-core` + `qppocr-kernels`). Windows and
+//! Linux always build it; macOS builds it with the `portable-ocr` feature
+//! (enabled by default).
 //!
 //! An image is read in three steps. The detector finds text regions as
 //! rotated rectangles; each region is cut out upright (turned a quarter when
@@ -10,12 +11,14 @@
 //! steps as Vision's ([`super::assemble`]): turned pages, columns, rows,
 //! paragraphs, code and mended zeros.
 //!
-//! Two engines run these models. `tract` is the default. `qppocr` ([`qpp`]) is
-//! an experimental opt-in (`MARKITAI_OCR_ENGINE=qppocr`): it detects, orients
-//! and reads the lines of the multilingual recognizer's languages in one pass,
-//! and tract reads the rest, takes over for a model or a failure qppocr cannot
-//! handle, and re-reads doubtful lines of the default language with the
-//! Korean recognizer.
+//! Every ONNX model in `models.json` — PP-OCRv6 detection/recognition, the
+//! v2 and PP-LCNet direction classifiers, and all PP-OCRv5 single-script
+//! mobile recognizers (via `HardSwish` lowering to `HardSigmoid` + `Mul`) —
+//! executes on `qppocr-core`'s pure-Rust runtime with runtime AVX2/FMA and
+//! NEON dispatch. When `MARKITAI_OCR_ENGINE=qppocr` is set explicitly and its
+//! PP-LCNet classifier is installed, [`qpp`] runs `qppocr::Engine`'s fused
+//! full-page pipeline for multilingual reads, with the session pipeline here
+//! handling single-script models and the Korean second reading.
 //!
 //! The default language reads with the multilingual recognizer (Latin
 //! script, Chinese, Japanese) and, when that reading looks like another
@@ -23,7 +26,6 @@
 //! [`read_default`].
 
 mod classify;
-mod depthwise;
 mod detect;
 pub(crate) mod models;
 mod qpp;
@@ -31,11 +33,14 @@ mod recognize;
 
 use super::{Line, OcrResult, Result, failure};
 use image::RgbImage;
+use qppocr_core::executor::Session;
+use qppocr_core::onnx::{Attribute, Graph, Node, load_onnx_memory};
+use qppocr_core::tensor::{DType, Tensor};
+use qppocr_kernels::buf::F32Buf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use tract_onnx::prelude::*;
+use std::sync::{Arc, Mutex, OnceLock};
 
-type Plan = Arc<TypedRunnableModel>;
+type Plan = Arc<Session>;
 
 /// The multilingual recognizer the default language reads with.
 const MULTILINGUAL: &str = "ppocrv6-rec-small";
@@ -83,8 +88,99 @@ fn engine_error(what: &str, error: impl std::fmt::Display) -> crate::Error {
     failure(&format!("{what}: {error}"))
 }
 
-/// A model of `role` parsed from its verified file, without input shapes.
-fn parse(name: &str, role: models::Role) -> Result<InferenceModel> {
+/// Size the qppocr-kernels thread pool once to the OCR thread budget before
+/// running any session.
+fn init_threads() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        qppocr_kernels::par::set_threads(super::thread_budget());
+    });
+}
+
+/// Temporarily forces `qppocr_kernels` operators on this worker thread to run
+/// serially so concurrent line/batch workers never contend on the global
+/// fork-join lock.
+struct SerialScope(bool);
+
+impl SerialScope {
+    fn enter() -> Self {
+        let previous = qppocr_kernels::par::serial_execution();
+        qppocr_kernels::par::set_serial_execution(true);
+        Self(previous)
+    }
+}
+
+impl Drop for SerialScope {
+    fn drop(&mut self) {
+        qppocr_kernels::par::set_serial_execution(self.0);
+    }
+}
+
+/// Prepare an ONNX graph for `qppocr-core`'s executor:
+/// 1. Lower `HardSwish(x)` into `x * HardSigmoid(alpha=1/6, beta=0.5)(x)`,
+///    matching ONNX opset 14+ so all PP-OCRv5 single-script mobile recognizers
+///    execute on `qppocr-core`'s native operators.
+/// 2. Canonicalize commutative `MulAddScale`, `Mul`, and `Add` inputs so
+///    activations precede scalar/constant initializers. PP-OCRv5's
+///    `learnable_affine_block` emits `Mul(w[1], act) + b[1]`, which
+///    `qppocr-core`'s `fuse_mul_add` folds into `MulAddScale(w[1], act, b[1])`;
+///    `qppocr-core 0.5.0` takes the output shape from `inputs[0]`, so placing
+///    the activation in `inputs[0]` keeps the broadcast shape exact (and also
+///    enables in-place execution for `Mul`/`Add`).
+fn prepare_graph(graph: &mut Graph) {
+    let has_hard_swish = graph.nodes.iter().any(|node| node.op_type == "HardSwish");
+    let mut prepared = Vec::with_capacity(graph.nodes.len() + if has_hard_swish { 32 } else { 0 });
+    for (index, mut node) in std::mem::take(&mut graph.nodes).into_iter().enumerate() {
+        if node.op_type == "HardSwish" && !node.inputs.is_empty() && !node.outputs.is_empty() {
+            let input = node.inputs[0].clone();
+            let output = node.outputs[0].clone();
+            let mid = format!("{output}__hsig_{index}");
+            prepared.push(Node {
+                op_type: "HardSigmoid".to_owned(),
+                name: format!("{}__hsig_{index}", node.name),
+                inputs: vec![input.clone()],
+                outputs: vec![mid.clone()],
+                attrs: vec![
+                    Attribute {
+                        name: "alpha".to_owned(),
+                        f: 1.0 / 6.0,
+                        has_f: true,
+                        ..Default::default()
+                    },
+                    Attribute {
+                        name: "beta".to_owned(),
+                        f: 0.5,
+                        has_f: true,
+                        ..Default::default()
+                    },
+                ],
+            });
+            prepared.push(Node {
+                op_type: "Mul".to_owned(),
+                name: format!("{}__hmul_{index}", node.name),
+                inputs: vec![input, mid],
+                outputs: vec![output],
+                attrs: Vec::new(),
+            });
+            continue;
+        }
+        if matches!(node.op_type.as_str(), "MulAddScale" | "Mul" | "Add")
+            && node.inputs.len() >= 2
+            && graph.initializers.contains_key(&node.inputs[0])
+            && !graph.initializers.contains_key(&node.inputs[1])
+        {
+            node.inputs.swap(0, 1);
+        }
+        prepared.push(node);
+    }
+    graph.node_count = prepared.len() as i64;
+    graph.nodes = prepared;
+}
+
+/// Parse, optimize, prepare, and assemble a `qppocr-core` session from the
+/// verified ONNX file for `name`.
+fn load_session(name: &str, role: models::Role) -> Result<Plan> {
+    init_threads();
     let model = models::named(name)?;
     if model.role != role {
         return Err(failure(&format!(
@@ -92,167 +188,81 @@ fn parse(name: &str, role: models::Role) -> Result<InferenceModel> {
         )));
     }
     let bytes = models::load(model, true)?;
-    tract_onnx::onnx()
-        .with_ignore_output_shapes(true)
-        .with_ignore_value_info(true)
-        .model_for_read(&mut std::io::Cursor::new(bytes))
-        .map_err(|error| engine_error(&format!("cannot read the model {name}"), error))
-}
-
-/// `model` optimized for inputs of `shape`, where `None` is a dimension that
-/// varies from run to run, with its depthwise convolutions spread over the
-/// OCR threads ([`depthwise`]).
-fn plan(mut model: InferenceModel, shape: [Option<usize>; 4], name: &str) -> Result<Plan> {
-    let dims: TVec<TDim> = shape
-        .iter()
-        .enumerate()
-        .map(|(axis, n)| match n {
-            Some(n) => TDim::from(*n as i64),
-            None => model.sym(&format!("d{axis}")).into(),
-        })
-        .collect();
     let mut lap = super::trace::Lap::start();
-    let built = model
-        .set_input_fact(0, f32::fact(dims).into())
-        .and_then(|_| model.into_typed())
-        .and_then(|typed| typed.into_decluttered())
-        .and_then(|mut typed| {
-            depthwise::split(&mut typed)?;
-            typed.into_optimized()
-        })
-        .and_then(|typed| {
-            if super::trace::enabled() {
-                super::trace::line(format_args!(
-                    "optimized {name} in {:.0}ms: {}",
-                    lap.ms(),
-                    operators(&typed)
-                ));
-            }
-            typed.into_runnable()
-        });
-    built.map_err(|error| engine_error(&format!("cannot prepare the model {name}"), error))
-}
-
-/// The operators of an optimized model with how many of each, for the trace:
-/// the matrix products name the kernels tract chose for them.
-fn operators(model: &TypedModel) -> String {
-    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for node in model.nodes() {
-        let op = node.op();
-        let name = op.name();
-        let detail = format!("{op:?}");
-        let key = match detail.find("mmm") {
-            // The kernel names appear as `fma_mmm_f32_16x6`, `generic_f32_4x4`...
-            Some(_) => kernels(&detail),
-            None => name.to_string(),
-        };
-        *counts.entry(key).or_default() += 1;
+    let mut graph = load_onnx_memory(&bytes, name)
+        .map_err(|error| engine_error(&format!("cannot read the model {name}"), error))?;
+    prepare_graph(&mut graph);
+    if super::trace::enabled() {
+        super::trace::line(format_args!(
+            "loaded {name} in {:.0}ms (nodes={} backend={:?})",
+            lap.ms(),
+            graph.nodes.len(),
+            qppocr_core::detect_backend()
+        ));
     }
-    counts
-        .iter()
-        .map(|(name, count)| format!("{name}x{count}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let initializers = std::mem::take(&mut graph.initializers);
+    Ok(Arc::new(Session::from_parts(graph, initializers)))
 }
 
-/// The kernel names in the debug text of a matrix product.
-fn kernels(detail: &str) -> String {
-    let mut found = Vec::new();
-    for word in detail.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-        if (word.contains("_mmm_") || word.contains("_f32_")) && !found.contains(&word) {
-            found.push(word);
-        }
-    }
-    if found.is_empty() {
-        "matmul".into()
-    } else {
-        found.join("+")
-    }
-}
-
-/// `plan` run on `input` with each operator's time added to the trace's
-/// totals.
-fn profiled(plan: &Plan, input: Tensor, name: &str) -> TractResult<TVec<TValue>> {
-    plan.spawn()?
-        .run_plan_with_eval(tvec!(input.into()), |context, state, node, inputs| {
-            let start = std::time::Instant::now();
-            let outputs = tract_onnx::tract_core::plan::eval(context, state, node, inputs);
-            super::trace::operator(name, &node.op().name(), start.elapsed());
-            outputs
-        })
-}
-
-/// Run a plan on one input of `shape` and return its first output's values
+/// Run a session on one input of `shape` and return its first output's values
 /// and shape.
-fn run(plan: &Plan, shape: &[usize], data: Vec<f32>, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
-    let input = Tensor::from_shape(shape, &data)
-        .map_err(|error| engine_error(&format!("cannot pass an input to {name}"), error))?;
-    // from_shape copies the planes; do not retain both allocations during inference.
-    drop(data);
-    let outputs = if super::trace::enabled() {
-        profiled(plan, input, name)
-    } else {
-        plan.run(tvec!(input.into()))
+fn run(
+    plan: &Session,
+    shape: &[usize],
+    data: Vec<f32>,
+    name: &str,
+) -> Result<(Vec<f32>, Vec<usize>)> {
+    init_threads();
+    let input_name = plan
+        .graph
+        .inputs
+        .first()
+        .ok_or_else(|| failure(&format!("the model {name} declares no input")))?
+        .clone();
+    let expected_len: usize = shape.iter().product();
+    if data.len() != expected_len {
+        return Err(failure(&format!(
+            "cannot pass an input to {name}: shape {shape:?} expects {expected_len} floats, got {}",
+            data.len()
+        )));
     }
-    .map_err(|error| engine_error(&format!("the model {name} failed"), error))?;
+    let tensor = Tensor {
+        name: input_name.clone(),
+        shape: shape.iter().map(|&d| d as i64).collect(),
+        dtype: DType::F32,
+        f32: F32Buf::from_vec(&data),
+        i64: Vec::new(),
+    };
+    drop(data);
+    let outputs = plan
+        .run(vec![(input_name, tensor)])
+        .map_err(|error| engine_error(&format!("the model {name} failed"), error))?;
     let output = outputs
         .first()
         .ok_or_else(|| failure(&format!("the model {name} returned no output")))?;
-    let values = output
-        .try_as_plain_ram()
-        .and_then(|view| view.as_slice::<f32>().map(<[f32]>::to_vec))
-        .map_err(|error| engine_error(&format!("the model {name} returned no numbers"), error))?;
-    Ok((values, output.shape().to_vec()))
+    if output.dtype != DType::F32 {
+        return Err(failure(&format!(
+            "the model {name} returned non-float output"
+        )));
+    }
+    let out_shape = output.shape.iter().map(|&d| d.max(0) as usize).collect();
+    Ok((output.as_f32().to_vec(), out_shape))
 }
 
-/// The detector: the parsed model, and plans for the input sizes it read
-/// last (each new size costs an optimization, and the pages of one
-/// document usually share a size).
+/// The detector: one dynamic-shape `qppocr-core` session loaded once per
+/// process (no per-shape recompilation needed).
 struct Detector {
-    model: InferenceModel,
-    plans: Mutex<Vec<((u32, u32), Plan)>>,
+    session: Plan,
 }
-
-const DETECTOR_PLANS: usize = 4;
 
 impl Detector {
-    fn plan(&self, width: u32, height: u32) -> Result<Plan> {
-        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = plans.iter().position(|(size, _)| *size == (width, height)) {
-            let entry = plans.remove(index);
-            let plan = entry.1.clone();
-            plans.push(entry);
-            return Ok(plan);
-        }
-        // Keep the cache locked while building: simultaneous cold requests for
-        // one shape must not optimize and retain duplicate plans.
-        let plan = plan(
-            self.model.clone(),
-            [
-                Some(1),
-                Some(3),
-                Some(height as usize),
-                Some(width as usize),
-            ],
-            DETECTOR,
-        )?;
-        if plans.len() >= DETECTOR_PLANS {
-            plans.remove(0);
-        }
-        plans.push(((width, height), plan.clone()));
-        Ok(plan)
-    }
-
     fn regions(&self, image: &RgbImage, box_threshold: f32) -> Result<(Vec<detect::Region>, bool)> {
-        // Bound cold optimization and input planes as well as the inference itself.
+        // Bound input planes and intermediate activations across concurrent pages.
         let _turn = DetectionTurn::take();
         let layout = detect::Layout::of(image.width(), image.height());
-        let plan = self.plan(layout.width, layout.height)?;
         let shape = [1, 3, layout.height as usize, layout.width as usize];
         let data = detect::input(image, &layout);
-        let (map, out) = tract_linalg::multithread::multithread_tract_scope(executor(), || {
-            run(&plan, &shape, data, DETECTOR)
-        })?;
+        let (map, out) = run(&self.session, &shape, data, DETECTOR)?;
         if !detection_shape(&out, map.len(), layout.width, layout.height) {
             return Err(failure("detection model returned a map of the wrong size"));
         }
@@ -264,14 +274,10 @@ impl Detector {
     }
 }
 
-/// The one pool of compute threads OCR uses, as many as
-/// [`super::thread_budget`]: a page's detection splits its convolutions over
-/// it and the lines of every page in flight are read on it, so the threads
-/// busy at once never exceed the budget however many pages are in flight, and
-/// a page left with the last lines does not read them alone while the others
-/// idle. `None` on a single thread.
+/// The one pool of compute threads OCR uses for concurrent line/batch work,
+/// bounded by [`super::thread_budget`]. `None` on a single thread.
 fn pool() -> Option<&'static Arc<rayon::ThreadPool>> {
-    static POOL: std::sync::OnceLock<Option<Arc<rayon::ThreadPool>>> = std::sync::OnceLock::new();
+    static POOL: OnceLock<Option<Arc<rayon::ThreadPool>>> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = super::thread_budget();
         if threads < 2 {
@@ -285,14 +291,6 @@ fn pool() -> Option<&'static Arc<rayon::ThreadPool>> {
             .map(Arc::new)
     })
     .as_ref()
-}
-
-/// tract's matrix kernels on [`pool`]: a page's convolutions split over its
-/// rows, with the same results as on one thread.
-fn executor() -> tract_linalg::multithread::Executor {
-    pool().map_or(tract_linalg::multithread::Executor::SingleThread, |pool| {
-        tract_linalg::multithread::Executor::MultiThread(pool.clone())
-    })
 }
 
 fn detection_shape(shape: &[usize], values: usize, width: u32, height: u32) -> bool {
@@ -368,23 +366,13 @@ struct Recognizer {
 
 impl Recognizer {
     fn load(name: &'static str) -> Result<Recognizer> {
-        let model = parse(name, models::Role::Recognize)?;
-        let listing = model
-            .properties
-            .get("onnx.metadata_props.character")
-            .and_then(|tensor| {
-                tensor
-                    .try_as_plain_ram()
-                    .and_then(|view| view.to_scalar::<String>().cloned())
-                    .ok()
-            })
+        let plan = load_session(name, models::Role::Recognize)?;
+        let listing = plan
+            .graph
+            .metadata
+            .get("character")
             .ok_or_else(|| failure(&format!("the model {name} has no character dictionary")))?;
-        let dictionary = recognize::Dictionary::parse(&listing)?;
-        let plan = plan(
-            model,
-            [Some(1), Some(3), Some(recognize::HEIGHT as usize), None],
-            name,
-        )?;
+        let dictionary = recognize::Dictionary::parse(listing)?;
         Ok(Recognizer {
             name,
             plan,
@@ -424,8 +412,7 @@ fn engine() -> Result<Arc<Engine>> {
         return Ok(engine.clone());
     }
     let detector = Detector {
-        model: parse(DETECTOR, models::Role::Detect)?,
-        plans: Mutex::new(Vec::new()),
+        session: load_session(DETECTOR, models::Role::Detect)?,
     };
     let engine = Arc::new(Engine { detector });
     *slot = Some(engine.clone());
@@ -437,16 +424,7 @@ static CLASSIFIERS: Loads<Plan> = Loads::new();
 /// The direction classifier, loaded once per process.
 fn classifier() -> Result<Arc<Plan>> {
     CLASSIFIERS.get(CLASSIFIER, || {
-        plan(
-            parse(CLASSIFIER, models::Role::Classify)?,
-            [
-                Some(classify::BATCH),
-                Some(3),
-                Some(classify::HEIGHT as usize),
-                Some(classify::WIDTH as usize),
-            ],
-            CLASSIFIER,
-        )
+        load_session(CLASSIFIER, models::Role::Classify)
     })
 }
 
@@ -660,12 +638,10 @@ fn read_cut(recognizer: &Recognizer, cut: &Cut) -> Result<Line> {
 
 /// Read each cut-out line with `recognizer`; one line per cut, in order.
 fn read_lines(recognizer: &Recognizer, cuts: &[&Cut]) -> Result<Vec<Line>> {
-    // One or two lines (a label, a caption) share the detector's threads;
-    // more are read side by side, one thread each.
+    // One or two lines (a label, a caption) use qppocr-kernels' internal pool;
+    // more are read side by side on `pool()`, one serial worker per line.
     if cuts.len() <= 2 {
-        return tract_linalg::multithread::multithread_tract_scope(executor(), || {
-            cuts.iter().map(|cut| read_cut(recognizer, cut)).collect()
-        });
+        return cuts.iter().map(|cut| read_cut(recognizer, cut)).collect();
     }
     spread(cuts.len(), |index| read_cut(recognizer, cuts[index]))
 }
@@ -683,23 +659,30 @@ pub(super) fn read_line_images(images: &[RgbImage], spelling: &str) -> Result<Ve
     let recognizer = recognizer(name)?;
     let read = |index: usize| recognizer.read(&images[index]).map(|reading| reading.text);
     if images.len() <= 2 {
-        return tract_linalg::multithread::multithread_tract_scope(executor(), || {
-            (0..images.len()).map(read).collect()
-        });
+        return (0..images.len()).map(read).collect();
     }
     spread(images.len(), read)
 }
 
 /// `work` of each index below `count`, in order, computed on [`pool`] next
-/// to every other page's work (on this thread without a pool). `work` must
-/// not wait for another page's work: the pool's threads would all wait.
+/// to every other page's work (on this thread without a pool). Each rayon
+/// worker enables `qppocr_kernels` serial execution so parallel items never
+/// contend on the shared fork-join lock.
 fn spread<T: Send>(
     count: usize,
     work: impl Fn(usize) -> Result<T> + Send + Sync,
 ) -> Result<Vec<T>> {
     use rayon::prelude::*;
     match pool().filter(|_| count > 1) {
-        Some(pool) => pool.install(|| (0..count).into_par_iter().map(work).collect()),
+        Some(pool) => pool.install(|| {
+            (0..count)
+                .into_par_iter()
+                .map(|index| {
+                    let _serial = SerialScope::enter();
+                    work(index)
+                })
+                .collect()
+        }),
         None => (0..count).map(work).collect(),
     }
 }
@@ -906,7 +889,7 @@ pub(super) fn read(image: &RgbImage, spelling: &str) -> Result<OcrResult> {
     lap.ms();
     let (lines, language, unread) = recognize(choice, &cuts)?;
     super::trace::line(format_args!(
-        "engine=tract rec={:.0}ms lines={}",
+        "engine=qppocr-core rec={:.0}ms lines={}",
         lap.ms(),
         cuts.len()
     ));
@@ -922,7 +905,6 @@ pub(super) fn read(image: &RgbImage, spelling: &str) -> Result<OcrResult> {
     let mut result = finish(lines, image, language, unread, TEXT_SCORE)?;
     result.capped = capped;
     super::trace::line(format_args!("post={:.0}ms", lap.ms()));
-    super::trace::report(10);
     Ok(result)
 }
 
@@ -1415,12 +1397,11 @@ pub(crate) fn engine_name() -> &'static str {
 }
 
 /// Load what reading `spelling` takes before the first image needs it: the
-/// verified models, and the detector's plans for images of `sizes` (pages
-/// rendered for OCR). A long-running process (`markitai serve`) then does
-/// not make its first OCR job wait for them. Never downloads: a model that
-/// is not installed is an error, before anything loads. qppocr is not
-/// loaded.
-pub(super) fn warm(spelling: &str, sizes: &[(u32, u32)]) -> Result<()> {
+/// verified models, loaded into `qppocr-core` sessions. A long-running process
+/// (`markitai serve`) then does not make its first OCR job wait for model
+/// parsing. Never downloads: a model that is not installed is an error, before
+/// anything loads.
+pub(super) fn warm(spelling: &str, _sizes: &[(u32, u32)]) -> Result<()> {
     let choice = choice(spelling)?;
     for model in needed(spelling)? {
         if models::observation(model).0 != crate::ocr::LocalOcrModelState::Ready {
@@ -1430,7 +1411,7 @@ pub(super) fn warm(spelling: &str, sizes: &[(u32, u32)]) -> Result<()> {
             )));
         }
     }
-    let engine = engine()?;
+    let _ = engine()?;
     classifier()?;
     match choice {
         Choice::Default => {
@@ -1440,10 +1421,6 @@ pub(super) fn warm(spelling: &str, sizes: &[(u32, u32)]) -> Result<()> {
         Choice::Model(name) => {
             recognizer(name)?;
         }
-    }
-    for &(width, height) in sizes {
-        let layout = detect::Layout::of(width, height);
-        engine.detector.plan(layout.width, layout.height)?;
     }
     Ok(())
 }
@@ -1455,14 +1432,14 @@ pub(crate) fn needed(spelling: &str) -> Result<Vec<&'static models::Model>> {
     match choice(spelling)? {
         Choice::Default => {
             let mut needed: Vec<_> = models::defaults().collect();
-            if qpp::planned() == "qppocr" {
+            if qpp::uses_lcnet_classifier() {
                 needed.push(models::named(qpp::CLASSIFIER)?);
             }
             Ok(needed)
         }
         Choice::Model(name) => {
             let mut needed = vec![DETECTOR, CLASSIFIER, name];
-            if name == MULTILINGUAL && qpp::planned() == "qppocr" {
+            if name == MULTILINGUAL && qpp::uses_lcnet_classifier() {
                 needed.push(qpp::CLASSIFIER);
             }
             needed.into_iter().map(models::named).collect()
@@ -1900,5 +1877,93 @@ mod tests {
             release.send(()).unwrap();
             assert_eq!(found, Ok(1), "a loaded value waited for another's load");
         });
+    }
+
+    #[test]
+    fn hard_swish_lowering_matches_onnx_definition_in_qppocr_session() {
+        let mut graph = Graph {
+            nodes: vec![Node {
+                op_type: "HardSwish".to_owned(),
+                name: "hs0".to_owned(),
+                inputs: vec!["x".to_owned()],
+                outputs: vec!["y".to_owned()],
+                attrs: Vec::new(),
+            }],
+            inputs: vec!["x".to_owned()],
+            outputs: vec!["y".to_owned()],
+            ..Default::default()
+        };
+        prepare_graph(&mut graph);
+        assert_eq!(graph.nodes.len(), 2);
+        assert_eq!(graph.nodes[0].op_type, "HardSigmoid");
+        assert_eq!(graph.nodes[1].op_type, "Mul");
+
+        let session = Session::from_parts(graph, std::collections::HashMap::new());
+        let input = vec![-6.0f32, -3.0, -1.0, 0.0, 1.0, 3.0, 6.0];
+        let (output, shape) = run(&session, &[1, 7], input.clone(), "hardswish-test").unwrap();
+        assert_eq!(shape, vec![1, 7]);
+        for (x, y) in input.into_iter().zip(output) {
+            let expected = x * ((x / 6.0) + 0.5).clamp(0.0, 1.0);
+            assert!(
+                (y - expected).abs() < 1e-5,
+                "HardSwish({x}) = {y}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn mul_add_scale_with_scalar_initializer_first_keeps_activation_shape() {
+        let mut initializers = std::collections::HashMap::new();
+        initializers.insert(
+            "w".to_owned(),
+            Tensor {
+                name: "w".to_owned(),
+                shape: vec![1],
+                dtype: DType::F32,
+                f32: F32Buf::from_vec(&[2.0]),
+                i64: Vec::new(),
+            },
+        );
+        initializers.insert(
+            "b".to_owned(),
+            Tensor {
+                name: "b".to_owned(),
+                shape: vec![1],
+                dtype: DType::F32,
+                f32: F32Buf::from_vec(&[0.5]),
+                i64: Vec::new(),
+            },
+        );
+        let mut graph = Graph {
+            nodes: vec![
+                Node {
+                    op_type: "MulAddScale".to_owned(),
+                    name: "affine".to_owned(),
+                    inputs: vec!["w".to_owned(), "x".to_owned(), "b".to_owned()],
+                    outputs: vec!["h".to_owned()],
+                    attrs: Vec::new(),
+                },
+                Node {
+                    op_type: "Add".to_owned(),
+                    name: "res".to_owned(),
+                    inputs: vec!["h".to_owned(), "x".to_owned()],
+                    outputs: vec!["y".to_owned()],
+                    attrs: Vec::new(),
+                },
+            ],
+            inputs: vec!["x".to_owned()],
+            outputs: vec!["y".to_owned()],
+            initializers,
+            ..Default::default()
+        };
+        prepare_graph(&mut graph);
+        assert_eq!(graph.nodes[0].inputs[0], "x");
+        assert_eq!(graph.nodes[0].inputs[1], "w");
+        let inits = std::mem::take(&mut graph.initializers);
+        let session = Session::from_parts(graph, inits);
+        let (output, shape) =
+            run(&session, &[1, 4], vec![1.0, 2.0, 3.0, 4.0], "affine-test").unwrap();
+        assert_eq!(shape, vec![1, 4]);
+        assert_eq!(output, vec![3.5, 6.5, 9.5, 12.5]);
     }
 }

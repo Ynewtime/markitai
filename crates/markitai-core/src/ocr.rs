@@ -17,7 +17,7 @@ use serde_json::Value;
 mod auto;
 mod cjk;
 mod layout;
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) mod paddle;
 mod page;
 mod pixels;
@@ -39,12 +39,12 @@ pub fn serve_vision_reader() -> ! {
     reader::serve()
 }
 
-#[cfg(all(target_os = "macos", not(feature = "portable-media")))]
+#[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 fn vision_chosen() -> bool {
     available()
 }
 
-#[cfg(all(target_os = "macos", feature = "portable-media"))]
+#[cfg(all(target_os = "macos", feature = "portable-ocr"))]
 fn vision_chosen() -> bool {
     selected().is_ok_and(|backend| backend == Backend::Vision)
 }
@@ -134,7 +134,7 @@ fn thousands(n: usize) -> String {
 
 /// The warning for an image or page that the default language policy could
 /// not read; `subject` names it ("Local OCR could not read ...").
-#[cfg(all(target_os = "macos", not(feature = "portable-media")))]
+#[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn unread_warning(subject: &str) -> String {
     let languages = vision::languages();
     unread_message(subject, &languages)
@@ -142,7 +142,7 @@ pub(crate) fn unread_warning(subject: &str) -> String {
 
 /// The warning for an image or page that the default language policy could
 /// not read; `subject` names it ("Local OCR could not read ...").
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) fn unread_warning(subject: &str) -> String {
     #[cfg(target_os = "macos")]
     if selected().is_ok_and(|backend| backend == Backend::Vision) {
@@ -152,7 +152,7 @@ pub(crate) fn unread_warning(subject: &str) -> String {
 }
 
 /// [`unread_warning`] for the portable engine.
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 fn paddle_unread_message(subject: &str) -> String {
     format!(
         "Local OCR could not read {subject}: the default reading (Latin script, Chinese and \
@@ -185,17 +185,17 @@ fn unread_message(subject: &str, languages: &[String]) -> String {
     message
 }
 
-#[cfg(all(target_os = "macos", not(feature = "portable-media")))]
+#[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn available() -> bool {
     objc2::available!(macos = 11.0)
 }
 
-#[cfg(all(target_os = "macos", not(feature = "portable-media")))]
+#[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn backend() -> &'static str {
     if available() { "vision" } else { "unavailable" }
 }
 
-#[cfg(all(target_os = "macos", not(feature = "portable-media")))]
+#[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn recognize(bytes: &[u8], cfg: &Value) -> Result<OcrResult> {
     if !available() {
         return Err(Error::Unsupported(
@@ -214,19 +214,19 @@ pub(crate) fn recognize(bytes: &[u8], cfg: &Value) -> Result<OcrResult> {
 }
 
 /// Recognize upright RGB pixels already composited over white by a renderer.
-#[cfg(all(target_os = "macos", not(feature = "portable-media")))]
+#[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn recognize_rgb(image: image::RgbImage, cfg: &Value) -> Result<OcrResult> {
     recognize_pixels(image, cfg, false)
 }
 
 /// [`recognize_rgb`] for a rendered PDF page: its pictures are also cut out
 /// ([`OcrResult::figures`]) and their labels left out of its text.
-#[cfg(all(target_os = "macos", not(feature = "portable-media")))]
+#[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn recognize_page(image: image::RgbImage, cfg: &Value) -> Result<OcrResult> {
     recognize_pixels(image, cfg, true)
 }
 
-#[cfg(all(target_os = "macos", not(feature = "portable-media")))]
+#[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 fn recognize_pixels(image: image::RgbImage, cfg: &Value, figures: bool) -> Result<OcrResult> {
     if !available() {
         return Err(Error::Unsupported(
@@ -246,7 +246,7 @@ fn recognize_pixels(image: image::RgbImage, cfg: &Value, figures: bool) -> Resul
 /// Read single upright text lines, one text per image in order: the crops
 /// of the PDF glyph check (`formats::pdf::glyph_check`). The portable engine
 /// reads them with its recognizer only; Vision recognizes each crop.
-#[cfg(all(target_os = "macos", not(feature = "portable-media")))]
+#[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn read_lines(images: Vec<image::RgbImage>, cfg: &Value) -> Result<Vec<String>> {
     images
         .into_iter()
@@ -298,13 +298,13 @@ impl LocalOcrModel {
 /// The portable engine this process reads with: `qppocr` (tract takes over
 /// where it cannot read) or `tract`.
 pub(crate) fn portable_engine() -> &'static str {
-    #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+    #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
     {
         paddle::engine_name()
     }
-    #[cfg(not(any(not(target_os = "macos"), feature = "portable-media")))]
+    #[cfg(not(any(not(target_os = "macos"), feature = "portable-ocr")))]
     {
-        "tract"
+        "qppocr"
     }
 }
 
@@ -312,7 +312,7 @@ pub(crate) fn portable_engine() -> &'static str {
 /// `None` when this process reads with another engine or has none. Never
 /// downloads or creates anything.
 pub(crate) fn portable_models(cfg: &Value) -> Result<Option<Vec<LocalOcrModel>>> {
-    #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+    #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
     if selected().is_ok_and(|backend| backend == Backend::Paddle) {
         let models = paddle::needed(&configured(cfg)?)?;
         return Ok(Some(
@@ -338,7 +338,7 @@ pub(crate) fn portable_models(cfg: &Value) -> Result<Option<Vec<LocalOcrModel>>>
 /// Explicitly repair missing or safely damaged [`portable_models`] from their official
 /// mirror, each verified by size and SHA-256; returns the files installed.
 pub(crate) fn install_portable_models(cfg: &Value) -> Result<Vec<std::path::PathBuf>> {
-    #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+    #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
     if selected().is_ok_and(|backend| backend == Backend::Paddle) {
         let models = paddle::needed(&configured(cfg)?)?;
         return paddle::models::install(&models, false);
@@ -351,13 +351,13 @@ pub(crate) fn install_portable_models(cfg: &Value) -> Result<Vec<std::path::Path
 
 /// The sizes of a page the PDF reader renders for OCR at 150 DPI: A4 and
 /// Letter, upright.
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 const PAGE_SIZES: [(u32, u32); 2] = [(1240, 1755), (1275, 1650)];
 
 /// Load the portable engine for `cfg`'s language and prepare its detection
 /// for [`PAGE_SIZES`] (see [`paddle::warm`]); whether it is ready.
 pub(crate) fn warm(cfg: &Value) -> bool {
-    #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+    #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
     if selected().is_ok_and(|backend| backend == Backend::Paddle) {
         return configured(cfg).is_ok_and(|spelling| paddle::warm(&spelling, &PAGE_SIZES).is_ok());
     }
@@ -366,7 +366,7 @@ pub(crate) fn warm(cfg: &Value) -> bool {
 }
 
 /// The engines a build can read with.
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     #[cfg(target_os = "macos")]
@@ -399,12 +399,12 @@ fn budget_from(requested: Option<&str>, processors: usize) -> usize {
 }
 
 /// The environment variable that chooses an engine.
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 const BACKEND_VARIABLE: &str = "MARKITAI_OCR_BACKEND";
 
 /// The engine this process reads with: `MARKITAI_OCR_BACKEND` when set, else
 /// the portable engine.
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 fn selected() -> Result<Backend> {
     let requested = std::env::var(BACKEND_VARIABLE).unwrap_or_default();
     #[cfg(target_os = "macos")]
@@ -430,12 +430,12 @@ fn selected() -> Result<Backend> {
 
 /// Whether a local OCR engine is built and chosen. The portable engine's
 /// models may still need a download (`paddle::models`).
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) fn available() -> bool {
     selected().is_ok()
 }
 
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) fn backend() -> &'static str {
     match selected() {
         #[cfg(target_os = "macos")]
@@ -445,7 +445,7 @@ pub(crate) fn backend() -> &'static str {
     }
 }
 
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) fn recognize(bytes: &[u8], cfg: &Value) -> Result<OcrResult> {
     let backend = selected()?;
     #[cfg(target_os = "macos")]
@@ -465,7 +465,7 @@ pub(crate) fn recognize(bytes: &[u8], cfg: &Value) -> Result<OcrResult> {
 /// Read with the portable engine, or with Vision when [`vision_instead`] says so. A language
 /// only Vision lacks keeps the download's error: the setting is good, and the download is
 /// what the user has to fix.
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 fn read_portable(image: &image::RgbImage, spelling: &str) -> Result<OcrResult> {
     let read_models = paddle::read(image, spelling);
     #[cfg(target_os = "macos")]
@@ -483,7 +483,7 @@ fn read_portable(image: &image::RgbImage, spelling: &str) -> Result<OcrResult> {
 /// Whether Vision should read in place of the portable engine, which is the
 /// default on macOS: only when its models could not be downloaded, the engine
 /// was not chosen by the user and Vision works here.
-#[cfg(all(target_os = "macos", feature = "portable-media"))]
+#[cfg(all(target_os = "macos", feature = "portable-ocr"))]
 fn vision_instead(error: &Error) -> bool {
     static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let download_failed = matches!(error, Error::Fetch(message)
@@ -503,19 +503,19 @@ fn vision_instead(error: &Error) -> bool {
 }
 
 /// Recognize upright RGB pixels already composited over white by a renderer.
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) fn recognize_rgb(image: image::RgbImage, cfg: &Value) -> Result<OcrResult> {
     recognize_pixels(image, cfg, false)
 }
 
 /// [`recognize_rgb`] for a rendered PDF page: its pictures are also cut out
 /// ([`OcrResult::figures`]) and their labels left out of its text.
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) fn recognize_page(image: image::RgbImage, cfg: &Value) -> Result<OcrResult> {
     recognize_pixels(image, cfg, true)
 }
 
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 fn recognize_pixels(image: image::RgbImage, cfg: &Value, figures: bool) -> Result<OcrResult> {
     let backend = selected()?;
     #[cfg(target_os = "macos")]
@@ -566,7 +566,7 @@ fn with_pixels(
 /// Read single upright text lines, one text per image in order: the crops
 /// of the PDF glyph check (`formats::pdf::glyph_check`). The portable engine
 /// reads them with its recognizer only; Vision recognizes each crop.
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) fn read_lines(images: Vec<image::RgbImage>, cfg: &Value) -> Result<Vec<String>> {
     let backend = selected()?;
     let spelling = configured(cfg)?;
@@ -2681,7 +2681,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+    #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
     fn portable_unread_warning_explains_uncertainty_and_model_repair() {
         let warning = paddle_unread_message("PDF page 3");
         assert!(warning.starts_with("Local OCR could not read PDF page 3:"));

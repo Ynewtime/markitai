@@ -290,7 +290,7 @@ impl HeldFile {
         Ok(())
     }
     #[cfg_attr(
-        all(target_os = "macos", not(feature = "portable-media")),
+        all(target_os = "macos", not(feature = "portable-ocr")),
         allow(dead_code)
     )]
     pub(crate) fn digest(&mut self, limit: u64, failure: Failure) -> Result<String> {
@@ -319,7 +319,7 @@ impl HeldFile {
         Ok(crate::hex(hash.finalize()))
     }
     #[cfg_attr(
-        all(target_os = "macos", not(feature = "portable-media")),
+        all(target_os = "macos", not(feature = "portable-ocr")),
         allow(dead_code)
     )]
     pub(crate) fn read(&mut self, limit: u64, failure: Failure) -> Result<Vec<u8>> {
@@ -370,7 +370,7 @@ impl Drop for InstallLock {
 pub(crate) enum Contention {
     Refuse(&'static str),
     #[cfg_attr(
-        all(target_os = "macos", not(feature = "portable-media")),
+        all(target_os = "macos", not(feature = "portable-ocr")),
         allow(dead_code)
     )]
     Wait,

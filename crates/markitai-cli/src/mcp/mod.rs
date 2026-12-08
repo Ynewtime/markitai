@@ -1,20 +1,11 @@
-//! Stdio transport and lifetime ownership for the four conversion tools.
+//! Stdio JSON-RPC 2.0 MCP transport and lifetime ownership for the four
+//! conversion tools.
 mod failure;
 mod jobs;
 mod tools;
 
 use failure::Failure;
-
-use rmcp::{
-    ErrorData, RoleServer, ServerHandler, ServiceExt,
-    model::{
-        CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-        Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-        ServerCapabilities, ServerConfig, Tool,
-    },
-    service::RequestContext,
-};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{
@@ -23,7 +14,22 @@ use std::{
     },
     time::Duration,
 };
-use tokio::task::JoinHandle;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::Mutex as AsyncMutex,
+    task::JoinHandle,
+};
+
+const SUPPORTED_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+const MODERN_VERSION: &str = "2026-07-28";
+const DEFAULT_LEGACY_VERSION: &str = "2025-11-25";
+const INSTRUCTIONS: &str = "Convert local documents and HTTP(S) pages to Markdown. Use batch_convert and job_status for multiple sources. Results are written to disk; read markdown_file when the inline result is truncated. LLM requires MODEL and a provider key or configured llm.model_list.";
 
 struct Work {
     closing: bool,
@@ -134,73 +140,246 @@ impl<R: tokio::io::AsyncRead + Unpin, F: FnOnce() + Unpin> tokio::io::AsyncRead
     }
 }
 
-#[derive(Clone)]
-struct Handler(Arc<State>);
+fn server_info() -> Value {
+    json!({
+        "name": "markitai",
+        "version": markitai_core::VERSION,
+    })
+}
 
-impl ServerHandler for Handler {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("markitai", markitai_core::VERSION))
-            .with_instructions("Convert local documents and HTTP(S) pages to Markdown. Use batch_convert and job_status for multiple sources. Results are written to disk; read markdown_file when the inline result is truncated. LLM requires MODEL and a provider key or configured llm.model_list.")
+fn capabilities() -> Value {
+    json!({
+        "tools": {},
+    })
+}
+
+fn jsonrpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        },
+    })
+}
+
+fn effective_protocol_version(params: Option<&Value>, negotiated: Option<&str>) -> Option<String> {
+    if let Some(version) = params
+        .and_then(|value| value.get("_meta"))
+        .and_then(|meta| meta.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(Value::as_str)
+    {
+        return Some(version.to_owned());
     }
+    negotiated.map(str::to_owned)
+}
 
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        let mut result = ListToolsResult {
-            tools: tools::definitions(),
-            ..Default::default()
-        };
-        // 2026-07-28 requires cache directives on tools/list. Like the
-        // reference SDK default, the listing is immediately stale and private;
-        // earlier protocol versions keep their original result shape.
-        if context
-            .protocol_version()
-            .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
-        {
-            result = result.with_ttl_ms(0).with_cache_scope(CacheScope::Private);
+fn is_modern(version: Option<&str>) -> bool {
+    version.is_some_and(|v| v >= MODERN_VERSION)
+}
+
+async fn handle_request(
+    state: &Arc<State>,
+    method: &str,
+    params: Option<Value>,
+    id: Value,
+    protocol_version: Option<&str>,
+) -> Value {
+    match method {
+        "ping" => {
+            // The 2026-07-28 protocol removed ping.
+            if is_modern(protocol_version) {
+                jsonrpc_error(id, -32601, "Method not found: ping")
+            } else {
+                jsonrpc_result(id, json!({}))
+            }
         }
-        Ok(result)
-    }
-
-    fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools::definitions()
-            .into_iter()
-            .find(|tool| tool.name == name)
-    }
-
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, ErrorData> {
-        let name = request.name.as_ref();
-        let arguments = Value::Object(request.arguments.unwrap_or_default());
-        let result = tools::dispatch(&self.0, name, arguments).await;
-        let result = match result {
-            Ok(value) => {
-                let text = serde_json::to_string_pretty(&value).expect("JSON value serializes");
-                let mut result = CallToolResult::structured(value);
-                result.content = vec![ContentBlock::text(text)];
-                result
+        "tools/list" => {
+            let mut result = json!({
+                "tools": tools::definitions(),
+            });
+            // 2026-07-28 requires cache directives on tools/list. Earlier
+            // protocol versions keep their original result shape.
+            if is_modern(protocol_version)
+                && let Some(object) = result.as_object_mut()
+            {
+                object.insert("ttlMs".to_owned(), json!(0));
+                object.insert("cacheScope".to_owned(), json!("private"));
             }
-            Err(failure) => {
-                let mut result = CallToolResult::error(vec![ContentBlock::text(format!(
-                    "Error executing tool {name}: {}",
-                    failure.message
-                ))]);
-                if let Some(diagnostics) = failure.diagnostics {
-                    result.structured_content = Some(serde_json::json!({
-                        "error": failure.message, "diagnostics": diagnostics
-                    }));
+            jsonrpc_result(id, result)
+        }
+        "tools/call" => {
+            let Some(params) = params.and_then(|value| value.as_object().cloned()) else {
+                return jsonrpc_error(id, -32602, "Invalid params: expected object");
+            };
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return jsonrpc_error(id, -32602, "Invalid params: missing tool name");
+            };
+            let arguments = match params.get("arguments") {
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                Some(Value::Null) | None => Value::Object(serde_json::Map::new()),
+                Some(_) => {
+                    return jsonrpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: arguments must be an object",
+                    );
                 }
-                result
-            }
-        };
-        Ok(result.into())
+            };
+            let result = match tools::dispatch(state, name, arguments).await {
+                Ok(value) => {
+                    let text = serde_json::to_string_pretty(&value).expect("JSON value serializes");
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": value,
+                        "isError": false,
+                    })
+                }
+                Err(failure) => {
+                    let mut body = json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!("Error executing tool {name}: {}", failure.message),
+                        }],
+                        "isError": true,
+                    });
+                    if let Some(diagnostics) = failure.diagnostics
+                        && let Some(object) = body.as_object_mut()
+                    {
+                        object.insert(
+                            "structuredContent".to_owned(),
+                            json!({
+                                "error": failure.message,
+                                "diagnostics": diagnostics,
+                            }),
+                        );
+                    }
+                    body
+                }
+            };
+            jsonrpc_result(id, result)
+        }
+        _ => jsonrpc_error(id, -32601, format!("Method not found: {method}")),
     }
+}
+
+async fn write_message<W: AsyncWrite + Unpin>(
+    writer: &Arc<AsyncMutex<W>>,
+    message: &Value,
+) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(message).expect("JSON-RPC response serializes");
+    line.push('\n');
+    let mut out = writer.lock().await;
+    out.write_all(line.as_bytes()).await?;
+    out.flush().await
+}
+
+async fn serve_stdio<R, W>(state: Arc<State>, input: R, output: W) -> Result<(), String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut reader = BufReader::new(input);
+    let writer = Arc::new(AsyncMutex::new(output));
+    let mut negotiated_version: Option<String> = None;
+    let mut in_flight: Vec<JoinHandle<()>> = Vec::new();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return Err("MCP session failed".to_owned()),
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Unparsable JSON lines are ignored so the stdio session stays usable.
+        let Ok(Value::Object(mut message)) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let id = message.remove("id");
+        let Some(method) = message.remove("method").and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        }) else {
+            if let Some(id) = id {
+                let response = jsonrpc_error(id, -32600, "Invalid Request: missing method");
+                let _ = write_message(&writer, &response).await;
+            }
+            continue;
+        };
+        let params = message.remove("params");
+
+        // Notifications carry no `id` and elicit no response.
+        let Some(id) = id else {
+            continue;
+        };
+
+        // Handshake/discovery methods update session state inline before
+        // subsequent requests execute.
+        if method == "server/discover" {
+            let response = jsonrpc_result(
+                id,
+                json!({
+                    "supportedVersions": SUPPORTED_VERSIONS,
+                    "capabilities": capabilities(),
+                    "serverInfo": server_info(),
+                    "instructions": INSTRUCTIONS,
+                }),
+            );
+            let _ = write_message(&writer, &response).await;
+            continue;
+        }
+        if method == "initialize" {
+            let requested = params
+                .as_ref()
+                .and_then(|value| value.get("protocolVersion"))
+                .and_then(Value::as_str);
+            let chosen = requested
+                .filter(|version| SUPPORTED_VERSIONS.contains(version))
+                .unwrap_or(DEFAULT_LEGACY_VERSION);
+            negotiated_version = Some(chosen.to_owned());
+            let response = jsonrpc_result(
+                id,
+                json!({
+                    "protocolVersion": chosen,
+                    "capabilities": capabilities(),
+                    "serverInfo": server_info(),
+                    "instructions": INSTRUCTIONS,
+                }),
+            );
+            let _ = write_message(&writer, &response).await;
+            continue;
+        }
+
+        let protocol_version =
+            effective_protocol_version(params.as_ref(), negotiated_version.as_deref());
+        in_flight.retain(|handle| !handle.is_finished());
+        let state = state.clone();
+        let writer = writer.clone();
+        in_flight.push(tokio::spawn(async move {
+            let response =
+                handle_request(&state, &method, params, id, protocol_version.as_deref()).await;
+            let _ = write_message(&writer, &response).await;
+        }));
+    }
+
+    for handle in in_flight {
+        let _ = handle.await;
+    }
+    Ok(())
 }
 
 pub fn run(config_path: Option<PathBuf>, overrides: Option<Value>) -> Result<(), String> {
@@ -222,24 +401,11 @@ pub fn run(config_path: Option<PathBuf>, overrides: Option<Value>) -> Result<(),
         closing: AtomicBool::new(false),
     });
     let result = runtime.block_on(async {
-        let handler = Handler(state.clone());
-        let session = async {
-            let service = handler
-                .serve((
-                    ClosingInput::new(tokio::io::stdin(), {
-                        let state = state.clone();
-                        move || state.close_dispatch()
-                    }),
-                    tokio::io::stdout(),
-                ))
-                .await
-                .map_err(|_| "Cannot establish MCP stdio session".to_owned())?;
-            service
-                .waiting()
-                .await
-                .map_err(|_| "MCP session failed".to_owned())?;
-            Ok(())
-        };
+        let input = ClosingInput::new(tokio::io::stdin(), {
+            let state = state.clone();
+            move || state.close_dispatch()
+        });
+        let session = serve_stdio(state.clone(), input, tokio::io::stdout());
         let result = tokio::select! {
             result = session => result,
             _ = tokio::signal::ctrl_c() => Ok(()),

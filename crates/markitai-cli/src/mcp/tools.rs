@@ -1,7 +1,6 @@
 use super::{State, failure::Failure, jobs};
 use crate::diagnostics::{AttemptDiagnostics, Operation};
 use markitai_core::{ConversionOutput, ConvertContext, ConvertOptions, LlmRuntime};
-use rmcp::model::Tool;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -361,7 +360,7 @@ fn with_error_schema(success: Map<String, Value>) -> Map<String, Value> {
         .clone()
 }
 
-pub(super) fn definitions() -> Vec<Tool> {
+pub(super) fn definitions() -> Vec<Value> {
     let conversion_output = object(
         json!({
             "source":{"type":"string"},"markdown":{"type":"string"},"truncated":{"type":"boolean"},
@@ -434,29 +433,25 @@ pub(super) fn definitions() -> Vec<Tool> {
                 json!({"anyOf":[{"type":"integer"},{"type":"null"}],"default":null}),
             );
         }
-        tools.push(
-            Tool::new(
-                name,
-                description.replace("{FLAGS}", FLAGS),
-                object(Value::Object(properties), &[source]),
-            )
-            .with_raw_output_schema(Arc::new(with_error_schema(
+        tools.push(json!({
+            "name": name,
+            "description": description.replace("{FLAGS}", FLAGS),
+            "inputSchema": Value::Object(object(Value::Object(properties), &[source])),
+            "outputSchema": Value::Object(with_error_schema(
                 if source == "sources" {
                     batch_output.clone()
                 } else {
                     conversion_output.clone()
                 },
-            ))),
-        );
+            )),
+        }));
     }
-    tools.push(
-        Tool::new(
-            "job_status",
-            JOB_STATUS,
-            object(json!({"job_id":{"type":"string"}}), &["job_id"]),
-        )
-        .with_raw_output_schema(Arc::new(with_error_schema(status_output))),
-    );
+    tools.push(json!({
+        "name": "job_status",
+        "description": JOB_STATUS,
+        "inputSchema": Value::Object(object(json!({"job_id":{"type":"string"}}), &["job_id"])),
+        "outputSchema": Value::Object(with_error_schema(status_output)),
+    }));
     tools
 }
 

@@ -375,7 +375,7 @@ fn a_non_embedded_standard_font_is_drawn() {
     }
 }
 
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
 mod portable_only {
     use super::*;
 

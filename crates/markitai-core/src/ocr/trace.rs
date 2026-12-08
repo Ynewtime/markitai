@@ -41,7 +41,7 @@ pub(crate) fn clear_page() {
 }
 
 /// The page this thread works on, if a PDF page.
-#[cfg_attr(not(feature = "portable-media"), allow(dead_code))]
+#[cfg_attr(not(feature = "portable-ocr"), allow(dead_code))]
 pub(crate) fn page() -> Option<usize> {
     PAGE.with(Cell::get)
 }
@@ -76,41 +76,4 @@ impl Lap {
         *last = now;
         ms
     }
-}
-
-// Only the portable engine (tract) reports operators.
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
-/// Time spent in each operator of each model, summed over the run so far.
-static OPERATORS: std::sync::Mutex<Vec<(String, std::time::Duration, u64)>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
-/// Add one evaluation of operator `op` of `model` to the totals.
-pub(crate) fn operator(model: &str, op: &str, took: std::time::Duration) {
-    let key = format!("{model}/{op}");
-    let mut totals = OPERATORS.lock().unwrap_or_else(|e| e.into_inner());
-    match totals.iter_mut().find(|(name, ..)| *name == key) {
-        Some((_, total, count)) => {
-            *total += took;
-            *count += 1;
-        }
-        None => totals.push((key, took, 1)),
-    }
-}
-
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
-/// The operators that took longest so far (summed over threads, so with
-/// several running at once the sum can exceed the wall time).
-pub(crate) fn report(top: usize) {
-    if !enabled() {
-        return;
-    }
-    let mut totals = OPERATORS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    totals.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-    let text: Vec<String> = totals
-        .iter()
-        .take(top)
-        .map(|(name, total, count)| format!("{name}={:.0}ms/{count}", total.as_secs_f64() * 1e3))
-        .collect();
-    line(format_args!("operators so far: {}", text.join(" ")));
 }

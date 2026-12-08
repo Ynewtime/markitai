@@ -11,7 +11,7 @@ use crate::{Error, Result};
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+#[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
 mod portable;
 
 /// Selects a compiled backend for a session; unset means the platform default.
@@ -22,7 +22,7 @@ const MAX_INPUT: usize = 500 * 1024 * 1024;
 pub(crate) enum Backend {
     #[cfg(target_os = "macos")]
     CoreGraphics,
-    #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+    #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
     Portable,
 }
 
@@ -38,7 +38,7 @@ impl Backend {
         vec![
             #[cfg(target_os = "macos")]
             Self::CoreGraphics,
-            #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+            #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
             Self::Portable,
         ]
     }
@@ -48,7 +48,7 @@ impl Backend {
         match self {
             #[cfg(target_os = "macos")]
             Self::CoreGraphics => "coregraphics",
-            #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+            #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
             Self::Portable => "portable",
         }
     }
@@ -86,15 +86,15 @@ impl Backend {
         )))
     }
 
-    #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+    #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
     fn portable() -> Result<Self> {
         Ok(Self::Portable)
     }
 
-    #[cfg(not(any(not(target_os = "macos"), feature = "portable-media")))]
+    #[cfg(not(any(not(target_os = "macos"), feature = "portable-pdf-render")))]
     fn portable() -> Result<Self> {
         Err(Error::Unsupported(format!(
-            "{RENDERER_VARIABLE}=portable: this macOS build was made without the portable-media feature"
+            "{RENDERER_VARIABLE}=portable: this macOS build was made without the portable-pdf-render feature"
         )))
     }
 }
@@ -103,7 +103,7 @@ impl Backend {
 pub(crate) enum PdfRasterSession {
     #[cfg(target_os = "macos")]
     CoreGraphics(macos::PdfRasterSession),
-    #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+    #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
     Portable(portable::PdfRasterSession),
 }
 
@@ -117,7 +117,7 @@ impl PdfRasterSession {
         match backend {
             #[cfg(target_os = "macos")]
             Backend::CoreGraphics => macos::PdfRasterSession::open(bytes).map(Self::CoreGraphics),
-            #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+            #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
             Backend::Portable => portable::PdfRasterSession::open(bytes).map(Self::Portable),
         }
     }
@@ -126,7 +126,7 @@ impl PdfRasterSession {
         match self {
             #[cfg(target_os = "macos")]
             Self::CoreGraphics(session) => session.pages(),
-            #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+            #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
             Self::Portable(session) => session.pages(),
         }
     }
@@ -136,7 +136,7 @@ impl PdfRasterSession {
         match self {
             #[cfg(target_os = "macos")]
             Self::CoreGraphics(session) => session.page_size(page_1_based),
-            #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+            #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
             Self::Portable(session) => session.page_size(page_1_based),
         }
     }
@@ -146,7 +146,7 @@ impl PdfRasterSession {
         match self {
             #[cfg(target_os = "macos")]
             Self::CoreGraphics(session) => session.dimensions(page_1_based, dpi),
-            #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+            #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
             Self::Portable(session) => session.dimensions(page_1_based, dpi),
         }
     }
@@ -163,7 +163,7 @@ impl PdfRasterSession {
         match self {
             #[cfg(target_os = "macos")]
             Self::CoreGraphics(session) => session.render(page_1_based, dpi),
-            #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+            #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
             Self::Portable(session) => session.render(page_1_based, dpi),
         }
     }
@@ -182,18 +182,18 @@ impl PdfRasterSession {
         match self {
             #[cfg(target_os = "macos")]
             Self::CoreGraphics(session) => session.render_region(page_1_based, dpi, region),
-            #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+            #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
             Self::Portable(session) => session.render_region(page_1_based, dpi, region),
         }
     }
 
     /// Fonts and images hayro skipped so far; CoreGraphics reports none.
-    #[cfg(all(test, any(not(target_os = "macos"), feature = "portable-media")))]
+    #[cfg(all(test, any(not(target_os = "macos"), feature = "portable-pdf-render")))]
     pub(crate) fn portable_warnings(&self) -> Option<(usize, usize)> {
         match self {
             #[cfg(target_os = "macos")]
             Self::CoreGraphics(_) => None,
-            #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+            #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
             Self::Portable(session) => Some(session.warnings()),
         }
     }
@@ -410,9 +410,9 @@ mod limits_tests {
         assert_eq!(coregraphics.unwrap(), Backend::CoreGraphics);
         #[cfg(not(target_os = "macos"))]
         assert!(matches!(coregraphics, Err(Error::Unsupported(_))));
-        #[cfg(any(not(target_os = "macos"), feature = "portable-media"))]
+        #[cfg(any(not(target_os = "macos"), feature = "portable-pdf-render"))]
         assert_eq!(portable.unwrap(), Backend::Portable);
-        #[cfg(not(any(not(target_os = "macos"), feature = "portable-media")))]
+        #[cfg(not(any(not(target_os = "macos"), feature = "portable-pdf-render")))]
         assert!(matches!(portable, Err(Error::Unsupported(_))));
     }
 }
@@ -420,5 +420,5 @@ mod limits_tests {
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, target_os = "macos", feature = "portable-media"))]
+#[cfg(all(test, target_os = "macos", feature = "portable-pdf-render"))]
 mod comparison;

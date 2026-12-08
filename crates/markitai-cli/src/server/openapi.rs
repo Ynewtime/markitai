@@ -9,18 +9,29 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::{io::Read, sync::OnceLock};
 
-const DOCUMENT: &str = include_str!("openapi.json");
+const DOCUMENT_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/openapi.json.gz"));
 /// `info.version` in the file; replaced in place so the served text keeps the
 /// file's order and layout.
 const VERSION_PLACEHOLDER: &str = "\"set from the build when served\"";
+
+fn document_text() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(DOCUMENT_GZ)
+            .read_to_string(&mut text)
+            .expect("embedded openapi.json.gz is produced by build.rs");
+        text
+    })
+}
 
 fn document_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
         let version = Value::from(markitai_core::VERSION).to_string();
-        DOCUMENT
+        document_text()
             .replacen(VERSION_PLACEHOLDER, &version, 1)
             .into_bytes()
     })
@@ -46,7 +57,7 @@ mod tests {
     const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
     fn parsed() -> Value {
-        serde_json::from_str(DOCUMENT).unwrap()
+        serde_json::from_str(document_text()).unwrap()
     }
 
     /// axum's `{*rest}` catch-all is an ordinary `{rest}` parameter in OpenAPI.
@@ -88,10 +99,15 @@ mod tests {
     }
 
     #[test]
+    fn compressed_openapi_matches_source_file_byte_for_byte() {
+        assert_eq!(document_text(), include_str!("openapi.json"));
+    }
+
+    #[test]
     fn the_document_is_well_formed_openapi_3_1() {
         let document = parsed();
         assert_eq!(document["openapi"], "3.1.0");
-        assert_eq!(DOCUMENT.matches(VERSION_PLACEHOLDER).count(), 1);
+        assert_eq!(document_text().matches(VERSION_PLACEHOLDER).count(), 1);
         assert_eq!(
             format!("\"{}\"", document["info"]["version"].as_str().unwrap()),
             VERSION_PLACEHOLDER

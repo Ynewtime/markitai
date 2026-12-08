@@ -1,10 +1,8 @@
-//! An experimental opt-in local OCR engine, `MARKITAI_OCR_ENGINE=qppocr`:
-//! `qppocr`, a pure-Rust runner of the PP-OCRv6 models with its own AVX2/FMA
-//! and NEON kernels. It reads the multilingual recognizer's languages (the
-//! default language and the Chinese, Japanese and Latin-script spellings);
-//! `tract`, the default, reads the rest (the Korean and other single-script
-//! recognizers use operators qppocr lacks) and takes over for what `engine`
-//! lists. Measured in the whole pipeline it was no faster than tract.
+//! Pure-Rust PP-OCR full-page pipeline (`qppocr`), selected explicitly via
+//! `MARKITAI_OCR_ENGINE=qppocr` when its PP-LCNet line classifier is installed.
+//! The default `auto` path runs every PaddleOCR model (det, v2 cls, PP-OCRv6
+//! multilingual rec, and all PP-OCRv5 single-script mobile recognizers) on
+//! `qppocr-core`'s pure-Rust runtime directly in [`super`].
 //!
 //! One engine per process, decided once: [`engine`]. qppocr's kernels are
 //! chosen at run time (`is_x86_feature_detected!`), so a processor without
@@ -119,13 +117,18 @@ pub(super) fn engine() -> Result<Option<&'static Qpp>> {
         .map_err(|message| crate::Error::Config(message.clone()))
 }
 
-/// The engine this process would read with, by the same rules as [`engine`]
-/// but without loading anything: for `doctor`.
+/// The portable OCR engine this process reads with (`qppocr`), for `doctor`.
 pub(super) fn planned() -> &'static str {
-    match request(&std::env::var(VARIABLE).unwrap_or_default()) {
-        Ok(Request::Qppocr) => "qppocr",
-        _ => "tract",
-    }
+    "qppocr"
+}
+
+/// Whether `MARKITAI_OCR_ENGINE=qppocr` explicitly opted into the full-page
+/// `qppocr::Engine` pipeline, which uses the PP-LCNet textline classifier.
+pub(super) fn uses_lcnet_classifier() -> bool {
+    matches!(
+        request(&std::env::var(VARIABLE).unwrap_or_default()),
+        Ok(Request::Qppocr)
+    )
 }
 
 /// Whether this processor runs qppocr's fast kernels: AVX2 and FMA on
@@ -172,14 +175,14 @@ fn decide() -> std::result::Result<Option<Qpp>, String> {
         Request::Qppocr => true,
         Request::Tract => {
             notice(&format!(
-                "{VARIABLE}=tract: text is read with the tract engine."
+                "{VARIABLE}=tract: tract was replaced by pure-Rust qppocr; reading with qppocr."
             ));
             return Ok(None);
         }
     };
     if !forced {
-        // qppocr is opt-in: in the full pipeline it measured no faster than
-        // tract on x86_64 laptops and slower on aarch64.
+        // Default `auto` uses the unified `qppocr-core` session pipeline with
+        // the 4 default ModelScope models (no extra HuggingFace classifier).
         return Ok(None);
     }
     if !fast_cpu() {
@@ -199,8 +202,8 @@ fn decide() -> std::result::Result<Option<Qpp>, String> {
         }
         Err(error) => {
             notice(&format!(
-                "the qppocr engine could not start ({error}), so text is read with the slower \
-                 tract engine."
+                "the qppocr full-page pipeline could not start ({error}), falling back to \
+                 qppocr-core session execution."
             ));
             Ok(None)
         }
@@ -261,8 +264,8 @@ fn failed_once(error: &dyn std::fmt::Display) {
     static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
         notice(&format!(
-            "the qppocr engine failed on an image ({error}); such images are read with the slower \
-             tract engine."
+            "the qppocr full-page pipeline failed on an image ({error}); falling back to \
+             qppocr-core session execution."
         ));
     }
 }

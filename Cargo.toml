@@ -149,32 +149,54 @@ opt-level = 3
 [profile.release.package.fearless_simd]
 opt-level = 3
 
-# The portable OCR engine's kernels and tensor code (Windows, Linux, and macOS
-# with `portable-media`). Measured on the macOS portable build against all of
-# tract at "z": these two add 1.04 MB and convert OCR images 11-12% faster.
-[profile.release.package.tract-linalg]
+# Hot small compression/parsing/text/OCR codecs (identified in Phase 1 perf audit)
+# that otherwise fall under `[profile.release.package."*"] opt-level = "z"`.
+[profile.release.package.zlib-rs]
 opt-level = 3
 
-[profile.release.package.tract-data]
+[profile.release.package.crc32fast]
 opt-level = 3
 
-# Its operators. Measured on Linux arm64 (2026-10-11, release CLI, 9 OCR
-# inputs, medians of 7 alternating runs, identical text) against "z": "s"
-# adds 4.71 MB and is 17.6% faster (geometric mean; 13.2% on 15 scans at
-# -j 4); 2 or 3 add 6.96 / 7.05 MB for 18.1%; 1 adds 8.0 MB for less; the
-# other tract crates at 3 add 1.9 MB more for nothing measurable.
-[profile.release.package.tract-core]
-opt-level = "s"
-
-# Unoptimized, tract takes minutes for one image in the model-backed tests.
-[profile.dev.package.tract-linalg]
+[profile.release.package.simd-adler32]
 opt-level = 3
 
-[profile.dev.package.tract-core]
+[profile.release.package.csv-core]
 opt-level = 3
 
-[profile.dev.package.tract-data]
+[profile.release.package.simdutf8]
 opt-level = 3
+
+[profile.release.package.zune-core]
+opt-level = 3
+
+[profile.release.package.pic-scale]
+opt-level = 3
+
+[profile.release.package.nom]
+opt-level = 3
+
+[profile.release.package.ttf-parser]
+opt-level = 3
+
+# The portable OCR engine (pure-Rust qppocr 0.5.0 with AVX2/FMA and NEON 6x16
+# GEMM microkernels). Small crate footprint (~0.4 MiB) so optimizing all three
+# crates for speed adds minimal binary size and removes the 620s tract-core dev
+# compile bottleneck.
+[profile.release.package.qppocr]
+opt-level = 3
+
+[profile.release.package.qppocr-core]
+opt-level = 3
+
+[profile.release.package.qppocr-kernels]
+opt-level = 3
+
+# Keep qppocr kernels fast in dev/test builds (~3s compile vs tract's 620s).
+[profile.dev.package.qppocr-kernels]
+opt-level = 3
+
+[profile.dev.package.qppocr-core]
+opt-level = 2
 
 [profile.dist]
 inherits = "release"
