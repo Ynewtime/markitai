@@ -39,7 +39,7 @@ def tar_archive(path, version=VERSION):
             info = tarfile.TarInfo(name)
             info.mode, info.size = mode, len(data)
             bundle.addfile(info, io.BytesIO(data))
-        for name in ["mkai", "markitai-mcp"]:
+        for name in ["markitai-mcp"]:
             info = tarfile.TarInfo(name)
             info.type, info.linkname, info.mode = tarfile.SYMTYPE, "markitai", 0o777
             bundle.addfile(info)
@@ -48,7 +48,7 @@ def tar_archive(path, version=VERSION):
 
 def zip_archive(path):
     with zipfile.ZipFile(path, "w") as bundle:
-        for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe"]:
+        for name in ["markitai.exe", "markitai-mcp.exe"]:
             bundle.writestr(name, b"MZ")
         bundle.writestr("LICENSE", b"MIT")
         bundle.writestr("NOTICE", b"notice")
