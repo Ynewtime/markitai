@@ -46,6 +46,22 @@ pub(super) const CODEX: Runtime = Runtime {
     install: "npm install -g @openai/codex@0.159.0",
     login: "markitai auth chatgpt login",
 };
+pub(super) const CURSOR: Runtime = Runtime {
+    provider: "cursor-agent",
+    name: "Cursor CLI",
+    path_variable: "CURSOR_AGENT_CLI_PATH",
+    required: "2026.12.04 or later",
+    install: "curl https://cursor.com/install -fsS | bash",
+    login: "agent login",
+};
+pub(super) const AGY: Runtime = Runtime {
+    provider: "agy",
+    name: "Antigravity CLI",
+    path_variable: "AGY_CLI_PATH",
+    required: "1.5.25 or later",
+    install: "Install the official Antigravity CLI (agy)",
+    login: "agy",
+};
 
 /// What went wrong, as the adapters report it.
 pub(super) struct Cause {
@@ -233,6 +249,57 @@ pub(super) fn discover(provider: &str, env: &std::collections::HashMap<String, S
             ),
             Err(cause) => unavailable(&CLAUDE, &cause),
         },
+        "cursor-agent" => {
+            let result = subscription::cursor_agent::Config::from_env(env)
+                .map_err(Cause::setup)
+                .and_then(|config| {
+                    subscription::cursor_agent::models_with_default(
+                        &config,
+                        Duration::from_secs(15),
+                    )
+                    .map_err(|failure| {
+                        let mut cause = Cause::failure(failure.kind, failure.error);
+                        if failure.kind == FailureKind::Unsupported {
+                            cause.installed = subscription::cursor_agent::reported_version(
+                                &config,
+                                Duration::from_secs(4),
+                            );
+                        }
+                        cause
+                    })
+                });
+            match result {
+                Ok((models, defaults)) => with_defaults(
+                    json!({"provider":"cursor-agent","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models reported by the authenticated official Cursor CLI"}),
+                    &defaults,
+                ),
+                Err(cause) => unavailable(&CURSOR, &cause),
+            }
+        }
+        "agy" => {
+            let result = subscription::agy::Config::from_env(env)
+                .map_err(Cause::setup)
+                .and_then(|config| {
+                    subscription::agy::models_with_default(&config, Duration::from_secs(15))
+                        .map_err(|failure| {
+                            let mut cause = Cause::failure(failure.kind, failure.error);
+                            if failure.kind == FailureKind::Unsupported {
+                                cause.installed = subscription::agy::reported_version(
+                                    &config,
+                                    Duration::from_secs(4),
+                                );
+                            }
+                            cause
+                        })
+                });
+            match result {
+                Ok((models, defaults)) => with_defaults(
+                    json!({"provider":"agy","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models reported by the authenticated official Antigravity CLI"}),
+                    &defaults,
+                ),
+                Err(cause) => unavailable(&AGY, &cause),
+            }
+        }
         _ => {
             let result = subscription::chatgpt::Config::from_env(env)
                 .map_err(Cause::setup)

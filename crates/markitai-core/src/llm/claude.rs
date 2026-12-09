@@ -17,7 +17,10 @@ pub(super) fn subscription_pool(entries: &[Value]) -> bool {
                     .pointer("/litellm_params/model")
                     .and_then(Value::as_str)
                     .is_some_and(|model| {
-                        model.starts_with("claude-agent/") || model.starts_with("chatgpt/")
+                        model.starts_with("claude-agent/")
+                            || model.starts_with("chatgpt/")
+                            || model.starts_with("cursor-agent/")
+                            || model.starts_with("agy/")
                     })
         })
 }
@@ -318,6 +321,12 @@ mod tests {
         assert!(!subscription_pool(&disabled));
         assert!(subscription_pool(&[
             json!({"litellm_params":{"model":"copilot/fixture"}})
+        ]));
+        assert!(subscription_pool(&[
+            json!({"litellm_params":{"model":"cursor-agent/claude-opus-4-8"}})
+        ]));
+        assert!(subscription_pool(&[
+            json!({"litellm_params":{"model":"agy/gemini-4-hydrogen"}})
         ]));
     }
 }

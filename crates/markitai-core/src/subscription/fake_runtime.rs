@@ -37,11 +37,21 @@ pub fn install(home: &Path, scenario: &Value) {
     write_json(&home.join(MARKER), scenario);
 }
 
+/// Make `home` the isolated `HOME` of a fake Antigravity CLI (`agy`) runtime
+/// playing `scenario` under `$HOME/.gemini/antigravity-cli/`.
+pub fn install_agy(home: &Path, scenario: &Value) {
+    let dir = home.join(".gemini").join("antigravity-cli");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_json(&dir.join(MARKER), scenario);
+}
+
 #[derive(Clone, Copy)]
 enum Runtime {
     Copilot,
     Claude,
     Codex,
+    CursorAgent,
+    Agy,
 }
 
 #[used]
@@ -69,6 +79,8 @@ extern "C" fn play() {
         Runtime::Copilot => copilot(&home, &scenario),
         Runtime::Claude => claude(&home, &scenario),
         Runtime::Codex => codex(&home, &scenario),
+        Runtime::CursorAgent => cursor_agent(&home, &scenario),
+        Runtime::Agy => agy(&home, &scenario),
     })
     // A failed fixture assertion has already printed its message.
     .unwrap_or(1);
@@ -81,6 +93,7 @@ fn detect() -> Option<(Runtime, PathBuf, Value)> {
         ("COPILOT_HOME", Runtime::Copilot),
         ("CLAUDE_CONFIG_DIR", Runtime::Claude),
         ("CODEX_HOME", Runtime::Codex),
+        ("CURSOR_CONFIG_DIR", Runtime::CursorAgent),
     ] {
         let Some(home) = std::env::var_os(variable) else {
             continue;
@@ -94,6 +107,20 @@ fn detect() -> Option<(Runtime, PathBuf, Value)> {
             std::process::exit(2);
         };
         return Some((runtime, home, scenario));
+    }
+    for variable in ["HOME", "USERPROFILE"] {
+        let Some(home) = std::env::var_os(variable) else {
+            continue;
+        };
+        let dir = PathBuf::from(home).join(".gemini").join("antigravity-cli");
+        let Ok(bytes) = std::fs::read(dir.join(MARKER)) else {
+            continue;
+        };
+        let Ok(scenario) = serde_json::from_slice(&bytes) else {
+            eprintln!("malformed fake runtime scenario in {}", dir.display());
+            std::process::exit(2);
+        };
+        return Some((Runtime::Agy, dir, scenario));
     }
     None
 }
@@ -1065,4 +1092,287 @@ fn codex(home: &Path, scenario: &Value) -> i32 {
         emit(&json!({"type":"turn.failed","error":{"message":"sk-fake-never-expose"}}));
     }
     if name == "nonzero" { 7 } else { 0 }
+}
+
+/// Cursor CLI (`agent` / `cursor-agent`) headless stand-in.
+fn cursor_agent(home: &Path, scenario: &Value) -> i32 {
+    let args = arguments();
+    if args == ["--version"] {
+        if raw_version(scenario) {
+            return 0;
+        }
+        println!(
+            "{}",
+            scenario["version"].as_str().unwrap_or("2026.12.04-3564be9")
+        );
+        return 0;
+    }
+    for forbidden in [
+        "CURSOR_API_KEY",
+        "CURSOR_AUTH_TOKEN",
+        "GROK_BUILD_API_KEY",
+        "CURSOR_API_ENDPOINT",
+    ] {
+        assert!(
+            env(forbidden).is_none(),
+            "Cursor adapter must strip {forbidden}"
+        );
+    }
+    let name = scenario["name"].as_str().unwrap_or("ok");
+    if args == ["status", "--format", "json"] {
+        if name == "signed_out" {
+            emit(&json!({
+                "status": "unauthenticated",
+                "isAuthenticated": false,
+                "hasAccessToken": false,
+                "hasRefreshToken": false,
+                "message": "Not logged in"
+            }));
+            return 0;
+        }
+        emit(&json!({
+            "status": "authenticated",
+            "isAuthenticated": true,
+            "userEmail": "private-fixture@example.invalid"
+        }));
+        return 0;
+    }
+    if args == ["models"] {
+        if name == "signed_out" {
+            stderr("Not logged in\n");
+            return 1;
+        }
+        let text = scenario["models_text"].as_str().unwrap_or(
+            "Available models:\n  claude-opus-4-8 - Claude Opus 4.8 (default)\n  gpt-5.2 - GPT-5.2\n",
+        );
+        print!("{text}");
+        return 0;
+    }
+    assert!(args.iter().any(|a| a == "--print"), "{args:?}");
+    assert_eq!(after(&args, "--output-format"), "stream-json");
+    assert_eq!(after(&args, "--mode"), "ask");
+    assert_eq!(after(&args, "--sandbox"), "enabled");
+    let workspace = PathBuf::from(after(&args, "--workspace"));
+    assert!(same_file(&working_directory(), &workspace));
+    let model = after(&args, "--model").to_owned();
+
+    let mut prompt = String::new();
+    std::io::stdin().read_to_string(&mut prompt).unwrap();
+    write_json(
+        &home.join("observed.json"),
+        &json!({
+            "model": model,
+            "prompt": prompt,
+            "https_proxy": env("HTTPS_PROXY"),
+        }),
+    );
+
+    if name == "byok_source" {
+        emit(&json!({
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "apiKey",
+            "session_id": "cursor-s1",
+            "model": model
+        }));
+        std::thread::sleep(Duration::from_secs(60));
+        return 0;
+    }
+    emit(&json!({
+        "type": "system",
+        "subtype": "init",
+        "apiKeySource": "none",
+        "session_id": "cursor-s1",
+        "model": model
+    }));
+    if name == "tool_call" {
+        emit(&json!({"type": "tool_call", "name": "read_file"}));
+        std::thread::sleep(Duration::from_secs(60));
+        return 0;
+    }
+    if name == "assistant_tool_use" {
+        emit(&json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "name": "shell"}]}
+        }));
+        std::thread::sleep(Duration::from_secs(60));
+        return 0;
+    }
+    if name == "error_result" {
+        emit(&json!({
+            "type": "result",
+            "subtype": "error",
+            "is_error": true,
+            "result": "rate limit exceeded (429)"
+        }));
+        return 1;
+    }
+    let reply = scenario["text"]
+        .as_str()
+        .unwrap_or("Complete Cursor authored document.");
+    emit(&json!({
+        "type": "assistant",
+        "message": {"content": [{"type": "text", "text": reply}]}
+    }));
+    emit(&json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": reply,
+        "duration_ms": 42,
+        "session_id": "cursor-s1",
+        "usage": {
+            "input_tokens": 14,
+            "output_tokens": 8,
+            "cache_read_input_tokens": 2
+        }
+    }));
+    0
+}
+
+/// Antigravity CLI (`agy`) headless stand-in.
+fn agy(home: &Path, scenario: &Value) -> i32 {
+    let args = arguments();
+    if args == ["--version"] {
+        if raw_version(scenario) {
+            return 0;
+        }
+        println!("{}", scenario["version"].as_str().unwrap_or("1.5.25"));
+        return 0;
+    }
+    for forbidden in [
+        "GEMINI_API_KEY",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ] {
+        assert!(
+            env(forbidden).is_none(),
+            "Antigravity adapter must strip {forbidden}"
+        );
+    }
+    let name = scenario["name"].as_str().unwrap_or("ok");
+    if args == ["usage", "--json"] {
+        if name == "signed_out" {
+            stderr("Error: Please sign in to view account usage\n");
+            return 1;
+        }
+        emit(&json!({"plan": "google_subscription", "quotas": []}));
+        return 0;
+    }
+    if args == ["models"] {
+        if name == "signed_out" {
+            stderr("Error: Please sign in\n");
+            return 1;
+        }
+        let text = scenario["models_text"].as_str().unwrap_or(
+            "gemini-4-hydrogen  Gemini 4 Hydrogen\nclaude-opus-4-6  Claude Opus 4.6 (Thinking)\n",
+        );
+        print!("{text}");
+        return 0;
+    }
+    // If signed_out ever reached headless mode without `usage --json` preflight, simulate the 60s hang.
+    if name == "signed_out" {
+        std::thread::sleep(Duration::from_secs(60));
+        return 1;
+    }
+    assert_eq!(after(&args, "--input-format"), "stream-json");
+    assert_eq!(after(&args, "--output-format"), "stream-json");
+    assert!(args.iter().any(|a| a == "--disable-slash-commands"));
+    assert!(args.iter().any(|a| a == "--sandbox"));
+    let settings_path = PathBuf::from(after(&args, "--settings"));
+    let settings_bytes = std::fs::read(&settings_path).expect("lockdown settings file");
+    let settings: Value = serde_json::from_slice(&settings_bytes).expect("lockdown settings JSON");
+    assert_eq!(settings["agentMode"], "");
+    assert_eq!(settings["toolPermission"], "strict");
+    assert_eq!(settings["allowNonWorkspaceAccess"], false);
+    assert_eq!(settings["disableSlashCommands"], true);
+    assert_eq!(settings["modelProvider"], "");
+    let deny = settings["permissions"]["deny"]
+        .as_array()
+        .expect("permissions.deny array");
+    for rule in [
+        "command(*)",
+        "read_file(*)",
+        "write_file(*)",
+        "read_url(*)",
+        "execute_url(*)",
+        "mcp(*)",
+        "unsandboxed(*)",
+    ] {
+        assert!(
+            deny.iter().any(|v| v == rule),
+            "missing deny rule {rule} in {settings}"
+        );
+    }
+    let model = after(&args, "--model").to_owned();
+    let effort = args
+        .iter()
+        .position(|a| a == "--effort")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).unwrap();
+    let incoming: Value = serde_json::from_str(&line).expect("stream-json user input");
+    assert_eq!(incoming["event"], "user");
+    let content = incoming["message"]["content"]
+        .as_str()
+        .expect("user message content")
+        .to_owned();
+    write_json(
+        &home.join("observed.json"),
+        &json!({
+            "model": model,
+            "effort": effort,
+            "prompt": content,
+            "https_proxy": env("HTTPS_PROXY"),
+        }),
+    );
+
+    emit(&json!({"event": "init", "model": model, "permission_mode": "strict"}));
+    if name == "tool_step" {
+        emit(&json!({
+            "event": "step_update",
+            "step_type": "tool",
+            "state": "ACTIVE",
+            "tool_name": "search_web"
+        }));
+        std::thread::sleep(Duration::from_secs(60));
+        return 0;
+    }
+    if name == "subagent_step" {
+        emit(&json!({
+            "event": "step_update",
+            "step_type": "agent_response",
+            "state": "ACTIVE",
+            "subagent_info": {"id": "sub-1"}
+        }));
+        std::thread::sleep(Duration::from_secs(60));
+        return 0;
+    }
+    let reply = scenario["text"]
+        .as_str()
+        .unwrap_or("Complete Antigravity authored document.");
+    emit(&json!({
+        "event": "step_update",
+        "step_type": "agent_response",
+        "state": "DONE",
+        "text_delta": reply
+    }));
+    emit(&json!({
+        "event": "result",
+        "status": "OK",
+        "response": reply,
+        "duration_seconds": 0.4,
+        "num_turns": 1,
+        "usage": {
+            "input_tokens": 16,
+            "output_tokens": 9,
+            "thinking_tokens": 3,
+            "cache_read_tokens": 5,
+            "total_tokens": 33
+        }
+    }));
+    0
 }

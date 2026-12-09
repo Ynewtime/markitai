@@ -573,6 +573,8 @@ pub(super) fn api_provider(prefix: &str) -> bool {
             "copilot",
             "claude-agent",
             "chatgpt",
+            "cursor-agent",
+            "agy",
             "bedrock",
             "vertex_ai",
             "vertex_ai_beta",
@@ -595,7 +597,11 @@ fn detected(signed_in: &[markitai_core::subscription::SignedIn]) -> (Value, Vec<
         .into_iter()
         .filter(|model| {
             model.split_once('/').is_none_or(|(provider, _)| {
-                api_provider(provider) || matches!(provider, "claude-agent" | "copilot" | "chatgpt")
+                api_provider(provider)
+                    || matches!(
+                        provider,
+                        "claude-agent" | "copilot" | "chatgpt" | "cursor-agent" | "agy"
+                    )
             })
         })
         .filter(|model| {
@@ -1115,6 +1121,8 @@ mod tests {
             "copilot",
             "claude-agent",
             "chatgpt",
+            "cursor-agent",
+            "agy",
             "bedrock",
             "vertex_ai",
             "x",

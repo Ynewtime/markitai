@@ -935,6 +935,8 @@ fn the_catalog_offers_every_routed_prefix_once_in_picker_groups() {
             "copilot",
             "claude-agent",
             "chatgpt",
+            "cursor-agent",
+            "agy",
         ])
         .collect();
     routed.sort_unstable();
@@ -966,7 +968,13 @@ fn the_catalog_offers_every_routed_prefix_once_in_picker_groups() {
         }));
         if matches!(
             entry.provider,
-            "custom" | "vertex_ai" | "copilot" | "claude-agent" | "chatgpt"
+            "custom"
+                | "vertex_ai"
+                | "copilot"
+                | "claude-agent"
+                | "chatgpt"
+                | "cursor-agent"
+                | "agy"
         ) {
             assert!(entry.key_variables.is_empty() && entry.default_base.is_none());
             continue;
@@ -1559,5 +1567,74 @@ fn subscription_discovery_surfaces_two_tier_default_model_and_effort() {
     let tier1 = runtime::discover("copilot", &copilot_env);
     assert_eq!(tier1["default_model"], "copilot/z");
     assert_eq!(tier1["default_effort"], "medium");
+    assert_eq!(tier1["default_source"], "local_config");
+
+    // 4. Cursor CLI (`cursor-agent`): Tier 2 first listed model, then Tier 1 cli-config.json.
+    let (cursor_dir, cursor_env) = fake_runtime_env(
+        "CURSOR_AGENT_CLI_PATH",
+        "CURSOR_CONFIG_DIR",
+        json!({"name":"ok"}),
+    );
+    let tier2 = runtime::discover("cursor-agent", &cursor_env);
+    assert_eq!(tier2["status"], "ok", "{tier2}");
+    assert_eq!(tier2["source"], "official_cli");
+    assert_eq!(tier2["default_model"], "cursor-agent/claude-opus-4-8");
+    assert_eq!(tier2["default_source"], "runtime_default");
+
+    std::fs::write(
+        cursor_dir.path().join("cli-config.json"),
+        json!({
+            "selectedModel": {
+                "modelId": "gpt-5.2",
+                "parameters": [{"id": "effort", "value": "high"}]
+            },
+            "authInfo": {"token": "must-never-be-read"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tier1 = runtime::discover("cursor-agent", &cursor_env);
+    assert_eq!(tier1["default_model"], "cursor-agent/gpt-5.2");
+    assert_eq!(tier1["default_effort"], "high");
+    assert_eq!(tier1["default_source"], "local_config");
+
+    // 5. Antigravity CLI (`agy`): Tier 2 first listed model, then Tier 1 settings.json label match.
+    let agy_home = tempfile::tempdir().unwrap();
+    crate::subscription::fake_runtime::install_agy(agy_home.path(), &json!({"name":"ok"}));
+    let agy_env = HashMap::from([
+        (
+            "AGY_CLI_PATH".into(),
+            crate::subscription::fake_runtime::program()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "HOME".into(),
+            agy_home.path().to_string_lossy().into_owned(),
+        ),
+        (
+            "USERPROFILE".into(),
+            agy_home.path().to_string_lossy().into_owned(),
+        ),
+        ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+    ]);
+    let tier2 = runtime::discover("agy", &agy_env);
+    assert_eq!(tier2["status"], "ok", "{tier2}");
+    assert_eq!(tier2["source"], "official_cli");
+    assert_eq!(tier2["default_model"], "agy/gemini-4-hydrogen");
+    assert_eq!(tier2["default_source"], "runtime_default");
+
+    std::fs::write(
+        agy_home
+            .path()
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json"),
+        json!({"model": "Claude Opus 4.6 (Thinking) (High)"}).to_string(),
+    )
+    .unwrap();
+    let tier1 = runtime::discover("agy", &agy_env);
+    assert_eq!(tier1["default_model"], "agy/claude-opus-4-6");
+    assert_eq!(tier1["default_effort"], "high");
     assert_eq!(tier1["default_source"], "local_config");
 }

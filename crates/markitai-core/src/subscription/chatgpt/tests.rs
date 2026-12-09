@@ -540,6 +540,7 @@ fn proxy_env_vars_are_forwarded_while_provider_overrides_remain_stripped() {
                 system: "Document instructions only.",
                 user: "Proxy forwarding check.",
                 images: &[],
+                reasoning_effort: None,
                 timeout: Duration::from_secs(10),
                 cancel: None,
             },

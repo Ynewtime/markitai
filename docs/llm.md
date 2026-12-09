@@ -1,6 +1,6 @@
 # Native LLM execution and Provider Batch
 
-API-key LLM routes send text and vision requests directly over HTTP from Rust (no Python or LiteLLM runtime). Subscription routes (`copilot/`, `claude-agent/`, `chatgpt/`) call their official CLIs ([subscriptions](subscriptions.md)).
+API-key LLM routes send text and vision requests directly over HTTP from Rust (no Python or LiteLLM runtime). Subscription routes (`copilot/`, `claude-agent/`, `chatgpt/`, `cursor-agent/`, `agy/`) call their official CLIs ([subscriptions](subscriptions.md)).
 
 ## Getting started
 
@@ -28,7 +28,7 @@ Use `--keep-base` to keep `report.pdf.md`; `--alt`/`--desc` for [image enrichmen
 ## Model selection
 
 - **Configured pool (`llm.model_list`):** Non-empty list owns routing. `weight: 0` disables an entry. Missing credentials (`env:NAME` unset or provider key absent) exclude that deployment with one warning (deployments with a custom `api_base` are still tried; Azure always needs its key). If zero deployments remain, conversion fails fast (`no_model_configured`, exit `1`) without falling back to ambient keys.
-- **Auto pool (empty `model_list`):** Uses `MODEL` if set; otherwise signed-in subscription runtimes join first (`claude-agent/haiku`, `copilot/auto`, `chatgpt/<lightest-codex-model>` e.g. `gpt-6-luna`), then available built-in API keys (Anthropic, OpenAI, Gemini, DeepSeek `deepseek/deepseek-flash`, OpenRouter). OpenAI-compatible prefixes below do not auto-join; name them in `MODEL` or `model_list`.
+- **Auto pool (empty `model_list`):** Uses `MODEL` if set; otherwise signed-in subscription runtimes join first (each resolved two-tier from local CLI config, then runtime default: `claude-agent/`, `copilot/`, `chatgpt/`, `cursor-agent/`, `agy/`), then available built-in API keys (Anthropic, OpenAI, Gemini, DeepSeek `deepseek/deepseek-flash`, OpenRouter). OpenAI-compatible prefixes below do not auto-join; name them in `MODEL` or `model_list`.
 - **Routing strategies:** `simple-shuffle` picks proportionally to positive integer weights, avoiding failed deployments on retry until all fail. `least-busy` picks the eligible deployment with fewest active HTTP attempts in the shared `LlmRuntime` (ties preserve candidate order; weights ignored except `0`).
 
 ## Providers and request parameters
@@ -41,7 +41,7 @@ Use `--keep-base` to keep `report.pdf.md`; `--alt`/`--desc` for [image enrichmen
 | `azure/` | Azure deployment Chat Completions with `api-version` (`AZURE_API_KEY`, `AZURE_API_VERSION`) |
 | `ollama/`, `ollama_chat/` | Ollama `/v1` (`OLLAMA_API_BASE`, optional `OLLAMA_API_KEY`) |
 | `bedrock/`, `vertex_ai/` | Cloud APIs ([Bedrock and Vertex AI](#bedrock-and-vertex-ai)) |
-| `copilot/`, `claude-agent/`, `chatgpt/` | Official subscription CLIs ([subscriptions](subscriptions.md)) |
+| `copilot/`, `claude-agent/`, `chatgpt/`, `cursor-agent/`, `agy/` | Official subscription CLIs ([subscriptions](subscriptions.md)); `cursor-agent/` (`agent >= 2026.12.04`) and `agy/` (`agy >= 1.5.25`) are headless **text-only** (image attachments are rejected explicitly) and fail-closed on tool/subagent events, though upstream user hooks (`~/.cursor/hooks.json`, `~/.gemini/config/hooks.json`) cannot be disabled via public CLI flags |
 
 `temperature`, `top_p`, and `top_k` are never sent (`anthropic/` and Vertex Claude warn once if configured, as Anthropic `2026-10-21` rejects them).
 
@@ -53,7 +53,7 @@ Use `--keep-base` to keep `report.pdf.md`; `--alt`/`--desc` for [image enrichmen
 | `openai/` models supporting `none` (GPT-5.1+, `gpt-6-luna`, `gpt-6-sol`) | `reasoning_effort: "none"` | Sent verbatim |
 | `anthropic/` | Claude Haiku 5.5 sends `thinking: {"type": "disabled"}` (except forced tools); others unset | Only `none` accepted (others error) |
 | `azure_ai/` Claude | Unset | Only `none` accepted |
-| Other OpenAI-compatible / Subscriptions | Provider default | Sent verbatim (rejected on subscription runtimes) |
+| Other OpenAI-compatible / Subscriptions | Provider default | Sent verbatim (`none\|minimal\|low\|medium\|high\|xhigh\|max`) |
 
 ### OpenAI-compatible prefixes
 

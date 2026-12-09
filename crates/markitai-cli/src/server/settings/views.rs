@@ -70,7 +70,7 @@ fn origin(value: Option<&str>) -> Option<String> {
 }
 /// Server LLM capabilities without automatic background detection: when
 /// `llm.model_list` is empty, report unconfigured/non-routable immediately
-/// instead of probing local subscription CLIs (`codex`/`claude`/`copilot`) or
+/// instead of probing local subscription CLIs (`codex`/`claude`/`copilot`/`agent`/`agy`) or
 /// ambient environment keys.
 pub(in crate::server) fn llm_capabilities(cfg: &Value) -> markitai_core::LlmCapabilities {
     let has_models = cfg

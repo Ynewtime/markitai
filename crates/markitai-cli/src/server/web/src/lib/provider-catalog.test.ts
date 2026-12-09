@@ -97,6 +97,8 @@ test("without groups (Python 1.3.0) Common is inferred from the eight names and 
 test("subscriptions and the clouds with their own credentials are recognised with or without groups", () => {
   assert.ok(isSubscription(card("chatgpt", "ChatGPT")));
   assert.ok(isSubscription(card("copilot", "GitHub Copilot", { group: "subscriptions" })));
+  assert.ok(isSubscription(card("cursor-agent", "Cursor CLI")));
+  assert.ok(isSubscription(card("agy", "Antigravity CLI")));
   assert.ok(!isSubscription(card("openai", "OpenAI", { group: "common" })));
   assert.ok(usesCloudCredentials(card("vertex_ai", "Vertex AI")) && !usesCloudCredentials(card("azure_ai", "Azure AI Foundry")));
 });
@@ -155,7 +157,15 @@ test("a saved login or subscription connection offers no key and no address", ()
 });
 
 test("subscription session models are hidden on the Models page and probed on demand per provider", () => {
-  for (const model of ["chatgpt/gpt-6-luna", "claude-agent/sonnet", "copilot/gpt-5", "CHATGPT/o3"]) {
+  for (const model of [
+    "chatgpt/gpt-6-luna",
+    "claude-agent/sonnet",
+    "copilot/gpt-5",
+    "cursor-agent/claude-opus-4-8",
+    "agy/gemini-4-hydrogen",
+    "CHATGPT/o3",
+    "AGY/gemini-4-hydrogen",
+  ]) {
     assert.equal(isSubscriptionModel(model), true, model);
   }
   for (const model of ["openai/gpt-5", "anthropic/claude-sonnet-4", "ollama/llama3", "gpt-5"]) {
@@ -166,6 +176,8 @@ test("subscription session models are hidden on the Models page and probed on de
       { model: "chatgpt/gpt-6-luna" },
       { model: "claude-agent/sonnet" },
       { model: "copilot/gpt-5" },
+      { model: "cursor-agent/claude-opus-4-8" },
+      { model: "agy/gemini-4-hydrogen" },
       { model: "openai/gpt-5" },
     ]).map((item) => item.model),
     ["openai/gpt-5"],

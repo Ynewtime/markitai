@@ -245,12 +245,23 @@ pub(crate) fn locate(
     label: &str,
     missing: &'static str,
 ) -> crate::Result<PathBuf> {
+    locate_any(env, explicit, &[program], label, missing)
+}
+
+/// An official runtime: the path in `explicit`, else the first of `programs` on PATH.
+pub(crate) fn locate_any(
+    env: &HashMap<String, String>,
+    explicit: &str,
+    programs: &[&str],
+    label: &str,
+    missing: &'static str,
+) -> crate::Result<PathBuf> {
     use std::ffi::OsStr;
     let pathext = variable(env, "PATHEXT").map(OsStr::new);
     let path = match variable(env, explicit) {
         Some(path) => crate::process_groups::configured_program(Path::new(path), pathext),
         None => crate::process_groups::find_program(
-            &[program],
+            programs,
             variable(env, "PATH").map(OsStr::new),
             pathext,
         )
@@ -284,13 +295,25 @@ pub struct InstalledRuntime {
 /// configuration, token or runtime state is read.
 pub fn installed_runtimes(env: &HashMap<String, String>) -> Vec<InstalledRuntime> {
     [
-        ("copilot", "Copilot CLI", "COPILOT_CLI_PATH", "copilot"),
-        ("claude", "Claude Code", "CLAUDE_CLI_PATH", "claude"),
-        ("chatgpt", "Codex CLI", "CODEX_CLI_PATH", "codex"),
+        (
+            "copilot",
+            "Copilot CLI",
+            "COPILOT_CLI_PATH",
+            &["copilot"][..],
+        ),
+        ("claude", "Claude Code", "CLAUDE_CLI_PATH", &["claude"][..]),
+        ("chatgpt", "Codex CLI", "CODEX_CLI_PATH", &["codex"][..]),
+        (
+            "cursor-agent",
+            "Cursor CLI",
+            "CURSOR_AGENT_CLI_PATH",
+            &["agent", "cursor-agent"][..],
+        ),
+        ("agy", "Antigravity CLI", "AGY_CLI_PATH", &["agy"][..]),
     ]
     .into_iter()
-    .filter_map(|(provider, label, explicit, program)| {
-        let path = locate(env, explicit, program, label, "Runtime is not installed").ok()?;
+    .filter_map(|(provider, label, explicit, programs)| {
+        let path = locate_any(env, explicit, programs, label, "Runtime is not installed").ok()?;
         crate::process_groups::launchable(&path).then_some(InstalledRuntime { provider, label })
     })
     .collect()
@@ -334,6 +357,10 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
         "GITHUB_TOKEN",
         "CODEX_CLI_PATH",
         "CODEX_HOME",
+        "CURSOR_AGENT_CLI_PATH",
+        "CURSOR_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "AGY_CLI_PATH",
     ] {
         let value = env.get(name).map_or("", String::as_str);
         digest.update((value.len() as u64).to_le_bytes());
@@ -355,7 +382,7 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
         return found;
     }
     let timeout = Duration::from_secs(15);
-    let (claude, copilot, chatgpt) = std::thread::scope(|scope| {
+    let (claude, copilot, chatgpt, cursor_agent, agy) = std::thread::scope(|scope| {
         let claude = scope.spawn(|| {
             let config = claude::Config::from_env(env).ok()?;
             claude::status(&config, timeout)
@@ -390,13 +417,42 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
                 model: format!("chatgpt/{model}"),
             })
         });
+        let cursor_agent = scope.spawn(|| {
+            let config = cursor_agent::Config::from_env(env).ok()?;
+            cursor_agent::status(&config, timeout)
+                .ok()
+                .filter(|status| status.authenticated)?;
+            let model = cursor_agent::default_model(&config, timeout)?;
+            Some(SignedIn {
+                provider: "cursor-agent",
+                label: "Cursor CLI",
+                model,
+            })
+        });
+        let agy = scope.spawn(|| {
+            let config = agy::Config::from_env(env).ok()?;
+            agy::status(&config, timeout)
+                .ok()
+                .filter(|status| status.authenticated)?;
+            let model = agy::default_model(&config, timeout)?;
+            Some(SignedIn {
+                provider: "agy",
+                label: "Antigravity CLI",
+                model,
+            })
+        });
         (
             claude.join().ok().flatten(),
             copilot.join().ok().flatten(),
             chatgpt.join().ok().flatten(),
+            cursor_agent.join().ok().flatten(),
+            agy.join().ok().flatten(),
         )
     });
-    let found: Vec<SignedIn> = [claude, copilot, chatgpt].into_iter().flatten().collect();
+    let found: Vec<SignedIn> = [claude, copilot, chatgpt, cursor_agent, agy]
+        .into_iter()
+        .flatten()
+        .collect();
     if let Some(fp) = disk_fingerprint.as_deref() {
         write_signed_in_cache(fp, &found);
     }
@@ -449,13 +505,19 @@ fn signed_in_disk_fingerprint(env: &HashMap<String, String>, env_key: &str) -> S
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     digest.update(env_key.as_bytes());
-    for (explicit, program, label) in [
-        ("CLAUDE_CLI_PATH", "claude", "Claude"),
-        ("COPILOT_CLI_PATH", "copilot", "Copilot"),
-        ("CODEX_CLI_PATH", "codex", "Codex"),
+    for (explicit, programs, label) in [
+        ("CLAUDE_CLI_PATH", &["claude"][..], "Claude"),
+        ("COPILOT_CLI_PATH", &["copilot"][..], "Copilot"),
+        ("CODEX_CLI_PATH", &["codex"][..], "Codex"),
+        (
+            "CURSOR_AGENT_CLI_PATH",
+            &["agent", "cursor-agent"][..],
+            "Cursor CLI",
+        ),
+        ("AGY_CLI_PATH", &["agy"][..], "Antigravity CLI"),
     ] {
         digest.update(b"\0");
-        if let Ok(path) = locate(env, explicit, program, label, "") {
+        if let Ok(path) = locate_any(env, explicit, programs, label, "") {
             digest.update(stat_token(&path).as_bytes());
         } else {
             digest.update(b"none");
@@ -490,6 +552,23 @@ fn signed_in_disk_fingerprint(env: &HashMap<String, String>, env_key: &str) -> S
         watch.push(home.join(".copilot").join("config.json"));
         watch.push(home.join(".copilot"));
     }
+    if let Some(dir) = variable(env, "CURSOR_CONFIG_DIR").map(PathBuf::from) {
+        watch.push(dir.join("cli-config.json"));
+        watch.push(dir);
+    } else {
+        if let Some(home) = &home {
+            watch.push(home.join(".cursor").join("cli-config.json"));
+            watch.push(home.join(".cursor"));
+        }
+        if let Some(xdg) = variable(env, "XDG_CONFIG_HOME").map(PathBuf::from) {
+            watch.push(xdg.join("cursor").join("cli-config.json"));
+        }
+    }
+    if let Some(home) = &home {
+        let agy_dir = home.join(".gemini").join("antigravity-cli");
+        watch.push(agy_dir.join("settings.json"));
+        watch.push(agy_dir);
+    }
     for path in &watch {
         digest.update(b"\0");
         digest.update(stat_token(path).as_bytes());
@@ -513,6 +592,8 @@ fn read_signed_in_cache(fingerprint: &str) -> Option<Vec<SignedIn>> {
             "claude-agent" => ("claude-agent", "Claude Code"),
             "copilot" => ("copilot", "GitHub Copilot"),
             "chatgpt" => ("chatgpt", "ChatGPT (Codex)"),
+            "cursor-agent" => ("cursor-agent", "Cursor CLI"),
+            "agy" => ("agy", "Antigravity CLI"),
             _ => return None,
         };
         out.push(SignedIn {
@@ -693,3 +774,7 @@ pub use copilot::models_with_default;
 pub mod claude;
 
 pub mod chatgpt;
+
+pub mod cursor_agent;
+
+pub mod agy;

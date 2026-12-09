@@ -996,7 +996,8 @@ pub(crate) fn region_hint(prefix: &str, endpoint: &str) -> Option<String> {
 }
 
 /// Prefixes served by an installed official runtime instead of HTTP.
-pub(super) const SUBSCRIPTIONS: [&str; 3] = ["copilot", "claude-agent", "chatgpt"];
+pub(super) const SUBSCRIPTIONS: [&str; 5] =
+    ["copilot", "claude-agent", "chatgpt", "cursor-agent", "agy"];
 
 /// Cloud platforms with their own authentication (`llm/cloud.rs`).
 pub(super) const CLOUDS: [&str; 3] = ["bedrock", "vertex_ai", "vertex_ai_beta"];

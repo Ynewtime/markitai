@@ -1,11 +1,13 @@
 //! Native text and image requests with a bounded routing and retry policy.
 mod accounting;
+mod agy;
 pub(crate) mod batch;
 mod chatgpt;
 mod chunks;
 mod claude;
 mod cloud;
 mod copilot;
+mod cursor_agent;
 mod degeneration;
 mod diagnosis;
 mod document;
@@ -1210,13 +1212,16 @@ fn collect(cfg: &Value, env: &HashMap<String, String>) -> Result<Collected> {
             }
             continue;
         }
-        if matches!(provider, "copilot" | "claude-agent" | "chatgpt") {
-            let deployment = if provider == "copilot" {
-                copilot::deployment(entry, env, grouped)
-            } else if provider == "claude-agent" {
-                claude::deployment(entry, env, grouped)
-            } else {
-                chatgpt::deployment(entry, env, grouped)
+        if matches!(
+            provider,
+            "copilot" | "claude-agent" | "chatgpt" | "cursor-agent" | "agy"
+        ) {
+            let deployment = match provider {
+                "copilot" => copilot::deployment(entry, env, grouped),
+                "claude-agent" => claude::deployment(entry, env, grouped),
+                "chatgpt" => chatgpt::deployment(entry, env, grouped),
+                "cursor-agent" => cursor_agent::deployment(entry, env, grouped),
+                _ => agy::deployment(entry, env, grouped),
             };
             match deployment {
                 Ok(deployment) => result.push(deployment),
@@ -1890,6 +1895,26 @@ fn run_mode(
                     )
                 } else if entries[selected].provider == "chatgpt" {
                     chatgpt::request(
+                        &entries[selected],
+                        prompts,
+                        env,
+                        Duration::from_secs(timeout),
+                        stop,
+                        &mut usage,
+                        strategy.measured().then_some(&mut observation),
+                    )
+                } else if entries[selected].provider == "cursor-agent" {
+                    cursor_agent::request(
+                        &entries[selected],
+                        prompts,
+                        env,
+                        Duration::from_secs(timeout),
+                        stop,
+                        &mut usage,
+                        strategy.measured().then_some(&mut observation),
+                    )
+                } else if entries[selected].provider == "agy" {
+                    agy::request(
                         &entries[selected],
                         prompts,
                         env,

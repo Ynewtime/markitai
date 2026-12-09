@@ -18,6 +18,8 @@ const RUNTIME_PAGES: Record<string, string> = {
   "claude-agent": "subscriptions",
   copilot: "subscriptions",
   chatgpt: "subscription-chatgpt",
+  "cursor-agent": "subscriptions",
+  agy: "subscriptions",
 };
 
 /** The section of that page for each reason a runtime lists no models. */

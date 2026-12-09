@@ -480,8 +480,10 @@ fn every_routed_provider_is_offered_with_its_group_mark_endpoint_key_and_discove
             "openrouter",
             "azure",
             "ollama",
+            "agy",
             "chatgpt",
             "claude-agent",
+            "cursor-agent",
             "copilot",
             "kimi_code",
             "bedrock",
@@ -2316,14 +2318,18 @@ fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_dep
         "deployments": [
             {"model_name": "default", "model": "chatgpt/gpt-6.2-sol", "weight": 1, "reasoning_effort": "low"},
             {"model_name": "default", "model": "claude-agent/default", "weight": 1, "reasoning_effort": "high"},
-            {"model_name": "default", "model": "copilot/auto", "weight": 1, "reasoning_effort": "medium"}
+            {"model_name": "default", "model": "copilot/auto", "weight": 1, "reasoning_effort": "medium"},
+            {"model_name": "default", "model": "cursor-agent/claude-opus-4-8", "weight": 1, "reasoning_effort": "high"},
+            {"model_name": "default", "model": "agy/gemini-4-hydrogen", "weight": 1, "reasoning_effort": "medium"}
         ]
     }))));
     let deployments = view["deployments"].as_array().unwrap();
-    assert_eq!(deployments.len(), 3);
+    assert_eq!(deployments.len(), 5);
     assert_eq!(deployments[0]["reasoning_effort"], "low");
     assert_eq!(deployments[1]["reasoning_effort"], "high");
     assert_eq!(deployments[2]["reasoning_effort"], "medium");
+    assert_eq!(deployments[3]["reasoning_effort"], "high");
+    assert_eq!(deployments[4]["reasoning_effort"], "medium");
     let raw = saved(&store);
     assert_eq!(
         raw["llm"]["model_list"][0]["litellm_params"]["reasoning_effort"],
@@ -2335,6 +2341,14 @@ fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_dep
     );
     assert_eq!(
         raw["llm"]["model_list"][2]["litellm_params"]["reasoning_effort"],
+        "medium"
+    );
+    assert_eq!(
+        raw["llm"]["model_list"][3]["litellm_params"]["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(
+        raw["llm"]["model_list"][4]["litellm_params"]["reasoning_effort"],
         "medium"
     );
 

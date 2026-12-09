@@ -364,7 +364,10 @@ fn serves(provider: &str, prefix: &str) -> bool {
     provider == prefix || (provider == "custom" && prefix == "openai")
 }
 pub(super) fn local(provider: &str) -> bool {
-    matches!(provider, "claude-agent" | "copilot" | "chatgpt")
+    matches!(
+        provider,
+        "claude-agent" | "copilot" | "chatgpt" | "cursor-agent" | "agy"
+    )
 }
 /// Whether an entry the settings API writes may use the server's own cloud
 /// credentials (the AWS chain for Bedrock, the Google login for Vertex AI): a

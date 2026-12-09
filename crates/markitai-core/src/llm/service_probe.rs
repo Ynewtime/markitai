@@ -157,6 +157,56 @@ pub(crate) fn probe(
         .map(|_| ())
         .map_err(|failure| subscription(failure.kind, failure.error));
     }
+    if model.starts_with("cursor-agent/") {
+        for name in ["api_key", "api_base"] {
+            if request
+                .get(name)
+                .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+            {
+                return Err(Error::InvalidInput("Cursor CLI subscription probe uses official CLI authentication, not API credentials or a base URL".into()).into());
+            }
+        }
+        let config = crate::subscription::cursor_agent::Config::from_env(&env)?;
+        return crate::subscription::cursor_agent::complete(
+            &config,
+            crate::subscription::Request {
+                model,
+                system: "Reply briefly without tools.",
+                user: "Reply with exactly OK.",
+                images: &[],
+                reasoning_effort: None,
+                timeout: Duration::from_secs(15),
+                cancel: None,
+            },
+        )
+        .map(|_| ())
+        .map_err(|failure| subscription(failure.kind, failure.error));
+    }
+    if model.starts_with("agy/") {
+        for name in ["api_key", "api_base"] {
+            if request
+                .get(name)
+                .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+            {
+                return Err(Error::InvalidInput("Antigravity CLI subscription probe uses official CLI authentication, not API credentials or a base URL".into()).into());
+            }
+        }
+        let config = crate::subscription::agy::Config::from_env(&env)?;
+        return crate::subscription::agy::complete(
+            &config,
+            crate::subscription::Request {
+                model,
+                system: "Reply briefly without tools.",
+                user: "Reply with exactly OK.",
+                images: &[],
+                reasoning_effort: None,
+                timeout: Duration::from_secs(15),
+                cancel: None,
+            },
+        )
+        .map(|_| ())
+        .map_err(|failure| subscription(failure.kind, failure.error));
+    }
     if let Some(variable) = missing_key(model, request, &env, allow_environment) {
         return Err(Failure {
             reason: Reason::NoKey,
@@ -655,6 +705,8 @@ mod tests {
             ("copilot/x", json!({}), env(&[]), true, None),
             ("claude-agent/x", json!({}), env(&[]), true, None),
             ("chatgpt/x", json!({}), env(&[]), true, None),
+            ("cursor-agent/x", json!({}), env(&[]), true, None),
+            ("agy/x", json!({}), env(&[]), true, None),
         ] {
             assert_eq!(
                 missing_key(model, &request, &environment, allow),

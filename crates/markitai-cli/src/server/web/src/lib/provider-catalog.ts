@@ -16,7 +16,11 @@ export function providerLabel(t: Dict, card: { id?: string; provider: string; la
   if (card.provider === "custom") return t.providerCustom;
   // Moonshot's open platform is Kimi's now (platform.kimi.com / platform.kimi.ai), beside Kimi Code.
   if (card.provider === "moonshot" && !isKimiCard(card)) return t.kimiPlatform;
-  if (!card.label || card.label === "Unknown provider") return card.provider ? `${t.providerUnknown} (${card.provider})` : t.providerUnknown;
+  if (!card.label || card.label === "Unknown provider") {
+    if (card.provider === "cursor-agent") return "Cursor CLI";
+    if (card.provider === "agy") return "Antigravity CLI";
+    return card.provider ? `${t.providerUnknown} (${card.provider})` : t.providerUnknown;
+  }
   return card.label;
 }
 
@@ -27,7 +31,7 @@ export const COMMON_PROVIDERS = ["openai", "anthropic", "gemini", "deepseek", "o
 export const PROVIDER_FILTERS = ["all", "clouds", "inference", "gateways", "local", "subscriptions", "makers"] as const;
 export type ProviderFilter = (typeof PROVIDER_FILTERS)[number];
 
-const SUBSCRIPTIONS = new Set(["claude-agent", "copilot", "chatgpt"]);
+const SUBSCRIPTIONS = new Set(["claude-agent", "copilot", "chatgpt", "cursor-agent", "agy"]);
 /** Clouds that sign requests with the server's own cloud credentials. */
 const OWN_CREDENTIALS = new Set(["bedrock", "vertex_ai"]);
 
@@ -35,7 +39,7 @@ const OWN_CREDENTIALS = new Set(["bedrock", "vertex_ai"]);
 export const isSubscription = (card: Pick<ProviderCard, "provider" | "group">): boolean =>
   card.group === "subscriptions" || SUBSCRIPTIONS.has(card.provider);
 
-/** Whether a model identifier belongs to a local subscription CLI (`chatgpt/`, `claude-agent/`, `copilot/`). */
+/** Whether a model identifier belongs to a local subscription CLI (`chatgpt/`, `claude-agent/`, `copilot/`, `cursor-agent/`, `agy/`). */
 export const isSubscriptionModel = (model: string): boolean => {
   const slash = model.indexOf("/");
   return slash > 0 && SUBSCRIPTIONS.has(model.slice(0, slash).toLowerCase());

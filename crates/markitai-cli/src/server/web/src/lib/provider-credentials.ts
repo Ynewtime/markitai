@@ -149,7 +149,7 @@ export function providerUpdate(loaded: ProviderDraft, change: ProviderChange, re
  * subscriptions authenticate through their official CLI and need no env key. */
 export function detectedDeployment(deployment: Deployment): NewDeployment {
   const provider = deployment.model.includes("/") ? deployment.model.split("/", 1)[0]!.toLowerCase() : "openai";
-  const runtime = ["claude-agent", "copilot", "chatgpt"].includes(provider);
+  const runtime = ["claude-agent", "copilot", "chatgpt", "cursor-agent", "agy"].includes(provider);
   return {
     model_name: deployment.routing_group,
     model: deployment.model,

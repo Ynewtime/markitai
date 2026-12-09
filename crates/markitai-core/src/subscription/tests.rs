@@ -710,3 +710,49 @@ fn signed_in_cache_skips_missing_home_and_writes_when_present() {
     assert_eq!(saved.entries[0].provider, "chatgpt");
     assert_eq!(saved.entries[0].model, "chatgpt/gpt-5.4");
 }
+
+#[test]
+fn signed_in_detects_cursor_agent_and_agy_with_two_tier_defaults() {
+    let cursor_dir = tempfile::tempdir().unwrap();
+    let agy_home = tempfile::tempdir().unwrap();
+    fake_runtime::install(cursor_dir.path(), &json!({"name":"ok"}));
+    fake_runtime::install_agy(agy_home.path(), &json!({"name":"ok"}));
+    let program = fake_runtime::program().to_string_lossy().into_owned();
+    let empty_bin = tempfile::tempdir().unwrap();
+    let env = HashMap::from([
+        (
+            "PATH".into(),
+            empty_bin.path().to_string_lossy().into_owned(),
+        ),
+        ("CURSOR_AGENT_CLI_PATH".into(), program.clone()),
+        (
+            "CURSOR_CONFIG_DIR".into(),
+            cursor_dir.path().to_string_lossy().into_owned(),
+        ),
+        ("AGY_CLI_PATH".into(), program),
+        (
+            "HOME".into(),
+            agy_home.path().to_string_lossy().into_owned(),
+        ),
+        (
+            "USERPROFILE".into(),
+            agy_home.path().to_string_lossy().into_owned(),
+        ),
+    ]);
+    let found = signed_in(&env);
+    assert_eq!(
+        found,
+        vec![
+            SignedIn {
+                provider: "cursor-agent",
+                label: "Cursor CLI",
+                model: "cursor-agent/claude-opus-4-8".into(),
+            },
+            SignedIn {
+                provider: "agy",
+                label: "Antigravity CLI",
+                model: "agy/gemini-4-hydrogen".into(),
+            },
+        ]
+    );
+}

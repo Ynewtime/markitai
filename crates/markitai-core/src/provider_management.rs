@@ -133,7 +133,7 @@ const fn shown(
 /// workbench shows them, then each further group by label. Icons are keys of
 /// the lobehub marks the workbench vendors (`src/components/brand-marks.ts`).
 #[rustfmt::skip]
-static SHOWN: [Shown; 96] = [
+static SHOWN: [Shown; 98] = [
     shown("openai", "OpenAI", "common", Some("openai"), &[]),
     shown("anthropic", "Anthropic", "common", Some("anthropic"), &["claude"]),
     shown("gemini", "Gemini", "common", Some("gemini"), &["google", "google ai studio"]),
@@ -142,8 +142,10 @@ static SHOWN: [Shown; 96] = [
     shown("azure", "Azure OpenAI", "common", Some("azure"), &["microsoft"]),
     shown("ollama", "Ollama", "common", Some("ollama"), &["ollama_chat"]),
     shown("mistral", "Mistral AI", "common", Some("mistral"), &[]),
+    shown("agy", "Antigravity CLI", "subscriptions", Some("gemini"), &["antigravity", "google"]),
     shown("chatgpt", "ChatGPT", "subscriptions", Some("openai"), &["codex", "openai"]),
     shown("claude-agent", "Claude", "subscriptions", Some("claude"), &["claude code", "anthropic"]),
+    shown("cursor-agent", "Cursor CLI", "subscriptions", None, &["cursor", "agent"]),
     shown("copilot", "GitHub Copilot", "subscriptions", Some("githubcopilot"), &["github"]),
     shown("ai21", "AI21 Labs", "makers", Some("ai21"), &["ai21_chat", "jamba"]),
     shown("amazon_nova", "Amazon Nova", "makers", Some("nova"), &["amazon", "aws"]),
@@ -518,6 +520,22 @@ fn discover_with_environment(
             || field(request, "api_base")?.is_some_and(|value| !value.is_empty())
         {
             return Err(Error::InvalidInput("Codex discovery uses official CLI authentication, not API credentials or a base URL".into()));
+        }
+        return Ok(runtime::discover(&provider, &env));
+    }
+    if provider == "cursor-agent" {
+        if field(request, "api_key")?.is_some_and(|value| !value.is_empty())
+            || field(request, "api_base")?.is_some_and(|value| !value.is_empty())
+        {
+            return Err(Error::InvalidInput("Cursor CLI discovery uses official CLI authentication, not API credentials or a base URL".into()));
+        }
+        return Ok(runtime::discover(&provider, &env));
+    }
+    if provider == "agy" {
+        if field(request, "api_key")?.is_some_and(|value| !value.is_empty())
+            || field(request, "api_base")?.is_some_and(|value| !value.is_empty())
+        {
+            return Err(Error::InvalidInput("Antigravity CLI discovery uses official CLI authentication, not API credentials or a base URL".into()));
         }
         return Ok(runtime::discover(&provider, &env));
     }

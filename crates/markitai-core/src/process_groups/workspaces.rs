@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Runtimes whose workspaces are swept: `markitai-<runtime>-…`.
-const RUNTIMES: [&str; 3] = ["chatgpt", "claude", "copilot"];
+const RUNTIMES: [&str; 5] = ["agy", "chatgpt", "claude", "copilot", "cursor"];
 /// Every runtime request ends within an hour; a workspace this much older
 /// belongs to no running request.
 const STALE: Duration = Duration::from_secs(2 * 3600);

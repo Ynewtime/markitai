@@ -899,6 +899,8 @@ mod tests {
             "claude-agent",
             "copilot",
             "chatgpt",
+            "cursor-agent",
+            "agy",
             "vertex_ai",
             "watsonx",
             "gigachat",

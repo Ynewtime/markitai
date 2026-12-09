@@ -1136,6 +1136,14 @@ fn model_check(
                 local.insert("chatgpt");
                 continue;
             }
+            "cursor-agent" => {
+                local.insert("cursor-agent");
+                continue;
+            }
+            "agy" => {
+                local.insert("agy");
+                continue;
+            }
             _ if config::llm_provider_supported(provider) => {
                 providers.insert(provider);
             }

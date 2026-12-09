@@ -356,9 +356,15 @@ pub enum UnpricedReason {
 
 /// Usage rows of official subscription runtimes are keyed by these prefixes.
 fn subscription_row(key: &str) -> bool {
-    ["claude-agent/", "chatgpt/", "copilot/"]
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
+    [
+        "claude-agent/",
+        "chatgpt/",
+        "copilot/",
+        "cursor-agent/",
+        "agy/",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
 }
 
 /// Where one PDF page's text came from, as Python markitai records it.

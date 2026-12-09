@@ -58,6 +58,8 @@ fn unsupported_reasoning_settings_are_explicit_errors() {
         "claude-agent/sonnet",
         "copilot/fixture",
         "chatgpt/gpt-5.5",
+        "cursor-agent/claude-opus-4-8",
+        "agy/gemini-4-hydrogen",
     ] {
         let error = entry(json!({"model":model,"reasoning_effort":"extreme"})).unwrap_err();
         assert!(
@@ -76,9 +78,17 @@ fn subscription_deployments_accept_reasoning_effort_and_reject_api_overrides() {
     let env = HashMap::from([
         ("CLAUDE_CLI_PATH".into(), program.clone()),
         ("COPILOT_CLI_PATH".into(), program.clone()),
-        ("CODEX_CLI_PATH".into(), program),
+        ("CODEX_CLI_PATH".into(), program.clone()),
+        ("CURSOR_AGENT_CLI_PATH".into(), program.clone()),
+        ("AGY_CLI_PATH".into(), program),
     ]);
-    for model in ["claude-agent/sonnet", "copilot/fixture", "chatgpt/gpt-5.5"] {
+    for model in [
+        "claude-agent/sonnet",
+        "copilot/fixture",
+        "chatgpt/gpt-5.5",
+        "cursor-agent/claude-opus-4-8",
+        "agy/gemini-4-hydrogen",
+    ] {
         for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
             let cfg = config::normalize(&json!({
                 "llm": {"model_list": [{"model_name": "default", "litellm_params": {"model": model, "reasoning_effort": effort}}]}

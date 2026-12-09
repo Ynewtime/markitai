@@ -16,7 +16,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-const RUNTIMES: [&str; 3] = ["copilot", "claude", "codex"];
+const RUNTIMES: [&str; 6] = ["copilot", "claude", "codex", "agent", "cursor-agent", "agy"];
 
 #[used]
 #[cfg_attr(
