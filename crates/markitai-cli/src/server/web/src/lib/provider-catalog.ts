@@ -7,7 +7,7 @@
 // Common is inferred from the eight names and everything else is listed
 // under All providers without a filter.
 import type { DefaultSource, Deployment, DiscoveryResult, ModelCandidate, ProviderCard, ReasoningEffort } from "../api/types.ts";
-import type { Dict, Locale } from "../i18n/index.ts";
+import type { Dict } from "../i18n/index.ts";
 import { isKimiCard } from "./kimi.ts";
 import { aliasTarget, modelName, sameEndpoint } from "./models.ts";
 
@@ -17,8 +17,8 @@ export function providerLabel(t: Dict, card: { id?: string; provider: string; la
   // Moonshot's open platform is Kimi's now (platform.kimi.com / platform.kimi.ai), beside Kimi Code.
   if (card.provider === "moonshot" && !isKimiCard(card)) return t.kimiPlatform;
   if (!card.label || card.label === "Unknown provider") {
-    if (card.provider === "cursor-agent") return "Cursor CLI";
-    if (card.provider === "agy") return "Antigravity CLI";
+    if (card.provider === "cursor-agent") return t.providerCursorCli;
+    if (card.provider === "agy") return t.providerAgyCli;
     return card.provider ? `${t.providerUnknown} (${card.provider})` : t.providerUnknown;
   }
   return card.label;
@@ -48,11 +48,46 @@ export const isSubscriptionModel = (model: string): boolean => {
 /** Valid reasoning effort levels accepted by Markitai deployments and subscription CLIs. */
 export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/** Validate a reasoning effort string strictly against `REASONING_EFFORTS`. */
-export function parseReasoningEffort(value: string | null | undefined): ReasoningEffort | null {
+/** Per-subscription CLI allow-lists matching the Rust backend validators. */
+const SUBSCRIPTION_EFFORTS: Record<string, readonly ReasoningEffort[]> = {
+  "claude-agent": ["low", "medium", "high", "xhigh", "max"],
+  chatgpt: ["none", "minimal", "low", "medium", "high", "xhigh"],
+  copilot: ["low", "medium", "high", "xhigh"],
+  "cursor-agent": ["low", "medium", "high", "xhigh", "max"],
+  agy: ["none", "low", "medium", "high", "xhigh", "max"],
+};
+
+/** Providers using the Anthropic Messages protocol (reject reasoning_effort != "none"). */
+const NO_REASONING_EFFORT_PROVIDERS = new Set(["anthropic", "kimi_code", "bedrock"]);
+
+/** Whether a deployment uses the Anthropic Messages protocol and rejects reasoning_effort != "none". */
+export function isAnthropicProtocolModel(provider: string, model: string): boolean {
+  const normalized = provider.trim().toLowerCase();
+  if (NO_REASONING_EFFORT_PROVIDERS.has(normalized)) return true;
+  const bare = modelName(model).toLowerCase();
+  if (normalized === "azure_ai") return bare.includes("claude");
+  if (normalized === "vertex_ai" || normalized === "vertex_ai_beta") return bare.startsWith("claude");
+  return false;
+}
+
+/** Allowed reasoning effort values for a provider (and selected models), or null when the selector should be hidden. */
+export function reasoningEffortOptions(provider: string, selectedModels: readonly string[] = []): readonly ReasoningEffort[] | null {
+  const normalized = provider.trim().toLowerCase();
+  if (!normalized || NO_REASONING_EFFORT_PROVIDERS.has(normalized)) return null;
+  const subscription = SUBSCRIPTION_EFFORTS[normalized];
+  if (subscription) return subscription;
+  if (selectedModels.length > 0 && selectedModels.every((model) => isAnthropicProtocolModel(normalized, model))) return null;
+  return REASONING_EFFORTS;
+}
+
+/** Validate a reasoning effort string strictly against `REASONING_EFFORTS` (or a provider-specific subset). */
+export function parseReasoningEffort(
+  value: string | null | undefined,
+  allowed: readonly ReasoningEffort[] = REASONING_EFFORTS,
+): ReasoningEffort | null {
   if (!value) return null;
   const normalized = value.trim().toLowerCase();
-  return REASONING_EFFORTS.find((level) => level === normalized) ?? null;
+  return allowed.find((level) => level === normalized) ?? null;
 }
 
 /** Prefill state derived from a provider discovery response (local CLI config or runtime flagship default). */
@@ -61,7 +96,7 @@ export interface DiscoveryPrefill {
   model: string | null;
   /** Synthetic candidate row when `default_model` is valid (e.g. `copilot/auto`) but not in `result.models`. */
   extraCandidate: ModelCandidate | null;
-  /** Default reasoning effort to prefill, or null when unset. */
+  /** Default reasoning effort to prefill, or null when unset or unsupported by this provider. */
   effort: ReasoningEffort | null;
   /** Where the default came from (`local_config` or `runtime_default`). */
   source: DefaultSource | null;
@@ -69,7 +104,7 @@ export interface DiscoveryPrefill {
 
 /** Compute the Add Model form prefill from a provider discovery response without duplicating configured models. */
 export function prefillDiscovery(
-  result: Pick<DiscoveryResult, "status" | "models" | "default_model" | "default_effort" | "default_source">,
+  result: Pick<DiscoveryResult, "status" | "models" | "default_model" | "default_effort" | "default_source"> & { provider?: string },
   deployments: readonly Deployment[],
   group: string,
   endpoint: string,
@@ -78,7 +113,8 @@ export function prefillDiscovery(
   if (result.status === "unavailable") {
     return { model: null, extraCandidate: null, effort: null, source: null };
   }
-  const effort = parseReasoningEffort(result.default_effort);
+  const allowed = result.provider ? reasoningEffortOptions(result.provider) : REASONING_EFFORTS;
+  const effort = allowed ? parseReasoningEffort(result.default_effort, allowed) : null;
   const source: DefaultSource | null =
     result.default_source === "local_config" || result.default_source === "runtime_default" ? result.default_source : null;
   const rawDefault = result.default_model?.trim() || "";
@@ -101,37 +137,6 @@ export function prefillDiscovery(
     extraCandidate,
     effort,
     source,
-  };
-}
-
-/** Localized labels for the reasoning effort selector and default-source badges. */
-export function reasoningEffortText(locale: Locale = "en"): {
-  label: string;
-  defaultOption: string;
-  localDefaultBadge: string;
-  runtimeDefaultBadge: string;
-} {
-  if (locale === "zh") {
-    return {
-      label: "推理强度",
-      defaultOption: "默认",
-      localDefaultBadge: "本地 CLI 默认",
-      runtimeDefaultBadge: "官方默认",
-    };
-  }
-  if (locale === "ja") {
-    return {
-      label: "推論レベル",
-      defaultOption: "デフォルト",
-      localDefaultBadge: "ローカル CLI 既定",
-      runtimeDefaultBadge: "公式デフォルト",
-    };
-  }
-  return {
-    label: "Reasoning effort",
-    defaultOption: "Default",
-    localDefaultBadge: "Local CLI default",
-    runtimeDefaultBadge: "Recommended default",
   };
 }
 

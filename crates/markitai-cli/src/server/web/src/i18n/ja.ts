@@ -364,6 +364,25 @@ export const ja: Dict = {
     )[group] ?? group,
   providerCustom: "OpenAI 互換エンドポイント",
   providerUnknown: "不明なプロバイダー",
+  providerCursorCli: "Cursor CLI",
+  providerAgyCli: "Antigravity CLI",
+  reasoningEffort: "推論レベル",
+  reasoningEffortDefault: "デフォルト",
+  reasoningEffortLevel: (level: string) =>
+    (
+      ({
+        none: "なし",
+        minimal: "最小",
+        low: "低",
+        medium: "中",
+        high: "高",
+        xhigh: "非常に高い",
+        max: "最大",
+      }) as Record<string, string>
+    )[level] ?? level,
+  localDefaultBadge: "ローカル CLI 既定",
+  runtimeDefaultBadge: "公式デフォルト",
+  localDefaultSnapshotHint: "ローカル CLI の設定から自動入力されました。保存すると Markitai の設定にスナップショットとして書き込まれ、後から CLI 側を変更しても自動では反映されません。",
   customApiBase: "カスタムの API ベース URL を使用",
   requiredField: "必須",
   optionalField: "任意",
@@ -1005,7 +1024,7 @@ export const ja: Dict = {
     reason === "rate_limited"
       ? "プロバイダーがリクエストを制限しているか、クォータを使い切っています。しばらくして再試行し、失敗が続く場合は管理者に伝えてください。"
       : "テストはサーバー上で管理者の設定を使って実行されました。その設定は表示も変更もできません。どのモデルが失敗したかを管理者に伝えてください。",
-  navConfigUser: "コンフィグ",
+  navConfigUser: "設定ファイル",
   userConfigSubtitle: "自分のモデルと重み",
   userConfigNote: "\"models\" と \"providers\" はあなたのものです。\"shared\" では \"weight\" だけを変更します。",
   userConfigMasked: (n) => `${n} 件のキーは伏せ字です（例 us…-key）。そのままにすると保持されます。`,

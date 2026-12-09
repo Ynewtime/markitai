@@ -8,7 +8,7 @@ markitai 按模型用掉的 token 数和随包的价格表报告每次转换的�
 | OpenRouter | OpenRouter 报告的扣费 |
 | 你自己的服务器（`ollama/`、`lm_studio/`、`hosted_vllm/`……） | $0，地址不限 |
 | 网关或代理（带 `api_base` 的 `openai/`、`litellm_proxy/`）、Bedrock、Vertex AI、其他服务商 | 未知 |
-| 订阅（`claude-agent/`、`copilot/`、`chatgpt/`） | 未知：按你的套餐计费 |
+| 订阅（`claude-agent/`、`copilot/`、`chatgpt/`、`cursor-agent/`、`agy/`） | 未知：按你的套餐计费 |
 
 要得到费用：
 

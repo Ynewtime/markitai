@@ -8,7 +8,7 @@ markitai reports what each conversion cost from the number of tokens a model use
 | OpenRouter | The charge OpenRouter reports |
 | A server of your own (`ollama/`, `lm_studio/`, `hosted_vllm/`, ...) | $0, at any address |
 | A gateway or proxy (`openai/` with an `api_base`, `litellm_proxy/`), Bedrock, Vertex AI, other providers | Unknown |
-| Subscriptions (`claude-agent/`, `copilot/`, `chatgpt/`) | Unknown: billed by your plan |
+| Subscriptions (`claude-agent/`, `copilot/`, `chatgpt/`, `cursor-agent/`, `agy/`) | Unknown: billed by your plan |
 
 To get a cost:
 

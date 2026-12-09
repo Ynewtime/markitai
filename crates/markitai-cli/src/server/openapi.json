@@ -1606,6 +1606,7 @@
           "api_base_configured": { "type": "boolean" },
           "api_base": { "type": ["string", "null"], "description": "The endpoint's HTTP(S) origin only" },
           "persisted": { "type": "boolean" },
+          "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "v1.30. Configured reasoning effort level when set (`litellm_params.reasoning_effort`); absent when unset" },
           "share": { "type": "string", "enum": ["private", "shared"], "description": "An admin's saved model: `shared` when users' conversions may use it (`model_info.share` in the configuration file). Absent on detected rows and on a user's own models" }
         }
       },
@@ -1709,6 +1710,7 @@
           "api_key": { "type": "string", "description": "A literal key or `env:NAME`" },
           "api_base": { "type": "string" },
           "weight": { "type": "integer", "minimum": 0, "maximum": 100, "default": 1 },
+          "reasoning_effort": { "type": ["string", "null"], "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null], "description": "v1.30. Optional reasoning effort (`litellm_params.reasoning_effort`), validated against the provider's supported levels" },
           "credential_provider_id": { "type": "string", "description": "A saved connection's id, or `env:<provider>` for an environment card. With an environment card, `api_base` may only be one of that provider's documented region endpoints (Moonshot AI, Kimi Code; v1.21), the address a discovery returned as `api_base`; any other address is 422 `invalid_settings_request`" },
           "credential_deployment_id": { "type": "string" },
           "expected_revision": { "type": "string" }
@@ -1727,13 +1729,14 @@
       "DeploymentPatch": {
         "type": "object",
         "additionalProperties": false,
-        "description": "Omitted fields are kept; null clears api_key or api_base.",
+        "description": "Omitted fields are kept; null clears api_key, api_base, or reasoning_effort.",
         "properties": {
           "model_name": { "type": "string" },
           "model": { "type": "string" },
           "api_key": { "type": ["string", "null"] },
           "api_base": { "type": ["string", "null"] },
           "weight": { "type": "integer", "minimum": 0, "maximum": 100 },
+          "reasoning_effort": { "type": ["string", "null"], "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null], "description": "v1.30. Set or clear (`null`) `litellm_params.reasoning_effort`, validated against the provider's supported levels" },
           "share": { "type": "string", "enum": ["private", "shared"], "description": "The admin's route only: `shared` lets users' conversions use this model, `private` (the default) stops that; may be sent alone with `expected_revision`" },
           "expected_revision": { "type": "string" }
         }
@@ -1741,13 +1744,14 @@
       "UserDeploymentPatch": {
         "type": "object",
         "additionalProperties": false,
-        "description": "Omitted fields are kept; null clears api_key or api_base.",
+        "description": "Omitted fields are kept; null clears api_key, api_base, or reasoning_effort.",
         "properties": {
           "model_name": { "type": "string" },
           "model": { "type": "string" },
           "api_key": { "type": ["string", "null"] },
           "api_base": { "type": ["string", "null"] },
           "weight": { "type": "integer", "minimum": 0, "maximum": 100 },
+          "reasoning_effort": { "type": ["string", "null"], "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null], "description": "v1.30. Set or clear (`null`) `litellm_params.reasoning_effort`, validated against the provider's supported levels" },
           "expected_revision": { "type": "string" }
         }
       },
@@ -1807,10 +1811,13 @@
           "cached": { "type": "boolean" },
           "stale": { "type": "boolean" },
           "models": { "type": "array", "items": { "type": "object", "required": ["model", "label", "supports_vision"], "properties": { "model": { "type": "string" }, "label": { "type": "string" }, "supports_vision": { "type": "boolean" } } } },
+          "default_model": { "type": "string", "description": "v1.30. Prefilled default model ID from the subscription CLI's local config or runtime default, when available" },
+          "default_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "v1.30. Prefilled default reasoning effort from the subscription CLI's local config or runtime default, when available" },
+          "default_source": { "type": "string", "enum": ["local_config", "runtime_default"], "description": "v1.30. Origin of `default_model` / `default_effort`: `local_config` (user's local CLI config file) or `runtime_default` (CLI catalog default)" },
           "detail": { "type": "string", "description": "English summary; for a failure its cause, such as `Model discovery returned HTTP 401: <the provider's message>`, `Model discovery timed out`, `Model discovery request failed: <cause>` or `DEEPSEEK_API_KEY is not set on the server, so nothing was sent`; never the key" },
           "reason": {
             "type": "string",
-            "description": "Only on a failed discovery (`status: \"unavailable\"` from a live list or a subscription runtime): why. `no_key`: no key while the provider needs one, found before any request, or a keyless request refused with 401/403; `key_rejected`: HTTP 401 or 403; `rate_limited`: HTTP 429; `network`: no HTTP response (name resolution, connection, TLS, a redirect, which discovery never follows); `timeout`: no answer in time; `provider_error`: anything else, HTTP 404 (the address lists no models) and an unreadable list included. `model_not_found` is listed for symmetry with the connection test and not sent by discovery. A subscription runtime (Copilot, Claude, ChatGPT/Codex) says its cause instead: `runtime_missing` (not found on the server's PATH, or the path variable names no file), `runtime_unsupported` (a release the adapter does not speak; `runtime.installed` names it when known), `not_signed_in`, `runtime_failed` (installed and signed in as far as known, but it failed; `detail` has the adapter's own fixed message), and `timeout`; these come with `runtime` and, except `runtime_failed` and `timeout`, a `next_step`",
+            "description": "Only on a failed discovery (`status: \"unavailable\"` from a live list or a subscription runtime): why. `no_key`: no key while the provider needs one, found before any request, or a keyless request refused with 401/403; `key_rejected`: HTTP 401 or 403; `rate_limited`: HTTP 429; `network`: no HTTP response (name resolution, connection, TLS, a redirect, which discovery never follows); `timeout`: no answer in time; `provider_error`: anything else, HTTP 404 (the address lists no models) and an unreadable list included. `model_not_found` is listed for symmetry with the connection test and not sent by discovery. A subscription runtime (Copilot, Claude, ChatGPT/Codex, Cursor CLI `cursor-agent`, Antigravity CLI `agy`) says its cause instead: `runtime_missing` (not found on the server's PATH, or the path variable names no file), `runtime_unsupported` (a release the adapter does not speak; `runtime.installed` names it when known), `not_signed_in`, `runtime_failed` (installed and signed in as far as known, but it failed; `detail` has the adapter's own fixed message), and `timeout`; these come with `runtime` and, except `runtime_failed` and `timeout`, a `next_step`",
             "enum": ["no_key", "key_rejected", "model_not_found", "rate_limited", "network", "timeout", "provider_error", "runtime_missing", "runtime_unsupported", "not_signed_in", "runtime_failed"]
           },
           "runtime": {

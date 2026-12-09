@@ -11,7 +11,7 @@ markitai auth chatgpt login
 
 - **Models:** Accepts any model listed by `codex debug models` (bundled + account-refreshed catalog; unknown models fail fast; if Codex cannot list models, the named model runs with a one-time warning). Auto-selection and `markitai init` pick the lightest current model (`gpt-6-luna` or smallest `mini`/`nano`).
 - **Auth & env:** `CODEX_CLI_PATH` overrides `PATH`; `HOME` and optional `CODEX_HOME` stay untouched. Requires a ChatGPT subscription login (API-key login is refused; Python 1.x LiteLLM `~/.config/litellm/chatgpt/` logins are not reused). `status --json` exits `0` when signed out; human status exits `1`.
-- **Config rules:** Rejects `api_key`, `api_base`, `max_tokens`, and `reasoning_effort`. Transient turn/stream failures retry with backoff (`router_settings.num_retries`) or fail over; plan usage-limit errors stop the run. Pools containing `chatgpt/` bypass persistent LLM cache and cross-call coalescing.
+- **Config rules:** Rejects `api_key`, `api_base`, and `max_tokens`. Accepts `reasoning_effort` (`none|minimal|low|medium|high|xhigh`, forwarded via `-c model_reasoning_effort=...`; rejects `max`). Transient turn/stream failures retry with backoff (`router_settings.num_retries`) or fail over; plan usage-limit errors stop the run. Pools containing `chatgpt/` bypass persistent LLM cache and cross-call coalescing.
 
 ## Isolation, usage and limits
 

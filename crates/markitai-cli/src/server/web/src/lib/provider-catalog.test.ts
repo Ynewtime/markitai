@@ -5,7 +5,7 @@ import type { ProviderCard } from "../api/types.ts";
 import { en } from "../i18n/en.ts";
 import { ja } from "../i18n/ja.ts";
 import { zh } from "../i18n/zh.ts";
-import { arrangeProviders, iconKey, isSubscription, isSubscriptionModel, listsModels, matches, monogram, ownEndpointLogin, parseReasoningEffort, prefillDiscovery, reasoningEffortText, usesCloudCredentials, visibleDetected } from "./provider-catalog.ts";
+import { arrangeProviders, iconKey, isAnthropicProtocolModel, isSubscription, isSubscriptionModel, listsModels, matches, monogram, ownEndpointLogin, parseReasoningEffort, prefillDiscovery, providerLabel, REASONING_EFFORTS, reasoningEffortOptions, usesCloudCredentials, visibleDetected } from "./provider-catalog.ts";
 
 const card = (provider: string, label: string, extra: Partial<ProviderCard> = {}): ProviderCard => ({
   id: `common:${provider}`,
@@ -281,7 +281,65 @@ test("discovery prefills default model and reasoning effort from local CLI confi
   );
   assert.deepEqual(unavailable, { model: null, extraCandidate: null, effort: null, source: null });
 
-  assert.equal(reasoningEffortText("en").label, "Reasoning effort");
-  assert.equal(reasoningEffortText("zh").label, "推理强度");
-  assert.equal(reasoningEffortText("ja").label, "推論レベル");
+  // Unsupported default_effort for a specific provider is filtered out.
+  const codexMax = prefillDiscovery(
+    {
+      provider: "chatgpt",
+      status: "ok",
+      models: [{ model: "chatgpt/gpt-6.2-sol", label: "GPT-6.2-Sol", supports_vision: true }],
+      default_model: "chatgpt/gpt-6.2-sol",
+      default_effort: "max",
+      default_source: "local_config",
+    },
+    [],
+    "default",
+    "",
+  );
+  assert.equal(codexMax.effort, null);
+
+  assert.equal(en.reasoningEffort, "Reasoning effort");
+  assert.equal(zh.reasoningEffort, "推理强度");
+  assert.equal(ja.reasoningEffort, "推論レベル");
+  assert.equal(en.reasoningEffortLevel("xhigh"), "Extra high");
+  assert.equal(zh.reasoningEffortLevel("xhigh"), "极高");
+  assert.equal(ja.reasoningEffortLevel("xhigh"), "非常に高い");
+  assert.equal(providerLabel(en, { provider: "cursor-agent", label: "" }), "Cursor CLI");
+  assert.equal(providerLabel(zh, { provider: "agy", label: "Unknown provider" }), "Antigravity CLI");
+});
+
+test("reasoningEffortOptions matches backend per-provider allow-lists and hides Anthropic/Claude", () => {
+  assert.equal(reasoningEffortOptions("anthropic"), null);
+  assert.equal(reasoningEffortOptions("kimi_code"), null);
+  assert.equal(reasoningEffortOptions("bedrock"), null);
+  assert.equal(reasoningEffortOptions("azure_ai", ["azure_ai/Claude-Sonnet-5-5"]), null);
+  assert.deepEqual(reasoningEffortOptions("azure_ai", ["azure_ai/gpt-5"]), REASONING_EFFORTS);
+  assert.equal(reasoningEffortOptions("vertex_ai", ["vertex_ai/claude-sonnet-5-5"]), null);
+  assert.deepEqual(reasoningEffortOptions("vertex_ai", ["vertex_ai/gemini-3.5-pro"]), REASONING_EFFORTS);
+  assert.equal(isAnthropicProtocolModel("azure_ai", "azure_ai/my-claude-deployment"), true);
+  assert.equal(isAnthropicProtocolModel("azure_ai", "azure_ai/gpt-5"), false);
+
+  assert.deepEqual(reasoningEffortOptions("claude-agent"), ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(reasoningEffortOptions("chatgpt"), ["none", "minimal", "low", "medium", "high", "xhigh"]);
+  assert.deepEqual(reasoningEffortOptions("copilot"), ["low", "medium", "high", "xhigh"]);
+  assert.deepEqual(reasoningEffortOptions("cursor-agent"), ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(reasoningEffortOptions("agy"), ["none", "low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(reasoningEffortOptions("openai"), REASONING_EFFORTS);
+  assert.deepEqual(reasoningEffortOptions("deepseek"), REASONING_EFFORTS);
+
+  const settingsSrc = readFileSync(new URL("../components/settings-models.tsx", import.meta.url), "utf8");
+  assert.match(settingsSrc, /onReasoningEffort=\{effortOptions \? setReasoningEffort : undefined\}/);
+  assert.match(settingsSrc, /!isAnthropicProtocolModel\(target\.provider, model\)/);
+});
+
+test("toast details toggle wires aria-controls and app.tsx guards update busy toasts and semver prereleases", () => {
+  const notesSrc = readFileSync(new URL("../components/notes.tsx", import.meta.url), "utf8");
+  assert.match(notesSrc, /aria-controls=\{detailId\}/);
+  assert.match(notesSrc, /<p id=\{detailId\} class="toast-detail-body"/);
+
+  const appSrc = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
+  assert.match(appSrc, /const CHECK_TIMEOUT_MS = 15_000;/);
+  assert.match(appSrc, /armMenuUpdateTimer\(\)/);
+  assert.match(appSrc, /event\.preventDefault\(\)/);
+  // Verify numeric prerelease comparison logic directly.
+  assert.match(appSrc, /const aNum = \/\^\\d\+\$\/\.test\(ai\);/);
 });

@@ -351,6 +351,25 @@ export const zh: Dict = {
     )[group] ?? group,
   providerCustom: "OpenAI 兼容接口",
   providerUnknown: "未知服务商",
+  providerCursorCli: "Cursor CLI",
+  providerAgyCli: "Antigravity CLI",
+  reasoningEffort: "推理强度",
+  reasoningEffortDefault: "默认",
+  reasoningEffortLevel: (level) =>
+    (
+      ({
+        none: "关闭",
+        minimal: "极低",
+        low: "低",
+        medium: "中",
+        high: "高",
+        xhigh: "极高",
+        max: "最高",
+      }) as Record<string, string>
+    )[level] ?? level,
+  localDefaultBadge: "本地 CLI 默认",
+  runtimeDefaultBadge: "官方默认",
+  localDefaultSnapshotHint: "已从本地 CLI 配置预填。保存后会作为快照写入 Markitai 配置，后续修改本地 CLI 配置不会自动同步。",
   customApiBase: "使用自定义 API 地址",
   requiredField: "必填",
   optionalField: "可选",

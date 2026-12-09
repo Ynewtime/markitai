@@ -1,6 +1,6 @@
 # Persistent LLM cache
 
-Markitai caches successful non-pure LLM document enhancements, visual batch answers, and image analyses (`--alt`/`--desc`) in SQLite (`cache.db`) across runs. Cache hits skip HTTP calls, retries, request budgets, and token charges while still applying current metadata, profiles, and output paths. Pure mode (`--pure`) and subscription runtimes (`copilot/`, `claude-agent/`, `chatgpt/`) never read or write this cache.
+Markitai caches successful non-pure LLM document enhancements, visual batch answers, and image analyses (`--alt`/`--desc`) in SQLite (`cache.db`) across runs. Cache hits skip HTTP calls, retries, request budgets, and token charges while still applying current metadata, profiles, and output paths. Pure mode (`--pure`) and subscription runtimes (`copilot/`, `claude-agent/`, `chatgpt/`, `cursor-agent/`, `agy/`) never read or write this cache.
 
 ## Configuration and CLI flags
 

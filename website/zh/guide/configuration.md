@@ -232,7 +232,7 @@ markitai config validate              # 还会对不起作用的键给出警告
 | `MARKITAI_OCR_BACKEND` | `paddle`（默认），macOS 上也可以是 `vision` |
 | `MARKITAI_BROWSER_EXECUTABLE`、`PLAYWRIGHT_BROWSERS_PATH` | 要用的 Chrome/Chromium；额外搜索的浏览器目录 |
 | `MARKITAI_SERVE_TOKEN` | `markitai serve` 的固定访问令牌（只认进程环境变量） |
-| `COPILOT_CLI_PATH`、`CLAUDE_CLI_PATH`、`CODEX_CLI_PATH` | 订阅命令行所在位置（[订阅](/zh/guide/subscriptions)） |
+| `COPILOT_CLI_PATH`、`CLAUDE_CLI_PATH`、`CODEX_CLI_PATH`、`CURSOR_AGENT_CLI_PATH`、`AGY_CLI_PATH` | 订阅命令行所在位置（[订阅](/zh/guide/subscriptions)） |
 | `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` | [代理](#proxies) |
 
 [安装脚本](/zh/guide/getting-started#install)读取它自己的变量：`MARKITAI_VERSION`、`MARKITAI_INSTALL_DIR`、`MARKITAI_INSTALL_OPTIONAL`、`MARKITAI_DOWNLOAD_URL`、`MARKITAI_UNINSTALL`。
@@ -259,7 +259,7 @@ markitai 自己对接每家提供商的 API。模型写作 `prefix/model`：
 | `groq/`、`mistral/`、`xai/`、`together_ai/`、`fireworks_ai/`、`moonshot/`、`perplexity/` 等 | OpenAI 兼容端点（共约 90 个前缀） |
 | `ollama/`、`lm_studio/`、`hosted_vllm/` | 你自己的服务器，不需要 key |
 | `bedrock/`、`vertex_ai/` | 本机的 AWS 和 Google Cloud 凭据 |
-| `claude-agent/`、`copilot/`、`chatgpt/` | 订阅，经由其官方命令行 |
+| `claude-agent/`、`copilot/`、`chatgpt/`、`cursor-agent/`、`agy/` | 订阅，经由其官方命令行 |
 | `kimi_code/` | Kimi Code 会员的 key（`KIMI_API_KEY`），经由 Kimi 的 Messages API |
 
 完整列表连同 key 和地址变量见 [`docs/llm.md`](https://github.com/Ynewtime/markitai/blob/main/docs/llm.md#providers-and-request-parameters)；网页工作台的**添加模型**提供全部前缀。其他前缀会报错，并给出应改用的写法：带 `api_base` 的 `openai/<model>`。
@@ -271,8 +271,10 @@ markitai 自己对接每家提供商的 API。模型写作 `prefix/model`：
 | Claude Code | `claude-agent/` | Claude Code 2.1.284+ | `markitai auth claude login` |
 | GitHub Copilot | `copilot/` | Copilot CLI 1.0.90-2+ | `markitai auth copilot login` |
 | ChatGPT | `chatgpt/` | Codex CLI 0.159.0+ | `markitai auth chatgpt login` |
+| Cursor CLI | `cursor-agent/` | Cursor CLI 2026.12.04+ | `agent login` |
+| Antigravity CLI | `agy/` | Antigravity CLI 1.5.25+ | `agy` |
 
-安装命令：[Claude 与 Copilot](/zh/guide/subscriptions)、[ChatGPT](/zh/guide/subscription-chatgpt)。Gemini 没有订阅：用带 key 的 `gemini/` 或 `openrouter/google/...`。
+安装命令：[订阅 CLI](/zh/guide/subscriptions)、[ChatGPT](/zh/guide/subscription-chatgpt)。Gemini 没有订阅：用带 key 的 `gemini/` 或 `openrouter/google/...`。
 
 ### 模型命名 {#model-naming}
 
@@ -286,7 +288,9 @@ markitai 自己对接每家提供商的 API。模型写作 `prefix/model`：
 |---|---|
 | Claude Code | `claude-agent/haiku` |
 | GitHub Copilot | `copilot/auto` |
-| ChatGPT | Codex 列出的最轻量模型（目前是 `chatgpt/gpt-6-luna`） |
+| ChatGPT | 本地 Codex 配置，否则取 Codex 列出的最轻量模型（目前是 `chatgpt/gpt-6-luna`） |
+| Cursor CLI | 本地 `cli-config.json`，否则取 `agent models` 列出的首个模型 |
+| Antigravity CLI | 本地 `settings.json`，否则取 `agy models` 列出的首个模型 |
 | Anthropic | `anthropic/claude-haiku-5-5` |
 | OpenAI | `openai/gpt-6-luna` |
 | Gemini | `gemini/gemini-flash-lite-latest` |
@@ -352,14 +356,14 @@ flowchart TD
 
 - 没有 `api_key` 的条目会把该提供商的 key 变量（`openai/` 读 `OPENAI_API_KEY`）发往它的 `api_base`：别家的端点请配上它自己的 key。
 - `markitai serve` 保存无 key 连接时写入 `"api_key": "markitai-no-key"`（不是凭据），服务器的 key 因此不会发到设置调用方指定的地址。在这里删掉它即改用环境变量中的 key。
-- 订阅不接受 `api_key`、`api_base`、`max_tokens` 或 `reasoning_effort`。
+- 订阅不接受 `api_key`、`api_base` 或 `max_tokens`；`reasoning_effort` 会按各 CLI 支持的档位校验并在配置时透传。在工作台从本地 CLI 配置预填的模型与强度会在保存时作为快照写入 Markitai 配置，后续修改本地 CLI 配置不会自动同步。
 
 ### 模型设置
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
 | `litellm_params.max_tokens` | `null` | 每次请求的最大输出 token（否则取 `model_info.max_tokens`，再否则取提供商的上限） |
-| `litellm_params.reasoning_effort` | `null` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`。未设置时：DeepSeek、接受 `none` 的 OpenAI 模型和 Claude Haiku 5.5 关闭思考；其他模型用模型自己的默认值 |
+| `litellm_params.reasoning_effort` | `null` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`（Anthropic/Claude 部署只接受 `none`；订阅 CLI 按各自支持档位校验）。未设置时：DeepSeek、接受 `none` 的 OpenAI 模型和 Claude Haiku 5.5 关闭思考；其他模型用模型自己的默认值 |
 | `litellm_params.weight` | `1` | `10` 为十倍概率，`0` 为禁用 |
 | `model_info.max_input_tokens` | `null` | 上下文窗口；长文档会切分以适应它 |
 | `model_info.supports_vision` | — | `false` 让该模型不参与图片分析 |

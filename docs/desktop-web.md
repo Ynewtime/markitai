@@ -6,7 +6,7 @@ Markitai (`dev.markitai.app`) is the native desktop app wrapping the [browser wo
 
 - **Shared `MARKITAI_HOME`:** Shares config, keys, models, browsers, and history with the CLI (one server per `MARKITAI_HOME`). macOS/Linux inherit login shell env (10 s cap, falls back to app env with log note); Windows inherits app/user env.
 - **Dedicated port:** Picks and remembers a free loopback port in `23600..=23699` (never `3600`) with an app-private token; Access token and server-update pages are hidden.
-- **Window UX:** Native Save dialogs (auto-append extension), **Export…** writes A4 PDF directly (white background even in dark mode), zoom (`Cmd/Ctrl` `+`/`-`/`0`), fullscreen (`F11` / View menu), external links open in default browser, language & theme sync with workbench Settings.
+- **Window UX:** Native Save dialogs (auto-append extension), **Export…** writes A4 PDF directly (white background even in dark mode), zoom (`Cmd/Ctrl` `+`/`-`/`0`), fullscreen (`F11` / View menu), macOS app menu **Check for Updates…** (checks latest release via `markitai:check-updates` with native alert fallback), external links open in default browser, language & theme sync with workbench Settings.
 - **Quit safety:** Quits immediately when idle; prompts **Quit When Done** / **Stop and Quit** / **Cancel** if conversions are running/queued (crashed app lets server drain and exit).
 
 ## Building from source
@@ -63,4 +63,4 @@ User-level installer targets `%LOCALAPPDATA%\Programs\Markitai` with `Markitai.e
 | **Linux** | `~/.config/dev.markitai.app/logs/serve.log` | `~/.local/share/dev.markitai.app`, `~/.cache/dev.markitai.app` |
 | **Windows** | `%APPDATA%\Markitai\logs\serve.log` | `%LOCALAPPDATA%\Markitai\WebView2` |
 
-**Limits:** macOS Apple silicon, Linux x86-64, and Windows x86-64 only. No auto-updates (install a newer app; `markitai update` leaves the app's server alone).
+**Limits:** macOS Apple silicon, Linux x86-64, and Windows x86-64 only. No automatic in-place updates (use **Check for Updates…** on macOS or check Releases and install the newer app; `markitai update` leaves the app's server alone).

@@ -6,7 +6,7 @@
 // and warning notices leave after a few seconds, but not while hovered,
 // pressed or focused; errors stay until closed. A swipe down dismisses one.
 // Lasting conditions are not notices: they live beside what they affect.
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { withLead } from "../lib/toast.ts";
 import { Icon } from "./icons.tsx";
 import type { IconName } from "./icon-paths.ts";
@@ -48,6 +48,7 @@ function ToastAction({ action }: { action: NonNullable<Note["action"]> }) {
 }
 
 function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note; closeLabel: string; detailsLabel: string; lead: string; onDismiss: (id: string) => void }) {
+  const detailId = useId();
   const [held, setHeld] = useState({ pointer: false, focus: false, press: false });
   const [detailOpen, setDetailOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -105,6 +106,7 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
               type="button"
               class="toast-detail-toggle"
               aria-expanded={detailOpen}
+              aria-controls={detailId}
               onClick={() => setDetailOpen((open) => !open)}
             >
               <Icon name={detailOpen ? "CaretDown" : "CaretRight"} size={12} />
@@ -113,7 +115,11 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
             {note.action && <ToastAction action={note.action} />}
           </div>
         )}
-        {hasDetail && detailOpen && <p class="toast-detail-body">{note.detail}</p>}
+        {hasDetail && (
+          <p id={detailId} class="toast-detail-body" hidden={!detailOpen}>
+            {note.detail}
+          </p>
+        )}
       </div>
       {hasInlineAction && note.action && <ToastAction action={note.action} />}
       {!note.busy && (

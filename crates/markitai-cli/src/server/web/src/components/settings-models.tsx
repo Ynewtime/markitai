@@ -16,7 +16,7 @@ import { isKimiCard, kimiOrder, kimiServiceAt, kimiServices, kimiTypedBase, type
 import { foundFromKey } from "../lib/regions.ts";
 import { cardEndpoints, type EndpointChoice, kimiEndpoints, matchingChoice } from "../lib/endpoints.ts";
 import { AddressField } from "./address-field.tsx";
-import { isSubscription, listsModels, ownEndpointLogin, prefillDiscovery, usesCloudCredentials, visibleDetected } from "../lib/provider-catalog.ts";
+import { isAnthropicProtocolModel, isSubscription, listsModels, ownEndpointLogin, prefillDiscovery, reasoningEffortOptions, usesCloudCredentials, visibleDetected } from "../lib/provider-catalog.ts";
 import {
   CredentialInputError,
   deploymentCredentials,
@@ -846,6 +846,13 @@ export function ModelsSettings({
       ? []
       : pickerRows(target.provider, discoveryCandidates, settings.deployments, group, endpoint, target.default_base);
 
+  const selectedList = useMemo(() => [...selected], [selected]);
+  const effortOptions = useMemo(
+    () => (target ? reasoningEffortOptions(target.provider, selectedList) : null),
+    [target, selectedList],
+  );
+  const activeEffort = effortOptions && reasoningEffort && effortOptions.includes(reasoningEffort) ? reasoningEffort : null;
+
   const addSelected = async () => {
     if (!provider || !target || (!selected.size && !dropped.size) || revision === null || addBusy || !weightValid) return;
     let credentials: Partial<NewDeployment>;
@@ -863,7 +870,7 @@ export function ModelsSettings({
       model_name: group.trim() || "default",
       model,
       weight,
-      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+      ...(activeEffort && !isAnthropicProtocolModel(target.provider, model) ? { reasoning_effort: activeEffort } : {}),
       ...credentials,
     }));
     // The saved models of every unticked row (also one saved under an alias, or
@@ -956,7 +963,11 @@ export function ModelsSettings({
               onInvalid={(invalid) => weightInvalid(deployment.deployment_id, invalid)}
             />
           )}
-          {deployment.reasoning_effort && <span class="mini-pill">{deployment.reasoning_effort}</span>}
+          {deployment.reasoning_effort && (
+            <span class="mini-pill" title={t.reasoningEffort}>
+              {t.reasoningEffortLevel(deployment.reasoning_effort)}
+            </span>
+          )}
           {canShare && !detected && deployment.persisted && (
             <ShareToggle
               t={t}
@@ -1482,7 +1493,6 @@ export function ModelsSettings({
                 {(discovery || manualOnly) && (
                   <ModelPicker
                     t={t}
-                    locale={locale}
                     manualOnly={manualOnly}
                     provider={target?.provider ?? provider.provider}
                     candidates={discoveryCandidates}
@@ -1492,14 +1502,15 @@ export function ModelsSettings({
                     apiBase={endpoint}
                     group={group}
                     weight={weight}
-                    reasoningEffort={reasoningEffort}
+                    reasoningEffort={activeEffort}
+                    effortOptions={effortOptions ?? undefined}
                     defaultModel={discovery?.default_model ?? null}
                     defaultSource={discovery?.default_source ?? null}
                     selected={selected}
                     dropped={dropped}
                     onGroup={setGroup}
                     onWeight={setWeight}
-                    onReasoningEffort={setReasoningEffort}
+                    onReasoningEffort={effortOptions ? setReasoningEffort : undefined}
                     onSelected={setSelected}
                     onDropped={setDropped}
                     groups={!user}

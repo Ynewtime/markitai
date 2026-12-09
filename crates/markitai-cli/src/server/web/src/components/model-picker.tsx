@@ -8,16 +8,15 @@
 // The selection count sits with the dialog's pinned actions.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { DefaultSource, Deployment, ModelCandidate, ReasoningEffort } from "../api/types.ts";
-import type { Dict, Locale } from "../i18n/index.ts";
+import type { Dict } from "../i18n/index.ts";
 import { manualModelId, parseWeight, pickerRows, stepWeight, WEIGHT_MAX, WEIGHT_PLACEHOLDER } from "../lib/models.ts";
-import { REASONING_EFFORTS, reasoningEffortText } from "../lib/provider-catalog.ts";
+import { REASONING_EFFORTS } from "../lib/provider-catalog.ts";
 import { InfoTip } from "./help-tooltip.tsx";
 import { Icon } from "./icons.tsx";
 import { ChoiceMenu } from "./pick-menu.tsx";
 
 export function ModelPicker({
   t,
-  locale = "en",
   provider,
   candidates,
   deployments,
@@ -25,6 +24,7 @@ export function ModelPicker({
   group,
   weight,
   reasoningEffort = null,
+  effortOptions = REASONING_EFFORTS,
   defaultModel = null,
   defaultSource = null,
   selected,
@@ -43,7 +43,6 @@ export function ModelPicker({
   addWarning,
 }: {
   t: Dict;
-  locale?: Locale;
   /** The provider lists no models: manual entry is open and explained. */
   manualOnly?: boolean;
   /** v1.15: a user's models form one pool, so its picker sets no routing group. */
@@ -65,6 +64,7 @@ export function ModelPicker({
   group: string;
   weight: number;
   reasoningEffort?: ReasoningEffort | null;
+  effortOptions?: readonly ReasoningEffort[];
   defaultModel?: string | null;
   defaultSource?: DefaultSource | null;
   selected: Set<string>;
@@ -76,7 +76,6 @@ export function ModelPicker({
   onSelected: (value: Set<string>) => void;
   onDropped: (value: Set<string>) => void;
 }) {
-  const effortText = reasoningEffortText(locale);
   const [query, setQuery] = useState("");
   const [manual, setManual] = useState("");
   const [added, setAdded] = useState<ModelCandidate[]>([]);
@@ -187,7 +186,7 @@ export function ModelPicker({
                 {candidate.supports_vision && <span class="mini-pill">{t.visionTag}</span>}
                 {!done && defaultModel === candidate.model && (
                   <span class="mini-pill">
-                    {defaultSource === "local_config" ? effortText.localDefaultBadge : effortText.runtimeDefaultBadge}
+                    {defaultSource === "local_config" ? t.localDefaultBadge : t.runtimeDefaultBadge}
                   </span>
                 )}
                 {done && <span class={removed ? "mini-pill is-removed" : "mini-pill"}>{removed ? t.willRemove : t.alreadyConfigured}</span>}
@@ -235,14 +234,15 @@ export function ModelPicker({
           </div>
           {onReasoningEffort ? (
             <div class="field">
-              <span class="field-label">{effortText.label}</span>
+              <span class="field-label">{t.reasoningEffort}</span>
               <ChoiceMenu<ReasoningEffort | null>
-                name={effortText.label}
+                name={t.reasoningEffort}
                 value={reasoningEffort}
-                choices={[null, ...REASONING_EFFORTS]}
-                label={(choice) => choice ?? effortText.defaultOption}
+                choices={[null, ...effortOptions]}
+                label={(choice) => (choice === null ? t.reasoningEffortDefault : t.reasoningEffortLevel(choice))}
                 onPick={onReasoningEffort}
               />
+              {defaultSource === "local_config" && <p class="field-hint">{t.localDefaultSnapshotHint}</p>}
             </div>
           ) : (
             <span class="field-grid-gap" aria-hidden="true" />

@@ -834,11 +834,10 @@ main:focus {
 
 /* ------------------------------------------------------------ notes */
 
-/* Transient notices: minimal strips at the bottom (tone B: the surface with
-   hairlines). Square, no bar, no shadow, no close button; a mono mark, one
-   line, at most one text action. */
-/* Toasts: cards stacked at the bottom right (phones: centred above the tab bar),
-   newest at the bottom, fixed so they never move the page. */
+/* Transient notices: toast cards stacked at the bottom right (phones: centred
+   above the tab bar), newest at the bottom, fixed so they never move the page.
+   Each carries a status mark, message copy, optional foldable details, at most
+   one action button, and a close button (omitted while busy). */
 .toasts {
   position: fixed;
   right: 24px;
@@ -8002,6 +8001,27 @@ input[type="password"],
   .toast:not(.has-detail):not(.has-inline-action) .toast-close,
   .toast.is-line .toast-close {
     margin: -6px -6px -6px 0;
+  }
+  /* expand mobile toast controls to a 44 px touch target without changing desktop sizing */
+  .toast .note-action,
+  .toast .toast-close,
+  .toast .toast-detail-toggle {
+    position: relative;
+  }
+  .toast .note-action::before {
+    content: "";
+    position: absolute;
+    inset: -8px -4px;
+  }
+  .toast .toast-close::before {
+    content: "";
+    position: absolute;
+    inset: -10px;
+  }
+  .toast .toast-detail-toggle::before {
+    content: "";
+    position: absolute;
+    inset: -10px -4px;
   }
   .phone-top .phone-links .upd-icon {
     color: var(--text-1);

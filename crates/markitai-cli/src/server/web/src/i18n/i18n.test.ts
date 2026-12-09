@@ -519,7 +519,7 @@ test("sidebar Config item uses concise labels distinct from the Settings heading
   assert.equal(zh.navConfig, "配置");
   assert.equal(zh.navConfigUser, "配置");
   assert.equal(ja.navConfig, "設定ファイル");
-  assert.equal(ja.navConfigUser, "コンフィグ");
+  assert.equal(ja.navConfigUser, "設定ファイル");
   for (const dict of [en, zh, ja]) {
     assert.notEqual(dict.navConfig, dict.settingsTitle);
     assert.notEqual(dict.navConfigUser, dict.settingsTitle);

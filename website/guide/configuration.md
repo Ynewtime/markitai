@@ -232,7 +232,7 @@ Switches are on with `1`, `true`, `yes` or `on`.
 | `MARKITAI_OCR_BACKEND` | `paddle` (default) or, on macOS, `vision` |
 | `MARKITAI_BROWSER_EXECUTABLE`, `PLAYWRIGHT_BROWSERS_PATH` | The Chrome/Chromium to use; extra browser folders to search |
 | `MARKITAI_SERVE_TOKEN` | Fixed `markitai serve` access token (process environment only) |
-| `COPILOT_CLI_PATH`, `CLAUDE_CLI_PATH`, `CODEX_CLI_PATH` | Where the subscription CLIs are ([Subscriptions](/guide/subscriptions)) |
+| `COPILOT_CLI_PATH`, `CLAUDE_CLI_PATH`, `CODEX_CLI_PATH`, `CURSOR_AGENT_CLI_PATH`, `AGY_CLI_PATH` | Where the subscription CLIs are ([Subscriptions](/guide/subscriptions)) |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | [Proxies](#proxies) |
 
 The [setup script](/guide/getting-started#install) reads its own: `MARKITAI_VERSION`, `MARKITAI_INSTALL_DIR`, `MARKITAI_INSTALL_OPTIONAL`, `MARKITAI_DOWNLOAD_URL`, `MARKITAI_UNINSTALL`.
@@ -259,7 +259,7 @@ markitai speaks each provider's API itself. A model is `prefix/model`:
 | `groq/`, `mistral/`, `xai/`, `together_ai/`, `fireworks_ai/`, `moonshot/`, `perplexity/`, ... | OpenAI-compatible endpoints (about 90 prefixes in all) |
 | `ollama/`, `lm_studio/`, `hosted_vllm/` | A server of your own, no key |
 | `bedrock/`, `vertex_ai/` | AWS and Google Cloud credentials of this machine |
-| `claude-agent/`, `copilot/`, `chatgpt/` | A subscription, through its official CLI |
+| `claude-agent/`, `copilot/`, `chatgpt/`, `cursor-agent/`, `agy/` | A subscription, through its official CLI |
 | `kimi_code/` | A Kimi Code membership key (`KIMI_API_KEY`), at Kimi's Messages API |
 
 The full list with key and address variables is in [`docs/llm.md`](https://github.com/Ynewtime/markitai/blob/main/docs/llm.md#providers-and-request-parameters); the web workspace's **Add models** offers every one. Another prefix fails with the route to use instead: `openai/<model>` with an `api_base`.
@@ -271,8 +271,10 @@ The full list with key and address variables is in [`docs/llm.md`](https://githu
 | Claude Code | `claude-agent/` | Claude Code 2.1.284+ | `markitai auth claude login` |
 | GitHub Copilot | `copilot/` | Copilot CLI 1.0.90-2+ | `markitai auth copilot login` |
 | ChatGPT | `chatgpt/` | Codex CLI 0.159.0+ | `markitai auth chatgpt login` |
+| Cursor CLI | `cursor-agent/` | Cursor CLI 2026.12.04+ | `agent login` |
+| Antigravity CLI | `agy/` | Antigravity CLI 1.5.25+ | `agy` |
 
-Install commands: [Claude and Copilot](/guide/subscriptions), [ChatGPT](/guide/subscription-chatgpt). Gemini has no subscription: use `gemini/` with a key or `openrouter/google/...`.
+Install commands: [Subscriptions](/guide/subscriptions), [ChatGPT](/guide/subscription-chatgpt). Gemini has no subscription: use `gemini/` with a key or `openrouter/google/...`.
 
 ### Model Naming
 
@@ -286,7 +288,9 @@ Install commands: [Claude and Copilot](/guide/subscriptions), [ChatGPT](/guide/s
 |---|---|
 | Claude Code | `claude-agent/haiku` |
 | GitHub Copilot | `copilot/auto` |
-| ChatGPT | the lightest model Codex lists (`chatgpt/gpt-6-luna` today) |
+| ChatGPT | local Codex config, else the lightest model Codex lists (`chatgpt/gpt-6-luna` today) |
+| Cursor CLI | local `cli-config.json`, else the first model `agent models` lists |
+| Antigravity CLI | local `settings.json`, else the first model `agy models` lists |
 | Anthropic | `anthropic/claude-haiku-5-5` |
 | OpenAI | `openai/gpt-6-luna` |
 | Gemini | `gemini/gemini-flash-lite-latest` |
@@ -352,14 +356,14 @@ Image analysis (`--alt`, `--desc`) needs a vision model; a model counts as one u
 
 - Without `api_key`, an entry sends the provider's key variable (`OPENAI_API_KEY` for `openai/`) to its `api_base`: give a foreign endpoint its own key.
 - `markitai serve` saves keyless connections as `"api_key": "markitai-no-key"` (no credential), so the server's key never reaches an address a settings caller chose. Delete it here to use the environment's key.
-- Subscriptions take no `api_key`, `api_base`, `max_tokens` or `reasoning_effort`.
+- Subscriptions take no `api_key`, `api_base`, or `max_tokens`. `reasoning_effort` is validated against each CLI's supported levels and forwarded when configured. Prefilling a model or effort from local CLI config in the workbench saves that snapshot into Markitai config; later edits to the CLI config do not update it automatically.
 
 ### Model Settings
 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `litellm_params.max_tokens` | `null` | Max output tokens per request (else `model_info.max_tokens`, else the provider's limit) |
-| `litellm_params.reasoning_effort` | `null` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Unset: thinking off for DeepSeek, OpenAI models that accept `none` and Claude Haiku 5.5; the model's default elsewhere |
+| `litellm_params.reasoning_effort` | `null` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (Anthropic/Claude deployments accept only `none`; subscription CLIs validate against each CLI's supported levels). Unset: thinking off for DeepSeek, OpenAI models that accept `none` and Claude Haiku 5.5; the model's default elsewhere |
 | `litellm_params.weight` | `1` | `10` ten times as likely, `0` disabled |
 | `model_info.max_input_tokens` | `null` | Context window; long documents are split to fit it |
 | `model_info.supports_vision` | — | `false` keeps the model out of image analysis |

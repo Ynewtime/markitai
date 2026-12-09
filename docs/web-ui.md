@@ -9,7 +9,7 @@
 | `/` (**Convert**) | File/folder/URL staging & submission | Stages files/folders/`.urls` until **Convert**; **Options** dialog edits presets/options with live equivalent CLI command and **Save as default** (`/api/convert-defaults`); shows latest 3 submissions |
 | `/jobs` (**Conversions**) | Live & 7-day history list | Filter by name / All / Failed / Notices; multi-select batch delete; **Stop remaining**, **Retry failed**, **Download all .zip**; item dialog/fullscreen with **Preview** (Rendered/Source/PDF/Files), **Compare** (side-by-side PDF/HTML/Office/web with hover sync), **Details**, and notices |
 | `/settings/appearance` | Language & theme | English, Chinese, Japanese; Light/Dark/System |
-| `/settings/models` | LLM connections & models | Starts empty when unconfigured (no background detection/display of local `codex`/`claude`/`copilot` session models); per-provider detection runs on demand only after clicking **Add models** and selecting a provider. Admin: saved deployments + `Shared by the admin` toggle (`share`); User token: own models + per-user weights/tests on admin-shared models |
+| `/settings/models` | LLM connections & models | Starts empty when unconfigured (no background detection/display of local `codex`/`claude`/`copilot`/`cursor-agent`/`agy` session models); per-provider detection runs on demand only after clicking **Add models** and selecting a provider. Admin: saved deployments + `Shared by the admin` toggle (`share`); User token: own models + per-user weights/tests on admin-shared models |
 | `/settings/access` | Admin token & user tokens | Admin only (hidden under `--supervised` or user token): regenerate admin token, create/revoke user tokens with sign-in link & QR |
 | `/settings/config` | **Edit config** | Masked raw JSON editor with revision conflict check (`GET`/`PUT /api/settings/config` for admin; `/api/me/config` for user token) |
 
@@ -48,9 +48,11 @@ The workbench depends exclusively on `openapi.json` and feature-gates optional c
 | `Capabilities.update` + `/api/update` | v1.24 / v1.28 | Update banner, `checked_at`/`retry_at`/`checking`, `POST /api/update/check` |
 | Provider `regions` / `endpoints`, item `notices` | v1.25–v1.27 | Regional auto-discovery, documented endpoint picker, structured notice codes |
 | `Capabilities.supervised` | v1.29 | Hides Access token & update UI; labels PDF export **Export…** |
+| `reasoning_effort` (on `Deployment`, `NewDeployment`, `DeploymentPatch`, `UserDeploymentPatch`), `default_model` / `default_effort` / `default_source` (on `DiscoveryResult`) | v1.30 | Per-provider reasoning effort selector (hidden on Anthropic/Claude deployments) and local-CLI / runtime default prefill on subscription discovery |
 
 - **Docs links:** `docs_url` targets `https://markitai.dev/` (Chinese opens `/zh/`); `docsPage()` resolves `guide/<page>` (or sibling `<page>.md` for legacy `index.md` URLs). Subscription Setup guides always open `markitai.dev` in the page's language.
 - **Desktop drag-and-drop hooks (WebKitGTK `>= 2.52`):** Desktop shells dispatch `markitai:drag` (`enter`/`leave`) on `window` and populate hidden `input[data-drop-input]` with dropped files/folders.
+- **Desktop update-check event:** Desktop shells (e.g. macOS **Check for Updates…**) dispatch cancelable `markitai:check-updates` on `window`. With no `detail`, calling `preventDefault()` claims the check via `/api/update/check`; otherwise the host runs the release check and dispatches cancelable `markitai:check-updates` updates with `{phase: "checking" | "result" | "limited" | "error" | "cancel", ...}` (calling `preventDefault()` acknowledges handling; unhandled events fall back to a native alert).
 - **Cross-backend packaging:** `node scripts/package.mjs OUTDIR` builds a reproducible `.tar.gz` with `index.html`, `/ui/*`, licenses, and a SHA-256 + CSP manifest (refuses dirty sources or stale `dist/`).
 
 ## Building and checking the workbench

@@ -378,6 +378,25 @@ export const en = {
     )[group] ?? group,
   providerCustom: "OpenAI-compatible endpoint",
   providerUnknown: "Unknown provider",
+  providerCursorCli: "Cursor CLI",
+  providerAgyCli: "Antigravity CLI",
+  reasoningEffort: "Reasoning effort",
+  reasoningEffortDefault: "Default",
+  reasoningEffortLevel: (level: string) =>
+    (
+      ({
+        none: "None",
+        minimal: "Minimal",
+        low: "Low",
+        medium: "Medium",
+        high: "High",
+        xhigh: "Extra high",
+        max: "Max",
+      }) as Record<string, string>
+    )[level] ?? level,
+  localDefaultBadge: "Local CLI default",
+  runtimeDefaultBadge: "Recommended default",
+  localDefaultSnapshotHint: "Prefilled from your local CLI config. Saving stores a snapshot in Markitai config; later CLI edits will not sync automatically.",
   customApiBase: "Use a custom API base",
   requiredField: "Required",
   optionalField: "Optional",
