@@ -512,3 +512,16 @@ test("URL-only requests with a file backend do not claim Cloudflare transmission
   assert.equal(en.cloudflareLocalTitle, "Continue with these options?");
   assert.equal(zh.cloudflareContinue, "继续转换");
 });
+
+test("sidebar Config item uses concise labels distinct from the Settings heading", () => {
+  assert.equal(en.navConfig, "Config");
+  assert.equal(en.navConfigUser, "Config");
+  assert.equal(zh.navConfig, "配置");
+  assert.equal(zh.navConfigUser, "配置");
+  assert.equal(ja.navConfig, "設定ファイル");
+  assert.equal(ja.navConfigUser, "コンフィグ");
+  for (const dict of [en, zh, ja]) {
+    assert.notEqual(dict.navConfig, dict.settingsTitle);
+    assert.notEqual(dict.navConfigUser, dict.settingsTitle);
+  }
+});

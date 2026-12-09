@@ -950,7 +950,9 @@ main:focus {
   line-height: 1;
   letter-spacing: 0;
   text-transform: none;
+  text-decoration: none;
   color: var(--text-1);
+  cursor: pointer;
   transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
 }
 .note-action:hover {
@@ -7933,6 +7935,12 @@ input[type="password"],
     font-weight: 500;
     letter-spacing: 0;
     text-transform: none;
+  }
+  .toast:not(.is-line) .toast-close {
+    margin: -6px -6px 0 0;
+  }
+  .toast.is-line .toast-close {
+    margin: -6px -6px -6px 0;
   }
   .phone-top .phone-links .upd-icon {
     color: var(--text-1);

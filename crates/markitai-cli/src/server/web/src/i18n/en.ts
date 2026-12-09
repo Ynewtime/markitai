@@ -942,7 +942,7 @@ export const en = {
   deletedMany: (n: number) => (n === 1 ? "1 conversion deleted" : `${n} conversions deleted`),
   deletedSome: (done: number, failed: number, name: string, why: string) => `${done} deleted · ${failed} not deleted${name ? `: ${name}` : ""}${why ? ` · ${why}` : ""}`,
   originalPageInfo: "About this view",
-  navConfig: "Edit config",
+  navConfig: "Config",
   adminOnlyTitle: "Admin token needed",
   adminOnlyText: "This page belongs to the server's admin. Your token converts, keeps your own conversions and has models of its own.",
   userAccessTitle: "Access",
@@ -1039,7 +1039,7 @@ export const en = {
     reason === "rate_limited"
       ? "The provider is limiting requests or its quota is used up. Try again later; if it keeps failing, tell the admin."
       : "The test ran on the server with the admin's settings, which you cannot see or change. Tell the admin which model failed.",
-  navConfigUser: "Edit config",
+  navConfigUser: "Config",
   userConfigSubtitle: "Your models and weights",
   userConfigNote: "\"models\" and \"providers\" are yours; in \"shared\", change only \"weight\".",
   userConfigMasked: (n: number) => `${n} ${plural(n, "key is", "keys are")} masked (like us…-key): leave them as they are to keep them.`,

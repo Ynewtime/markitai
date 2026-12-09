@@ -232,6 +232,7 @@ typedef struct {
 
     /* macOS Menu Bar labels */
     const char *menu_about_fmt;      /* "About %s" */
+    const char *menu_check_updates;  /* "Check for Updates…" */
     const char *menu_services;
     const char *menu_hide_fmt;       /* "Hide %s" */
     const char *menu_hide_others;
@@ -248,6 +249,13 @@ typedef struct {
     const char *menu_zoom;
     const char *menu_close_window;
     const char *menu_bring_all;
+
+    /* Native fallback update alerts (when webview is not ready) */
+    const char *update_available_fmt; /* "New version %s" */
+    const char *update_latest_fmt;    /* "Already on the latest version %s" */
+    const char *update_offline_fmt;   /* "Can't reach %s" */
+    const char *update_release_notes;
+    const char *update_ok;
 } mw_texts_t;
 
 const mw_texts_t *mw_texts_for(mw_lang_t lang);

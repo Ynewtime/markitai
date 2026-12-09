@@ -911,7 +911,7 @@ export const ja: Dict = {
   deletedMany: (n: number) => `${n} 件の変換を削除しました`,
   deletedSome: (done: number, failed: number, name: string, why: string) => `${done} 件を削除 · ${failed} 件は削除できませんでした${name ? `：${name}` : ""}${why ? ` · ${why}` : ""}`,
   originalPageInfo: "この表示について",
-  navConfig: "設定ファイルの編集",
+  navConfig: "設定ファイル",
   adminOnlyTitle: "管理者トークンが必要です",
   adminOnlyText: "このページはサーバー管理者用です。あなたのトークンでは変換、自分の変換の管理、自分のモデルの追加ができます。",
   userAccessTitle: "アクセス",
@@ -1005,7 +1005,7 @@ export const ja: Dict = {
     reason === "rate_limited"
       ? "プロバイダーがリクエストを制限しているか、クォータを使い切っています。しばらくして再試行し、失敗が続く場合は管理者に伝えてください。"
       : "テストはサーバー上で管理者の設定を使って実行されました。その設定は表示も変更もできません。どのモデルが失敗したかを管理者に伝えてください。",
-  navConfigUser: "設定の編集",
+  navConfigUser: "コンフィグ",
   userConfigSubtitle: "自分のモデルと重み",
   userConfigNote: "\"models\" と \"providers\" はあなたのものです。\"shared\" では \"weight\" だけを変更します。",
   userConfigMasked: (n) => `${n} 件のキーは伏せ字です（例 us…-key）。そのままにすると保持されます。`,

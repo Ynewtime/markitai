@@ -17,7 +17,7 @@ export interface Note {
   text: string;
   title?: string;
   detail?: string;
-  action?: { label: string; run: () => void };
+  action?: { label: string; run?: () => void; href?: string };
   /** Busy notices (an upload, an update) show a spinner and never leave by themselves. */
   busy?: boolean;
   /** One short line: its parts centred on one line. */
@@ -58,7 +58,7 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
       onPointerDown={(event) => {
         start.current = event.clientY;
         // Keep the gesture when the finger or pointer leaves the card downwards.
-        if (!(event.target as Element).closest("button, summary")) event.currentTarget.setPointerCapture?.(event.pointerId);
+        if (!(event.target as Element).closest("button, a, summary")) event.currentTarget.setPointerCapture?.(event.pointerId);
         setHeld((state) => ({ ...state, press: true }));
       }}
       onPointerUp={(event) => {
@@ -92,16 +92,28 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
         )}
         {note.action && !note.line && (
           <div class="toast-actions">
-            <button type="button" class="note-action" onClick={note.action.run}>
-              {note.action.label}
-            </button>
+            {note.action.href ? (
+              <a class="note-action" href={note.action.href} target="_blank" rel="noopener noreferrer" onClick={note.action.run}>
+                {note.action.label}
+              </a>
+            ) : (
+              <button type="button" class="note-action" onClick={note.action.run}>
+                {note.action.label}
+              </button>
+            )}
           </div>
         )}
       </div>
       {note.action && note.line && (
-        <button type="button" class="note-action" onClick={note.action.run}>
-          {note.action.label}
-        </button>
+        note.action.href ? (
+          <a class="note-action" href={note.action.href} target="_blank" rel="noopener noreferrer" onClick={note.action.run}>
+            {note.action.label}
+          </a>
+        ) : (
+          <button type="button" class="note-action" onClick={note.action.run}>
+            {note.action.label}
+          </button>
+        )
       )}
       {!note.busy && (
         <button type="button" class="icon-btn toast-close" aria-label={closeLabel} title={closeLabel} onClick={leave}>

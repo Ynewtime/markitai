@@ -39,7 +39,7 @@ import { prepareRetryBatch, retryBatchAnnouncement, retryOptions, submitRetryBat
 import { ADMIN_SECTIONS, DIALOG_ENTRY, entryOnly, listEntry, listQuery, ONLY_ENTRY, OPEN_MODE, parseListState, parseRoute, routePath, settingsSections, SUMMARY_ENTRY, type PaneMode, type Route } from "./lib/route.ts";
 import { canRetry, waitingJobs, type SessionItem } from "./lib/session.ts";
 import { hasUnsaved } from "./lib/unsaved.ts";
-import { notesFor } from "./lib/update.ts";
+import { checkText, checkView, notesFor } from "./lib/update.ts";
 import { parseUrls } from "./lib/urls.ts";
 
 const DEFAULT_DOCS = "https://markitai.dev";
@@ -66,6 +66,22 @@ const resendable = (error: unknown) =>
   error instanceof NetworkError || error instanceof NoAnswerError || (error instanceof ApiError && (error.status >= 500 || error.status === 408 || error.status === 429));
 
 let noteSequence = 0;
+
+function compareSemver(a: string, b: string): number {
+  const clean = (v: string) => v.trim().replace(/^v(?=\d)/i, "");
+  const [aMain = "", aPre = ""] = clean(a).split("-", 2);
+  const [bMain = "", bPre = ""] = clean(b).split("-", 2);
+  const aParts = aMain.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const bParts = bMain.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (aParts[i] ?? 0) - (bParts[i] ?? 0);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  if (!aPre && bPre) return 1;
+  if (aPre && !bPre) return -1;
+  return aPre < bPre ? -1 : aPre > bPre ? 1 : 0;
+}
 
 type SettingsChunk = typeof import("./chunks/settings.ts");
 type ViewersChunk = typeof import("./chunks/viewers.ts");
@@ -814,9 +830,100 @@ export function App() {
       tone: "success",
       line: true,
       text: dicts[localeRef.current].updDone(version),
-      action: { label: dicts[localeRef.current].updNotes, run: () => void window.open(notesFor(sourceUrl, version), "_blank", "noopener,noreferrer") },
+      action: { label: dicts[localeRef.current].updNotes, href: notesFor(sourceUrl, version) },
     });
   }, []);
+  // Desktop menu bar "Check for Updates…" (or programmatic trigger) dispatches `markitai:check-updates`.
+  // When `/api/update` is enabled, preventDefault() claims the check and runs the workbench flow;
+  // in Desktop `--supervised` mode (no `caps.update`), the host runs the release check and pushes
+  // `{ phase: "checking" | "result" | "limited" | "error", ... }` back on the same event.
+  const menuUpdateCheck = useRef<"idle" | "pending" | "checking">("idle");
+  const updateRef = useRef(update);
+  updateRef.current = update;
+  const capsRef = useRef(caps);
+  capsRef.current = caps;
+  const sourceUrlRef = useRef(sourceUrl);
+  sourceUrlRef.current = sourceUrl;
+  useEffect(() => {
+    const onCheckUpdates = (event: Event) => {
+      const detail = (event as CustomEvent<Record<string, unknown> | null>).detail;
+      const words = dicts[localeRef.current];
+      if (!detail || typeof detail !== "object") {
+        const cur = updateRef.current;
+        if (cur.manual === null) return;
+        event.preventDefault();
+        if (cur.look === "busy") {
+          cur.setOpen(true);
+          return;
+        }
+        if (cur.manual.disabled) {
+          const text = checkText(words, cur.manual.view);
+          if (text) note({ id: "update-check", tone: cur.manual.view.phase === "limited" ? "warning" : "success", busy: cur.manual.view.phase === "checking", line: true, text });
+          return;
+        }
+        menuUpdateCheck.current = "pending";
+        note({ id: "update-check", tone: "success", busy: true, line: true, text: words.updChecking });
+        cur.manual.run();
+        return;
+      }
+      const phase = detail.phase;
+      if (phase === "checking") {
+        note({ id: "update-check", tone: "success", busy: true, line: true, text: words.updChecking });
+      } else if (phase === "result") {
+        const latest = typeof detail.latest === "string" ? detail.latest.trim() : "";
+        const fallbackCurrent = typeof detail.current === "string" ? detail.current.trim() : "";
+        const running = capsRef.current?.build?.version ?? capsRef.current?.version ?? fallbackCurrent;
+        const rawNotes = typeof detail.notesUrl === "string" ? detail.notesUrl : "";
+        const safeNotes = /^https?:\/\//.test(rawNotes) ? rawNotes : latest ? notesFor(sourceUrlRef.current, latest) : sourceUrlRef.current;
+        if (latest && (!running || compareSemver(latest, running) > 0)) {
+          note({
+            id: "update-check",
+            tone: "success",
+            line: true,
+            text: words.updAvailable(latest),
+            action: { label: words.updNotes, href: safeNotes },
+          });
+        } else {
+          note({ id: "update-check", tone: "success", line: true, text: words.updLatest(running || latest) });
+        }
+      } else if (phase === "limited") {
+        const retryAt = typeof detail.retryAt === "string" && detail.retryAt ? detail.retryAt : null;
+        const limited = retryAt ? checkView({ kind: "limited", retryAt }, false, null, Date.now()) : { phase: "rest" as const };
+        const text = checkText(words, limited) ?? words.updErrOffline("github.com");
+        note({ id: "update-check", tone: "warning", line: true, text });
+      } else if (phase === "error") {
+        const host = typeof detail.host === "string" && detail.host.trim() ? detail.host.trim() : "github.com";
+        note({ id: "update-check", tone: "error", line: true, text: words.updErrOffline(host) });
+      }
+    };
+    window.addEventListener("markitai:check-updates", onCheckUpdates);
+    return () => window.removeEventListener("markitai:check-updates", onCheckUpdates);
+  }, [note]);
+  useEffect(() => {
+    if (menuUpdateCheck.current === "idle") return;
+    const view = update.manual?.view;
+    if (view?.phase === "checking") {
+      menuUpdateCheck.current = "checking";
+      return;
+    }
+    const words = dicts[localeRef.current];
+    if (update.open) {
+      menuUpdateCheck.current = "idle";
+      dismiss("update-check");
+    } else if (view?.phase === "current") {
+      menuUpdateCheck.current = "idle";
+      note({ id: "update-check", tone: "success", line: true, text: words.updLatest(view.version) });
+    } else if (view?.phase === "offline") {
+      menuUpdateCheck.current = "idle";
+      note({ id: "update-check", tone: "error", line: true, text: words.updErrOffline(view.host) });
+    } else if (view?.phase === "limited") {
+      menuUpdateCheck.current = "idle";
+      note({ id: "update-check", tone: "warning", line: true, text: words.updRetryAt(view.time, view.tomorrow) });
+    } else if (menuUpdateCheck.current === "checking") {
+      menuUpdateCheck.current = "idle";
+      dismiss("update-check");
+    }
+  }, [update.manual?.view, update.open, note, dismiss]);
   const updateTarget = update.status?.target ?? update.status?.latest ?? "";
   // Another tab (or `markitai update`) is updating, or this card is closed: a busy note while conversions are held.
   const updateNote: Note | null =

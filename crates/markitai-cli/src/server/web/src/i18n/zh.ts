@@ -890,7 +890,7 @@ export const zh: Dict = {
   deletedMany: (n) => `已删除 ${n} 个转换任务`,
   deletedSome: (done, failed, name, why) => `已删除 ${done} 个 · ${failed} 个未删除${name ? `：${name}` : ""}${why ? ` · ${why}` : ""}`,
   originalPageInfo: "关于此视图",
-  navConfig: "编辑配置",
+  navConfig: "配置",
   adminOnlyTitle: "需要管理员令牌",
   adminOnlyText: "此页面仅供服务器管理员使用。你的令牌可以转换、管理你自己的转换任务，并拥有自己的模型。",
   userAccessTitle: "访问",
@@ -984,7 +984,7 @@ export const zh: Dict = {
     reason === "rate_limited"
       ? "服务商正在限制请求或额度已用完。请稍后再试；如果一直失败，请告诉管理员。"
       : "测试在服务器上用管理员的设置运行，你无法查看或修改这些设置。请告诉管理员是哪个模型失败了。",
-  navConfigUser: "编辑配置",
+  navConfigUser: "配置",
   userConfigSubtitle: "你的模型和权重",
   userConfigNote: "\"models\" 和 \"providers\" 属于你；\"shared\" 中只改 \"weight\"。",
   userConfigMasked: (n) => `${n} 个密钥已遮盖（如 us…-key）：保持不变即可保留。`,

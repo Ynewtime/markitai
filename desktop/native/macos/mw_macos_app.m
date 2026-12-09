@@ -108,6 +108,132 @@ static NSString *mwContextLabelForItem(NSMenuItem *item, const mw_texts_t *t, BO
 
 @end
 
+/* ---- No-redirect NSURLSession delegate for GitHub latest release check ---- */
+@interface MWNoRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+
+@implementation MWNoRedirectDelegate
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    (void)session;
+    (void)task;
+    (void)response;
+    (void)request;
+    completionHandler(nil);
+}
+
+@end
+
+static NSString *mwNormalizeVersion(NSString *raw) {
+    if (!raw) return @"";
+    NSString *s = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length >= 2 && ([s hasPrefix:@"v"] || [s hasPrefix:@"V"])) {
+        unichar c = [s characterAtIndex:1];
+        if (c >= '0' && c <= '9') {
+            s = [s substringFromIndex:1];
+        }
+    }
+    return s;
+}
+
+static NSString *mwExtractVersionFromLocation(NSString *location) {
+    if (!location || location.length == 0) return nil;
+    NSURL *u = [NSURL URLWithString:location];
+    NSString *path = u ? u.path : location;
+    if (!path || path.length == 0) return nil;
+    NSArray<NSString *> *parts = [path componentsSeparatedByString:@"/"];
+    for (NSUInteger i = 0; i + 1 < parts.count; i++) {
+        NSString *seg = parts[i];
+        if ([seg isEqualToString:@"tag"] || [seg isEqualToString:@"download"]) {
+            NSString *cand = mwNormalizeVersion(parts[i + 1]);
+            if (cand.length > 0 && [cand rangeOfString:@"."].location != NSNotFound) {
+                unichar c = [cand characterAtIndex:0];
+                if (c >= '0' && c <= '9') {
+                    return cand;
+                }
+            }
+        }
+    }
+    return nil;
+}
+
+static int mwCompareSemver(NSString *lhsRaw, NSString *rhsRaw) {
+    NSString *lhs = mwNormalizeVersion(lhsRaw);
+    NSString *rhs = mwNormalizeVersion(rhsRaw);
+    NSArray<NSString *> *lp = [lhs componentsSeparatedByString:@"-"];
+    NSArray<NSString *> *rp = [rhs componentsSeparatedByString:@"-"];
+    NSArray<NSString *> *ln = [lp[0] componentsSeparatedByString:@"."];
+    NSArray<NSString *> *rn = [rp[0] componentsSeparatedByString:@"."];
+    NSUInteger count = MAX(ln.count, rn.count);
+    for (NSUInteger i = 0; i < count; i++) {
+        long long a = i < ln.count ? [ln[i] longLongValue] : 0;
+        long long b = i < rn.count ? [rn[i] longLongValue] : 0;
+        if (a != b) return a < b ? -1 : 1;
+    }
+    BOOL lPre = lp.count > 1 && lp[1].length > 0;
+    BOOL rPre = rp.count > 1 && rp[1].length > 0;
+    if (!lPre && rPre) return 1;
+    if (lPre && !rPre) return -1;
+    if (lPre && rPre) {
+        NSComparisonResult cmp = [lp[1] compare:rp[1]];
+        return cmp == NSOrderedAscending ? -1 : (cmp == NSOrderedDescending ? 1 : 0);
+    }
+    return 0;
+}
+
+static NSString *mwReleaseBaseURL(void) {
+    const char *env = getenv("MARKITAI_DOWNLOAD_URL");
+    if (env && env[0]) {
+        NSString *raw = [[NSString stringWithUTF8String:env]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        while ([raw hasSuffix:@"/"]) {
+            raw = [raw substringToIndex:raw.length - 1];
+        }
+        NSURL *u = [NSURL URLWithString:raw];
+        NSString *scheme = u.scheme.lowercaseString;
+        NSString *host = u.host.lowercaseString;
+        BOOL okHttps = [scheme isEqualToString:@"https"] && host.length > 0;
+        BOOL okLoopback = [scheme isEqualToString:@"http"] &&
+            ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] || [host isEqualToString:@"::1"]);
+        if (okHttps || okLoopback) {
+            return raw;
+        }
+    }
+    return @"https://github.com/Ynewtime/markitai/releases";
+}
+
+static NSString *mwISO8601RetryAt(NSHTTPURLResponse *http) {
+    NSDate *target = nil;
+    NSString *retryAfter = [http valueForHTTPHeaderField:@"Retry-After"];
+    if (retryAfter.length > 0) {
+        double secs = [retryAfter doubleValue];
+        if (secs > 0) {
+            if (secs > 86400.0) secs = 86400.0;
+            target = [NSDate dateWithTimeIntervalSinceNow:secs];
+        }
+    }
+    if (!target) {
+        NSString *reset = [http valueForHTTPHeaderField:@"X-RateLimit-Reset"];
+        if (reset.length > 0) {
+            double epoch = [reset doubleValue];
+            double delta = epoch - [[NSDate date] timeIntervalSince1970];
+            if (delta > 0) {
+                if (delta > 86400.0) delta = 86400.0;
+                target = [NSDate dateWithTimeIntervalSinceNow:delta];
+            }
+        }
+    }
+    if (!target) {
+        target = [NSDate dateWithTimeIntervalSinceNow:3600.0];
+    }
+    NSISO8601DateFormatter *fmt = [[NSISO8601DateFormatter alloc] init];
+    return [fmt stringFromDate:target];
+}
+
 /* ---- Sight & Print context ---- */
 typedef struct {
     int paint;
@@ -149,6 +275,7 @@ typedef struct {
     BOOL _graceScheduled;
     mw_phase_t _gracePhase;
     BOOL _hasGracePhase;
+    BOOL _checkingUpdates;
 
     dispatch_source_t _sigTerm;
     dispatch_source_t _sigInt;
@@ -303,6 +430,10 @@ static void persist_apple_language(const char *locale_tag) {
     [appMenu addItemWithTitle:[NSString stringWithUTF8String:buf]
                        action:@selector(orderFrontStandardAboutPanel:)
                 keyEquivalent:@""];
+    NSMenuItem *checkUpdates = [appMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_check_updates]
+                                                  action:@selector(menuCheckForUpdates:)
+                                           keyEquivalent:@""];
+    checkUpdates.target = self;
     [appMenu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *servicesItem = [appMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_services]
@@ -401,6 +532,164 @@ static void persist_apple_language(const char *locale_tag) {
 - (void)menuZoomOut:(id)sender {
     (void)sender;
     if (self.webView) self.webView.pageZoom = mw_next_zoom(self.webView.pageZoom, false);
+}
+
+- (void)dispatchCheckUpdatesDetail:(NSDictionary *)detail {
+    if (!self.webView || !detail) return;
+    NSError *err = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:detail options:0 error:&err];
+    if (!json || err) return;
+    NSString *jsonStr = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    if (!jsonStr) return;
+    NSString *script = [NSString stringWithFormat:
+        @"window.dispatchEvent(new CustomEvent('markitai:check-updates', { detail: %@ }))",
+        jsonStr];
+    [self.webView evaluateJavaScript:script completionHandler:nil];
+}
+
+- (void)showFallbackUpdateAlertTitle:(NSString *)title notesURL:(NSString *)notesURL {
+#ifdef MARKITAI_E2E
+    if (_cfg.is_e2e) return;
+#endif
+    const mw_texts_t *t = [self currentTexts];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = title ?: @"";
+    if (notesURL.length > 0) {
+        [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_release_notes]];
+        [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_ok]];
+    } else {
+        [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_ok]];
+    }
+    __weak typeof(self) weakSelf = self;
+    void (^done)(NSModalResponse) = ^(NSModalResponse resp) {
+        MWAppController *s = weakSelf;
+        if (s && notesURL.length > 0 && resp == NSAlertFirstButtonReturn) {
+            [s openExternalURL:notesURL];
+        }
+    };
+    if (self.window) {
+        [alert beginSheetModalForWindow:self.window completionHandler:done];
+    } else {
+        done([alert runModal]);
+    }
+}
+
+- (void)checkDesktopUpdates {
+    if (_checkingUpdates) return;
+    _checkingUpdates = YES;
+
+    mw_phase_t phase = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+    if (self.webView && phase.kind == MW_PHASE_READY) {
+        [self dispatchCheckUpdatesDetail:@{ @"phase": @"checking" }];
+    }
+
+    NSString *base = mwReleaseBaseURL();
+    NSURL *reqURL = [NSURL URLWithString:[base stringByAppendingString:@"/latest"]];
+    NSString *host = reqURL.host ?: @"github.com";
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:reqURL
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:10.0];
+    req.HTTPMethod = @"HEAD";
+    [req setValue:@"markitai" forHTTPHeaderField:@"User-Agent"];
+
+    NSURLSessionConfiguration *scfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    scfg.timeoutIntervalForRequest = 10.0;
+    scfg.timeoutIntervalForResource = 12.0;
+    MWNoRedirectDelegate *del = [[MWNoRedirectDelegate alloc] init];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:scfg delegate:del delegateQueue:nil];
+
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        (void)data;
+        [session finishTasksAndInvalidate];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MWAppController *s = weakSelf;
+            if (!s) return;
+            s->_checkingUpdates = NO;
+
+            mw_phase_t cur = s->_sidecar ? mw_sidecar_phase(s->_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+            BOOL webReady = (s.webView != nil && cur.kind == MW_PHASE_READY);
+            id rawVer = [NSBundle.mainBundle.infoDictionary objectForKey:@"CFBundleShortVersionString"];
+            NSString *currentVer = [rawVer isKindOfClass:[NSString class]] ? mwNormalizeVersion((NSString *)rawVer) : @"";
+
+            NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+            if (!error && http && (http.statusCode == 429 || http.statusCode == 403)) {
+                NSString *retryAt = mwISO8601RetryAt(http);
+                if (webReady) {
+                    [s dispatchCheckUpdatesDetail:@{ @"phase": @"limited", @"retryAt": retryAt ?: @"" }];
+                } else {
+                    const mw_texts_t *t = [s currentTexts];
+                    char msg[256];
+                    snprintf(msg, sizeof(msg), t->update_offline_fmt, host.UTF8String);
+                    [s showFallbackUpdateAlertTitle:[NSString stringWithUTF8String:msg] notesURL:nil];
+                }
+                return;
+            }
+
+            if (!error && http && http.statusCode >= 300 && http.statusCode < 400) {
+                NSString *loc = [http valueForHTTPHeaderField:@"Location"];
+                NSString *latest = mwExtractVersionFromLocation(loc);
+                if (latest.length > 0) {
+                    NSString *notesURL = ([loc hasPrefix:@"https://"] || [loc hasPrefix:@"http://"])
+                        ? loc
+                        : [base stringByAppendingFormat:@"/tag/v%@", latest];
+                    if (webReady) {
+                        [s dispatchCheckUpdatesDetail:@{
+                            @"phase": @"result",
+                            @"latest": latest,
+                            @"notesUrl": notesURL,
+                            @"current": currentVer ?: @""
+                        }];
+                    } else {
+                        const mw_texts_t *t = [s currentTexts];
+                        char msg[256];
+                        if (currentVer.length > 0 && mwCompareSemver(latest, currentVer) <= 0) {
+                            snprintf(msg, sizeof(msg), t->update_latest_fmt, currentVer.UTF8String);
+                            [s showFallbackUpdateAlertTitle:[NSString stringWithUTF8String:msg] notesURL:nil];
+                        } else {
+                            snprintf(msg, sizeof(msg), t->update_available_fmt, latest.UTF8String);
+                            [s showFallbackUpdateAlertTitle:[NSString stringWithUTF8String:msg] notesURL:notesURL];
+                        }
+                    }
+                    return;
+                }
+            }
+
+            if (webReady) {
+                [s dispatchCheckUpdatesDetail:@{ @"phase": @"error", @"host": host }];
+            } else {
+                const mw_texts_t *t = [s currentTexts];
+                char msg[256];
+                snprintf(msg, sizeof(msg), t->update_offline_fmt, host.UTF8String);
+                [s showFallbackUpdateAlertTitle:[NSString stringWithUTF8String:msg] notesURL:nil];
+            }
+        });
+    }];
+    [task resume];
+}
+
+- (void)menuCheckForUpdates:(id)sender {
+    (void)sender;
+    [self focusWindow];
+    mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+    if (self.webView && p.kind == MW_PHASE_READY) {
+        __weak typeof(self) weakSelf = self;
+        NSString *script =
+            @"(() => { const ev = new CustomEvent('markitai:check-updates', { cancelable: true }); "
+            @"window.dispatchEvent(ev); return ev.defaultPrevented; })()";
+        [self.webView evaluateJavaScript:script completionHandler:^(id result, NSError *err) {
+            MWAppController *s = weakSelf;
+            if (!s) return;
+            if (!err && [result isKindOfClass:[NSNumber class]] && [(NSNumber *)result boolValue]) {
+                return;
+            }
+            [s checkDesktopUpdates];
+        }];
+        return;
+    }
+    [self checkDesktopUpdates];
 }
 
 - (void)setupSignals {
