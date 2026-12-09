@@ -176,7 +176,9 @@ const PROCESS_PREREQUISITES: &[&str] = &[
 
 /// Proxy variables forwarded to official runtimes so they can reach their
 /// endpoints behind a local or corporate proxy. Never includes provider API
-/// keys or base URLs.
+/// keys or base URLs. Node-based runtimes (`claude`, `copilot`, `cursor-agent`)
+/// receive only `http(s)` proxy URLs (plus `NO_PROXY`/`no_proxy`) because
+/// Node's HTTP stack does not support `socks*://` proxy endpoints.
 const PROXY_PREREQUISITES: &[&str] = &[
     "HTTPS_PROXY",
     "HTTP_PROXY",
@@ -187,6 +189,35 @@ const PROXY_PREREQUISITES: &[&str] = &[
     "all_proxy",
     "no_proxy",
 ];
+
+fn is_proxy_url_var(name: &str) -> bool {
+    matches!(
+        name,
+        "HTTPS_PROXY" | "HTTP_PROXY" | "ALL_PROXY" | "https_proxy" | "http_proxy" | "all_proxy"
+    )
+}
+
+fn is_node_runtime(names: &[&str]) -> bool {
+    names.iter().any(|&name| {
+        matches!(
+            name,
+            "CLAUDE_CONFIG_DIR" | "COPILOT_HOME" | "CURSOR_CONFIG_DIR"
+        )
+    })
+}
+
+fn is_http_proxy_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed.split_once("://") {
+        Some((scheme, _)) => {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        }
+        None => true,
+    }
+}
 
 /// What Windows command shims and Node.js runtimes also read: the command
 /// processor, the extensions it searches, and the standard system folders.
@@ -217,6 +248,7 @@ pub(crate) fn retain(env: &HashMap<String, String>, names: &[&str]) -> HashMap<S
     } else {
         &[]
     };
+    let node_runtime = is_node_runtime(names);
     let mut environment = HashMap::new();
     for &name in PROCESS_PREREQUISITES
         .iter()
@@ -228,6 +260,9 @@ pub(crate) fn retain(env: &HashMap<String, String>, names: &[&str]) -> HashMap<S
             .map(str::to_owned)
             .or_else(|| std::env::var(name).ok())
         {
+            if node_runtime && is_proxy_url_var(name) && !is_http_proxy_value(&value) {
+                continue;
+            }
             environment.insert(name.into(), value);
         }
     }
@@ -743,19 +778,15 @@ const MAX_LOCAL_CONFIG_BYTES: u64 = 256 * 1024;
 /// must extract only read-only `model` and `effort` fields and never inspect
 /// credentials, hooks, MCP servers or tool permissions.
 pub(crate) fn read_small_file(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = crate::platform::open_read(path, true).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_LOCAL_CONFIG_BYTES {
         return None;
     }
-    let mut bytes = Vec::with_capacity(meta.len().min(MAX_LOCAL_CONFIG_BYTES) as usize);
-    file.take(MAX_LOCAL_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_LOCAL_CONFIG_BYTES {
-        return None;
-    }
+    let bytes = crate::platform::read_limited(file, MAX_LOCAL_CONFIG_BYTES).ok()??;
     String::from_utf8(bytes).ok()
 }
 
@@ -778,3 +809,113 @@ pub mod chatgpt;
 pub mod cursor_agent;
 
 pub mod agy;
+
+#[cfg(test)]
+mod tests_proxy_and_file {
+    use super::*;
+
+    #[test]
+    fn retain_filters_socks_proxies_for_node_runtimes_only() {
+        let env = HashMap::from([
+            ("HTTPS_PROXY".into(), "socks5h://127.0.0.1:1080".into()),
+            ("HTTP_PROXY".into(), "http://127.0.0.1:7890".into()),
+            ("ALL_PROXY".into(), "socks5://127.0.0.1:1081".into()),
+            ("NO_PROXY".into(), "localhost,127.0.0.1".into()),
+            ("https_proxy".into(), "https://proxy.corp:8443".into()),
+            ("http_proxy".into(), "socks://127.0.0.1:1082".into()),
+            ("all_proxy".into(), "socks4://127.0.0.1:1083".into()),
+            ("no_proxy".into(), ".internal.test".into()),
+        ]);
+
+        for node_names in [
+            &["CLAUDE_CONFIG_DIR"][..],
+            &["COPILOT_HOME", "COPILOT_CACHE_HOME"][..],
+            &["CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR", "XDG_CONFIG_HOME"][..],
+        ] {
+            let kept = retain(&env, node_names);
+            assert!(
+                !kept.contains_key("HTTPS_PROXY"),
+                "node runtime must drop socks5h HTTPS_PROXY: {node_names:?}"
+            );
+            assert!(
+                !kept.contains_key("ALL_PROXY"),
+                "node runtime must drop socks5 ALL_PROXY: {node_names:?}"
+            );
+            assert!(
+                !kept.contains_key("http_proxy"),
+                "node runtime must drop socks http_proxy: {node_names:?}"
+            );
+            assert!(
+                !kept.contains_key("all_proxy"),
+                "node runtime must drop socks4 all_proxy: {node_names:?}"
+            );
+            assert_eq!(
+                kept.get("HTTP_PROXY").map(String::as_str),
+                Some("http://127.0.0.1:7890")
+            );
+            assert_eq!(
+                kept.get("https_proxy").map(String::as_str),
+                Some("https://proxy.corp:8443")
+            );
+            assert_eq!(
+                kept.get("NO_PROXY").map(String::as_str),
+                Some("localhost,127.0.0.1")
+            );
+            assert_eq!(
+                kept.get("no_proxy").map(String::as_str),
+                Some(".internal.test")
+            );
+        }
+
+        for native_names in [&["CODEX_HOME"][..], &["XDG_CONFIG_HOME"][..]] {
+            let kept = retain(&env, native_names);
+            assert_eq!(
+                kept.get("HTTPS_PROXY").map(String::as_str),
+                Some("socks5h://127.0.0.1:1080")
+            );
+            assert_eq!(
+                kept.get("ALL_PROXY").map(String::as_str),
+                Some("socks5://127.0.0.1:1081")
+            );
+            assert_eq!(
+                kept.get("HTTP_PROXY").map(String::as_str),
+                Some("http://127.0.0.1:7890")
+            );
+            assert_eq!(
+                kept.get("NO_PROXY").map(String::as_str),
+                Some("localhost,127.0.0.1")
+            );
+        }
+    }
+
+    #[test]
+    fn read_small_file_reads_regular_files_and_skips_directories_oversized_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_file = dir.path().join("settings.json");
+        std::fs::write(&ok_file, "{\"model\":\"x\"}").unwrap();
+        assert_eq!(
+            read_small_file(&ok_file).as_deref(),
+            Some("{\"model\":\"x\"}")
+        );
+
+        assert!(read_small_file(dir.path()).is_none());
+
+        let big_file = dir.path().join("big.json");
+        std::fs::write(&big_file, vec![b'a'; (MAX_LOCAL_CONFIG_BYTES as usize) + 1]).unwrap();
+        assert!(read_small_file(&big_file).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = dir.path().join("config.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(read_small_file(&fifo).is_none());
+
+            let link = dir.path().join("fifo-link");
+            std::os::unix::fs::symlink(&fifo, &link).unwrap();
+            assert!(read_small_file(&link).is_none());
+        }
+    }
+}

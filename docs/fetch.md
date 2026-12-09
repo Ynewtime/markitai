@@ -1,6 +1,6 @@
 # URL fetching, browser rendering and fetch cache
 
-Markitai fetches HTTP(S) URLs locally first (static HTTP → local Chrome/Chromium) and calls third-party extraction services only when explicitly selected or explicitly consented.
+Markitai fetches HTTP(S) URLs locally first (static HTTP → local Chrome/Chromium). For general URLs, third-party extraction services (`defuddle`, `jina`, `cloudflare`) run only when explicitly selected or explicitly consented; for public, non-credentialed X/Twitter status URLs gated behind X's unauthenticated login/age tombstone (`BlurredMediaTombstone`), `auto` may fall back to the public X mirror (`api.vxtwitter.com`) unless external fallbacks are disabled.
 
 ## Strategy order and remote fallback
 
@@ -9,19 +9,19 @@ Default strategy order (`fetch.strategy: "auto"`): **`static` → `playwright` (
 - **Explicit `fallback_patterns`:** Only a user-written `fetch.fallback_patterns` list puts matching hosts browser-first in CLI `auto` (the built-in default list is inactive; `serve`, `mcp`, and bindings ignore it).
 - **Learned browser routing:** Domains repeatedly requiring JS rendering are recorded in `learned_spa_domains.db` so `auto` routes them straight to the local browser (`markitai cache spa-domains` to inspect/clear).
 - **Local-only protection:** Loopback, private/link-local IPs, credential-bearing URLs, and hosts matching `fetch.policy.local_only_patterns` (plus `NO_PROXY` when `inherit_no_proxy: true`) are **never** sent to remote extraction services. User-token `serve` jobs never use remote services or fetch private network addresses.
-- **X posts:** `x.com`/`twitter.com` status URLs use a fast native static reader (`<user>-status-<id>.md`). When X gates a public, non-credentialed status URL behind an unauthenticated login/age tombstone (`BlurredMediaTombstone`), `auto` (and explicit remote strategies that receive X's login refusal) falls back to the public X mirror (`api.vxtwitter.com`) with a non-fatal notice, unless external fallbacks are disabled (`fetch.remote_consent: never`, `--no-remote-fetch`, `MARKITAI_NO_REMOTE_FETCH`, `local_only_patterns`/`NO_PROXY`, configured `fetch.playwright.cookies`, or user-token `serve` jobs). When disabled or unavailable, Markitai returns a login refusal pointing to `x.com` cookies (`fetch.playwright.cookies` with `-s playwright`) or `-s defuddle` / `fetch.remote_consent`.
+- **X posts:** `x.com`/`twitter.com` status URLs use a fast native static reader (`<user>-status-<id>.md`). When X gates a public, non-credentialed status URL behind an unauthenticated login/age tombstone (`BlurredMediaTombstone`), `auto` falls back to the public X mirror (`api.vxtwitter.com`) with a non-fatal notice unless disabled (`fetch.remote_consent: never`, `--no-remote-fetch`, `MARKITAI_NO_REMOTE_FETCH`, local-only fallback, `local_only_patterns`/`NO_PROXY`, configured `fetch.playwright.cookies`, or user-token `serve` jobs). Explicit remote strategies (`-s defuddle|jina|cloudflare`) never silently send the URL to `api.vxtwitter.com`. When disabled or unavailable, Markitai returns a login refusal pointing to `x.com` cookies (`fetch.playwright.cookies` with `-s playwright`) or `-s defuddle` / `fetch.remote_consent`.
 - **Downloaded PDFs:** Static, `auto`, and authenticated browser PDF responses stream directly into the native [PDF pipeline](pdf.md#downloaded-pdfs) without being cached as HTML.
 
 ### Consent
 
 | `fetch.remote_consent` | `auto` fallback | Explicit `-s defuddle\|jina\|cloudflare` | `fetch.strategy` set to remote |
 |---|---|---|---|
-| Built-in default (`always`, unwritten) | **Never** (stays local) | Runs | Runs |
+| Built-in default (`always`, unwritten) | **Never** for general URLs (stays local; public X status login tombstones may use `api.vxtwitter.com` unless opted out) | Runs | Runs |
 | Explicitly written `always` | Runs (one-time disclosure per `MARKITAI_HOME`) | Runs | Runs |
 | `ask` | Prompts once/run on TTY (skipped if non-TTY or `-q`) | Runs | Prompts on TTY; refused if non-TTY |
 | `never`, or `--no-remote-fetch` / `MARKITAI_NO_REMOTE_FETCH=1` | Never | Refused (`--no-remote-fetch` falls back locally on CLI if allowed) | Refused |
 
-In `mcp` and language bindings, `auto` never falls back to remote services.
+In `mcp` and language bindings, `auto` never falls back to general remote extraction services (`defuddle`, `jina`, `cloudflare`); public, non-credentialed X status login tombstones follow the same `api.vxtwitter.com` fallback and opt-out rules above.
 
 ### Remote readings that are refusals
 
@@ -86,4 +86,4 @@ Controls: `cache.enabled` (`true`), `cache.no_cache` (`false`), `cache.no_cache_
 
 ## Proxies
 
-Reads `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (upper or lowercase) with `http://`, `https://`, `socks5://`, or `socks5h://` endpoints across static fetches, model API/discovery requests, runtime downloads, and local browser launches (`socks5h://` maps to Chromium's `socks5://`, which resolves DNS remotely through the proxy), and forwards those proxy variables to official subscription CLIs (`codex`, `claude`, `copilot`). When no environment proxy is set, falls back to the OS manual HTTP(S) proxy or, if none is enabled, manual SOCKS5 proxy; PAC/WPAD scripts are intentionally ignored (set an environment or manual OS proxy instead). Behind a corporate/TUN proxy or custom root CA, set `SSL_CERT_FILE` or `SSL_CERT_DIR` if TLS handshakes fail.
+Reads `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (upper or lowercase) with `http://`, `https://`, `socks5://`, or `socks5h://` endpoints across static fetches, model API/discovery requests, runtime downloads, and local browser launches. In Markitai's own HTTP clients, `socks5://` resolves DNS locally while `socks5h://` resolves DNS remotely through the proxy; in the local browser, Chromium's `socks5://` (used for both `socks5://` and `socks5h://`) always resolves DNS remotely through the proxy. Proxy variables are forwarded to official subscription CLIs (`codex`, `claude`, `copilot`, `cursor-agent`, `agy`): `codex` and `agy` receive all supported proxy schemes, whereas Node-based runtimes (`claude`, `copilot`, `cursor-agent`) receive only `http(s)` proxy values (plus `NO_PROXY`/`no_proxy`) and omit `socks*://` values. When no environment proxy is set, Markitai falls back to the OS manual HTTP(S) proxy or, if none is enabled, manual SOCKS5 proxy (`socks5h://`; on Windows, a `ProxyServer` `socks=` entry is mapped to `socks5h://`, so SOCKS4-only proxies are unsupported); PAC/WPAD scripts are intentionally ignored (set an environment or manual OS proxy instead). Behind a corporate/TUN proxy or custom root CA, set `SSL_CERT_FILE` or `SSL_CERT_DIR` if TLS handshakes fail.

@@ -350,7 +350,10 @@ pub(super) struct WindowsValues {
 
 /// `ProxyServer` is either `host:port` or `http=host:port;https=...;socks=...`;
 /// like the reference, the first HTTP(S) entry wins, falling back to `socks=`
-/// when no HTTP(S) entry is set. `ProxyOverride` uses semicolons.
+/// when no HTTP(S) entry is set. `socks=` is normalized to `socks5h://`
+/// (remote DNS over SOCKS5) because Markitai supports SOCKS5/SOCKS5h rather
+/// than SOCKS4; a SOCKS4-only proxy fails to connect without leaking DNS.
+/// `ProxyOverride` uses semicolons.
 #[cfg(any(windows, test))]
 pub(super) fn windows(values: WindowsValues) -> Option<SystemProxy> {
     if !values.enabled || values.server.len() > MAX_SETTING || values.bypass.len() > MAX_SETTING {

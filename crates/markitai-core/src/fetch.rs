@@ -379,6 +379,10 @@ pub(crate) fn body(response: Response) -> Result<Vec<u8>> {
 /// The body of a response, or the failure its status reports. `service` names
 /// a remote extraction service whose own status is not about the page.
 fn read_body(response: Response, service: Option<&str>) -> Result<Vec<u8>> {
+    read_body_limited(response, service, MAX_RESPONSE)
+}
+
+fn read_body_limited(response: Response, service: Option<&str>, limit: u64) -> Result<Vec<u8>> {
     if !response.status().is_success() {
         let status = response.status();
         let url = response.url().clone();
@@ -389,12 +393,13 @@ fn read_body(response: Response, service: Option<&str>) -> Result<Vec<u8>> {
         };
         return Err(http_failure(status, service, &url, &evidence));
     }
-    if response.content_length().is_some_and(|n| n > MAX_RESPONSE) {
-        return Err(Error::Fetch("Response exceeds 500 MiB".into()));
+    let limit_mib = limit >> 20;
+    if response.content_length().is_some_and(|n| n > limit) {
+        return Err(Error::Fetch(format!("Response exceeds {limit_mib} MiB")));
     }
-    crate::platform::read_limited(response, MAX_RESPONSE)
+    crate::platform::read_limited(response, limit)
         .map_err(|e| Error::Fetch(format!("Cannot read HTTP response: {e}")))?
-        .ok_or_else(|| Error::Fetch("Response exceeds 500 MiB".into()))
+        .ok_or_else(|| Error::Fetch(format!("Response exceeds {limit_mib} MiB")))
 }
 
 /// Whether an address is outside the public internet. IPv6 forms that carry
@@ -1011,25 +1016,6 @@ fn fetch_strategies(
                 Ok(outcome)
             })();
             match remote {
-                // When an explicit remote strategy hits X's login tombstone on a
-                // public status URL, rescue via the public X mirror before
-                // falling back locally (subject to all external-fetch guards).
-                Err(error)
-                    if sites::is_x_login_refusal(&error.to_string())
-                        && let Some(mut outcome) = try_x_tombstone_fallback_at(
-                            default_vxtwitter_api(),
-                            &url,
-                            input_credentialed,
-                            cfg,
-                            services,
-                            &error,
-                        ) =>
-                {
-                    if capture {
-                        attach_screenshot(source, cfg, &mut outcome, runtime)?;
-                    }
-                    Ok(outcome)
-                }
                 // A chosen service that was refused or failed: the page is
                 // read locally, and no other remote service is asked. A
                 // configuration or input error stays what it is.
@@ -1666,6 +1652,7 @@ fn x_video_data(final_url: &str, html: &str, cfg: &Value) -> Option<String> {
 }
 
 const VXTWITTER_API: &str = "https://api.vxtwitter.com";
+const VXTWITTER_MAX_RESPONSE: u64 = 4 << 20;
 const VXTWITTER_NOTICE: &str = "X gated this post behind a login prompt, so it was read via the public X mirror (api.vxtwitter.com). Set fetch.remote_consent: never or pass --no-remote-fetch to disable external fallbacks.";
 
 /// Base API for the public X tombstone mirror; disabled in unit tests so tests
@@ -1765,7 +1752,7 @@ fn fetch_x_vxtwitter_from(base_api: &str, url: &Url, cfg: &Value) -> Result<Fetc
             .get(endpoint)
             .header(reqwest::header::ACCEPT, "application/json"),
     )?;
-    let bytes = read_body(response, Some("vxtwitter"))?;
+    let bytes = read_body_limited(response, Some("vxtwitter"), VXTWITTER_MAX_RESPONSE)?;
     let mut document = parse_vxtwitter_document(&bytes, url)?;
     document
         .metadata
@@ -1774,10 +1761,40 @@ fn fetch_x_vxtwitter_from(base_api: &str, url: &Url, cfg: &Value) -> Result<Fetc
     Ok(remote::outcome(document))
 }
 
-fn vxtwitter_https(value: Option<&str>) -> Option<String> {
+fn host_matches(host: &str, allowed: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case(allowed)
+        || (host.len() > allowed.len()
+            && host[host.len() - allowed.len()..].eq_ignore_ascii_case(allowed)
+            && host.as_bytes()[host.len() - allowed.len() - 1] == b'.')
+}
+
+fn vxtwitter_media_url(value: Option<&str>) -> Option<String> {
     let trimmed = value?.trim();
     let parsed = Url::parse(trimmed).ok()?;
-    (parsed.scheme() == "https" && parsed.host_str().is_some()).then(|| trimmed.to_owned())
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    (host_matches(host, "pbs.twimg.com") || host_matches(host, "video.twimg.com"))
+        .then(|| parsed.into())
+}
+
+fn vxtwitter_quote_url(value: Option<&str>) -> Option<Url> {
+    let trimmed = value?.trim();
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !host_matches(host, "x.com") && !host_matches(host, "twitter.com") {
+        return None;
+    }
+    formats::status_address(&parsed)
 }
 
 fn vxtwitter_original_image(url: &str) -> String {
@@ -1824,6 +1841,7 @@ fn vxtwitter_clean_alt(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+        .replace('\\', "\\\\")
         .replace('[', "\\[")
         .replace(']', "\\]")
 }
@@ -1873,9 +1891,8 @@ fn vxtwitter_media(post: &Value) -> Vec<String> {
     let is_pbs = |url: &str| {
         Url::parse(url)
             .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
-            .as_deref()
-            == Some("pbs.twimg.com")
+            .and_then(|u| u.host_str().map(|host| host_matches(host, "pbs.twimg.com")))
+            .unwrap_or(false)
     };
     if let Some(items) = post
         .get("media_extended")
@@ -1888,8 +1905,8 @@ fn vxtwitter_media(post: &Value) -> Vec<String> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            let media_url = vxtwitter_https(item.get("url").and_then(Value::as_str));
-            let thumb_url = vxtwitter_https(item.get("thumbnail_url").and_then(Value::as_str));
+            let media_url = vxtwitter_media_url(item.get("url").and_then(Value::as_str));
+            let thumb_url = vxtwitter_media_url(item.get("thumbnail_url").and_then(Value::as_str));
             let alt = item
                 .get("altText")
                 .and_then(Value::as_str)
@@ -1946,7 +1963,7 @@ fn vxtwitter_media(post: &Value) -> Vec<String> {
     }
     if let Some(urls) = post.get("mediaURLs").and_then(Value::as_array) {
         for raw in urls.iter().filter_map(Value::as_str) {
-            let Some(url) = vxtwitter_https(Some(raw)) else {
+            let Some(url) = vxtwitter_media_url(Some(raw)) else {
                 continue;
             };
             if is_pbs(&url) {
@@ -2012,13 +2029,8 @@ fn vxtwitter_author(post: &Value, fallback_url: Option<&Url>) -> (Option<String>
 }
 
 fn vxtwitter_quote_block(qrt: &Value, qrt_url: Option<&str>) -> Option<String> {
-    let link = qrt_url
-        .or_else(|| qrt.get("tweetURL").and_then(Value::as_str))
-        .and_then(|raw| vxtwitter_https(Some(raw)))
-        .and_then(|raw| {
-            let parsed = Url::parse(&raw).ok()?;
-            Some(formats::status_address(&parsed).unwrap_or(parsed))
-        });
+    let link = vxtwitter_quote_url(qrt_url)
+        .or_else(|| vxtwitter_quote_url(qrt.get("tweetURL").and_then(Value::as_str)));
     let (name, handle) = vxtwitter_author(qrt, link.as_ref());
     let who = match (&name, &handle) {
         (Some(name), Some(handle)) => format!("{name} {handle}"),
@@ -2043,7 +2055,10 @@ fn vxtwitter_quote_block(qrt: &Value, qrt_url: Option<&str>) -> Option<String> {
     }
     lines.extend(vxtwitter_blocks(qrt, false));
     if let Some(url) = link {
-        lines.push(format!("[{url}]({url})"));
+        lines.push(format!(
+            "[{url}]({})",
+            formats::link_destination(url.as_str())
+        ));
     }
     if lines.is_empty() {
         return None;
@@ -4452,6 +4467,120 @@ mod cache_tests {
         assert_eq!(outcome.document().metadata["fetch_strategy"], "defuddle");
         assert_eq!(mirror_down.requests().len(), 1);
         assert_eq!(defuddle_server.requests().len(), 1);
+    }
+
+    #[test]
+    fn vxtwitter_hardening_allowlists_hosts_escapes_alt_backslashes_and_caps_body() {
+        let status = Url::parse("https://x.com/foxshuo/status/2130328664705536184").unwrap();
+        let payload = json!({
+            "tweetID": "2130328664705536184",
+            "user_name": "Tester",
+            "user_screen_name": "foxshuo",
+            "text": "Post body.",
+            "media_extended": [
+                {
+                    "type": "image",
+                    "url": "https://evil.example/tracker.jpg",
+                    "altText": "blocked"
+                },
+                {
+                    "type": "image",
+                    "url": "https://evilpbs.twimg.com/media/blocked.jpg"
+                },
+                {
+                    "type": "image",
+                    "url": "https://pbs.twimg.com.evil.com/media/blocked.jpg"
+                },
+                {
+                    "type": "image",
+                    "url": "https://pbs.twimg.com:8443/media/blocked.jpg"
+                },
+                {
+                    "type": "image",
+                    "url": "https://user:pass@pbs.twimg.com/media/blocked.jpg"
+                },
+                {
+                    "type": "image",
+                    "url": "https://sub.pbs.twimg.com/media/ok.jpg",
+                    "altText": "trail\\ [x]\\"
+                },
+                {
+                    "type": "video",
+                    "url": "https://edge.video.twimg.com/vid/clip.mp4",
+                    "thumbnail_url": "https://evil.example/poster.jpg"
+                }
+            ],
+            "qrtURL": "https://evil.example/grace/status/1894160928502858201",
+            "qrt": {
+                "tweetID": "1894160928502858201",
+                "tweetURL": "https://x.com/not-a-status",
+                "user_screen_name": "grace",
+                "text": "Quoted text without untrusted link."
+            }
+        });
+        let doc = parse_vxtwitter_document(payload.to_string().as_bytes(), &status).unwrap();
+        assert!(!doc.markdown.contains("evil.example"), "{}", doc.markdown);
+        assert!(
+            !doc.markdown.contains("evilpbs.twimg.com"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("blocked.jpg"), "{}", doc.markdown);
+        assert!(!doc.markdown.contains("not-a-status"), "{}", doc.markdown);
+        assert!(
+            doc.markdown
+                .contains("![trail\\\\ \\[x\\]\\\\](https://sub.pbs.twimg.com/media/ok.jpg)"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("[Video](https://edge.video.twimg.com/vid/clip.mp4)"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("> Quoted text without untrusted link."),
+            "{}",
+            doc.markdown
+        );
+
+        // Oversized (> 4 MiB) vxtwitter response is rejected before JSON parsing,
+        // both via Content-Length and when streamed without Content-Length.
+        let cfg = config::defaults();
+        for with_content_length in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                if with_content_length {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        (4_u64 << 20) + 1
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"text\":\"",
+                    );
+                    let chunk = vec![b'a'; 64 * 1024];
+                    for _ in 0..66 {
+                        if stream.write_all(&chunk).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let origin = format!("http://{addr}");
+            let err = fetch_x_vxtwitter_from(&origin, &status, &cfg)
+                .err()
+                .expect("oversized vxtwitter response must fail");
+            handle.join().unwrap();
+            assert!(err.to_string().contains("4 MiB"), "unexpected error: {err}");
+        }
     }
 }
 
