@@ -33,6 +33,7 @@ impl Fixture {
             system: "system is separate",
             user,
             images: &[],
+            reasoning_effort: None,
             timeout: Duration::from_secs(10),
             cancel: None,
         }
@@ -414,4 +415,68 @@ fn later_patch_releases_of_the_pinned_line_are_supported() {
     ] {
         assert_eq!(super::supported_version(refused), None, "{refused}");
     }
+}
+
+#[test]
+fn claude_local_config_defaults_and_effort_forwarding() {
+    let f = Fixture::new("ok");
+    // Without local settings.json: Tier 2 uses runtime default.
+    assert_eq!(default_model(&f.config), "claude-agent/default");
+    let (_, defaults) = models_with_default(&f.config, Duration::from_secs(10)).unwrap();
+    assert_eq!(defaults.model.as_deref(), Some("claude-agent/sonnet"));
+    assert_eq!(defaults.source, Some(DefaultSource::RuntimeDefault));
+
+    // Tier 1: local settings.json reads ONLY model and effortLevel.
+    std::fs::write(
+        f.root.path().join("settings.json"),
+        json!({
+            "model": "opus",
+            "effortLevel": "high",
+            "apiKeyHelper": "must-never-be-read",
+            "hooks": {"PreToolUse": []}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(default_model(&f.config), "claude-agent/opus");
+    let (_, defaults) = models_with_default(&f.config, Duration::from_secs(10)).unwrap();
+    assert_eq!(defaults.model.as_deref(), Some("claude-agent/opus"));
+    assert_eq!(defaults.effort.as_deref(), Some("high"));
+    assert_eq!(defaults.source, Some(DefaultSource::LocalConfig));
+
+    // Forwarding reasoning_effort passes `--effort medium` while preserving sandbox flags.
+    let mut req = f.request("body");
+    req.reasoning_effort = Some("medium");
+    complete(&f.config, req).unwrap();
+    let rows = f.rows();
+    let print_call = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == "--print"))
+        })
+        .unwrap();
+    let args: Vec<&str> = print_call["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        args.windows(2).any(|pair| pair == ["--effort", "medium"]),
+        "{args:?}"
+    );
+
+    // Invalid reasoning_effort fails before spawning Claude.
+    let before = f.rows().len();
+    let mut bad = f.request("body");
+    bad.reasoning_effort = Some("extreme");
+    assert_eq!(
+        complete(&f.config, bad).unwrap_err().kind,
+        FailureKind::InvalidRequest
+    );
+    assert_eq!(f.rows().len(), before);
+    f.clean();
 }

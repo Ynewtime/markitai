@@ -349,9 +349,9 @@ fn signed_in_subscriptions_join_the_automatic_pool_before_api_keys() {
     assert_eq!(
         automatic_models(&env),
         [
-            "claude-agent/haiku",
+            "claude-agent/default",
             "copilot/auto",
-            "chatgpt/gpt-6-luna",
+            "chatgpt/gpt-6-astra",
             "openai/gpt-6-luna"
         ]
     );

@@ -5,7 +5,8 @@ mod tests;
 
 use super::supervisor::{Admission, Messages, ProcessFailure, Runtime};
 use super::{
-    AuthStatus, FailureKind, Model, Release, Request, compare_release, note_newer_release,
+    AuthStatus, DefaultSource, FailureKind, Model, ProviderDefault, Release, Request,
+    compare_release, note_newer_release, valid_reasoning_effort,
 };
 use crate::process_groups::Workspace;
 use serde::Serialize;
@@ -17,9 +18,6 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 pub const CLI_VERSION: &str = "0.159.0";
-/// The model offered when the installed Codex cannot be asked (Python
-/// markitai's default); otherwise [`lightest`] picks from Codex's list.
-pub const FALLBACK_MODEL: &str = "gpt-6-luna";
 const CATALOG_LIMIT: usize = 8 * 1024 * 1024;
 const INPUT_LIMIT: usize = 10 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 32 * 1024 * 1024;
@@ -384,52 +382,171 @@ fn note_unvalidated_model(model: &str) {
     ));
 }
 
-/// The lightest current model of a Codex list (in Codex's own order,
-/// newest first), for markitai's clean-up and picture work: the first of the
-/// `luna` family, else the first Codex marks as small or affordable (a
-/// `mini`/`nano` name, or a description that says so), else the first entry.
-/// A model Codex points to a newer one (`upgrade`) is chosen only when no
-/// current one matches.
-fn lightest(list: &[Value]) -> Option<&str> {
-    fn slug(entry: &Value) -> Option<&str> {
-        entry["slug"].as_str()
+/// Parse ONLY top-level `model` and `model_reasoning_effort` string keys from
+/// Codex's `config.toml` (stops at the first `[table]` header, never reads
+/// credentials, hooks, MCP servers, or tool settings).
+fn parse_local_config_toml(text: &str) -> (Option<String>, Option<String>) {
+    let mut model = None;
+    let mut effort = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // In TOML, any `[table]` or `[[array_of_tables]]` ends the root table.
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().trim_matches(|c| c == '"' || c == '\'');
+        if key != "model" && key != "model_reasoning_effort" {
+            continue;
+        }
+        let Some(value) = parse_toml_string(raw_value.trim()) else {
+            continue;
+        };
+        if key == "model" {
+            let trimmed = value.trim();
+            if valid_model(trimmed) {
+                model = Some(trimmed.to_owned());
+            }
+        } else if key == "model_reasoning_effort"
+            && let Some(valid) = valid_reasoning_effort(&value)
+        {
+            effort = Some(valid.to_owned());
+        }
     }
-    let luna = |entry: &&Value| {
-        slug(entry).is_some_and(|slug| slug.split(['-', '.']).any(|part| part == "luna"))
-    };
-    let affordable = |entry: &&Value| {
-        let small = slug(entry).is_some_and(|slug| {
-            slug.split(['-', '.'])
-                .any(|part| matches!(part, "mini" | "nano"))
-        });
-        let said = entry["description"].as_str().is_some_and(|text| {
-            let text = text.to_ascii_lowercase();
-            [
-                "affordable",
-                "cheap",
-                "low cost",
-                "lower cost",
-                "lightweight",
-            ]
-            .iter()
-            .any(|word| text.contains(word))
-        });
-        small || said
-    };
-    let current = |entry: &&Value| entry["upgrade"].is_null();
-    list.iter()
-        .filter(current)
-        .find(luna)
-        .or_else(|| list.iter().filter(current).find(affordable))
-        .or_else(|| list.iter().find(luna))
-        .or_else(|| list.iter().find(affordable))
-        .or_else(|| list.first())
-        .and_then(slug)
+    (model, effort)
 }
 
-/// The model `chatgpt/` defaults to: the [`lightest`] model the installed
-/// Codex lists, else [`FALLBACK_MODEL`].
-pub fn default_model(config: &Config, timeout: Duration) -> String {
+fn parse_toml_string(raw: &str) -> Option<String> {
+    if raw.starts_with("\"\"\"") || raw.starts_with("'''") {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    let trailing = chars.as_str().trim();
+                    if trailing.is_empty() || trailing.starts_with('#') {
+                        return Some(out);
+                    }
+                    return None;
+                }
+                '\\' => {
+                    let escaped = chars.next()?;
+                    match escaped {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        _ => return None,
+                    }
+                }
+                c if c.is_control() => return None,
+                c => out.push(c),
+            }
+        }
+        None
+    } else if let Some(rest) = raw.strip_prefix('\'') {
+        let (content, after) = rest.split_once('\'')?;
+        let trailing = after.trim();
+        if (!trailing.is_empty() && !trailing.starts_with('#'))
+            || content.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(content.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Tier 1 local CLI config: read ONLY `model` and `model_reasoning_effort`
+/// from `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`).
+pub(crate) fn local_config(config: &Config) -> (Option<String>, Option<String>) {
+    let dir = super::variable(&config.environment, "CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            super::variable(&config.environment, "HOME")
+                .or_else(|| super::variable(&config.environment, "USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".codex"))
+        });
+    let Some(path) = dir.map(|d| d.join("config.toml")) else {
+        return (None, None);
+    };
+    let Some(text) = super::read_small_file(&path) else {
+        return (None, None);
+    };
+    parse_local_config_toml(&text)
+}
+
+/// Codex's own official flagship model: the first visible current model
+/// (sorted by `priority` ascending, without an `upgrade` target), else the
+/// first visible entry.
+fn flagship(list: &[Value]) -> Option<&Value> {
+    list.iter()
+        .find(|entry| entry["upgrade"].is_null())
+        .or_else(|| list.first())
+}
+
+fn entry_default_effort(entry: &Value) -> Option<String> {
+    entry
+        .get("default_reasoning_level")
+        .and_then(Value::as_str)
+        .and_then(valid_reasoning_effort)
+        .map(str::to_owned)
+}
+
+fn resolve_default_from(
+    local_model: Option<String>,
+    local_effort: Option<String>,
+    listed: Option<&[Value]>,
+) -> ProviderDefault {
+    if let Some(slug) = local_model {
+        let effort = local_effort.or_else(|| {
+            listed.and_then(|list| {
+                list.iter()
+                    .find(|entry| entry["slug"].as_str() == Some(slug.as_str()))
+                    .and_then(entry_default_effort)
+            })
+        });
+        return ProviderDefault {
+            model: Some(format!("chatgpt/{slug}")),
+            effort,
+            source: Some(DefaultSource::LocalConfig),
+        };
+    }
+    if let Some(entry) = listed.and_then(flagship)
+        && let Some(slug) = entry["slug"].as_str()
+    {
+        let effort = local_effort.or_else(|| entry_default_effort(entry));
+        return ProviderDefault {
+            model: Some(format!("chatgpt/{slug}")),
+            effort,
+            source: Some(DefaultSource::RuntimeDefault),
+        };
+    }
+    let source = local_effort.as_ref().map(|_| DefaultSource::LocalConfig);
+    ProviderDefault {
+        model: None,
+        effort: local_effort,
+        source,
+    }
+}
+
+/// The model `chatgpt/` defaults to (without `chatgpt/` prefix):
+/// Tier 1 local `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`),
+/// else Tier 2 Codex's official flagship from `codex debug models --bundled`.
+pub fn default_model(config: &Config, timeout: Duration) -> Option<String> {
+    let (local_model, _) = local_config(config);
+    if local_model.is_some() {
+        return local_model;
+    }
     RUNTIME
         .deadline(timeout)
         .ok()
@@ -437,13 +554,20 @@ pub fn default_model(config: &Config, timeout: Duration) -> String {
             let (installed, _) = version(config, deadline, None).ok()?;
             bundled(config, &installed, deadline, None).ok().flatten()
         })
-        .and_then(|list| lightest(&list).map(str::to_owned))
-        .unwrap_or_else(|| FALLBACK_MODEL.into())
+        .and_then(|list| {
+            flagship(&list)
+                .and_then(|entry| entry["slug"].as_str())
+                .map(str::to_owned)
+        })
 }
 
 /// The models the signed-in account can use through the installed Codex,
-/// in Codex's own order; an error when Codex cannot list them.
-pub fn models(config: &Config, timeout: Duration) -> Result<Vec<Model>, Failure> {
+/// in Codex's own order, together with the two-tier resolved default model and
+/// reasoning effort.
+pub fn models_with_default(
+    config: &Config,
+    timeout: Duration,
+) -> Result<(Vec<Model>, ProviderDefault), Failure> {
     if !status(config, timeout)?.authenticated {
         return Err(Failure::new(
             FailureKind::Authentication,
@@ -462,7 +586,9 @@ pub fn models(config: &Config, timeout: Duration) -> Result<Vec<Model>, Failure>
             "The installed Codex cannot list its models (`codex debug models` failed)",
         ));
     };
-    Ok(listed
+    let (local_model, local_effort) = local_config(config);
+    let defaults = resolve_default_from(local_model, local_effort, Some(&listed));
+    let models = listed
         .iter()
         .filter_map(|entry| {
             let slug = entry["slug"].as_str()?;
@@ -478,13 +604,21 @@ pub fn models(config: &Config, timeout: Duration) -> Result<Vec<Model>, Failure>
                     .is_some_and(|kinds| kinds.iter().any(|kind| kind == "image")),
             })
         })
-        .collect())
+        .collect();
+    Ok((models, defaults))
+}
+
+/// The models the signed-in account can use through the installed Codex,
+/// in Codex's own order; an error when Codex cannot list them.
+pub fn models(config: &Config, timeout: Duration) -> Result<Vec<Model>, Failure> {
+    models_with_default(config, timeout).map(|(models, _)| models)
 }
 fn exec_args(
     workspace: &Workspace,
     system: &str,
     images: &[(&str, &[u8])],
     model: &str,
+    reasoning_effort: Option<&str>,
     catalog: Option<&[u8]>,
 ) -> Result<Vec<OsString>, Failure> {
     let prompt = private_file(workspace, "system.txt", system.as_bytes())?;
@@ -553,6 +687,9 @@ fn exec_args(
     config_arg(&mut args, "project_doc_max_bytes", &json!(0));
     config_arg(&mut args, "web_search", &json!("disabled"));
     config_arg(&mut args, "mcp_servers", &json!({}));
+    if let Some(effort) = reasoning_effort {
+        config_arg(&mut args, "model_reasoning_effort", &json!(effort));
+    }
     args.extend(
         [
             "exec",
@@ -602,6 +739,15 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
             "ChatGPT model name is invalid",
         ));
     }
+    let effort = match request.reasoning_effort {
+        None => None,
+        Some(value) => Some(valid_reasoning_effort(value).ok_or_else(|| {
+            Failure::new(
+                FailureKind::InvalidRequest,
+                "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+            )
+        })?),
+    };
     if request.system.len().saturating_add(request.user.len()) > INPUT_LIMIT
         || request.system.contains('\0')
         || request.user.contains('\0')
@@ -634,6 +780,7 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
         request.system,
         request.images,
         model,
+        effort,
         catalog.as_deref(),
     )?;
     let mut child = RUNTIME.spawn(

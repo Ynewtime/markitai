@@ -149,7 +149,15 @@ fn keyed_deployment(data: &Data) -> bool {
 fn deployment(entry: &Value, index: usize, persisted: bool) -> Value {
     let params = &entry["litellm_params"];
     let local = model::local(&model::provider(entry));
-    json!({"deployment_id":identity::id(entry,index),"routing_group":entry["model_name"].as_str().unwrap_or("default"),"model":params["model"],"weight":params["weight"].as_u64().unwrap_or(1),"api_key_configured":!local&&model::real_key(params["api_key"].as_str()),"api_base_configured":!local&&nonempty(&params["api_base"]),"api_base":if local{None}else{origin(params["api_base"].as_str())},"persisted":persisted})
+    let mut row = json!({"deployment_id":identity::id(entry,index),"routing_group":entry["model_name"].as_str().unwrap_or("default"),"model":params["model"],"weight":params["weight"].as_u64().unwrap_or(1),"api_key_configured":!local&&model::real_key(params["api_key"].as_str()),"api_base_configured":!local&&nonempty(&params["api_base"]),"api_base":if local{None}else{origin(params["api_base"].as_str())},"persisted":persisted});
+    if let Some(effort) = params
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        row["reasoning_effort"] = json!(effort);
+    }
+    row
 }
 /// The settings view; `batch_remove`: the batch route also removes saved
 /// models (`remove`), so the page saves additions and removals as one change.

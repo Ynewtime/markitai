@@ -2306,3 +2306,70 @@ fn empty_model_list_never_populates_detected_or_reports_routable() {
     assert_eq!(after["source"], "none");
     assert_eq!(after["routable"], false);
 }
+
+#[test]
+fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_deployments() {
+    let (_dir, store) = setup(json!({"llm":{"enabled":false,"model_list":[]}}));
+    let rev = current(&store);
+    let view = ok(store.mutate(Mutation::Batch(json!({
+        "expected_revision": rev,
+        "deployments": [
+            {"model_name": "default", "model": "chatgpt/gpt-6.2-sol", "weight": 1, "reasoning_effort": "low"},
+            {"model_name": "default", "model": "claude-agent/default", "weight": 1, "reasoning_effort": "high"},
+            {"model_name": "default", "model": "copilot/auto", "weight": 1, "reasoning_effort": "medium"}
+        ]
+    }))));
+    let deployments = view["deployments"].as_array().unwrap();
+    assert_eq!(deployments.len(), 3);
+    assert_eq!(deployments[0]["reasoning_effort"], "low");
+    assert_eq!(deployments[1]["reasoning_effort"], "high");
+    assert_eq!(deployments[2]["reasoning_effort"], "medium");
+    let raw = saved(&store);
+    assert_eq!(
+        raw["llm"]["model_list"][0]["litellm_params"]["reasoning_effort"],
+        "low"
+    );
+    assert_eq!(
+        raw["llm"]["model_list"][1]["litellm_params"]["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(
+        raw["llm"]["model_list"][2]["litellm_params"]["reasoning_effort"],
+        "medium"
+    );
+
+    // Updating and clearing reasoning_effort works; invalid values return 422.
+    let id = deployments[0]["deployment_id"].as_str().unwrap().to_owned();
+    let rev = current(&store);
+    let err = store
+        .mutate(Mutation::Update {
+            key: id.clone(),
+            legacy: false,
+            share: None,
+            body: json!({"expected_revision": rev, "reasoning_effort": "ultra"}),
+        })
+        .unwrap_err();
+    assert_eq!(err.status.as_u16(), 422);
+
+    let updated = ok(store.mutate(Mutation::Update {
+        key: id.clone(),
+        legacy: false,
+        share: None,
+        body: json!({"expected_revision": rev, "reasoning_effort": "xhigh"}),
+    }));
+    assert_eq!(updated["deployments"][0]["reasoning_effort"], "xhigh");
+
+    let rev = current(&store);
+    let cleared = ok(store.mutate(Mutation::Update {
+        key: id,
+        legacy: false,
+        share: None,
+        body: json!({"expected_revision": rev, "reasoning_effort": null}),
+    }));
+    assert!(cleared["deployments"][0].get("reasoning_effort").is_none());
+    assert!(
+        saved(&store)["llm"]["model_list"][0]["litellm_params"]
+            .get("reasoning_effort")
+            .is_none()
+    );
+}

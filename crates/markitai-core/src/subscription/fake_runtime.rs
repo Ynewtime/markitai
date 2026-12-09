@@ -875,6 +875,7 @@ fn codex(home: &Path, scenario: &Value) -> i32 {
         let entry = |slug: &str, priority: i64, visibility: &str| {
             json!({"slug":slug,"display_name":slug.to_uppercase(),"priority":priority,
                 "visibility":visibility,"input_modalities":["text","image"],
+                "default_reasoning_level":"low",
                 "apply_patch_tool_type":"freeform","tool_mode":"code_mode_only",
                 "experimental_supported_tools":["clock"],"multi_agent_version":"v2",
                 "supports_search_tool":true,"shell_type":"unified_exec"})

@@ -465,6 +465,23 @@ pub(super) fn legacy(models: &[Value], name: &str) -> ApiResult<usize> {
     }
     Ok(index)
 }
+fn reasoning_effort(body: &Value) -> ApiResult<Option<String>> {
+    match body.get("reasoning_effort") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
+        Some(Value::String(value)) => markitai_core::subscription::valid_reasoning_effort(value)
+            .map(|valid| Some(valid.to_owned()))
+            .ok_or_else(|| {
+                invalid(
+                    "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+                )
+            }),
+        _ => Err(invalid(
+            "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+        )),
+    }
+}
+
 pub(super) fn create(
     body: &Value,
     models: &mut Vec<Value>,
@@ -480,6 +497,7 @@ pub(super) fn create(
             "api_key",
             "api_base",
             "weight",
+            "reasoning_effort",
             "credential_provider_id",
             "credential_deployment_id",
             "expected_revision",
@@ -589,6 +607,7 @@ pub(super) fn create(
         None => 1,
         Some(value) => weight(value)?,
     };
+    let effort = reasoning_effort(body)?;
     if provider_id.is_none() {
         provider_id = ensure_provider(providers, models, &name, &key, &base, allow_environment);
     }
@@ -603,6 +622,9 @@ pub(super) fn create(
     }
     if weight != 1 {
         params["weight"] = json!(weight);
+    }
+    if let Some(effort) = effort {
+        params["reasoning_effort"] = json!(effort);
     }
     let mut entry = json!({"model_name":group,"litellm_params":params,"model_info":{"id":uuid::Uuid::new_v4().to_string()}});
     if let Some(id) = provider_id {
@@ -622,6 +644,7 @@ pub(super) fn update(entry: &mut Value, body: &Value, providers: &[Value]) -> Ap
             "api_key",
             "api_base",
             "weight",
+            "reasoning_effort",
             "expected_revision",
         ],
     )?;
@@ -705,6 +728,14 @@ pub(super) fn update(entry: &mut Value, body: &Value, providers: &[Value]) -> Ap
     }
     if let Some(value) = body.get("weight").filter(|v| !v.is_null()) {
         entry["litellm_params"]["weight"] = json!(weight(value)?);
+    }
+    if body.get("reasoning_effort").is_some() {
+        let effort = reasoning_effort(body)?;
+        replace(
+            &mut entry["litellm_params"],
+            "reasoning_effort",
+            effort.map(Value::String).as_ref(),
+        );
     }
     if local(&provider(entry)) {
         let params = entry["litellm_params"].as_object_mut().unwrap();

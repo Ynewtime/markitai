@@ -38,6 +38,7 @@ impl Fixture {
             system: "Document instructions only.",
             user: "Document body\nwith Unicode 中文.",
             images,
+            reasoning_effort: None,
             timeout: Duration::from_secs(10),
             cancel: None,
         }
@@ -306,22 +307,24 @@ fn the_models_are_the_ones_the_installed_codex_offers_its_default_first() {
     );
     assert_eq!(list[2].label, "GPT-6-LUNA");
     assert!(list.iter().all(|model| model.supports_vision));
-    // The default is the lightest model of the binary's own list, not its
-    // first (gpt-6-astra).
+    // The default is the flagship (first visible current) model of the binary's
+    // own list (gpt-6-astra), NOT lightest()/gpt-6-luna.
     assert_eq!(
-        default_model(&f.config, Duration::from_secs(5)),
-        "gpt-6-luna"
+        default_model(&f.config, Duration::from_secs(5)).as_deref(),
+        Some("gpt-6-astra")
     );
-    // A Codex that cannot list its models: no list, and Python's default.
+    // Discovery returns both the list and the flagship default + effort.
+    let (_, defaults) = models_with_default(&f.config, Duration::from_secs(5)).unwrap();
+    assert_eq!(defaults.model.as_deref(), Some("chatgpt/gpt-6.2-nova"));
+    assert_eq!(defaults.effort.as_deref(), Some("low"));
+    assert_eq!(defaults.source, Some(DefaultSource::RuntimeDefault));
+    // A Codex that cannot list its models and has no local config returns None (no hardcoded fallback).
     let f = Fixture::new("ok");
     fake_runtime::install(f.root.path(), &json!({"name":"ok","catalog":"none"}));
     let e = models(&f.config, Duration::from_secs(5)).unwrap_err();
     assert_eq!(e.kind, FailureKind::Protocol);
     assert!(e.error.to_string().contains("cannot list its models"));
-    assert_eq!(
-        default_model(&f.config, Duration::from_secs(5)),
-        FALLBACK_MODEL
-    );
+    assert_eq!(default_model(&f.config, Duration::from_secs(5)), None);
 }
 #[test]
 fn each_offered_model_runs_with_its_own_restricted_catalog_entry() {
@@ -356,60 +359,118 @@ fn each_offered_model_runs_with_its_own_restricted_catalog_entry() {
     }
 }
 #[test]
-fn the_default_is_the_lightest_current_model_codex_lists() {
-    let entry = |slug: &str, description: &str, upgrade: Value| json!({"slug":slug,"description":description,"upgrade":upgrade});
-    let pick = |list: Vec<Value>| lightest(&list).map(str::to_owned);
-    // Codex 0.163.0's order: the newest current luna, not an older one that
-    // points to it, nor the first entry.
+fn the_default_is_local_config_first_then_flagship_current_model() {
+    let entry = |slug: &str, effort: Option<&str>, upgrade: Value| {
+        let mut obj = json!({"slug":slug,"upgrade":upgrade});
+        if let Some(effort) = effort {
+            obj["default_reasoning_level"] = json!(effort);
+        }
+        obj
+    };
+    // Tier 2: first visible current model (skipping upgraded models), NOT lightest/luna.
     let codex = vec![
-        entry("gpt-6.1-sol", "Latest workhorse model", Value::Null),
-        entry("gpt-6-astra", "Frontier intelligence", Value::Null),
         entry(
-            "gpt-5.6-luna",
-            "Older fast and efficient model.",
-            json!({"model":"gpt-6-luna"}),
+            "gpt-5.6-old",
+            Some("medium"),
+            json!({"model":"gpt-6.2-sol"}),
         ),
-        entry(
-            "gpt-6-luna",
-            "Fast and affordable model for easier tasks.",
-            Value::Null,
-        ),
+        entry("gpt-6.2-sol", Some("low"), Value::Null),
+        entry("gpt-6-luna", Some("none"), Value::Null),
     ];
-    assert_eq!(pick(codex).as_deref(), Some("gpt-6-luna"));
-    // No luna: a small name, or a description that says it is affordable.
-    let small = vec![
-        entry("gpt-7", "Frontier", Value::Null),
-        entry("gpt-7-mini", "Small model", Value::Null),
-    ];
-    assert_eq!(pick(small).as_deref(), Some("gpt-7-mini"));
-    let said = vec![
-        entry("gpt-7", "Frontier", Value::Null),
-        entry(
-            "gpt-7-swift",
-            "A lower cost model for simple work",
-            Value::Null,
-        ),
-    ];
-    assert_eq!(pick(said).as_deref(), Some("gpt-7-swift"));
-    // Only an outdated luna: still the lightest.
-    let old = vec![
-        entry("gpt-7", "Frontier", Value::Null),
-        entry("gpt-5.6-luna", "Older", json!({"model":"gpt-7"})),
-    ];
-    assert_eq!(pick(old).as_deref(), Some("gpt-5.6-luna"));
-    // Nothing marked light: Codex's own default.
-    let plain = vec![
-        entry("gpt-7", "Frontier", Value::Null),
-        entry("gpt-7-pro", "Pro", Value::Null),
-    ];
-    assert_eq!(pick(plain).as_deref(), Some("gpt-7"));
-    assert_eq!(pick(Vec::new()), None);
-    // "lunar" is not the luna family.
-    let lunar = vec![
-        entry("gpt-7", "x", Value::Null),
-        entry("gpt-lunar", "y", Value::Null),
-    ];
-    assert_eq!(pick(lunar).as_deref(), Some("gpt-7"));
+    let resolved = resolve_default_from(None, None, Some(&codex));
+    assert_eq!(resolved.model.as_deref(), Some("chatgpt/gpt-6.2-sol"));
+    assert_eq!(resolved.effort.as_deref(), Some("low"));
+    assert_eq!(resolved.source, Some(DefaultSource::RuntimeDefault));
+
+    // Tier 1: local config.toml overrides model and effort; stops before [tables] and rejects invalid values.
+    let (model, effort) = parse_local_config_toml(
+        r#"
+# user preference
+model = "gpt-6-astra" # comment
+model_reasoning_effort = 'high'
+api_key = "must-be-ignored"
+
+[profiles.other]
+model = "gpt-should-not-win"
+model_reasoning_effort = "none"
+"#,
+    );
+    assert_eq!(model.as_deref(), Some("gpt-6-astra"));
+    assert_eq!(effort.as_deref(), Some("high"));
+    let resolved = resolve_default_from(model, effort, Some(&codex));
+    assert_eq!(resolved.model.as_deref(), Some("chatgpt/gpt-6-astra"));
+    assert_eq!(resolved.effort.as_deref(), Some("high"));
+    assert_eq!(resolved.source, Some(DefaultSource::LocalConfig));
+
+    // Local model without effort inherits catalog entry's default_reasoning_level.
+    let resolved = resolve_default_from(Some("gpt-6.2-sol".into()), None, Some(&codex));
+    assert_eq!(resolved.model.as_deref(), Some("chatgpt/gpt-6.2-sol"));
+    assert_eq!(resolved.effort.as_deref(), Some("low"));
+    assert_eq!(resolved.source, Some(DefaultSource::LocalConfig));
+
+    // Invalid model / effort in config.toml are strictly rejected.
+    assert_eq!(
+        parse_local_config_toml("model = \"bad; rm\"\nmodel_reasoning_effort = \"ultra\"\n"),
+        (None, None)
+    );
+    assert_eq!(
+        resolve_default_from(None, None, Some(&[])),
+        ProviderDefault::default()
+    );
+}
+
+#[test]
+fn codex_local_config_and_reasoning_effort_forwarding_work_end_to_end() {
+    let f = Fixture::new("ok");
+    std::fs::write(
+        f.root.path().join("config.toml"),
+        "model = \"gpt-6-astra\"\nmodel_reasoning_effort = \"xhigh\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        default_model(&f.config, Duration::from_secs(5)).as_deref(),
+        Some("gpt-6-astra")
+    );
+    let (_, defaults) = models_with_default(&f.config, Duration::from_secs(5)).unwrap();
+    assert_eq!(defaults.model.as_deref(), Some("chatgpt/gpt-6-astra"));
+    assert_eq!(defaults.effort.as_deref(), Some("xhigh"));
+    assert_eq!(defaults.source, Some(DefaultSource::LocalConfig));
+
+    // Forwarding reasoning_effort passes `-c model_reasoning_effort="high"`.
+    let mut req = f.request("chatgpt/gpt-6-astra", &[]);
+    req.reasoning_effort = Some("high");
+    complete(&f.config, req).unwrap();
+    let calls = f.calls();
+    let exec_call = calls
+        .iter()
+        .rev()
+        .find(|call| {
+            call["args"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "exec"))
+        })
+        .unwrap();
+    let args: Vec<&str> = exec_call["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-c", "model_reasoning_effort=\"high\""]),
+        "{args:?}"
+    );
+
+    // Invalid effort fails before spawning Codex.
+    let before = f.calls().len();
+    let mut bad = f.request("chatgpt/gpt-6-astra", &[]);
+    bad.reasoning_effort = Some("bogus");
+    assert_eq!(
+        complete(&f.config, bad).unwrap_err().kind,
+        FailureKind::InvalidRequest
+    );
+    assert_eq!(f.calls().len(), before);
 }
 #[test]
 fn proxy_env_vars_are_forwarded_while_provider_overrides_remain_stripped() {

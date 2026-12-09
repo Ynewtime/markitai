@@ -99,7 +99,155 @@ fn require_auth(
     }
     Ok(())
 }
-pub fn models(config: &CopilotConfig, timeout: Duration) -> Result<Vec<Model>, Failure> {
+pub(crate) fn valid_model(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'/'))
+}
+
+/// Tier 1 local CLI config: read ONLY top-level `model` and `reasoning_effort`
+/// from `$COPILOT_HOME/config.json` (default `~/.copilot/config.json`).
+/// Never reads tokens, credentials, hooks, MCP servers or tool permissions.
+pub(crate) fn local_config(config: &CopilotConfig) -> (Option<String>, Option<String>) {
+    let dir = variable(&config.environment, "COPILOT_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            variable(&config.environment, "HOME")
+                .or_else(|| variable(&config.environment, "USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".copilot"))
+        });
+    let Some(path) = dir.map(|d| d.join("config.json")) else {
+        return (None, None);
+    };
+    let Some(text) = read_small_file(&path) else {
+        return (None, None);
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return (None, None);
+    };
+    let model = map
+        .get("model")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().strip_prefix("copilot/").unwrap_or(s.trim()))
+        .filter(|s| valid_model(s))
+        .map(str::to_owned);
+    let effort = map
+        .get("reasoning_effort")
+        .or_else(|| map.get("reasoningEffort"))
+        .and_then(Value::as_str)
+        .and_then(valid_reasoning_effort)
+        .map(str::to_owned);
+    (model, effort)
+}
+
+/// The model `copilot/` defaults to (with `copilot/` prefix):
+/// Tier 1 local `$COPILOT_HOME/config.json` (`model`), else Tier 2 `copilot/auto`.
+pub(crate) fn default_model(config: &CopilotConfig) -> String {
+    match local_config(config).0 {
+        Some(model) => format!("copilot/{model}"),
+        None => "copilot/auto".into(),
+    }
+}
+
+fn row_default_effort(row: &Value) -> Option<String> {
+    [
+        "defaultReasoningEffort",
+        "default_reasoning_effort",
+        "defaultEffort",
+        "default_effort",
+    ]
+    .iter()
+    .find_map(|key| row.get(*key).and_then(Value::as_str))
+    .and_then(valid_reasoning_effort)
+    .map(str::to_owned)
+}
+
+fn top_default_effort(value: &Value) -> Option<String> {
+    ["defaultReasoningEffort", "default_reasoning_effort"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .and_then(valid_reasoning_effort)
+        .map(str::to_owned)
+}
+
+fn resolve_default_from(
+    local_model: Option<String>,
+    local_effort: Option<String>,
+    value: &Value,
+    rows: &[Value],
+) -> ProviderDefault {
+    let enabled = |row: &&Value| {
+        !matches!(
+            row.pointer("/policy/state").and_then(Value::as_str),
+            Some("disabled")
+        )
+    };
+    if let Some(id) = local_model {
+        let effort = local_effort
+            .or_else(|| {
+                rows.iter()
+                    .filter(enabled)
+                    .find(|row| row.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                    .and_then(row_default_effort)
+            })
+            .or_else(|| top_default_effort(value));
+        return ProviderDefault {
+            model: Some(format!("copilot/{id}")),
+            effort,
+            source: Some(DefaultSource::LocalConfig),
+        };
+    }
+    let recommended = rows.iter().filter(enabled).find(|row| {
+        row.get("isDefault").and_then(Value::as_bool) == Some(true)
+            || row.get("is_default").and_then(Value::as_bool) == Some(true)
+            || row.get("default").and_then(Value::as_bool) == Some(true)
+    });
+    let (tier2_id, tier2_effort) = if let Some(row) = recommended
+        && let Some(id) = row
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| valid_model(id))
+    {
+        (id.to_owned(), row_default_effort(row))
+    } else if let Some(id) = value
+        .get("defaultModel")
+        .or_else(|| value.get("default_model"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().strip_prefix("copilot/").unwrap_or(s.trim()))
+        .filter(|id| valid_model(id))
+    {
+        let effort = rows
+            .iter()
+            .filter(enabled)
+            .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+            .and_then(row_default_effort);
+        (id.to_owned(), effort)
+    } else {
+        let effort = rows
+            .iter()
+            .filter(enabled)
+            .find(|row| row.get("id").and_then(Value::as_str) == Some("auto"))
+            .and_then(row_default_effort);
+        ("auto".to_owned(), effort)
+    };
+    let effort = local_effort
+        .or(tier2_effort)
+        .or_else(|| top_default_effort(value));
+    ProviderDefault {
+        model: Some(format!("copilot/{tier2_id}")),
+        effort,
+        source: Some(DefaultSource::RuntimeDefault),
+    }
+}
+
+pub fn models_with_default(
+    config: &CopilotConfig,
+    timeout: Duration,
+) -> Result<(Vec<Model>, ProviderDefault), Failure> {
     let (mut process, installed) = start(config, timeout, None)?;
     require_auth(&mut process, &installed, None)?;
     let value = process.call("models.list", json!({}), None, &mut no_events)?;
@@ -136,10 +284,21 @@ pub fn models(config: &CopilotConfig, timeout: Duration) -> Result<Vec<Model>, F
             },
         );
     }
-    Ok(models.into_values().collect())
+    let (local_model, local_effort) = local_config(config);
+    let defaults = resolve_default_from(local_model, local_effort, &value, rows);
+    Ok((models.into_values().collect(), defaults))
 }
-fn session_config(model: &str, system: &str, cwd: &std::path::Path) -> Value {
-    json!({"model":model,"clientName":"markitai","systemMessage":{"mode":"replace","content":system},
+
+pub fn models(config: &CopilotConfig, timeout: Duration) -> Result<Vec<Model>, Failure> {
+    models_with_default(config, timeout).map(|(models, _)| models)
+}
+fn session_config(
+    model: &str,
+    reasoning_effort: Option<&str>,
+    system: &str,
+    cwd: &std::path::Path,
+) -> Value {
+    let mut config = json!({"model":model,"clientName":"markitai","systemMessage":{"mode":"replace","content":system},
         "availableTools":[],"excludedTools":[],"toolFilterPrecedence":"excluded","tools":[],
         "requestPermission":true,"requestUserInput":false,"requestElicitation":false,"hooks":false,
         "workingDirectory":cwd,"configDir":cwd,"enableConfigDiscovery":false,
@@ -149,7 +308,11 @@ fn session_config(model: &str, system: &str, cwd: &std::path::Path) -> Value {
         "enableSessionStore":false,"enableSkills":false,"skillDirectories":[],"pluginDirectories":[],
         "instructionDirectories":[],"organizationCustomInstructions":"","memory":{"enabled":false},
         "skipEmbeddingRetrieval":true,"embeddingCacheStorage":"in-memory","mcpOAuthTokenStorage":"in-memory",
-        "streaming":false,"includeSubAgentStreamingEvents":false,"infiniteSessions":{"enabled":false}})
+        "streaming":false,"includeSubAgentStreamingEvents":false,"infiniteSessions":{"enabled":false}});
+    if let Some(effort) = reasoning_effort {
+        config["reasoningEffort"] = json!(effort);
+    }
+    config
 }
 
 pub fn complete(config: &CopilotConfig, request: Request<'_>) -> Result<Completion, Failure> {
@@ -167,6 +330,15 @@ pub fn complete(config: &CopilotConfig, request: Request<'_>) -> Result<Completi
     {
         return Err(limit());
     }
+    let effort = match request.reasoning_effort {
+        None => None,
+        Some(value) => Some(valid_reasoning_effort(value).ok_or_else(|| {
+            Failure::new(
+                FailureKind::InvalidRequest,
+                "Copilot reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+            )
+        })?),
+    };
     let mut images_size = 0usize;
     for (mime, bytes) in request.images {
         images_size = images_size.checked_add(bytes.len()).ok_or_else(limit)?;
@@ -190,7 +362,7 @@ pub fn complete(config: &CopilotConfig, request: Request<'_>) -> Result<Completi
             note_newer_release("Copilot CLI", &installed, COPILOT_CLI_VERSION);
         }
         require_auth(&mut process, &installed, request.cancel)?;
-        let settings = session_config(model, request.system, process.workspace.path());
+        let settings = session_config(model, effort, request.system, process.workspace.path());
         let created =
             process.call(
                 "session.create",

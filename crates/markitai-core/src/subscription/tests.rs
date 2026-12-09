@@ -187,6 +187,7 @@ mod runtime {
                 system: "fixed system",
                 user: text,
                 images: &[],
+                reasoning_effort: None,
                 timeout: Duration::from_secs(5),
                 cancel,
             }
@@ -578,6 +579,53 @@ mod runtime {
             FailureKind::ResourceLimit
         );
         assert!(!fixture.root.path().join("pid").exists());
+    }
+    #[test]
+    fn copilot_local_config_defaults_and_reasoning_effort_forwarding() {
+        let fixture = Fixture::new("normal");
+        assert_eq!(copilot::default_model(&fixture.cfg), "copilot/auto");
+        let (_, defaults) = models_with_default(&fixture.cfg, Duration::from_secs(5)).unwrap();
+        assert_eq!(defaults.model.as_deref(), Some("copilot/auto"));
+        assert_eq!(defaults.effort, None);
+        assert_eq!(defaults.source, Some(DefaultSource::RuntimeDefault));
+
+        // Tier 1: local config.json reads ONLY model and reasoning_effort.
+        std::fs::write(
+            fixture.root.path().join("config.json"),
+            json!({
+                "model": "gpt-5.2",
+                "reasoning_effort": "high",
+                "token": "must-never-be-read"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(copilot::default_model(&fixture.cfg), "copilot/gpt-5.2");
+        let (_, defaults) = models_with_default(&fixture.cfg, Duration::from_secs(5)).unwrap();
+        assert_eq!(defaults.model.as_deref(), Some("copilot/gpt-5.2"));
+        assert_eq!(defaults.effort.as_deref(), Some("high"));
+        assert_eq!(defaults.source, Some(DefaultSource::LocalConfig));
+
+        // Forwarding reasoning_effort sets `reasoningEffort` in `session.create`.
+        let mut req = fixture.request("hello", None);
+        req.reasoning_effort = Some("low");
+        complete(&fixture.cfg, req).unwrap();
+        let create = fixture
+            .calls()
+            .into_iter()
+            .rev()
+            .find(|call| call["method"] == "session.create")
+            .unwrap();
+        assert_eq!(create["params"]["reasoningEffort"], "low");
+
+        // Invalid reasoning_effort fails before spawning Copilot.
+        let mut bad = fixture.request("hello", None);
+        bad.reasoning_effort = Some("extreme");
+        assert_eq!(
+            complete(&fixture.cfg, bad).unwrap_err().kind,
+            FailureKind::InvalidRequest
+        );
+        fixture.assert_private_cwd_removed();
     }
 }
 

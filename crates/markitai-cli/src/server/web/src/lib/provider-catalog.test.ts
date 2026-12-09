@@ -5,7 +5,7 @@ import type { ProviderCard } from "../api/types.ts";
 import { en } from "../i18n/en.ts";
 import { ja } from "../i18n/ja.ts";
 import { zh } from "../i18n/zh.ts";
-import { arrangeProviders, iconKey, isSubscription, isSubscriptionModel, listsModels, matches, monogram, ownEndpointLogin, usesCloudCredentials, visibleDetected } from "./provider-catalog.ts";
+import { arrangeProviders, iconKey, isSubscription, isSubscriptionModel, listsModels, matches, monogram, ownEndpointLogin, parseReasoningEffort, prefillDiscovery, reasoningEffortText, usesCloudCredentials, visibleDetected } from "./provider-catalog.ts";
 
 const card = (provider: string, label: string, extra: Partial<ProviderCard> = {}): ProviderCard => ({
   id: `common:${provider}`,
@@ -186,4 +186,90 @@ test("composer input box keeps equal top and bottom whitespace around the single
   assert.match(css, /\.url-box \{\s*display: block;\s*width: 100%;\s*min-height: 36px;\s*padding: 8px;[\s\S]*?line-height: 20px;/);
   // Mobile (<=760px): 6+6 = 12px above and below, with min-height = 6+22+6 = 34px.
   assert.match(css, /\.source-row \{\s*padding: 6px;\s*\}\s*\.url-row \{\s*gap: 6px;\s*\}\s*\.url-box \{\s*min-height: 34px;\s*padding: 6px;\s*font-size: var\(--text-md\);\s*line-height: 22px;\s*\}/);
+});
+
+test("discovery prefills default model and reasoning effort from local CLI config or runtime flagship", () => {
+  assert.equal(parseReasoningEffort("high"), "high");
+  assert.equal(parseReasoningEffort(" XHIGH "), "xhigh");
+  assert.equal(parseReasoningEffort("ultra"), null);
+  assert.equal(parseReasoningEffort(null), null);
+
+  // Tier 2 flagship model + effort present in catalog.
+  const codex = prefillDiscovery(
+    {
+      status: "ok",
+      models: [
+        { model: "chatgpt/gpt-6.2-sol", label: "GPT-6.2-Sol", supports_vision: true },
+        { model: "chatgpt/gpt-6-luna", label: "GPT-6-Luna", supports_vision: true },
+      ],
+      default_model: "chatgpt/gpt-6.2-sol",
+      default_effort: "low",
+      default_source: "runtime_default",
+    },
+    [],
+    "default",
+    "",
+  );
+  assert.equal(codex.model, "chatgpt/gpt-6.2-sol");
+  assert.equal(codex.extraCandidate, null);
+  assert.equal(codex.effort, "low");
+  assert.equal(codex.source, "runtime_default");
+
+  // Default model not in concrete list (e.g. copilot/auto) synthesizes a selectable candidate.
+  const copilot = prefillDiscovery(
+    {
+      status: "ok",
+      models: [{ model: "copilot/gpt-5", label: "GPT-5", supports_vision: true }],
+      default_model: "copilot/auto",
+      default_effort: "medium",
+      default_source: "local_config",
+    },
+    [],
+    "default",
+    "",
+  );
+  assert.equal(copilot.model, "copilot/auto");
+  assert.deepEqual(copilot.extraCandidate, { model: "copilot/auto", label: "auto", supports_vision: false });
+  assert.equal(copilot.effort, "medium");
+  assert.equal(copilot.source, "local_config");
+
+  // Already-configured default model is not duplicated into `selected`.
+  const existing = prefillDiscovery(
+    {
+      status: "ok",
+      models: [{ model: "chatgpt/gpt-6.2-sol", label: "GPT-6.2-Sol", supports_vision: true }],
+      default_model: "chatgpt/gpt-6.2-sol",
+      default_effort: "high",
+      default_source: "local_config",
+    },
+    [
+      {
+        deployment_id: "d1",
+        routing_group: "default",
+        model: "chatgpt/gpt-6.2-sol",
+        weight: 1,
+        api_key_configured: false,
+        api_base_configured: false,
+        api_base: null,
+        persisted: true,
+      },
+    ],
+    "default",
+    "",
+  );
+  assert.equal(existing.model, null);
+  assert.equal(existing.effort, "high");
+
+  // Unavailable discovery prefills nothing.
+  const unavailable = prefillDiscovery(
+    { status: "unavailable", models: [], default_model: "chatgpt/gpt-6.2-sol", default_effort: "low" },
+    [],
+    "default",
+    "",
+  );
+  assert.deepEqual(unavailable, { model: null, extraCandidate: null, effort: null, source: null });
+
+  assert.equal(reasoningEffortText("en").label, "Reasoning effort");
+  assert.equal(reasoningEffortText("zh").label, "推理强度");
+  assert.equal(reasoningEffortText("ja").label, "推論レベル");
 });

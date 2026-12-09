@@ -426,11 +426,15 @@ export interface HistoryEntry {
   items?: ItemPayload[];
 }
 
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type DefaultSource = "local_config" | "runtime_default";
+
 export interface Deployment {
   deployment_id: string;
   routing_group: string;
   model: string;
   weight: number;
+  reasoning_effort?: ReasoningEffort | null;
   api_key_configured: boolean;
   api_base_configured: boolean;
   api_base: string | null;
@@ -571,6 +575,12 @@ export interface DiscoveryResult {
   api_base?: string;
   /** v1.21, with `key_rejected`: the endpoints that refused the key, in the order tried. */
   endpoints?: string[];
+  /** Two-tier resolved default model for subscription providers (Tier 1 local CLI config, else Tier 2 runtime flagship). */
+  default_model?: string | null;
+  /** Two-tier resolved default reasoning effort, when configured locally or reported by the runtime. */
+  default_effort?: ReasoningEffort | null;
+  /** Where `default_model` / `default_effort` came from (`local_config` or `runtime_default`). */
+  default_source?: DefaultSource | null;
 }
 
 export interface ProbeResult {
@@ -586,6 +596,7 @@ export interface NewDeployment {
   model_name: string;
   model: string;
   weight: number;
+  reasoning_effort?: ReasoningEffort | null;
   provider?: string;
   api_key?: string;
   api_base?: string;

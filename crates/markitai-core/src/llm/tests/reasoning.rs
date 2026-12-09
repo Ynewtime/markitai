@@ -53,21 +53,63 @@ fn unsupported_reasoning_settings_are_explicit_errors() {
     )
     .unwrap_err();
     assert!(matches!(error, Error::Unsupported(_)), "{error}");
-    for model in ["claude-agent/sonnet", "copilot/fixture", "chatgpt/gpt-5.5"] {
-        let error = entry(json!({"model":model,"reasoning_effort":"low"})).unwrap_err();
+    for model in [
+        "deepseek/deepseek-flash",
+        "claude-agent/sonnet",
+        "copilot/fixture",
+        "chatgpt/gpt-5.5",
+    ] {
+        let error = entry(json!({"model":model,"reasoning_effort":"extreme"})).unwrap_err();
         assert!(
-            error.to_string().contains("reasoning_effort"),
+            error.to_string().contains(
+                "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
+            ),
             "{model}: {error}"
         );
     }
-    let error =
-        entry(json!({"model":"deepseek/deepseek-flash","reasoning_effort":"extreme"})).unwrap_err();
-    assert!(
-        error.to_string().contains(
-            "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
-        ),
-        "{error}"
-    );
+}
+
+#[test]
+fn subscription_deployments_accept_reasoning_effort_and_reject_api_overrides() {
+    use crate::subscription::fake_runtime;
+    let program = fake_runtime::program().to_string_lossy().into_owned();
+    let env = HashMap::from([
+        ("CLAUDE_CLI_PATH".into(), program.clone()),
+        ("COPILOT_CLI_PATH".into(), program.clone()),
+        ("CODEX_CLI_PATH".into(), program),
+    ]);
+    for model in ["claude-agent/sonnet", "copilot/fixture", "chatgpt/gpt-5.5"] {
+        for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            let cfg = config::normalize(&json!({
+                "llm": {"model_list": [{"model_name": "default", "litellm_params": {"model": model, "reasoning_effort": effort}}]}
+            }))
+            .unwrap();
+            let list = deployments(&cfg, &env).unwrap();
+            assert_eq!(
+                list[0].reasoning_effort.as_deref(),
+                Some(effort),
+                "{model} {effort}"
+            );
+        }
+        // api_key, api_base and max_tokens remain rejected on subscription deployments.
+        for (field, value) in [
+            ("api_key", json!("sk-nope")),
+            ("api_base", json!("https://example.invalid")),
+            ("max_tokens", json!(512)),
+        ] {
+            let mut params = json!({"model": model, "reasoning_effort": "low"});
+            params[field] = value;
+            let cfg = config::normalize(&json!({
+                "llm": {"model_list": [{"model_name": "default", "litellm_params": params}]}
+            }))
+            .unwrap();
+            let error = deployments(&cfg, &env).unwrap_err();
+            assert!(
+                matches!(error, Error::Unsupported(_)) && error.to_string().contains(field),
+                "{model} {field}: {error}"
+            );
+        }
+    }
 }
 
 fn exhausted() -> Value {

@@ -4,8 +4,8 @@ mod tests;
 
 use super::supervisor::{self, Admission, Messages, ProcessFailure, Runtime};
 use super::{
-    AuthStatus, FailureKind, Model, ObservedCall, Release, Request, compare_release,
-    note_newer_release,
+    AuthStatus, DefaultSource, FailureKind, Model, ObservedCall, ProviderDefault, Release, Request,
+    compare_release, note_newer_release, valid_reasoning_effort,
 };
 use crate::process_groups::Workspace;
 use base64::Engine;
@@ -277,6 +277,7 @@ fn private_file(workspace: &Workspace, file: &str, bytes: &[u8]) -> Result<PathB
 fn start(
     config: &Config,
     model: Option<&str>,
+    effort: Option<&str>,
     system: &str,
     deadline: Instant,
     cancel: Option<&AtomicBool>,
@@ -326,6 +327,10 @@ fn start(
     if let Some(model) = model {
         args.push("--model".into());
         args.push(model.into());
+    }
+    if let Some(effort) = effort {
+        args.push("--effort".into());
+        args.push(effort.into());
     }
     Ok(RUNTIME.spawn(
         &config.executable,
@@ -419,11 +424,147 @@ fn catalog(value: &Value) -> Result<Vec<(Model, Option<String>)>, Failure> {
     }
     Ok(models)
 }
-pub fn models(config: &Config, timeout: Duration) -> Result<Vec<Model>, Failure> {
+/// Whether `name` is a safe Claude model identifier or alias (`default`, `opus`,
+/// `sonnet[1m]`, `claude-opus-5-5`, ...).
+pub fn valid_model(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('-')
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')
+        })
+}
+
+/// Tier 1 local CLI config: read ONLY top-level `model` and `effortLevel` from
+/// `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`).
+/// Never reads credentials, hooks, MCP servers or tool permissions.
+pub(crate) fn local_config(config: &Config) -> (Option<String>, Option<String>) {
+    let dir = super::variable(&config.environment, "CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            super::variable(&config.environment, "HOME")
+                .or_else(|| super::variable(&config.environment, "USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".claude"))
+        });
+    let Some(path) = dir.map(|d| d.join("settings.json")) else {
+        return (None, None);
+    };
+    let Some(text) = super::read_small_file(&path) else {
+        return (None, None);
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return (None, None);
+    };
+    let model = map
+        .get("model")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().strip_prefix("claude-agent/").unwrap_or(s.trim()))
+        .filter(|s| valid_model(s))
+        .map(str::to_owned);
+    let effort = map
+        .get("effortLevel")
+        .and_then(Value::as_str)
+        .and_then(valid_reasoning_effort)
+        .map(str::to_owned);
+    (model, effort)
+}
+
+/// The model `claude-agent/` defaults to (with `claude-agent/` prefix):
+/// Tier 1 local `$CLAUDE_CONFIG_DIR/settings.json` (`model`), else Tier 2
+/// Claude's runtime `"default"` flagship alias.
+pub fn default_model(config: &Config) -> String {
+    match local_config(config).0 {
+        Some(model) => format!("claude-agent/{model}"),
+        None => "claude-agent/default".into(),
+    }
+}
+
+fn entry_default_effort(entry: &Value) -> Option<String> {
+    ["defaultEffort", "defaultEffortLevel", "default_effort"]
+        .iter()
+        .find_map(|key| entry.get(*key).and_then(Value::as_str))
+        .and_then(valid_reasoning_effort)
+        .map(str::to_owned)
+}
+
+fn init_default_effort(init: &Value) -> Option<String> {
+    [
+        "defaultEffort",
+        "defaultEffortLevel",
+        "effortLevel",
+        "default_effort",
+    ]
+    .iter()
+    .find_map(|key| init.get(*key).and_then(Value::as_str))
+    .and_then(valid_reasoning_effort)
+    .map(str::to_owned)
+}
+
+fn resolve_default_from(
+    local_model: Option<String>,
+    local_effort: Option<String>,
+    init: &Value,
+    models: &[Model],
+) -> ProviderDefault {
+    let entries = init["models"].as_array();
+    if let Some(model) = local_model {
+        let effort = local_effort
+            .or_else(|| {
+                entries.and_then(|list| {
+                    list.iter()
+                        .find(|entry| {
+                            entry["value"].as_str() == Some(model.as_str())
+                                || entry["resolvedModel"].as_str() == Some(model.as_str())
+                        })
+                        .and_then(entry_default_effort)
+                })
+            })
+            .or_else(|| init_default_effort(init));
+        return ProviderDefault {
+            model: Some(format!("claude-agent/{model}")),
+            effort,
+            source: Some(DefaultSource::LocalConfig),
+        };
+    }
+    if let Some(entry) =
+        entries.and_then(|list| list.iter().find(|entry| entry["value"] == "default"))
+    {
+        let effort = local_effort
+            .or_else(|| entry_default_effort(entry))
+            .or_else(|| init_default_effort(init));
+        return ProviderDefault {
+            model: Some("claude-agent/default".into()),
+            effort,
+            source: Some(DefaultSource::RuntimeDefault),
+        };
+    }
+    let first_model = models
+        .first()
+        .map(|m| m.model.clone())
+        .unwrap_or_else(|| "claude-agent/default".into());
+    let first_effort = entries
+        .and_then(|list| list.first())
+        .and_then(entry_default_effort);
+    let effort = local_effort
+        .or(first_effort)
+        .or_else(|| init_default_effort(init));
+    ProviderDefault {
+        model: Some(first_model),
+        effort,
+        source: Some(DefaultSource::RuntimeDefault),
+    }
+}
+
+pub fn models_with_default(
+    config: &Config,
+    timeout: Duration,
+) -> Result<(Vec<Model>, ProviderDefault), Failure> {
     let deadline = RUNTIME.deadline(timeout)?;
     version(config, deadline, None)?;
-    let mut process = start(config, None, "", deadline, None)?;
-    let result = catalog(&initialize(&mut process, None)?)?;
+    let mut process = start(config, None, None, "", deadline, None)?;
+    let init = initialize(&mut process, None)?;
+    let result = catalog(&init)?;
     process.send(None, None)?;
     while let Some(bytes) = process.next(None)? {
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
@@ -435,7 +576,14 @@ pub fn models(config: &Config, timeout: Duration) -> Result<Vec<Model>, Failure>
     if !process.finish(None)?.success() {
         return Err(protocol());
     }
-    Ok(result.into_iter().map(|v| v.0).collect())
+    let models: Vec<Model> = result.into_iter().map(|v| v.0).collect();
+    let (local_model, local_effort) = local_config(config);
+    let defaults = resolve_default_from(local_model, local_effort, &init, &models);
+    Ok((models, defaults))
+}
+
+pub fn models(config: &Config, timeout: Duration) -> Result<Vec<Model>, Failure> {
+    models_with_default(config, timeout).map(|(models, _)| models)
 }
 fn validate_system(value: &Value) -> Result<(), Failure> {
     match value["subtype"].as_str() {
@@ -723,11 +871,21 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
             "Claude model identifier is invalid",
         ));
     }
+    let effort = match request.reasoning_effort {
+        None => None,
+        Some(value) => Some(valid_reasoning_effort(value).ok_or_else(|| {
+            Failure::new(
+                FailureKind::InvalidRequest,
+                "Claude reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+            )
+        })?),
+    };
     let deadline = RUNTIME.deadline(request.timeout)?;
     version(config, deadline, request.cancel)?;
     let mut process = start(
         config,
         Some(model),
+        effort,
         request.system,
         deadline,
         request.cancel,

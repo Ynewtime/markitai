@@ -6,7 +6,7 @@
 import type { TargetedInputEvent } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { isRevisionConflict, modelsApi, openConfig, type ModelsScope } from "../api/client.ts";
-import type { Deployment, DiscoveryResult, ModelShare, NewDeployment, ProviderCard, SettingsView, SharedModel, UserModelsView } from "../api/types.ts";
+import type { Deployment, DiscoveryResult, ModelCandidate, ModelShare, NewDeployment, ProviderCard, ReasoningEffort, SettingsView, SharedModel, UserModelsView } from "../api/types.ts";
 import { NARROW, useMedia } from "../hooks/use-media.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { serviceNote } from "../i18n/errors.ts";
@@ -16,7 +16,7 @@ import { isKimiCard, kimiOrder, kimiServiceAt, kimiServices, kimiTypedBase, type
 import { foundFromKey } from "../lib/regions.ts";
 import { cardEndpoints, type EndpointChoice, kimiEndpoints, matchingChoice } from "../lib/endpoints.ts";
 import { AddressField } from "./address-field.tsx";
-import { isSubscription, listsModels, ownEndpointLogin, usesCloudCredentials, visibleDetected } from "../lib/provider-catalog.ts";
+import { isSubscription, listsModels, ownEndpointLogin, prefillDiscovery, usesCloudCredentials, visibleDetected } from "../lib/provider-catalog.ts";
 import {
   CredentialInputError,
   deploymentCredentials,
@@ -529,6 +529,8 @@ export function ModelsSettings({
   const [dropped, setDropped] = useState(new Set<string>());
   const [group, setGroup] = useState("default");
   const [weight, setWeight] = useState(1);
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort | null>(null);
+  const [extraDefault, setExtraDefault] = useState<ModelCandidate | null>(null);
   /** The form's weight field holds a weight Save may write (round 18: a whole number from 0 to 100). */
   const [weightValid, setWeightValid] = useState(true);
   const [addBusy, setAddBusy] = useState(false);
@@ -684,6 +686,8 @@ export function ModelsSettings({
     setKimiRefused(false);
     setSelected(new Set());
     setDropped(new Set());
+    setReasoningEffort(null);
+    setExtraDefault(null);
     setListError(null);
     autoLoaded.current = null;
   };
@@ -698,6 +702,8 @@ export function ModelsSettings({
     setKimiRefused(false);
     setSelected(new Set());
     setDropped(new Set());
+    setReasoningEffort(null);
+    setExtraDefault(null);
     setListError(null);
     autoLoaded.current = null;
   };
@@ -735,6 +741,8 @@ export function ModelsSettings({
     setKimiRefused(false);
     setSelected(new Set());
     setDropped(new Set());
+    setReasoningEffort(null);
+    setExtraDefault(null);
     setListError(null);
     autoLoaded.current = null;
   };
@@ -795,8 +803,19 @@ export function ModelsSettings({
         if (kept) setDraftBase(elsewhere);
         setRegion({ base: elsewhere, kept });
       } else setRegion((current) => (current?.kept && draftBase.trim() === current.base ? current : null));
-      const available = new Set(result.models.map((candidate) => candidate.model));
-      setSelected((previous) => new Set([...previous].filter((model) => available.has(model))));
+      const prefill = prefillDiscovery(result, settings?.deployments ?? [], group, endpointFor(draftBase, from.api_base), from.default_base);
+      setExtraDefault(prefill.extraCandidate);
+      const available = new Set([
+        ...result.models.map((candidate) => candidate.model),
+        ...(prefill.extraCandidate ? [prefill.extraCandidate.model] : []),
+      ]);
+      setSelected((previous) => {
+        const kept = new Set([...previous].filter((model) => available.has(model)));
+        if (kept.size === 0 && prefill.model) kept.add(prefill.model);
+        return kept;
+      });
+      if (!refresh) setReasoningEffort(prefill.effort);
+      else if (prefill.effort) setReasoningEffort((current) => current ?? prefill.effort);
       // Unticked saved models stay unticked: a saved row the list lacks is still on the page.
     } catch (error) {
       if (request === discoveryRequestId.current) await fail(error);
@@ -817,10 +836,15 @@ export function ModelsSettings({
   const listWords = discovery && listed ? providerWords(discovery.detail, listed.reason, t.testFailTitle(listed.reason)) : null;
   /** The address this page's models are at; the rows of its model list, as the picker shows them. */
   const endpoint = endpointFor(draftBase, target?.api_base);
+  const discoveryCandidates = useMemo(() => {
+    const models = discovery?.models ?? [];
+    if (!extraDefault || models.some((candidate) => candidate.model === extraDefault.model)) return models;
+    return [extraDefault, ...models];
+  }, [discovery, extraDefault]);
   const pageRows = () =>
     target === null || settings === null
       ? []
-      : pickerRows(target.provider, discovery?.models ?? [], settings.deployments, group, endpoint, target.default_base);
+      : pickerRows(target.provider, discoveryCandidates, settings.deployments, group, endpoint, target.default_base);
 
   const addSelected = async () => {
     if (!provider || !target || (!selected.size && !dropped.size) || revision === null || addBusy || !weightValid) return;
@@ -839,6 +863,7 @@ export function ModelsSettings({
       model_name: group.trim() || "default",
       model,
       weight,
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       ...credentials,
     }));
     // The saved models of every unticked row (also one saved under an alias, or
@@ -877,6 +902,8 @@ export function ModelsSettings({
       setDiscovery(null);
       setSelected(new Set());
       setDropped(new Set());
+      setReasoningEffort(null);
+      setExtraDefault(null);
       announce([deployments.length ? t.modelsAdded(deployments.length) : "", removed ? t.modelsRemoved(removed) : ""].filter(Boolean).join(" · "));
     } catch (error) {
       await fail(error);
@@ -929,6 +956,7 @@ export function ModelsSettings({
               onInvalid={(invalid) => weightInvalid(deployment.deployment_id, invalid)}
             />
           )}
+          {deployment.reasoning_effort && <span class="mini-pill">{deployment.reasoning_effort}</span>}
           {canShare && !detected && deployment.persisted && (
             <ShareToggle
               t={t}
@@ -1454,19 +1482,24 @@ export function ModelsSettings({
                 {(discovery || manualOnly) && (
                   <ModelPicker
                     t={t}
+                    locale={locale}
                     manualOnly={manualOnly}
                     provider={target?.provider ?? provider.provider}
-                    candidates={discovery?.models ?? []}
+                    candidates={discoveryCandidates}
                     deployments={settings.deployments}
                     // A saved provider's page reads its own address: what this
                     // connection already routes is what the catalogue marks.
                     apiBase={endpoint}
                     group={group}
                     weight={weight}
+                    reasoningEffort={reasoningEffort}
+                    defaultModel={discovery?.default_model ?? null}
+                    defaultSource={discovery?.default_source ?? null}
                     selected={selected}
                     dropped={dropped}
                     onGroup={setGroup}
                     onWeight={setWeight}
+                    onReasoningEffort={setReasoningEffort}
                     onSelected={setSelected}
                     onDropped={setDropped}
                     groups={!user}

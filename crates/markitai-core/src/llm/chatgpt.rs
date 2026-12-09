@@ -23,7 +23,7 @@ pub(super) fn deployment(
                     .into(),
             )
         })?;
-    for field in ["api_key", "api_base", "max_tokens", "reasoning_effort"] {
+    for field in ["api_key", "api_base", "max_tokens"] {
         if params
             .get(field)
             .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
@@ -33,6 +33,26 @@ pub(super) fn deployment(
             )));
         }
     }
+    let reasoning_effort = match params.get("reasoning_effort") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value.trim().is_empty() => None,
+        Some(Value::String(value)) => Some(
+            subscription::valid_reasoning_effort(value)
+                .ok_or_else(|| {
+                    Error::Config(
+                        "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
+                            .into(),
+                    )
+                })?
+                .to_owned(),
+        ),
+        _ => {
+            return Err(Error::Config(
+                "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
+                    .into(),
+            ));
+        }
+    };
     if entry
         .pointer("/model_info/max_tokens")
         .is_some_and(|v| !v.is_null())
@@ -74,7 +94,7 @@ pub(super) fn deployment(
         endpoint: format!("codex-cli://{}", crate::hex(hash.finalize())),
         protocol: Protocol::Chat,
         max_tokens: None,
-        reasoning_effort: None,
+        reasoning_effort,
         supports_vision: entry
             .pointer("/model_info/supports_vision")
             .and_then(Value::as_bool),
@@ -181,6 +201,7 @@ pub(super) fn request(
             system: &prompts.system,
             user: &prompts.user,
             images: &images,
+            reasoning_effort: entry.reasoning_effort.as_deref(),
             timeout,
             cancel: stop,
         },

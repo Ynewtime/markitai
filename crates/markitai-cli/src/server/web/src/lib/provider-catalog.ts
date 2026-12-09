@@ -6,9 +6,10 @@
 // choosing it opens that connection (contract v1.11). A server that sends no `group` (Python 1.3.0) still works:
 // Common is inferred from the eight names and everything else is listed
 // under All providers without a filter.
-import type { ProviderCard } from "../api/types.ts";
-import type { Dict } from "../i18n/index.ts";
+import type { DefaultSource, Deployment, DiscoveryResult, ModelCandidate, ProviderCard, ReasoningEffort } from "../api/types.ts";
+import type { Dict, Locale } from "../i18n/index.ts";
 import { isKimiCard } from "./kimi.ts";
+import { aliasTarget, modelName, sameEndpoint } from "./models.ts";
 
 /** A card's name in the interface. */
 export function providerLabel(t: Dict, card: { id?: string; provider: string; label: string }): string {
@@ -39,6 +40,96 @@ export const isSubscriptionModel = (model: string): boolean => {
   const slash = model.indexOf("/");
   return slash > 0 && SUBSCRIPTIONS.has(model.slice(0, slash).toLowerCase());
 };
+
+/** Valid reasoning effort levels accepted by Markitai deployments and subscription CLIs. */
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Validate a reasoning effort string strictly against `REASONING_EFFORTS`. */
+export function parseReasoningEffort(value: string | null | undefined): ReasoningEffort | null {
+  if (!value) return null;
+  const normalized = value.trim().toLowerCase();
+  return REASONING_EFFORTS.find((level) => level === normalized) ?? null;
+}
+
+/** Prefill state derived from a provider discovery response (local CLI config or runtime flagship default). */
+export interface DiscoveryPrefill {
+  /** Model ID to pre-select in the picker, or null when absent or already configured for this group/endpoint. */
+  model: string | null;
+  /** Synthetic candidate row when `default_model` is valid (e.g. `copilot/auto`) but not in `result.models`. */
+  extraCandidate: ModelCandidate | null;
+  /** Default reasoning effort to prefill, or null when unset. */
+  effort: ReasoningEffort | null;
+  /** Where the default came from (`local_config` or `runtime_default`). */
+  source: DefaultSource | null;
+}
+
+/** Compute the Add Model form prefill from a provider discovery response without duplicating configured models. */
+export function prefillDiscovery(
+  result: Pick<DiscoveryResult, "status" | "models" | "default_model" | "default_effort" | "default_source">,
+  deployments: readonly Deployment[],
+  group: string,
+  endpoint: string,
+  defaultBase?: string | null,
+): DiscoveryPrefill {
+  if (result.status === "unavailable") {
+    return { model: null, extraCandidate: null, effort: null, source: null };
+  }
+  const effort = parseReasoningEffort(result.default_effort);
+  const source: DefaultSource | null =
+    result.default_source === "local_config" || result.default_source === "runtime_default" ? result.default_source : null;
+  const rawDefault = result.default_model?.trim() || "";
+  if (!rawDefault) {
+    return { model: null, extraCandidate: null, effort, source };
+  }
+  const listed = result.models.map((candidate) => candidate.model);
+  const resolved = listed.includes(rawDefault) ? rawDefault : (aliasTarget(rawDefault, listed) ?? rawDefault);
+  const extraCandidate: ModelCandidate | null = listed.includes(resolved)
+    ? null
+    : { model: resolved, label: modelName(resolved), supports_vision: false };
+  const here = deployments.filter(
+    (deployment) => deployment.routing_group === group.trim() && sameEndpoint(deployment.api_base, endpoint, defaultBase),
+  );
+  const alreadyConfigured = here.some(
+    (deployment) => deployment.model === resolved || deployment.model === rawDefault || aliasTarget(deployment.model, listed) === resolved,
+  );
+  return {
+    model: alreadyConfigured ? null : resolved,
+    extraCandidate,
+    effort,
+    source,
+  };
+}
+
+/** Localized labels for the reasoning effort selector and default-source badges. */
+export function reasoningEffortText(locale: Locale = "en"): {
+  label: string;
+  defaultOption: string;
+  localDefaultBadge: string;
+  runtimeDefaultBadge: string;
+} {
+  if (locale === "zh") {
+    return {
+      label: "推理强度",
+      defaultOption: "默认",
+      localDefaultBadge: "本地 CLI 默认",
+      runtimeDefaultBadge: "官方默认",
+    };
+  }
+  if (locale === "ja") {
+    return {
+      label: "推論レベル",
+      defaultOption: "デフォルト",
+      localDefaultBadge: "ローカル CLI 既定",
+      runtimeDefaultBadge: "公式デフォルト",
+    };
+  }
+  return {
+    label: "Reasoning effort",
+    defaultOption: "Default",
+    localDefaultBadge: "Local CLI default",
+    runtimeDefaultBadge: "Recommended default",
+  };
+}
 
 /** Session-detected models shown on the Models page: local subscription CLIs
  * are probed only on demand when the user opens that provider under Add models,

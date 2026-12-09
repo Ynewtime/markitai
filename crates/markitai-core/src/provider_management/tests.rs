@@ -1491,3 +1491,73 @@ fn a_discovery_aimed_at_an_address_or_without_a_key_tries_no_other_region() {
     let result = discover_explicit(&json!({"provider":"kimi_code"})).unwrap();
     assert_eq!(result["reason"], "no_key");
 }
+
+#[test]
+fn subscription_discovery_surfaces_two_tier_default_model_and_effort() {
+    let home_env = std::env::var("HOME").ok();
+
+    // 1. Codex (chatgpt): Tier 2 flagship default, then Tier 1 local config.toml override.
+    let (codex_dir, codex_env) =
+        fake_runtime_env("CODEX_CLI_PATH", "CODEX_HOME", json!({"name":"ok"}));
+    let tier2 = runtime::discover("chatgpt", &codex_env);
+    assert_eq!(tier2["status"], "ok", "{tier2}");
+    assert_eq!(tier2["source"], "official_cli");
+    assert_eq!(tier2["default_model"], "chatgpt/gpt-6.2-nova");
+    assert_eq!(tier2["default_effort"], "low");
+    assert_eq!(tier2["default_source"], "runtime_default");
+
+    std::fs::write(
+        codex_dir.path().join("config.toml"),
+        "model = \"gpt-6-astra\"\nmodel_reasoning_effort = \"high\"\n",
+    )
+    .unwrap();
+    let tier1 = runtime::discover("chatgpt", &codex_env);
+    assert_eq!(tier1["default_model"], "chatgpt/gpt-6-astra");
+    assert_eq!(tier1["default_effort"], "high");
+    assert_eq!(tier1["default_source"], "local_config");
+
+    // 2. Claude (claude-agent): Tier 2 runtime default, then Tier 1 settings.json override.
+    let (claude_dir, claude_env) =
+        fake_runtime_env("CLAUDE_CLI_PATH", "CLAUDE_CONFIG_DIR", json!({"mode":"ok"}));
+    let tier2 = runtime::discover("claude-agent", &claude_env);
+    assert_eq!(tier2["status"], "ok", "{tier2}");
+    assert_eq!(tier2["source"], "official_cli");
+    assert_eq!(tier2["default_model"], "claude-agent/sonnet");
+    assert_eq!(tier2["default_source"], "runtime_default");
+
+    std::fs::write(
+        claude_dir.path().join("settings.json"),
+        json!({"model":"opus","effortLevel":"xhigh"}).to_string(),
+    )
+    .unwrap();
+    let tier1 = runtime::discover("claude-agent", &claude_env);
+    assert_eq!(tier1["default_model"], "claude-agent/opus");
+    assert_eq!(tier1["default_effort"], "xhigh");
+    assert_eq!(tier1["default_source"], "local_config");
+
+    // 3. Copilot: Tier 2 copilot/auto default, then Tier 1 config.json override.
+    let (copilot_dir, mut copilot_env) = fake_runtime_env(
+        "COPILOT_CLI_PATH",
+        "COPILOT_HOME",
+        json!({"mode":"normal","home":home_env}),
+    );
+    copilot_env.insert("COPILOT_GITHUB_TOKEN".into(), "test-token".into());
+    if let Some(home) = &home_env {
+        copilot_env.insert("HOME".into(), home.clone());
+    }
+    let tier2 = runtime::discover("copilot", &copilot_env);
+    assert_eq!(tier2["status"], "ok", "{tier2}");
+    assert_eq!(tier2["source"], "official_cli");
+    assert_eq!(tier2["default_model"], "copilot/auto");
+    assert_eq!(tier2["default_source"], "runtime_default");
+
+    std::fs::write(
+        copilot_dir.path().join("config.json"),
+        json!({"model":"z","reasoning_effort":"medium"}).to_string(),
+    )
+    .unwrap();
+    let tier1 = runtime::discover("copilot", &copilot_env);
+    assert_eq!(tier1["default_model"], "copilot/z");
+    assert_eq!(tier1["default_effort"], "medium");
+    assert_eq!(tier1["default_source"], "local_config");
+}

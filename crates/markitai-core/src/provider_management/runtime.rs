@@ -155,7 +155,7 @@ pub(super) fn unavailable(runtime: &Runtime, cause: &Cause) -> Value {
 /// not one of those.
 pub(super) fn claude_models(
     env: &std::collections::HashMap<String, String>,
-) -> Result<Vec<subscription::Model>, Cause> {
+) -> Result<(Vec<subscription::Model>, subscription::ProviderDefault), Cause> {
     use subscription::claude;
     let config = claude::Config::from_env(env).map_err(Cause::setup)?;
     let signed_out = |config: &claude::Config| {
@@ -168,16 +168,16 @@ pub(super) fn claude_models(
                     .unwrap_or_else(|| "Claude Code CLI is not signed in".into())
             })
     };
-    match claude::models(&config, Duration::from_secs(15)) {
+    match claude::models_with_default(&config, Duration::from_secs(15)) {
         // The catalog needs no login, but a conversion does: a list nothing can use is not offered.
-        Ok(models) => match signed_out(&config) {
+        Ok(result) => match signed_out(&config) {
             Some(said) => Err(Cause {
                 kind: Some(FailureKind::Authentication),
                 error: Error::Conversion(said),
                 signed_out: None,
                 installed: None,
             }),
-            None => Ok(models),
+            None => Ok(result),
         },
         Err(failure) => {
             let mut cause = Cause::failure(failure.kind, failure.error);
@@ -193,6 +193,19 @@ pub(super) fn claude_models(
     }
 }
 
+fn with_defaults(mut response: Value, defaults: &subscription::ProviderDefault) -> Value {
+    if let Some(model) = &defaults.model {
+        response["default_model"] = json!(model);
+    }
+    if let Some(effort) = &defaults.effort {
+        response["default_effort"] = json!(effort);
+    }
+    if let Some(source) = defaults.source {
+        response["default_source"] = json!(source);
+    }
+    response
+}
+
 /// Discovery for a subscription provider, from the given environment: a stored
 /// login can change within one HOME and an account independently of this
 /// process, so the runtime is asked every time and nothing is cached.
@@ -202,33 +215,36 @@ pub(super) fn discover(provider: &str, env: &std::collections::HashMap<String, S
             let result = subscription::CopilotConfig::from_env(env)
                 .map_err(Cause::setup)
                 .and_then(|config| {
-                    subscription::models(&config, Duration::from_secs(15))
+                    subscription::models_with_default(&config, Duration::from_secs(15))
                         .map_err(|failure| Cause::failure(failure.kind, failure.error))
                 });
             match result {
-                Ok(models) => {
-                    json!({"provider":"copilot","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models reported by the authenticated official Copilot runtime"})
-                }
+                Ok((models, defaults)) => with_defaults(
+                    json!({"provider":"copilot","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models reported by the authenticated official Copilot runtime"}),
+                    &defaults,
+                ),
                 Err(cause) => unavailable(&COPILOT, &cause),
             }
         }
         "claude-agent" => match claude_models(env) {
-            Ok(models) => {
-                json!({"provider":"claude-agent","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models reported by the authenticated official Claude runtime"})
-            }
+            Ok((models, defaults)) => with_defaults(
+                json!({"provider":"claude-agent","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models reported by the authenticated official Claude runtime"}),
+                &defaults,
+            ),
             Err(cause) => unavailable(&CLAUDE, &cause),
         },
         _ => {
             let result = subscription::chatgpt::Config::from_env(env)
                 .map_err(Cause::setup)
                 .and_then(|config| {
-                    subscription::chatgpt::models(&config, Duration::from_secs(15))
+                    subscription::chatgpt::models_with_default(&config, Duration::from_secs(15))
                         .map_err(|failure| Cause::failure(failure.kind, failure.error))
                 });
             match result {
-                Ok(models) => {
-                    json!({"provider":"chatgpt","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models the installed Codex offers for the signed-in account, its default first"})
-                }
+                Ok((models, defaults)) => with_defaults(
+                    json!({"provider":"chatgpt","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models the installed Codex offers for the signed-in account, its default first"}),
+                    &defaults,
+                ),
                 Err(cause) => unavailable(&CODEX, &cause),
             }
         }

@@ -305,13 +305,15 @@ pub struct SignedIn {
     pub model: String,
 }
 
-/// The subscription runtimes signed in on this machine, in Python markitai's
-/// order: Claude Code (`claude-agent/haiku`), Copilot (`copilot/auto`), then
-/// ChatGPT through Codex (`chatgpt/` and the first model Codex lists). Each
-/// official runtime is asked for its own sign-in status, at the same time;
-/// nothing reads a token or credential file. A runtime that is missing, not
-/// signed in, signed in with an API key, too old or failing counts as not
-/// signed in. The answer is kept for the process, per environment.
+/// The subscription runtimes signed in on this machine, in order: Claude Code,
+/// Copilot, then ChatGPT through Codex. Each runtime's default model is
+/// resolved two-tier: local CLI config (`settings.json` / `config.json` /
+/// `config.toml`, read-only `model` only) first, else the runtime's own
+/// official flagship default. Each official runtime is asked for its own
+/// sign-in status, at the same time; nothing reads a token or credential file.
+/// A runtime that is missing, not signed in, signed in with an API key, too old
+/// or failing counts as not signed in. The answer is kept for the process, per
+/// environment.
 pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
     use sha2::{Digest, Sha256};
     static KNOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<SignedIn>>>> =
@@ -362,7 +364,7 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
                 .map(|_| SignedIn {
                     provider: "claude-agent",
                     label: "Claude Code",
-                    model: "claude-agent/haiku".into(),
+                    model: claude::default_model(&config),
                 })
         });
         let copilot = scope.spawn(|| {
@@ -373,19 +375,20 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
                 .map(|_| SignedIn {
                     provider: "copilot",
                     label: "GitHub Copilot",
-                    model: "copilot/auto".into(),
+                    model: copilot::default_model(&config),
                 })
         });
         let chatgpt = scope.spawn(|| {
             let config = chatgpt::Config::from_env(env).ok()?;
             chatgpt::status(&config, timeout)
                 .ok()
-                .filter(|status| status.authenticated)
-                .map(|_| SignedIn {
-                    provider: "chatgpt",
-                    label: "ChatGPT (Codex)",
-                    model: format!("chatgpt/{}", chatgpt::default_model(&config, timeout)),
-                })
+                .filter(|status| status.authenticated)?;
+            let model = chatgpt::default_model(&config, timeout)?;
+            Some(SignedIn {
+                provider: "chatgpt",
+                label: "ChatGPT (Codex)",
+                model: format!("chatgpt/{model}"),
+            })
         });
         (
             claude.join().ok().flatten(),
@@ -463,22 +466,28 @@ fn signed_in_disk_fingerprint(env: &HashMap<String, String>, env_key: &str) -> S
         .map(PathBuf::from);
     let mut watch: Vec<PathBuf> = Vec::new();
     if let Some(dir) = variable(env, "CLAUDE_CONFIG_DIR").map(PathBuf::from) {
+        watch.push(dir.join("settings.json"));
         watch.push(dir);
     } else if let Some(home) = &home {
+        watch.push(home.join(".claude").join("settings.json"));
         watch.push(home.join(".claude"));
         watch.push(home.join(".claude.json"));
     }
     if let Some(dir) = variable(env, "CODEX_HOME").map(PathBuf::from) {
         watch.push(dir.join("auth.json"));
+        watch.push(dir.join("config.toml"));
         watch.push(dir);
     } else if let Some(home) = &home {
         watch.push(home.join(".codex").join("auth.json"));
+        watch.push(home.join(".codex").join("config.toml"));
         watch.push(home.join(".codex"));
     }
     if let Some(dir) = variable(env, "COPILOT_HOME").map(PathBuf::from) {
+        watch.push(dir.join("config.json"));
         watch.push(dir);
     } else if let Some(home) = &home {
         watch.push(home.join(".config").join("gh").join("hosts.yml"));
+        watch.push(home.join(".copilot").join("config.json"));
         watch.push(home.join(".copilot"));
     }
     for path in &watch {
@@ -619,14 +628,67 @@ pub struct Completion {
     pub text: String,
     pub usage: UsageEvidence,
 }
+/// Valid `reasoning_effort` values across Markitai deployments and official CLI adapters.
+pub const REASONING_EFFORTS: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Validate a `reasoning_effort` value strictly against [`REASONING_EFFORTS`].
+pub fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
+    let trimmed = value.trim();
+    REASONING_EFFORTS
+        .into_iter()
+        .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
+
+/// Where a subscription provider's default model / effort came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultSource {
+    LocalConfig,
+    RuntimeDefault,
+}
+
+/// Two-tier resolved default model and reasoning effort for a subscription provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ProviderDefault {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub source: Option<DefaultSource>,
+}
+
+const MAX_LOCAL_CONFIG_BYTES: u64 = 256 * 1024;
+
+/// Read a small UTF-8 local CLI configuration file (at most 256 KiB). Callers
+/// must extract only read-only `model` and `effort` fields and never inspect
+/// credentials, hooks, MCP servers or tool permissions.
+pub(crate) fn read_small_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_LOCAL_CONFIG_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_LOCAL_CONFIG_BYTES) as usize);
+    file.take(MAX_LOCAL_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_LOCAL_CONFIG_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 pub struct Request<'a> {
     pub model: &'a str,
     pub system: &'a str,
     pub user: &'a str,
     pub images: &'a [(&'a str, &'a [u8])],
+    pub reasoning_effort: Option<&'a str>,
     pub timeout: Duration,
     pub cancel: Option<&'a AtomicBool>,
 }
+
+pub use copilot::models_with_default;
 
 pub mod claude;
 
