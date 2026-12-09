@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Markitai Web end to end: its e2e build driven over mygo's automation socket.
+"""Markitai desktop app end to end: its e2e build driven over the automation socket.
 
     python3.13 scripts/desktop_web_e2e.py ROUND [--only NAME,...] [--app PATH]
 
@@ -7,7 +7,7 @@ It runs on an Apple silicon Mac, on x86_64 Linux in a Hyprland session or on an 
 one (Xvfb on a CI runner), and on x86-64 Windows in a desktop session. Build the app first, around
 a markitai that has `serve --supervised`:
 
-    python3.13 scripts/desktop_web_build.py stage --archive markitai-v<version>-aarch64-apple-darwin.tar.gz
+    python3.13 scripts/desktop_web_build.py stage --archive markitai-cli-v<version>-aarch64-apple-darwin.tar.gz
     python3.13 scripts/desktop_web_build.py build --e2e --platform darwin/arm64
 
 and on Linux the same with x86_64-unknown-linux-gnu and linux/amd64, on Windows with
@@ -141,17 +141,17 @@ class Build(NamedTuple):
 # runner, with no window manager) is sent what a window manager sends a window its user closes.
 LINUX_CLOSE = "hyprctl" if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") else "x11"
 BUILDS = {
-    ("Darwin", "arm64"): Build("darwin/arm64", "desktop/web/build/e2e/darwin-arm64/Markitai Web.app",
-                               "Contents/MacOS/Markitai Web", "Contents/Resources/bin/markitai",
+    ("Darwin", "arm64"): Build("darwin/arm64", "desktop/web/build/e2e/darwin-arm64/Markitai.app",
+                               "Contents/MacOS/Markitai", "Contents/Resources/bin/markitai",
                                ("-AppleLanguages", "(en)"), {}, {}, "/bin/zsh", "menu"),
-    # No application menu on Linux; its window's class is the app's name, dev.markitai.web.e2e (e2e.go).
-    ("Linux", "x86_64"): Build("linux/amd64", "desktop/web/build/e2e/linux-amd64", "markitai-web", "bin/markitai", (),
+    # No application menu on Linux; its window's class is the app's name, dev.markitai.app.e2e (e2e.go).
+    ("Linux", "x86_64"): Build("linux/amd64", "desktop/web/build/e2e/linux-amd64", "markitai-desktop", "bin/markitai", (),
                                {"LANGUAGE": "en"},
                                {"XDG_CONFIG_HOME": ".config", "XDG_DATA_HOME": ".local/share",
                                 "XDG_CACHE_HOME": ".cache", "XDG_STATE_HOME": ".local/state"}, "/bin/bash",
                                LINUX_CLOSE),
     # The app takes Explorer's environment, as the process's own.
-    ("Windows", "AMD64"): Build("windows/amd64", "desktop/web/build/e2e/windows-amd64", "Markitai Web.exe",
+    ("Windows", "AMD64"): Build("windows/amd64", "desktop/web/build/e2e/windows-amd64", "Markitai.exe",
                                 "bin/markitai.exe", (), {},
                                 {"APPDATA": "AppData/Roaming", "LOCALAPPDATA": "AppData/Local",
                                  "TEMP": "AppData/Local/Temp", "TMP": "AppData/Local/Temp"}, "", "close"),
@@ -181,8 +181,8 @@ LISTENING = "Markitai server listening on http://127.0.0.1:"
 STOPPED_BY_APP = "The app that started this server stops it through standard input."
 DRAINING = "Server stopping: draining active conversions and saving history."
 STOPPING_NOW = "Server stopping now: running conversions are abandoned"
-# The e2e build's name (desktop/web/e2e.go), which its application menu shows.
-APP_NAME = "Markitai Web E2E"
+# The e2e build's name (desktop/web/e2e.go / main_macos.m), which its application menu shows.
+APP_NAME = "Markitai E2E"
 # A4 in PDF points; Export PDF lays out on it (desktop/web/window.go).
 A4 = (595.28, 841.89)
 # Words of the workbench's sidebar, which an export of the preview must not print.
@@ -1658,7 +1658,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("round", help="evidence goes to .local/desktop-web-e2e/ROUND/")
     parser.add_argument("--only", help="comma-separated scenarios: " + ", ".join(SCENARIOS))
-    parser.add_argument("--app", type=Path, help="the e2e build: its Markitai Web.app, or its directory on Linux "
+    parser.add_argument("--app", type=Path, help="the e2e build: its Markitai.app, or its directory on Linux "
                                                      "and Windows")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9._-]+", args.round):
@@ -1668,7 +1668,7 @@ def main(argv=None):
     if unknown:
         parser.error(f"unknown scenarios: {', '.join(unknown)}")
     if BUILD is None:
-        raise SystemExit("The Markitai Web e2e runs the darwin/arm64 build on an Apple silicon Mac, the linux/amd64 "
+        raise SystemExit("The Markitai desktop e2e runs the darwin/arm64 build on an Apple silicon Mac, the linux/amd64 "
                          "build on x86_64 Linux, or the windows/amd64 build on x86-64 Windows")
     app = (args.app or ROOT / BUILD.path).resolve()
     if not os.access(app / BUILD.executable, os.X_OK):

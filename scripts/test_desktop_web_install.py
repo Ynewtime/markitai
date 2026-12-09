@@ -1,5 +1,5 @@
 """desktop_web_install.py against a child of this test, a stand-in server on loopback and a stand-in app; no
-Markitai Web and no markitai."""
+Markitai desktop app and no markitai."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import contextlib
@@ -21,12 +21,12 @@ import zlib
 from unittest import mock
 
 import desktop_web_install
-from desktop_web_install import (APP_ID, EXPECTED, PAGE, PAGE_NAME, SLUG, TOKEN_VARIABLE, Failure, Installed, Report,
-                                 alive, command, convert, exercise, listening, main, multipart, png,
+from desktop_web_install import (APP_ID, EXPECTED, LINUX_COMMAND, PAGE, PAGE_NAME, SLUG, TOKEN_VARIABLE, Failure,
+                                 Installed, Report, alive, command, convert, exercise, listening, main, multipart, png,
                                  process_command, process_environment, run_archive, run_darwin, run_debian,
                                  serve_token, started_by, user_environment, wait_for)
 
-# The systems Markitai Web ships for, where an installed app's server is read.
+# The systems Markitai ships for, where an installed app's server is read.
 SHIPPED_HOSTS = {("Darwin", "arm64"), ("Linux", "x86_64"), ("Windows", "AMD64")}
 TOKEN = "stand-in-token"
 # Where `run` installs, and so where a process's command and windows are read.
@@ -148,7 +148,7 @@ class EnvironmentTests(unittest.TestCase):
                              {"PATH": "C:\\bin", "EMPTY": "", "NAME": "a=b"})
 
     @unittest.skipUnless((platform.system(), platform.machine()) in SHIPPED_HOSTS,
-                         "an installed app's server is read on the systems Markitai Web ships for")
+                         "an installed app's server is read on the systems Markitai ships for")
     def test_a_child_s_environment_is_what_it_was_started_with(self):
         with child(**{TOKEN_VARIABLE: TOKEN, "MARKITAI_WEB_INSTALL_TEST": "two words, 中文"}) as pid:
             environment = process_environment(pid)
@@ -157,7 +157,7 @@ class EnvironmentTests(unittest.TestCase):
             self.assertEqual(serve_token(pid), TOKEN)
 
     @unittest.skipUnless((platform.system(), platform.machine()) in SHIPPED_HOSTS,
-                         "an installed app's server is read on the systems Markitai Web ships for")
+                         "an installed app's server is read on the systems Markitai ships for")
     def test_a_process_without_the_token_is_not_the_app_s_server(self):
         environment = {name: value for name, value in os.environ.items() if name != TOKEN_VARIABLE}
         process = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE,
@@ -389,18 +389,18 @@ class RunTests(unittest.TestCase):
         self.assertEqual((self.work / "evidence/install.log").read_text(encoding="utf-8"), output.getvalue())
 
     def test_an_app_that_is_already_there_is_left_alone(self):
-        (self.work / "Markitai Web.app").mkdir()
-        (self.work / "Markitai Web.app/kept").write_text("a user's", encoding="utf-8")
+        (self.work / "Markitai.app").mkdir()
+        (self.work / "Markitai.app/kept").write_text("a user's", encoding="utf-8")
         with mock.patch.object(desktop_web_install, "command") as ran:
-            with self.assertRaisesRegex(Failure, "Markitai Web.app is already there"):
+            with self.assertRaisesRegex(Failure, "Markitai.app is already there"):
                 run_darwin(self.work / "image.dmg", Report(), applications=self.work)
         ran.assert_not_called()
-        self.assertEqual((self.work / "Markitai Web.app/kept").read_text(encoding="utf-8"), "a user's")
+        self.assertEqual((self.work / "Markitai.app/kept").read_text(encoding="utf-8"), "a user's")
 
     def test_an_app_that_already_runs_stops_the_check_before_anything_is_installed(self):
-        listed = "    1 /sbin/launchd\n  359 /Volumes/Elsewhere/Markitai Web.app/Contents/MacOS/Markitai Web\n"
+        listed = "    1 /sbin/launchd\n  359 /Volumes/Elsewhere/Markitai.app/Contents/MacOS/Markitai\n"
         with mock.patch.object(desktop_web_install, "command", return_value=listed) as ran:
-            with self.assertRaisesRegex(Failure, r"Markitai Web already runs \(process 359\)"):
+            with self.assertRaisesRegex(Failure, r"Markitai already runs \(process 359\)"):
                 run_darwin(self.work / "image.dmg", Report(), applications=self.work)
         ran.assert_called_once_with(["ps", "-A", "-o", "pid=,comm="])
         self.assertEqual(list(self.work.iterdir()), [])
@@ -420,7 +420,7 @@ class RunTests(unittest.TestCase):
             shutil.copy("/bin/sh", bundled)
             waits = "read line"
         (folder / "app.py").write_text(STAND_IN_APP, encoding="utf-8")
-        program = folder / "Markitai Web"
+        program = folder / "Markitai"
         program.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{folder / "app.py"}" "{bundled}" "{waits}" '
                            f'"{origin}" "{TOKEN}" "{mode}"\n', encoding="utf-8")
         program.chmod(0o755)
@@ -526,7 +526,7 @@ class DebianTests(unittest.TestCase):
         self.root = Path(directory.name).resolve()
         self.package = self.root / f"{SLUG}_9.8.7_amd64.deb"
         self.package.write_bytes(b"!<arch>\n")
-        self.folder, self.link = self.root / "opt" / SLUG, self.root / "usr/bin" / SLUG
+        self.folder, self.link = self.root / "opt" / SLUG, self.root / "usr/bin" / LINUX_COMMAND
         self.entry = self.root / "usr/share/applications" / f"{APP_ID}.desktop"
         self.status, self.rooted, self.exercised = "unknown", [], []
 
@@ -562,12 +562,12 @@ class DebianTests(unittest.TestCase):
                 raise Failure("apt-get install exited 100: dpkg: error processing archive")
             for folder in (self.folder / "bin", self.folder / "licenses", self.link.parent, self.entry.parent):
                 folder.mkdir(parents=True)
-            for program in (self.folder / SLUG, self.folder / "bin/markitai"):
+            for program in (self.folder / LINUX_COMMAND, self.folder / "bin/markitai"):
                 program.write_text("#!/bin/sh\n", encoding="utf-8")
                 program.chmod(0o755)
             if install != "without its command":
-                self.link.symlink_to(f"../../opt/{SLUG}/{SLUG}")
-            self.entry.write_text(f"[Desktop Entry]\nExec={self.folder / SLUG}\n", encoding="utf-8")
+                self.link.symlink_to(f"../../opt/{SLUG}/{LINUX_COMMAND}")
+            self.entry.write_text(f"[Desktop Entry]\nExec={self.folder / LINUX_COMMAND}\n", encoding="utf-8")
             self.status = "installed"
             return ""
 
@@ -623,18 +623,18 @@ class DebianTests(unittest.TestCase):
 # removes them, and what %s names besides.
 INSTALL_SH = r"""#!/bin/sh
 set -eu
-app="$HOME/.local/markitai-web.app"
-entry="$HOME/.local/share/applications/dev.markitai.web.desktop"
+app="$HOME/.local/markitai.app"
+entry="$HOME/.local/share/applications/dev.markitai.app.desktop"
 if [ "${1:-}" = --uninstall ]; then
-	rm -rf "$app" "$HOME/.local/bin/markitai-web" "$entry" %s
-	echo "Uninstalled Markitai Web. Its settings and data are still in place."
+	rm -rf "$app" "$HOME/.local/bin/markitai-desktop" "$entry" %s
+	echo "Uninstalled Markitai. Its settings and data are still in place."
 	exit 0
 fi
-echo "Installing Markitai Web in $app"
+echo "Installing Markitai in $app"
 mkdir -p "$app" "$HOME/.local/bin" "$HOME/.local/share/applications"
-tar -xzf "$(dirname -- "$0")/markitai-web-9.8.7-linux-amd64.tar.gz" -C "$app"
-ln -sf "$app/markitai-web" "$HOME/.local/bin/markitai-web"
-printf 'Exec="%%s"\n' "$app/markitai-web" >"$entry"
+tar -xzf "$(dirname -- "$0")/markitai-9.8.7-linux-amd64.tar.gz" -C "$app"
+ln -sf "$app/markitai-desktop" "$HOME/.local/bin/markitai-desktop"
+printf 'Exec="%%s"\n' "$app/markitai-desktop" >"$entry"
 """
 
 
@@ -646,9 +646,9 @@ class ArchiveTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.build = Path(directory.name).resolve()
-        self.package = self.build / "markitai-web-9.8.7-linux-amd64.tar.gz"
+        self.package = self.build / "markitai-9.8.7-linux-amd64.tar.gz"
         with tarfile.open(self.package, "w:gz") as archive:
-            for name, mode in (("markitai-web", 0o755), ("bin/markitai", 0o755), ("licenses/markitai/LICENSE", 0o644)):
+            for name, mode in (("markitai-desktop", 0o755), ("bin/markitai", 0o755), ("licenses/markitai/LICENSE", 0o644)):
                 member = tarfile.TarInfo(name)
                 member.mode, member.size = mode, 3
                 archive.addfile(member, io.BytesIO(b"MIT"))
@@ -663,7 +663,7 @@ class ArchiveTests(unittest.TestCase):
             (home / app.logs).mkdir(parents=True)
             (home / app.logs / "serve.log").write_text("Markitai server listening\n", encoding="utf-8")
             (home / app.data / "web.json").write_text("{}", encoding="utf-8")
-            self.works.append((work, app, os.path.realpath(app.program), (home / ".local/bin" / SLUG).is_symlink()))
+            self.works.append((work, app, os.path.realpath(app.program), (home / ".local/bin" / LINUX_COMMAND).is_symlink()))
 
         reported = Reported()
         with mock.patch.multiple(desktop_web_install, exercise=exercised, processes_named=lambda name: []), \
@@ -674,14 +674,14 @@ class ArchiveTests(unittest.TestCase):
     def test_install_sh_installs_in_the_check_s_home_and_uninstall_leaves_the_settings(self):
         report, lines = self.run_archive()
         self.assertEqual(lines, [
-            f"install.sh: Installing Markitai Web in ~/.local/{SLUG}.app",
+            f"install.sh: Installing Markitai in ~/.local/{SLUG}.app",
             f"ok   install.sh installs the app in ~/.local/{SLUG}.app with its markitai and licences, the command "
-            f"~/.local/bin/{SLUG} and the entry {APP_ID}.desktop",
-            "install.sh --uninstall: Uninstalled Markitai Web. Its settings and data are still in place.",
+            f"~/.local/bin/{LINUX_COMMAND} and the entry {APP_ID}.desktop",
+            "install.sh --uninstall: Uninstalled Markitai. Its settings and data are still in place.",
             "ok   install.sh --uninstall removes the app, its command and its entry",
             f"ok   and leaves the app's settings and its server's log (.config/{APP_ID} in HOME)"])
         (work, app, program, linked), = self.works
-        self.assertEqual((program, linked), (str(work / "home/.local" / f"{SLUG}.app" / SLUG), True))
+        self.assertEqual((program, linked), (str(work / "home/.local" / f"{SLUG}.app" / LINUX_COMMAND), True))
         self.assertEqual(app.markitai, work / "home/.local" / f"{SLUG}.app" / "bin/markitai")
         # The HOME was the check's own, and went with it.
         self.assertNotEqual(work / "home", Path.home())
@@ -694,7 +694,7 @@ class ArchiveTests(unittest.TestCase):
                          [f"FAIL and leaves the app's settings and its server's log (.config/{APP_ID} in HOME)"])
 
     def test_an_archive_without_install_sh_beside_it_is_not_installed(self):
-        with self.assertRaisesRegex(Failure, "no install.sh beside markitai-web-9.8.7-linux-amd64.tar.gz"):
+        with self.assertRaisesRegex(Failure, "no install.sh beside markitai-9.8.7-linux-amd64.tar.gz"):
             run_archive(self.package, Report())
 
 
@@ -725,7 +725,7 @@ class MainTests(unittest.TestCase):
     def test_run_is_for_the_systems_it_installs_on(self):
         with mock.patch.object(sys, "platform", "win32"):
             with self.assertRaisesRegex(SystemExit, "run installs the disk image on macOS"):
-                main(["run", "--package", "markitai-web-setup.exe"])
+                main(["run", "--package", "markitai-setup.exe"])
 
     def test_a_missing_package_fails_the_run(self):
         output = io.StringIO()
@@ -738,10 +738,10 @@ class MainTests(unittest.TestCase):
 
     def test_on_linux_the_app_needs_a_display_and_a_package_of_a_kind_it_installs(self):
         with tempfile.TemporaryDirectory() as work, mock.patch.object(sys, "platform", "linux"):
-            package = Path(work).resolve() / "markitai-web.rpm"
+            package = Path(work).resolve() / "markitai.rpm"
             package.write_bytes(b"rpm")
             for display, said in ((None, "FAIL the app needs an X display and DISPLAY names none"),
-                                  (":99", "FAIL markitai-web.rpm is neither the Debian package nor the .tar.gz")):
+                                  (":99", "FAIL markitai.rpm is neither the Debian package nor the .tar.gz")):
                 environment = {name: value for name, value in os.environ.items() if name != "DISPLAY"}
                 if display:
                     environment["DISPLAY"] = display
@@ -750,7 +750,7 @@ class MainTests(unittest.TestCase):
                     code = main(["run", "--package", str(package)])
                 lines = output.getvalue().splitlines()
                 self.assertEqual(code, 1)
-                self.assertTrue(lines[0].startswith("package: markitai-web.rpm, 3 bytes, sha256 "), lines)
+                self.assertTrue(lines[0].startswith("package: markitai.rpm, 3 bytes, sha256 "), lines)
                 self.assertRegex(lines[1], rf"^system: .+, X display {display or 'none'}$")
                 self.assertTrue(lines[2].startswith(said), lines)
                 self.assertEqual(lines[3:], ["1 check(s) failed"])
@@ -776,7 +776,7 @@ class MainTests(unittest.TestCase):
                                                             return_value={}):
             code, output = self.run_main(77, server.origin)
         self.assertEqual(code, 1)
-        self.assertEqual(output, f"FAIL process 77 has no {TOKEN_VARIABLE}: it is not a server Markitai Web started\n")
+        self.assertEqual(output, f"FAIL process 77 has no {TOKEN_VARIABLE}: it is not a server Markitai started\n")
         self.assertEqual(server.requests, [])
 
 

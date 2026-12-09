@@ -33,7 +33,7 @@ int main(int argc, const char *argv[]) {
 
         mw_macos_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        snprintf(cfg.app_name, sizeof(cfg.app_name), "Markitai Web");
+        snprintf(cfg.app_name, sizeof(cfg.app_name), "Markitai");
         NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"";
         snprintf(cfg.bundle_id, sizeof(cfg.bundle_id), "%s", bid.UTF8String ?: "");
 
@@ -44,12 +44,12 @@ int main(int argc, const char *argv[]) {
         const char *e2e_env = getenv("MARKITAI_WEB_E2E");
         if (e2e_env && e2e_env[0]) {
             if (![bid hasSuffix:@".e2e"]) {
-                fprintf(stderr, "markitai web e2e: the identifier \"%s\" is not an e2e build's, whose web data it would clear\n",
+                fprintf(stderr, "markitai e2e: the identifier \"%s\" is not an e2e build's, whose web data it would clear\n",
                         cfg.bundle_id);
                 return 1;
             }
             cfg.is_e2e = true;
-            snprintf(cfg.app_name, sizeof(cfg.app_name), "Markitai Web E2E");
+            snprintf(cfg.app_name, sizeof(cfg.app_name), "Markitai E2E");
             snprintf(cfg.e2e_dir, sizeof(cfg.e2e_dir), "%s", e2e_env);
             snprintf(cfg.user_data_dir, sizeof(cfg.user_data_dir), "%s/data", e2e_env);
             snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s/cache", e2e_env);

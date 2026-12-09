@@ -295,24 +295,27 @@ class RegistryTests(unittest.TestCase):
             self.assertTrue(target.startswith({"arm64": "aarch64-", "amd64": "x86_64-"}[goarch]))
 
     def test_no_artifact_takes_the_cli_archive_prefix(self):
-        check_artifacts(["Markitai Web.app", "markitai-web-2.3.2-arm64.dmg", "SHA256SUMS"])
-        with self.assertRaisesRegex(SystemExit, "markitai-v2.3.2-arm64.dmg"):
-            check_artifacts(["Markitai Web.app", "markitai-v2.3.2-arm64.dmg"])
+        check_artifacts(["Markitai.app", "markitai-2.3.2-arm64.dmg", "SHA256SUMS"])
+        with self.assertRaisesRegex(SystemExit, "markitai-cli-v2.3.2-arm64.dmg"):
+            check_artifacts(["Markitai.app", "markitai-cli-v2.3.2-arm64.dmg"])
 
     def test_the_disk_image_is_named_by_the_slug(self):
         mygo = json.loads((ROOT / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
-        self.assertEqual((mygo["name"], mygo["slug"], mygo["identifier"]),
-                         ("Markitai Web", "markitai-web", "dev.markitai.web"))
+        self.assertEqual((mygo["name"], mygo["slug"], mygo["identifier"], mygo["linux"]["command"]),
+                         ("Markitai", "markitai", "dev.markitai.app", "markitai-desktop"))
         self.assertFalse(mygo["slug"].startswith(desktop_web_build.CLI_ASSET_PREFIX))
 
     def test_macos_native_plist_and_clang_command(self):
         mygo = json.loads((ROOT / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
         prod = desktop_web_build.macos_info_plist(mygo, "9.8.7", e2e=False)
-        self.assertEqual(prod["CFBundleIdentifier"], "dev.markitai.web")
+        self.assertEqual(prod["CFBundleIdentifier"], "dev.markitai.app")
+        self.assertEqual(prod["CFBundleName"], "Markitai")
+        self.assertEqual(prod["CFBundleDisplayName"], "Markitai")
+        self.assertEqual(prod["CFBundleExecutable"], "Markitai")
         self.assertEqual(prod["CFBundleShortVersionString"], "9.8.7")
         self.assertEqual(prod["CFBundleLocalizations"], ["en", "zh-Hans", "ja"])
         e2e = desktop_web_build.macos_info_plist(mygo, "9.8.7", e2e=True)
-        self.assertEqual(e2e["CFBundleIdentifier"], "dev.markitai.web.e2e")
+        self.assertEqual(e2e["CFBundleIdentifier"], "dev.markitai.app.e2e")
         rel_cmd = desktop_web_build.macos_clang_command(ROOT, "darwin/arm64", Path("out"), e2e=False)
         self.assertIn("-flto", rel_cmd)
         self.assertNotIn("-DMARKITAI_E2E=1", rel_cmd)
@@ -399,16 +402,16 @@ class RegistryTests(unittest.TestCase):
 
     def test_linux_packages_are_named_by_the_slug(self):
         app, program, packages = layout("linux/amd64", "2.3.2")
-        self.assertEqual((app, program), ("markitai-web", "bin/markitai"))
-        self.assertEqual(packages, {"markitai-web_2.3.2_amd64.deb", "markitai-web-2.3.2-linux-amd64.tar.gz",
-                                    "install.sh", "PKGBUILD", "markitai-web-256x256.png", "markitai-web-512x512.png"})
+        self.assertEqual((app, program), ("markitai-desktop", "bin/markitai"))
+        self.assertEqual(packages, {"markitai_2.3.2_amd64.deb", "markitai-2.3.2-linux-amd64.tar.gz",
+                                    "install.sh", "PKGBUILD", "markitai-256x256.png", "markitai-512x512.png"})
         check_artifacts([app, *packages])
-        self.assertIn("markitai-web_2.4.0~rc.1_amd64.deb", layout("linux/amd64", "2.4.0-rc.1")[2])
+        self.assertIn("markitai_2.4.0~rc.1_amd64.deb", layout("linux/amd64", "2.4.0-rc.1")[2])
 
     def test_the_windows_installer_is_named_by_the_slug(self):
         app, program, packages = layout("windows/amd64", "2.3.2")
-        self.assertEqual((app, program), ("Markitai Web.exe", "bin/markitai.exe"))
-        self.assertEqual(packages, {"markitai-web-setup-2.3.2-amd64.exe"})
+        self.assertEqual((app, program), ("Markitai.exe", "bin/markitai.exe"))
+        self.assertEqual(packages, {"markitai-setup-2.3.2-amd64.exe"})
         check_artifacts([app, *packages])
 
     def test_the_e2e_build_keeps_the_inspector_and_its_own_directory(self):
@@ -453,8 +456,8 @@ class E2EProjectTests(unittest.TestCase):
 INSTALL_SH = """#!/bin/sh
 set -eu
 
-app_name='Markitai Web'
-name='markitai-web'
+app_name='Markitai'
+name='markitai'
 
 fail() {
 \techo "install.sh: $*" >&2
@@ -538,7 +541,7 @@ def entry_keys(text):
 
 
 # A file of the markitai archive's attribution, past 100 characters even without the Debian package's
-# ./opt/markitai-web/, as the attribution's longest are: a tar header's name field does not hold it.
+# ./opt/markitai/, as the attribution's longest are: a tar header's name field does not hold it.
 LONG_NAME = "licenses/markitai/licenses/upstream/local-evidence/wasm-bindgen-macro-support-0.2.100/src/Cargo.toml.orig"
 
 
@@ -555,7 +558,7 @@ class MygoLinux:
         config = json.loads((self.root / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
         linux = config["linux"]
         return (f"[Desktop Entry]\nType=Application\nName={config['name']}\nComment={linux['comment']}\n"
-                f"Exec={run}\nIcon=markitai-web\nCategories={';'.join(linux['categories'])};\n"
+                f"Exec={run}\nIcon=markitai\nCategories={';'.join(linux['categories'])};\n"
                 f"Terminal=false\n{self.tail}").encode()
 
     def __call__(self, arguments, cwd, environment=None, capture=False):
@@ -567,8 +570,8 @@ class MygoLinux:
                ("licenses/markitai", 0o755, None), ("licenses/markitai/LICENSE", 0o644, b"MIT"),
                *(("/".join(parts[:count]), 0o755, None) for count in range(3, len(parts))),
                (LONG_NAME, 0o644, b"[package]"),
-               ("markitai-web", 0o755, b"\x7fELF"), ("markitai-web.desktop", 0o644, self.entry("markitai-web")),
-               ("markitai-web.png", 0o644, b"png")]
+               ("markitai-desktop", 0o755, b"\x7fELF"), ("markitai.desktop", 0o644, self.entry("markitai-desktop")),
+               ("markitai.png", 0o644, b"png")]
         for name, mode, data in app:
             if data is None:
                 (out / name).mkdir()
@@ -577,19 +580,19 @@ class MygoLinux:
                 (out / name).chmod(mode)
         archive = tar_gz(app)
         icons = {"256x256": b"png 256", "512x512": b"png 512"}
-        data = [(name, 0o755, None) for name in ["opt", "opt/markitai-web", "usr", "usr/share",
+        data = [(name, 0o755, None) for name in ["opt", "opt/markitai", "usr", "usr/share",
                                                   "usr/share/applications"]]
-        data += [(f"opt/markitai-web/{name}", mode, body) for name, mode, body in app
-                 if name not in ("markitai-web.desktop", "markitai-web.png")]
-        data += [("usr/bin", 0o755, None), ("usr/bin/markitai-web", 0o777, "../../opt/markitai-web/markitai-web"),
-                 ("usr/share/applications/markitai-web.desktop", 0o644, self.entry("/opt/markitai-web/markitai-web"))]
-        data += [(f"usr/share/icons/hicolor/{size}/apps/markitai-web.png", 0o644, body) for size, body in icons.items()]
+        data += [(f"opt/markitai/{name}", mode, body) for name, mode, body in app
+                 if name not in ("markitai.desktop", "markitai.png")]
+        data += [("usr/bin", 0o755, None), ("usr/bin/markitai-desktop", 0o777, "../../opt/markitai/markitai-desktop"),
+                 ("usr/share/applications/markitai.desktop", 0o644, self.entry("/opt/markitai/markitai-desktop"))]
+        data += [(f"usr/share/icons/hicolor/{size}/apps/markitai.png", 0o644, body) for size, body in icons.items()]
         md5sums = "".join(f"{hashlib.md5(body).hexdigest()}  {name}\n" for name, _, body in data
                           if isinstance(body, bytes)).encode()
-        control = (f"Package: markitai-web\nVersion: {VERSION}\nArchitecture: amd64\n"
+        control = (f"Package: markitai\nVersion: {VERSION}\nArchitecture: amd64\n"
                    f"Maintainer: {config['linux']['maintainer']}\nInstalled-Size: 1\n"
                    "Depends: libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0\nSection: utils\nPriority: optional\n"
-                   f"Description: {config['linux']['comment']}\n Markitai Web is a desktop application.\n").encode()
+                   f"Description: {config['linux']['comment']}\n Markitai is a desktop application.\n").encode()
         deb = b"!<arch>\n"
         for name, body in [("debian-binary", b"2.0\n"),
                            ("control.tar.gz", tar_gz([("control", 0o644, control), ("md5sums", 0o644, md5sums)],
@@ -597,29 +600,29 @@ class MygoLinux:
                            ("data.tar.gz", tar_gz(data, "./", "root"))]:
             deb += f"{name:<16}{1_790_000_000:<12}{0:<6}{0:<6}{'100644':<8}{len(body):<10}`\n".encode() + body
             deb += b"\n" if len(body) % 2 else b""
-        entry = self.entry("/opt/markitai-web/markitai-web").decode()
-        sources = {f"markitai-web-{VERSION}-linux-amd64.tar.gz": archive,
-                   **{f"markitai-web-{size}.png": body for size, body in icons.items()}}
+        entry = self.entry("/opt/markitai/markitai-desktop").decode()
+        sources = {f"markitai-{VERSION}-linux-amd64.tar.gz": archive,
+                   **{f"markitai-{size}.png": body for size, body in icons.items()}}
         pkgbuild = (
             f"# Maintainer: {config['linux']['maintainer']}\n"
             "# Written by mygo build next to the app's archive: makepkg -si packages\n"
             "# the app for Arch Linux and installs it.\n"
-            f"pkgname='markitai-web'\npkgver='{VERSION}'\npkgrel=1\npkgdesc='{config['linux']['comment']}'\n"
+            f"pkgname='markitai'\npkgver='{VERSION}'\npkgrel=1\npkgdesc='{config['linux']['comment']}'\n"
             "arch=('x86_64')\nlicense=('LicenseRef-custom')\ndepends=('gtk3' 'webkit2gtk-4.1')\n"
             "options=('!strip' '!debug')\n"
             f"source=({' '.join(repr(name) for name in sources)})\n"
             f"sha256sums=({' '.join(repr(hashlib.sha256(body).hexdigest()) for body in sources.values())})\n\n"
-            "package() {\n\tcd \"$srcdir\"\n\tinstall -d \"$pkgdir\"/opt/markitai-web\n"
-            "\tcp -dR -- bin licenses markitai-web \"$pkgdir\"/opt/markitai-web/\n"
+            "package() {\n\tcd \"$srcdir\"\n\tinstall -d \"$pkgdir\"/opt/markitai\n"
+            "\tcp -dR -- bin licenses markitai-desktop \"$pkgdir\"/opt/markitai/\n"
             "\t# The modes of the Debian package: 755 for directories and programs, 644\n\t# for the other files.\n"
-            "\tfind \"$pkgdir\"/opt/markitai-web -type d -exec chmod 755 {} +\n"
+            "\tfind \"$pkgdir\"/opt/markitai -type d -exec chmod 755 {} +\n"
             "\tinstall -d \"$pkgdir\"/usr/bin\n"
-            "\tln -s ../../opt/markitai-web/markitai-web \"$pkgdir\"/usr/bin/markitai-web\n"
+            "\tln -s ../../opt/markitai/markitai-desktop \"$pkgdir\"/usr/bin/markitai-desktop\n"
             f"\tprintf '%s' '{entry}' |\n"
-            "\t\tinstall -Dm644 /dev/stdin \"$pkgdir\"/usr/share/applications/markitai-web.desktop\n"
-            + "".join(f"\tinstall -Dm644 markitai-web-{size}.png \"$pkgdir\"/usr/share/icons/hicolor/{size}/apps/"
-                      "markitai-web.png\n" for size in icons) + "}\n").encode()
-        packages = {**sources, f"markitai-web_{VERSION}_amd64.deb": deb, "PKGBUILD": pkgbuild,
+            "\t\tinstall -Dm644 /dev/stdin \"$pkgdir\"/usr/share/applications/markitai.desktop\n"
+            + "".join(f"\tinstall -Dm644 markitai-{size}.png \"$pkgdir\"/usr/share/icons/hicolor/{size}/apps/"
+                      "markitai.png\n" for size in icons) + "}\n").encode()
+        packages = {**sources, f"markitai_{VERSION}_amd64.deb": deb, "PKGBUILD": pkgbuild,
                     "install.sh": INSTALL_SH.encode()}
         for name, body in packages.items():
             (out / name).write_bytes(body)
@@ -664,56 +667,64 @@ class LinuxPackageTests(unittest.TestCase):
 
     def assert_entry(self, data, run):
         keys = entry_keys(data.decode("utf-8"))
-        self.assertEqual((keys["Comment"], keys["Categories"]),
-                         ("Convert documents and web pages to Markdown", "Office;Utility;"))
+        self.assertEqual((keys["Name"], keys["Comment"], keys["Categories"]),
+                         ("Markitai", "Convert documents and web pages to Markdown", "Office;Utility;"))
         for key, value in ENTRY_KEYS.items():
             self.assertEqual(keys[key], value, key)
         self.assertEqual((keys["StartupWMClass"], keys["Exec"], keys["Icon"]),
-                         ("dev.markitai.web", run, "markitai-web"))
+                         ("dev.markitai.app", run, "markitai"))
 
     def test_every_package_installs_the_finished_entry_as_the_app_id(self):
         out = self.build()
-        self.assert_entry((out / "markitai-web.desktop").read_bytes(), "markitai-web")
+        self.assert_entry((out / "markitai.desktop").read_bytes(), "markitai-desktop")
 
         # Icons are valid downscaled PNGs at 256x256 and 512x512.
         for size in (256, 512):
-            raw = (out / f"markitai-web-{size}x{size}.png").read_bytes()
+            raw = (out / f"markitai-{size}x{size}.png").read_bytes()
             self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
             w, h = int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
             self.assertEqual((w, h), (size, size))
 
-        archive = (out / f"markitai-web-{VERSION}-linux-amd64.tar.gz").read_bytes()
+        archive = (out / f"markitai-{VERSION}-linux-amd64.tar.gz").read_bytes()
         files = read_tar(archive)
-        self.assert_entry(files["markitai-web.desktop"][1], "markitai-web")
+        self.assert_entry(files["markitai.desktop"][1], "markitai-desktop")
+        self.assertEqual(files["markitai-desktop"], (0o755, b"\x7fELF"))
         self.assertEqual(files["bin/markitai"], (0o755, b"#!/bin/sh\n"))
         self.assertEqual(files["licenses/markitai"], (0o755, None))
         self.assertNotIn("licenses/go", files)
 
         script = (out / "install.sh").read_text(encoding="utf-8")
-        self.assertIn('desktop_file="$data_home/applications/dev.markitai.web.desktop"', script)
+        self.assertIn('desktop_file="$data_home/applications/dev.markitai.app.desktop"', script)
+        self.assertIn("cmd_name='markitai-desktop'", script)
 
         pkgbuild = (out / "PKGBUILD").read_text(encoding="utf-8")
+        self.assertIn("pkgname='markitai'", pkgbuild)
         self.assertIn(f"sha256sums=('{hashlib.sha256(archive).hexdigest()}' ", pkgbuild)
         self.assertIn("license=('MIT')", pkgbuild)
-        self.assertIn('\tln -s ../../../opt/markitai-web/licenses "$pkgdir"/usr/share/licenses/markitai-web\n',
+        self.assertIn('\tln -s ../../../opt/markitai/licenses "$pkgdir"/usr/share/licenses/markitai\n',
                       pkgbuild)
+        self.assertIn('\tln -s ../../opt/markitai/markitai-desktop "$pkgdir"/usr/bin/markitai-desktop\n',
+                      pkgbuild)
+        self.assertNotIn('/usr/bin/markitai\n', pkgbuild)
         inline = pkgbuild.split("printf '%s' '")[1].split("' |\n")[0]
-        self.assert_entry(inline.encode(), "/opt/markitai-web/markitai-web")
-        self.assertIn('install -Dm644 /dev/stdin "$pkgdir"/usr/share/applications/dev.markitai.web.desktop\n', pkgbuild)
-        self.assertNotIn("applications/markitai-web.desktop", pkgbuild)
+        self.assert_entry(inline.encode(), "/opt/markitai/markitai-desktop")
+        self.assertIn('install -Dm644 /dev/stdin "$pkgdir"/usr/share/applications/dev.markitai.app.desktop\n', pkgbuild)
+        self.assertNotIn("applications/markitai.desktop", pkgbuild)
 
-        members = read_ar((out / f"markitai-web_{VERSION}_amd64.deb").read_bytes(), "deb")
+        members = read_ar((out / f"markitai_{VERSION}_amd64.deb").read_bytes(), "deb")
         self.assertEqual([header[:16].strip() for header, _ in members],
                          [b"debian-binary", b"control.tar.gz", b"data.tar.xz"])
         control, data = read_tar(members[1][1]), read_tar(members[2][1])
-        self.assertNotIn("./usr/share/applications/markitai-web.desktop", data)
-        self.assert_entry(data["./usr/share/applications/dev.markitai.web.desktop"][1],
-                                 "/opt/markitai-web/markitai-web")
-        self.assertEqual(data["./usr/bin/markitai-web"], (0o777, "../../opt/markitai-web/markitai-web"))
+        self.assertNotIn("./usr/share/applications/markitai.desktop", data)
+        self.assertNotIn("./usr/bin/markitai", data)
+        self.assert_entry(data["./usr/share/applications/dev.markitai.app.desktop"][1],
+                          "/opt/markitai/markitai-desktop")
+        self.assertEqual(data["./usr/bin/markitai-desktop"], (0o777, "../../opt/markitai/markitai-desktop"))
         listed = dict(reversed(line.split("  ", 1)) for line in control["./md5sums"][1].decode().splitlines())
         self.assertEqual(listed, {name[2:]: hashlib.md5(body).hexdigest() for name, (_, body) in data.items()
                                   if isinstance(body, bytes)})
         fields = control["./control"][1].decode()
+        self.assertIn("Package: markitai\n", fields)
         self.assertIn("Maintainer: Ynewtime <27655771+Ynewtime@users.noreply.github.com>\n", fields)
         # GTK's own file chooser draws its icons with the loader the package recommends.
         self.assertIn("Depends: libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0\nRecommends: librsvg2-common\n"
@@ -721,12 +732,12 @@ class LinuxPackageTests(unittest.TestCase):
         description = fields.split("Description: Convert documents and web pages to Markdown\n")[1]
         self.assertTrue(all(line.startswith(" ") and len(line) <= 80 for line in description.splitlines()))
         self.assertEqual(" ".join(line.strip() for line in description.splitlines()), DEB_DESCRIPTION)
-        self.assertTrue(DEB_DESCRIPTION.startswith("Markitai Web "))
+        self.assertTrue(DEB_DESCRIPTION.startswith("Markitai "))
 
     def test_the_debian_package_keeps_long_names_as_dpkg_reads_them(self):
         out = self.build()
-        members = read_ar((out / f"markitai-web_{VERSION}_amd64.deb").read_bytes(), "deb")
-        installed = "./opt/markitai-web/" + LONG_NAME
+        members = read_ar((out / f"markitai_{VERSION}_amd64.deb").read_bytes(), "deb")
+        installed = "./opt/markitai/" + LONG_NAME
         self.assertGreater(len(installed), 100)
         for _, body in members[1:]:
             # Files, links, directories and GNU's long names and link targets: dpkg refuses a pax
@@ -734,7 +745,7 @@ class LinuxPackageTests(unittest.TestCase):
             self.assertLessEqual(set(tar_flags(body)), {"0", "2", "5", "L", "K"})
         self.assertIn("L", tar_flags(members[2][1]))
         self.assertEqual(read_tar(members[2][1])[installed], (0o644, b"[package]"))
-        archive = (out / f"markitai-web-{VERSION}-linux-amd64.tar.gz").read_bytes()
+        archive = (out / f"markitai-{VERSION}-linux-amd64.tar.gz").read_bytes()
         self.assertEqual(read_tar(archive)[LONG_NAME], (0o644, b"[package]"))
         # The archive install.sh and makepkg read is the same kind of tar.
         self.assertLessEqual(set(tar_flags(archive)), {"0", "2", "5", "L", "K"})
@@ -744,7 +755,7 @@ class LinuxPackageTests(unittest.TestCase):
         tree = self.directory / "walk_tree"
         (tree / "bin").mkdir(parents=True)
         (tree / "licenses").mkdir(parents=True)
-        app_bin = tree / "markitai-web"
+        app_bin = tree / "markitai-desktop"
         cli_bin = tree / "bin/markitai"
         regular = tree / "licenses/LICENSE"
         script = tree / "extra-exec"
@@ -763,7 +774,7 @@ class LinuxPackageTests(unittest.TestCase):
             entries = {
                 name: (mode, body)
                 for name, mode, body in desktop_web_build._walk_tree_entries(
-                    tree, executables={"markitai-web", "bin/markitai"}
+                    tree, executables={"markitai-desktop", "bin/markitai"}
                 )
             }
             default_entries = {
@@ -771,11 +782,11 @@ class LinuxPackageTests(unittest.TestCase):
                 for name, mode, _ in desktop_web_build._walk_tree_entries(tree)
             }
         self.assertEqual(entries["bin"], (0o755, None))
-        self.assertEqual(entries["markitai-web"], (0o755, b"\x7fELF"))
+        self.assertEqual(entries["markitai-desktop"], (0o755, b"\x7fELF"))
         self.assertEqual(entries["bin/markitai"], (0o755, b"#!/bin/sh\n"))
         self.assertEqual(entries["licenses/LICENSE"], (0o644, b"MIT"))
         self.assertEqual(entries["extra-exec"], (0o644, b"#!/bin/sh\n"))
-        self.assertEqual(default_entries["markitai-web"], 0o644)
+        self.assertEqual(default_entries["markitai-desktop"], 0o644)
         self.assertEqual(default_entries["licenses/LICENSE"], 0o644)
 
         # On POSIX, real execute bits are preserved alongside explicit executables.
@@ -783,10 +794,10 @@ class LinuxPackageTests(unittest.TestCase):
             posix_entries = {
                 name: mode
                 for name, mode, _ in desktop_web_build._walk_tree_entries(
-                    tree, executables={"markitai-web"}
+                    tree, executables={"markitai-desktop"}
                 )
             }
-            self.assertEqual(posix_entries["markitai-web"], 0o755)
+            self.assertEqual(posix_entries["markitai-desktop"], 0o755)
             self.assertEqual(posix_entries["extra-exec"], 0o755)
             self.assertEqual(posix_entries["licenses/LICENSE"], 0o644)
 
@@ -794,15 +805,37 @@ class LinuxPackageTests(unittest.TestCase):
         out = self.build(e2e=True)
         self.assertEqual(out, self.repo.root / APP_DIR / "build/e2e/linux-amd64")
         self.assertEqual(sorted(path.name for path in out.iterdir()),
-                         ["bin", "licenses", "markitai-web", "markitai-web.desktop", "markitai-web.png"])
+                         ["bin", "licenses", "markitai-desktop", "markitai.desktop", "markitai.png"])
         self.assertTrue((out / "bin/markitai").is_file())
 
     def test_invalid_maintainer_fails(self):
         config = json.loads((self.repo.root / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
-        config["linux"]["maintainer"] = "Markitai Web"
+        config["linux"]["maintainer"] = "Markitai"
         (self.repo.root / APP_DIR / "mygo.json").write_text(json.dumps(config), encoding="utf-8")
         with self.assertRaisesRegex(SystemExit, "Maintainer is not 'Name <email>'|maintainer is not 'Name <email>'"):
             self.build()
+
+    def test_install_sh_never_shadows_or_removes_user_cli_markitai(self):
+        if os.name == "nt" or not shutil.which("sh"):
+            self.skipTest("install.sh runs on Linux; this needs a POSIX sh")
+        script = self.build() / "install.sh"
+        home = self.directory / "home-cli-safe"
+        user_bin = home / ".local/bin"
+        user_bin.mkdir(parents=True)
+        cli = user_bin / "markitai"
+        cli.write_text("#!/bin/sh\necho user-cli\n", encoding="utf-8")
+        cli.chmod(0o755)
+        environment = {"PATH": os.environ["PATH"], "HOME": str(home), "MARKITAI_HOME": str(home / ".markitai")}
+        res = bounded_run.run(["sh", str(script)], env=environment, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((user_bin / "markitai-desktop").is_symlink())
+        self.assertEqual(cli.read_text(encoding="utf-8"), "#!/bin/sh\necho user-cli\n")
+        self.assertFalse(cli.is_symlink())
+        res = bounded_run.run(["sh", str(script), "--uninstall"], env=environment, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((user_bin / "markitai-desktop").exists())
+        self.assertTrue(cli.is_file())
+        self.assertEqual(cli.read_text(encoding="utf-8"), "#!/bin/sh\necho user-cli\n")
 
     def test_uninstall_removes_the_mime_cache_it_leaves_with_no_type(self):
         if os.name == "nt" or not shutil.which("sh"):
@@ -817,11 +850,12 @@ class LinuxPackageTests(unittest.TestCase):
         for other in ["", "MimeType=text/plain;\n"]:
             with self.subTest(other_entry=bool(other)):
                 home = self.directory / f"home{len(other)}"
-                app = home / ".local/markitai-web.app"
+                app = home / ".local/markitai.app"
                 applications = home / ".local/share/applications"
                 app.mkdir(parents=True)
                 applications.mkdir(parents=True)
-                (applications / "dev.markitai.web.desktop").write_text(f'Exec="{app}/markitai-web"\n', encoding="utf-8")
+                (applications / "dev.markitai.app.desktop").write_text(
+                    f'Exec="{app}/markitai-desktop"\n', encoding="utf-8")
                 (applications / "other.desktop").write_text(f"[Desktop Entry]\n{other}", encoding="utf-8")
                 (applications / "mimeinfo.cache").write_text("[MIME Cache]\n", encoding="utf-8")
                 environment = {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "HOME": str(home),

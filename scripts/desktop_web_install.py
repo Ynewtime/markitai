@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Markitai Web as it is installed: what a release build's package must do once a user has it.
+"""Markitai desktop app as it is installed: what a release build's package must do once a user has it.
 
   run --package PATH [--evidence DIR]
         Install the package a release build made for this system, start the
@@ -11,7 +11,7 @@
         keeps the lines (install.log), the app's output (installed-app.log),
         its serve.log (installed-serve.log) and the screen once the window is
         up (installed-ready.png).
-        macOS: PATH is the disk image. Markitai Web.app goes from it to
+        macOS: PATH is the disk image. Markitai.app goes from it to
         /Applications, as dragging it there copies it; the check does not
         start when one is there or runs already. The image was never
         downloaded, so Gatekeeper is not asked about an app that is not
@@ -19,17 +19,17 @@
         Linux: PATH is the Debian package, or the .tar.gz with install.sh
         beside it. apt-get installs the package with its dependencies
         alone, as root (through sudo, which must not ask, when the check is
-        not root), the app runs as /usr/bin/markitai-web, and apt-get
+        not root), the app runs as /usr/bin/markitai-desktop, and apt-get
         removes the package and leaves what it depends on. install.sh
         installs the archive in the check's HOME, the app runs as
-        ~/.local/bin/markitai-web, and install.sh --uninstall removes it
+        ~/.local/bin/markitai-desktop, and install.sh --uninstall removes it
         and must leave its settings. The app needs an X display (DISPLAY),
         where the check finds its window and closes it as a window manager
         does for a user; a Wayland session's display is kept from the app.
         The check does not start when the package is installed or the app
         runs already.
   convert --pid PID --origin http://127.0.0.1:PORT
-        Convert a file with the `markitai serve` an installed Markitai Web
+        Convert a file with the `markitai serve` an installed Markitai
         started (PID is that server's, the app's child). The release build
         has no automation socket and keeps the server's token to itself and
         its child, so the token comes from where the app put it, the child's
@@ -64,13 +64,15 @@ import uuid
 import zlib
 
 # The app's name (desktop/web/mygo.json): its bundle, and its folders for logs and data.
-APP_NAME = "Markitai Web"
+APP_NAME = "Markitai"
 # Where a user drags the app from its disk image.
 APPLICATIONS = Path("/Applications")
-# On Linux, desktop/web/mygo.json's slug, which names the package, its folder and its command, and its
-# identifier, which names the app's folders in HOME and its entry in the applications menu.
-SLUG = "markitai-web"
-APP_ID = "dev.markitai.web"
+# On Linux, desktop/web/mygo.json's slug (which names the package and its folder), linux.command
+# (the desktop executable & PATH symlink, kept distinct from the CLI `markitai`), and identifier
+# (which names the app's folders in HOME and its entry in the applications menu).
+SLUG = "markitai"
+LINUX_COMMAND = "markitai-desktop"
+APP_ID = "dev.markitai.app"
 # What serve writes to serve.log (MARKITAI_LANG=en).
 LISTENING = re.compile(r"Markitai server listening on (http://127\.0\.0\.1:\d+)")
 DRAINING = "Server stopping: draining active conversions"
@@ -252,7 +254,7 @@ def serve_token(pid):
         raise Failure(f"process {pid}'s environment cannot be read: {error}") from error
     token = environment.get(TOKEN_VARIABLE)
     if not token:
-        raise Failure(f"process {pid} has no {TOKEN_VARIABLE}: it is not a server Markitai Web started")
+        raise Failure(f"process {pid} has no {TOKEN_VARIABLE}: it is not a server {APP_NAME} started")
     return token
 
 
@@ -727,7 +729,7 @@ def _x11_quit(process):
 
 
 class Installed(NamedTuple):
-    """An installed Markitai Web, as its system lays it out."""
+    """An installed Markitai desktop app, as its system lays it out."""
     program: Path  # the app
     markitai: Path  # the markitai it starts
     logs: Path  # where it keeps serve.log, from HOME
@@ -881,7 +883,7 @@ def run_darwin(package, report, evidence=None, applications=APPLICATIONS):
 
 
 def linux_app(program, markitai):
-    """Markitai Web on Linux, started as `program` with its markitai at `markitai`: its settings and its
+    """Markitai on Linux, started as `program` with its markitai at `markitai`: its settings and its
     server's log are in .config/APP_ID of HOME (docs/desktop-web.md), and bash is a new user's shell."""
     folder = Path(".config") / APP_ID
     return Installed(program, markitai, folder / "logs", folder, "/bin/bash", _x11_windows, _x11_screenshot,
@@ -900,7 +902,7 @@ def entry_runs(entry, program):
 def installed_whole(folder, link, entry):
     """Whether the app is in `folder` with its markitai and licences, `link` is its command and `entry`
     starts it."""
-    program = folder / SLUG
+    program = folder / LINUX_COMMAND
     return (os.access(program, os.X_OK) and os.access(folder / "bin/markitai", os.X_OK)
             and (folder / "licenses").is_dir() and os.path.realpath(link) == os.path.realpath(program)
             and entry_runs(entry, program))
@@ -918,12 +920,12 @@ def debian_installed(name):
 def run_debian(package, report, evidence=None, root=Path("/")):
     """The Debian package `package` installed by apt-get with what it depends on and no more, exercised as
     the command it installs, and removed. `root` is where the system's files are."""
-    folder, link = root / "opt" / SLUG, root / "usr/bin" / SLUG
+    folder, link = root / "opt" / SLUG, root / "usr/bin" / LINUX_COMMAND
     entry = root / "usr/share/applications" / f"{APP_ID}.desktop"
     if debian_installed(SLUG) or os.path.lexists(folder):
         raise Failure(f"{SLUG} is installed already: the check installs the package and removes it, and "
                       "replaces none")
-    not_running(SLUG)
+    not_running(LINUX_COMMAND)
     apt = ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]
     # Its real path: serve refuses a MARKITAI_HOME reached through a symbolic link.
     work = Path(tempfile.mkdtemp(prefix="markitai-installed-")).resolve()
@@ -954,11 +956,11 @@ def run_archive(package, report, evidence=None):
     script = package.parent / "install.sh"
     if not script.is_file():
         raise Failure(f"no install.sh beside {package.name}: it installs the archive beside it")
-    not_running(SLUG)
+    not_running(LINUX_COMMAND)
     work = Path(tempfile.mkdtemp(prefix="markitai-installed-")).resolve()
     try:
         home, markitai_home = homes(work)
-        folder, link = home / ".local" / f"{SLUG}.app", home / ".local/bin" / SLUG
+        folder, link = home / ".local" / f"{SLUG}.app", home / ".local/bin" / LINUX_COMMAND
         entry = home / ".local/share/applications" / f"{APP_ID}.desktop"
         app = linux_app(link, folder / "bin/markitai")
         environment = user_environment(home, markitai_home, app.shell)
@@ -971,7 +973,7 @@ def run_archive(package, report, evidence=None):
         install()
         if report.check(installed_whole(folder, link, entry),
                         f"install.sh installs the app in ~/.local/{folder.name} with its markitai and licences, "
-                        f"the command ~/.local/bin/{SLUG} and the entry {entry.name}"):
+                        f"the command ~/.local/bin/{LINUX_COMMAND} and the entry {entry.name}"):
             exercise(app, report, work, evidence)
         kept = [path for path in (home / app.data / "web.json", home / app.logs / "serve.log") if path.is_file()]
         install("--uninstall")

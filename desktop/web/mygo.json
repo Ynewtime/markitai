@@ -1,7 +1,7 @@
 {
-  "name": "Markitai Web",
-  "slug": "markitai-web",
-  "identifier": "dev.markitai.web",
+  "name": "Markitai",
+  "slug": "markitai",
+  "identifier": "dev.markitai.app",
   "version": "2.3.2",
   "copyright": "Copyright (c) 2026 Ynewtime",
   "icon": "../icon.png",
@@ -16,7 +16,7 @@
   "linux": {
     "comment": "Convert documents and web pages to Markdown",
     "categories": ["Office", "Utility"],
-    "command": "markitai-web",
+    "command": "markitai-desktop",
     "maintainer": "Ynewtime <27655771+Ynewtime@users.noreply.github.com>"
   },
   "windows": {

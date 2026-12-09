@@ -1,18 +1,18 @@
-; Markitai Web's additions to the Windows installer that mygo build writes
+; Markitai's additions to the Windows installer that mygo build writes
 ; (windows.installerInclude of mygo.json). mygo includes this file after
 ; MUI2.nsh, the pages and the languages, and before its own sections, so
 ; the sections here run first; it runs customInit in .onInit and
 ; customInstall at the end of the install.
 ;
-; - A folder that holds files, and is not Markitai Web's, is never the
+; - A folder that holds files, and is not Markitai's, is never the
 ;   install folder: the uninstaller removes the install folder with all it
 ;   holds (RMDir /r of mygo's script), so the user's files would go with it.
 ;   The directory page refuses it, and a silent install (/S /D=...) fails.
-; - An installed Markitai Web is updated in its folder: an install
+; - An installed Markitai is updated in its folder: an install
 ;   elsewhere would leave it there, still running, with nothing to
 ;   uninstall it. The directory page keeps that folder, and a silent
 ;   install elsewhere fails; moving it takes an uninstall first.
-; - A running Markitai Web is asked through its single-instance lock
+; - A running Markitai is asked through its single-instance lock
 ;   (--is-running), told what quitting it means, and quit at once
 ;   (--quit-now) when the install or the uninstall starts, so that one
 ;   started while the wizard was open is quit too, and leaving the wizard
@@ -20,29 +20,29 @@
 ;   after 10 s, would show the app's question about unfinished conversions,
 ;   whose answer the forced stop then ignores.
 
-!define MARKITAI_WEB_EXE "Markitai Web.exe"
-!define MARKITAI_WEB_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.web"
+!define MARKITAI_WEB_EXE "Markitai.exe"
+!define MARKITAI_WEB_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app"
 
-LangString MARKITAI_WEB_FOREIGN ${LANG_ENGLISH} "This folder holds other files. Choose an empty folder, or the one Markitai Web is installed in: uninstalling removes the install folder with everything in it."
-LangString MARKITAI_WEB_INSTALLED ${LANG_ENGLISH} "Markitai Web is installed in this folder, and Setup updates it here. To install it in another folder, uninstall it first."
-LangString MARKITAI_WEB_RUNNING ${LANG_ENGLISH} "Markitai Web is running. Setup will quit it, and conversions it has not finished will be stopped."
-LangString MARKITAI_WEB_RUNNING_UN ${LANG_ENGLISH} "Markitai Web is running. Uninstalling will quit it, and conversions it has not finished will be stopped."
+LangString MARKITAI_WEB_FOREIGN ${LANG_ENGLISH} "This folder holds other files. Choose an empty folder, or the one Markitai is installed in: uninstalling removes the install folder with everything in it."
+LangString MARKITAI_WEB_INSTALLED ${LANG_ENGLISH} "Markitai is installed in this folder, and Setup updates it here. To install it in another folder, uninstall it first."
+LangString MARKITAI_WEB_RUNNING ${LANG_ENGLISH} "Markitai is running. Setup will quit it, and conversions it has not finished will be stopped."
+LangString MARKITAI_WEB_RUNNING_UN ${LANG_ENGLISH} "Markitai is running. Uninstalling will quit it, and conversions it has not finished will be stopped."
 !ifdef LANG_SIMPCHINESE
-LangString MARKITAI_WEB_FOREIGN ${LANG_SIMPCHINESE} "这个文件夹里有其他文件。请选择一个空文件夹，或 Markitai Web 已安装的文件夹：卸载时会删除安装文件夹及其中的所有内容。"
-LangString MARKITAI_WEB_INSTALLED ${LANG_SIMPCHINESE} "Markitai Web 已安装在这个文件夹，安装程序会在这里更新它。要安装到其他文件夹，请先卸载它。"
-LangString MARKITAI_WEB_RUNNING ${LANG_SIMPCHINESE} "Markitai Web 正在运行。安装程序会退出它，尚未完成的转换会被停止。"
-LangString MARKITAI_WEB_RUNNING_UN ${LANG_SIMPCHINESE} "Markitai Web 正在运行。卸载会退出它，尚未完成的转换会被停止。"
+LangString MARKITAI_WEB_FOREIGN ${LANG_SIMPCHINESE} "这个文件夹里有其他文件。请选择一个空文件夹，或 Markitai 已安装的文件夹：卸载时会删除安装文件夹及其中的所有内容。"
+LangString MARKITAI_WEB_INSTALLED ${LANG_SIMPCHINESE} "Markitai 已安装在这个文件夹，安装程序会在这里更新它。要安装到其他文件夹，请先卸载它。"
+LangString MARKITAI_WEB_RUNNING ${LANG_SIMPCHINESE} "Markitai 正在运行。安装程序会退出它，尚未完成的转换会被停止。"
+LangString MARKITAI_WEB_RUNNING_UN ${LANG_SIMPCHINESE} "Markitai 正在运行。卸载会退出它，尚未完成的转换会被停止。"
 !endif
 !ifdef LANG_JAPANESE
-LangString MARKITAI_WEB_FOREIGN ${LANG_JAPANESE} "このフォルダーには他のファイルがあります。空のフォルダーか、Markitai Web がインストールされているフォルダーを選んでください。アンインストールすると、インストール先のフォルダーは中身ごと削除されます。"
-LangString MARKITAI_WEB_INSTALLED ${LANG_JAPANESE} "Markitai Web はこのフォルダーにインストールされていて、セットアップはここで更新します。別のフォルダーにインストールするには、先にアンインストールしてください。"
-LangString MARKITAI_WEB_RUNNING ${LANG_JAPANESE} "Markitai Web が実行中です。セットアップは Markitai Web を終了し、完了していない変換は停止されます。"
-LangString MARKITAI_WEB_RUNNING_UN ${LANG_JAPANESE} "Markitai Web が実行中です。アンインストールすると Markitai Web は終了し、完了していない変換は停止されます。"
+LangString MARKITAI_WEB_FOREIGN ${LANG_JAPANESE} "このフォルダーには他のファイルがあります。空のフォルダーか、Markitai がインストールされているフォルダーを選んでください。アンインストールすると、インストール先のフォルダーは中身ごと削除されます。"
+LangString MARKITAI_WEB_INSTALLED ${LANG_JAPANESE} "Markitai はこのフォルダーにインストールされていて、セットアップはここで更新します。別のフォルダーにインストールするには、先にアンインストールしてください。"
+LangString MARKITAI_WEB_RUNNING ${LANG_JAPANESE} "Markitai が実行中です。セットアップは Markitai を終了し、完了していない変換は停止されます。"
+LangString MARKITAI_WEB_RUNNING_UN ${LANG_JAPANESE} "Markitai が実行中です。アンインストールすると Markitai は終了し、完了していない変換は停止されます。"
 !endif
 
 Var MarkitaiWebIntro
 
-; Leaves on the stack the folder Markitai Web is installed in, the one its
+; Leaves on the stack the folder Markitai is installed in, the one its
 ; uninstall entry names when its program is there, else "".
 Function MarkitaiWebInstalled
   Push $0
@@ -53,8 +53,8 @@ Function MarkitaiWebInstalled
   Exch $0
 FunctionEnd
 
-; Leaves 1 on the stack when $INSTDIR holds files and is not Markitai Web's
-; folder, else 0. Markitai Web's is the one its uninstall entry names, or
+; Leaves 1 on the stack when $INSTDIR holds files and is not Markitai's
+; folder, else 0. Markitai's is the one its uninstall entry names, or
 ; one holding both its program and its uninstaller.
 !macro MarkitaiWebForeign un
 Function ${un}MarkitaiWebForeign
@@ -94,7 +94,7 @@ FunctionEnd
 !macroend
 !insertmacro MarkitaiWebForeign ""
 
-; Quits a running Markitai Web once the user agrees, asking with the
+; Quits a running Markitai once the user agrees, asking with the
 ; message on the stack; a silent run agrees. Aborts when the user does not.
 ; Only the app that customInstall registered in $INSTDIR is asked: a build
 ; from before these requests would take them for a launch, open its
@@ -163,9 +163,9 @@ FunctionEnd
   markitai_web_ok:
 !macroend
 
-; The directory page. An installed Markitai Web's folder stays: the field
+; The directory page. An installed Markitai's folder stays: the field
 ; is read-only, Browse is off, and the page's text says why. Otherwise Next
-; stays off for a folder that is not Markitai Web's and holds files, and
+; stays off for a folder that is not Markitai's and holds files, and
 ; the page's text says why; it keeps the page's own text, read the first
 ; time, for the other folders.
 Function .onVerifyInstDir

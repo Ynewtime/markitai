@@ -167,17 +167,17 @@ TEST(routing_and_titles_and_filenames) {
 
     char title[128];
     mw_window_title("", title, sizeof(title));
-    assert(strcmp(title, "Markitai Web") == 0);
+    assert(strcmp(title, "Markitai") == 0);
     mw_window_title("Convert \xC2\xB7 Markitai", title, sizeof(title));
-    assert(strcmp(title, "Convert \xC2\xB7 Markitai Web") == 0);
+    assert(strcmp(title, "Convert \xC2\xB7 Markitai") == 0);
     mw_window_title("Doc", title, sizeof(title));
-    assert(strcmp(title, "Doc \xC2\xB7 Markitai Web") == 0);
+    assert(strcmp(title, "Doc \xC2\xB7 Markitai") == 0);
 
     char fn[256];
     mw_file_name("a/b:c*d?e\"f<g>h|i", fn, sizeof(fn));
     assert(strcmp(fn, "a-b-c-d-e-f-g-h-i") == 0);
     mw_file_name("  ...  ", fn, sizeof(fn));
-    assert(strcmp(fn, "Markitai Web") == 0);
+    assert(strcmp(fn, "Markitai") == 0);
 
     int w = 0, h = 0;
     mw_fit_size(1280, 860, 1280, 800, &w, &h);

@@ -1,6 +1,6 @@
 name: Desktop Web
 
-# Markitai Web (docs/desktop-web.md), in a job for each system `platforms`
+# Markitai desktop app (docs/desktop-web.md), in a job for each system `platforms`
 # names, all three by default: the markitai archive built as release.yml builds
 # it, staged into the app; desktop_web_build.py vet; the release build's package
 # installed, the app run from it, a file converted by the server it starts, and
@@ -127,7 +127,7 @@ jobs:
         if: inputs.archive != 'artifact' && steps.archive.outputs.cache-hit != 'true'
         env:
           VERSION: ${{ steps.cli.outputs.version }}
-        run: python scripts/release_build.py smoke --target "$TARGET" dist/markitai-v"$VERSION"-"$TARGET".*
+        run: python scripts/release_build.py smoke --target "$TARGET" dist/markitai-cli-v"$VERSION"-"$TARGET".*
       - name: Keep the archive
         if: inputs.archive != 'artifact' && steps.archive.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -140,7 +140,7 @@ jobs:
         id: stage
         env:
           VERSION: ${{ steps.cli.outputs.version }}
-        run: python scripts/desktop_web_build.py stage --archive dist/markitai-v"$VERSION"-"$TARGET".*
+        run: python scripts/desktop_web_build.py stage --archive dist/markitai-cli-v"$VERSION"-"$TARGET".*
       - name: Vet and test
         run: |
           python scripts/desktop_web_build.py vet
@@ -157,10 +157,10 @@ jobs:
         if: ${{ !cancelled() && steps.app.outcome == 'success' && matrix.platform == 'darwin-arm64' }}
         run: |
           mkdir -p .local/desktop-web-install
-          built=(dist/markitai-v*.tar.gz "desktop/web/build/$BUILD/Markitai Web.app/Contents/MacOS/Markitai Web"
-                 "desktop/web/build/$BUILD/Markitai Web.app/Contents/Resources/bin/markitai" desktop/web/build/"$BUILD"/markitai-web-*.dmg)
+          built=(dist/markitai-cli-v*.tar.gz "desktop/web/build/$BUILD/Markitai.app/Contents/MacOS/Markitai"
+                 "desktop/web/build/$BUILD/Markitai.app/Contents/Resources/bin/markitai" desktop/web/build/"$BUILD"/markitai-*.dmg)
           # The e2e build, where this run made one.
-          e2e="desktop/web/build/e2e/$BUILD/Markitai Web.app/Contents/MacOS/Markitai Web"
+          e2e="desktop/web/build/e2e/$BUILD/Markitai.app/Contents/MacOS/Markitai"
           if [ -f "$e2e" ]; then built+=("$e2e"); fi
           sha256sum "${built[@]}" | tee .local/desktop-web-install/sha256.txt
           git rev-parse HEAD | tee .local/desktop-web-install/commit.txt
@@ -170,10 +170,10 @@ jobs:
         run: |
           mkdir -p .local/desktop-web-install
           out=desktop/web/build/$BUILD
-          built=(dist/markitai-v*.tar.gz "$out"/markitai-web "$out"/bin/markitai "$out"/markitai-web_*.deb
-                 "$out"/markitai-web-*-linux-amd64.tar.gz "$out"/install.sh "$out"/PKGBUILD)
+          built=(dist/markitai-cli-v*.tar.gz "$out"/markitai-desktop "$out"/bin/markitai "$out"/markitai_*.deb
+                 "$out"/markitai-*-linux-amd64.tar.gz "$out"/install.sh "$out"/PKGBUILD)
           # The e2e build, where this run made one.
-          e2e=desktop/web/build/e2e/$BUILD/markitai-web
+          e2e=desktop/web/build/e2e/$BUILD/markitai-desktop
           if [ -f "$e2e" ]; then built+=("$e2e"); fi
           sha256sum "${built[@]}" | tee .local/desktop-web-install/sha256.txt
           git rev-parse HEAD | tee .local/desktop-web-install/commit.txt
@@ -182,10 +182,10 @@ jobs:
         if: ${{ !cancelled() && steps.e2e.outcome != 'failure' && steps.app.outcome == 'success' && matrix.platform == 'windows-amd64' }}
         run: |
           mkdir -p .local/desktop-web-install
-          built=(dist/markitai-v*.zip "desktop/web/build/windows-amd64/Markitai Web.exe" desktop/web/build/windows-amd64/bin/markitai.exe
-                 desktop/web/build/windows-amd64/markitai-web-setup-*.exe)
+          built=(dist/markitai-cli-v*.zip "desktop/web/build/windows-amd64/Markitai.exe" desktop/web/build/windows-amd64/bin/markitai.exe
+                 desktop/web/build/windows-amd64/markitai-setup-*.exe)
           # The e2e build, where this run made one.
-          e2e="desktop/web/build/e2e/windows-amd64/Markitai Web.exe"
+          e2e="desktop/web/build/e2e/windows-amd64/Markitai.exe"
           if [ -f "$e2e" ]; then built+=("$e2e"); fi
           sha256sum "${built[@]}" | tee .local/desktop-web-install/sha256.txt
           git rev-parse HEAD | tee .local/desktop-web-install/commit.txt
@@ -200,7 +200,7 @@ jobs:
       - name: Install the app, run it and remove it (macOS)
         if: ${{ !cancelled() && steps.app.outcome == 'success' && matrix.platform == 'darwin-arm64' }}
         timeout-minutes: 10
-        run: python scripts/desktop_web_install.py run --package desktop/web/build/"$BUILD"/markitai-web-*.dmg --evidence .local/desktop-web-install
+        run: python scripts/desktop_web_install.py run --package desktop/web/build/"$BUILD"/markitai-*.dmg --evidence .local/desktop-web-install
       # The Debian package, installed by apt-get with what it depends on alone, and then the archive,
       # installed by install.sh for a HOME of the check's own: each app runs on Xvfb's display, where
       # its window is found and closed. The package brings the libraries the archive's app needs too.
@@ -213,9 +213,9 @@ jobs:
           out=desktop/web/build/$BUILD
           status=0
           xvfb-run -a -s '-screen 0 1920x1080x24' python scripts/desktop_web_install.py run \
-            --package "$out"/markitai-web_*.deb --evidence .local/desktop-web-install/deb || status=1
+            --package "$out"/markitai_*.deb --evidence .local/desktop-web-install/deb || status=1
           xvfb-run -a -s '-screen 0 1920x1080x24' python scripts/desktop_web_install.py run \
-            --package "$out"/markitai-web-*-linux-amd64.tar.gz --evidence .local/desktop-web-install/install-sh || status=1
+            --package "$out"/markitai-*-linux-amd64.tar.gz --evidence .local/desktop-web-install/install-sh || status=1
           exit "$status"
       # The libraries the package depends on stay after its removal; they are asked for again where
       # the install check stopped short of them. Xvfb's screen is 1280 by 800 and has no window
@@ -259,12 +259,12 @@ jobs:
           Log ("firewall: " + ((Get-NetFirewallProfile | ForEach-Object { "$($_.Name)=$($_.Enabled)/notify=$($_.NotifyOnListen)" }) -join ' '))
           $since = Get-Date
 
-          $setup = Get-Item desktop\web\build\windows-amd64\markitai-web-setup-*.exe
+          $setup = Get-Item desktop\web\build\windows-amd64\markitai-setup-*.exe
           $installer = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
           Check ($installer.ExitCode -eq 0) "the installer exits 0 ($($installer.ExitCode))"
-          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Markitai Web'
-          $exe = Join-Path $dir 'Markitai Web.exe'
-          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Markitai Web.lnk'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Markitai'
+          $exe = Join-Path $dir 'Markitai.exe'
+          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Markitai.lnk'
           Check ((Test-Path $exe) -and (Test-Path "$dir\bin\markitai.exe") -and (Test-Path "$dir\licenses") -and (Test-Path "$dir\Uninstall.exe")) "the app is installed in $dir"
           Check (Test-Path $shortcut) 'a Start menu shortcut'
           Log ("installed: " + ((Get-ChildItem $dir | ForEach-Object Name) -join ', '))
@@ -282,13 +282,13 @@ jobs:
           $start.UseShellExecute = $false
           foreach ($name in $isolated.Keys) { $start.EnvironmentVariables[$name] = $isolated[$name] }
           $app = [System.Diagnostics.Process]::Start($start)
-          $serveLog = Join-Path $isolated.APPDATA 'Markitai Web\logs\serve.log'
+          $serveLog = Join-Path $isolated.APPDATA 'Markitai\logs\serve.log'
           $listening = $false
           for ($i = 0; $i -lt 120 -and -not $listening; $i++) {
             Start-Sleep -Milliseconds 500
             $listening = (Test-Path $serveLog) -and ((Get-Content -Raw $serveLog) -match 'Markitai server listening on http://127\.0\.0\.1:')
           }
-          Check $listening "the installed app's serve listens (serve.log in APPDATA\Markitai Web\logs)"
+          Check $listening "the installed app's serve listens (serve.log in APPDATA\Markitai\logs)"
           $serve = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" | Where-Object Name -eq 'markitai.exe')
           Check ($serve.Count -eq 1 -and $serve[0].ExecutablePath -eq "$dir\bin\markitai.exe" -and $serve[0].CommandLine -match 'serve --supervised') "its child is the bundled markitai.exe serve --supervised"
           Start-Sleep -Seconds 6
@@ -297,8 +297,8 @@ jobs:
           $alerts = @(Get-Process | Where-Object { $_.MainWindowTitle -match 'Security Alert|Firewall' } | ForEach-Object { "$($_.ProcessName): $($_.MainWindowTitle)" })
           Log ("firewall prompts: " + ($alerts -join '; '))
           Shot 'installed-ready'
-          Check (Test-Path (Join-Path $isolated.LOCALAPPDATA 'Markitai Web\WebView2')) 'web view data in LOCALAPPDATA\Markitai Web\WebView2'
-          Check (Test-Path (Join-Path $isolated.APPDATA 'Markitai Web\web.json')) 'the port kept in APPDATA\Markitai Web\web.json'
+          Check (Test-Path (Join-Path $isolated.LOCALAPPDATA 'Markitai\WebView2')) 'web view data in LOCALAPPDATA\Markitai\WebView2'
+          Check (Test-Path (Join-Path $isolated.APPDATA 'Markitai\web.json')) 'the port kept in APPDATA\Markitai\web.json'
           # The release build has no automation socket: the page goes to the app's server with the
           # token the app gave it, as the workbench in the window sends one.
           if ($serve.Count -eq 1) {
@@ -319,8 +319,8 @@ jobs:
             $data = @{}
             foreach ($field in ([xml]$_.ToXml()).Event.EventData.Data) { $data[$field.Name] = $field.'#text' }
             if ($data.Application -match 'markitai') {
-              # Markitai Web.exe, the app, or bin\markitai.exe, its server
-            [pscustomobject]@{ Id = $_.Id; Application = $data.Application -replace '^.*\\programs\\markitai web\\', ''; Address = $data.SourceAddress; Port = $data.SourcePort }
+              # Markitai.exe, the app, or bin\markitai.exe, its server
+            [pscustomobject]@{ Id = $_.Id; Application = $data.Application -replace '^.*\\programs\\markitai\\', ''; Address = $data.SourceAddress; Port = $data.SourcePort }
             }
           })
           foreach ($listen in $listens) { Log "listen event $($listen.Id): $($listen.Application) $($listen.Address):$($listen.Port)" }
@@ -331,7 +331,7 @@ jobs:
           for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
           Check (-not (Test-Path $dir)) 'the uninstaller removes the app'
           Check (-not (Test-Path $shortcut)) 'and its Start menu shortcut'
-          Check (Test-Path (Join-Path $isolated.APPDATA 'Markitai Web')) "and leaves the app's data"
+          Check (Test-Path (Join-Path $isolated.APPDATA 'Markitai')) "and leaves the app's data"
           if ($failures) { throw "$failures check(s) failed" }
       - name: Keep the evidence
         if: always()
@@ -352,14 +352,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: markitai-web-${{ matrix.platform }}
+          name: markitai-desktop-${{ matrix.platform }}
           path: |
-            desktop/web/build/${{ matrix.platform }}/markitai-web-*.dmg
-            desktop/web/build/${{ matrix.platform }}/markitai-web-setup-*.exe
-            desktop/web/build/${{ matrix.platform }}/markitai-web_*.deb
-            desktop/web/build/${{ matrix.platform }}/markitai-web-*-linux-*.tar.gz
+            desktop/web/build/${{ matrix.platform }}/markitai-*.dmg
+            desktop/web/build/${{ matrix.platform }}/markitai-setup-*.exe
+            desktop/web/build/${{ matrix.platform }}/markitai_*.deb
+            desktop/web/build/${{ matrix.platform }}/markitai-*-linux-*.tar.gz
             desktop/web/build/${{ matrix.platform }}/install.sh
             desktop/web/build/${{ matrix.platform }}/PKGBUILD
-            desktop/web/build/${{ matrix.platform }}/markitai-web-*x*.png
+            desktop/web/build/${{ matrix.platform }}/markitai-*x*.png
           if-no-files-found: warn
           retention-days: 7

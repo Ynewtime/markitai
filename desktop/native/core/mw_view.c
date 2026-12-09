@@ -8,7 +8,7 @@ static const char *STATUS_HEAD =
     "<head>\n"
     "<meta charset=\"utf-8\">\n"
     "<meta name=\"color-scheme\" content=\"light dark\">\n"
-    "<title>Markitai Web</title>\n"
+    "<title>Markitai</title>\n"
     "<style>\n"
     "  :root {\n"
     "    --bg: #fafafa; --surface: #ffffff; --text-1: #18181b; --text-2: #52525b; --hairline: #e4e4e7;\n"

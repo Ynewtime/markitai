@@ -13,9 +13,9 @@ import (
 
 // nameApp names the app by its identifier: the program name and the app's
 // name, so
-// that the window's class (Wayland app ID) matches dev.markitai.web.desktop
+// that the window's class (Wayland app ID) matches dev.markitai.app.desktop
 // and the app's folders, WebKitGTK's data and the single-instance lock all
-// go under dev.markitai.web. Before anything reads a path.
+// go under dev.markitai.app. Before anything reads a path.
 func nameApp() {
 	mygo.App.SetName(appID)
 	if glib, err := purego.Dlopen("libglib-2.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL); err != nil {
@@ -74,7 +74,7 @@ func prepareToolkit() {
 // nameToPortal points mygo at the app's installed desktop entry, which it
 // registers with the portal as the app's ID, unless the desktop launched
 // the app from one: mygo otherwise names it after the executable,
-// markitai-web, which no entry is.
+// markitai-desktop, which no entry is.
 func nameToPortal() {
 	if os.Getenv("GIO_LAUNCHED_DESKTOP_FILE") != "" || os.Getenv("BAMF_DESKTOP_FILE_HINT") != "" {
 		return
@@ -294,7 +294,7 @@ func showInFolder(path string) {
 			"ShowItems", tuple(uris, glib.variantNewString("")), -1)
 		if err != nil {
 			if err := launchAsUser(fileURI(filepath.Dir(path))); err != nil {
-				log.Printf("markitai web: show %s: %v", path, err)
+				log.Printf("markitai: show %s: %v", path, err)
 			}
 		}
 	})
@@ -306,7 +306,7 @@ func showInFolder(path string) {
 // its window, which mygo then destroys again.
 func closeQuestions(parent *mygo.Window) {
 	if err := loadGTK(); err != nil {
-		log.Printf("markitai web: close the question: %v", err)
+		log.Printf("markitai: close the question: %v", err)
 		return
 	}
 	mygo.RunOnMain(func() {

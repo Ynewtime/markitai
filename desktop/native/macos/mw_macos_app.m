@@ -446,7 +446,7 @@ static void persist_apple_language(const char *locale_tag) {
                                               styleMask:style
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
-    self.window.title = @"Markitai Web";
+    self.window.title = @"Markitai";
     self.window.minSize = NSMakeSize(MW_MIN_WIDTH, MW_MIN_HEIGHT);
     self.window.backgroundColor = [self defaultBackgroundColor];
     self.window.delegate = self;
@@ -869,7 +869,7 @@ static void persist_apple_language(const char *locale_tag) {
 
         const mw_texts_t *t = [self currentTexts];
         if (!success || pdf.length == 0) {
-            fprintf(stderr, "markitai web: print to PDF failed (success=%d len=%lu)\n",
+            fprintf(stderr, "markitai: print to PDF failed (success=%d len=%lu)\n",
                     (int)success, (unsigned long)pdf.length);
             [self showWarning:[NSString stringWithUTF8String:t->save_failed] detail:@"printing to PDF failed"];
             return;
@@ -882,7 +882,7 @@ static void persist_apple_language(const char *locale_tag) {
 
         NSError *writeErr = nil;
         if (![pdf writeToFile:dest options:NSDataWritingAtomic error:&writeErr]) {
-            fprintf(stderr, "markitai web: write PDF failed: %s\n",
+            fprintf(stderr, "markitai: write PDF failed: %s\n",
                     writeErr ? writeErr.localizedDescription.UTF8String : "unknown");
             [self showWarning:[NSString stringWithUTF8String:t->save_failed]
                        detail:writeErr.localizedDescription ?: @"write failed"];

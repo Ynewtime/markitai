@@ -267,7 +267,7 @@ static bool launch_as_user(const char *uri) {
     g_gtk.g_object_unref(lctx);
     if (!ok) {
         if (err) {
-            fprintf(stderr, "markitai web: open link failed: %s\n", err->message ? err->message : "");
+            fprintf(stderr, "markitai: open link failed: %s\n", err->message ? err->message : "");
             g_gtk.g_error_free(err);
         }
         return false;
@@ -1784,7 +1784,7 @@ static void start_after_data_ready(mw_linux_app_t *app) {
     mw_fit_size(MW_START_WIDTH, MW_START_HEIGHT, area_w, area_h, &w, &h);
 
     app->window = g_gtk.gtk_window_new(MW_GTK_WINDOW_TOPLEVEL);
-    g_gtk.gtk_window_set_title(app->window, "Markitai Web");
+    g_gtk.gtk_window_set_title(app->window, "Markitai");
     g_gtk.gtk_window_set_wmclass(app->window, app->cfg.app_id, app->cfg.app_id);
     g_gtk.gtk_window_set_default_size(app->window, w, h);
 
@@ -1864,7 +1864,7 @@ int mw_linux_run(const mw_linux_config_t *cfg, mw_instance_t *inst) {
 
     char err[256];
     if (!mw_gtk_load(err, sizeof(err))) {
-        fprintf(stderr, "markitai web: %s\n", err);
+        fprintf(stderr, "markitai: %s\n", err);
         if (inst) mw_instance_release(inst);
         return 1;
     }
@@ -1913,7 +1913,7 @@ int mw_linux_run(const mw_linux_config_t *cfg, mw_instance_t *inst) {
     int gtk_argc = 0;
     char **gtk_argv = NULL;
     if (!g_gtk.gtk_init_check(&gtk_argc, &gtk_argv)) {
-        fprintf(stderr, "markitai web: cannot open display (GTK init failed)\n");
+        fprintf(stderr, "markitai: cannot open display (GTK init failed)\n");
         mw_memory_destroy(&app->memory);
         if (app->inst) mw_instance_release(app->inst);
         free(app);

@@ -156,6 +156,6 @@ func (w *window) dropFiles() {
 	cancel()
 	mygo.RunOnMain(func() { drops.answer = nil })
 	if err != nil {
-		log.Printf("markitai web: drop: %v", err)
+		log.Printf("markitai: drop: %v", err)
 	}
 }

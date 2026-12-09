@@ -90,14 +90,14 @@ func TestContextMenuKeepsEditingAndCopy(t *testing.T) {
 	}
 }
 
-func TestWindowTitleNamesMarkitaiWeb(t *testing.T) {
+func TestWindowTitleNamesMarkitai(t *testing.T) {
 	for title, want := range map[string]string{
-		"":                        "Markitai Web",
-		"1 · Tasks · Markitai":    "1 · Tasks · Markitai Web",
-		"Markitai Web":            "Markitai Web",
-		"Starting · Markitai Web": "Starting · Markitai Web",
-		"report.pdf":              "report.pdf · Markitai Web",
-		"Markitai Notes":          "Markitai Notes · Markitai Web",
+		"":                     "Markitai",
+		"1 · Tasks · Markitai": "1 · Tasks · Markitai",
+		"Markitai":             "Markitai",
+		"Starting · Markitai":  "Starting · Markitai",
+		"report.pdf":           "report.pdf · Markitai",
+		"Markitai Notes":       "Markitai Notes · Markitai",
 	} {
 		if got := windowTitle(title); got != want {
 			t.Errorf("windowTitle(%q) = %q; want %q", title, got, want)

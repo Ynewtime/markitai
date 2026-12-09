@@ -1,4 +1,4 @@
-// Command Markitai Web is the markitai workbench in a native window, served
+// Command Markitai is the markitai workbench in a native window, served
 // by the markitai program bundled with it.
 package main
 
@@ -31,7 +31,7 @@ const idleStop = 5 * time.Second
 
 // appID is the app's identifier, as mygo.json names it: the e2e build's
 // has ".e2e" added (e2e.go).
-var appID = "dev.markitai.web"
+var appID = "dev.markitai.app"
 
 // The installer's requests to a running app (installer.nsh), which find it
 // through the single-instance lock and never open a window: --is-running

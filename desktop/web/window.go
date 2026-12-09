@@ -202,7 +202,7 @@ func openWindow(sc *Sidecar, mem *memory, logPath, downloads string) *window {
 	areaWidth, areaHeight := workArea()
 	width, height := fitSize(startWidth, startHeight, areaWidth, areaHeight)
 	w.w = mygo.NewWindow(mygo.WindowOptions{
-		Title:           "Markitai Web",
+		Title:           "Markitai",
 		Width:           width,
 		Height:          height,
 		MinWidth:        minWidth,
@@ -365,7 +365,7 @@ func (w *window) look(doc string, n int, l Look) {
 	w.mem.Set(func(m *Memory) { m.Theme = l.Theme })
 	w.turn.Unlock()
 	if err := w.mem.Save(); err != nil {
-		log.Printf("markitai web: %v", err)
+		log.Printf("markitai: %v", err)
 	}
 }
 
@@ -512,18 +512,16 @@ func menuKeeps(editable, selection bool, id string) bool {
 }
 
 // windowTitle names the app in the page's title, as the taskbar, the Dock
-// and the window switcher show it: the workbench's "… · Markitai" ends in
-// "Markitai Web".
+// and the window switcher show it: the workbench's "… · Markitai" keeps
+// "Markitai".
 func windowTitle(title string) string {
 	switch {
 	case strings.TrimSpace(title) == "":
-		return "Markitai Web"
-	case strings.HasSuffix(title, "Markitai Web"):
-		return title
+		return "Markitai"
 	case strings.HasSuffix(title, "Markitai"):
-		return title + " Web"
+		return title
 	}
-	return title + " · Markitai Web"
+	return title + " · Markitai"
 }
 
 // exportPDF is the workbench's Export PDF: A4 with the workbench's margins
@@ -586,7 +584,7 @@ func (w *window) focus() {
 // the e2e build can record it instead.
 var openExternal = func(url string) {
 	if err := openURL(url); err != nil {
-		log.Printf("markitai web: open a link: %v", err)
+		log.Printf("markitai: open a link: %v", err)
 	}
 }
 
@@ -674,7 +672,7 @@ func fileName(title string) string {
 	}
 	name = strings.Trim(name, " .")
 	if name == "" {
-		return "Markitai Web"
+		return "Markitai"
 	}
 	return name
 }

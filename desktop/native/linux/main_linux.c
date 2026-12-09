@@ -46,8 +46,8 @@ int main(int argc, const char *argv[]) {
 
     mw_linux_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    snprintf(cfg.app_id, sizeof(cfg.app_id), "dev.markitai.web");
-    snprintf(cfg.app_name, sizeof(cfg.app_name), "Markitai Web");
+    snprintf(cfg.app_id, sizeof(cfg.app_id), "dev.markitai.app");
+    snprintf(cfg.app_name, sizeof(cfg.app_name), "Markitai");
 
     char home[1024];
     mw_user_home(home, sizeof(home));
@@ -56,8 +56,8 @@ int main(int argc, const char *argv[]) {
     const char *e2e_env = getenv("MARKITAI_WEB_E2E");
     if (e2e_env && e2e_env[0]) {
         cfg.is_e2e = true;
-        snprintf(cfg.app_id, sizeof(cfg.app_id), "dev.markitai.web.e2e");
-        snprintf(cfg.app_name, sizeof(cfg.app_name), "Markitai Web E2E");
+        snprintf(cfg.app_id, sizeof(cfg.app_id), "dev.markitai.app.e2e");
+        snprintf(cfg.app_name, sizeof(cfg.app_name), "Markitai E2E");
         snprintf(cfg.e2e_dir, sizeof(cfg.e2e_dir), "%s", e2e_env);
         snprintf(cfg.user_data_dir, sizeof(cfg.user_data_dir), "%s/data", e2e_env);
         snprintf(cfg.web_data_dir, sizeof(cfg.web_data_dir), "%s/web-data", e2e_env);
@@ -69,7 +69,7 @@ int main(int argc, const char *argv[]) {
 
     if (!cfg.is_e2e) {
         /* Matches desktop_web_install.py & docs/desktop-web.md:
-         * settings & logs under ${XDG_CONFIG_HOME:-~/.config}/dev.markitai.web
+         * settings & logs under ${XDG_CONFIG_HOME:-~/.config}/dev.markitai.app
          */
         resolve_xdg_dir("XDG_CONFIG_HOME", home, ".config", cfg.app_id, cfg.user_data_dir, sizeof(cfg.user_data_dir));
         resolve_xdg_dir("XDG_DATA_HOME", home, ".local/share", cfg.app_id, cfg.web_data_dir, sizeof(cfg.web_data_dir));
@@ -85,7 +85,7 @@ int main(int argc, const char *argv[]) {
     if (stat(cfg.program_path, &st) != 0) {
         snprintf(cfg.program_path, sizeof(cfg.program_path), "resources/linux-amd64/bin/markitai");
     }
-    snprintf(cfg.icon_path, sizeof(cfg.icon_path), "%.960s/markitai-web.png", exe_dir);
+    snprintf(cfg.icon_path, sizeof(cfg.icon_path), "%.960s/markitai.png", exe_dir);
 
     mw_inst_cmd_t cmd = arg_quit_now ? MW_INST_QUIT_NOW
                       : (arg_is_running ? MW_INST_IS_RUNNING : MW_INST_FOCUS);

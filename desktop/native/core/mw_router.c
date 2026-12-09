@@ -123,21 +123,19 @@ static bool has_suffix(const char *s, const char *suffix) {
 
 void mw_window_title(const char *page_title, char *out, size_t cap) {
     if (!page_title) {
-        snprintf(out, cap, "Markitai Web");
+        snprintf(out, cap, "Markitai");
         return;
     }
     const char *p = page_title;
     while (*p && isspace((unsigned char)*p)) p++;
     if (*p == '\0') {
-        snprintf(out, cap, "Markitai Web");
+        snprintf(out, cap, "Markitai");
         return;
     }
-    if (has_suffix(page_title, "Markitai Web")) {
+    if (has_suffix(page_title, "Markitai")) {
         snprintf(out, cap, "%s", page_title);
-    } else if (has_suffix(page_title, "Markitai")) {
-        snprintf(out, cap, "%s Web", page_title);
     } else {
-        snprintf(out, cap, "%s \xC2\xB7 Markitai Web", page_title);
+        snprintf(out, cap, "%s \xC2\xB7 Markitai", page_title);
     }
 }
 
@@ -173,7 +171,7 @@ void mw_file_name(const char *title, char *out, size_t cap) {
     tmp[len] = '\0';
 
     if (len == start) {
-        snprintf(out, cap, "Markitai Web");
+        snprintf(out, cap, "Markitai");
     } else {
         snprintf(out, cap, "%s", tmp + start);
     }

@@ -17,12 +17,12 @@ import (
 
 // An e2e build, driven by scripts/desktop_web_e2e.py over MYGO_AUTOMATION.
 // With MARKITAI_WEB_E2E=DIR it keeps what it writes under DIR: its own name (a
-// single-instance lock apart from an installed Markitai Web), user data, cache,
+// single-instance lock apart from an installed Markitai), user data, cache,
 // logs and downloads. The web view's data (localStorage, cookies) lives
 // outside DIR, under the app's identifier, so each launch clears it before
 // the first page loads; on macOS it refuses to start unless its identifier
-// is its own (ending in .e2e), never clearing an installed Markitai Web's;
-// on Linux its name is dev.markitai.web.e2e, whose data it clears. Save
+// is its own (ending in .e2e), never clearing an installed Markitai's;
+// on Linux its name is dev.markitai.app.e2e, whose data it clears. Save
 // panels answer DIR/saved/<name>, or cancel when
 // MARKITAI_WEB_E2E_SAVE=cancel; the busy-quit question answers
 // MARKITAI_WEB_E2E_QUIT (when-done, the default; now; cancel) and
@@ -34,9 +34,9 @@ func init() {
 		return
 	}
 	if id := bundleIdentifier(); runtime.GOOS == "darwin" && !strings.HasSuffix(id, ".e2e") {
-		log.Fatalf("markitai web e2e: the identifier %q is not an e2e build's, whose web data it would clear", id)
+		log.Fatalf("markitai e2e: the identifier %q is not an e2e build's, whose web data it would clear", id)
 	}
-	mygo.App.SetName("Markitai Web E2E")
+	mygo.App.SetName("Markitai E2E")
 	// On Linux the name is the identifier (nameApp), and the web view's
 	// data goes under it: the e2e build's own.
 	appID += ".e2e"
@@ -48,7 +48,7 @@ func init() {
 	// Registered before main's start, so it runs first.
 	mygo.App.WhenReady(func() {
 		if err := mygo.App.ClearBrowsingData(); err != nil {
-			log.Fatalf("markitai web e2e: clearing the web view's data: %v", err)
+			log.Fatalf("markitai e2e: clearing the web view's data: %v", err)
 		}
 	})
 	saveAs = func(_ *mygo.Window, suggested string) string {

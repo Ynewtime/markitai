@@ -149,7 +149,7 @@ func (s *Sidecar) do(f effect) event {
 		s.stop(f.PID, f.Mode)
 	case doRemember:
 		if err := s.cfg.Memory.Update(func(m *Memory) { m.Port = f.Port }); err != nil {
-			log.Printf("markitai web: %v", err)
+			log.Printf("markitai: %v", err)
 		}
 	}
 	return nil

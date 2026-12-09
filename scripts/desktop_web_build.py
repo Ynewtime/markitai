@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Markitai Web (desktop/web/) around a released markitai CLI.
+"""Build Markitai desktop app (desktop/web/, desktop/native/) around a released markitai CLI.
 
   stage --archive PATH [--sums SHA256SUMS]
         Replace the Git-ignored desktop/web/resources/ with the archive's
@@ -8,24 +8,23 @@
         module's under licenses/go/. With --sums the archive's SHA-256 must
         be the one SHA256SUMS lists.
   build --platform darwin/arm64|linux/amd64|windows/amd64 [--e2e]
-        `go tool mygo build` of the staged app in
-        desktop/web/build/<goos>-<goarch>/: Markitai Web.app and
-        markitai-web-<version>-arm64.dmg for macOS; the markitai-web
-        executable with bin/ and licenses/ beside it,
-        markitai-web_<version>_amd64.deb,
-        markitai-web-<version>-linux-amd64.tar.gz with install.sh, and a
+        Build the staged app in desktop/web/build/<goos>-<goarch>/:
+        Markitai.app and markitai-<version>-arm64.dmg for macOS; the
+        markitai-desktop executable with bin/ and licenses/ beside it,
+        markitai_<version>_amd64.deb,
+        markitai-<version>-linux-amd64.tar.gz with install.sh, and a
         PKGBUILD for Linux, each installing the desktop entry as
-        dev.markitai.web.desktop (finish_linux); Markitai Web.exe
-        with bin/ and licenses/ beside it and the installer
-        markitai-web-setup-<version>-amd64.exe for Windows. --e2e makes
-        the -debug build with the automation plugin, without the disk image,
+        dev.markitai.app.desktop and linking markitai-desktop in PATH (so it
+        never shadows the CLI markitai binary); Markitai.exe with bin/ and
+        licenses/ beside it and the installer
+        markitai-setup-<version>-amd64.exe for Windows. --e2e makes the
+        debug/e2e build with the automation socket, without the disk image,
         the installer or the Linux packages, in desktop/web/build/e2e/, for
-        scripts/desktop_web_e2e.py: from the project
-        desktop/web/build/e2e-project/, desktop/web/mygo.json with its own
-        identifier (".e2e" added), so it keeps no web view data where an
-        installed Markitai Web does.
-  vet   gofmt, go vet and go test of desktop/web/ for darwin, linux and
-        windows; tests run on this system and compile for the others.
+        scripts/desktop_web_e2e.py: with its own identifier (".e2e" added),
+        so it keeps no web view data where an installed Markitai does.
+  vet   C11/ObjC native tests and compile checks plus gofmt, go vet and go
+        test of desktop/web/ for darwin, linux and windows; tests run on this
+        system and compile for the others.
   archive-key
         Sixteen hex digits naming what a CLI archive of HEAD is built from
         (ARCHIVE_SOURCES): the workflow's cache keeps an archive under them,
@@ -35,8 +34,8 @@ The input is a release-shaped CLI archive (`release_build.py cli`, or the
 GitHub release's); nothing here downloads. The app's version is the
 workspace's: `release_build.py prepare-version` writes desktop/web/mygo.json,
 and stage refuses an archive when Cargo.toml, mygo.json and the archive name
-disagree. No artifact may be named like a CLI archive (markitai-v...), which
-the CLI's updater and setup scripts match.
+disagree. No artifact may be named like a CLI archive (markitai-cli-v...),
+which the CLI's updater and setup scripts match.
 """
 from pathlib import Path
 import argparse
@@ -116,7 +115,7 @@ PLATFORMS = {
 }
 # Built and verified this round; the others stage and compile only.
 SHIPPED = {"darwin/arm64", "linux/amd64", "windows/amd64"}
-CLI_ASSET_PREFIX = "markitai-v"
+CLI_ASSET_PREFIX = "markitai-cli-v"
 # Licence files at a Go module's root.
 LICENCE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "PATENTS")
 # What stage records beside the resources; hidden, so mygo does not ship it.
@@ -124,15 +123,17 @@ STAMP = ".stage.json"
 # The e2e build's mygo project, within APP_DIR, and what it adds to the app's identifier.
 E2E_PROJECT = "build/e2e-project"
 E2E_IDENTIFIER = ".e2e"
-# APP_DIR/mygo.json's slug, which names the artifacts, and identifier, the app's on Linux
-# (toolkit_linux.go): its window's class and the name of its installed desktop entry.
-SLUG = "markitai-web"
-APP_ID = "dev.markitai.web"
+# APP_DIR/mygo.json's name, slug (which names the artifacts), Linux command (distinct from CLI
+# `markitai` so PATH symlinks never shadow it), and identifier (window class & desktop entry ID).
+APP_NAME = "Markitai"
+SLUG = "markitai"
+LINUX_COMMAND = "markitai-desktop"
+APP_ID = "dev.markitai.app"
 # The Linux entry's keys mygo build writes none of; Comment and Categories are APP_DIR/mygo.json's.
 ENTRY_KEYS = {"Comment[zh_CN]": "把文档和网页转换为 Markdown",
               "Keywords": "Markdown;PDF;Word;PowerPoint;Excel;convert;", "StartupNotify": "true"}
-# The Debian package's long description, where mygo build writes "Markitai Web is a desktop application."
-DEB_DESCRIPTION = ("Markitai Web opens the markitai workbench in a window of its own. The markitai bundled with it "
+# The Debian package's long description.
+DEB_DESCRIPTION = ("Markitai opens the markitai workbench in a window of its own. The markitai bundled with it "
                    "serves the workbench on this computer and converts documents, web pages and images to "
                    "Markdown, as the CLI of the same version does.")
 # What the Debian package recommends beside its dependencies, GTK 3 and WebKitGTK: the SVG loader GTK
@@ -275,7 +276,7 @@ def stage_go_licences(destination, modules, goroot):
         where = target.relative_to(destination).as_posix()
         rows.append(f"- {owner} {version}".rstrip() + ": " + ", ".join(f"{where}/{path.name}" for path in found))
     (destination / "README.md").write_text(
-        "# Go licences\n\nThe Markitai Web app is a Go program. It links the Go standard library and "
+        "# Go licences\n\nThe Markitai desktop app is a Go program. It links the Go standard library and "
         "these modules:\n\n" + "\n".join(rows) + "\n", encoding="utf-8")
 
 
@@ -319,7 +320,7 @@ def stage(archive, sums=None, *, root=ROOT, modules=None, goroot=None, host_syst
 def check_artifacts(names):
     taken = sorted(name for name in names if name.startswith(CLI_ASSET_PREFIX))
     if taken:
-        raise SystemExit(f"Markitai Web's artifacts must not be named like CLI archives ({CLI_ASSET_PREFIX}...): "
+        raise SystemExit(f"Markitai's artifacts must not be named like CLI archives ({CLI_ASSET_PREFIX}...): "
                          + ", ".join(taken))
 
 
@@ -375,14 +376,14 @@ def layout(platform, version):
     goos, goarch = platform.split("/")
     program = program_name(platform)
     if goos == "darwin":
-        return "Markitai Web.app", f"Markitai Web.app/Contents/Resources/bin/{program}", {
+        return f"{APP_NAME}.app", f"{APP_NAME}.app/Contents/Resources/bin/{program}", {
             f"{SLUG}-{version}-{goarch}.dmg"}
     if goos == "linux":
-        return SLUG, f"bin/{program}", {
+        return LINUX_COMMAND, f"bin/{program}", {
             f"{SLUG}_{deb_version(version)}_{goarch}.deb", f"{SLUG}-{version}-linux-{goarch}.tar.gz",
             "install.sh", "PKGBUILD", f"{SLUG}-256x256.png", f"{SLUG}-512x512.png"}
     if goos == "windows":
-        return "Markitai Web.exe", f"bin/{program}", {f"{SLUG}-setup-{version}-{goarch}.exe"}
+        return f"{APP_NAME}.exe", f"bin/{program}", {f"{SLUG}-setup-{version}-{goarch}.exe"}
     raise SystemExit(f"No app layout for {platform}")
 
 
@@ -495,7 +496,7 @@ def finish_linux(out, version, root=ROOT):
     pkgbuild = out / "PKGBUILD"
     text = replace_once(pkgbuild.read_bytes().decode("utf-8"), "license=('LicenseRef-custom')",
                         f"license=('{licence}')", pkgbuild.name)
-    copy = f'\tcp -dR -- bin licenses {SLUG} "$pkgdir"/opt/{SLUG}/\n'
+    copy = f'\tcp -dR -- bin licenses {LINUX_COMMAND} "$pkgdir"/opt/{SLUG}/\n'
     text = replace_once(text, copy, copy + '\tinstall -d "$pkgdir"/usr/share/licenses\n'
                         f'\tln -s ../../../opt/{SLUG}/licenses "$pkgdir"/usr/share/licenses/{SLUG}\n', pkgbuild.name)
     inline = re.search(r"printf '%s' '(\[Desktop Entry\]\n.*?)' \|", text, re.S)
@@ -525,7 +526,7 @@ def finish_linux(out, version, root=ROOT):
             raise SystemExit(f"{deb.name}: its Maintainer is not 'Name <email>': set linux.maintainer of "
                              f"{APP_DIR}/mygo.json")
         description = "".join(f" {line}\n" for line in textwrap.wrap(DEB_DESCRIPTION, 76))
-        text = replace_once(text, " Markitai Web is a desktop application.\n", description, f"{deb.name} control")
+        text = replace_once(text, f" {APP_NAME} is a desktop application.\n", description, f"{deb.name} control")
         depends = re.findall(r"^Depends: .*\n", text, re.M)
         if len(depends) != 1 or re.search(r"^Recommends:", text, re.M):
             raise SystemExit(f"{deb.name}: its control has not one Depends and no Recommends, as mygo build "
@@ -554,7 +555,7 @@ def run_cmd(command, cwd=None, environment=None):
 
 
 def macos_clang_command(root, platform, output, e2e=False, min_version="13.0"):
-    """`clang` invocation compiling the native macOS C99/ObjC Markitai Web binary."""
+    """`clang` invocation compiling the native macOS C99/ObjC Markitai binary."""
     _, goarch = platform.split("/")
     clang_arch = {"arm64": "arm64", "amd64": "x86_64"}[goarch]
     native = root / NATIVE_DIR
@@ -720,7 +721,7 @@ def repack_ulmo_dmg(src_path, dst_path, max_sectors=8192, preset=6):
 
 
 def make_macos_dmg(app_bundle, dmg_path, volume_name):
-    """Build a read-only ULMO (LZMA) APFS DMG containing Markitai Web.app and /Applications symlink."""
+    """Build a read-only ULMO (LZMA) APFS DMG containing Markitai.app and /Applications symlink."""
     with tempfile.TemporaryDirectory() as work:
         src = Path(work) / "src"
         src.mkdir()
@@ -756,7 +757,7 @@ def make_macos_dmg(app_bundle, dmg_path, volume_name):
 
 
 def build_macos_native(platform, version, e2e, root, out):
-    """Compile and package the native macOS C/ObjC Markitai Web.app (and ULMO .dmg when not e2e)."""
+    """Compile and package the native macOS C/ObjC Markitai.app (and ULMO .dmg when not e2e)."""
     app_dir = root / APP_DIR
     config = json.loads((app_dir / "mygo.json").read_text(encoding="utf-8"))
     app_name = config["name"]
@@ -808,7 +809,7 @@ def build_macos_native(platform, version, e2e, root, out):
 
 
 def linux_cc_command(root, output, e2e=False, cc=None):
-    """C11 compiler invocation for the native dlopen GTK3/WebKitGTK Linux Markitai Web binary."""
+    """C11 compiler invocation for the native dlopen GTK3/WebKitGTK Linux Markitai binary."""
     compiler = cc or shutil.which("cc") or shutil.which("gcc") or "clang"
     native = root / NATIVE_DIR
     sources = [native / rel for rel in NATIVE_CORE_SOURCES + NATIVE_LINUX_SOURCES]
@@ -994,6 +995,7 @@ def linux_install_sh(config, version, goarch):
         "set -eu\n\n"
         f"app_name='{app_name}'\n"
         f"name='{SLUG}'\n"
+        f"cmd_name='{LINUX_COMMAND}'\n"
         f"archive_name='{archive}'\n\n"
         "fail() {\n"
         '\techo "install.sh: $*" >&2\n'
@@ -1019,10 +1021,10 @@ def linux_install_sh(config, version, goarch):
         '\trm -rf "$app_dir"\n'
         '\tmkdir -p "$app_dir"\n'
         '\ttar -xzf "$archive" -C "$app_dir"\n'
-        '\tchmod +x "$app_dir/$name" "$app_dir/bin/markitai"\n'
-        '\tln -sfn "$app_dir/$name" "$bin_dir/$name"\n'
+        '\tchmod +x "$app_dir/$cmd_name" "$app_dir/bin/markitai"\n'
+        '\tln -sfn "$app_dir/$cmd_name" "$bin_dir/$cmd_name"\n'
         '\tif [ -f "$app_dir/$name.desktop" ]; then\n'
-        "\t\tsed -e \"s|^Exec=.*|Exec=\\\"$app_dir/$name\\\"|\" "
+        "\t\tsed -e \"s|^Exec=.*|Exec=\\\"$app_dir/$cmd_name\\\"|\" "
         "-e \"s|^Icon=.*|Icon=$app_dir/$name.png|\" "
         '"$app_dir/$name.desktop" > "$desktop_file"\n'
         "\tfi\n"
@@ -1031,8 +1033,8 @@ def linux_install_sh(config, version, goarch):
         "}\n\n"
         "uninstall() {\n"
         '\t[ -d "$app_dir" ] || fail "$app_name is not installed in $app_dir"\n'
-        '\tif [ -L "$bin_dir/$name" ]; then\n'
-        '\t\trm -f "$bin_dir/$name"\n'
+        '\tif [ -L "$bin_dir/$cmd_name" ]; then\n'
+        '\t\trm -f "$bin_dir/$cmd_name"\n'
         "\tfi\n"
         '\tif [ -f "$desktop_file" ] && grep -qF "$app_dir/" "$desktop_file"; then\n'
         '\t\trm -f "$desktop_file" "$mime_file"\n'
@@ -1057,7 +1059,7 @@ def linux_install_sh(config, version, goarch):
 
 
 def build_linux_native(platform, version, e2e, root, out):
-    """Compile and package the native C11 dlopen GTK3/WebKitGTK Markitai Web for Linux."""
+    """Compile and package the native C11 dlopen GTK3/WebKitGTK Markitai for Linux."""
     app_dir = root / APP_DIR
     config = json.loads((app_dir / "mygo.json").read_text(encoding="utf-8"))
     linux = config["linux"]
@@ -1070,7 +1072,7 @@ def build_linux_native(platform, version, e2e, root, out):
     arch_map = {"amd64": "x86_64", "arm64": "aarch64"}
 
     out.mkdir(parents=True, exist_ok=True)
-    exe_path = out / SLUG
+    exe_path = out / LINUX_COMMAND
     run_cmd(linux_cc_command(root, exe_path, e2e=e2e), cwd=root)
     if not e2e and shutil.which("strip"):
         run_cmd(["strip", "--strip-all", str(exe_path)])
@@ -1097,7 +1099,7 @@ def build_linux_native(platform, version, e2e, root, out):
     else:
         app_icon.write_bytes(b"")
 
-    (out / f"{SLUG}.desktop").write_text(linux_desktop_entry(config, SLUG), encoding="utf-8")
+    (out / f"{SLUG}.desktop").write_text(linux_desktop_entry(config, LINUX_COMMAND), encoding="utf-8")
 
     if e2e:
         return
@@ -1112,7 +1114,7 @@ def build_linux_native(platform, version, e2e, root, out):
         icons[f"{size}x{size}"] = icon_out.read_bytes()
 
     # Build .tar.gz archive (GNU tar format)
-    app_entries = _walk_tree_entries(out, executables={SLUG, f"bin/{program_name(platform)}"})
+    app_entries = _walk_tree_entries(out, executables={LINUX_COMMAND, f"bin/{program_name(platform)}"})
     archive_name_str = f"{SLUG}-{version}-linux-{goarch}.tar.gz"
     tar_entries = [(name, mode, body) for name, mode, body in app_entries
                    if name not in {f"{SLUG}-256x256.png", f"{SLUG}-512x512.png"}]
@@ -1125,7 +1127,7 @@ def build_linux_native(platform, version, e2e, root, out):
     install_path.chmod(0o755)
 
     # Build .deb (ar archive with control.tar.gz + data.tar.xz in GNU tar format)
-    installed_entry_bytes = linux_desktop_entry(config, f"/opt/{SLUG}/{SLUG}").encode("utf-8")
+    installed_entry_bytes = linux_desktop_entry(config, f"/opt/{SLUG}/{LINUX_COMMAND}").encode("utf-8")
     deb_data = [
         ("./opt", 0o755, None),
         (f"./opt/{SLUG}", 0o755, None),
@@ -1137,7 +1139,7 @@ def build_linux_native(platform, version, e2e, root, out):
     deb_data += [
         ("./usr", 0o755, None),
         ("./usr/bin", 0o755, None),
-        (f"./usr/bin/{SLUG}", 0o777, f"../../opt/{SLUG}/{SLUG}"),
+        (f"./usr/bin/{LINUX_COMMAND}", 0o777, f"../../opt/{SLUG}/{LINUX_COMMAND}"),
         ("./usr/share", 0o755, None),
         ("./usr/share/applications", 0o755, None),
         (f"./usr/share/applications/{APP_ID}.desktop", 0o644, installed_entry_bytes),
@@ -1201,12 +1203,12 @@ def build_linux_native(platform, version, e2e, root, out):
         "package() {\n"
         '\tcd "$srcdir"\n'
         f'\tinstall -d "$pkgdir"/opt/{SLUG}\n'
-        f'\tcp -dR -- bin licenses {SLUG} "$pkgdir"/opt/{SLUG}/\n'
+        f'\tcp -dR -- bin licenses {LINUX_COMMAND} "$pkgdir"/opt/{SLUG}/\n'
         '\tinstall -d "$pkgdir"/usr/share/licenses\n'
         f'\tln -s ../../../opt/{SLUG}/licenses "$pkgdir"/usr/share/licenses/{SLUG}\n'
         f'\tfind "$pkgdir"/opt/{SLUG} -type d -exec chmod 755 {{}} +\n'
         '\tinstall -d "$pkgdir"/usr/bin\n'
-        f'\tln -s ../../opt/{SLUG}/{SLUG} "$pkgdir"/usr/bin/{SLUG}\n'
+        f'\tln -s ../../opt/{SLUG}/{LINUX_COMMAND} "$pkgdir"/usr/bin/{LINUX_COMMAND}\n'
         f"\tprintf '%s' '{quoted_entry}' |\n"
         f'\t\tinstall -Dm644 /dev/stdin "$pkgdir"/usr/share/applications/{APP_ID}.desktop\n'
         + "".join(

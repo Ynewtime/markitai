@@ -75,23 +75,23 @@ func exitText(e Exited, signal, code func(string) string) string {
 var en = Texts{
 	Lang:        "en",
 	HTMLTag:     "en",
-	Starting:    "Starting Markitai Web…",
-	ExitedTitle: "Markitai Web's server stopped",
+	Starting:    "Starting Markitai…",
+	ExitedTitle: "Markitai's server stopped",
 	ExitedBody: func(e Exited) string {
 		return exitText(e, func(s string) string { return "It was ended by " + s + "." },
 			func(c string) string { return "It exited with code " + c + "." })
 	},
-	ExitedHint:    "If Markitai Web quit unexpectedly a moment ago, it may still be finishing conversions; try again shortly.",
-	NotReadyTitle: "Markitai Web's server did not start",
+	ExitedHint:    "If Markitai quit unexpectedly a moment ago, it may still be finishing conversions; try again shortly.",
+	NotReadyTitle: "Markitai's server did not start",
 	NotReadyBody: func(seconds int) string {
 		return fmt.Sprintf("It did not answer within %d seconds and was stopped.", seconds)
 	},
-	NoProgramTitle: "This copy of Markitai Web is incomplete",
+	NoProgramTitle: "This copy of Markitai is incomplete",
 	NoProgramBody:  func(path string) string { return "It has no server program at " + path + "." },
-	SpawnTitle:     "Markitai Web could not start its server",
+	SpawnTitle:     "Markitai could not start its server",
 	SpawnBody:      func(err string) string { return err },
 	StoppingTitle:  "Finishing conversions…",
-	StoppingBody:   "Markitai Web quits when the running conversions are done.",
+	StoppingBody:   "Markitai quits when the running conversions are done.",
 	StoppingNow:    "Stopping…",
 	Retry:          "Try Again",
 	ShowLog:        "Show Log",
@@ -100,7 +100,7 @@ var en = Texts{
 	Unfinished: func(b busy) string {
 		switch {
 		case !b.Known:
-			return "Conversions may be unfinished; Markitai Web could not count them."
+			return "Conversions may be unfinished; Markitai could not count them."
 		case b.N == 1:
 			return "1 conversion is unfinished."
 		}
@@ -120,7 +120,7 @@ var en = Texts{
 	MenuItems: menuItems("Undo", "Redo", "Cut", "Copy", "Paste", "Paste and Match Style", "Delete", "Select All", "Emoji"),
 
 	LoginEnvFailed: func(reason string) string {
-		return "Markitai Web could not read your login shell's environment (" + reason + "). The server runs " +
+		return "Markitai could not read your login shell's environment (" + reason + "). The server runs " +
 			"without it: programs on your PATH, exported keys and a MARKITAI_HOME set by your shell's startup " +
 			"files are missing."
 	},
@@ -129,23 +129,23 @@ var en = Texts{
 var zh = Texts{
 	Lang:        "zh",
 	HTMLTag:     "zh-CN",
-	Starting:    "正在启动 Markitai Web…",
-	ExitedTitle: "Markitai Web 的服务已停止",
+	Starting:    "正在启动 Markitai…",
+	ExitedTitle: "Markitai 的服务已停止",
 	ExitedBody: func(e Exited) string {
 		return exitText(e, func(s string) string { return "服务被信号 " + s + " 终止。" },
 			func(c string) string { return "服务以代码 " + c + " 退出。" })
 	},
-	ExitedHint:    "如果 Markitai Web 刚刚意外退出，它可能还在完成转换，请稍后再试。",
-	NotReadyTitle: "Markitai Web 的服务未能启动",
+	ExitedHint:    "如果 Markitai 刚刚意外退出，它可能还在完成转换，请稍后再试。",
+	NotReadyTitle: "Markitai 的服务未能启动",
 	NotReadyBody: func(seconds int) string {
 		return fmt.Sprintf("服务在 %d 秒内没有响应，已被停止。", seconds)
 	},
-	NoProgramTitle: "这份 Markitai Web 不完整",
+	NoProgramTitle: "这份 Markitai 不完整",
 	NoProgramBody:  func(path string) string { return "缺少服务程序：" + path },
-	SpawnTitle:     "Markitai Web 无法启动服务",
+	SpawnTitle:     "Markitai 无法启动服务",
 	SpawnBody:      func(err string) string { return err },
 	StoppingTitle:  "正在完成转换…",
-	StoppingBody:   "正在运行的转换完成后，Markitai Web 就会退出。",
+	StoppingBody:   "正在运行的转换完成后，Markitai 就会退出。",
 	StoppingNow:    "正在停止…",
 	Retry:          "重试",
 	ShowLog:        "显示日志",
@@ -153,7 +153,7 @@ var zh = Texts{
 
 	Unfinished: func(b busy) string {
 		if !b.Known {
-			return "可能还有未完成的转换，Markitai Web 无法统计数量。"
+			return "可能还有未完成的转换，Markitai 无法统计数量。"
 		}
 		return fmt.Sprintf("还有 %d 个转换未完成。", b.N)
 	},
@@ -171,7 +171,7 @@ var zh = Texts{
 	MenuItems: menuItems("撤销", "重做", "剪切", "复制", "粘贴", "粘贴并匹配样式", "删除", "全选", "表情符号"),
 
 	LoginEnvFailed: func(reason string) string {
-		return "Markitai Web 无法读取登录 shell 的环境（" + reason + "）。服务在没有它的情况下运行：" +
+		return "Markitai 无法读取登录 shell 的环境（" + reason + "）。服务在没有它的情况下运行：" +
 			"PATH 中的程序、导出的密钥，以及 shell 启动文件设置的 MARKITAI_HOME 都不可用。"
 	},
 }
@@ -179,23 +179,23 @@ var zh = Texts{
 var ja = Texts{
 	Lang:        "ja",
 	HTMLTag:     "ja",
-	Starting:    "Markitai Web を起動しています…",
-	ExitedTitle: "Markitai Web のサーバーが停止しました",
+	Starting:    "Markitai を起動しています…",
+	ExitedTitle: "Markitai のサーバーが停止しました",
 	ExitedBody: func(e Exited) string {
 		return exitText(e, func(s string) string { return "シグナル " + s + " で終了しました。" },
 			func(c string) string { return "コード " + c + " で終了しました。" })
 	},
-	ExitedHint:    "Markitai Web が少し前に予期せず終了した場合は、まだ変換を完了させている途中かもしれません。しばらくしてから再試行してください。",
-	NotReadyTitle: "Markitai Web のサーバーが起動しませんでした",
+	ExitedHint:    "Markitai が少し前に予期せず終了した場合は、まだ変換を完了させている途中かもしれません。しばらくしてから再試行してください。",
+	NotReadyTitle: "Markitai のサーバーが起動しませんでした",
 	NotReadyBody: func(seconds int) string {
 		return fmt.Sprintf("%d 秒以内に応答がなかったため、停止しました。", seconds)
 	},
-	NoProgramTitle: "この Markitai Web は不完全です",
+	NoProgramTitle: "この Markitai は不完全です",
 	NoProgramBody:  func(path string) string { return "サーバープログラムがありません：" + path },
-	SpawnTitle:     "Markitai Web はサーバーを起動できませんでした",
+	SpawnTitle:     "Markitai はサーバーを起動できませんでした",
 	SpawnBody:      func(err string) string { return err },
 	StoppingTitle:  "変換を完了しています…",
-	StoppingBody:   "実行中の変換が終わると、Markitai Web は終了します。",
+	StoppingBody:   "実行中の変換が終わると、Markitai は終了します。",
 	StoppingNow:    "停止しています…",
 	Retry:          "再試行",
 	ShowLog:        "ログを表示",
@@ -203,7 +203,7 @@ var ja = Texts{
 
 	Unfinished: func(b busy) string {
 		if !b.Known {
-			return "未完了の変換があるかもしれません。Markitai Web はその数を確認できませんでした。"
+			return "未完了の変換があるかもしれません。Markitai はその数を確認できませんでした。"
 		}
 		return fmt.Sprintf("未完了の変換が %d 件あります。", b.N)
 	},
@@ -224,7 +224,7 @@ var ja = Texts{
 		"すべてを選択", "絵文字"),
 
 	LoginEnvFailed: func(reason string) string {
-		return "Markitai Web はログインシェルの環境を読み取れませんでした（" + reason + "）。サーバーはその環境なしで動作します。" +
+		return "Markitai はログインシェルの環境を読み取れませんでした（" + reason + "）。サーバーはその環境なしで動作します。" +
 			"PATH 上のプログラム、エクスポートしたキー、シェルの起動ファイルで設定した MARKITAI_HOME は使えません。"
 	},
 }
