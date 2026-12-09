@@ -291,6 +291,31 @@ fn login_command(
             command.env(key, value);
         }
     }
+    let http_proxy_only = matches!(provider, "claude-agent" | "copilot");
+    for key in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+        "no_proxy",
+    ] {
+        let Some(value) = variable(env, key)
+            .cloned()
+            .or_else(|| std::env::var(key).ok())
+        else {
+            continue;
+        };
+        if http_proxy_only && !key.eq_ignore_ascii_case("NO_PROXY") {
+            let trimmed = value.trim();
+            if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("socks") {
+                continue;
+            }
+        }
+        command.env(key, value);
+    }
     Ok(command)
 }
 

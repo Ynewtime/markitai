@@ -9,7 +9,8 @@ root = Path(__file__).resolve().parent
 state = json.loads((root / 'state.json').read_text())
 assert os.environ.get('HOME') == state['home']
 assert os.environ.get('CODEX_HOME') == state['codex_home']
-assert not {'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY'} & set(os.environ)
+assert not {'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY'} & set(os.environ)
+assert os.environ.get('HTTPS_PROXY') == 'http://proxy.fixture.invalid:8080'
 args = sys.argv[1:]
 with (root / 'calls.jsonl').open('a') as stream:
     stream.write(json.dumps({'args': args, 'pid': os.getpid(), 'home': os.environ.get('HOME'), 'codex_home': os.environ.get('CODEX_HOME')}) + '\n')

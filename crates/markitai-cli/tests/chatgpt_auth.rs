@@ -48,7 +48,7 @@ impl Fixture {
             .env("OPENAI_API_KEY", "fixture-must-not-forward")
             .env("OPENAI_BASE_URL", "https://must-not-forward.invalid")
             .env("CODEX_API_KEY", "fixture-must-not-forward")
-            .env("HTTPS_PROXY", "https://must-not-forward.invalid")
+            .env("HTTPS_PROXY", "http://proxy.fixture.invalid:8080")
             .args(["-c", "config.json"]);
         c
     }
