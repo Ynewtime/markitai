@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { withLead } from "../lib/toast.ts";
 import { Icon } from "./icons.tsx";
+import type { IconName } from "./icon-paths.ts";
 
 export interface Note {
   id: string;
@@ -28,7 +29,11 @@ export const MAX_NOTES = 3;
 /** How long a done or warning notice stays (errors stay until closed). */
 const STAY_MS = 5000;
 const LEAVE_MS = 140;
-const MARK: Record<Note["tone"], string> = { error: "✕", warning: "!", success: "✓" };
+const MARK_ICON: Record<Note["tone"], { name: IconName; size: number }> = {
+  error: { name: "XCircle", size: 15 },
+  warning: { name: "WarningCircle", size: 15 },
+  success: { name: "Check", size: 13 },
+};
 
 function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note; closeLabel: string; detailsLabel: string; lead: string; onDismiss: (id: string) => void }) {
   const [held, setHeld] = useState({ pointer: false, focus: false, press: false });
@@ -72,7 +77,7 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
       }}
     >
       <span class="note-mark" aria-hidden="true">
-        {note.busy ? <span class="spinner" /> : MARK[note.tone]}
+        {note.busy ? <span class="spinner" /> : <Icon name={MARK_ICON[note.tone].name} size={MARK_ICON[note.tone].size} />}
       </span>
       <div class="toast-copy">
         <p class="toast-text">
@@ -85,15 +90,22 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
             <p>{note.detail}</p>
           </details>
         )}
+        {note.action && !note.line && (
+          <div class="toast-actions">
+            <button type="button" class="note-action" onClick={note.action.run}>
+              {note.action.label}
+            </button>
+          </div>
+        )}
       </div>
-      {note.action && (
+      {note.action && note.line && (
         <button type="button" class="note-action" onClick={note.action.run}>
           {note.action.label}
         </button>
       )}
       {!note.busy && (
         <button type="button" class="icon-btn toast-close" aria-label={closeLabel} title={closeLabel} onClick={leave}>
-          <Icon name="X" size={14} />
+          <Icon name="X" size={13} />
         </button>
       )}
     </li>
