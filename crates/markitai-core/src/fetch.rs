@@ -805,6 +805,9 @@ fn fetch_with_services(
     } else {
         public_net::Level::Open
     });
+    // Capture whether the caller's input URL carried credential material
+    // before canonicalizing X tracking/mirror URLs (which strips query params).
+    let input_credentialed = policy::credential_material(&url);
     // An X post named through a mirror host answers with a redirect page; fetch the post itself.
     let canonical = formats::canonical_status_url(&url);
     let (url, source) = match &canonical {
@@ -814,6 +817,7 @@ fn fetch_with_services(
     let mut result = fetch_strategies(
         source,
         url.clone(),
+        input_credentialed,
         cfg,
         explicit_strategy,
         output_available,
@@ -839,6 +843,7 @@ fn fetch_with_services(
 fn fetch_strategies(
     source: &str,
     url: Url,
+    input_credentialed: bool,
     cfg: &Value,
     explicit_strategy: Option<&str>,
     output_available: bool,
@@ -885,9 +890,10 @@ fn fetch_strategies(
             Ok(true) if capture => {
                 return fetch_browser(source, cfg, capture, output_available, runtime).or_else(
                     |error| {
-                        past_refusal(
+                        past_refusal_with_credentials(
                             source,
                             &url,
+                            input_credentialed,
                             cfg,
                             output_available,
                             runtime,
@@ -923,9 +929,10 @@ fn fetch_strategies(
                     runtime,
                 )
                 .or_else(|error| {
-                    past_refusal(
+                    past_refusal_with_credentials(
                         source,
                         &url,
+                        input_credentialed,
                         cfg,
                         output_available,
                         runtime,
@@ -954,6 +961,7 @@ fn fetch_strategies(
         "auto" => auto_chain(
             source,
             &url,
+            input_credentialed,
             cfg,
             explicit_strategy,
             output_available,
@@ -1003,6 +1011,25 @@ fn fetch_strategies(
                 Ok(outcome)
             })();
             match remote {
+                // When an explicit remote strategy hits X's login tombstone on a
+                // public status URL, rescue via the public X mirror before
+                // falling back locally (subject to all external-fetch guards).
+                Err(error)
+                    if sites::is_x_login_refusal(&error.to_string())
+                        && let Some(mut outcome) = try_x_tombstone_fallback_at(
+                            default_vxtwitter_api(),
+                            &url,
+                            input_credentialed,
+                            cfg,
+                            services,
+                            &error,
+                        ) =>
+                {
+                    if capture {
+                        attach_screenshot(source, cfg, &mut outcome, runtime)?;
+                    }
+                    Ok(outcome)
+                }
                 // A chosen service that was refused or failed: the page is
                 // read locally, and no other remote service is asked. A
                 // configuration or input error stays what it is.
@@ -1115,6 +1142,7 @@ fn auto_order(
 fn auto_chain(
     source: &str,
     url: &Url,
+    input_credentialed: bool,
     cfg: &Value,
     explicit_strategy: Option<&str>,
     output_available: bool,
@@ -1126,6 +1154,7 @@ fn auto_chain(
     chain_after(
         source,
         url,
+        input_credentialed,
         cfg,
         explicit_strategy,
         output_available,
@@ -1142,9 +1171,33 @@ fn auto_chain(
 /// order may still read its text, as after any local failure, when consent
 /// and the target allow. The browser is not asked again, and nothing it was
 /// shown is kept. Any other failure stays what it was.
+#[cfg(test)]
 fn past_refusal(
     source: &str,
     url: &Url,
+    cfg: &Value,
+    output_available: bool,
+    runtime: Option<&crate::BrowserRuntime>,
+    services: &Services<'_>,
+    refusal: Error,
+) -> Result<FetchOutcome> {
+    past_refusal_with_credentials(
+        source,
+        url,
+        false,
+        cfg,
+        output_available,
+        runtime,
+        services,
+        refusal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn past_refusal_with_credentials(
+    source: &str,
+    url: &Url,
+    input_credentialed: bool,
     cfg: &Value,
     output_available: bool,
     runtime: Option<&crate::BrowserRuntime>,
@@ -1159,6 +1212,7 @@ fn past_refusal(
     chain_after(
         source,
         url,
+        input_credentialed,
         cfg,
         None,
         output_available,
@@ -1176,6 +1230,7 @@ fn past_refusal(
 fn chain_after(
     source: &str,
     url: &Url,
+    input_credentialed: bool,
     cfg: &Value,
     explicit_strategy: Option<&str>,
     output_available: bool,
@@ -1184,6 +1239,37 @@ fn chain_after(
     learned_route: bool,
     services: &Services<'_>,
     rendered: Option<Error>,
+) -> Result<FetchOutcome> {
+    chain_after_with_vxtwitter(
+        source,
+        url,
+        input_credentialed,
+        cfg,
+        explicit_strategy,
+        output_available,
+        runtime,
+        learn,
+        learned_route,
+        services,
+        rendered,
+        default_vxtwitter_api(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chain_after_with_vxtwitter(
+    source: &str,
+    url: &Url,
+    input_credentialed: bool,
+    cfg: &Value,
+    explicit_strategy: Option<&str>,
+    output_available: bool,
+    runtime: Option<&crate::BrowserRuntime>,
+    learn: bool,
+    learned_route: bool,
+    services: &Services<'_>,
+    rendered: Option<Error>,
+    vxtwitter_api: Option<&str>,
 ) -> Result<FetchOutcome> {
     let mut steps = auto_order(url, cfg, learned_route, services);
     // A user token's job: the remote readers are off for it.
@@ -1200,22 +1286,64 @@ fn chain_after(
     let remote: Vec<Service> = steps.iter().filter_map(|step| step.remote()).collect();
     // The target and consent are settled once, at the first remote step.
     let mut settled: Option<std::result::Result<(), Option<String>>> = None;
+    let x_tombstone_tried = std::cell::Cell::new(false);
     let result = chain::run(
         &steps,
         chain::Attempts {
-            static_fetch: &mut || fetch_static(source, url, cfg, explicit_strategy),
+            static_fetch: &mut || match fetch_static(source, url, cfg, explicit_strategy) {
+                Err(error)
+                    if !x_tombstone_tried.get()
+                        && matches!(&error, Error::Fetch(message) if sites::is_x_login_refusal(message)) =>
+                {
+                    x_tombstone_tried.set(true);
+                    match try_x_tombstone_fallback_at(
+                        vxtwitter_api,
+                        url,
+                        input_credentialed,
+                        cfg,
+                        services,
+                        &error,
+                    ) {
+                        Some(outcome) => Ok(outcome),
+                        None => Err(error),
+                    }
+                }
+                other => other,
+            },
             browser_ready: &|| browser_ran || (services.browser_ready)(),
-            render: &mut |javascript_said| match rendered.take() {
-                Some(failure) => Err(failure),
-                None => fetch_browser_and_learn(
-                    source,
-                    url,
-                    cfg,
-                    false,
-                    output_available,
-                    learn && javascript_said,
-                    runtime,
-                ),
+            render: &mut |javascript_said| {
+                let result = match rendered.take() {
+                    Some(failure) => Err(failure),
+                    None => fetch_browser_and_learn(
+                        source,
+                        url,
+                        cfg,
+                        false,
+                        output_available,
+                        learn && javascript_said,
+                        runtime,
+                    ),
+                };
+                match result {
+                    Err(error)
+                        if !x_tombstone_tried.get()
+                            && matches!(&error, Error::Fetch(message) if sites::is_x_login_refusal(message)) =>
+                    {
+                        x_tombstone_tried.set(true);
+                        match try_x_tombstone_fallback_at(
+                            vxtwitter_api,
+                            url,
+                            input_credentialed,
+                            cfg,
+                            services,
+                            &error,
+                        ) {
+                            Some(outcome) => Ok(outcome),
+                            None => Err(error),
+                        }
+                    }
+                    other => other,
+                }
             },
             remote_ready: &mut |service| {
                 if service == Service::Cloudflare && !cloudflare::configured(cfg, &services.vars) {
@@ -1535,6 +1663,486 @@ fn x_video_data(final_url: &str, html: &str, cfg: &Value) -> Option<String> {
     response.take(LIMIT).read_to_end(&mut bytes).ok()?;
     let scripts = formats::video_data_scripts(&String::from_utf8_lossy(&bytes));
     (!scripts.is_empty()).then_some(scripts)
+}
+
+const VXTWITTER_API: &str = "https://api.vxtwitter.com";
+const VXTWITTER_NOTICE: &str = "X gated this post behind a login prompt, so it was read via the public X mirror (api.vxtwitter.com). Set fetch.remote_consent: never or pass --no-remote-fetch to disable external fallbacks.";
+
+/// Base API for the public X tombstone mirror; disabled in unit tests so tests
+/// never reach the real network (unit tests pass a loopback origin explicitly).
+fn default_vxtwitter_api() -> Option<&'static str> {
+    if cfg!(test) {
+        None
+    } else {
+        Some(VXTWITTER_API)
+    }
+}
+
+/// The `(user, id)` of a canonical X `/status/<id>` URL; `None` for `/article/`
+/// or any non-X URL.
+fn x_status_parts(url: &Url) -> Option<(String, String)> {
+    let canonical = formats::status_address(url)?;
+    if canonical.host_str() != Some("x.com") {
+        return None;
+    }
+    let segments: Vec<&str> = canonical
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.as_slice() {
+        [user, "status", id] => Some(((*user).to_owned(), (*id).to_owned())),
+        _ => None,
+    }
+}
+
+/// Whether X's unauthenticated login tombstone on `url` may fall back to the
+/// public X mirror (`api.vxtwitter.com`). Respects every opt-out and local-only
+/// privacy boundary: `--no-remote-fetch`, `fetch.remote_consent: never`,
+/// `MARKITAI_NO_REMOTE_FETCH`, user-token `serve` jobs, local-only fallback,
+/// `fetch.policy.local_only_patterns`, `NO_PROXY`, configured browser identity,
+/// URL credentials, and non-public hosts/DNS.
+fn x_tombstone_fallback_allowed(
+    url: &Url,
+    input_credentialed: bool,
+    cfg: &Value,
+    services: &Services<'_>,
+) -> bool {
+    if x_status_parts(url).is_none()
+        || input_credentialed
+        || services.refused
+        || services.local_only
+        || browser::identity_configured(cfg)
+        || consent::hard_off(&services.vars)
+        || consent::configured(cfg) == consent::Consent::Never
+        || policy::local_only(url, cfg, &services.vars)
+    {
+        return false;
+    }
+    match remote_target(url, services) {
+        Ok(true) => (services.public_dns)(url).is_ok(),
+        Ok(false) => true,
+        Err(_) => false,
+    }
+}
+
+/// Try reading an X login/age-restricted tombstone post through `base_api`
+/// (`api.vxtwitter.com`), returning `None` if disallowed or if the mirror fails
+/// so the caller keeps the original error or continues to consented remote
+/// readers.
+fn try_x_tombstone_fallback_at(
+    base_api: Option<&str>,
+    url: &Url,
+    input_credentialed: bool,
+    cfg: &Value,
+    services: &Services<'_>,
+    error: &Error,
+) -> Option<FetchOutcome> {
+    let base_api = base_api?;
+    if !matches!(error, Error::Fetch(message) if sites::is_x_login_refusal(message)) {
+        return None;
+    }
+    if !x_tombstone_fallback_allowed(url, input_credentialed, cfg, services) {
+        return None;
+    }
+    fetch_x_vxtwitter_from(base_api, url, cfg).ok()
+}
+
+/// Fetch an X status JSON document from `base_api/<user>/status/<id>` (respects
+/// proxy and `public_net` rules via [`client`]) and convert it into Markitai's
+/// X social-post Markdown and frontmatter format.
+fn fetch_x_vxtwitter_from(base_api: &str, url: &Url, cfg: &Value) -> Result<FetchOutcome> {
+    let (user, id) =
+        x_status_parts(url).ok_or_else(|| Error::Fetch("Not a canonical X status URL".into()))?;
+    let endpoint = format!("{}/{user}/status/{id}", base_api.trim_end_matches('/'));
+    let timeout = cfg
+        .pointer("/fetch/timeout")
+        .and_then(Value::as_u64)
+        .unwrap_or(30)
+        .clamp(1, 600);
+    let client = client(timeout)?;
+    let response = send(
+        client
+            .get(endpoint)
+            .header(reqwest::header::ACCEPT, "application/json"),
+    )?;
+    let bytes = read_body(response, Some("vxtwitter"))?;
+    let mut document = parse_vxtwitter_document(&bytes, url)?;
+    document
+        .metadata
+        .insert("fetch_strategy".into(), json!("vxtwitter"));
+    document.warnings.push(VXTWITTER_NOTICE.into());
+    Ok(remote::outcome(document))
+}
+
+fn vxtwitter_https(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    let parsed = Url::parse(trimmed).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str().is_some()).then(|| trimmed.to_owned())
+}
+
+fn vxtwitter_original_image(url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(url) else {
+        return url.to_owned();
+    };
+    if parsed.host_str() != Some("pbs.twimg.com") || !parsed.path().starts_with("/media/") {
+        return url.to_owned();
+    }
+    let mut pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    let uploaded = |extension: &str| {
+        ["jpg", "jpeg", "png"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    };
+    let known = pairs
+        .iter()
+        .any(|(key, value)| key == "format" && uploaded(value))
+        || parsed
+            .path()
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| uploaded(extension));
+    if let Some((_, size)) = pairs.iter_mut().find(|(key, _)| key == "name") {
+        if known {
+            "orig".clone_into(size);
+        } else if ["thumb", "tiny", "small", "medium"].contains(&size.as_str()) {
+            "large".clone_into(size);
+        } else {
+            return url.to_owned();
+        }
+    } else if known {
+        pairs.push(("name".into(), "orig".into()));
+    } else {
+        return url.to_owned();
+    }
+    parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    parsed.into()
+}
+
+fn vxtwitter_clean_alt(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+}
+
+fn vxtwitter_text(post: &Value) -> Option<String> {
+    let raw = post
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let article = post.get("article")?.as_object()?;
+            let mut parts = Vec::new();
+            if let Some(title) = article
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("# {}", title.replace('#', "\\#")));
+            }
+            if let Some(preview) = article
+                .get("preview_text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(preview.to_owned());
+            }
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
+        })?;
+    let paragraphs: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    (!paragraphs.is_empty()).then(|| paragraphs.join("\n\n"))
+}
+
+fn vxtwitter_media(post: &Value) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut add = |line: String| {
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    };
+    let is_pbs = |url: &str| {
+        Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .as_deref()
+            == Some("pbs.twimg.com")
+    };
+    if let Some(items) = post
+        .get("media_extended")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+    {
+        for item in items {
+            let kind = item
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let media_url = vxtwitter_https(item.get("url").and_then(Value::as_str));
+            let thumb_url = vxtwitter_https(item.get("thumbnail_url").and_then(Value::as_str));
+            let alt = item
+                .get("altText")
+                .and_then(Value::as_str)
+                .map(vxtwitter_clean_alt)
+                .unwrap_or_default();
+            match kind.as_str() {
+                "image" | "photo" => {
+                    if let Some(photo) = media_url {
+                        let photo = vxtwitter_original_image(&photo);
+                        add(format!("![{alt}]({})", formats::link_destination(&photo)));
+                    }
+                }
+                "video" | "gif" => {
+                    let label = if kind == "gif"
+                        || media_url
+                            .as_deref()
+                            .is_some_and(|file| file.contains("/tweet_video/"))
+                    {
+                        "GIF"
+                    } else {
+                        "Video"
+                    };
+                    match (thumb_url, media_url) {
+                        (Some(poster), Some(file)) => add(format!(
+                            "[![{label}]({})]({})",
+                            formats::link_destination(&poster),
+                            formats::link_destination(&file)
+                        )),
+                        (Some(poster), None) => {
+                            add(format!(
+                                "![{label}]({})",
+                                formats::link_destination(&poster)
+                            ));
+                        }
+                        (None, Some(file)) => {
+                            add(format!("[{label}]({})", formats::link_destination(&file)));
+                        }
+                        (None, None) => {}
+                    }
+                }
+                _ => {
+                    if let Some(url) = media_url {
+                        if is_pbs(&url) {
+                            let photo = vxtwitter_original_image(&url);
+                            add(format!("![{alt}]({})", formats::link_destination(&photo)));
+                        } else {
+                            add(format!("[Media]({})", formats::link_destination(&url)));
+                        }
+                    }
+                }
+            }
+        }
+        return lines;
+    }
+    if let Some(urls) = post.get("mediaURLs").and_then(Value::as_array) {
+        for raw in urls.iter().filter_map(Value::as_str) {
+            let Some(url) = vxtwitter_https(Some(raw)) else {
+                continue;
+            };
+            if is_pbs(&url) {
+                let photo = vxtwitter_original_image(&url);
+                add(format!("![]({})", formats::link_destination(&photo)));
+            } else if url.contains("/tweet_video/") {
+                add(format!("[GIF]({})", formats::link_destination(&url)));
+            } else {
+                add(format!("[Video]({})", formats::link_destination(&url)));
+            }
+        }
+    }
+    lines
+}
+
+fn vxtwitter_id_date(id: &str) -> Option<String> {
+    let id: u64 = id.parse().ok()?;
+    if id < 30_000_000_000 {
+        return None;
+    }
+    let millis = i64::try_from((id >> 22) + 1_288_834_974_657).ok()?;
+    chrono::DateTime::from_timestamp_millis(millis).map(|time| time.date_naive().to_string())
+}
+
+fn vxtwitter_published(post: &Value, fallback_id: Option<&str>) -> Option<String> {
+    if let Some(epoch) = post.get("date_epoch").and_then(Value::as_i64)
+        && let Some(time) = chrono::DateTime::from_timestamp(epoch, 0)
+    {
+        return Some(time.date_naive().to_string());
+    }
+    if let Some(date) = post.get("date").and_then(Value::as_str).map(str::trim) {
+        if let Ok(time) = chrono::DateTime::parse_from_str(date, "%a %b %d %H:%M:%S %z %Y") {
+            return Some(time.date_naive().to_string());
+        }
+        if let Ok(time) = chrono::DateTime::parse_from_rfc3339(date) {
+            return Some(time.date_naive().to_string());
+        }
+    }
+    post.get("tweetID")
+        .and_then(Value::as_str)
+        .or(fallback_id)
+        .and_then(vxtwitter_id_date)
+}
+
+fn vxtwitter_author(post: &Value, fallback_url: Option<&Url>) -> (Option<String>, Option<String>) {
+    let name = post
+        .get("user_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let handle = post
+        .get("user_screen_name")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("@{s}"))
+        .or_else(|| {
+            let (user, _) = x_status_parts(fallback_url?)?;
+            (!["i", "web"].contains(&user.as_str())).then(|| format!("@{user}"))
+        });
+    (name, handle)
+}
+
+fn vxtwitter_quote_block(qrt: &Value, qrt_url: Option<&str>) -> Option<String> {
+    let link = qrt_url
+        .or_else(|| qrt.get("tweetURL").and_then(Value::as_str))
+        .and_then(|raw| vxtwitter_https(Some(raw)))
+        .and_then(|raw| {
+            let parsed = Url::parse(&raw).ok()?;
+            Some(formats::status_address(&parsed).unwrap_or(parsed))
+        });
+    let (name, handle) = vxtwitter_author(qrt, link.as_ref());
+    let who = match (&name, &handle) {
+        (Some(name), Some(handle)) => format!("{name} {handle}"),
+        (Some(one), None) | (None, Some(one)) => one.clone(),
+        (None, None) => String::new(),
+    };
+    let mut header = String::new();
+    if !who.is_empty() {
+        header.push_str("**");
+        header.push_str(&who.replace('*', "\\*"));
+        header.push_str("**");
+    }
+    if let Some(date) = vxtwitter_published(qrt, None) {
+        if !header.is_empty() {
+            header.push_str(" · ");
+        }
+        header.push_str(&date);
+    }
+    let mut lines = Vec::new();
+    if !header.is_empty() {
+        lines.push(header);
+    }
+    lines.extend(vxtwitter_blocks(qrt, false));
+    if let Some(url) = link {
+        lines.push(format!("[{url}]({url})"));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(
+        lines
+            .join("\n\n")
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    ">".to_owned()
+                } else {
+                    format!("> {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn vxtwitter_blocks(post: &Value, allow_quote: bool) -> Vec<String> {
+    let mut blocks = Vec::new();
+    if let Some(text) = vxtwitter_text(post) {
+        blocks.push(text);
+    }
+    blocks.extend(vxtwitter_media(post));
+    if allow_quote
+        && let Some(qrt) = post.get("qrt").filter(|value| value.is_object())
+        && let Some(quote) = vxtwitter_quote_block(qrt, post.get("qrtURL").and_then(Value::as_str))
+    {
+        blocks.push(quote);
+    }
+    blocks
+}
+
+fn parse_vxtwitter_document(bytes: &[u8], url: &Url) -> Result<Document> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| Error::Fetch("The vxtwitter reader returned invalid JSON".into()))?;
+    if !value.is_object() {
+        return Err(Error::Fetch(
+            "The vxtwitter reader returned an unexpected response".into(),
+        ));
+    }
+    let post = if value
+        .get("text")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+        && value
+            .get("media_extended")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        && value
+            .get("mediaURLs")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        && value.get("qrt").is_none_or(Value::is_null)
+        && let Some(retweet) = value.get("retweet").filter(|v| v.is_object())
+    {
+        retweet
+    } else {
+        &value
+    };
+    let blocks = vxtwitter_blocks(post, true);
+    if blocks.is_empty() {
+        return Err(Error::Fetch(
+            "The vxtwitter reader returned no extractable post content".into(),
+        ));
+    }
+    let fallback_id = x_status_parts(url).map(|(_, id)| id);
+    let (name, handle) = vxtwitter_author(post, Some(url));
+    let mut metadata = serde_json::Map::new();
+    let who = handle.clone().or_else(|| name.clone());
+    if let Some(who) = &who {
+        metadata.insert("title".into(), format!("Post by {who} on X").into());
+        metadata.insert("author".into(), who.clone().into());
+    }
+    if let (Some(name), Some(_)) = (&name, &handle) {
+        metadata.insert("author_name".into(), name.clone().into());
+    }
+    metadata.insert("site".into(), "X (Twitter)".into());
+    if let Some(date) = vxtwitter_published(post, fallback_id.as_deref()) {
+        metadata.insert("published".into(), date.into());
+    }
+    if let Some(plain) = post
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|text| !text.is_empty())
+    {
+        let mut description: String = plain.chars().take(200).collect();
+        description.truncate(description.trim_end().len());
+        metadata.insert("description".into(), Value::String(description));
+    }
+    metadata.insert("content_profile".into(), "social_post".into());
+    Ok(Document {
+        markdown: blocks.join("\n\n"),
+        metadata,
+        ..Default::default()
+    })
 }
 
 const STATIC_ACCEPT: &str = "text/markdown, text/html;q=0.9, */*;q=0.5";
@@ -3480,6 +4088,370 @@ mod cache_tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn vxtwitter_parser_formats_note_tweet_media_and_quote_like_social_reader() {
+        let url = Url::parse("https://x.com/foxshuo/status/2130328664705536184").unwrap();
+        let payload = json!({
+            "tweetID": "2130328664705536184",
+            "tweetURL": "https://twitter.com/foxshuo/status/2130328664705536184",
+            "user_name": "阑夕",
+            "user_screen_name": "foxshuo",
+            "date": "Tue Dec 08 15:48:27 +0000 2026",
+            "date_epoch": 1_796_744_907,
+            "text": "第一段说明。\n\n第二段展开，含更多细节。\n第三行继续。",
+            "media_extended": [
+                {
+                    "type": "image",
+                    "url": "https://pbs.twimg.com/media/HZBynkVboAAOWMs.jpg",
+                    "altText": "图 [1]\n说明"
+                },
+                {
+                    "type": "video",
+                    "url": "https://video.twimg.com/amplify_video/9/vid/1920x1080/clip.mp4",
+                    "thumbnail_url": "https://pbs.twimg.com/amplify_video_thumb/9/img/p.jpg"
+                },
+                {
+                    "type": "gif",
+                    "url": "https://video.twimg.com/tweet_video/loop.mp4",
+                    "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/loop.jpg"
+                },
+                {
+                    "type": "image",
+                    "url": "javascript:alert(1)"
+                }
+            ],
+            "qrtURL": "https://twitter.com/grace/status/1894160928502858201",
+            "qrt": {
+                "tweetID": "1894160928502858201",
+                "user_name": "Grace *Hopper*",
+                "user_screen_name": "grace",
+                "date": "Mon Feb 24 23:00:00 +0000 2025",
+                "text": "Quoted line.",
+                "media_extended": [
+                    {
+                        "type": "image",
+                        "url": "https://pbs.twimg.com/media/Quote1?format=webp&name=medium"
+                    }
+                ]
+            }
+        });
+        let doc = parse_vxtwitter_document(payload.to_string().as_bytes(), &url).unwrap();
+        assert_eq!(
+            doc.markdown,
+            concat!(
+                "第一段说明。\n\n第二段展开，含更多细节。\n\n第三行继续。\n\n",
+                "![图 \\[1\\] 说明](https://pbs.twimg.com/media/HZBynkVboAAOWMs.jpg?name=orig)\n\n",
+                "[![Video](https://pbs.twimg.com/amplify_video_thumb/9/img/p.jpg)](https://video.twimg.com/amplify_video/9/vid/1920x1080/clip.mp4)\n\n",
+                "[![GIF](https://pbs.twimg.com/tweet_video_thumb/loop.jpg)](https://video.twimg.com/tweet_video/loop.mp4)\n\n",
+                "> **Grace \\*Hopper\\* @grace** · 2025-02-24\n>\n",
+                "> Quoted line.\n>\n",
+                "> ![](https://pbs.twimg.com/media/Quote1?format=webp&name=large)\n>\n",
+                "> [https://x.com/grace/status/1894160928502858201](https://x.com/grace/status/1894160928502858201)"
+            )
+        );
+        assert_eq!(doc.metadata["title"], "Post by @foxshuo on X");
+        assert_eq!(doc.metadata["author"], "@foxshuo");
+        assert_eq!(doc.metadata["author_name"], "阑夕");
+        assert_eq!(doc.metadata["site"], "X (Twitter)");
+        assert_eq!(doc.metadata["published"], "2026-12-08");
+        assert_eq!(doc.metadata["content_profile"], "social_post");
+        assert_eq!(
+            doc.metadata["description"],
+            "第一段说明。 第二段展开，含更多细节。 第三行继续。"
+        );
+
+        // Media-only post (via mediaURLs fallback) and Snowflake ID date fallback.
+        let media_only = json!({
+            "tweetID": "1894221971766084049",
+            "user_screen_name": "ada",
+            "text": "",
+            "mediaURLs": ["https://pbs.twimg.com/media/Only1.png"]
+        });
+        let doc = parse_vxtwitter_document(media_only.to_string().as_bytes(), &url).unwrap();
+        assert_eq!(
+            doc.markdown,
+            "![](https://pbs.twimg.com/media/Only1.png?name=orig)"
+        );
+        assert_eq!(doc.metadata["published"], "2025-02-25");
+        assert!(doc.metadata.get("description").is_none());
+
+        // Empty or invalid responses fail cleanly.
+        for bad in [b"{}".as_slice(), b"[]", b"not json", br#"{"text":"  "}"#] {
+            assert!(parse_vxtwitter_document(bad, &url).is_err());
+        }
+    }
+
+    #[test]
+    fn x_tombstone_fallback_respects_all_privacy_and_policy_guards() {
+        let status = Url::parse("https://x.com/foxshuo/status/2130328664705536184").unwrap();
+        let article = Url::parse("https://x.com/foxshuo/article/2130328664705536184").unwrap();
+        let other = Url::parse("https://example.com/posts/1").unwrap();
+        let fixture = remote::Fixture::new(consent::Gate::new(None, None));
+        let base_services = fixture.services("http://127.0.0.1:9");
+        let cfg = config::defaults();
+
+        // Allowed for public X status URL under default unwritten remote_consent.
+        assert!(x_tombstone_fallback_allowed(
+            &status,
+            false,
+            &cfg,
+            &base_services
+        ));
+        // Allowed for TUN proxy Fake-IP when public_dns verifies it; refused if not.
+        let mut fake_ip_ok = base_services.clone();
+        fake_ip_ok.public_addresses = |_| Ok(true);
+        fake_ip_ok.public_dns = |_| Ok(());
+        assert!(x_tombstone_fallback_allowed(
+            &status,
+            false,
+            &cfg,
+            &fake_ip_ok
+        ));
+        let mut fake_ip_bad = fake_ip_ok.clone();
+        fake_ip_bad.public_dns = |_| Err(Error::Fetch("dns failed".into()));
+        assert!(!x_tombstone_fallback_allowed(
+            &status,
+            false,
+            &cfg,
+            &fake_ip_bad
+        ));
+
+        // Non-status / non-X URLs never qualify.
+        assert!(!x_tombstone_fallback_allowed(
+            &article,
+            false,
+            &cfg,
+            &base_services
+        ));
+        assert!(!x_tombstone_fallback_allowed(
+            &other,
+            false,
+            &cfg,
+            &base_services
+        ));
+
+        // Credentialed input URLs never qualify.
+        assert!(!x_tombstone_fallback_allowed(
+            &status,
+            true,
+            &cfg,
+            &base_services
+        ));
+
+        // fetch.remote_consent: never / --no-remote-fetch blocks fallback.
+        let mut never_cfg = cfg.clone();
+        never_cfg["fetch"]["remote_consent"] = json!("never");
+        assert!(!x_tombstone_fallback_allowed(
+            &status,
+            false,
+            &never_cfg,
+            &base_services
+        ));
+
+        // MARKITAI_NO_REMOTE_FETCH blocks fallback.
+        let mut env_off = base_services.clone();
+        env_off
+            .vars
+            .insert("MARKITAI_NO_REMOTE_FETCH".into(), "1".into());
+        assert!(!x_tombstone_fallback_allowed(
+            &status, false, &cfg, &env_off
+        ));
+
+        // User-token serve jobs (refused) and local-only fallbacks are blocked.
+        let mut refused = base_services.clone();
+        refused.refused = true;
+        assert!(!x_tombstone_fallback_allowed(
+            &status, false, &cfg, &refused
+        ));
+        let mut local_only = base_services.clone();
+        local_only.local_only = true;
+        assert!(!x_tombstone_fallback_allowed(
+            &status,
+            false,
+            &cfg,
+            &local_only
+        ));
+
+        // local_only_patterns and NO_PROXY block fallback.
+        let mut pattern_cfg = cfg.clone();
+        pattern_cfg["fetch"]["policy"]["local_only_patterns"] = json!(["x.com"]);
+        assert!(!x_tombstone_fallback_allowed(
+            &status,
+            false,
+            &pattern_cfg,
+            &base_services
+        ));
+        let mut no_proxy = base_services.clone();
+        no_proxy.vars.insert("NO_PROXY".into(), "x.com".into());
+        assert!(!x_tombstone_fallback_allowed(
+            &status, false, &cfg, &no_proxy
+        ));
+
+        // Configured browser identity (user cookies) stays local.
+        let mut cookie_cfg = cfg.clone();
+        cookie_cfg["fetch"]["playwright"]["cookies"] =
+            json!([{"name": "auth_token", "value": "synthetic", "domain": ".x.com"}]);
+        assert!(!x_tombstone_fallback_allowed(
+            &status,
+            false,
+            &cookie_cfg,
+            &base_services
+        ));
+
+        // Private host / non-public addresses block fallback.
+        let mut private = base_services.clone();
+        private.private_name = |_| true;
+        assert!(!x_tombstone_fallback_allowed(
+            &status, false, &cfg, &private
+        ));
+        let mut non_public = base_services.clone();
+        non_public.public_addresses = |_| Err(Error::Fetch(PRIVATE_FOR_REMOTE.into()));
+        assert!(!x_tombstone_fallback_allowed(
+            &status,
+            false,
+            &cfg,
+            &non_public
+        ));
+    }
+
+    #[test]
+    fn x_tombstone_fallback_fetches_loopback_vxtwitter_and_chains_cleanly() {
+        let status = Url::parse("https://x.com/foxshuo/status/2130328664705536184").unwrap();
+        let x_login = sites::Shown::html(
+            &status,
+            r#"<html><body><main><div>This post is only available in the X app</div></main></body></html>"#,
+        )
+        .refusal()
+        .and_then(sites::Refusal::message)
+        .expect("X login refusal");
+        let vx_json = json!({
+            "tweetID": "2130328664705536184",
+            "user_name": "阑夕",
+            "user_screen_name": "foxshuo",
+            "date_epoch": 1_796_744_907,
+            "text": "完整长推文正文第一段。\n\n完整长推文正文第二段。",
+            "media_extended": [
+                {"type": "image", "url": "https://pbs.twimg.com/media/HZBynkVboAAOWMs.jpg"}
+            ]
+        })
+        .to_string();
+
+        // 1. Default unwritten remote_consent: browser tombstone rescues via loopback vxtwitter.
+        let mirror = Server::new(vec![
+            Reply::text(&vx_json).header("Content-Type", "application/json"),
+        ]);
+        let cfg = config::defaults();
+        let fixture = remote::Fixture::new(consent::Gate::new(None, None));
+        let services = fixture.services("http://127.0.0.1:9");
+        let outcome = chain_after_with_vxtwitter(
+            status.as_str(),
+            &status,
+            false,
+            &cfg,
+            None,
+            true,
+            None,
+            false,
+            false,
+            &services,
+            Some(Error::Fetch(x_login.clone())),
+            Some(&mirror.url("")),
+        )
+        .unwrap();
+        let doc = outcome.document();
+        assert!(
+            doc.markdown.contains("完整长推文正文第一段。"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("完整长推文正文第二段。"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("![](https://pbs.twimg.com/media/HZBynkVboAAOWMs.jpg?name=orig)"),
+            "{}",
+            doc.markdown
+        );
+        assert_eq!(doc.metadata["fetch_strategy"], "vxtwitter");
+        assert_eq!(doc.metadata["author"], "@foxshuo");
+        assert_eq!(doc.metadata["author_name"], "阑夕");
+        assert_eq!(doc.metadata["published"], "2026-12-08");
+        assert!(doc.warnings.iter().any(|w| w == VXTWITTER_NOTICE));
+        let requests = mirror.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("GET /foxshuo/status/2130328664705536184 "),
+            "{}",
+            requests[0]
+        );
+        assert_eq!(
+            header(&requests[0], "Accept").as_deref(),
+            Some("application/json")
+        );
+
+        // 2. fetch.remote_consent: never skips vxtwitter and keeps the X login refusal.
+        let mirror_unused = Server::new(vec![]);
+        let mut never_cfg = cfg.clone();
+        never_cfg["fetch"]["remote_consent"] = json!("never");
+        let err = chain_after_with_vxtwitter(
+            status.as_str(),
+            &status,
+            false,
+            &never_cfg,
+            None,
+            true,
+            None,
+            false,
+            false,
+            &services,
+            Some(Error::Fetch(x_login.clone())),
+            Some(&mirror_unused.url("")),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.to_string(), x_login);
+        assert!(mirror_unused.requests().is_empty());
+
+        // 3. When vxtwitter fails (503) and remote_consent is explicitly always,
+        //    the chain falls through to defuddle seamlessly.
+        let mirror_down = Server::new(vec![Reply::text("down").status(503)]);
+        let defuddle_server = Server::new(vec![Reply::text(
+            "---\ntitle: \"Post by @foxshuo on X\"\n---\n\nFrom defuddle fallback.",
+        )]);
+        let explicit_fixture = remote::Fixture::new(consent::Gate::new(
+            Some(consent::RemoteFallback {
+                explicitly_always: true,
+                explicit_fallback_patterns: false,
+                ask: None,
+                notify: Box::new(|_| true),
+            }),
+            None,
+        ));
+        let explicit_services = explicit_fixture.services(&defuddle_server.url(""));
+        let outcome = chain_after_with_vxtwitter(
+            status.as_str(),
+            &status,
+            false,
+            &cfg,
+            None,
+            true,
+            None,
+            false,
+            false,
+            &explicit_services,
+            Some(Error::Fetch(x_login)),
+            Some(&mirror_down.url("")),
+        )
+        .unwrap();
+        assert_eq!(outcome.document().markdown, "From defuddle fallback.");
+        assert_eq!(outcome.document().metadata["fetch_strategy"], "defuddle");
+        assert_eq!(mirror_down.requests().len(), 1);
+        assert_eq!(defuddle_server.requests().len(), 1);
     }
 }
 

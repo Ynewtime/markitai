@@ -207,6 +207,13 @@ pub(super) fn refusal_page(message: &str) -> bool {
     message.contains(VERIFICATION_PAGE) || message.contains(LOGIN_PAGE)
 }
 
+/// Whether a failure is X's unauthenticated login/age-restriction tombstone
+/// refusal, either from X directly or seen by a remote reader.
+pub(super) fn is_x_login_refusal(message: &str) -> bool {
+    message.starts_with("X served a login page")
+        || message.contains("was shown X's login page instead of the content")
+}
+
 /// Whether a remote service's failure is the site turning it away: a refusal
 /// page or a refusal status the service read in place of the page.
 pub(super) fn refused_reading(message: &str) -> bool {
@@ -1301,6 +1308,14 @@ mod tests {
         assert!(message.contains("x.com"), "{message}");
         assert!(message.contains("fetch.playwright.cookies"), "{message}");
         assert!(refusal_page(&message) && says_what_works(&message));
+        assert!(is_x_login_refusal(&message));
+        assert!(is_x_login_refusal(&refusal.read_by("cloudflare")));
+        assert!(!is_x_login_refusal(
+            "Zhihu served a login page instead of the content"
+        ));
+        assert!(!is_x_login_refusal(
+            "The jina service was shown Zhihu's login page instead of the content"
+        ));
 
         // Rendered DOM with scripts stripped still matches via visible tombstone copy.
         let dom_only = "<html><body><main><div>Sensitive Content</div><div>This post is only available in the X app</div></main></body></html>";
