@@ -15,7 +15,7 @@ doctest = false
 
 [dependencies]
 markitai-core.workspace = true
-# The wheel's `markitai`, `mkai` and `markitai-mcp` entry points run it.
+# The wheel's `markitai` and `markitai-mcp` entry points run it.
 markitai-cli = { path = "../markitai-cli" }
 pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py310"] }
 

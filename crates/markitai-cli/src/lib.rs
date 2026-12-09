@@ -1,5 +1,5 @@
-//! The command-line program. The `markitai` and `mkai` executables run it,
-//! and so do the Python wheel's `markitai`, `mkai` and `markitai-mcp` entry
+//! The command-line program. The `markitai` executable runs it,
+//! and so do the Python wheel's `markitai` and `markitai-mcp` entry
 //! points, through the wheel's native extension, each in a process of its
 //! own.
 

@@ -20,12 +20,6 @@ name = "markitai"
 path = "src/main.rs"
 test = false
 
-# mkai includes main.rs; the unit tests are the library's.
-[[bin]]
-name = "mkai"
-path = "src/mkai.rs"
-test = false
-
 [[test]]
 name = "integration"
 path = "tests/integration.rs"

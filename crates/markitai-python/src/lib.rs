@@ -15,8 +15,8 @@ fn config_json(overrides: &str, model: &str, schema: bool) -> String {
     markitai_core::config_json_caught(overrides, model, schema)
 }
 
-/// Runs the command line `arguments` (the program name first: `markitai`,
-/// `mkai` or `markitai-mcp`) as the `markitai` executable does, and ends the
+/// Runs the command line `arguments` (the program name first: `markitai`
+/// or `markitai-mcp`) as the `markitai` executable does, and ends the
 /// process with its exit status, as the executable does: the wheel's entry
 /// points call it and nothing of the interpreter runs after it.
 ///
