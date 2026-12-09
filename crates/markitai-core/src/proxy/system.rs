@@ -5,15 +5,17 @@
 //! the user's Internet Settings registry values. Linux follows the reference
 //! desktop scope: KDE (which wins mixed markers) through kreadconfig, GNOME and
 //! Unity through a whitelist of `gsettings get` keys that never includes stored
-//! credentials. Automatic/PAC/WPAD modes, SOCKS-only settings and authenticated
-//! GNOME proxies yield no system proxy. One second bounds all subprocesses.
+//! credentials. When manual HTTP(S) proxy settings are not enabled, manual
+//! SOCKS5 settings are used (`socks5h://`, so hostnames resolve through the
+//! proxy). Automatic/PAC/WPAD modes and authenticated GNOME proxies yield no
+//! system proxy. One second bounds all subprocesses.
 use super::{MAX_SETTING, SystemProxy, endpoint};
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::time::Duration;
 #[cfg(any(unix, test))]
 use std::time::Instant;
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use url::Url;
 
 #[cfg(any(unix, test))]
@@ -52,7 +54,7 @@ pub(super) fn discover(env: &HashMap<String, String>) -> Option<SystemProxy> {
 
 /// A host setting (never a URL or credentials) and a decimal port.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn host_port(host: &str, port: &str) -> Option<Url> {
+fn host_port(scheme: &str, host: &str, port: &str) -> Option<Url> {
     let host = host.trim();
     let port = port.trim().parse::<u16>().ok().filter(|port| *port != 0)?;
     if host.is_empty() || host.contains(['/', '@', '?', '#', '\\']) {
@@ -63,23 +65,60 @@ fn host_port(host: &str, port: &str) -> Option<Url> {
     } else {
         host.to_owned()
     };
-    endpoint(&format!("http://{host}:{port}"), true).ok()
+    endpoint(&format!("{scheme}://{host}:{port}"), true).ok()
 }
 
-/// KConfig stores proxies either as URLs or as "http://host port".
+/// Normalize KConfig's "scheme://host port" form into "scheme://host:port".
+#[cfg(any(target_os = "linux", test))]
+fn split_space_port(raw: &str) -> String {
+    match raw.rsplit_once(char::is_whitespace) {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{}:{port}", host.trim_end())
+        }
+        _ => raw.to_owned(),
+    }
+}
+
+/// A manual SOCKS5 endpoint from OS settings (without credentials). Bare
+/// `host:port` and `socks://host:port` normalize to `socks5h://` so DNS
+/// resolves through the SOCKS5 proxy.
+#[cfg(any(target_os = "linux", windows, test))]
+fn socks_manual(raw: &str) -> Option<Url> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let spelled = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("socks://") {
+        format!("socks5h://{}", &raw[8..])
+    } else if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("socks5h://{raw}")
+    };
+    let parsed = endpoint(&spelled, true).ok()?;
+    matches!(parsed.scheme(), "socks5" | "socks5h").then_some(parsed)
+}
+
+/// KConfig stores HTTP(S) proxies either as URLs or as "http://host port".
 #[cfg(any(target_os = "linux", test))]
 fn manual(raw: &str) -> Option<Url> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    let normalized = match raw.rsplit_once(char::is_whitespace) {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-            format!("{}:{port}", host.trim_end())
-        }
-        _ => raw.to_owned(),
-    };
-    endpoint(&normalized, true).ok()
+    let parsed = endpoint(&split_space_port(raw), true).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then_some(parsed)
+}
+
+/// KConfig stores SOCKS proxies as "socks://host port", "socks5://host:port"
+/// or "host port".
+#[cfg(any(target_os = "linux", test))]
+fn manual_socks(raw: &str) -> Option<Url> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    socks_manual(&split_space_port(raw))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -126,7 +165,10 @@ pub(super) fn linux(
         }
         let endpoint = match manual(&get("httpsProxy")?) {
             Some(endpoint) => endpoint,
-            None => manual(&get("httpProxy")?)?,
+            None => match manual(&get("httpProxy")?) {
+                Some(endpoint) => endpoint,
+                None => manual_socks(&get("socksProxy")?)?,
+            },
         };
         let bypass = get("NoProxyFor")?.trim().replace(';', ",");
         return Some(SystemProxy { endpoint, bypass });
@@ -147,16 +189,16 @@ pub(super) fn linux(
     if get("org.gnome.system.proxy.http", "use-authentication")?.trim() == "true" {
         return None;
     }
-    let protocols: &[&str] = match get("org.gnome.system.proxy", "use-same-proxy")?.trim() {
-        "true" => &["http"],
-        _ => &["https", "http"],
+    let protocols: &[(&str, &str)] = match get("org.gnome.system.proxy", "use-same-proxy")?.trim() {
+        "true" => &[("http", "http"), ("socks5h", "socks")],
+        _ => &[("http", "https"), ("http", "http"), ("socks5h", "socks")],
     };
-    for protocol in protocols {
+    for &(scheme, protocol) in protocols {
         let schema = format!("org.gnome.system.proxy.{protocol}");
         let Some(host) = quoted(&get(&schema, "host")?) else {
             continue;
         };
-        if let Some(endpoint) = host_port(&host, &get(&schema, "port")?) {
+        if let Some(endpoint) = host_port(scheme, &host, &get(&schema, "port")?) {
             let bypass = strings(&get("org.gnome.system.proxy", "ignore-hosts")?)?.join(",");
             return Some(SystemProxy { endpoint, bypass });
         }
@@ -279,14 +321,17 @@ pub(super) fn macos(raw: &str) -> Option<SystemProxy> {
     if depth != 0 {
         return None;
     }
-    let kind = if fields.get("HTTPSEnable") == Some(&"1") {
-        "HTTPS"
+    let (scheme, kind) = if fields.get("HTTPSEnable") == Some(&"1") {
+        ("http", "HTTPS")
     } else if fields.get("HTTPEnable") == Some(&"1") {
-        "HTTP"
+        ("http", "HTTP")
+    } else if fields.get("SOCKSEnable") == Some(&"1") {
+        ("socks5h", "SOCKS")
     } else {
         return None;
     };
     let endpoint = host_port(
+        scheme,
         fields.get(format!("{kind}Proxy").as_str())?,
         fields.get(format!("{kind}Port").as_str())?,
     )?;
@@ -303,23 +348,42 @@ pub(super) struct WindowsValues {
     pub(super) bypass: String,
 }
 
-/// `ProxyServer` is either `host:port` or `http=host:port;https=...`; like the
-/// reference, the first HTTP(S) entry wins. `ProxyOverride` uses semicolons.
+/// `ProxyServer` is either `host:port` or `http=host:port;https=...;socks=...`;
+/// like the reference, the first HTTP(S) entry wins, falling back to `socks=`
+/// when no HTTP(S) entry is set. `ProxyOverride` uses semicolons.
 #[cfg(any(windows, test))]
 pub(super) fn windows(values: WindowsValues) -> Option<SystemProxy> {
     if !values.enabled || values.server.len() > MAX_SETTING || values.bypass.len() > MAX_SETTING {
         return None;
     }
-    let raw = if values.server.contains('=') {
-        values.server.split(';').map(str::trim).find_map(|item| {
-            item.strip_prefix("https=")
-                .or_else(|| item.strip_prefix("http="))
-        })?
+    let endpoint = if values.server.contains('=') {
+        let mut http = None;
+        let mut socks = None;
+        for item in values.server.split(';').map(str::trim) {
+            let Some((proto, addr)) = item.split_once('=') else {
+                continue;
+            };
+            let proto = proto.trim();
+            if proto.eq_ignore_ascii_case("https") || proto.eq_ignore_ascii_case("http") {
+                if http.is_none() {
+                    http = Some(addr.trim());
+                }
+            } else if proto.eq_ignore_ascii_case("socks") && socks.is_none() {
+                socks = Some(addr.trim());
+            }
+        }
+        if let Some(raw) = http {
+            endpoint(raw, true)
+                .ok()
+                .filter(|url| matches!(url.scheme(), "http" | "https"))?
+        } else {
+            socks_manual(socks?)?
+        }
     } else {
-        values.server.trim()
+        endpoint(values.server.trim(), true).ok()?
     };
     Some(SystemProxy {
-        endpoint: endpoint(raw, true).ok()?,
+        endpoint,
         bypass: values.bypass.replace(';', ","),
     })
 }

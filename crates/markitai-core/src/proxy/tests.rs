@@ -197,9 +197,15 @@ fn endpoints_accept_owner_spelling_and_reject_unsafe_shapes() {
     assert!(endpoint("http://user:pass@proxy.test:8080", false).is_ok());
     assert!(endpoint("http://user:pass@proxy.test:8080", true).is_err());
     assert!(endpoint("socks5://proxy.test:1080", false).is_ok());
-    assert!(endpoint("socks5://proxy.test:1080", true).is_err());
+    assert!(endpoint("socks5://proxy.test:1080", true).is_ok());
+    assert!(endpoint("socks5h://proxy.test:1080", false).is_ok());
+    assert!(endpoint("socks5h://proxy.test:1080", true).is_ok());
+    assert!(endpoint("socks5://user:pass@proxy.test:1080", false).is_ok());
+    assert!(endpoint("socks5://user:pass@proxy.test:1080", true).is_err());
+    assert!(endpoint("socks5h://user:pass@proxy.test:1080", true).is_err());
     for bad in [
         "ftp://proxy.test",
+        "socks4://proxy.test:1080",
         "http://proxy.test/path",
         "http://proxy.test/?q=1",
         "http://proxy.test:0",
@@ -209,15 +215,45 @@ fn endpoints_accept_owner_spelling_and_reject_unsafe_shapes() {
         assert!(endpoint(bad, false).is_err(), "{bad}");
     }
     let socks = Settings::resolve(&env(&[("ALL_PROXY", "socks5://proxy.test:1080")])).unwrap();
-    assert!(matches!(socks.static_client(), Err(Error::Unsupported(_))));
+    assert_eq!(
+        decide(&socks, "https://site.test/", no_discovery).as_deref(),
+        Some("socks5://proxy.test:1080")
+    );
     assert_eq!(
         socks.browser(no_discovery).unwrap().0.as_deref(),
         Some("socks5://proxy.test:1080")
     );
+    // Chromium resolves DNS over SOCKS5 by default and accepts `socks5://`, not `socks5h://`.
+    let socks5h = Settings::resolve(&env(&[("ALL_PROXY", "socks5h://proxy.test:1080")])).unwrap();
+    assert_eq!(
+        decide(&socks5h, "https://site.test/", no_discovery).as_deref(),
+        Some("socks5h://proxy.test:1080")
+    );
+    assert_eq!(
+        socks5h.browser(no_discovery).unwrap().0.as_deref(),
+        Some("socks5://proxy.test:1080")
+    );
+    let socks5h_v6 = Settings::resolve(&env(&[("ALL_PROXY", "socks5h://[fd00::1]:1080")])).unwrap();
+    assert_eq!(
+        socks5h_v6.browser(no_discovery).unwrap().0.as_deref(),
+        Some("socks5://[fd00::1]:1080")
+    );
+    let sys_socks = Settings::resolve(&env(&[])).unwrap();
+    let (server, bypass) = sys_socks
+        .browser(|| found("socks5h://sys.socks.test:1080", "local.test"))
+        .unwrap();
+    assert_eq!(server.as_deref(), Some("socks5://sys.socks.test:1080"));
+    assert!(bypass.contains("local.test"), "{bypass}");
     let credentialed =
         Settings::resolve(&env(&[("HTTPS_PROXY", "http://u:secret@proxy.test:8080")])).unwrap();
-    assert!(credentialed.static_client().is_ok());
     let error = credentialed.browser(no_discovery).unwrap_err().to_string();
+    assert!(!error.contains("secret"));
+    let credentialed_socks =
+        Settings::resolve(&env(&[("ALL_PROXY", "socks5h://u:secret@proxy.test:1080")])).unwrap();
+    let error = credentialed_socks
+        .browser(no_discovery)
+        .unwrap_err()
+        .to_string();
     assert!(!error.contains("secret"));
     assert!(Settings::resolve(&env(&[("HTTPS_PROXY", "not a url")])).is_err());
 }
@@ -281,9 +317,31 @@ fn macos_settings_are_read_by_key_regardless_of_line_order() {
         system::macos(&http_only).unwrap().endpoint.as_str(),
         "http://http.proxy.test:8080/"
     );
-    let socks_only =
-        "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : s.test\n}\n";
-    assert!(system::macos(socks_only).is_none());
+    let socks_only = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : internal.test\n  }\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : s.test\n}\n";
+    assert_eq!(
+        system::macos(socks_only).unwrap(),
+        system("socks5h://s.test:1080", "internal.test")
+    );
+    let socks_fallback =
+        http_only.replace("HTTPEnable : 1\n  HTTPPort", "HTTPEnable : 0\n  HTTPPort");
+    assert_eq!(
+        system::macos(&socks_fallback).unwrap(),
+        system(
+            "socks5h://socks.proxy.test:1080",
+            "*.local,169.254/16,internal.test"
+        )
+    );
+    let socks_ipv6 =
+        "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : fd00::1\n}\n";
+    assert_eq!(
+        system::macos(socks_ipv6).unwrap().endpoint.as_str(),
+        "socks5h://[fd00::1]:1080"
+    );
+    let socks_creds =
+        "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : user@s.test\n}\n";
+    assert!(system::macos(socks_creds).is_none());
+    let pac_only = "<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://pac.test/proxy.pac\n  ProxyAutoDiscoveryEnable : 1\n}\n";
+    assert!(system::macos(pac_only).is_none());
     assert!(system::macos("<dictionary> {\n  HTTPEnable : 1\n").is_none());
     let ipv6 = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 3128\n  HTTPProxy : fd00::1\n}\n";
     assert_eq!(
@@ -324,7 +382,34 @@ fn windows_values_follow_the_reference_server_and_override_forms() {
             .as_str(),
         "http://s.test:443/"
     );
-    assert!(system::windows(values(true, "socks=s.test:1080", "")).is_none());
+    assert_eq!(
+        system::windows(values(true, "socks=s.test:1080", "*.corp;<local>")).unwrap(),
+        system("socks5h://s.test:1080", "*.corp,<local>")
+    );
+    assert_eq!(
+        system::windows(values(true, "ftp=f.test:21;socks=s.test:1080", ""))
+            .unwrap()
+            .endpoint
+            .as_str(),
+        "socks5h://s.test:1080"
+    );
+    // HTTP(S) still takes precedence over socks= regardless of entry order.
+    assert_eq!(
+        system::windows(values(true, "socks=s.test:1080;http=h.test:80", ""))
+            .unwrap()
+            .endpoint
+            .as_str(),
+        "http://h.test/"
+    );
+    assert_eq!(
+        system::windows(values(true, "socks=socks5://s.test:1080", ""))
+            .unwrap()
+            .endpoint
+            .as_str(),
+        "socks5://s.test:1080"
+    );
+    assert!(system::windows(values(true, "socks=u:p@s.test:1080", "")).is_none());
+    assert!(system::windows(values(true, "socks=http://wrong.test:8080", "")).is_none());
     assert!(system::windows(values(false, "proxy.test:8080", "")).is_none());
     assert!(system::windows(values(true, "http://u:p@proxy.test:8080", "")).is_none());
 }
@@ -414,6 +499,28 @@ fn kde_wins_mixed_markers_and_reads_manual_settings_only() {
     };
     assert!(system::linux(&desktop, &mut missing, deadline).is_none());
     assert!(missing.calls.is_empty());
+    // SOCKS-only fallback when httpsProxy and httpProxy are empty.
+    let mut socks_only = kde(&[
+        ("ProxyType", "1"),
+        ("ReversedException", "false"),
+        ("httpsProxy", ""),
+        ("httpProxy", ""),
+        ("socksProxy", "socks://kde.socks.test 1080"),
+        ("NoProxyFor", "a.test;b.test"),
+    ]);
+    assert_eq!(
+        system::linux(&desktop, &mut socks_only, deadline).unwrap(),
+        system("socks5h://kde.socks.test:1080", "a.test,b.test")
+    );
+    let mut socks_creds = kde(&[
+        ("ProxyType", "1"),
+        ("ReversedException", "false"),
+        ("httpsProxy", ""),
+        ("httpProxy", ""),
+        ("socksProxy", "socks://user:pass@kde.socks.test 1080"),
+        ("NoProxyFor", ""),
+    ]);
+    assert!(system::linux(&desktop, &mut socks_creds, deadline).is_none());
 }
 
 #[test]
@@ -470,6 +577,33 @@ fn gnome_reads_a_whitelist_and_rejects_automatic_or_authenticated_modes() {
             deadline
         )
         .is_none()
+    );
+    // SOCKS-only fallback when HTTPS and HTTP hosts are unset.
+    let socks_only = [
+        ("org.gnome.system.proxy mode", "'manual'"),
+        ("org.gnome.system.proxy.http use-authentication", "false"),
+        ("org.gnome.system.proxy use-same-proxy", "false"),
+        ("org.gnome.system.proxy.https host", "''"),
+        ("org.gnome.system.proxy.https port", "0"),
+        ("org.gnome.system.proxy.http host", "''"),
+        ("org.gnome.system.proxy.http port", "0"),
+        ("org.gnome.system.proxy.socks host", "'gnome.socks.test'"),
+        ("org.gnome.system.proxy.socks port", "1080"),
+        (
+            "org.gnome.system.proxy ignore-hosts",
+            "['localhost', '127.0.0.0/8']",
+        ),
+    ];
+    let mut socks_reader = gnome(&socks_only);
+    assert_eq!(
+        system::linux(&desktop, &mut socks_reader, deadline).unwrap(),
+        system("socks5h://gnome.socks.test:1080", "localhost,127.0.0.0/8")
+    );
+    assert!(
+        socks_reader
+            .calls
+            .iter()
+            .all(|call| !call.contains("password") && !call.contains("list-recursively"))
     );
 }
 
@@ -584,19 +718,229 @@ fn model_provider_clients_use_an_http_environment_proxy_else_the_system_one() {
 }
 
 #[test]
-fn a_socks_environment_proxy_is_refused_for_model_requests_by_name() {
-    for socks in ["socks5://127.0.0.1:7891", "socks5h://127.0.0.1:7891"] {
-        let settings = Settings::resolve(&env(&[("ALL_PROXY", socks)])).unwrap();
-        let message = settings.api_client().unwrap_err().to_string();
-        assert!(
-            message.contains("ALL_PROXY") && message.contains("HTTPS_PROXY"),
-            "{message}"
-        );
-        // The static-fetch rule is unchanged.
-        assert!(settings.static_client().is_err());
+fn socks5_and_socks5h_proxies_route_reqwest_requests_through_loopback() {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Seen {
+        atyp: u8,
+        host: String,
+        port: u16,
+        auth: Option<(String, String)>,
     }
-    let http = Settings::resolve(&env(&[("HTTPS_PROXY", "http://127.0.0.1:7890")])).unwrap();
-    assert!(http.api_client().is_ok());
+
+    fn start_socks5(
+        require_auth: Option<(&'static str, &'static str)>,
+    ) -> (u16, Arc<Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut hdr = [0u8; 2];
+                if stream.read_exact(&mut hdr).is_err() || hdr[0] != 0x05 {
+                    continue;
+                }
+                let mut methods = vec![0u8; hdr[1] as usize];
+                if stream.read_exact(&mut methods).is_err() {
+                    continue;
+                }
+                let auth = if let Some((want_user, want_pass)) = require_auth {
+                    if !methods.contains(&0x02) || stream.write_all(&[0x05, 0x02]).is_err() {
+                        continue;
+                    }
+                    let mut ver_ulen = [0u8; 2];
+                    if stream.read_exact(&mut ver_ulen).is_err() || ver_ulen[0] != 0x01 {
+                        continue;
+                    }
+                    let mut user = vec![0u8; ver_ulen[1] as usize];
+                    if stream.read_exact(&mut user).is_err() {
+                        continue;
+                    }
+                    let mut plen = [0u8; 1];
+                    if stream.read_exact(&mut plen).is_err() {
+                        continue;
+                    }
+                    let mut pass = vec![0u8; plen[0] as usize];
+                    if stream.read_exact(&mut pass).is_err() {
+                        continue;
+                    }
+                    let user = String::from_utf8_lossy(&user).into_owned();
+                    let pass = String::from_utf8_lossy(&pass).into_owned();
+                    let status = if user == want_user && pass == want_pass {
+                        0x00
+                    } else {
+                        0x01
+                    };
+                    if stream.write_all(&[0x01, status]).is_err() || status != 0x00 {
+                        continue;
+                    }
+                    Some((user, pass))
+                } else {
+                    if stream.write_all(&[0x05, 0x00]).is_err() {
+                        continue;
+                    }
+                    None
+                };
+                let mut req = [0u8; 4];
+                if stream.read_exact(&mut req).is_err() || req[0] != 0x05 || req[1] != 0x01 {
+                    continue;
+                }
+                let atyp = req[3];
+                let host = match atyp {
+                    0x01 => {
+                        let mut ip = [0u8; 4];
+                        if stream.read_exact(&mut ip).is_err() {
+                            continue;
+                        }
+                        Ipv4Addr::from(ip).to_string()
+                    }
+                    0x03 => {
+                        let mut len = [0u8; 1];
+                        if stream.read_exact(&mut len).is_err() {
+                            continue;
+                        }
+                        let mut domain = vec![0u8; len[0] as usize];
+                        if stream.read_exact(&mut domain).is_err() {
+                            continue;
+                        }
+                        String::from_utf8_lossy(&domain).into_owned()
+                    }
+                    _ => continue,
+                };
+                let mut port_bytes = [0u8; 2];
+                if stream.read_exact(&mut port_bytes).is_err() {
+                    continue;
+                }
+                let target_port = u16::from_be_bytes(port_bytes);
+                record.lock().unwrap().push(Seen {
+                    atyp,
+                    host,
+                    port: target_port,
+                    auth,
+                });
+                if stream
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .is_err()
+                {
+                    continue;
+                }
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        (port, seen)
+    }
+
+    // 1. socks5h:// resolves hostnames remotely (ATYP=0x03 domain).
+    let (socks5h_port, seen_h) = start_socks5(None);
+    let settings = Settings::resolve(&env(&[(
+        "ALL_PROXY",
+        &format!("socks5h://127.0.0.1:{socks5h_port}"),
+    )]))
+    .unwrap();
+    let client = crate::trust::bundled_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .proxy(reqwest::Proxy::custom(move |target| {
+            settings.for_url(target, || None)
+        }))
+        .build()
+        .unwrap();
+    let body = client
+        .get("http://remote-dns.example.invalid/ok")
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(body, "ok");
+    assert_eq!(
+        seen_h.lock().unwrap().as_slice(),
+        &[Seen {
+            atyp: 0x03,
+            host: "remote-dns.example.invalid".into(),
+            port: 80,
+            auth: None,
+        }]
+    );
+
+    // 2. socks5:// connects with IPv4 target (ATYP=0x01).
+    let (socks5_port, seen_v4) = start_socks5(None);
+    let settings = Settings::resolve(&env(&[(
+        "ALL_PROXY",
+        &format!("socks5://127.0.0.1:{socks5_port}"),
+    )]))
+    .unwrap();
+    let client = crate::trust::bundled_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .proxy(reqwest::Proxy::custom(move |target| {
+            settings.for_url(target, || None)
+        }))
+        .build()
+        .unwrap();
+    let body = client
+        .get("http://198.51.100.7/ok")
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(body, "ok");
+    assert_eq!(
+        seen_v4.lock().unwrap().as_slice(),
+        &[Seen {
+            atyp: 0x01,
+            host: "198.51.100.7".into(),
+            port: 80,
+            auth: None,
+        }]
+    );
+
+    // 3. socks5h:// with username/password authentication.
+    let (auth_port, seen_auth) = start_socks5(Some(("alice", "secret")));
+    let settings = Settings::resolve(&env(&[(
+        "ALL_PROXY",
+        &format!("socks5h://alice:secret@127.0.0.1:{auth_port}"),
+    )]))
+    .unwrap();
+    assert_eq!(
+        settings
+            .describe(&url("https://api.openai.com/v1/models"), no_discovery)
+            .as_deref(),
+        Some(format!("127.0.0.1:{auth_port} (ALL_PROXY)").as_str())
+    );
+    let client = crate::trust::bundled_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .proxy(reqwest::Proxy::custom(move |target| {
+            settings.for_url(target, || None)
+        }))
+        .build()
+        .unwrap();
+    let body = client
+        .get("http://auth.example.invalid/ok")
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(body, "ok");
+    assert_eq!(
+        seen_auth.lock().unwrap().as_slice(),
+        &[Seen {
+            atyp: 0x03,
+            host: "auth.example.invalid".into(),
+            port: 80,
+            auth: Some(("alice".into(), "secret".into())),
+        }]
+    );
 }
 
 #[test]

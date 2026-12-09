@@ -41,7 +41,7 @@ thiserror.workspace = true
 tempfile.workspace = true
 # rustls without reqwest's own crypto provider (aws-lc-rs, which needs extra
 # build tools on Windows Arm64): `trust.rs` gives every client a ring config.
-reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "multipart", "json", "form", "rustls-no-provider", "gzip", "brotli"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "multipart", "json", "form", "rustls-no-provider", "gzip", "brotli", "socks"] }
 # The built-in Mozilla roots, and the system's certificate authorities (or
 # SSL_CERT_FILE/SSL_CERT_DIR) trusted beside them (`trust.rs`).
 webpki-roots = "1"

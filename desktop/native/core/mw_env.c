@@ -362,6 +362,41 @@ static const char *login_shell_path(void) {
 #endif
 }
 
+static uint64_t fnv1a_update(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* Digest inherited desktop-session proxy and TLS CA variables (e.g. from
+ * systemd environment.d, Hyprland/GNOME/KDE sessions or launchctl setenv) so
+ * changing or clearing them invalidates env-cache.json on relaunch even when
+ * shell startup files were not edited. */
+static uint64_t inherited_net_env_hash(void) {
+    static const char *const keys[] = {
+        "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+        "https_proxy", "http_proxy", "all_proxy", "no_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
+    };
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const char *v = getenv(keys[i]);
+        h = fnv1a_update(h, keys[i], strlen(keys[i]));
+        h = fnv1a_update(h, "=", 1);
+        if (v) {
+            h = fnv1a_update(h, "1:", 2);
+            h = fnv1a_update(h, v, strlen(v));
+        } else {
+            h = fnv1a_update(h, "0", 1);
+        }
+        h = fnv1a_update(h, "\0", 1);
+    }
+    return h;
+}
+
 static char *shell_fingerprint(const char *home) {
     const char *zdot = getenv("ZDOTDIR");
     if (!zdot || !zdot[0]) zdot = home ? home : "";
@@ -402,6 +437,7 @@ static char *shell_fingerprint(const char *home) {
             mw_buf_append_fmt(&b, "%llx:%llx", (unsigned long long)st.st_size, (unsigned long long)ns);
         }
     }
+    mw_buf_append_fmt(&b, "|p:%016llx", (unsigned long long)inherited_net_env_hash());
     return mw_buf_detach(&b);
 }
 

@@ -905,14 +905,17 @@ fn codex(home: &Path, scenario: &Value) -> i32 {
     }
     assert_eq!(after(&args, "--sandbox"), "read-only");
     let model = after(&args, "--model").to_owned();
-    for key in [
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "CODEX_API_KEY",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-    ] {
+    for key in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"] {
         assert!(env(key).is_none(), "{key} reached the runtime");
+    }
+    if let Some(expected) = scenario.get("expect_env").and_then(Value::as_object) {
+        for (key, value) in expected {
+            assert_eq!(
+                env(key).as_deref(),
+                value.as_str(),
+                "expected {key} in runtime environment"
+            );
+        }
     }
     let mut settings = serde_json::Map::new();
     for (index, arg) in args.iter().enumerate() {

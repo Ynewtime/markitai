@@ -174,6 +174,20 @@ const PROCESS_PREREQUISITES: &[&str] = &[
     "LC_ALL",
 ];
 
+/// Proxy variables forwarded to official runtimes so they can reach their
+/// endpoints behind a local or corporate proxy. Never includes provider API
+/// keys or base URLs.
+const PROXY_PREREQUISITES: &[&str] = &[
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
 /// What Windows command shims and Node.js runtimes also read: the command
 /// processor, the extensions it searches, and the standard system folders.
 /// None of these holds a credential.
@@ -204,7 +218,12 @@ pub(crate) fn retain(env: &HashMap<String, String>, names: &[&str]) -> HashMap<S
         &[]
     };
     let mut environment = HashMap::new();
-    for &name in PROCESS_PREREQUISITES.iter().chain(windows).chain(names) {
+    for &name in PROCESS_PREREQUISITES
+        .iter()
+        .chain(PROXY_PREREQUISITES)
+        .chain(windows)
+        .chain(names)
+    {
         if let Some(value) = variable(env, name)
             .map(str::to_owned)
             .or_else(|| std::env::var(name).ok())

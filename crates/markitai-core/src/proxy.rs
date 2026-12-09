@@ -1,21 +1,22 @@
-//! One proxy decision for static fetches and native browser launches.
+//! One proxy decision for static fetches, model-provider clients, runtime
+//! downloads and native browser launches.
 //!
 //! As in the reference, the first nonempty of `HTTPS_PROXY`, `HTTP_PROXY`,
-//! `ALL_PROXY` and their lowercase forms is the single proxy for every scheme.
-//! An environment proxy prevents all operating-system reads. Otherwise manual
-//! macOS, Windows or supported Linux desktop settings are read when a static
-//! request is not already direct or a browser launches, and again at most every
-//! 30 seconds, so a system proxy turned on or off is followed by a running
-//! `markitai serve` (Python's aiohttp reads the settings on every request);
-//! PAC/WPAD, credentials and network probes are never used. `NO_PROXY` (or
-//! `no_proxy` when the former is unset or empty) always applies; the system
-//! exception list is merged only when the system proxy is selected. Loopback
-//! hosts are always direct. Model-provider clients (LLM requests, connection
-//! checks, model discovery) and the browser download use the same decision, as
-//! Python's aiohttp (LiteLLM) does through the environment variables and the
-//! system settings, except that a SOCKS environment proxy is an explicit error
-//! there (the client has no SOCKS support, and a silent direct connection would
-//! leak the user's address). Provider Batch clients are not affected.
+//! `ALL_PROXY` and their lowercase forms is the single proxy for every scheme
+//! (`http://`, `https://`, `socks5://`, `socks5h://`). An environment proxy
+//! prevents all operating-system reads. Otherwise manual macOS, Windows or
+//! supported Linux desktop settings (HTTP(S), else manual SOCKS5) are read when
+//! a request is not already direct or a browser launches, and again at most
+//! every 30 seconds, so a system proxy turned on or off is followed by a
+//! running `markitai serve` (Python's aiohttp reads the settings on every
+//! request). PAC/WPAD, credentials in OS settings and network probes are never
+//! used (evaluating PAC scripts requires a JavaScript runtime and WPAD performs
+//! plaintext local-network discovery probes). `NO_PROXY` (or `no_proxy` when
+//! the former is unset or empty) always applies; the system exception list is
+//! merged only when the system proxy is selected. Loopback hosts are always
+//! direct. Model-provider clients (LLM requests, connection checks, model
+//! discovery) and runtime/browser downloads use the same decision. Provider
+//! Batch clients are not affected.
 mod bypass;
 mod system;
 #[cfg(test)]
@@ -60,9 +61,10 @@ fn invalid() -> Error {
     Error::Config("Proxy settings are malformed or exceed their supported bounds".into())
 }
 
-/// Validate a proxy endpoint. Environment values may name SOCKS5 or carry
-/// credentials, as their owner wrote them; operating-system manual settings
-/// are plain HTTP(S) host and port. A missing scheme means HTTP.
+/// Validate a proxy endpoint. Environment values may name HTTP(S) or SOCKS5
+/// (`socks5://`, `socks5h://`) and may carry credentials, as their owner wrote
+/// them; operating-system manual settings are plain host and port without
+/// credentials. A missing scheme means HTTP.
 fn endpoint(value: &str, manual: bool) -> Result<Url> {
     let value = value.trim();
     if value.len() > MAX_SETTING
@@ -78,11 +80,7 @@ fn endpoint(value: &str, manual: bool) -> Result<Url> {
         format!("http://{value}")
     };
     let parsed = Url::parse(&spelled).map_err(|_| invalid())?;
-    let schemes: &[&str] = if manual {
-        &["http", "https"]
-    } else {
-        &["http", "https", "socks5", "socks5h"]
-    };
+    let schemes: &[&str] = &["http", "https", "socks5", "socks5h"];
     if !schemes.contains(&parsed.scheme())
         || parsed.host_str().is_none_or(str::is_empty)
         || parsed.port() == Some(0)
@@ -127,23 +125,6 @@ impl Settings {
         system().and_then(|(endpoint, bypass)| (!bypass.matches(url)).then_some(endpoint))
     }
 
-    /// A client that cannot speak SOCKS (model requests, the runtime download)
-    /// refuses a SOCKS environment proxy instead of going direct behind the
-    /// user's back.
-    fn api_client(&self) -> Result<()> {
-        if self
-            .environment
-            .as_ref()
-            .is_some_and(|url| url.scheme().starts_with("socks"))
-        {
-            return Err(Error::Unsupported(format!(
-                "SOCKS proxies are not used for model requests or downloads: {} is a SOCKS proxy, so set HTTPS_PROXY to an HTTP(S) proxy, or unset it to connect directly",
-                self.source.unwrap_or("the proxy setting")
-            )));
-        }
-        Ok(())
-    }
-
     /// [`describe`] for these settings.
     fn describe(&self, url: &Url, system: impl FnOnce() -> System) -> Option<String> {
         let proxy = self.for_url(url, system)?;
@@ -159,19 +140,6 @@ impl Settings {
         ))
     }
 
-    fn static_client(&self) -> Result<()> {
-        if self
-            .environment
-            .as_ref()
-            .is_some_and(|url| url.scheme().starts_with("socks"))
-        {
-            return Err(Error::Unsupported(
-                "SOCKS proxies are available to the native browser only; static fetch requires an HTTP(S) proxy".into(),
-            ));
-        }
-        Ok(())
-    }
-
     fn browser(&self, system: impl FnOnce() -> System) -> Result<(Option<String>, String)> {
         let (endpoint, bypass) = match &self.environment {
             Some(endpoint) => (Some(endpoint.clone()), self.bypass.clone()),
@@ -184,22 +152,23 @@ impl Settings {
                 None => (None, self.bypass.clone()),
             },
         };
-        if let Some(url) = &endpoint {
-            if !url.username().is_empty() || url.password().is_some() {
-                return Err(Error::Unsupported(
-                    "Native browser proxies cannot contain credentials".into(),
-                ));
-            }
-            if url.scheme() == "socks5h" {
-                return Err(Error::Unsupported(
-                    "Native browser proxies support socks5, not socks5h".into(),
-                ));
-            }
+        if let Some(url) = &endpoint
+            && (!url.username().is_empty() || url.password().is_some())
+        {
+            return Err(Error::Unsupported(
+                "Native browser proxies cannot contain credentials".into(),
+            ));
         }
-        Ok((
-            endpoint.map(|url| url.as_str().trim_end_matches('/').to_owned()),
-            bypass.chromium(),
-        ))
+        // Chromium accepts `socks5://` (not `socks5h://`) and resolves DNS
+        // through the SOCKS5 proxy by default.
+        let server = endpoint.map(|url| {
+            let trimmed = url.as_str().trim_end_matches('/');
+            match trimmed.strip_prefix("socks5h://") {
+                Some(rest) => format!("socks5://{rest}"),
+                None => trimmed.to_owned(),
+            }
+        });
+        Ok((server, bypass.chromium()))
     }
 }
 
@@ -259,7 +228,6 @@ pub(crate) fn http_observed(
 ) -> Result<ClientBuilder> {
     let env = crate::config::environment();
     let settings = Settings::resolve(&env)?;
-    settings.static_client()?;
     Ok(builder.no_proxy().proxy(reqwest::Proxy::custom(move |url| {
         let endpoint = settings.for_url(url, || system(&env));
         if let Some(endpoint) = &endpoint {
@@ -270,12 +238,11 @@ pub(crate) fn http_observed(
 }
 
 /// Apply the shared decision to a client that talks to a model provider or
-/// downloads a runtime: HTTP(S) proxies from the environment, else the manual
-/// system proxy. A malformed setting is a configuration error.
+/// downloads a runtime: HTTP(S) or SOCKS5 proxies from the environment, else
+/// the manual system proxy. A malformed setting is a configuration error.
 pub(crate) fn http_api(builder: ClientBuilder) -> Result<ClientBuilder> {
     let env = crate::config::environment();
     let settings = Settings::resolve(&env)?;
-    settings.api_client()?;
     Ok(builder.no_proxy().proxy(reqwest::Proxy::custom(move |url| {
         settings.for_url(url, || system(&env))
     })))

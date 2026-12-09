@@ -86,4 +86,4 @@ Controls: `cache.enabled` (`true`), `cache.no_cache` (`false`), `cache.no_cache_
 
 ## Proxies
 
-Reads `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (upper or lowercase), falling back to the OS manual proxy configuration. Behind a corporate/TUN proxy or custom root CA, set `SSL_CERT_FILE` or `SSL_CERT_DIR` if TLS handshakes fail.
+Reads `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (upper or lowercase) with `http://`, `https://`, `socks5://`, or `socks5h://` endpoints across static fetches, model API/discovery requests, runtime downloads, and local browser launches (`socks5h://` maps to Chromium's `socks5://`, which resolves DNS remotely through the proxy), and forwards those proxy variables to official subscription CLIs (`codex`, `claude`, `copilot`). When no environment proxy is set, falls back to the OS manual HTTP(S) proxy or, if none is enabled, manual SOCKS5 proxy; PAC/WPAD scripts are intentionally ignored (set an environment or manual OS proxy instead). Behind a corporate/TUN proxy or custom root CA, set `SSL_CERT_FILE` or `SSL_CERT_DIR` if TLS handshakes fail.

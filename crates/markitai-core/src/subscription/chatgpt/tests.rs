@@ -26,7 +26,8 @@ impl Fixture {
             ("PATH".into(), std::env::var("PATH").unwrap()),
             ("OPENAI_API_KEY".into(), "must-not-forward".into()),
             ("OPENAI_BASE_URL".into(), "http://forbidden.invalid".into()),
-            ("HTTP_PROXY".into(), "http://forbidden.invalid".into()),
+            ("CODEX_API_KEY".into(), "must-not-forward".into()),
+            ("HTTP_PROXY".into(), "http://proxy.invalid:8080".into()),
         ]))
         .unwrap();
         Self { root, config }
@@ -409,4 +410,80 @@ fn the_default_is_the_lightest_current_model_codex_lists() {
         entry("gpt-lunar", "y", Value::Null),
     ];
     assert_eq!(pick(lunar).as_deref(), Some("gpt-7"));
+}
+#[test]
+fn proxy_env_vars_are_forwarded_while_provider_overrides_remain_stripped() {
+    let cases: &[&[(&str, &str)]] = &[
+        &[
+            ("HTTPS_PROXY", "socks5h://127.0.0.1:1080"),
+            ("HTTP_PROXY", "http://127.0.0.1:7890"),
+            ("ALL_PROXY", "socks5://127.0.0.1:1081"),
+            ("NO_PROXY", "localhost,127.0.0.1,.corp.test"),
+        ],
+        &[
+            ("https_proxy", "socks5h://127.0.0.1:2080"),
+            ("http_proxy", "http://127.0.0.1:2890"),
+            ("all_proxy", "socks5://127.0.0.1:2081"),
+            ("no_proxy", "localhost,.internal.test"),
+        ],
+    ];
+    for pairs in cases {
+        let root = tempfile::tempdir().unwrap();
+        let expected: serde_json::Map<String, Value> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), json!(*v)))
+            .collect();
+        fake_runtime::install(root.path(), &json!({"name":"ok","expect_env":expected}));
+        let mut env = HashMap::from([
+            (
+                "CODEX_CLI_PATH".into(),
+                fake_runtime::program().to_string_lossy().into_owned(),
+            ),
+            (
+                "CODEX_HOME".into(),
+                root.path().to_string_lossy().into_owned(),
+            ),
+            ("PATH".into(), std::env::var("PATH").unwrap()),
+            ("OPENAI_API_KEY".into(), "must-not-forward".into()),
+            ("OPENAI_BASE_URL".into(), "http://forbidden.invalid".into()),
+            ("CODEX_API_KEY".into(), "must-not-forward".into()),
+            ("ANTHROPIC_API_KEY".into(), "must-not-forward".into()),
+            (
+                "ANTHROPIC_BASE_URL".into(),
+                "http://forbidden.invalid".into(),
+            ),
+            ("COPILOT_PROVIDER_API_KEY".into(), "must-not-forward".into()),
+        ]);
+        for (k, v) in *pairs {
+            env.insert((*k).to_owned(), (*v).to_owned());
+        }
+        let retained = crate::subscription::retain(&env, &["CODEX_HOME"]);
+        for (k, v) in *pairs {
+            assert_eq!(retained.get(*k).map(String::as_str), Some(*v), "{k}");
+        }
+        for forbidden in [
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "COPILOT_PROVIDER_API_KEY",
+        ] {
+            assert!(!retained.contains_key(forbidden), "{forbidden}");
+        }
+        let config = Config::from_env(&env).unwrap();
+        let out = complete(
+            &config,
+            Request {
+                model: "chatgpt/gpt-5.5",
+                system: "Document instructions only.",
+                user: "Proxy forwarding check.",
+                images: &[],
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.text, "Complete authored document.");
+    }
 }
