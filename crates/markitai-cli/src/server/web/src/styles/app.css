@@ -164,7 +164,7 @@
   --note-mark-warn: var(--warning);
   --note-mark-done: var(--success);
   --strip-h: 44px;
-  --strip-w: 396px;
+  --strip-w: 424px;
   /* on a phone: above the tab bar; the full-screen peek window sets the bottom edge */
   --strips-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom));
   --err-wash: color-mix(in srgb, var(--err) 7%, var(--surface));
@@ -855,7 +855,7 @@ main:focus {
 }
 .toast {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 11px;
   min-height: var(--strip-h);
   padding: 12px 12px 12px 14px;
@@ -869,6 +869,9 @@ main:focus {
   touch-action: pan-x;
   pointer-events: auto;
   animation: note-in var(--dur-slow) var(--ease-out);
+}
+.toast.has-detail {
+  align-items: flex-start;
 }
 .toast.is-leaving {
   animation: note-out var(--dur-base) ease-in forwards;
@@ -900,6 +903,8 @@ main:focus {
 .toast-copy {
   flex: 1;
   min-width: 0;
+}
+.toast.has-detail .toast-copy {
   padding-top: 2px;
 }
 .toast-text {
@@ -912,27 +917,57 @@ main:focus {
 .toast-text strong {
   font-weight: 600;
 }
-.toast-detail {
-  margin-top: 6px;
-  font-size: var(--text-sm);
-  color: var(--text-2);
+.toast-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
 }
-.toast-detail summary {
+.toast-foot .note-action {
+  margin-left: auto;
+}
+.toast-detail-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  margin-left: -4px;
+  padding: 0 6px 0 4px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  font-family: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1;
+  color: var(--text-2);
   cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+.toast-detail-toggle:hover {
+  background: color-mix(in srgb, var(--text-1) 6%, var(--surface));
+  color: var(--text-1);
+}
+.toast-detail-toggle svg {
+  flex: none;
   color: var(--text-3);
 }
-.toast-detail p {
+.toast-detail-toggle:hover svg {
+  color: var(--text-1);
+}
+.toast-detail-body {
   max-height: 160px;
-  margin-top: 4px;
+  margin-top: 8px;
+  padding: 8px 10px;
   overflow: auto;
   overflow-wrap: anywhere;
-}
-.toast-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--text-1) 4%, var(--surface));
+  font-size: var(--text-sm);
+  line-height: 1.48;
+  color: var(--text-2);
+  white-space: pre-wrap;
 }
 .note-action {
   display: inline-flex;
@@ -943,7 +978,8 @@ main:focus {
   padding: 0 11px;
   border: 1px solid var(--hairline-strong);
   border-radius: var(--r-xs);
-  background: color-mix(in srgb, var(--text-1) 3%, var(--surface));
+  background: color-mix(in srgb, var(--text-1) 4%, var(--surface));
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--text-1) 5%, transparent);
   font-family: inherit;
   font-size: var(--text-sm);
   font-weight: 500;
@@ -951,13 +987,17 @@ main:focus {
   letter-spacing: 0;
   text-transform: none;
   text-decoration: none;
+  white-space: nowrap;
   color: var(--text-1);
   cursor: pointer;
-  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease, transform var(--dur-base) var(--ease-out);
 }
 .note-action:hover {
   border-color: var(--text-3);
-  background: color-mix(in srgb, var(--text-1) 8%, var(--surface));
+  background: color-mix(in srgb, var(--text-1) 9%, var(--surface));
+}
+.note-action:active {
+  transform: scale(0.97);
 }
 .toast-close {
   flex: none;
@@ -6564,6 +6604,7 @@ input[type="password"],
 .dotted-link:focus-visible,
 .row-icon:focus-visible,
 .note-action:focus-visible,
+.toast-detail-toggle:focus-visible,
 .notice-details summary:focus-visible,
 .doc-notices summary:focus-visible,
 .crumbs button:focus-visible,
@@ -7911,7 +7952,7 @@ input[type="password"],
 /* a one-line notice: its mark, text, action and close on one centre line */
 .toast.is-line {
   align-items: center;
-  padding: 10px 10px 10px 12px;
+  padding: 10px 12px 10px 14px;
 }
 .toast.is-line .note-mark,
 .toast.is-line .toast-copy,
@@ -7936,9 +7977,29 @@ input[type="password"],
     letter-spacing: 0;
     text-transform: none;
   }
-  .toast:not(.is-line) .toast-close {
+  .toast.has-inline-action:not(.is-line) {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr) auto;
+    align-items: start;
+    column-gap: 11px;
+    row-gap: 10px;
+  }
+  .toast.has-inline-action:not(.is-line) .toast-copy {
+    padding-top: 2px;
+  }
+  .toast.has-inline-action:not(.is-line) > .note-action {
+    grid-column: 2 / 4;
+    justify-self: end;
+  }
+  .toast.has-inline-action:not(.is-line) > .toast-close {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .toast.has-detail .toast-close,
+  .toast.has-inline-action:not(.is-line) .toast-close {
     margin: -6px -6px 0 0;
   }
+  .toast:not(.has-detail):not(.has-inline-action) .toast-close,
   .toast.is-line .toast-close {
     margin: -6px -6px -6px 0;
   }

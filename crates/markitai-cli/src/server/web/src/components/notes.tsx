@@ -35,11 +35,26 @@ const MARK_ICON: Record<Note["tone"], { name: IconName; size: number }> = {
   success: { name: "Check", size: 13 },
 };
 
+function ToastAction({ action }: { action: NonNullable<Note["action"]> }) {
+  return action.href ? (
+    <a class="note-action" href={action.href} target="_blank" rel="noopener noreferrer" onClick={action.run}>
+      {action.label}
+    </a>
+  ) : (
+    <button type="button" class="note-action" onClick={action.run}>
+      {action.label}
+    </button>
+  );
+}
+
 function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note; closeLabel: string; detailsLabel: string; lead: string; onDismiss: (id: string) => void }) {
   const [held, setHeld] = useState({ pointer: false, focus: false, press: false });
+  const [detailOpen, setDetailOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const start = useRef<number | null>(null);
-  const paused = held.pointer || held.focus || held.press;
+  const hasDetail = Boolean(note.detail);
+  const hasInlineAction = Boolean(note.action) && !hasDetail;
+  const paused = held.pointer || held.focus || held.press || detailOpen;
   const leave = () => {
     if (leaving) return;
     setLeaving(true);
@@ -52,13 +67,13 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
   }, [note, paused, leaving]);
   return (
     <li
-      class={`toast is-${note.tone}${note.line ? " is-line" : ""}${leaving ? " is-leaving" : ""}`}
+      class={`toast is-${note.tone}${note.line ? " is-line" : ""}${hasDetail ? " has-detail" : ""}${hasInlineAction ? " has-inline-action" : ""}${leaving ? " is-leaving" : ""}`}
       onPointerEnter={() => setHeld((state) => ({ ...state, pointer: true }))}
       onPointerLeave={() => setHeld((state) => ({ ...state, pointer: false, press: false }))}
       onPointerDown={(event) => {
         start.current = event.clientY;
         // Keep the gesture when the finger or pointer leaves the card downwards.
-        if (!(event.target as Element).closest("button, a, summary")) event.currentTarget.setPointerCapture?.(event.pointerId);
+        if (!(event.target as Element).closest("button, a, summary, .toast-detail-body")) event.currentTarget.setPointerCapture?.(event.pointerId);
         setHeld((state) => ({ ...state, press: true }));
       }}
       onPointerUp={(event) => {
@@ -84,37 +99,23 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
           {note.title && <strong>{note.text ? `${note.title}${lead}` : note.title}</strong>}
           {note.text}
         </p>
-        {note.detail && (
-          <details class="toast-detail">
-            <summary>{detailsLabel}</summary>
-            <p>{note.detail}</p>
-          </details>
-        )}
-        {note.action && !note.line && (
-          <div class="toast-actions">
-            {note.action.href ? (
-              <a class="note-action" href={note.action.href} target="_blank" rel="noopener noreferrer" onClick={note.action.run}>
-                {note.action.label}
-              </a>
-            ) : (
-              <button type="button" class="note-action" onClick={note.action.run}>
-                {note.action.label}
-              </button>
-            )}
+        {hasDetail && (
+          <div class="toast-foot">
+            <button
+              type="button"
+              class="toast-detail-toggle"
+              aria-expanded={detailOpen}
+              onClick={() => setDetailOpen((open) => !open)}
+            >
+              <Icon name={detailOpen ? "CaretDown" : "CaretRight"} size={12} />
+              <span>{detailsLabel}</span>
+            </button>
+            {note.action && <ToastAction action={note.action} />}
           </div>
         )}
+        {hasDetail && detailOpen && <p class="toast-detail-body">{note.detail}</p>}
       </div>
-      {note.action && note.line && (
-        note.action.href ? (
-          <a class="note-action" href={note.action.href} target="_blank" rel="noopener noreferrer" onClick={note.action.run}>
-            {note.action.label}
-          </a>
-        ) : (
-          <button type="button" class="note-action" onClick={note.action.run}>
-            {note.action.label}
-          </button>
-        )
-      )}
+      {hasInlineAction && note.action && <ToastAction action={note.action} />}
       {!note.busy && (
         <button type="button" class="icon-btn toast-close" aria-label={closeLabel} title={closeLabel} onClick={leave}>
           <Icon name="X" size={13} />
