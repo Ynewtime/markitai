@@ -43,25 +43,7 @@ pub(super) enum Mutation {
     },
 }
 impl Store {
-    #[cfg(test)]
-    pub fn new(base: Value, source: SettingsSource) -> ApiResult<Self> {
-        Self::build_store(base, source, false).map(|(store, _)| store)
-    }
-
-    /// Creates a store while deferring slow external subscription CLI discovery
-    /// (`automatic()`) so `markitai serve` can bind and start serving HTTP
-    /// immediately. Returns `(store, needs_automatic)`; when `needs_automatic`
-    /// is true, the caller should invoke [`Store::populate_automatic`] on a
-    /// background blocking task.
-    pub fn new_deferred(base: Value, source: SettingsSource) -> ApiResult<(Self, bool)> {
-        Self::build_store(base, source, true)
-    }
-
-    fn build_store(
-        base: Value,
-        mut source: SettingsSource,
-        defer_automatic: bool,
-    ) -> ApiResult<(Self, bool)> {
+    pub fn new(base: Value, mut source: SettingsSource) -> ApiResult<Self> {
         if !source.path.is_absolute() {
             source.path = std::env::current_dir()
                 .map_err(|_| failure())?
@@ -76,12 +58,7 @@ impl Store {
         let read_only = source.overrides.as_ref().is_some_and(|v| {
             v.pointer("/llm/model_list").is_some() || v.pointer("/llm/providers").is_some()
         });
-        let needs_automatic = models.is_empty() && !cfg!(test);
-        let detected = if models.is_empty() && !defer_automatic {
-            automatic()
-        } else {
-            Vec::new()
-        };
+        let detected = Vec::new();
         let cfg = if read_only {
             base
         } else {
@@ -94,46 +71,17 @@ impl Store {
             )?
         };
         let revision = identity::revision(&models, &providers);
-        Ok((
-            Self {
-                source,
-                inner: Mutex::new(Data {
-                    cfg: Arc::new(cfg),
-                    models,
-                    providers,
-                    detected,
-                    revision,
-                }),
-                read_only,
-            },
-            defer_automatic && needs_automatic,
-        ))
-    }
-
-    /// Runs automatic model/subscription discovery off-lock and merges the
-    /// result into the store if no explicit `model_list` has been saved since
-    /// startup.
-    pub fn populate_automatic(&self) {
-        let detected = automatic();
-        if detected.is_empty() {
-            return;
-        }
-        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !data.models.is_empty() {
-            return;
-        }
-        if !self.read_only
-            && let Ok(cfg) = runtime(
-                &data.cfg,
-                &data.models,
-                &data.providers,
-                &detected,
-                self.source.origin == PROJECT,
-            )
-        {
-            data.cfg = Arc::new(cfg);
-        }
-        data.detected = detected;
+        Ok(Self {
+            source,
+            inner: Mutex::new(Data {
+                cfg: Arc::new(cfg),
+                models,
+                providers,
+                detected,
+                revision,
+            }),
+            read_only,
+        })
     }
     pub fn snapshot(&self) -> Arc<Value> {
         self.inner
@@ -253,11 +201,7 @@ impl Store {
             .unwrap_or_else(|| list(&base, "model_list").unwrap_or_default());
         let providers = list(&document, "providers")
             .unwrap_or_else(|| list(&base, "providers").unwrap_or_default());
-        let detected = if models.is_empty() {
-            automatic()
-        } else {
-            Vec::new()
-        };
+        let detected = Vec::new();
         let next = build(
             &data.cfg,
             &models,
@@ -894,18 +838,6 @@ fn save_bytes_with_sync(
     staged.publish().map_err(|_| failure())?;
     // The rename has committed. A later sync failure cannot truthfully roll back memory.
     Ok(sync(&directory).is_ok())
-}
-
-/// The deployments conversions use while the file lists none: `MODEL`, the
-/// signed-in subscription runtimes, then the API keys. Unit tests see none,
-/// so they do not depend on the keys and runtimes of the machine running
-/// them (a test that needs some sets `Data::detected`).
-fn automatic() -> Vec<Value> {
-    if cfg!(test) {
-        Vec::new()
-    } else {
-        markitai_core::provider_management::automatic_deployments()
-    }
 }
 
 #[cfg(test)]

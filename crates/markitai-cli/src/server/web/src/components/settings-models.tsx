@@ -16,7 +16,7 @@ import { isKimiCard, kimiOrder, kimiServiceAt, kimiServices, kimiTypedBase, type
 import { foundFromKey } from "../lib/regions.ts";
 import { cardEndpoints, type EndpointChoice, kimiEndpoints, matchingChoice } from "../lib/endpoints.ts";
 import { AddressField } from "./address-field.tsx";
-import { isSubscription, listsModels, ownEndpointLogin, usesCloudCredentials } from "../lib/provider-catalog.ts";
+import { isSubscription, listsModels, ownEndpointLogin, usesCloudCredentials, visibleDetected } from "../lib/provider-catalog.ts";
 import {
   CredentialInputError,
   deploymentCredentials,
@@ -533,6 +533,7 @@ export function ModelsSettings({
   const [weightValid, setWeightValid] = useState(true);
   const [addBusy, setAddBusy] = useState(false);
   const autoLoaded = useRef<string | null>(null);
+  const discoveryRequestId = useRef(0);
   const existing =
     provider !== null && (provider.provider_id !== undefined || provider.deployment_id !== undefined || provider.kind === "environment");
   // The Kimi card asks for a key once; the models go under the service that takes it.
@@ -672,9 +673,11 @@ export function ModelsSettings({
   };
 
   const resetAdd = () => {
+    discoveryRequestId.current++;
     setAdding(false);
     setProvider(null);
     resetConnection();
+    setDiscovering(false);
     setDiscovery(null);
     setRegion(null);
     setKimiFound(null);
@@ -685,8 +688,10 @@ export function ModelsSettings({
     autoLoaded.current = null;
   };
   const backToProviders = () => {
+    discoveryRequestId.current++;
     setProvider(null);
     resetConnection();
+    setDiscovering(false);
     setDiscovery(null);
     setRegion(null);
     setKimiFound(null);
@@ -716,12 +721,14 @@ export function ModelsSettings({
   };
 
   const choose = (next: ProviderCard, focus = "#settings-title") => {
+    discoveryRequestId.current++;
     setProvider(next);
     resetConnection();
     if (manageable(next)) void loadConnection(next);
     requestAnimationFrame(() => card.current?.querySelector<HTMLElement>(focus)?.focus());
     setDraftKey("");
     setDraftBase("");
+    setDiscovering(false);
     setDiscovery(null);
     setRegion(null);
     setKimiFound(null);
@@ -734,7 +741,7 @@ export function ModelsSettings({
 
   /** Load models on the Kimi card: each service in turn while it refuses the key (each tries its own
    * regions), or only the address typed by hand. The address that listed the models fills the field. */
-  const loadKimi = async (refresh: boolean) => {
+  const loadKimi = async (refresh: boolean, request: number) => {
     if (!services) return;
     // a typed address keeps getting the key on Refresh; only a found one lets the page search again
     const typed = kimiTypedBase(draftBase, kimiFound);
@@ -744,9 +751,10 @@ export function ModelsSettings({
     for (const next of order) {
       service = next;
       result = await discoverModels(discoveryRequest(services[next], draftKey, typed, refresh));
+      if (request !== discoveryRequestId.current) return;
       if (listFailure(result)?.reason !== "key_rejected") break;
     }
-    if (!result) return;
+    if (!result || request !== discoveryRequestId.current) return;
     setDiscovery(result);
     const available = new Set(result.models.map((candidate) => candidate.model));
     setSelected((previous) => new Set([...previous].filter((model) => available.has(model))));
@@ -763,21 +771,23 @@ export function ModelsSettings({
   };
 
   const load = async (refresh = false, from = provider) => {
-    if (!from || discovering) return;
+    if (!from) return;
+    const request = ++discoveryRequestId.current;
     setDiscovering(true);
     setListError(null);
     if (isKimiCard(from) && services) {
       try {
-        await loadKimi(refresh);
+        await loadKimi(refresh, request);
       } catch (error) {
-        await fail(error);
+        if (request === discoveryRequestId.current) await fail(error);
       } finally {
-        setDiscovering(false);
+        if (request === discoveryRequestId.current) setDiscovering(false);
       }
       return;
     }
     try {
       const result = await discoverModels(discoveryRequest(from, draftKey, login === null ? draftBase : "", refresh));
+      if (request !== discoveryRequestId.current) return;
       setDiscovery(result);
       const elsewhere = result.status !== "unavailable" ? result.api_base : undefined;
       if (elsewhere) {
@@ -789,9 +799,9 @@ export function ModelsSettings({
       setSelected((previous) => new Set([...previous].filter((model) => available.has(model))));
       // Unticked saved models stay unticked: a saved row the list lacks is still on the page.
     } catch (error) {
-      await fail(error);
+      if (request === discoveryRequestId.current) await fail(error);
     } finally {
-      setDiscovering(false);
+      if (request === discoveryRequestId.current) setDiscovering(false);
     }
   };
 
@@ -1512,12 +1522,17 @@ export function ModelsSettings({
                   }}
                 />
               )}
-              {settings.detected.length > 0 && (
-                <section class="detected">
-                  <h2 class="group-title">{t.detectedSession}</h2>
-                  <div class="model-rows">{settings.detected.map((deployment) => modelRow(deployment, true))}</div>
-                </section>
-              )}
+              {(() => {
+                const detected = visibleDetected(settings.detected);
+                return (
+                  detected.length > 0 && (
+                    <section class="detected">
+                      <h2 class="group-title">{t.detectedSession}</h2>
+                      <div class="model-rows">{detected.map((deployment) => modelRow(deployment, true))}</div>
+                    </section>
+                  )
+                );
+              })()}
               {source}
             </>
           )}

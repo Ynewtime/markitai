@@ -5,7 +5,7 @@ import type { ProviderCard } from "../api/types.ts";
 import { en } from "../i18n/en.ts";
 import { ja } from "../i18n/ja.ts";
 import { zh } from "../i18n/zh.ts";
-import { arrangeProviders, iconKey, isSubscription, listsModels, matches, monogram, ownEndpointLogin, usesCloudCredentials } from "./provider-catalog.ts";
+import { arrangeProviders, iconKey, isSubscription, isSubscriptionModel, listsModels, matches, monogram, ownEndpointLogin, usesCloudCredentials, visibleDetected } from "./provider-catalog.ts";
 
 const card = (provider: string, label: string, extra: Partial<ProviderCard> = {}): ProviderCard => ({
   id: `common:${provider}`,
@@ -152,4 +152,38 @@ test("a saved login or subscription connection offers no key and no address", ()
   assert.match(source, /\{login === null && !subscription && \(\s*<span class="text-actions">/);
   // A backend that still enters a provider's models by hand answers a load with `source: "manual"`.
   assert.match(source, /const manualOnly = provider !== null && \(!listsModels\(provider\) \|\| discovery\?\.source === "manual"\);/);
+});
+
+test("subscription session models are hidden on the Models page and probed on demand per provider", () => {
+  for (const model of ["chatgpt/gpt-6-luna", "claude-agent/sonnet", "copilot/gpt-5", "CHATGPT/o3"]) {
+    assert.equal(isSubscriptionModel(model), true, model);
+  }
+  for (const model of ["openai/gpt-5", "anthropic/claude-sonnet-4", "ollama/llama3", "gpt-5"]) {
+    assert.equal(isSubscriptionModel(model), false, model);
+  }
+  assert.deepEqual(
+    visibleDetected([
+      { model: "chatgpt/gpt-6-luna" },
+      { model: "claude-agent/sonnet" },
+      { model: "copilot/gpt-5" },
+      { model: "openai/gpt-5" },
+    ]).map((item) => item.model),
+    ["openai/gpt-5"],
+  );
+  const source = readFileSync(new URL("../components/settings-models.tsx", import.meta.url), "utf8");
+  assert.match(source, /const detected = visibleDetected\(settings\.detected\);/);
+  // Switching providers cancels any in-flight discovery request from the previous provider.
+  assert.match(source, /const discoveryRequestId = useRef\(0\);/);
+  assert.match(source, /if \(request !== discoveryRequestId\.current\) return;/);
+});
+
+test("composer input box keeps equal top and bottom whitespace around the single-line placeholder", () => {
+  const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8");
+  // Desktop: .source-row padding-top (8px) + .url-box padding-top (8px) = 16px,
+  // matching .url-box padding-bottom (8px) + .url-row gap (8px) = 16px, with min-height = 8+20+8 = 36px.
+  assert.match(css, /\.source-row \{\s*padding: 8px;\s*\}/);
+  assert.match(css, /\.url-row \{\s*display: flex;\s*flex-direction: column;\s*gap: 8px;\s*min-width: 0;\s*\}/);
+  assert.match(css, /\.url-box \{\s*display: block;\s*width: 100%;\s*min-height: 36px;\s*padding: 8px;[\s\S]*?line-height: 20px;/);
+  // Mobile (<=760px): 6+6 = 12px above and below, with min-height = 6+22+6 = 34px.
+  assert.match(css, /\.source-row \{\s*padding: 6px;\s*\}\s*\.url-row \{\s*gap: 6px;\s*\}\s*\.url-box \{\s*min-height: 34px;\s*padding: 6px;\s*font-size: var\(--text-md\);\s*line-height: 22px;\s*\}/);
 });

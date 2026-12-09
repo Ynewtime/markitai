@@ -3465,7 +3465,7 @@ kbd {
 .url-row {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
   min-width: 0;
 }
 .url-field {
@@ -3589,8 +3589,8 @@ kbd {
 .url-box {
   display: block;
   width: 100%;
-  min-height: 40px;
-  padding: 10px 8px;
+  min-height: 36px;
+  padding: 8px;
   font-family: var(--font-sans);
   font-size: var(--text-base);
   line-height: 20px;
@@ -6863,15 +6863,16 @@ input[type="password"],
     display: none;
   }
   .source-row {
-    padding: 4px 6px 6px;
+    padding: 6px;
   }
   .url-row {
-    gap: 2px;
+    gap: 6px;
   }
   .url-box {
-    min-height: 40px;
-    padding: 9px 6px;
+    min-height: 34px;
+    padding: 6px;
     font-size: var(--text-md);
+    line-height: 22px;
   }
   .tool-convert {
     height: 32px;

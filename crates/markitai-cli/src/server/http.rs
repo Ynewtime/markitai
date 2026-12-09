@@ -61,7 +61,7 @@ pub(super) async fn capabilities(
         .and_then(Principal::user)
     {
         Some(user) => super::settings::user_capabilities(&state.conversion_config(Some(user))),
-        None => json!(markitai_core::llm_capabilities(&cfg)),
+        None => json!(super::settings::llm_capabilities(&cfg)),
     };
     // Do not even resolve credentials for a caller that may not use them:
     // Cloudflare bills the server's account, so only the admin may.

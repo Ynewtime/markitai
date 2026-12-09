@@ -540,3 +540,64 @@ fn a_refused_upload_is_read_to_its_end_so_a_proxy_relays_the_reason() {
     socket.read_exact(&mut first).unwrap();
     assert_eq!(&first, b"HTTP/1.1 403");
 }
+
+#[test]
+fn signed_in_subscription_runtime_is_not_auto_detected_until_selected_for_discovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("codex-runtime");
+    crate::fake_runtime::install(&runtime, &json!({}));
+    let program = crate::fake_runtime::program();
+    let server = Server::start_with(
+        temp.path(),
+        &[
+            ("CODEX_CLI_PATH", program.as_os_str()),
+            ("CODEX_HOME", runtime.as_os_str()),
+        ],
+    );
+
+    // Neither startup, /api/capabilities nor /api/settings/llm auto-detects or displays
+    // local subscription session models when llm.model_list is empty.
+    let settings = server.json("/api/settings/llm");
+    assert_eq!(settings["configured"], false, "{settings}");
+    assert_eq!(settings["routable"], false, "{settings}");
+    assert_eq!(settings["source"], "none", "{settings}");
+    assert_eq!(settings["deployments"], json!([]), "{settings}");
+    assert_eq!(settings["detected"], json!([]), "{settings}");
+
+    let capabilities = server.json("/api/capabilities");
+    assert_eq!(
+        capabilities["llm"],
+        json!({"configured":false,"routable":false,"effective":false,"models":[]}),
+        "{capabilities}"
+    );
+    assert!(
+        !runtime.join("refreshes.jsonl").exists(),
+        "Codex runtime must not be probed before the user selects ChatGPT"
+    );
+
+    // Selecting ChatGPT in Add Models triggers on-demand discovery for that provider only.
+    let discovery = server.request(
+        "POST",
+        "/api/settings/llm/model-discovery",
+        &[("Content-Type", "application/json")],
+        br#"{"provider":"chatgpt","refresh":false}"#,
+    );
+    assert_eq!(discovery.status, 200, "{}", discovery.text());
+    let body = discovery.json();
+    assert_eq!(body["provider"], "chatgpt", "{body}");
+    assert_eq!(body["status"], "ok", "{body}");
+    assert_eq!(body["source"], "official_cli", "{body}");
+    let models = body["models"].as_array().unwrap();
+    assert!(
+        models
+            .iter()
+            .any(|item| item["model"] == "chatgpt/gpt-6.2-nova"),
+        "{body}"
+    );
+
+    // Discovery alone never pollutes the Models list with unsolicited session entries.
+    let after = server.json("/api/settings/llm");
+    assert_eq!(after["detected"], json!([]), "{after}");
+    assert_eq!(after["configured"], false, "{after}");
+    server.stop();
+}

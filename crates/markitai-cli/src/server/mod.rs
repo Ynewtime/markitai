@@ -484,7 +484,7 @@ fn say_restart_failed(to: &str, current: &str, reason: &str) {
 fn preflight(cfg: Value, source: SettingsSource) -> Result<(), String> {
     let serve_home = markitai_core::config::home().join("serve");
     let root = serve_home.join("jobs");
-    settings::Store::new_deferred(cfg, source).map_err(|error| error.detail)?;
+    settings::Store::new(cfg, source).map_err(|error| error.detail)?;
     access::Access::load(serve_home.join("access.json"))?;
     settings::Users::new(serve_home.join("user-models")).check_formats()?;
     if root.exists() {
@@ -629,8 +629,7 @@ async fn serve(
         update.undone.is_none()
             && Some(from.as_str()) != update.current.as_ref().map(ToString::to_string).as_deref()
     });
-    let (settings_store, needs_automatic) =
-        settings::Store::new_deferred(cfg, source).map_err(|error| error.detail)?;
+    let settings_store = settings::Store::new(cfg, source).map_err(|error| error.detail)?;
     let state = Arc::new(State {
         settings: settings_store,
         root,
@@ -689,13 +688,6 @@ async fn serve(
         None
     };
     retention::start(&state);
-    if needs_automatic {
-        let auto_state = state.clone();
-        let task = crate::task::spawn(async move {
-            let _ = crate::task::blocking(move || auto_state.settings.populate_automatic()).await;
-        });
-        state.tasks.lock().unwrap().push(task);
-    }
     let router = router_with_gate(&state, rehydrate_gate);
     let _ = state.address.set(address);
     // Ready: the new version of an update stays, the old files go (unless

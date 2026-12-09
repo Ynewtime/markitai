@@ -203,7 +203,7 @@ impl JobOptions {
     /// Refuse a request for model processing when no model can serve it, before
     /// any job exists: the alternative is one identical failure per item.
     pub fn require_model(&self, base: &Value, cfg: &Value) -> ApiResult<()> {
-        if self.requests_llm(base) && !markitai_core::llm_capabilities(cfg).routable {
+        if self.requests_llm(base) && !super::settings::llm_capabilities(cfg).routable {
             return Err(ApiError::new(
                 422,
                 "llm_unavailable",

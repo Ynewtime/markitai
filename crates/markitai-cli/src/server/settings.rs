@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 pub(super) use store::{Store, load_base, load_written};
 pub(super) use users::{Users, capabilities as user_capabilities, conversion_config};
+pub(super) use views::llm_capabilities;
 
 #[derive(Clone)]
 pub(crate) struct SettingsSource {

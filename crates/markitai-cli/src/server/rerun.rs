@@ -160,7 +160,7 @@ pub(super) async fn retry(
         // Options inherited from the item are the caller's earlier choice and keep the
         // core's failure policy; a request that names model processing now needs a model now.
         if explicit_options&&body.operation==Operation::Retry{opts.require_model(&configuration,&cfg)?;}
-        if body.operation==Operation::Enhance&& (cfg["llm"]["enabled"]!=true||!markitai_core::llm_capabilities(&cfg).routable){return Err(ApiError::new(409,"llm_unavailable","LLM enhancement is unavailable; enable a routable LLM first"));}
+        if body.operation==Operation::Enhance&& (cfg["llm"]["enabled"]!=true||!super::settings::llm_capabilities(&cfg).routable){return Err(ApiError::new(409,"llm_unavailable","LLM enhancement is unavailable; enable a routable LLM first"));}
         let base=files::exclusive_item_base(&data,&prior)?;
         let runtime=job.runtime.get_or_init(||Arc::new(markitai_core::LlmRuntime::new(cfg["llm"]["concurrency"].as_u64().unwrap_or(10).max(1) as usize).expect("validated LLM concurrency"))).clone();
         cfg["output"]["on_conflict"]=json!("overwrite");

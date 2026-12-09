@@ -68,11 +68,33 @@ fn origin(value: Option<&str>) -> Option<String> {
     }
     Some(url.origin().ascii_serialization())
 }
-/// Whether a conversion could route an LLM request: what the conversion side
-/// reports (subscription runtimes, models detected from the environment), or
-/// a configured deployment whose key a linked provider record holds.
+/// Server LLM capabilities without automatic background detection: when
+/// `llm.model_list` is empty, report unconfigured/non-routable immediately
+/// instead of probing local subscription CLIs (`codex`/`claude`/`copilot`) or
+/// ambient environment keys.
+pub(in crate::server) fn llm_capabilities(cfg: &Value) -> markitai_core::LlmCapabilities {
+    let has_models = cfg
+        .pointer("/llm/model_list")
+        .and_then(Value::as_array)
+        .is_some_and(|list| !list.is_empty());
+    if !has_models {
+        return markitai_core::LlmCapabilities {
+            configured: false,
+            routable: false,
+            effective: false,
+            models: Vec::new(),
+        };
+    }
+    markitai_core::llm_capabilities(cfg)
+}
+/// Whether a conversion could route an LLM request: only configured (or
+/// explicitly detected) deployments count — an empty `model_list` never
+/// triggers background subscription/environment detection.
 fn routable(data: &Data) -> bool {
-    markitai_core::llm_capabilities(&data.cfg).routable || keyed_deployment(data)
+    if data.models.is_empty() && data.detected.is_empty() {
+        return false;
+    }
+    llm_capabilities(&data.cfg).routable || keyed_deployment(data)
 }
 fn keyed_deployment(data: &Data) -> bool {
     data.cfg["llm"]["model_list"]

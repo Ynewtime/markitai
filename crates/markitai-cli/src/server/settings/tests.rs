@@ -2277,3 +2277,32 @@ fn a_project_config_keeps_models_at_their_own_address_off_environment_keys() {
             .contains("use_environment_credentials")
     );
 }
+
+#[test]
+fn empty_model_list_never_populates_detected_or_reports_routable() {
+    let (_dir, store) = setup(json!({"llm":{"enabled":false,"model_list":[]}}));
+    let view = store.view();
+    assert_eq!(view["configured"], false);
+    assert_eq!(view["routable"], false);
+    assert_eq!(view["source"], "none");
+    assert_eq!(view["deployments"], json!([]));
+    assert_eq!(view["detected"], json!([]));
+
+    let caps = views::llm_capabilities(&store.snapshot());
+    assert!(!caps.configured);
+    assert!(!caps.routable);
+    assert!(!caps.effective);
+    assert!(caps.models.is_empty());
+
+    // Replacing config with an empty model list also keeps detected empty.
+    let editor = ok(store.config_view());
+    let revision = editor["revision"].as_str().unwrap();
+    ok(store.replace_config(
+        revision,
+        "{\n  \"llm\": {\n    \"model_list\": []\n  }\n}\n",
+    ));
+    let after = store.view();
+    assert_eq!(after["detected"], json!([]));
+    assert_eq!(after["source"], "none");
+    assert_eq!(after["routable"], false);
+}

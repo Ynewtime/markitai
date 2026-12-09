@@ -34,6 +34,18 @@ const OWN_CREDENTIALS = new Set(["bedrock", "vertex_ai"]);
 export const isSubscription = (card: Pick<ProviderCard, "provider" | "group">): boolean =>
   card.group === "subscriptions" || SUBSCRIPTIONS.has(card.provider);
 
+/** Whether a model identifier belongs to a local subscription CLI (`chatgpt/`, `claude-agent/`, `copilot/`). */
+export const isSubscriptionModel = (model: string): boolean => {
+  const slash = model.indexOf("/");
+  return slash > 0 && SUBSCRIPTIONS.has(model.slice(0, slash).toLowerCase());
+};
+
+/** Session-detected models shown on the Models page: local subscription CLIs
+ * are probed only on demand when the user opens that provider under Add models,
+ * never surfaced uninvited as session-detected rows (even against older backends). */
+export const visibleDetected = <T extends { model: string }>(detected: readonly T[]): T[] =>
+  detected.filter((item) => !isSubscriptionModel(item.model));
+
 /** Bedrock and Vertex AI read the server's cloud credentials and need no address. */
 export const usesCloudCredentials = (card: Pick<ProviderCard, "provider">): boolean => OWN_CREDENTIALS.has(card.provider);
 
