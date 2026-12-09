@@ -35,10 +35,10 @@ pub(super) fn deployment(
         None | Some(Value::Null) => None,
         Some(Value::String(value)) if value.trim().is_empty() => None,
         Some(Value::String(value)) => Some(
-            subscription::valid_reasoning_effort(value)
+            subscription::cursor_agent::valid_reasoning_effort(value)
                 .ok_or_else(|| {
                     Error::Config(
-                        "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
+                        "Cursor CLI reasoning_effort must be one of: low, medium, high, xhigh, max"
                             .into(),
                     )
                 })?
@@ -46,8 +46,7 @@ pub(super) fn deployment(
         ),
         _ => {
             return Err(Error::Config(
-                "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
-                    .into(),
+                "Cursor CLI reasoning_effort must be one of: low, medium, high, xhigh, max".into(),
             ));
         }
     };
@@ -159,7 +158,9 @@ fn failure(error: subscription::cursor_agent::Failure) -> Failure {
         kind,
         error: error.error,
         retryable: transient,
-        fatal: matches!(error.kind, K::Permission | K::ResourceLimit | K::Cancelled),
+        // Cursor `--mode ask` still exposes read-only tools, so a model attempting
+        // a tool call is a document-level failure rather than a batch-fatal breach.
+        fatal: matches!(error.kind, K::ResourceLimit | K::Cancelled),
         document_fatal: !transient,
         retry_after: None,
         deployment: None,
@@ -243,4 +244,30 @@ pub(super) fn request(
         }
     }
     result.map(|value| value.text).map_err(failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_failure_is_document_fatal_not_batch_fatal() {
+        let perm = failure(subscription::cursor_agent::Failure {
+            kind: subscription::FailureKind::Permission,
+            error: Error::Conversion("Cursor CLI attempted an unrequested tool call".into()),
+            usage: Default::default(),
+        });
+        assert!(!perm.fatal);
+        assert!(perm.document_fatal);
+        assert!(!perm.retryable);
+        assert_eq!(perm.kind, FailureKind::Blocked);
+
+        let limit = failure(subscription::cursor_agent::Failure {
+            kind: subscription::FailureKind::ResourceLimit,
+            error: Error::Conversion("limit".into()),
+            usage: Default::default(),
+        });
+        assert!(limit.fatal);
+        assert!(limit.document_fatal);
+    }
 }

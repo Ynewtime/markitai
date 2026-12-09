@@ -129,6 +129,9 @@ pub(super) struct Messages {
     pub(super) transport: &'static str,
 }
 
+/// Default maximum stdout lines per process when a runtime does not override it.
+pub(super) const DEFAULT_MAX_LINES: usize = 4096;
+
 /// A runtime that writes one JSON line at a time to stdout.
 pub(super) struct Runtime {
     /// Workspace and thread name prefix.
@@ -137,6 +140,9 @@ pub(super) struct Runtime {
     pub(super) environment: &'static [(&'static str, &'static str)],
     /// Leading stderr bytes kept for [`Process::stderr`].
     pub(super) stderr_kept: usize,
+    /// Maximum stdout lines accepted before failing with [`FailureKind::ResourceLimit`].
+    /// Bounded byte limits in `line::read_line` still apply (64 MiB total stdout).
+    pub(super) max_lines: usize,
     pub(super) messages: Messages,
     pub(super) admission: Admission,
 }
@@ -325,7 +331,7 @@ impl Process {
                     }
                     self.check(cancel)?;
                     self.events += 1;
-                    if self.events > 4096 {
+                    if self.events > self.runtime.max_lines {
                         return Err(self.runtime.limit());
                     }
                     return Ok(line);

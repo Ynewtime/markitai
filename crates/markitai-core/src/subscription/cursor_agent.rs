@@ -3,7 +3,7 @@
 use super::supervisor::{Admission, Messages, ProcessFailure, Runtime};
 use super::{
     AuthStatus, DefaultSource, FailureKind, Model, ProviderDefault, Release, Request,
-    note_newer_release, valid_reasoning_effort,
+    note_newer_release,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -13,10 +13,70 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+/// Accepted `[effort=<level>]` values for Cursor CLI (`>= 2026.12.04`).
+pub const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Validate a `reasoning_effort` value against Cursor CLI's accepted effort levels.
+pub fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
+    let trimmed = value.trim();
+    REASONING_EFFORTS
+        .iter()
+        .copied()
+        .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
+
 /// The oldest verified CalVer release (`YYYY.MM.DD`).
 pub const CLI_VERSION: &str = "2026.12.04";
 const CATALOG_LIMIT: usize = 2 * 1024 * 1024;
 const TEXT_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Whether a canonicalized executable path clearly belongs to a Cursor CLI
+/// installation (so a generic unrelated `agent` binary on PATH is never run).
+fn is_cursor_install_path(canonical: &Path) -> bool {
+    canonical.components().any(|component| {
+        let Some(name) = component.as_os_str().to_str() else {
+            return false;
+        };
+        let lower = name.to_ascii_lowercase();
+        lower == "cursor"
+            || lower == "cursor-agent"
+            || lower.starts_with("cursor-agent.")
+            || lower.starts_with("cursor-")
+            || lower.ends_with("-cursor")
+            || lower.contains("cursor-agent")
+    })
+}
+
+/// Locate the Cursor CLI executable: honor explicit `CURSOR_AGENT_CLI_PATH`
+/// directly; on PATH prefer `cursor-agent` first and accept bare `agent` ONLY
+/// when its canonicalized path clearly belongs to a Cursor install.
+pub(crate) fn locate(env: &HashMap<String, String>) -> crate::Result<PathBuf> {
+    const MISSING: &str = "The supported official Cursor CLI is not installed";
+    if super::variable(env, "CURSOR_AGENT_CLI_PATH").is_some() {
+        return super::locate_any(env, "CURSOR_AGENT_CLI_PATH", &[], "Cursor CLI", MISSING);
+    }
+    if let Ok(path) = super::locate_any(
+        env,
+        "CURSOR_AGENT_CLI_PATH",
+        &["cursor-agent"],
+        "Cursor CLI",
+        MISSING,
+    ) {
+        return Ok(path);
+    }
+    let path = super::locate_any(
+        env,
+        "CURSOR_AGENT_CLI_PATH",
+        &["agent"],
+        "Cursor CLI",
+        MISSING,
+    )?;
+    if is_cursor_install_path(&path) {
+        Ok(path)
+    } else {
+        Err(crate::Error::Unsupported(MISSING.into()))
+    }
+}
 
 /// Configuration contains paths only, never extracted subscription tokens or API keys.
 #[derive(Clone)]
@@ -26,13 +86,7 @@ pub struct Config {
 }
 impl Config {
     pub fn from_env(env: &HashMap<String, String>) -> crate::Result<Self> {
-        let executable = super::locate_any(
-            env,
-            "CURSOR_AGENT_CLI_PATH",
-            &["agent", "cursor-agent"],
-            "Cursor CLI",
-            "The supported official Cursor CLI is not installed",
-        )?;
+        let executable = locate(env)?;
         // Retain only OS process/proxy prerequisites and Cursor's config/data dirs.
         // API-key variables (`CURSOR_API_KEY`, `CURSOR_AUTH_TOKEN`, `GROK_BUILD_API_KEY`,
         // `CURSOR_API_ENDPOINT`, `CURSOR_LOCAL_AGENT_*`) are deliberately excluded.
@@ -95,6 +149,7 @@ static RUNTIME: Runtime = Runtime {
     name: "cursor",
     environment: &[],
     stderr_kept: 0,
+    max_lines: 65_536,
     messages: Messages {
         unsupported: "Bounded Cursor CLI process-tree cleanup is unavailable on this platform",
         cancelled: "Cursor CLI request was cancelled",
@@ -280,19 +335,63 @@ pub fn status(config: &Config, timeout: Duration) -> Result<AuthStatus, Failure>
 }
 
 /// Whether `name` is a safe Cursor model slug (`claude-opus-4-8`, `gpt-5.2`, `auto`, ...).
-/// Disallows brackets so parameterized overrides (`[effort=...]`) cannot be injected.
+/// Disallows brackets so parameterized overrides (`[effort=...]`) cannot be injected,
+/// requires an ASCII alphanumeric start, and rejects trailing `:` (e.g. `Warning:`).
 pub fn valid_model(name: &str) -> bool {
     (1..=128).contains(&name.len())
-        && !name.starts_with('-')
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && !name.ends_with(':')
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
 }
 
-/// Parse plain-text output from `agent models` into `Vec<Model>`.
-pub(crate) fn parse_models(text: &str) -> Vec<Model> {
+struct ParsedModels {
+    models: Vec<Model>,
+    current: Option<String>,
+    default: Option<String>,
+}
+
+fn strip_marker_tags(mut label: &str) -> (&str, bool, bool) {
+    let mut is_current = false;
+    let mut is_default = false;
+    loop {
+        let trimmed = label.trim_end();
+        if let Some(open) = trimmed.rfind('(')
+            && trimmed.ends_with(')')
+        {
+            let inside = trimmed[open + 1..trimmed.len() - 1].trim();
+            let parts: Vec<&str> = inside
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect();
+            if !parts.is_empty()
+                && parts.iter().all(|part| {
+                    part.eq_ignore_ascii_case("current") || part.eq_ignore_ascii_case("default")
+                })
+            {
+                for part in parts {
+                    if part.eq_ignore_ascii_case("current") {
+                        is_current = true;
+                    }
+                    if part.eq_ignore_ascii_case("default") {
+                        is_default = true;
+                    }
+                }
+                label = trimmed[..open].trim_end();
+                continue;
+            }
+        }
+        return (trimmed.trim(), is_current, is_default);
+    }
+}
+
+fn parse_models_with_markers(text: &str) -> ParsedModels {
     let mut models = Vec::new();
     let mut seen = HashSet::new();
+    let mut current = None;
+    let mut default = None;
     for raw in text.lines() {
         let mut line = raw.trim();
         if line.is_empty()
@@ -306,18 +405,31 @@ pub(crate) fn parse_models(text: &str) -> Vec<Model> {
         {
             continue;
         }
+        let mut is_current = false;
         for prefix in ["* ", "• ", "- ", "> "] {
             if let Some(rest) = line.strip_prefix(prefix) {
+                if prefix == "* " {
+                    is_current = true;
+                }
                 line = rest.trim_start();
                 break;
             }
         }
-        let (slug, label) = if let Some((left, right)) = line.split_once(" - ") {
+        let (slug, raw_label) = if let Some((left, right)) = line.split_once(" - ") {
             (left.trim(), right.trim())
         } else if let Some((left, right)) = split_columns(line) {
             (left, right)
         } else if let Some((left, right)) = line.split_once(" (") {
-            (left.trim(), right.trim_end_matches(')').trim())
+            let trimmed_right = right.trim();
+            // If the parenthesized text is purely a marker like `auto (default)`,
+            // keep it wrapped so `strip_marker_tags` recognizes it.
+            let candidate = format!("({trimmed_right}");
+            let (cleaned, tag_current, tag_default) = strip_marker_tags(&candidate);
+            if cleaned.is_empty() && (tag_current || tag_default) {
+                (left.trim(), raw_label_marker(tag_current, tag_default))
+            } else {
+                (left.trim(), trimmed_right.trim_end_matches(')').trim())
+            }
         } else if !line.contains(char::is_whitespace) {
             (line, line)
         } else {
@@ -334,13 +446,16 @@ pub(crate) fn parse_models(text: &str) -> Vec<Model> {
         if !seen.insert(slug.to_owned()) {
             continue;
         }
-        let label = label
-            .strip_suffix("(default)")
-            .or_else(|| label.strip_suffix("(current)"))
-            .unwrap_or(label)
-            .trim();
+        let (label, tag_current, tag_default) = strip_marker_tags(raw_label);
+        let full_id = format!("cursor-agent/{slug}");
+        if (is_current || tag_current) && current.is_none() {
+            current = Some(full_id.clone());
+        }
+        if tag_default && default.is_none() {
+            default = Some(full_id.clone());
+        }
         models.push(Model {
-            model: format!("cursor-agent/{slug}"),
+            model: full_id,
             label: if label.is_empty() {
                 slug.to_owned()
             } else {
@@ -349,7 +464,20 @@ pub(crate) fn parse_models(text: &str) -> Vec<Model> {
             supports_vision: false,
         });
     }
-    models
+    ParsedModels {
+        models,
+        current,
+        default,
+    }
+}
+
+fn raw_label_marker(current: bool, default: bool) -> &'static str {
+    match (current, default) {
+        (true, true) => "(current, default)",
+        (true, false) => "(current)",
+        (false, true) => "(default)",
+        (false, false) => "",
+    }
 }
 
 fn split_columns(line: &str) -> Option<(&str, &str)> {
@@ -436,14 +564,20 @@ pub(crate) fn local_config(config: &Config) -> (Option<String>, Option<String>) 
         Some(raw) => strip_model_and_effort(raw),
         None => (None, None),
     };
+    // If the local model was missing or rejected, never attach its effort to an
+    // unrelated fallback catalog model.
+    let Some(model) = model else {
+        return (None, None);
+    };
     let effort = extract_effort_param(selected.and_then(|v| v.get("parameters")))
         .or_else(|| {
-            model.as_deref().and_then(|id| {
-                extract_effort_param(map.get("modelParameters").and_then(|v| v.get(id)))
-            })
+            extract_effort_param(
+                map.get("modelParameters")
+                    .and_then(|v| v.get(model.as_str())),
+            )
         })
         .or(bracket_effort);
-    (model, effort)
+    (Some(model), effort)
 }
 
 pub fn models_with_default(
@@ -467,28 +601,28 @@ pub fn models_with_default(
         ));
     }
     let text = std::str::from_utf8(&bytes).map_err(|_| protocol())?;
-    let models = parse_models(text);
+    let parsed = parse_models_with_markers(text);
     let (local_model, local_effort) = local_config(config);
+    let runtime_default = parsed
+        .current
+        .or(parsed.default)
+        .or_else(|| parsed.models.first().map(|m| m.model.clone()));
     let defaults = if let Some(model) = local_model {
         ProviderDefault {
             model: Some(format!("cursor-agent/{model}")),
             effort: local_effort,
             source: Some(DefaultSource::LocalConfig),
         }
-    } else if let Some(first) = models.first() {
+    } else if let Some(model) = runtime_default {
         ProviderDefault {
-            model: Some(first.model.clone()),
-            effort: local_effort,
+            model: Some(model),
+            effort: None,
             source: Some(DefaultSource::RuntimeDefault),
         }
     } else {
-        ProviderDefault {
-            model: None,
-            effort: local_effort,
-            source: None,
-        }
+        ProviderDefault::default()
     };
-    Ok((models, defaults))
+    Ok((parsed.models, defaults))
 }
 
 pub fn models(config: &Config, timeout: Duration) -> Result<Vec<Model>, Failure> {
@@ -583,7 +717,7 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
         Some(value) => Some(valid_reasoning_effort(value).ok_or_else(|| {
             Failure::new(
                 FailureKind::InvalidRequest,
-                "Cursor CLI reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+                "Cursor CLI reasoning_effort must be one of: low, medium, high, xhigh, max",
             )
         })?),
     };
@@ -593,6 +727,12 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
     };
     let deadline = RUNTIME.deadline(request.timeout)?;
     version(config, deadline, request.cancel)?;
+    if !signed_in(config, deadline, request.cancel)? {
+        return Err(Failure::new(
+            FailureKind::Authentication,
+            "Cursor CLI is not signed in",
+        ));
+    }
     let workspace = RUNTIME.workspace()?;
     let args: Vec<OsString> = vec![
         "--print".into(),
@@ -761,17 +901,19 @@ mod tests {
     }
 
     #[test]
-    fn model_list_parser_extracts_slugs_and_labels_without_headers() {
+    fn model_list_parser_extracts_slugs_labels_and_markers_without_headers() {
         let output = "\
 Available models:
+  Warning:  update available
   auto - Auto (default)
   claude-opus-4-8 - Claude Opus 4.8
   gpt-5.2  GPT-5.2
   * composer-1 (Composer 1)
 Tip: pass --model to override
 ";
-        let parsed = parse_models(output);
+        let parsed = parse_models_with_markers(output);
         let pairs: Vec<_> = parsed
+            .models
             .iter()
             .map(|m| (m.model.as_str(), m.label.as_str(), m.supports_vision))
             .collect();
@@ -783,6 +925,87 @@ Tip: pass --model to override
                 ("cursor-agent/gpt-5.2", "GPT-5.2", false),
                 ("cursor-agent/composer-1", "Composer 1", false),
             ]
+        );
+        assert_eq!(parsed.default.as_deref(), Some("cursor-agent/auto"));
+        assert_eq!(parsed.current.as_deref(), Some("cursor-agent/composer-1"));
+
+        // Prefer (current) -> (default) -> first.
+        let only_default = parse_models_with_markers(
+            "gpt-5.2 - GPT-5.2\nclaude-opus-4-8 - Claude Opus 4.8 (default)\n",
+        );
+        assert_eq!(only_default.current, None);
+        assert_eq!(
+            only_default.default.as_deref(),
+            Some("cursor-agent/claude-opus-4-8")
+        );
+        let current_tag =
+            parse_models_with_markers("auto - Auto (default)\ngpt-5.2 - GPT-5.2 (current)\n");
+        assert_eq!(current_tag.current.as_deref(), Some("cursor-agent/gpt-5.2"));
+        assert_eq!(current_tag.default.as_deref(), Some("cursor-agent/auto"));
+    }
+
+    #[test]
+    fn rejected_local_model_does_not_leak_effort_to_fallback_catalog_model() {
+        let root = tempfile::tempdir().unwrap();
+        let env = fake_env(
+            root.path(),
+            &json!({
+                "name": "ok",
+                "models_text": "Available models:\n  gpt-5.2 - GPT-5.2\n  claude-opus-4-8 - Claude Opus 4.8 (current)\n"
+            }),
+        );
+        // Invalid local model slug with valid effort parameter must be ignored as a pair.
+        std::fs::write(
+            root.path().join("cli-config.json"),
+            json!({
+                "selectedModel": {
+                    "modelId": "bad;injection",
+                    "parameters": [{"id": "effort", "value": "high"}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = Config::from_env(&env).unwrap();
+        assert_eq!(local_config(&cfg), (None, None));
+        let (_, defaults) = models_with_default(&cfg, Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            defaults.model.as_deref(),
+            Some("cursor-agent/claude-opus-4-8")
+        );
+        assert_eq!(defaults.effort, None);
+        assert_eq!(defaults.source, Some(DefaultSource::RuntimeDefault));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locate_accepts_symlinked_cursor_agent_and_rejects_unrelated_agent() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        let cursor_dir = root
+            .path()
+            .join("share")
+            .join("cursor-agent")
+            .join("versions");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+
+        let real_cursor = cursor_dir.join("cursor-agent");
+        std::fs::write(&real_cursor, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real_cursor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let unrelated = bin_dir.join("agent");
+        std::fs::write(&unrelated, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = HashMap::from([("PATH".into(), bin_dir.to_string_lossy().into_owned())]);
+        assert!(locate(&env).is_err());
+
+        std::fs::remove_file(&unrelated).unwrap();
+        symlink(&real_cursor, &unrelated).unwrap();
+        assert_eq!(
+            locate(&env).unwrap(),
+            crate::process_groups::plain(real_cursor.canonicalize().unwrap())
         );
     }
 
@@ -858,6 +1081,7 @@ Tip: pass --model to override
                     .to_string_lossy()
                     .into_owned(),
             ),
+            ("CURSOR_CONFIG_DIR".into(), String::new()),
             ("HOME".into(), home.to_string_lossy().into_owned()),
             ("USERPROFILE".into(), home.to_string_lossy().into_owned()),
             ("XDG_CONFIG_HOME".into(), xdg.to_string_lossy().into_owned()),
@@ -980,9 +1204,41 @@ Tip: pass --model to override
         let old_err = status(&cfg, Duration::from_secs(5)).unwrap_err();
         assert_eq!(old_err.kind, FailureKind::Unsupported);
 
-        // Signed-out status.
+        // Signed-out status and signed-out complete() preflight.
         super::super::fake_runtime::install(root.path(), &json!({"name":"signed_out"}));
         let signed_out = status(&cfg, Duration::from_secs(5)).unwrap();
         assert!(!signed_out.authenticated);
+        let auth_err = complete(
+            &cfg,
+            Request {
+                model: "cursor-agent/claude-opus-4-8",
+                system: "",
+                user: "hi",
+                images: &[],
+                reasoning_effort: None,
+                timeout: Duration::from_secs(5),
+                cancel: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(auth_err.kind, FailureKind::Authentication);
+
+        // Unsupported per-provider reasoning_effort fails before spawning Cursor CLI.
+        for rejected in ["none", "minimal", "extreme"] {
+            let err = complete(
+                &cfg,
+                Request {
+                    model: "cursor-agent/claude-opus-4-8",
+                    system: "",
+                    user: "hi",
+                    images: &[],
+                    reasoning_effort: Some(rejected),
+                    timeout: Duration::from_secs(5),
+                    cancel: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, FailureKind::InvalidRequest, "{rejected}");
+        }
     }
 }

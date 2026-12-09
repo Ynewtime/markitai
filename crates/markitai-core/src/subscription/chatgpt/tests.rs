@@ -414,6 +414,44 @@ model_reasoning_effort = "none"
         (None, None)
     );
     assert_eq!(
+        parse_local_config_toml("model = \"gpt-6-astra\"\nmodel_reasoning_effort = \"max\"\n"),
+        (Some("gpt-6-astra".into()), None)
+    );
+    // Multi-line root arrays containing `[` do not terminate root parsing early.
+    assert_eq!(
+        parse_local_config_toml(
+            r#"
+notify = [
+  ["say", "done"],
+  "bracket[inside]string" # [comment]
+]
+model = "gpt-6-astra"
+model_reasoning_effort = "medium"
+
+[profiles.work]
+model = "gpt-should-not-win"
+"#,
+        ),
+        (Some("gpt-6-astra".into()), Some("medium".into()))
+    );
+    // Non-openai root `model_provider` or a root `profile` returns (None, None).
+    assert_eq!(
+        parse_local_config_toml("model_provider = \"ollama\"\nmodel = \"qwen3\"\n"),
+        (None, None)
+    );
+    assert_eq!(
+        parse_local_config_toml("model = \"qwen3\"\nmodel_provider = \"ollama\"\n"),
+        (None, None)
+    );
+    assert_eq!(
+        parse_local_config_toml("model_provider = \"openai\"\nmodel = \"gpt-6-astra\"\n"),
+        (Some("gpt-6-astra".into()), None)
+    );
+    assert_eq!(
+        parse_local_config_toml("profile = \"work\"\nmodel = \"gpt-6-astra\"\n"),
+        (None, None)
+    );
+    assert_eq!(
         resolve_default_from(None, None, Some(&[])),
         ProviderDefault::default()
     );
@@ -462,15 +500,18 @@ fn codex_local_config_and_reasoning_effort_forwarding_work_end_to_end() {
         "{args:?}"
     );
 
-    // Invalid effort fails before spawning Codex.
-    let before = f.calls().len();
-    let mut bad = f.request("chatgpt/gpt-6-astra", &[]);
-    bad.reasoning_effort = Some("bogus");
-    assert_eq!(
-        complete(&f.config, bad).unwrap_err().kind,
-        FailureKind::InvalidRequest
-    );
-    assert_eq!(f.calls().len(), before);
+    // Invalid or unsupported per-provider effort fails before spawning Codex.
+    for rejected in ["bogus", "max"] {
+        let before = f.calls().len();
+        let mut bad = f.request("chatgpt/gpt-6-astra", &[]);
+        bad.reasoning_effort = Some(rejected);
+        assert_eq!(
+            complete(&f.config, bad).unwrap_err().kind,
+            FailureKind::InvalidRequest,
+            "{rejected}"
+        );
+        assert_eq!(f.calls().len(), before, "{rejected}");
+    }
 }
 #[test]
 fn proxy_env_vars_are_forwarded_while_provider_overrides_remain_stripped() {

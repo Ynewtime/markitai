@@ -3,7 +3,7 @@
 use super::supervisor::{Admission, Messages, ProcessFailure, Runtime};
 use super::{
     AuthStatus, DefaultSource, FailureKind, Model, ProviderDefault, Release, Request,
-    compare_release, note_newer_release, valid_reasoning_effort,
+    compare_release, note_newer_release,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -12,6 +12,18 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+
+/// Accepted `--effort` values for Antigravity CLI (`>= 1.5.25`, verified via `agy --help`).
+pub const REASONING_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+/// Validate a `reasoning_effort` value against Antigravity CLI's accepted `--effort` levels.
+pub fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
+    let trimmed = value.trim();
+    REASONING_EFFORTS
+        .iter()
+        .copied()
+        .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
 
 /// The oldest verified SemVer release.
 pub const CLI_VERSION: &str = "1.5.25";
@@ -95,6 +107,7 @@ static RUNTIME: Runtime = Runtime {
     name: "agy",
     environment: &[],
     stderr_kept: 0,
+    max_lines: 65_536,
     messages: Messages {
         unsupported: "Bounded Antigravity CLI process-tree cleanup is unavailable on this platform",
         cancelled: "Antigravity CLI request was cancelled",
@@ -246,9 +259,11 @@ pub fn status(config: &Config, timeout: Duration) -> Result<AuthStatus, Failure>
 }
 
 /// Whether `name` is a safe Antigravity model slug (`gemini-3-1-pro`, `claude-sonnet-4-6`, ...).
+/// Requires an ASCII alphanumeric start and rejects trailing `:` (e.g. `Warning:`).
 pub fn valid_model(name: &str) -> bool {
     (1..=128).contains(&name.len())
-        && !name.starts_with('-')
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && !name.ends_with(':')
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
@@ -321,15 +336,16 @@ pub(crate) fn local_config(config: &Config) -> Option<String> {
 }
 
 /// Match a `settings.json` `model` display label (e.g. `"Gemini 4 Hydrogen (Medium)"`)
-/// back to a slug in `agy models`, extracting any trailing parenthesized effort level.
+/// back to a slug in `agy models`, extracting a trailing parenthesized effort level
+/// ONLY when stripping that suffix is what matches a base catalog entry.
 pub(crate) fn match_local_model(
     raw_label: &str,
     models: &[Model],
 ) -> (Option<String>, Option<String>) {
     let trimmed = raw_label.trim();
-    let (base, effort) = split_trailing_effort(trimmed);
 
-    // 1. Direct match on full label or slug (including `agy/<slug>`).
+    // 1. Direct match on full label or slug (including `agy/<slug>`):
+    // do not infer an effort when the catalog entry's own label/slug already matches verbatim.
     let stripped = trimmed.strip_prefix("agy/").unwrap_or(trimmed);
     if let Some(found) = models.iter().find(|m| {
         m.label.eq_ignore_ascii_case(trimmed)
@@ -338,9 +354,10 @@ pub(crate) fn match_local_model(
                 .strip_prefix("agy/")
                 .is_some_and(|slug| slug.eq_ignore_ascii_case(stripped))
     }) {
-        return (Some(found.model.clone()), effort);
+        return (Some(found.model.clone()), None);
     }
     // 2. Match base label after stripping trailing parenthesized effort (e.g. "(High)").
+    let (base, effort) = split_trailing_effort(trimmed);
     if effort.is_some()
         && let Some(found) = models.iter().find(|m| {
             m.label.eq_ignore_ascii_case(base)
@@ -413,11 +430,17 @@ pub fn models(config: &Config, timeout: Duration) -> Result<Vec<Model>, Failure>
 }
 
 /// Resolve the default model (with `agy/` prefix): Tier 1 local `settings.json` matched
-/// against `agy models`, else Tier 2 first listed model from `agy models`.
+/// against `agy models`, else Tier 2 first listed model from `agy models`. If model
+/// listing fails transiently while `settings.json` already names a valid slug, use it.
 pub fn default_model(config: &Config, timeout: Duration) -> Option<String> {
-    models_with_default(config, timeout)
-        .ok()
-        .and_then(|(_, defaults)| defaults.model)
+    if let Ok((_, defaults)) = models_with_default(config, timeout)
+        && defaults.model.is_some()
+    {
+        return defaults.model;
+    }
+    let raw = local_config(config)?;
+    let slug = raw.strip_prefix("agy/").unwrap_or(&raw);
+    valid_model(slug).then(|| format!("agy/{slug}"))
 }
 
 fn parse_usage(value: &Value) -> Result<Option<TokenTotals>, Failure> {
@@ -487,7 +510,7 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
         Some(value) => Some(valid_reasoning_effort(value).ok_or_else(|| {
             Failure::new(
                 FailureKind::InvalidRequest,
-                "Antigravity CLI reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+                "Antigravity CLI reasoning_effort must be one of: none, low, medium, high, xhigh, max",
             )
         })?),
     };
@@ -649,6 +672,8 @@ mod tests {
     fn model_list_parser_reads_two_column_output() {
         let output = "\
 MODEL                  DISPLAY NAME
+Warning:               update available
+Note:                  ignoring banner
 gemini-4-hydrogen      Gemini 4 Hydrogen
 claude-opus-4-6        Claude Opus 4.6 (Thinking)
 gpt-oss-120b\tGPT OSS 120B
@@ -666,12 +691,15 @@ gpt-oss-120b\tGPT OSS 120B
                 ("agy/gpt-oss-120b", "GPT OSS 120B", false),
             ]
         );
+        assert!(!valid_model("Warning:"));
+        assert!(!valid_model(".hidden"));
+        assert!(!valid_model("-flag"));
     }
 
     #[test]
     fn local_settings_display_label_maps_back_to_slug_and_effort() {
         let models = parse_models(
-            "gemini-4-hydrogen  Gemini 4 Hydrogen\nclaude-opus-4-6  Claude Opus 4.6 (Thinking)\n",
+            "gemini-4-hydrogen  Gemini 4 Hydrogen\nclaude-opus-4-6  Claude Opus 4.6 (Thinking)\ngemini-x-high  Gemini X (High)\n",
         );
         assert_eq!(
             match_local_model("Gemini 4 Hydrogen (Medium)", &models),
@@ -681,9 +709,20 @@ gpt-oss-120b\tGPT OSS 120B
             match_local_model("Claude Opus 4.6 (Thinking) (High)", &models),
             (Some("agy/claude-opus-4-6".into()), Some("high".into()))
         );
+        // Step-1 exact catalog label match does NOT infer an extra effort when the
+        // catalog label itself already encodes `(High)`.
+        assert_eq!(
+            match_local_model("Gemini X (High)", &models),
+            (Some("agy/gemini-x-high".into()), None)
+        );
         assert_eq!(
             match_local_model("Gemini 4 Hydrogen", &models),
             (Some("agy/gemini-4-hydrogen".into()), None)
+        );
+        // `minimal` is not accepted by `agy --effort`, so step-2 must not infer it.
+        assert_eq!(
+            match_local_model("Gemini 4 Hydrogen (Minimal)", &models),
+            (None, None)
         );
         assert_eq!(
             match_local_model("Unknown Model (Low)", &models),
@@ -852,6 +891,24 @@ gpt-oss-120b\tGPT OSS 120B
         )
         .unwrap_err();
         assert_eq!(preflight_err.kind, FailureKind::Authentication);
+
+        // Unsupported per-provider reasoning_effort fails before spawning agy.
+        for rejected in ["minimal", "extreme"] {
+            let err = complete(
+                &cfg,
+                Request {
+                    model: "agy/gemini-4-hydrogen",
+                    system: "",
+                    user: "hi",
+                    images: &[],
+                    reasoning_effort: Some(rejected),
+                    timeout: Duration::from_secs(5),
+                    cancel: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, FailureKind::InvalidRequest, "{rejected}");
+        }
 
         // Older SemVer rejected.
         super::super::fake_runtime::install_agy(

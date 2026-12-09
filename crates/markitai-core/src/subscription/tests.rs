@@ -583,7 +583,10 @@ mod runtime {
     #[test]
     fn copilot_local_config_defaults_and_reasoning_effort_forwarding() {
         let fixture = Fixture::new("normal");
-        assert_eq!(copilot::default_model(&fixture.cfg), "copilot/auto");
+        assert_eq!(
+            copilot::default_model(&fixture.cfg, Duration::from_secs(5)),
+            "copilot/auto"
+        );
         let (_, defaults) = models_with_default(&fixture.cfg, Duration::from_secs(5)).unwrap();
         assert_eq!(defaults.model.as_deref(), Some("copilot/auto"));
         assert_eq!(defaults.effort, None);
@@ -600,7 +603,10 @@ mod runtime {
             .to_string(),
         )
         .unwrap();
-        assert_eq!(copilot::default_model(&fixture.cfg), "copilot/gpt-5.2");
+        assert_eq!(
+            copilot::default_model(&fixture.cfg, Duration::from_secs(5)),
+            "copilot/gpt-5.2"
+        );
         let (_, defaults) = models_with_default(&fixture.cfg, Duration::from_secs(5)).unwrap();
         assert_eq!(defaults.model.as_deref(), Some("copilot/gpt-5.2"));
         assert_eq!(defaults.effort.as_deref(), Some("high"));
@@ -618,13 +624,16 @@ mod runtime {
             .unwrap();
         assert_eq!(create["params"]["reasoningEffort"], "low");
 
-        // Invalid reasoning_effort fails before spawning Copilot.
-        let mut bad = fixture.request("hello", None);
-        bad.reasoning_effort = Some("extreme");
-        assert_eq!(
-            complete(&fixture.cfg, bad).unwrap_err().kind,
-            FailureKind::InvalidRequest
-        );
+        // Invalid or unsupported per-provider reasoning_effort fails before spawning Copilot.
+        for rejected in ["extreme", "none", "minimal", "max"] {
+            let mut bad = fixture.request("hello", None);
+            bad.reasoning_effort = Some(rejected);
+            assert_eq!(
+                complete(&fixture.cfg, bad).unwrap_err().kind,
+                FailureKind::InvalidRequest,
+                "{rejected}"
+            );
+        }
         fixture.assert_private_cwd_removed();
     }
 }
@@ -754,5 +763,85 @@ fn signed_in_detects_cursor_agent_and_agy_with_two_tier_defaults() {
                 model: "agy/gemini-4-hydrogen".into(),
             },
         ]
+    );
+}
+
+#[test]
+fn signed_in_keeps_codex_with_fallback_model_when_catalog_fails() {
+    let codex_dir = tempfile::tempdir().unwrap();
+    fake_runtime::install(codex_dir.path(), &json!({"name":"ok","catalog":"none"}));
+    let empty_bin = tempfile::tempdir().unwrap();
+    let env = HashMap::from([
+        (
+            "PATH".into(),
+            empty_bin.path().to_string_lossy().into_owned(),
+        ),
+        (
+            "CODEX_CLI_PATH".into(),
+            fake_runtime::program().to_string_lossy().into_owned(),
+        ),
+        (
+            "CODEX_HOME".into(),
+            codex_dir.path().to_string_lossy().into_owned(),
+        ),
+        (
+            "HOME".into(),
+            codex_dir.path().to_string_lossy().into_owned(),
+        ),
+        (
+            "USERPROFILE".into(),
+            codex_dir.path().to_string_lossy().into_owned(),
+        ),
+    ]);
+    let found = signed_in(&env);
+    assert_eq!(
+        found,
+        vec![SignedIn {
+            provider: "chatgpt",
+            label: "ChatGPT (Codex)",
+            model: format!("chatgpt/{}", chatgpt::FALLBACK_MODEL),
+        }]
+    );
+}
+
+#[test]
+fn installed_runtimes_ignores_unrelated_agent_binary_on_path() {
+    let root = tempfile::tempdir().unwrap();
+    let bin_dir = root.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let unrelated = bin_dir.join(if cfg!(windows) { "agent.cmd" } else { "agent" });
+    std::fs::write(&unrelated, "not cursor").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let env = HashMap::from([(
+        if cfg!(windows) { "Path" } else { "PATH" }.into(),
+        bin_dir.to_string_lossy().into_owned(),
+    )]);
+    assert!(
+        installed_runtimes(&env).is_empty(),
+        "unrelated `agent` binary on PATH must not be detected as Cursor CLI"
+    );
+
+    // A binary named `cursor-agent` on PATH IS detected even when unrelated `agent` also exists.
+    let cursor_bin = bin_dir.join(if cfg!(windows) {
+        "cursor-agent.cmd"
+    } else {
+        "cursor-agent"
+    });
+    std::fs::write(&cursor_bin, "cursor").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cursor_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(
+        installed_runtimes(&env),
+        vec![InstalledRuntime {
+            provider: "cursor-agent",
+            label: "Cursor CLI",
+        }]
     );
 }

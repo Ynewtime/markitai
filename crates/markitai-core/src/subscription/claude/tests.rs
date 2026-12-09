@@ -420,10 +420,13 @@ fn later_patch_releases_of_the_pinned_line_are_supported() {
 #[test]
 fn claude_local_config_defaults_and_effort_forwarding() {
     let f = Fixture::new("ok");
-    // Without local settings.json: Tier 2 uses runtime default.
-    assert_eq!(default_model(&f.config), "claude-agent/default");
+    // Without local settings.json: Tier 2 default_model and discovery agree.
     let (_, defaults) = models_with_default(&f.config, Duration::from_secs(10)).unwrap();
-    assert_eq!(defaults.model.as_deref(), Some("claude-agent/sonnet"));
+    assert_eq!(defaults.model.as_deref(), Some("claude-agent/default"));
+    assert_eq!(
+        default_model(&f.config, Duration::from_secs(10)),
+        "claude-agent/default"
+    );
     assert_eq!(defaults.source, Some(DefaultSource::RuntimeDefault));
 
     // Tier 1: local settings.json reads ONLY model and effortLevel.
@@ -438,7 +441,10 @@ fn claude_local_config_defaults_and_effort_forwarding() {
         .to_string(),
     )
     .unwrap();
-    assert_eq!(default_model(&f.config), "claude-agent/opus");
+    assert_eq!(
+        default_model(&f.config, Duration::from_secs(10)),
+        "claude-agent/opus"
+    );
     let (_, defaults) = models_with_default(&f.config, Duration::from_secs(10)).unwrap();
     assert_eq!(defaults.model.as_deref(), Some("claude-agent/opus"));
     assert_eq!(defaults.effort.as_deref(), Some("high"));
@@ -469,14 +475,17 @@ fn claude_local_config_defaults_and_effort_forwarding() {
         "{args:?}"
     );
 
-    // Invalid reasoning_effort fails before spawning Claude.
-    let before = f.rows().len();
-    let mut bad = f.request("body");
-    bad.reasoning_effort = Some("extreme");
-    assert_eq!(
-        complete(&f.config, bad).unwrap_err().kind,
-        FailureKind::InvalidRequest
-    );
-    assert_eq!(f.rows().len(), before);
+    // Invalid or unsupported per-provider reasoning_effort fails before spawning Claude.
+    for rejected in ["extreme", "none", "minimal"] {
+        let before = f.rows().len();
+        let mut bad = f.request("body");
+        bad.reasoning_effort = Some(rejected);
+        assert_eq!(
+            complete(&f.config, bad).unwrap_err().kind,
+            FailureKind::InvalidRequest,
+            "{rejected}"
+        );
+        assert_eq!(f.rows().len(), before, "{rejected}");
+    }
     f.clean();
 }

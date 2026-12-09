@@ -17,8 +17,9 @@ pub(super) struct Runtime {
     /// The releases the adapter speaks, as a sentence part: the verified one
     /// or a newer one (used with a one-time warning).
     pub required: &'static str,
-    /// Installs the verified release (the runtimes update themselves, so the release is named).
-    pub install: &'static str,
+    /// Installs the verified release (the runtimes update themselves, so the release is named),
+    /// when a single runnable shell command exists.
+    pub install: Option<&'static str>,
     pub login: &'static str,
 }
 
@@ -27,7 +28,7 @@ pub(super) const COPILOT: Runtime = Runtime {
     name: "GitHub Copilot CLI",
     path_variable: "COPILOT_CLI_PATH",
     required: "1.0.90-2 or later",
-    install: "npm install -g @github/copilot@1.0.90-2",
+    install: Some("npm install -g @github/copilot@1.0.90-2"),
     login: "markitai auth copilot login",
 };
 pub(super) const CLAUDE: Runtime = Runtime {
@@ -35,7 +36,7 @@ pub(super) const CLAUDE: Runtime = Runtime {
     name: "Claude Code CLI",
     path_variable: "CLAUDE_CLI_PATH",
     required: "2.1.284 or later",
-    install: "npm install -g @anthropic-ai/claude-code@2.1.284",
+    install: Some("npm install -g @anthropic-ai/claude-code@2.1.284"),
     login: "markitai auth claude login",
 };
 pub(super) const CODEX: Runtime = Runtime {
@@ -43,7 +44,7 @@ pub(super) const CODEX: Runtime = Runtime {
     name: "Codex CLI",
     path_variable: "CODEX_CLI_PATH",
     required: "0.159.0 or later",
-    install: "npm install -g @openai/codex@0.159.0",
+    install: Some("npm install -g @openai/codex@0.159.0"),
     login: "markitai auth chatgpt login",
 };
 pub(super) const CURSOR: Runtime = Runtime {
@@ -51,15 +52,18 @@ pub(super) const CURSOR: Runtime = Runtime {
     name: "Cursor CLI",
     path_variable: "CURSOR_AGENT_CLI_PATH",
     required: "2026.12.04 or later",
-    install: "curl https://cursor.com/install -fsS | bash",
-    login: "agent login",
+    #[cfg(windows)]
+    install: Some("irm 'https://cursor.com/install?win32=true' | iex"),
+    #[cfg(not(windows))]
+    install: Some("curl -fsSL https://cursor.com/install | sh"),
+    login: "cursor-agent login",
 };
 pub(super) const AGY: Runtime = Runtime {
     provider: "agy",
     name: "Antigravity CLI",
     path_variable: "AGY_CLI_PATH",
     required: "1.5.25 or later",
-    install: "Install the official Antigravity CLI (agy)",
+    install: None,
     login: "agy",
 };
 
@@ -112,7 +116,7 @@ pub(super) fn unavailable(runtime: &Runtime, cause: &Cause) -> Value {
             Error::Unsupported(_) => (
                 "runtime_missing",
                 format!("{name} was not found on the server's PATH"),
-                Some(("install", runtime.install)),
+                runtime.install.map(|cmd| ("install", cmd)),
             ),
             Error::InvalidInput(text) if text.ends_with("executable is unavailable") => (
                 "runtime_missing",
@@ -120,7 +124,7 @@ pub(super) fn unavailable(runtime: &Runtime, cause: &Cause) -> Value {
                     "{} points to a file that does not exist",
                     runtime.path_variable
                 ),
-                Some(("install", runtime.install)),
+                runtime.install.map(|cmd| ("install", cmd)),
             ),
             _ => ("runtime_failed", text, None),
         },
@@ -136,7 +140,7 @@ pub(super) fn unavailable(runtime: &Runtime, cause: &Cause) -> Value {
                     runtime.required
                 ),
             },
-            Some(("install", runtime.install)),
+            runtime.install.map(|cmd| ("install", cmd)),
         ),
         Some(FailureKind::Authentication) => {
             ("not_signed_in", text, Some(("sign_in", runtime.login)))

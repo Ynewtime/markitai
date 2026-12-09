@@ -468,20 +468,91 @@ pub(super) fn legacy(models: &[Value], name: &str) -> ApiResult<usize> {
     }
     Ok(index)
 }
-fn reasoning_effort(body: &Value) -> ApiResult<Option<String>> {
-    match body.get("reasoning_effort") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
-        Some(Value::String(value)) => markitai_core::subscription::valid_reasoning_effort(value)
-            .map(|valid| Some(valid.to_owned()))
+fn validate_reasoning_effort_value(value: &str, model_id: &str) -> ApiResult<String> {
+    let (prefix, model_name) = model_id
+        .split_once('/')
+        .map_or(("openai", model_id), |(p, m)| (p, m));
+    let provider = prefix.trim().to_ascii_lowercase();
+    let trimmed = value.trim();
+    match provider.as_str() {
+        "claude-agent" => markitai_core::subscription::claude::valid_reasoning_effort(trimmed)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                invalid("Claude reasoning_effort must be one of: low, medium, high, xhigh, max")
+            }),
+        "chatgpt" => markitai_core::subscription::chatgpt::valid_reasoning_effort(trimmed)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                invalid(
+                    "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh",
+                )
+            }),
+        "copilot" => ["low", "medium", "high", "xhigh"]
+            .into_iter()
+            .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                invalid("Copilot reasoning_effort must be one of: low, medium, high, xhigh")
+            }),
+        "cursor-agent" => {
+            markitai_core::subscription::cursor_agent::valid_reasoning_effort(trimmed)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    invalid(
+                        "Cursor CLI reasoning_effort must be one of: low, medium, high, xhigh, max",
+                    )
+                })
+        }
+        "agy" => markitai_core::subscription::agy::valid_reasoning_effort(trimmed)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                invalid(
+                    "Antigravity CLI reasoning_effort must be one of: none, low, medium, high, xhigh, max",
+                )
+            }),
+        "anthropic" | "kimi_code" | "bedrock" => {
+            if trimmed.eq_ignore_ascii_case("none") {
+                Ok("none".into())
+            } else {
+                Err(invalid(
+                    "Anthropic deployments do not accept reasoning_effort; only none (the default) is supported",
+                ))
+            }
+        }
+        "azure_ai" if model_name.to_ascii_lowercase().contains("claude") => {
+            if trimmed.eq_ignore_ascii_case("none") {
+                Ok("none".into())
+            } else {
+                Err(invalid(
+                    "Anthropic deployments do not accept reasoning_effort; only none (the default) is supported",
+                ))
+            }
+        }
+        "vertex_ai" if model_name.to_ascii_lowercase().starts_with("claude") => {
+            if trimmed.eq_ignore_ascii_case("none") {
+                Ok("none".into())
+            } else {
+                Err(invalid(
+                    "Anthropic deployments do not accept reasoning_effort; only none (the default) is supported",
+                ))
+            }
+        }
+        _ => markitai_core::subscription::valid_reasoning_effort(trimmed)
+            .map(str::to_owned)
             .ok_or_else(|| {
                 invalid(
                     "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
                 )
             }),
-        _ => Err(invalid(
-            "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
-        )),
+    }
+}
+
+fn reasoning_effort(body: &Value, model_id: &str) -> ApiResult<Option<String>> {
+    match body.get("reasoning_effort") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
+        Some(Value::String(value)) => validate_reasoning_effort_value(value, model_id).map(Some),
+        _ => validate_reasoning_effort_value("", model_id).map(Some),
     }
 }
 
@@ -610,7 +681,7 @@ pub(super) fn create(
         None => 1,
         Some(value) => weight(value)?,
     };
-    let effort = reasoning_effort(body)?;
+    let effort = reasoning_effort(body, &model)?;
     if provider_id.is_none() {
         provider_id = ensure_provider(providers, models, &name, &key, &base, allow_environment);
     }
@@ -732,13 +803,24 @@ pub(super) fn update(entry: &mut Value, body: &Value, providers: &[Value]) -> Ap
     if let Some(value) = body.get("weight").filter(|v| !v.is_null()) {
         entry["litellm_params"]["weight"] = json!(weight(value)?);
     }
+    let effective_model = entry["litellm_params"]["model"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
     if body.get("reasoning_effort").is_some() {
-        let effort = reasoning_effort(body)?;
+        let effort = reasoning_effort(body, &effective_model)?;
         replace(
             &mut entry["litellm_params"],
             "reasoning_effort",
             effort.map(Value::String).as_ref(),
         );
+    } else if body.get("model").is_some()
+        && let Some(existing) = entry["litellm_params"]
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+    {
+        validate_reasoning_effort_value(existing, &effective_model)?;
     }
     if local(&provider(entry)) {
         let params = entry["litellm_params"].as_object_mut().unwrap();

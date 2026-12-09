@@ -47,19 +47,19 @@ pub(super) fn deployment(
         None | Some(Value::Null) => None,
         Some(Value::String(value)) if value.trim().is_empty() => None,
         Some(Value::String(value)) => Some(
-            subscription::valid_reasoning_effort(value)
+            ["low", "medium", "high", "xhigh"]
+                .into_iter()
+                .find(|allowed| value.trim().eq_ignore_ascii_case(allowed))
                 .ok_or_else(|| {
                     Error::Config(
-                        "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
-                            .into(),
+                        "Copilot reasoning_effort must be one of: low, medium, high, xhigh".into(),
                     )
                 })?
                 .to_owned(),
         ),
         _ => {
             return Err(Error::Config(
-                "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
-                    .into(),
+                "Copilot reasoning_effort must be one of: low, medium, high, xhigh".into(),
             ));
         }
     };

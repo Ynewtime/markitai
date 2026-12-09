@@ -52,10 +52,10 @@ pub(super) fn deployment(
         None | Some(Value::Null) => None,
         Some(Value::String(value)) if value.trim().is_empty() => None,
         Some(Value::String(value)) => Some(
-            subscription::valid_reasoning_effort(value)
+            subscription::claude::valid_reasoning_effort(value)
                 .ok_or_else(|| {
                     Error::Config(
-                        "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
+                        "Claude reasoning_effort must be one of: low, medium, high, xhigh, max"
                             .into(),
                     )
                 })?
@@ -63,8 +63,7 @@ pub(super) fn deployment(
         ),
         _ => {
             return Err(Error::Config(
-                "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
-                    .into(),
+                "Claude reasoning_effort must be one of: low, medium, high, xhigh, max".into(),
             ));
         }
     };

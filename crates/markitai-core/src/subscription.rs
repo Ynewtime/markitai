@@ -342,13 +342,17 @@ pub fn installed_runtimes(env: &HashMap<String, String>) -> Vec<InstalledRuntime
             "cursor-agent",
             "Cursor CLI",
             "CURSOR_AGENT_CLI_PATH",
-            &["agent", "cursor-agent"][..],
+            &["cursor-agent", "agent"][..],
         ),
         ("agy", "Antigravity CLI", "AGY_CLI_PATH", &["agy"][..]),
     ]
     .into_iter()
     .filter_map(|(provider, label, explicit, programs)| {
-        let path = locate_any(env, explicit, programs, label, "Runtime is not installed").ok()?;
+        let path = if provider == "cursor-agent" {
+            cursor_agent::locate(env).ok()?
+        } else {
+            locate_any(env, explicit, programs, label, "Runtime is not installed").ok()?
+        };
         crate::process_groups::launchable(&path).then_some(InstalledRuntime { provider, label })
     })
     .collect()
@@ -426,7 +430,7 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
                 .map(|_| SignedIn {
                     provider: "claude-agent",
                     label: "Claude Code",
-                    model: claude::default_model(&config),
+                    model: claude::default_model(&config, timeout),
                 })
         });
         let copilot = scope.spawn(|| {
@@ -437,7 +441,7 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
                 .map(|_| SignedIn {
                     provider: "copilot",
                     label: "GitHub Copilot",
-                    model: copilot::default_model(&config),
+                    model: copilot::default_model(&config, timeout),
                 })
         });
         let chatgpt = scope.spawn(|| {
@@ -445,7 +449,15 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
             chatgpt::status(&config, timeout)
                 .ok()
                 .filter(|status| status.authenticated)?;
-            let model = chatgpt::default_model(&config, timeout)?;
+            let model = chatgpt::default_model(&config, timeout).unwrap_or_else(|| {
+                if crate::llm::document_scoped() {
+                    crate::llm::note_document_warning(format!(
+                        "Codex CLI is signed in but could not list models; falling back to chatgpt/{}",
+                        chatgpt::FALLBACK_MODEL
+                    ));
+                }
+                chatgpt::FALLBACK_MODEL.to_owned()
+            });
             Some(SignedIn {
                 provider: "chatgpt",
                 label: "ChatGPT (Codex)",
@@ -457,7 +469,14 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
             cursor_agent::status(&config, timeout)
                 .ok()
                 .filter(|status| status.authenticated)?;
-            let model = cursor_agent::default_model(&config, timeout)?;
+            let model = cursor_agent::default_model(&config, timeout).unwrap_or_else(|| {
+                if crate::llm::document_scoped() {
+                    crate::llm::note_document_warning(
+                        "Cursor CLI is signed in but could not list models; falling back to cursor-agent/auto".into(),
+                    );
+                }
+                "cursor-agent/auto".to_owned()
+            });
             Some(SignedIn {
                 provider: "cursor-agent",
                 label: "Cursor CLI",
@@ -469,7 +488,14 @@ pub fn signed_in(env: &HashMap<String, String>) -> Vec<SignedIn> {
             agy::status(&config, timeout)
                 .ok()
                 .filter(|status| status.authenticated)?;
-            let model = agy::default_model(&config, timeout)?;
+            let Some(model) = agy::default_model(&config, timeout) else {
+                if crate::llm::document_scoped() {
+                    crate::llm::note_document_warning(
+                        "Antigravity CLI is signed in but could not list models; skipping agy in automatic pool".into(),
+                    );
+                }
+                return None;
+            };
             Some(SignedIn {
                 provider: "agy",
                 label: "Antigravity CLI",
@@ -546,13 +572,18 @@ fn signed_in_disk_fingerprint(env: &HashMap<String, String>, env_key: &str) -> S
         ("CODEX_CLI_PATH", &["codex"][..], "Codex"),
         (
             "CURSOR_AGENT_CLI_PATH",
-            &["agent", "cursor-agent"][..],
+            &["cursor-agent", "agent"][..],
             "Cursor CLI",
         ),
         ("AGY_CLI_PATH", &["agy"][..], "Antigravity CLI"),
     ] {
         digest.update(b"\0");
-        if let Ok(path) = locate_any(env, explicit, programs, label, "") {
+        let located = if explicit == "CURSOR_AGENT_CLI_PATH" {
+            cursor_agent::locate(env)
+        } else {
+            locate_any(env, explicit, programs, label, "")
+        };
+        if let Ok(path) = located {
             digest.update(stat_token(&path).as_bytes());
         } else {
             digest.update(b"none");

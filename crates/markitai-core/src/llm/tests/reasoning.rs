@@ -72,7 +72,7 @@ fn unsupported_reasoning_settings_are_explicit_errors() {
 }
 
 #[test]
-fn subscription_deployments_accept_reasoning_effort_and_reject_api_overrides() {
+fn subscription_deployments_enforce_per_provider_reasoning_effort_and_reject_api_overrides() {
     use crate::subscription::fake_runtime;
     let program = fake_runtime::program().to_string_lossy().into_owned();
     let env = HashMap::from([
@@ -82,24 +82,47 @@ fn subscription_deployments_accept_reasoning_effort_and_reject_api_overrides() {
         ("CURSOR_AGENT_CLI_PATH".into(), program.clone()),
         ("AGY_CLI_PATH".into(), program),
     ]);
-    for model in [
-        "claude-agent/sonnet",
-        "copilot/fixture",
-        "chatgpt/gpt-5.5",
-        "cursor-agent/claude-opus-4-8",
-        "agy/gemini-4-hydrogen",
-    ] {
-        for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+    let all = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "claude-agent/sonnet",
+            &["low", "medium", "high", "xhigh", "max"],
+        ),
+        ("copilot/fixture", &["low", "medium", "high", "xhigh"]),
+        (
+            "chatgpt/gpt-5.5",
+            &["none", "minimal", "low", "medium", "high", "xhigh"],
+        ),
+        (
+            "cursor-agent/claude-opus-4-8",
+            &["low", "medium", "high", "xhigh", "max"],
+        ),
+        (
+            "agy/gemini-4-hydrogen",
+            &["none", "low", "medium", "high", "xhigh", "max"],
+        ),
+    ];
+    for &(model, allowed) in cases {
+        for &effort in &all {
             let cfg = config::normalize(&json!({
                 "llm": {"model_list": [{"model_name": "default", "litellm_params": {"model": model, "reasoning_effort": effort}}]}
             }))
             .unwrap();
-            let list = deployments(&cfg, &env).unwrap();
-            assert_eq!(
-                list[0].reasoning_effort.as_deref(),
-                Some(effort),
-                "{model} {effort}"
-            );
+            if allowed.contains(&effort) {
+                let list = deployments(&cfg, &env).unwrap();
+                assert_eq!(
+                    list[0].reasoning_effort.as_deref(),
+                    Some(effort),
+                    "{model} {effort}"
+                );
+            } else {
+                let error = deployments(&cfg, &env).unwrap_err();
+                assert!(
+                    matches!(error, Error::Config(_))
+                        && error.to_string().contains(&allowed.join(", ")),
+                    "{model} {effort} should be rejected with Config error listing allowed efforts, got: {error}"
+                );
+            }
         }
         // api_key, api_base and max_tokens remain rejected on subscription deployments.
         for (field, value) in [

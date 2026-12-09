@@ -789,6 +789,27 @@ fn subscription_runtimes_say_why_they_list_no_models() {
         );
         assert!(missing["runtime"]["name"].is_string());
     }
+    // Cursor CLI offers an OS-specific runnable install command; Antigravity CLI
+    // has no single universal install command so `next_step` is omitted (never prose).
+    let missing_cursor = runtime::discover("cursor-agent", &on_path);
+    assert_eq!(missing_cursor["reason"], "runtime_missing");
+    assert_eq!(
+        missing_cursor["next_step"],
+        json!({
+            "kind": "install",
+            "command": if cfg!(windows) {
+                "irm 'https://cursor.com/install?win32=true' | iex"
+            } else {
+                "curl -fsSL https://cursor.com/install | sh"
+            }
+        })
+    );
+    let missing_agy = runtime::discover("agy", &on_path);
+    assert_eq!(missing_agy["reason"], "runtime_missing");
+    assert!(
+        missing_agy.get("next_step").is_none(),
+        "agy must not emit prose in next_step.command: {missing_agy}"
+    );
     let nowhere = HashMap::from([(
         "CLAUDE_CLI_PATH".to_owned(),
         empty.path().join("claude").to_string_lossy().into_owned(),
@@ -1530,7 +1551,7 @@ fn subscription_discovery_surfaces_two_tier_default_model_and_effort() {
     let tier2 = runtime::discover("claude-agent", &claude_env);
     assert_eq!(tier2["status"], "ok", "{tier2}");
     assert_eq!(tier2["source"], "official_cli");
-    assert_eq!(tier2["default_model"], "claude-agent/sonnet");
+    assert_eq!(tier2["default_model"], "claude-agent/default");
     assert_eq!(tier2["default_source"], "runtime_default");
 
     std::fs::write(

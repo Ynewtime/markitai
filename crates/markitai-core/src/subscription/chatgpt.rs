@@ -3,10 +3,10 @@ mod events;
 #[cfg(test)]
 mod tests;
 
-use super::supervisor::{Admission, Messages, ProcessFailure, Runtime};
+use super::supervisor::{Admission, DEFAULT_MAX_LINES, Messages, ProcessFailure, Runtime};
 use super::{
     AuthStatus, DefaultSource, FailureKind, Model, ProviderDefault, Release, Request,
-    compare_release, note_newer_release, valid_reasoning_effort,
+    compare_release, note_newer_release,
 };
 use crate::process_groups::Workspace;
 use serde::Serialize;
@@ -17,7 +17,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+/// Accepted `model_reasoning_effort` values across supported Codex CLI releases (`>= 0.159.0`).
+pub const REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+
+/// Validate a `reasoning_effort` value against Codex CLI's accepted levels.
+pub fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
+    let trimmed = value.trim();
+    REASONING_EFFORTS
+        .iter()
+        .copied()
+        .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
+
 pub const CLI_VERSION: &str = "0.159.0";
+/// Fallback model used when a signed-in Codex CLI transiently fails to list its
+/// bundled catalog during automatic subscription pool detection.
+pub const FALLBACK_MODEL: &str = "gpt-6-luna";
 const CATALOG_LIMIT: usize = 8 * 1024 * 1024;
 const INPUT_LIMIT: usize = 10 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 32 * 1024 * 1024;
@@ -94,6 +109,7 @@ static RUNTIME: Runtime = Runtime {
     name: "chatgpt",
     environment: &[],
     stderr_kept: 64 * 1024,
+    max_lines: DEFAULT_MAX_LINES,
     messages: Messages {
         unsupported: "Bounded ChatGPT process-tree cleanup is unavailable on this platform",
         cancelled: "ChatGPT request was cancelled",
@@ -382,41 +398,100 @@ fn note_unvalidated_model(model: &str) {
     ));
 }
 
+/// Update bracket nesting depth across a TOML value fragment, ignoring
+/// brackets inside single/double-quoted strings and trailing `#` comments.
+fn update_bracket_depth(depth: &mut usize, fragment: &str) {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for ch in fragment.chars() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => break,
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '[' => *depth = depth.saturating_add(1),
+            ']' => *depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+}
+
 /// Parse ONLY top-level `model` and `model_reasoning_effort` string keys from
-/// Codex's `config.toml` (stops at the first `[table]` header, never reads
-/// credentials, hooks, MCP servers, or tool settings).
+/// Codex's `config.toml` (stops at the first `[table]` header outside arrays,
+/// returns `(None, None)` when root `model_provider` is non-`"openai"` or a
+/// `profile` is selected, and never reads credentials, hooks, MCP servers, or
+/// tool settings).
 fn parse_local_config_toml(text: &str) -> (Option<String>, Option<String>) {
     let mut model = None;
     let mut effort = None;
+    let mut bracket_depth = 0usize;
+    let mut unsupported_root = false;
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // In TOML, any `[table]` or `[[array_of_tables]]` ends the root table.
+        if bracket_depth > 0 {
+            update_bracket_depth(&mut bracket_depth, line);
+            continue;
+        }
+        // In TOML, any `[table]` or `[[array_of_tables]]` at depth 0 ends the root table.
         if line.starts_with('[') {
             break;
         }
         let Some((raw_key, raw_value)) = line.split_once('=') else {
             continue;
         };
+        let raw_value = raw_value.trim();
+        update_bracket_depth(&mut bracket_depth, raw_value);
         let key = raw_key.trim().trim_matches(|c| c == '"' || c == '\'');
-        if key != "model" && key != "model_reasoning_effort" {
-            continue;
-        }
-        let Some(value) = parse_toml_string(raw_value.trim()) else {
-            continue;
-        };
-        if key == "model" {
-            let trimmed = value.trim();
-            if valid_model(trimmed) {
-                model = Some(trimmed.to_owned());
+        match key {
+            "model_provider" => {
+                if parse_toml_string(raw_value).as_deref() != Some("openai") {
+                    unsupported_root = true;
+                }
             }
-        } else if key == "model_reasoning_effort"
-            && let Some(valid) = valid_reasoning_effort(&value)
-        {
-            effort = Some(valid.to_owned());
+            "profile" => {
+                if parse_toml_string(raw_value).is_none_or(|v| !v.trim().is_empty()) {
+                    unsupported_root = true;
+                }
+            }
+            "model" => {
+                if let Some(value) = parse_toml_string(raw_value) {
+                    let trimmed = value.trim();
+                    if valid_model(trimmed) {
+                        model = Some(trimmed.to_owned());
+                    }
+                }
+            }
+            "model_reasoning_effort" => {
+                if let Some(value) = parse_toml_string(raw_value)
+                    && let Some(valid) = valid_reasoning_effort(&value)
+                {
+                    effort = Some(valid.to_owned());
+                }
+            }
+            _ => {}
         }
+    }
+    if unsupported_root {
+        return (None, None);
     }
     (model, effort)
 }
@@ -744,7 +819,7 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
         Some(value) => Some(valid_reasoning_effort(value).ok_or_else(|| {
             Failure::new(
                 FailureKind::InvalidRequest,
-                "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+                "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh",
             )
         })?),
     };

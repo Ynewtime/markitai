@@ -2386,4 +2386,55 @@ fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_dep
             .get("reasoning_effort")
             .is_none()
     );
+
+    // Per-provider allow-lists reject unsupported effort values with HTTP 422.
+    let rev = current(&store);
+    for (model, bad_effort, expected_fragment) in [
+        (
+            "chatgpt/gpt-6.2-sol",
+            "max",
+            "none, minimal, low, medium, high, xhigh",
+        ),
+        (
+            "claude-agent/default",
+            "none",
+            "low, medium, high, xhigh, max",
+        ),
+        (
+            "claude-agent/default",
+            "minimal",
+            "low, medium, high, xhigh, max",
+        ),
+        ("copilot/auto", "max", "low, medium, high, xhigh"),
+        ("copilot/auto", "none", "low, medium, high, xhigh"),
+        (
+            "cursor-agent/claude-opus-4-8",
+            "none",
+            "low, medium, high, xhigh, max",
+        ),
+        (
+            "agy/gemini-4-hydrogen",
+            "minimal",
+            "none, low, medium, high, xhigh, max",
+        ),
+        ("anthropic/claude-haiku-5-5", "high", "only none"),
+        ("azure_ai/claude-sonnet-5-5", "medium", "only none"),
+        ("bedrock/anthropic.claude-3-5-sonnet", "low", "only none"),
+        ("vertex_ai/claude-sonnet-5-5", "high", "only none"),
+    ] {
+        let err = store
+            .mutate(Mutation::Add(json!({
+                "expected_revision": rev,
+                "model_name": "default",
+                "model": model,
+                "reasoning_effort": bad_effort
+            })))
+            .unwrap_err();
+        assert_eq!(err.status.as_u16(), 422, "{model} {bad_effort}: {err:?}");
+        assert!(
+            err.detail.to_string().contains(expected_fragment),
+            "{model} {bad_effort}: {}",
+            err.detail
+        );
+    }
 }

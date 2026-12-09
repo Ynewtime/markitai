@@ -5,7 +5,7 @@ mod tests;
 use super::supervisor::{self, Admission, Messages, ProcessFailure, Runtime};
 use super::{
     AuthStatus, DefaultSource, FailureKind, Model, ObservedCall, ProviderDefault, Release, Request,
-    compare_release, note_newer_release, valid_reasoning_effort,
+    compare_release, note_newer_release,
 };
 use crate::process_groups::Workspace;
 use base64::Engine;
@@ -16,6 +16,18 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+
+/// Accepted `--effort` values for Claude Code CLI (`>= 2.1.284`, verified via `claude --help`).
+pub const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Validate a `reasoning_effort` value against Claude Code CLI's accepted `--effort` levels.
+pub fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
+    let trimmed = value.trim();
+    REASONING_EFFORTS
+        .iter()
+        .copied()
+        .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
 
 /// The oldest release of the supported line.
 pub const CLI_VERSION: &str = "2.1.284";
@@ -112,6 +124,7 @@ static RUNTIME: Runtime = Runtime {
         ("CLAUDE_CODE_STARTUP_FAILURE_RESULTS", "1"),
     ],
     stderr_kept: 0,
+    max_lines: supervisor::DEFAULT_MAX_LINES,
     messages: Messages {
         unsupported: "Bounded Claude process-tree cleanup is unavailable on this platform",
         cancelled: "Claude request was cancelled",
@@ -472,8 +485,8 @@ pub(crate) fn local_config(config: &Config) -> (Option<String>, Option<String>) 
 
 /// The model `claude-agent/` defaults to (with `claude-agent/` prefix):
 /// Tier 1 local `$CLAUDE_CONFIG_DIR/settings.json` (`model`), else Tier 2
-/// Claude's runtime `"default"` flagship alias.
-pub fn default_model(config: &Config) -> String {
+/// Claude's runtime `"default"` flagship alias — matching [`models_with_default`].
+pub fn default_model(config: &Config, _timeout: Duration) -> String {
     match local_config(config).0 {
         Some(model) => format!("claude-agent/{model}"),
         None => "claude-agent/default".into(),
@@ -505,7 +518,6 @@ fn resolve_default_from(
     local_model: Option<String>,
     local_effort: Option<String>,
     init: &Value,
-    models: &[Model],
 ) -> ProviderDefault {
     let entries = init["models"].as_array();
     if let Some(model) = local_model {
@@ -527,30 +539,14 @@ fn resolve_default_from(
             source: Some(DefaultSource::LocalConfig),
         };
     }
-    if let Some(entry) =
-        entries.and_then(|list| list.iter().find(|entry| entry["value"] == "default"))
-    {
-        let effort = local_effort
-            .or_else(|| entry_default_effort(entry))
-            .or_else(|| init_default_effort(init));
-        return ProviderDefault {
-            model: Some("claude-agent/default".into()),
-            effort,
-            source: Some(DefaultSource::RuntimeDefault),
-        };
-    }
-    let first_model = models
-        .first()
-        .map(|m| m.model.clone())
-        .unwrap_or_else(|| "claude-agent/default".into());
-    let first_effort = entries
-        .and_then(|list| list.first())
+    let default_effort = entries
+        .and_then(|list| list.iter().find(|entry| entry["value"] == "default"))
         .and_then(entry_default_effort);
     let effort = local_effort
-        .or(first_effort)
+        .or(default_effort)
         .or_else(|| init_default_effort(init));
     ProviderDefault {
-        model: Some(first_model),
+        model: Some("claude-agent/default".into()),
         effort,
         source: Some(DefaultSource::RuntimeDefault),
     }
@@ -578,7 +574,7 @@ pub fn models_with_default(
     }
     let models: Vec<Model> = result.into_iter().map(|v| v.0).collect();
     let (local_model, local_effort) = local_config(config);
-    let defaults = resolve_default_from(local_model, local_effort, &init, &models);
+    let defaults = resolve_default_from(local_model, local_effort, &init);
     Ok((models, defaults))
 }
 
@@ -876,7 +872,7 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
         Some(value) => Some(valid_reasoning_effort(value).ok_or_else(|| {
             Failure::new(
                 FailureKind::InvalidRequest,
-                "Claude reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+                "Claude reasoning_effort must be one of: low, medium, high, xhigh, max",
             )
         })?),
     };

@@ -144,13 +144,30 @@ pub(crate) fn local_config(config: &CopilotConfig) -> (Option<String>, Option<St
     (model, effort)
 }
 
+/// Accepted `reasoningEffort` values for GitHub Copilot CLI (`>= 1.0.90-2`, protocol 3).
+pub(crate) const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+
+/// Validate a `reasoning_effort` value against Copilot CLI's accepted levels.
+pub(crate) fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
+    let trimmed = value.trim();
+    REASONING_EFFORTS
+        .iter()
+        .copied()
+        .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
+
 /// The model `copilot/` defaults to (with `copilot/` prefix):
-/// Tier 1 local `$COPILOT_HOME/config.json` (`model`), else Tier 2 `copilot/auto`.
-pub(crate) fn default_model(config: &CopilotConfig) -> String {
-    match local_config(config).0 {
-        Some(model) => format!("copilot/{model}"),
-        None => "copilot/auto".into(),
+/// Tier 1 local `$COPILOT_HOME/config.json` (`model`), else Tier 2 resolved via
+/// the same runtime catalog resolver as discovery, falling back to `copilot/auto`
+/// if model listing fails transiently.
+pub(crate) fn default_model(config: &CopilotConfig, timeout: Duration) -> String {
+    if let Some(model) = local_config(config).0 {
+        return format!("copilot/{model}");
     }
+    models_with_default(config, timeout)
+        .ok()
+        .and_then(|(_, defaults)| defaults.model)
+        .unwrap_or_else(|| "copilot/auto".into())
 }
 
 fn row_default_effort(row: &Value) -> Option<String> {
@@ -335,7 +352,7 @@ pub fn complete(config: &CopilotConfig, request: Request<'_>) -> Result<Completi
         Some(value) => Some(valid_reasoning_effort(value).ok_or_else(|| {
             Failure::new(
                 FailureKind::InvalidRequest,
-                "Copilot reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+                "Copilot reasoning_effort must be one of: low, medium, high, xhigh",
             )
         })?),
     };
