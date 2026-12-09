@@ -9,7 +9,7 @@ Default strategy order (`fetch.strategy: "auto"`): **`static` → `playwright` (
 - **Explicit `fallback_patterns`:** Only a user-written `fetch.fallback_patterns` list puts matching hosts browser-first in CLI `auto` (the built-in default list is inactive; `serve`, `mcp`, and bindings ignore it).
 - **Learned browser routing:** Domains repeatedly requiring JS rendering are recorded in `learned_spa_domains.db` so `auto` routes them straight to the local browser (`markitai cache spa-domains` to inspect/clear).
 - **Local-only protection:** Loopback, private/link-local IPs, credential-bearing URLs, and hosts matching `fetch.policy.local_only_patterns` (plus `NO_PROXY` when `inherit_no_proxy: true`) are **never** sent to remote extraction services. User-token `serve` jobs never use remote services or fetch private network addresses.
-- **X posts:** `x.com`/`twitter.com` status URLs use a fast native static reader (`<user>-status-<id>.md`).
+- **X posts:** `x.com`/`twitter.com` status URLs use a fast native static reader (`<user>-status-<id>.md`). Age-restricted or login-walled X posts return a login refusal pointing to `x.com` cookies (`fetch.playwright.cookies` with `-s playwright`) or `-s defuddle` / `fetch.remote_consent`.
 - **Downloaded PDFs:** Static, `auto`, and authenticated browser PDF responses stream directly into the native [PDF pipeline](pdf.md#downloaded-pdfs) without being cached as HTML.
 
 ### Consent

@@ -47,7 +47,7 @@ Create named tokens under **Settings → Access token → User tokens** (shown o
 
 ## LLM Settings Rules
 
-**Provider picker & env keys.** Search by name/prefix or filter by category (Clouds, Inference, Gateways, Local, Subscriptions, Model makers). Env vars set on the server (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MOONSHOT_API_KEY`, …) appear as ready connections ("Using `OPENAI_API_KEY`"), saving `env:<VAR>` for that provider's own endpoint only.
+**Provider picker & env keys.** The Models page starts empty when unconfigured (no background probing of local `codex`/`claude`/`copilot` sessions); per-provider detection runs on demand only when you click **Add models** and pick a provider. Search by name/prefix or filter by category (Clouds, Inference, Gateways, Local, Subscriptions, Model makers). Env vars set on the server (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MOONSHOT_API_KEY`, …) appear as ready connections ("Using `OPENAI_API_KEY`"), saving `env:<VAR>` for that provider's own endpoint only.
 
 **Test results (`reason`):**
 

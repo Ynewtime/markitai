@@ -1,6 +1,6 @@
 # Markitai documentation
 
-Markitai 2.0 converts documents, web pages, and images to Markdown from one native Rust core (`markitai` / `mkai`, `markitai serve`, `markitai mcp`, and Python/Node.js/Go bindings). For bilingual end-user guides see [markitai.dev](https://markitai.dev/) ([中文文档](https://markitai.dev/zh/)); for release history see [CHANGELOG.md](../CHANGELOG.md).
+Markitai 2.0 converts documents, web pages, and images to Markdown from one native Rust core (`markitai`, `markitai serve`, `markitai mcp`, and Python/Node.js/Go bindings). For bilingual end-user guides see [markitai.dev](https://markitai.dev/) ([中文文档](https://markitai.dev/zh/)); for release history see [CHANGELOG.md](../CHANGELOG.md).
 
 > **Offline CLI archives** bundle `README.md`, `llms.txt`, `llms-full.txt`, this index, `quickstart.md`, `cli.md`, and `mcp.md`. Other topic links require the repository checkout.
 
@@ -32,7 +32,7 @@ Markitai 2.0 converts documents, web pages, and images to Markdown from one nati
 ## Output, services and bindings
 
 - **Output & state:** [Output assembly & ownership](output.md) · [JSON output](json-output.md) · [Recovery state, reports & history](state-storage.md)
-- **Services:** [REST service](serve.md) · [Browser workbench](web-ui.md) · [Service settings](service-settings.md) · [Provider management](provider-management.md) · [Markitai Web desktop](desktop-web.md)
+- **Services:** [REST service](serve.md) · [Browser workbench](web-ui.md) · [Service settings](service-settings.md) · [Provider management](provider-management.md) · [Markitai desktop](desktop-web.md)
 - **Integrations:** [MCP server](mcp.md) · [Python, Node.js, Go & C ABI bindings](bindings.md)
 
 ## Maintainers and contributors

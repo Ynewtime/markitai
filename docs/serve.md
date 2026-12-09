@@ -4,13 +4,13 @@
 
 ## Startup, configuration and updates
 
-- **Config:** Fixed at startup (`--config` → `MARKITAI_CONFIG` → `./markitai.json` → `MARKITAI_HOME/config.json`; regular file `<= 8 MiB`, symlinks followed). Settings saves apply to new jobs/retries; CLI model/provider session overrides lock settings read-only.
+- **Config:** Fixed at startup (`--config` → `MARKITAI_CONFIG` → `./markitai.json` → `MARKITAI_HOME/config.json`; regular file `<= 8 MiB`, symlinks followed). Settings saves apply to new jobs/retries; CLI model/provider session overrides lock settings read-only. When `llm.model_list` is empty, `/api/settings/llm` starts clean with no automatic background probing of local `codex`/`claude`/`copilot` session models; per-provider detection runs on demand only when selecting a provider in **Add models**.
 - **Startup stderr output:** Prints listening URL, access token (unless `--no-auth`/`--supervised`), browser URL with `#token=` fragment, LAN URL on `0.0.0.0`, history dir (`MARKITAI_HOME/serve/jobs`), and stop hint.
 - **Updates (`Capabilities.update`):** Loopback admin servers expose `GET/POST/DELETE /api/update` and `POST /api/update/check` (10 s cap, also works when `update.check: false`). `POST {"version"}` downloads/verifies a setup-script install, holds new jobs (`503 updating`), drains active jobs, swaps, and restarts on the same address/token (rolls back if unready after 30 s). Disabled for network-exposed (`--allowed-host`), `--no-auth`, or `--supervised` servers. `markitai update` restarts a running server via `/api/update/restart` using the owner-only secret in `MARKITAI_HOME/serve/control` (direct loopback only).
 
 ## Running under another app
 
-`markitai serve --supervised` runs embedded behind a desktop app ([Markitai Web](desktop-web.md)):
+`markitai serve --supervised` runs embedded behind the desktop app ([Markitai desktop](desktop-web.md)):
 
 - Requires `MARKITAI_SERVE_TOKEN` (incompatible with `--no-auth`), opens no browser, suppresses token/URL stdout lines, and sets `Capabilities.supervised: true`.
 - Reads line commands on stdin: `drain` or EOF drains active jobs and saves history (like `SIGTERM`); `now` kills external subprocesses immediately and exits `129` (in-flight items mark `interrupted` on next start).

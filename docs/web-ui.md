@@ -9,11 +9,11 @@
 | `/` (**Convert**) | File/folder/URL staging & submission | Stages files/folders/`.urls` until **Convert**; **Options** dialog edits presets/options with live equivalent CLI command and **Save as default** (`/api/convert-defaults`); shows latest 3 submissions |
 | `/jobs` (**Conversions**) | Live & 7-day history list | Filter by name / All / Failed / Notices; multi-select batch delete; **Stop remaining**, **Retry failed**, **Download all .zip**; item dialog/fullscreen with **Preview** (Rendered/Source/PDF/Files), **Compare** (side-by-side PDF/HTML/Office/web with hover sync), **Details**, and notices |
 | `/settings/appearance` | Language & theme | English, Chinese, Japanese; Light/Dark/System |
-| `/settings/models` | LLM connections & models | Admin: all deployments + `Shared by the admin` toggle (`share`); User token: own models + per-user weights/tests on admin-shared models |
+| `/settings/models` | LLM connections & models | Starts empty when unconfigured (no background detection/display of local `codex`/`claude`/`copilot` session models); per-provider detection runs on demand only after clicking **Add models** and selecting a provider. Admin: saved deployments + `Shared by the admin` toggle (`share`); User token: own models + per-user weights/tests on admin-shared models |
 | `/settings/access` | Admin token & user tokens | Admin only (hidden under `--supervised` or user token): regenerate admin token, create/revoke user tokens with sign-in link & QR |
 | `/settings/config` | **Edit config** | Masked raw JSON editor with revision conflict check (`GET`/`PUT /api/settings/config` for admin; `/api/me/config` for user token) |
 
-Unknown paths render "Page not found" with HTTP 404. Sidebar collapses to an icon rail (`Ctrl+B` / `⌘B`, remembered per browser); mobile uses a top bar + bottom tabs. Preview strips referrers on `https://` images, plays linked video posters lazily on click, chunks tables `> 500` rows, and prints via **PDF…** (or **Export…** in Markitai Web).
+Unknown paths render "Page not found" with HTTP 404. Sidebar collapses to an icon rail (`Ctrl+B` / `⌘B`, remembered per browser); mobile uses a top bar + bottom tabs. Preview strips referrers on `https://` images, plays linked video posters lazily on click, chunks tables `> 500` rows, and prints via **PDF…** (or **Export…** in the Markitai desktop app).
 
 ## Updating the server
 

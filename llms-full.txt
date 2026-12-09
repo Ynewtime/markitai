@@ -12,7 +12,7 @@ Always pass absolute executable/output paths and set `MARKITAI_HOME` to isolate 
 markitai /abs/report.docx -o /abs/out -b native --no-llm --no-ocr --no-remote-fetch --json
 ```
 
-*(Windows: `markitai.exe`, `mkai.exe`, `markitai-mcp.exe`.)*
+*(Windows: `markitai.exe`, `markitai-mcp.exe`.)*
 
 | Contract | Rule |
 |---|---|

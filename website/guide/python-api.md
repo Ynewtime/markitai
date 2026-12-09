@@ -12,7 +12,7 @@ Add it to your project (Python 3.10 or later; wheels for macOS 11+, Linux with g
 uv add markitai   # or: pip install markitai
 ```
 
-The package also installs the `markitai`, `mkai` and `markitai-mcp` commands.
+The package also installs the `markitai` and `markitai-mcp` commands.
 
 ## Basic Conversion
 

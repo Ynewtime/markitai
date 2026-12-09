@@ -1,8 +1,7 @@
 # markitai
 
 Markitai converts documents, web pages and images to Markdown. This package
-carries its Rust engine as a native extension: the `markitai` command (alias
-`mkai`), the MCP server `markitai-mcp` and a Python API, with no other Python
+carries its Rust engine as a native extension: the `markitai` command, the MCP server `markitai-mcp` and a Python API, with no other Python
 dependency. Python 3.10 or later on macOS 11+ (Apple silicon and Intel),
 Linux with glibc 2.28+ (x86-64 and ARM64) and Windows (x64 and ARM64).
 PyPI has wheels for these six platforms only, and no markitai 1.x any more.

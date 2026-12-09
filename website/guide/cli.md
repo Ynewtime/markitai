@@ -4,7 +4,7 @@
 markitai <input> [options]
 ```
 
-The input is a file, a directory, a `.urls` list, a URL or a `.numbers` package. `mkai` is a short alias for `markitai`; `markitai --help` and `markitai <command> --help` list everything below.
+The input is a file, a directory, a `.urls` list, a URL or a `.numbers` package. `markitai --help` and `markitai <command> --help` list everything below.
 
 ## Conversion options
 

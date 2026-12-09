@@ -57,7 +57,7 @@ Early-closed stdout pipes (`markitai big.txt | head -1`) exit cleanly; real writ
 | Symptom / Message | Cause & Fix |
 |---|---|
 | `✗ HTTP 404/410/401/403/429/5xx` | Status reported immediately (only peer-cutoff connection/TLS drops retry twice). 401/403 needs login or blocks bots. |
-| `✗ ... refuses automated clients` / `served a verification/login page` | Anti-bot sites (Zhihu, WeChat, Douban, Bilibili, Weibo, Toutiao, Reddit, Quora, Stack Overflow, Medium, Hashnode, Cloudflare checks). Save HTML from your browser (not MHTML) and convert locally, or pass `fetch.playwright.cookies` with `-s playwright` ([fetch](fetch.md#sites-that-refuse-automated-clients)). |
+| `✗ ... refuses automated clients` / `served a verification/login page` | Anti-bot/login sites (Zhihu, WeChat, Douban, Bilibili, Weibo, Toutiao, Reddit, Quora, Stack Overflow, Medium, Hashnode, Cloudflare checks, and age-restricted/login-walled X posts). Save HTML from your browser (not MHTML) and convert locally, or pass `fetch.playwright.cookies` with `-s playwright` (for age-restricted/login-walled X posts, also `-s defuddle` or `fetch.remote_consent`; [fetch](fetch.md#sites-that-refuse-automated-clients)). |
 | `The jina/defuddle service was shown ...` / cached snapshot warning | Remote service hit anti-bot page (fails over cleanly) or served stale cache (pass `--no-cache` for Jina `X-No-Cache: true`; defuddle caches up to 5 min). |
 | `✗ The page needs JavaScript` | Use `-s playwright` or default `-s auto`. |
 | `Chromium is not installed` / `does not start as root` / slow start | Run `markitai doctor --fix` or set `MARKITAI_BROWSER_EXECUTABLE`. On Linux, never run as root (Chromium sandbox). On Windows, retry after AV scans new binary. |

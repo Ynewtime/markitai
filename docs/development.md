@@ -9,7 +9,7 @@ Read [AGENTS.md](../AGENTS.md) and check `git status --short --branch` before wo
 | Rust | `1.92` (`hayro` floor) | Workspace `Cargo.toml` |
 | Python | `3.10` (`3.13` recommended for scripts) | `bindings/python/pyproject.toml` |
 | Node.js / Bun | Node `18` / Bun `1.4` | `bindings/node/package.json` / `website/` |
-| Go | `1.23` (bindings) / `1.27.3` (Markitai Web) | `bindings/go/go.mod` / `desktop/web/go.mod` |
+| Go | `1.23` (bindings) / `1.27.3` (Markitai desktop app) | `bindings/go/go.mod` / `desktop/web/go.mod` |
 
 ## Source gate (`scripts/check.py`)
 
@@ -43,13 +43,13 @@ cargo build --release --locked -p markitai-cli
 
 With `rustup target add x86_64-apple-darwin`, pass `--target x86_64-apple-darwin` to `clippy`, `test`, and `build --release`. Under Rosetta 2, Vision OCR fails without an error, CoreGraphics may crash on malformed PDFs (affected tests handle/skip with stderr notes), and AVX/AVX2 paths are absent.
 
-## Markitai Web
+## Markitai desktop app
 
-`desktop/web/` is the Go + `mygo` desktop app ([Markitai Web](desktop-web.md)):
+`desktop/web/` is the Go + `mygo` desktop app ([Markitai desktop](desktop-web.md)):
 
 ```sh
 python3.13 scripts/desktop_web_build.py vet
-python3.13 scripts/desktop_web_build.py stage --archive markitai-v<ver>-<target>.tar.gz|.zip [--sums SHA256SUMS]
+python3.13 scripts/desktop_web_build.py stage --archive markitai-cli-v<ver>-<target>.tar.gz|.zip [--sums SHA256SUMS]
 python3.13 scripts/desktop_web_build.py build --platform darwin/arm64|linux/amd64|windows/amd64 [--e2e]
 python3.13 scripts/desktop_web_e2e.py ROUND [--only NAME,...]
 python3.13 scripts/desktop_web_install.py run --package PACKAGE [--evidence DIR]
@@ -57,7 +57,7 @@ python3.13 scripts/desktop_web_install.py convert --pid PID --origin http://127.
 ```
 
 - `vet` runs `gofmt`, cross-OS `go vet` (darwin/linux/windows), and unit tests (mocking `markitai serve`).
-- `--e2e` builds an isolated `dev.markitai.web.e2e` automation binary driven by `desktop_web_e2e.py` (evidence in `.local/desktop-web-e2e/ROUND/`). `desktop_web_install.py run` installs, launches, converts via the bundled server, quits, and uninstalls on macOS/Linux.
+- `--e2e` builds an isolated `dev.markitai.app.e2e` automation binary driven by `desktop_web_e2e.py` (evidence in `.local/desktop-web-e2e/ROUND/`). `desktop_web_install.py run` installs, launches, converts via the bundled server, quits, and uninstalls on macOS/Linux.
 - `.github/workflows/desktop-web.yml` runs builds, install checks, and E2E on `macos-15`, `ubuntu-24.04` (Xvfb), and `windows-2025` (caching CLI archives by `desktop_web_build.py archive-key`).
 
 ## Website

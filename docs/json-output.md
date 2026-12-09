@@ -47,7 +47,7 @@ Codes are append-only (match on `code`, not prose):
 | **LLM & cache** | `llm.enhancement_failed`, `llm.no_model_succeeded`, `llm.answer_retried` *(info)*, `llm.answer_rejected`, `llm.cache_unavailable`, `llm.cache_entry_ignored`, `llm.text_fallback`, `llm.cost_incomplete` |
 | **Images** | `image.analysis_failed`, `image.not_localized`, `image.webp_as_jpeg` *(2.0.0 legacy)* |
 | **Office & tables** | `office.renderer_missing`, `office.page`, `office.screenshot_format` *(info)*, `office.count_verified` *(info)*, `spreadsheet.hidden_sheet` *(info)*, `spreadsheet.screenshot_scope` *(info)*, `spreadsheet.font_color` *(info)*, `spreadsheet.numbers_formatting` *(info)*, `spreadsheet.rendering`, `spreadsheet.numbers_objects`, `word.picture_records`, `table.merged_cells`, `table.malformed` |
-| **Mail / Web / Other** | `mail.eml`, `mail.msg`, `browser.screenshot_failed`, `cloudflare.not_used`, `other` |
+| **Mail / Web / Other** | `mail.eml`, `mail.msg`, `browser.screenshot_failed`, `browser.selector_timeout`, `cloudflare.not_used`, `other` |
 
 ## Batch index (`markitai.index.json`)
 

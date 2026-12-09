@@ -10,7 +10,7 @@ Python, Node.js, and Go bindings invoke `markitai-core` in process (no CLI subpr
 | **Node.js** | Node 18 (Node-API 8) | `npm --prefix bindings/node run build && npm pack` | `markitai-<ver>.tgz` (`markitai.node`) |
 | **Go (macOS/Linux)** | Go 1.23 + cgo + C linker | `cargo build --release --locked -p markitai-ffi` | `target/release/libmarkitai_ffi.{dylib,so}` |
 
-Six-platform PyPI wheels ship for macOS 11+ (arm64/x86_64), Linux glibc 2.28+ (x86_64/arm64), and Windows (x64/arm64), bundling `markitai`, `mkai`, `markitai-mcp`, and the `markitai` Python package (extras like `markitai[ocr]` are accepted no-ops). Windows Go/cgo packages are not delivered.
+Six-platform PyPI wheels ship for macOS 11+ (arm64/x86_64), Linux glibc 2.28+ (x86_64/arm64), and Windows (x64/arm64), bundling `markitai`, `markitai-mcp`, and the `markitai` Python package (extras like `markitai[ocr]` are accepted no-ops). Windows Go/cgo packages are not delivered.
 
 ## Shared contract and adapter differences
 

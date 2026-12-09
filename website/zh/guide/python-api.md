@@ -12,7 +12,7 @@ Python API 尚未定型：签名和字段在小版本里仍可能变化。请固
 uv add markitai   # 或：pip install markitai
 ```
 
-这个包同时会安装 `markitai`、`mkai` 和 `markitai-mcp` 三个命令。
+这个包同时会安装 `markitai` 和 `markitai-mcp` 两个命令。
 
 ## 基础转换
 

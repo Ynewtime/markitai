@@ -49,7 +49,7 @@ Domains markitai [learned](#spa-learning) need JavaScript skip the static try:
 The built-in `fallback_patterns` list that `markitai config list` shows has no effect; X posts read faster from the static page.
 
 ::: details X/Twitter posts
-`auto` reads a post from X's own static page with a post reader, usually in one or two seconds. Mirror addresses (fxtwitter.com, vxtwitter.com, fixupx.com, ...) are read as the `x.com` post, and `t.co` links are resolved with one request each. No X address is sent to another service.
+`auto` reads a post from X's own static page with a post reader, usually in one or two seconds. Mirror addresses (fxtwitter.com, vxtwitter.com, fixupx.com, ...) are read as the `x.com` post, and `t.co` links are resolved with one request each. No X address is sent to another service by default; age-restricted or login-walled posts return a login refusal pointing to `x.com` cookies (`fetch.playwright.cookies`) or `-s defuddle` / `fetch.remote_consent`.
 :::
 
 ### Remote Readers and Local-only URLs

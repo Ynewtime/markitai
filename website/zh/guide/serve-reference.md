@@ -47,7 +47,7 @@
 
 ## LLM 设置规则 {#llm-settings-rules}
 
-**服务商选择器与环境变量 key。** 支持按名称/前缀搜索或按分类筛选（云平台、推理服务、网关、本地、订阅、模型厂商）。服务器上已设置的 key 变量（`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`GROQ_API_KEY`、`MOONSHOT_API_KEY` 等）显示为现成连接（“使用 `OPENAI_API_KEY`”），添加时只保存 `env:<VAR>` 且仅发往该服务商自身端点。
+**服务商选择器与环境变量 key。** 未配置模型时，模型页面保持空白（不会在后台自动探测本机的 `codex`/`claude`/`copilot` 会话）；只有在点击**添加模型**并选定某个服务商后，才会按需探测该服务商。支持按名称/前缀搜索或按分类筛选（云平台、推理服务、网关、本地、订阅、模型厂商）。服务器上已设置的 key 变量（`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`GROQ_API_KEY`、`MOONSHOT_API_KEY` 等）显示为现成连接（“使用 `OPENAI_API_KEY`”），添加时只保存 `env:<VAR>` 且仅发往该服务商自身端点。
 
 **测试结果（`reason`）：**
 

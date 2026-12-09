@@ -1,6 +1,6 @@
 # Quick start
 
-Markitai 2.0 converts documents, web pages and images to Markdown using one Rust core (`markitai`, alias `mkai`, `markitai-mcp`, local REST workbench, and in-process Python/Node.js/Go bindings).
+Markitai 2.0 converts documents, web pages and images to Markdown using one Rust core (`markitai`, `markitai-mcp`, local REST workbench, and in-process Python/Node.js/Go bindings).
 
 ## 1. Install
 
@@ -18,8 +18,8 @@ powershell -ExecutionPolicy ByPass -c "irm https://markitai.dev/setup.ps1 | iex"
 
 The script downloads the platform archive and `SHA256SUMS` from [GitHub Releases](https://github.com/Ynewtime/markitai/releases), verifies SHA-256, and installs for the current user without admin rights:
 
-- **macOS / Linux:** `markitai`, `mkai`, `markitai-mcp` in `~/.local/bin`; notices and offline guides in `~/.local/share/markitai/current`.
-- **Windows:** `markitai.exe`, `mkai.exe`, `markitai-mcp.exe` plus notices/guides in `%LOCALAPPDATA%\Programs\markitai` (added to user `Path`; reopen your terminal).
+- **macOS / Linux:** `markitai` and `markitai-mcp` in `~/.local/bin`; notices and offline guides in `~/.local/share/markitai/current`.
+- **Windows:** `markitai.exe` and `markitai-mcp.exe` plus notices/guides in `%LOCALAPPDATA%\Programs\markitai` (added to user `Path`; reopen your terminal).
 
 | Variable / Command | Effect |
 |---|---|
@@ -34,25 +34,27 @@ Python users can instead run `pip install markitai` or `uv tool install markitai
 
 ### Release archives
 
+CLI release archives use the `markitai-cli-v<version>-...` prefix (installed commands remain `markitai` and `markitai-mcp`):
+
 | Platform | Archive |
 |---|---|
-| macOS Apple silicon / Intel | `markitai-v<version>-{aarch64,x86_64}-apple-darwin.tar.gz` |
-| Linux x86-64 / ARM64 (glibc 2.28+) | `markitai-v<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
-| Windows x64 / ARM64 | `markitai-v<version>-{x86_64,aarch64}-pc-windows-msvc.zip` |
+| macOS Apple silicon / Intel | `markitai-cli-v<version>-{aarch64,x86_64}-apple-darwin.tar.gz` |
+| Linux x86-64 / ARM64 (glibc 2.28+) | `markitai-cli-v<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
+| Windows x64 / ARM64 | `markitai-cli-v<version>-{x86_64,aarch64}-pc-windows-msvc.zip` |
 
-Verify with `sha256sum -c SHA256SUMS --ignore-missing` (macOS: `grep <archive> SHA256SUMS | shasum -a 256 -c`) and optionally `gh attestation verify <archive> --repo Ynewtime/markitai`. Keep extracted files together so aliases, notices, and offline guides stay intact:
+Verify with `sha256sum -c SHA256SUMS --ignore-missing` (macOS: `grep <archive> SHA256SUMS | shasum -a 256 -c`) and optionally `gh attestation verify <archive> --repo Ynewtime/markitai`. Keep extracted files together so `markitai-mcp`, notices, and offline guides stay intact:
 
 ```sh
 # macOS / Linux manual extract
 mkdir -p "$HOME/.local/share/markitai/current"
-tar -xzf markitai-v<version>-aarch64-apple-darwin.tar.gz -C "$HOME/.local/share/markitai/current"
+tar -xzf markitai-cli-v<version>-aarch64-apple-darwin.tar.gz -C "$HOME/.local/share/markitai/current"
 export PATH="$HOME/.local/share/markitai/current:$PATH"
 ```
 
 ```powershell
 # Windows manual extract
 $Install = Join-Path $env:LOCALAPPDATA "Programs\markitai"
-Expand-Archive -LiteralPath .\markitai-v<version>-x86_64-pc-windows-msvc.zip -DestinationPath $Install
+Expand-Archive -LiteralPath .\markitai-cli-v<version>-x86_64-pc-windows-msvc.zip -DestinationPath $Install
 $env:Path = "$Install;$env:Path"
 ```
 
@@ -69,7 +71,7 @@ uv tool install "git+https://github.com/Ynewtime/markitai@v1.2.0#subdirectory=pa
 Release binaries are not Apple-notarized. Archives fetched via `curl` (including `setup.sh`) have no quarantine mark; browser-downloaded archives do. After verifying `SHA256SUMS`, clear quarantine on the archive before extracting (or on `$Install/markitai` afterwards):
 
 ```sh
-xattr -d com.apple.quarantine markitai-v<version>-aarch64-apple-darwin.tar.gz
+xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz
 ```
 
 ### Build from source
@@ -77,7 +79,7 @@ xattr -d com.apple.quarantine markitai-v<version>-aarch64-apple-darwin.tar.gz
 Requires Rust 1.92+ and a native C/C++ toolchain (Xcode CLT on macOS, MSVC C++ Build Tools on Windows, build-essential on Linux):
 
 ```sh
-cargo build --release --locked -p markitai-cli   # target/release/{markitai,mkai}
+cargo build --release --locked -p markitai-cli   # target/release/markitai
 ```
 
 Use `markitai mcp` directly (source builds do not create the `markitai-mcp` symlink). For Intel macOS cross-builds: `rustup target add x86_64-apple-darwin` and pass `--target x86_64-apple-darwin`.

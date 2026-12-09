@@ -4,7 +4,7 @@ Markitai 2.0 is the Rust rewrite of Python Markitai 1.2.0, distributed as standa
 
 ## Commands and configuration
 
-Entry points remain `markitai`, `mkai`, and `markitai-mcp` (`markitai mcp`). Python wheel extras (`ocr`, `serve`, `mcp`, `claude-agent`, etc.) remain accepted no-op names. One config file is loaded per run; `MARKITAI_HOME` isolates Markitai state (not external subscription CLI login stores). Unsupported requests return explicit errors.
+Entry points are `markitai` and `markitai-mcp` (`markitai mcp`). Python wheel extras (`ocr`, `serve`, `mcp`, `claude-agent`, etc.) remain accepted no-op names. One config file is loaded per run; `MARKITAI_HOME` isolates Markitai state (not external subscription CLI login stores). Unsupported requests return explicit errors.
 
 ## Deliberate differences (2.0 vs 1.2)
 

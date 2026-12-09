@@ -6,7 +6,7 @@
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/settings/llm` | `revision`, `config_path`, `config_origin`, and secret-free saved/detected deployments |
+| `GET` | `/api/settings/llm` | `revision`, `config_path`, `config_origin`, and secret-free saved deployments (empty when unconfigured; no automatic background probe of local `codex`/`claude`/`copilot` session models) |
 | `GET` | `/api/settings/llm/providers` | Common, environment (`env:<provider>`), and saved provider cards |
 | `GET` | `/api/settings/llm/providers/{id}/credentials` | Masked key (`sk…7890` or `env:NAME`) and redacted `api_base` (never raw secrets) |
 | `POST` | `/api/settings/llm/deployments/batch` | Atomically add up to 50 deployments and `remove` IDs (all-or-nothing, requires `expected_revision`) |

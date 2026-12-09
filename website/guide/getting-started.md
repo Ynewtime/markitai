@@ -6,7 +6,7 @@ One command installs markitai, a single native program with no Python, Node.js o
 
 <!--@include: ../snippets/setup.md-->
 
-The script downloads the release archive for your machine, checks it against the release's `SHA256SUMS` and installs `markitai` with its short alias `mkai` and `markitai-mcp` (for [MCP clients](/guide/mcp)). No root or administrator rights are needed.
+The script downloads the release archive for your machine, checks it against the release's `SHA256SUMS` and installs `markitai` and `markitai-mcp` (for [MCP clients](/guide/mcp)). No root or administrator rights are needed.
 
 | What | Where |
 |------|-------|
@@ -37,20 +37,20 @@ curl -fsSL https://markitai.dev/setup.sh | sh -s -- --uninstall
 :::
 
 ::: details Other ways to install
-**Release archives.** Each [GitHub Release](https://github.com/Ynewtime/markitai/releases) has one archive per platform, `SHA256SUMS` and build provenance:
+**Release archives.** Each [GitHub Release](https://github.com/Ynewtime/markitai/releases) has one CLI archive per platform (`markitai-cli-v<version>-...`; installed commands remain `markitai` and `markitai-mcp`), `SHA256SUMS` and build provenance:
 
 | Platform | Archive |
 |----------|---------|
-| macOS, Apple silicon | `markitai-v<version>-aarch64-apple-darwin.tar.gz` |
-| macOS, Intel | `markitai-v<version>-x86_64-apple-darwin.tar.gz` |
-| Linux x86-64 | `markitai-v<version>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 | `markitai-v<version>-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x64 | `markitai-v<version>-x86_64-pc-windows-msvc.zip` |
-| Windows ARM64 | `markitai-v<version>-aarch64-pc-windows-msvc.zip` |
+| macOS, Apple silicon | `markitai-cli-v<version>-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `markitai-cli-v<version>-x86_64-apple-darwin.tar.gz` |
+| Linux x86-64 | `markitai-cli-v<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `markitai-cli-v<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x64 | `markitai-cli-v<version>-x86_64-pc-windows-msvc.zip` |
+| Windows ARM64 | `markitai-cli-v<version>-aarch64-pc-windows-msvc.zip` |
 
 Unpack it into a new folder, keep its files together and put the folder on your `PATH`. Check a download with `sha256sum -c SHA256SUMS --ignore-missing` (macOS: `grep <archive> SHA256SUMS | shasum -a 256 -c`), its origin with `gh attestation verify <archive> --repo Ynewtime/markitai`.
 
-**pip or uv.** The `markitai` package on PyPI carries the same program and installs the same three commands (Python 3.10 or later; the [Python API](/guide/python-api) comes with it). PyPI has wheels for the same six platforms only, and no 1.x any more: anywhere else pip has nothing to install and leaves an installed 1.x as it is ([1.x from its tag](/guide/upgrading#going-back-to-1x)).
+**pip or uv.** The `markitai` package on PyPI carries the same program and installs the same two commands (Python 3.10 or later; the [Python API](/guide/python-api) comes with it). PyPI has wheels for the same six platforms only, and no 1.x any more: anywhere else pip has nothing to install and leaves an installed 1.x as it is ([1.x from its tag](/guide/upgrading#going-back-to-1x)).
 
 ```bash
 uv tool install markitai     # or: pipx install markitai, pip install markitai
@@ -60,7 +60,7 @@ uv tool install markitai     # or: pipx install markitai, pip install markitai
 
 ```bash
 git clone https://github.com/Ynewtime/markitai && cd markitai
-cargo build --release --locked -p markitai-cli   # target/release/markitai and mkai
+cargo build --release --locked -p markitai-cli   # target/release/markitai
 ```
 
 The release's source archive, `markitai-<version>.tar.gz`, builds the Python package with Rust installed on a platform without a wheel: `pip install markitai-<version>.tar.gz`.
@@ -71,7 +71,7 @@ The release's source archive, `markitai-<version>.tar.gz`, builds the Python pac
 Convert a real page, this very guide:
 
 ```bash
-mkai https://markitai.dev/guide/getting-started --pure
+markitai https://markitai.dev/guide/getting-started --pure
 ```
 
 `--pure` prints plain Markdown, without the generated frontmatter. To write files, give an output directory:
@@ -157,7 +157,7 @@ Every reader is built in, legacy `.doc`, `.ppt` and `.xls` included. Three thing
 | Windows | x64 or ARM64, both native builds |
 
 ::: details macOS: "Apple cannot verify" a download
-The builds are not code-signed or notarized. The setup script and `curl` downloads are not affected; a file your browser downloaded is. Once you trust it, clear its quarantine mark: `xattr -d com.apple.quarantine markitai-v<version>-aarch64-apple-darwin.tar.gz`.
+The builds are not code-signed or notarized. The setup script and `curl` downloads are not affected; a file your browser downloaded is. Once you trust it, clear its quarantine mark: `xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz`.
 :::
 
 ## Next Steps

@@ -4,7 +4,7 @@
 markitai <input> [options]
 ```
 
-输入可以是文件、目录、`.urls` 列表、URL 或 `.numbers` 包。`mkai` 是 `markitai` 的短别名；`markitai --help` 和 `markitai <command> --help` 列出下面的全部内容。
+输入可以是文件、目录、`.urls` 列表、URL 或 `.numbers` 包。`markitai --help` 和 `markitai <command> --help` 列出下面的全部内容。
 
 ## 转换选项
 

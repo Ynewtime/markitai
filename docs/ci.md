@@ -1,11 +1,11 @@
 # Native CI and releases
 
-Workflows under `.github/workflows/` validate source builds, cross-platform archives, wheels, Markitai Web, and `markitai.dev`.
+Workflows under `.github/workflows/` validate source builds, cross-platform CLI archives (`markitai-cli-v<ver>-...`), wheels, the Markitai desktop app, and `markitai.dev`.
 
 ## Checks
 
 - `check.yml` runs `scripts/check.py` across the six release platforms (`aarch64`/`x86_64` macOS, `x86_64`/`aarch64` Linux, `x64`/`arm64` Windows). Slow targets split build and execution via `--target T --build-tests FILE` / `--lint` / `--run-tests FILE [--partition]`.
-- `native.yml` runs clean-checkout package acceptance (`scripts/ci_packages.py`), verifying archive/wheel inventory, PE32+ COFF machine headers (`0x8664`/`0xaa64`), installed aliases, Markdown round-trips, MCP tools, and license attribution (`licenses/{hayro,paddleocr,libwebp,rav1d,pricing,tailwind}`, `vendor/web/`, and the 7-file doc whitelist in `scripts/cli_documentation.py`).
+- `native.yml` runs clean-checkout package acceptance (`scripts/ci_packages.py`), verifying archive/wheel inventory, PE32+ COFF machine headers (`0x8664`/`0xaa64`), installed entry points, Markdown round-trips, MCP tools, and license attribution (`licenses/{hayro,paddleocr,libwebp,rav1d,pricing,tailwind}`, `vendor/web/`, and the 7-file doc whitelist in `scripts/cli_documentation.py`).
 - Static Go packages (`darwin_arm64`, `linux_amd64` glibc) use `scripts/package_go_static.py` separately ([bindings](bindings.md#static-go-package)).
 
 ## Website
@@ -25,7 +25,7 @@ Workflows under `.github/workflows/` validate source builds, cross-platform arch
 | `wheel` | Builds & smoke-tests 6 `cp310-abi3` wheels with full license set |
 | `smoke-intel` | Runs cross-compiled `x86_64-apple-darwin` archive + wheel checks on Intel Mac |
 | `sdist` | Builds sdist (including vendored `[patch.crates-io]` crates & notices) and verifies pip build from it |
-| `desktop` | Dry-run only: calls `desktop-web.yml` (`archive: artifact`) for 7-day Markitai Web artifacts |
+| `desktop` | Dry-run only: calls `desktop-web.yml` (`archive: artifact`) for 7-day Markitai desktop app artifacts |
 | `github-release` | Compares archive/wheel licenses, generates `SHA256SUMS`, attestations, `RELEASE-NOTES[.zh].md`, and publishes Release |
 | `pypi` / `mcp-registry` / `website` | Publishes 6 wheels (no sdist) via PyPI OIDC + PEP 740, publishes `server.json` to MCP Registry, and triggers `deploy-website.yml` |
 

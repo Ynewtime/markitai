@@ -1,6 +1,6 @@
 # Markitai
 
-Markitai 2.0 converts documents, web pages, and images to Markdown from one native Rust core: the `markitai` CLI (alias `mkai`), a local REST/browser workbench (`markitai serve`), a stdio MCP server (`markitai mcp`), and in-process Python, Node.js, and Go bindings. The CLI needs no Python, Node.js, or Go runtime. See [CHANGELOG.md](CHANGELOG.md) and [compatibility contracts](docs/compatibility.md).
+Markitai 2.0 converts documents, web pages, and images to Markdown from one native Rust core: the `markitai` CLI, a local REST/browser workbench (`markitai serve`), a stdio MCP server (`markitai mcp`), and in-process Python, Node.js, and Go bindings. The CLI needs no Python, Node.js, or Go runtime. See [CHANGELOG.md](CHANGELOG.md) and [compatibility contracts](docs/compatibility.md).
 
 ## Install
 
@@ -14,7 +14,7 @@ curl -fsSL https://markitai.dev/setup.sh | sh
 powershell -ExecutionPolicy ByPass -c "irm https://markitai.dev/setup.ps1 | iex"
 ```
 
-Setup scripts download and SHA-256 verify the platform archive from [GitHub Releases](https://github.com/Ynewtime/markitai/releases) for macOS 11+ (Apple silicon, Intel), Linux glibc 2.28+ (x86-64, ARM64), and Windows (x64, ARM64), installing `markitai`, `mkai`, and `markitai-mcp` without admin rights. Python users can also install six-platform wheels via `pip install markitai` or `uv tool install markitai` (Python 3.10+).
+Setup scripts download and SHA-256 verify the platform CLI archive (`markitai-cli-v<version>-...`) from [GitHub Releases](https://github.com/Ynewtime/markitai/releases) for macOS 11+ (Apple silicon, Intel), Linux glibc 2.28+ (x86-64, ARM64), and Windows (x64, ARM64), installing `markitai` and `markitai-mcp` without admin rights. Python users can also install six-platform wheels via `pip install markitai` or `uv tool install markitai` (Python 3.10+).
 
 See [installation steps](docs/quickstart.md#1-install) (manual archives, uninstall, 1.x rollback), [platform support](docs/quickstart.md#platform-support), [unsigned macOS builds](docs/quickstart.md#unsigned-builds-on-macos), and [language bindings](docs/bindings.md#installation).
 

@@ -49,7 +49,7 @@ markitai [学到](#spa-learning)需要 JavaScript 的域名跳过 static 尝试�
 `markitai config list` 显示的内置 `fallback_patterns` 列表不起作用；X 帖子从静态页面读取更快。
 
 ::: details X/Twitter 帖子
-`auto` 用帖子读取器从 X 自己的静态页面读取帖子，通常只要一两秒。镜像地址（fxtwitter.com、vxtwitter.com、fixupx.com 等）按对应的 `x.com` 帖子读取，`t.co` 链接每个用一次请求解析。X 的地址不会发给任何其他服务。
+`auto` 用帖子读取器从 X 自己的静态页面读取帖子，通常只要一两秒。镜像地址（fxtwitter.com、vxtwitter.com、fixupx.com 等）按对应的 `x.com` 帖子读取，`t.co` 链接每个用一次请求解析。默认不把 X 地址发给任何其他服务；受年龄限制或需要登录的帖子会返回登录拒绝提示，引导配置 `x.com` cookie（`fetch.playwright.cookies`）或使用 `-s defuddle` / `fetch.remote_consent`。
 :::
 
 ### 远程阅读服务与仅限本地的 URL {#remote-readers-and-local-only-urls}

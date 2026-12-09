@@ -1,6 +1,6 @@
-# Markitai Web
+# Markitai desktop app
 
-Markitai Web (`dev.markitai.web`) is the native desktop app wrapping the [browser workbench](web-ui.md) and a bundled `markitai serve --supervised` server ([serve](serve.md#running-under-another-app)). Built in Go (`>= 1.27.3`, `mygo`) from a source checkout (not yet published on Releases; release dry runs build 7-day CI artifacts for all three platforms).
+Markitai (`dev.markitai.app`) is the native desktop app wrapping the [browser workbench](web-ui.md) and a bundled `markitai serve --supervised` server ([serve](serve.md#running-under-another-app)). Built in Go (`>= 1.27.3`, `mygo`) from a source checkout (not yet published on Releases; release dry runs build 7-day CI artifacts for all three platforms).
 
 ## Shared CLI state and desktop behavior
 
@@ -15,9 +15,9 @@ Build on the target platform using a matching-version CLI archive (from GitHub R
 
 ```sh
 # macOS (Apple silicon, macOS 13+)
-python3 scripts/desktop_web_build.py stage --archive markitai-v<version>-aarch64-apple-darwin.tar.gz --sums SHA256SUMS
+python3 scripts/desktop_web_build.py stage --archive markitai-cli-v<version>-aarch64-apple-darwin.tar.gz --sums SHA256SUMS
 python3 scripts/desktop_web_build.py build --platform darwin/arm64
-open "desktop/web/build/darwin-arm64/Markitai Web.app"   # also writes .dmg
+open "desktop/web/build/darwin-arm64/Markitai.app"   # also writes markitai-<version>-arm64.dmg
 ```
 
 ## Unsigned builds
@@ -25,8 +25,8 @@ open "desktop/web/build/darwin-arm64/Markitai Web.app"   # also writes .dmg
 Apps/installers are unsigned. On macOS, clear browser quarantine after verifying checksums:
 
 ```sh
-xattr -d com.apple.quarantine markitai-web-<version>-arm64.dmg
-xattr -dr com.apple.quarantine "/Applications/Markitai Web.app"
+xattr -d com.apple.quarantine markitai-<version>-arm64.dmg
+xattr -dr com.apple.quarantine "/Applications/Markitai.app"
 ```
 
 On Windows, choose **More info → Run anyway** on SmartScreen after verification.
@@ -36,31 +36,31 @@ On Windows, choose **More info → Run anyway** on SmartScreen after verificatio
 Requires x86-64, glibc `>= 2.28`, GTK 3, and WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` / `webkit2gtk-4.1`):
 
 ```sh
-python3 scripts/desktop_web_build.py stage --archive markitai-v<version>-x86_64-unknown-linux-gnu.tar.gz --sums SHA256SUMS
+python3 scripts/desktop_web_build.py stage --archive markitai-cli-v<version>-x86_64-unknown-linux-gnu.tar.gz --sums SHA256SUMS
 python3 scripts/desktop_web_build.py build --platform linux/amd64
-sh desktop/web/build/linux-amd64/install.sh   # or sudo apt install ./desktop/web/build/linux-amd64/markitai-web_<version>_amd64.deb
+sh desktop/web/build/linux-amd64/install.sh   # or sudo apt install ./desktop/web/build/linux-amd64/markitai_<version>_amd64.deb
 ```
 
-Produces `markitai-web` + `.tar.gz`, `.deb`, `PKGBUILD`, and `install.sh` (`--uninstall` keeps settings). Menu entry ID is `dev.markitai.web.desktop`. Uses `xdg-desktop-portal` file chooser when available; injects drag-and-drop files via `markitai:drag` / `input[data-drop-input]` on WebKitGTK `>= 2.52`. On session `SIGTERM`, drains immediately without prompting (second `SIGTERM` stops at once).
+Produces `markitai-desktop` (PATH-safe launcher that never shadows the `markitai` CLI), `markitai-<version>-linux-amd64.tar.gz`, `markitai_<version>_amd64.deb`, `PKGBUILD`, and `install.sh` (`--uninstall` keeps settings). Menu entry ID is `dev.markitai.app.desktop`. Uses `xdg-desktop-portal` file chooser when available; injects drag-and-drop files via `markitai:drag` / `input[data-drop-input]` on WebKitGTK `>= 2.52`. On session `SIGTERM`, drains immediately without prompting (second `SIGTERM` stops at once).
 
 ## Windows
 
 Requires Windows 10+ x86-64 with Edge WebView2 Runtime (built-in on Windows 11). First build downloads NSIS into `%LOCALAPPDATA%\mygo` if absent:
 
 ```powershell
-python scripts/desktop_web_build.py stage --archive markitai-v<version>-x86_64-pc-windows-msvc.zip --sums SHA256SUMS
+python scripts/desktop_web_build.py stage --archive markitai-cli-v<version>-x86_64-pc-windows-msvc.zip --sums SHA256SUMS
 python scripts/desktop_web_build.py build --platform windows/amd64
-desktop\web\build\windows-amd64\markitai-web-setup-<version>-amd64.exe
+desktop\web\build\windows-amd64\markitai-setup-<version>-amd64.exe
 ```
 
-User-level installer targets `%LOCALAPPDATA%\Programs\Markitai Web` (requires empty folder for fresh install; updates in place; Settings → Apps uninstalls cleanly).
+User-level installer targets `%LOCALAPPDATA%\Programs\Markitai` with `Markitai.exe` (requires empty folder for fresh install; updates in place; Settings → Apps uninstalls cleanly).
 
 ## Logs, paths and limits
 
 | Platform | Settings & Server Log | Web Data |
 |---|---|---|
-| **macOS** | `~/Library/Logs/Markitai Web/serve.log` (+ `serve.previous.log`) | macOS WebKit app data |
-| **Linux** | `~/.config/dev.markitai.web/logs/serve.log` | `~/.local/share/dev.markitai.web`, `~/.cache/dev.markitai.web` |
-| **Windows** | `%APPDATA%\Markitai Web\logs\serve.log` | `%LOCALAPPDATA%\Markitai Web\WebView2` |
+| **macOS** | `~/Library/Logs/Markitai/serve.log` (+ `serve.previous.log`) | macOS WebKit app data |
+| **Linux** | `~/.config/dev.markitai.app/logs/serve.log` | `~/.local/share/dev.markitai.app`, `~/.cache/dev.markitai.app` |
+| **Windows** | `%APPDATA%\Markitai\logs\serve.log` | `%LOCALAPPDATA%\Markitai\WebView2` |
 
 **Limits:** macOS Apple silicon, Linux x86-64, and Windows x86-64 only. No auto-updates (install a newer app; `markitai update` leaves the app's server alone).

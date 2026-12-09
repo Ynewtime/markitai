@@ -2,7 +2,7 @@
 
 > 中文用户请查阅 [markitai.dev 中文 CLI 参考](https://markitai.dev/zh/guide/cli)。
 
-`markitai` (alias `mkai`) and `markitai-mcp` share one native Rust core (`markitai --version`). Full option text is in `markitai --help` and `markitai <subcommand> --help`; 1.2 differences are in [compatibility](compatibility.md).
+`markitai` and `markitai-mcp` share one native Rust core (`markitai --version`). Full option text is in `markitai --help` and `markitai <subcommand> --help`; 1.2 differences are in [compatibility](compatibility.md).
 
 ```sh
 markitai report.docx                          # Markdown to stdout
@@ -23,7 +23,7 @@ markitai update --check                       # exits 10 when a newer release ex
 
 ## Distribution archives and Windows entry points
 
-No Python, Node.js, or Go runtime is needed for the CLI. Unix `.tar.gz` archives contain one binary plus relative symlinks `mkai` and `markitai-mcp`; Windows `.zip` archives contain `markitai.exe`, `mkai.exe`, and `markitai-mcp.exe`. Keep binaries, license notices, and offline guides (`llms.txt`, `llms-full.txt`, selected `docs/`) together. OCR models are separate downloads ([local OCR](ocr.md)).
+No Python, Node.js, or Go runtime is needed for the CLI. CLI release archives (`markitai-cli-v<version>-...`) contain `markitai` plus the relative symlink `markitai-mcp` on Unix (`.tar.gz`), or `markitai.exe` and `markitai-mcp.exe` on Windows (`.zip`). Keep binaries, license notices, and offline guides (`llms.txt`, `llms-full.txt`, selected `docs/`) together. OCR models are separate downloads ([local OCR](ocr.md)).
 
 ## Options and removed spellings
 

@@ -6,7 +6,7 @@
 
 <!--@include: ../../snippets/setup.md-->
 
-脚本下载适合你机器的发布包，用该版本的 `SHA256SUMS` 校验，然后安装 `markitai`、它的短别名 `mkai` 和 `markitai-mcp`（供 [MCP 客户端](/zh/guide/mcp)使用）。不需要 root 或管理员权限。
+脚本下载适合你机器的发布包，用该版本的 `SHA256SUMS` 校验，然后安装 `markitai` 和 `markitai-mcp`（供 [MCP 客户端](/zh/guide/mcp)使用）。不需要 root 或管理员权限。
 
 | 内容 | 位置 |
 |------|------|
@@ -37,20 +37,20 @@ curl -fsSL https://markitai.dev/setup.sh | sh -s -- --uninstall
 :::
 
 ::: details 其他安装方式
-**发布包。** 每个 [GitHub Release](https://github.com/Ynewtime/markitai/releases) 为每个平台提供一个发布包，另有 `SHA256SUMS` 和构建来源证明（provenance）：
+**发布包。** 每个 [GitHub Release](https://github.com/Ynewtime/markitai/releases) 为每个平台提供一个 CLI 发布包（前缀为 `markitai-cli-v<version>-...`，安装后的命令仍为 `markitai` 和 `markitai-mcp`），另有 `SHA256SUMS` 和构建来源证明（provenance）：
 
 | 平台 | 发布包 |
 |------|--------|
-| macOS，Apple 芯片 | `markitai-v<version>-aarch64-apple-darwin.tar.gz` |
-| macOS，Intel | `markitai-v<version>-x86_64-apple-darwin.tar.gz` |
-| Linux x86-64 | `markitai-v<version>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 | `markitai-v<version>-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x64 | `markitai-v<version>-x86_64-pc-windows-msvc.zip` |
-| Windows ARM64 | `markitai-v<version>-aarch64-pc-windows-msvc.zip` |
+| macOS，Apple 芯片 | `markitai-cli-v<version>-aarch64-apple-darwin.tar.gz` |
+| macOS，Intel | `markitai-cli-v<version>-x86_64-apple-darwin.tar.gz` |
+| Linux x86-64 | `markitai-cli-v<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `markitai-cli-v<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x64 | `markitai-cli-v<version>-x86_64-pc-windows-msvc.zip` |
+| Windows ARM64 | `markitai-cli-v<version>-aarch64-pc-windows-msvc.zip` |
 
 解压到一个新文件夹，文件放在一起，再把该文件夹加进 `PATH`。用 `sha256sum -c SHA256SUMS --ignore-missing` 校验下载（macOS：`grep <archive> SHA256SUMS | shasum -a 256 -c`），用 `gh attestation verify <archive> --repo Ynewtime/markitai` 核实来源。
 
-**pip 或 uv。** PyPI 上的 `markitai` 包带的是同一个程序，安装同样的三个命令（需要 Python 3.10 或更高版本；附带 [Python API](/zh/guide/python-api)）。PyPI 只有这六个平台的 wheel，也不再有 1.x：在其他平台上 pip 无包可装，已安装的 1.x 保持不动（[从 tag 安装 1.x](/zh/guide/upgrading#going-back-to-1x)）。
+**pip 或 uv。** PyPI 上的 `markitai` 包带的是同一个程序，安装同样的两个命令（需要 Python 3.10 或更高版本；附带 [Python API](/zh/guide/python-api)）。PyPI 只有这六个平台的 wheel，也不再有 1.x：在其他平台上 pip 无包可装，已安装的 1.x 保持不动（[从 tag 安装 1.x](/zh/guide/upgrading#going-back-to-1x)）。
 
 ```bash
 uv tool install markitai     # 或：pipx install markitai、pip install markitai
@@ -60,7 +60,7 @@ uv tool install markitai     # 或：pipx install markitai、pip install markita
 
 ```bash
 git clone https://github.com/Ynewtime/markitai && cd markitai
-cargo build --release --locked -p markitai-cli   # target/release/markitai 和 mkai
+cargo build --release --locked -p markitai-cli   # target/release/markitai
 ```
 
 在没有 wheel 的平台上，可以用该版本的源码包 `markitai-<version>.tar.gz` 在装有 Rust 的机器上构建 Python 包：`pip install markitai-<version>.tar.gz`。
@@ -71,7 +71,7 @@ cargo build --release --locked -p markitai-cli   # target/release/markitai 和 m
 转一个真实网页，就是你正在读的这篇：
 
 ```bash
-mkai https://markitai.dev/zh/guide/getting-started --pure
+markitai https://markitai.dev/zh/guide/getting-started --pure
 ```
 
 `--pure` 打印纯 Markdown，不带生成的 frontmatter。想写成文件，给一个输出目录：
@@ -157,7 +157,7 @@ output/
 | Windows | x64 或 ARM64，都是原生构建 |
 
 ::: details macOS：下载的文件提示「Apple 无法验证」
-构建没有代码签名，也没有经过公证。安装脚本和 `curl` 下载不受影响；浏览器下载的文件会受影响。确认可信后，清除它的隔离标记：`xattr -d com.apple.quarantine markitai-v<version>-aarch64-apple-darwin.tar.gz`。
+构建没有代码签名，也没有经过公证。安装脚本和 `curl` 下载不受影响；浏览器下载的文件会受影响。确认可信后，清除它的隔离标记：`xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz`。
 :::
 
 ## 下一步
