@@ -84,7 +84,7 @@ impl Releases {
     /// lists another digest for it.
     fn publish(&self, version: &str, program: &str, corrupt: bool) {
         let target = target();
-        let name = format!("markitai-v{version}-{target}.tar.gz");
+        let name = format!("markitai-cli-v{version}-{target}.tar.gz");
         let archive = tar_gz(&[
             ("markitai", program.as_bytes(), 0o755),
             ("LICENSE", b"MIT\n", 0o644),
@@ -119,8 +119,8 @@ impl Releases {
     #[cfg(unix)]
     fn publish_dual_xz(&self, version: &str, program: &str) -> bool {
         let target = target();
-        let gz_name = format!("markitai-v{version}-{target}.tar.gz");
-        let xz_name = format!("markitai-v{version}-{target}.tar.xz");
+        let gz_name = format!("markitai-cli-v{version}-{target}.tar.gz");
+        let xz_name = format!("markitai-cli-v{version}-{target}.tar.xz");
         let readme = format!("# {version}\n");
         let files = [
             ("markitai", program.as_bytes(), 0o755),
@@ -149,14 +149,14 @@ impl Releases {
     }
 
     /// A Windows release laid out as the real zip (release_build.py: the
-    /// three EXEs, LICENSE, NOTICE): this binary as `markitai.exe`, posed as
+    /// two EXEs, LICENSE, NOTICE): this binary as `markitai.exe`, posed as
     /// `version` by its pose file, which also says whether it fails to start.
-    /// `mkai.exe` and `markitai-mcp.exe` are stand-ins: the update only
-    /// requires them, and three debug copies would pass the archive limit.
+    /// `markitai-mcp.exe` is a stand-in: the update only requires it, and
+    /// two debug copies would pass the archive limit.
     #[cfg(windows)]
     fn publish_exe(&self, version: &str, fail: bool) {
         use std::io::Write as _;
-        let name = format!("markitai-v{version}-{}.zip", target());
+        let name = format!("markitai-cli-v{version}-{}.zip", target());
         let pose = format!("{version}\n{}", if fail { "fail-start\n" } else { "" });
         let program = std::fs::read(env!("CARGO_BIN_EXE_markitai")).unwrap();
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -166,7 +166,6 @@ impl Releases {
             .large_file(program.len() > u32::MAX as usize / 2);
         for (entry, bytes) in [
             ("markitai.exe", program.as_slice()),
-            ("mkai.exe", b"mkai stand-in".as_slice()),
             ("markitai-mcp.exe", b"markitai-mcp stand-in".as_slice()),
             (POSE, pose.as_bytes()),
             ("LICENSE", b"MIT\n".as_slice()),
@@ -282,12 +281,12 @@ fn tar_gz(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
         header.set_mode(*mode);
         builder.append_data(&mut header, name, *bytes).unwrap();
     }
-    for link in ["mkai", "markitai-mcp"] {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Symlink);
-        header.set_size(0);
-        builder.append_link(&mut header, link, "markitai").unwrap();
-    }
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_size(0);
+    builder
+        .append_link(&mut header, "markitai-mcp", "markitai")
+        .unwrap();
     builder.into_inner().unwrap().finish().unwrap()
 }
 
@@ -300,12 +299,12 @@ fn tar_xz(files: &[(&str, &[u8], u32)]) -> Option<Vec<u8>> {
         header.set_mode(*mode);
         builder.append_data(&mut header, name, *bytes).unwrap();
     }
-    for link in ["mkai", "markitai-mcp"] {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Symlink);
-        header.set_size(0);
-        builder.append_link(&mut header, link, "markitai").unwrap();
-    }
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_size(0);
+    builder
+        .append_link(&mut header, "markitai-mcp", "markitai")
+        .unwrap();
     let raw = builder.into_inner().unwrap();
     if let Ok(mut child) = Command::new("xz")
         .args(["-c", "-1"])
@@ -363,7 +362,7 @@ impl Home {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&current).unwrap();
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_markitai"), bin.join("markitai")).unwrap();
-        std::os::unix::fs::symlink("markitai", bin.join("mkai")).unwrap();
+        std::os::unix::fs::symlink("markitai", bin.join("markitai-mcp")).unwrap();
         std::fs::write(current.join("LICENSE"), "old\n").unwrap();
         std::fs::write(
             current.join("receipt"),
@@ -389,13 +388,13 @@ impl Home {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::copy(env!("CARGO_BIN_EXE_markitai"), dir.join("markitai.exe")).unwrap();
         std::fs::write(dir.join(POSE), format!("{version}\n")).unwrap();
-        for name in ["mkai.exe", "markitai-mcp.exe", "LICENSE", "NOTICE"] {
+        for name in ["markitai-mcp.exe", "LICENSE", "NOTICE"] {
             std::fs::write(dir.join(name), "old\n").unwrap();
         }
         std::fs::write(
             dir.join("receipt"),
             format!(
-                "version={version}\ntarget={}\nfile=LICENSE\nfile=NOTICE\nfile={POSE}\nfile=markitai-mcp.exe\nfile=markitai.exe\nfile=mkai.exe\n",
+                "version={version}\ntarget={}\nfile=LICENSE\nfile=NOTICE\nfile={POSE}\nfile=markitai-mcp.exe\nfile=markitai.exe\n",
                 target()
             ),
         )
@@ -915,13 +914,13 @@ mod unix {
                 "{line}: {receipt}"
             );
         }
-        // The links stay, and nothing is left beside the program.
+        // The link stays, and nothing is left beside the program.
         let mut names: Vec<String> = std::fs::read_dir(home.path("home/.local/bin"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, ["markitai", "markitai-mcp", "mkai"]);
+        assert_eq!(names, ["markitai", "markitai-mcp"]);
     }
 
     #[test]

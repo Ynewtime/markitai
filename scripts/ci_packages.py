@@ -147,7 +147,7 @@ def windows_cli_build(root, target, environment):
 
 
 def windows_shim_command(root, target, output_path):
-    """Compile the zero-CRT Win32 launcher shim (`mkai.exe` / `markitai-mcp.exe`)."""
+    """Compile the zero-CRT Win32 launcher shim (`markitai-mcp.exe`)."""
     if target not in WINDOWS_TARGETS:
         raise ValueError("Windows launcher shim requires a supported Windows MSVC target")
     source = Path(root) / "scripts" / "win_shim" / "markitai_shim.rs"
@@ -206,7 +206,7 @@ BUNDLE_BUILD_MINUTES = 30
 BUNDLE_TEST_MINUTES = 10
 BUNDLE = "native-bundle.tar.gz"
 VISION_READER = "markitai-vision-reader"
-BUNDLE_PROGRAMS = ("markitai", "mkai", "libmarkitai_ffi.dylib", "libmarkitai_node.dylib", VISION_READER)
+BUNDLE_PROGRAMS = ("markitai", "libmarkitai_ffi.dylib", "libmarkitai_node.dylib", VISION_READER)
 MACOS_MINIMUM = "11.0"
 
 
@@ -334,11 +334,11 @@ def identity(path):
     return {"bytes": path.stat().st_size, "sha256": digest.hexdigest()}
 
 
-def write_cli_zip(binary, alternate, archive, licenses, windows, documentation=None, mcp=None):
+def write_cli_zip(binary, archive, licenses, windows, documentation=None, mcp=None):
     """The MCP entry is a directly executable name on every supported host."""
     payloads = _cli_payloads(licenses, documentation)
     mcp_source = binary if mcp is None else mcp
-    inputs = [binary, alternate, mcp_source] if windows else [binary, alternate]
+    inputs = [binary, mcp_source] if windows else [binary]
     for path in inputs:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise RuntimeError("CLI ZIP inputs must be regular non-symlink files")
@@ -346,7 +346,6 @@ def write_cli_zip(binary, alternate, archive, licenses, windows, documentation=N
     extension = ".exe" if windows else ""
     with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as bundle:
         bundle.write(binary, "markitai" + extension)
-        bundle.write(alternate, "mkai" + extension)
         for name, content in payloads.items():
             bundle.writestr(name, content)
         if windows:
@@ -362,12 +361,12 @@ def write_cli_zip(binary, alternate, archive, licenses, windows, documentation=N
         raise RuntimeError("CLI executable bytes changed during ZIP packaging")
 
 
-def extract_cli_zip(archive_path, destination, binary, alternate, licenses, windows, documentation=None, mcp=None):
+def extract_cli_zip(archive_path, destination, binary, licenses, windows, documentation=None, mcp=None):
     """Validate every member before creating a fresh extraction directory."""
     payloads = _cli_payloads(licenses, documentation)
     mcp_source = binary if mcp is None else mcp
     extension = ".exe" if windows else ""
-    executable_names = {"markitai" + extension: binary, "mkai" + extension: alternate}
+    executable_names = {"markitai" + extension: binary}
     alias_name = "markitai-mcp" + extension
     expected = {*executable_names, alias_name, *payloads}
     with zipfile.ZipFile(archive_path) as bundle:
@@ -753,7 +752,7 @@ def _cli_license_paths(licenses):
         if (not name or not path.parts or path.is_absolute() or path.as_posix() != name
                 or any(part in {"", ".", ".."} for part in path.parts)
                 or "\\" in name or "\0" in name or ":" in name or any(part.endswith((".", " ")) for part in path.parts)
-                or path.parts[0].lower() in {"markitai", "mkai", "markitai-mcp", "markitai.exe", "mkai.exe", "markitai-mcp.exe"}):
+                or path.parts[0].lower() in {"markitai", "markitai-mcp", "markitai.exe", "markitai-mcp.exe"}):
             raise RuntimeError("Unsafe CLI attribution path")
 
 
@@ -838,7 +837,7 @@ def write_single_binary_tar(binary, destination, licenses, documentation=None):
         member.mode = 0o755
         with binary.open("rb") as stream:
             archive.addfile(member, stream)
-        for name in ["mkai", "markitai-mcp"]:
+        for name in ["markitai-mcp"]:
             alias = tarfile.TarInfo(name)
             alias.type = tarfile.SYMTYPE
             alias.linkname = "markitai"
@@ -856,7 +855,7 @@ def extract_single_binary_tar(archive_path, destination, binary, licenses, docum
     payloads = _cli_payloads(licenses, documentation)
     with _open_tar(archive_path, "r") as archive:
         members = archive.getmembers()
-        expected = {"markitai", "mkai", "markitai-mcp", *payloads}
+        expected = {"markitai", "markitai-mcp", *payloads}
         if len(members) != len(expected) or {m.name for m in members} != expected:
             raise RuntimeError("Single-binary CLI archive has an unexpected member inventory")
         by_name = {member.name: member for member in members}
@@ -864,7 +863,7 @@ def extract_single_binary_tar(archive_path, destination, binary, licenses, docum
         if (not executable.isfile() or executable.size != binary.stat().st_size
                 or executable.mode != 0o755):
             raise RuntimeError("Single-binary CLI archive has an invalid executable")
-        for name in ["mkai", "markitai-mcp"]:
+        for name in ["markitai-mcp"]:
             alias = by_name[name]
             if not alias.issym() or alias.linkname != "markitai":
                 raise RuntimeError("CLI aliases must be relative symlinks to markitai")
@@ -887,13 +886,13 @@ def extract_single_binary_tar(archive_path, destination, binary, licenses, docum
                 stream.write(content)
             if target.read_bytes() != content:
                 raise RuntimeError("Extracted CLI payload differs from source")
-        for name in ["mkai", "markitai-mcp"]:
+        for name in ["markitai-mcp"]:
             (destination / name).symlink_to("markitai")
             if os.readlink(destination / name) != "markitai" or identity(destination / name) != identity(binary):
                 raise RuntimeError("Extracted CLI alias does not address the frozen executable")
     return {"archive": identity(archive_path), "executable": identity(destination / "markitai"),
             "aliases": [{"path": name, "target": "markitai", "kind": "symlink"}
-                        for name in ["mkai", "markitai-mcp"]],
+                        for name in ["markitai-mcp"]],
             "attribution": {name: identity(destination / name) for name in licenses},
             "documentation": {name: identity(destination / name) for name in (documentation or {})}}
 
@@ -1066,33 +1065,27 @@ def main():
         extension = ".exe" if sys.platform == "win32" else ""
         binary = cli_release / ("markitai" + extension)
         record["cli_executable"] = {**identity(binary), **verify_target_executable(binary, host)}
-        # Windows ZIP aliases use a tiny (~4 KiB) zero-CRT Win32 launcher shim
-        # forwarding verbatim argv[0] to sibling markitai.exe instead of triplicating the binary.
+        # Windows ZIP MCP launcher uses a tiny (~4 KiB) zero-CRT Win32 launcher shim
+        # forwarding verbatim argv[0] to sibling markitai.exe instead of duplicating the binary.
         if host in WINDOWS_TARGETS:
-            shim = build_windows_shim(root, host, cli_release, cli_environment)
-            alternate = shim
-            mcp_binary = shim
+            mcp_binary = build_windows_shim(root, host, cli_release, cli_environment)
+            verify_target_executable(mcp_binary, host)
         else:
-            alternate = cli_release / "mkai"
             mcp_binary = None
-        verify_target_executable(alternate, host)
         version = run("version", [binary, "--version"]).strip().split()[-1]
 
         cli_licenses = cli_attribution(root, licenses)
         cli_docs = cli_documentation(root)
-        archive = output / f"markitai-{version}-{host}.zip"
-        write_cli_zip(binary, alternate, archive, cli_licenses, os.name == "nt", cli_docs, mcp=mcp_binary)
+        archive = output / f"markitai-cli-v{version}-{host}.zip"
+        write_cli_zip(binary, archive, cli_licenses, os.name == "nt", cli_docs, mcp=mcp_binary)
         artifact(archive)
         extracted = work / "CLI 安装 with spaces"
-        record["cli_zip"] = extract_cli_zip(archive, extracted, binary, alternate, cli_licenses, os.name == "nt", cli_docs, mcp=mcp_binary)
+        record["cli_zip"] = extract_cli_zip(archive, extracted, binary, cli_licenses, os.name == "nt", cli_docs, mcp=mcp_binary)
         if os.name == "nt":
             record["windows_cli_runtime"] = {
                 name: verify_windows_cli_runtime(extracted / name, host)
-                for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe"]
+                for name in ["markitai.exe", "markitai-mcp.exe"]
             }
-        alias_version = run("zip-alias-version", [extracted / ("mkai" + extension), "--version"], cwd=extracted).strip()
-        if alias_version.split()[-1:] != [version]:
-            raise RuntimeError("Archived mkai reported a different version")
         launcher = extracted / ("markitai-mcp" + extension)
         help_text = run("zip-mcp-alias-help", [launcher, "--help"], cwd=extracted)
         if "mcp" not in help_text.lower() or "Commands:" in help_text:
@@ -1106,15 +1099,11 @@ def main():
         record["cli_mcp_protocol"] = mcp_probe(launcher, extracted, environment, protocol_log)
         record["cli_mcp_protocol"]["log_identity"] = identity(protocol_log)
         if os.name != "nt":
-            single = output / f"markitai-{version}-{host}-single-binary.tar.gz"
+            single = output / f"markitai-cli-v{version}-{host}-single-binary.tar.gz"
             write_single_binary_tar(binary, single, cli_licenses, cli_docs)
             artifact(single)
             unpacked = work / "single-binary-cli"
             record["single_binary_cli"] = extract_single_binary_tar(single, unpacked, binary, cli_licenses, cli_docs)
-            alias_version = run("single-binary-alias-version", [unpacked / "mkai", "--version"], cwd=unpacked).strip()
-            if alias_version.split()[-1] != version:
-                raise RuntimeError("Archived mkai alias reported a different version")
-            record["single_binary_cli"]["alias_version"] = alias_version
             help_text = run("single-binary-mcp-alias-help", [unpacked / "markitai-mcp", "--help"], cwd=unpacked)
             if "mcp" not in help_text.lower() or "Commands:" in help_text:
                 raise RuntimeError("Single-binary MCP alias did not select the MCP subcommand")
@@ -1227,7 +1216,7 @@ def main():
             check_vision_reader(Path(package.strip()) / VISION_READER, vision_reader, environment)
         # The commands Python markitai installed run the wheel's program.
         scripts = venv / ("Scripts" if os.name == "nt" else "bin")
-        for name in ["markitai", "mkai", "markitai-mcp"]:
+        for name in ["markitai", "markitai-mcp"]:
             command = scripts / (name + (".exe" if os.name == "nt" else ""))
             reported = run(f"python-command-{name}", [command, "--version"], cwd=work).strip()
             if reported.split()[-1:] != [version]:

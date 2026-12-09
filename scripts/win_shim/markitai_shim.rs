@@ -1,9 +1,9 @@
-//! Minimal zero-CRT Win32 launcher shim for `mkai.exe` and `markitai-mcp.exe`.
+//! Minimal zero-CRT Win32 launcher shim for `markitai-mcp.exe`.
 //!
 //! Spawns the sibling `markitai.exe` in the same directory while forwarding the
 //! exact raw Win32 command line (`GetCommandLineW()`) verbatim. Because
 //! `markitai.exe` dispatches `markitai-mcp` from `argv[0]`, one ~4 KiB shim
-//! binary serves both `mkai.exe` and `markitai-mcp.exe` without `cmd.exe`,
+//! binary serves `markitai-mcp.exe` without `cmd.exe`,
 //! argument re-quoting bugs, or redistributable CRT DLL imports (only
 //! `kernel32.dll` is imported).
 //!

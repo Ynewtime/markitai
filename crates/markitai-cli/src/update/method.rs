@@ -418,7 +418,7 @@ fn setup_install(facts: &Facts, exe: &Path) -> Option<SetupInstall> {
             return None;
         }
         let installed = dir.join("markitai.exe");
-        // `mkai.exe` is a copy setup installs too: any EXE the receipt lists here.
+        // `markitai-mcp.exe` is a launcher shim setup installs too: any EXE the receipt lists here.
         let listed = exe
             .file_name()
             .and_then(|name| name.to_str())
@@ -608,7 +608,7 @@ mod tests {
         write(&dir.join("markitai.exe"), "exe");
         write(
             &dir.join("receipt"),
-            "version=2.1.0\ntarget=x86_64-pc-windows-msvc\npath_added=1\nfile=markitai.exe\nfile=mkai.exe\n",
+            "version=2.1.0\ntarget=x86_64-pc-windows-msvc\npath_added=1\nfile=markitai.exe\nfile=markitai-mcp.exe\n",
         );
         let mut windows = facts(root.path(), Some(dir.join("markitai.exe")));
         windows.windows = true;
@@ -630,7 +630,7 @@ mod tests {
         );
         write(
             &dir.join("receipt"),
-            "version=2.1.0\ntarget=x86_64-pc-windows-msvc\npath_added=1\nfile=markitai.exe\nfile=mkai.exe\n",
+            "version=2.1.0\ntarget=x86_64-pc-windows-msvc\npath_added=1\nfile=markitai.exe\nfile=markitai-mcp.exe\n",
         );
         windows.version = "2.0.1".into();
         assert!(matches!(detect(&windows), Method::Unknown { .. }));

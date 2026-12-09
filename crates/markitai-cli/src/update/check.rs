@@ -361,12 +361,16 @@ pub(crate) fn version_in_location(location: &str) -> Option<Version> {
     })
 }
 
-/// The newest `markitai-v<version>-…` archive a SHA256SUMS lists.
+/// The newest `markitai-cli-v<version>-…` (or legacy `markitai-v<version>-…`)
+/// archive a SHA256SUMS lists.
 fn newest_in_sums(sums: &str) -> Option<Version> {
     sums.lines()
         .filter_map(|line| {
             let (_, name) = line.split_once("  ")?;
-            let rest = name.trim().strip_prefix("markitai-v")?;
+            let trimmed = name.trim();
+            let rest = trimmed
+                .strip_prefix("markitai-cli-v")
+                .or_else(|| trimmed.strip_prefix("markitai-v"))?;
             let version = rest
                 .split_once("-x86_64")
                 .or(rest.split_once("-aarch64"))?
@@ -420,17 +424,19 @@ pub(crate) fn archive_line_with_xz(
     } else {
         &["tar.gz"]
     };
-    for extension in extensions {
-        let wanted = format!("markitai-v{version}-{target}.{extension}");
-        if let Some(found) = sums.lines().find_map(|line| {
-            let (digest, name) = line.trim_end_matches('\r').split_once("  ")?;
-            let digest = digest.trim();
-            (name == wanted
-                && digest.len() == 64
-                && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .then(|| (digest.to_ascii_lowercase(), wanted.clone()))
-        }) {
-            return Some(found);
+    for prefix in ["markitai-cli-v", "markitai-v"] {
+        for extension in extensions {
+            let wanted = format!("{prefix}{version}-{target}.{extension}");
+            if let Some(found) = sums.lines().find_map(|line| {
+                let (digest, name) = line.trim_end_matches('\r').split_once("  ")?;
+                let digest = digest.trim();
+                (name == wanted
+                    && digest.len() == 64
+                    && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then(|| (digest.to_ascii_lowercase(), wanted.clone()))
+            }) {
+                return Some(found);
+            }
         }
     }
     None
@@ -608,7 +614,7 @@ pub(crate) mod tests {
     #[test]
     fn a_mirror_that_serves_the_file_and_failures_are_told_apart() {
         let sums = format!(
-            "{}  markitai-v2.1.0-x86_64-unknown-linux-gnu.tar.gz\n{}  markitai-v2.10.0-aarch64-apple-darwin.tar.gz\n{}  markitai-2.10.0-cp310-abi3-win_amd64.whl\n",
+            "{}  markitai-v2.1.0-x86_64-unknown-linux-gnu.tar.gz\n{}  markitai-cli-v2.10.0-aarch64-apple-darwin.tar.gz\n{}  markitai-2.10.0-cp310-abi3-win_amd64.whl\n",
             "a".repeat(64),
             "b".repeat(64),
             "c".repeat(64)
@@ -826,7 +832,7 @@ pub(crate) mod tests {
             );
         }
         let sums = format!(
-            "{}  markitai-v2.2.0-x86_64-pc-windows-msvc.zip\n{}  markitai-v2.2.0-x86_64-unknown-linux-gnu.tar.gz\n",
+            "{}  markitai-cli-v2.2.0-x86_64-pc-windows-msvc.zip\n{}  markitai-v2.2.0-x86_64-unknown-linux-gnu.tar.gz\n",
             "A".repeat(64),
             "b".repeat(64)
         );
@@ -834,9 +840,10 @@ pub(crate) mod tests {
             archive_line(&sums, &version, "x86_64-pc-windows-msvc"),
             Some((
                 "a".repeat(64),
-                "markitai-v2.2.0-x86_64-pc-windows-msvc.zip".into()
+                "markitai-cli-v2.2.0-x86_64-pc-windows-msvc.zip".into()
             ))
         );
+        // Legacy markitai-v... releases remain supported as a clean fallback.
         assert_eq!(
             archive_line(&sums, &version, "x86_64-unknown-linux-gnu")
                 .unwrap()
@@ -852,36 +859,42 @@ pub(crate) mod tests {
         let target = "aarch64-apple-darwin";
         let xz_digest = "1".repeat(64);
         let gz_digest = "2".repeat(64);
+        let legacy_digest = "3".repeat(64);
         let dual_sums = format!(
-            "{gz_digest}  markitai-v2.4.0-{target}.tar.gz\n{xz_digest}  markitai-v2.4.0-{target}.tar.xz\n"
+            "{gz_digest}  markitai-cli-v2.4.0-{target}.tar.gz\n{xz_digest}  markitai-cli-v2.4.0-{target}.tar.xz\n{legacy_digest}  markitai-v2.4.0-{target}.tar.xz\n"
         );
         assert_eq!(
             archive_line_with_xz(&dual_sums, &version, target, true),
             Some((
                 xz_digest.clone(),
-                format!("markitai-v2.4.0-{target}.tar.xz")
+                format!("markitai-cli-v2.4.0-{target}.tar.xz")
             ))
         );
         assert_eq!(
             archive_line_with_xz(&dual_sums, &version, target, false),
             Some((
                 gz_digest.clone(),
-                format!("markitai-v2.4.0-{target}.tar.gz")
+                format!("markitai-cli-v2.4.0-{target}.tar.gz")
             ))
         );
-        let gz_only = format!("{gz_digest}  markitai-v2.4.0-{target}.tar.gz\n");
+        let gz_only = format!("{gz_digest}  markitai-cli-v2.4.0-{target}.tar.gz\n");
         assert_eq!(
             archive_line_with_xz(&gz_only, &version, target, true),
-            Some((gz_digest, format!("markitai-v2.4.0-{target}.tar.gz")))
+            Some((gz_digest, format!("markitai-cli-v2.4.0-{target}.tar.gz")))
         );
-        let xz_only = format!("{xz_digest}  markitai-v2.4.0-{target}.tar.xz\n");
+        let xz_only = format!("{xz_digest}  markitai-cli-v2.4.0-{target}.tar.xz\n");
         assert_eq!(
             archive_line_with_xz(&xz_only, &version, target, true),
-            Some((xz_digest, format!("markitai-v2.4.0-{target}.tar.xz")))
+            Some((xz_digest, format!("markitai-cli-v2.4.0-{target}.tar.xz")))
         );
         assert_eq!(
             archive_line_with_xz(&xz_only, &version, target, false),
             None
+        );
+        let legacy_only = format!("{legacy_digest}  markitai-v2.4.0-{target}.tar.gz\n");
+        assert_eq!(
+            archive_line_with_xz(&legacy_only, &version, target, true),
+            Some((legacy_digest, format!("markitai-v2.4.0-{target}.tar.gz")))
         );
     }
 }

@@ -94,7 +94,7 @@ def release_tar(version, target, compression="gz"):
             info.mode = mode
             info.size = len(content)
             bundle.addfile(info, io.BytesIO(content))
-        for name in ["mkai", "markitai-mcp"]:
+        for name in ["markitai-mcp"]:
             info = tarfile.TarInfo(name)
             info.type = tarfile.SYMTYPE
             info.linkname = "markitai"
@@ -105,7 +105,7 @@ def release_tar(version, target, compression="gz"):
 def release_zip(version):
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as bundle:
-        for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe"]:
+        for name in ["markitai.exe", "markitai-mcp.exe"]:
             bundle.writestr(name, f"exe {version}")
         bundle.writestr("LICENSE", "MIT\n")
         bundle.writestr("licenses/example/LICENSE", "x\n")
@@ -175,8 +175,8 @@ class SetupShTests(unittest.TestCase):
         self.target = shell_target()
         for version in ["2.0.0", "2.0.1"]:
             self.releases.publish(version, {
-                f"markitai-v{version}-{self.target}.tar.gz": release_tar(version, self.target),
-                f"markitai-v{version}-x86_64-pc-windows-msvc.zip": release_zip(version),
+                f"markitai-cli-v{version}-{self.target}.tar.gz": release_tar(version, self.target),
+                f"markitai-cli-v{version}-x86_64-pc-windows-msvc.zip": release_zip(version),
             }, latest=version == "2.0.0")
 
     def run_setup(self, *arguments, shell="sh", **environment):
@@ -289,8 +289,8 @@ class SetupShTests(unittest.TestCase):
         bin_dir = self.home / ".local/bin"
         self.assertEqual(bounded_run.output([bin_dir / "markitai", "--version"], text=True).strip(),
                          "markitai 2.0.0")
-        for alias in ["mkai", "markitai-mcp"]:
-            self.assertEqual(os.readlink(bin_dir / alias), "markitai")
+        self.assertEqual(os.readlink(bin_dir / "markitai-mcp"), "markitai")
+        self.assertFalse((bin_dir / "mkai").exists())
         current = self.home / ".local/share/markitai/current"
         self.assertEqual((current / "LICENSE").read_text(), "MIT\n")
         self.assertTrue((current / "licenses/example/LICENSE").is_file())
@@ -368,7 +368,7 @@ class SetupShTests(unittest.TestCase):
                 self.assertIn("markitai doctor --fix", result.stdout)
 
     def test_checksum_mismatch_installs_nothing(self):
-        name = f"markitai-v2.0.0-{self.target}.tar.gz"
+        name = f"markitai-cli-v2.0.0-{self.target}.tar.gz"
         self.releases.publish("2.0.0", {name: release_tar("2.0.0", self.target)}, corrupt=name)
         result = self.run_setup()
         self.assertEqual(result.returncode, 1)
@@ -434,26 +434,30 @@ class SetupShTests(unittest.TestCase):
     def test_foreign_alias_is_kept_and_python_scripts_replaced(self):
         bin_dir = self.home / ".local/bin"
         bin_dir.mkdir(parents=True)
-        (bin_dir / "mkai").write_bytes(b"\x7fELF someone else's tool")
-        (bin_dir / "markitai-mcp").write_text("#!/usr/bin/python3\nfrom markitai.mcp_launcher import main\n")
+        (bin_dir / "markitai-mcp").write_bytes(b"\x7fELF someone else's tool")
         (bin_dir / "markitai").symlink_to(self.work / "old-uv-tool-markitai")
         result = self.run_setup()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("left alone", result.stdout)
-        self.assertEqual((bin_dir / "mkai").read_bytes(), b"\x7fELF someone else's tool")
-        self.assertEqual(os.readlink(bin_dir / "markitai-mcp"), "markitai")
+        self.assertEqual((bin_dir / "markitai-mcp").read_bytes(), b"\x7fELF someone else's tool")
+        self.assertFalse((bin_dir / "mkai").exists())
         self.assertFalse((bin_dir / "markitai").is_symlink())
+        # A Python markitai entry-point script is replaced by the relative symlink.
+        (bin_dir / "markitai-mcp").write_text("#!/usr/bin/python3\nfrom markitai.mcp_launcher import main\n")
+        result = self.run_setup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(bin_dir / "markitai-mcp"), "markitai")
 
     def test_prefers_tar_xz_when_available_and_falls_back_to_tar_gz(self):
         # Publish a dual-format release with both .tar.xz and .tar.gz.
         self.releases.publish("2.1.0", {
-            f"markitai-v2.1.0-{self.target}.tar.gz": release_tar("2.1.0", self.target, "gz"),
-            f"markitai-v2.1.0-{self.target}.tar.xz": release_tar("2.1.0", self.target, "xz"),
+            f"markitai-cli-v2.1.0-{self.target}.tar.gz": release_tar("2.1.0", self.target, "gz"),
+            f"markitai-cli-v2.1.0-{self.target}.tar.xz": release_tar("2.1.0", self.target, "xz"),
         }, latest=True)
         # Host supports xz (either xz binary or liblzma bsdtar): prefers .tar.xz.
         result = self.run_setup(MARKITAI_INSTALL_OPTIONAL="0")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"markitai-v2.1.0-{self.target}.tar.xz", result.stdout)
+        self.assertIn(f"markitai-cli-v2.1.0-{self.target}.tar.xz", result.stdout)
         self.assertEqual(
             bounded_run.output([self.home / ".local/bin/markitai", "--version"], text=True).strip(),
             "markitai 2.1.0",
@@ -478,18 +482,29 @@ class SetupShTests(unittest.TestCase):
         (no_xz_tools / "tar").chmod(0o755)
         fallback = self.run_setup(PATH=str(no_xz_tools), MARKITAI_INSTALL_OPTIONAL="0")
         self.assertEqual(fallback.returncode, 0, fallback.stdout + fallback.stderr)
-        self.assertIn(f"markitai-v2.1.0-{self.target}.tar.gz", fallback.stdout)
+        self.assertIn(f"markitai-cli-v2.1.0-{self.target}.tar.gz", fallback.stdout)
         self.assertNotIn(".tar.xz", fallback.stdout)
         # .tar.xz-only release works cleanly on xz-capable hosts.
         self.releases.publish("2.1.1", {
-            f"markitai-v2.1.1-{self.target}.tar.xz": release_tar("2.1.1", self.target, "xz"),
+            f"markitai-cli-v2.1.1-{self.target}.tar.xz": release_tar("2.1.1", self.target, "xz"),
         }, latest=True)
         xz_only = self.run_setup(MARKITAI_INSTALL_OPTIONAL="0")
         self.assertEqual(xz_only.returncode, 0, xz_only.stdout + xz_only.stderr)
-        self.assertIn(f"markitai-v2.1.1-{self.target}.tar.xz", xz_only.stdout)
+        self.assertIn(f"markitai-cli-v2.1.1-{self.target}.tar.xz", xz_only.stdout)
         self.assertEqual(
             bounded_run.output([self.home / ".local/bin/markitai", "--version"], text=True).strip(),
             "markitai 2.1.1",
+        )
+        # Legacy markitai-v<ver>-<target> release stays installable via clean fallback.
+        self.releases.publish("2.0.9", {
+            f"markitai-v2.0.9-{self.target}.tar.gz": release_tar("2.0.9", self.target, "gz"),
+        }, latest=False)
+        legacy = self.run_setup(MARKITAI_VERSION="2.0.9", MARKITAI_INSTALL_OPTIONAL="0")
+        self.assertEqual(legacy.returncode, 0, legacy.stdout + legacy.stderr)
+        self.assertIn(f"markitai-v2.0.9-{self.target}.tar.gz", legacy.stdout)
+        self.assertEqual(
+            bounded_run.output([self.home / ".local/bin/markitai", "--version"], text=True).strip(),
+            "markitai 2.0.9",
         )
 
 
@@ -528,9 +543,11 @@ Assert ((Get-ReleaseTarget "ARM64") -eq "aarch64-pc-windows-msvc") "arm64 target
 $failed = $false; try { Get-ReleaseTarget "X86" } catch { $failed = $true }; Assert $failed "x86 refused"
 
 $latest = Resolve-Release $Base "aarch64-pc-windows-msvc" "" $Work
-Assert ($latest.Version -eq "2.0.0" -and $latest.Archive -eq "markitai-v2.0.0-aarch64-pc-windows-msvc.zip") "latest"
+Assert ($latest.Version -eq "2.0.0" -and $latest.Archive -eq "markitai-cli-v2.0.0-aarch64-pc-windows-msvc.zip") "latest"
 $pinned = Resolve-Release $Base "x86_64-pc-windows-msvc" "v2.0.1" $Work
-Assert ($pinned.Version -eq "2.0.1") "pinned"
+Assert ($pinned.Version -eq "2.0.1" -and $pinned.Archive -eq "markitai-cli-v2.0.1-x86_64-pc-windows-msvc.zip") "pinned"
+$legacy = Resolve-Release $Base "x86_64-pc-windows-msvc" "2.0.9" $Work
+Assert ($legacy.Version -eq "2.0.9" -and $legacy.Archive -eq "markitai-v2.0.9-x86_64-pc-windows-msvc.zip") "legacy fallback"
 $script:Shown.Clear()
 foreach ($wanted in @("1.2.0", "latest", "2.9.9")) {
     $failed = $false; try { Resolve-Release $Base "x86_64-pc-windows-msvc" $wanted $Work } catch { $failed = $true }
@@ -588,7 +605,7 @@ $script:FakeUserPath = '%USERPROFILE%\bin;C:\Tools'
 
 $second = Join-Path $Work "second"
 New-Item -ItemType Directory -Path $second | Out-Null
-foreach ($name in @("markitai.exe", "mkai.exe", "markitai-mcp.exe", "NOTICE")) { Set-Content -LiteralPath (Join-Path $second $name) -Value "exe 2.0.2" }
+foreach ($name in @("markitai.exe", "markitai-mcp.exe", "NOTICE")) { Set-Content -LiteralPath (Join-Path $second $name) -Value "exe 2.0.2" }
 Set-Content -LiteralPath (Join-Path $install "NOTICE") -Value "mine too"
 $failed = $false; try { Install-Release $second $install @{ Version = "2.0.2" } "x86_64-pc-windows-msvc" } catch { $failed = $true }
 Assert ($failed -and (Get-Content -Raw (Join-Path $install "NOTICE")).Trim() -eq "mine too") "an update refuses a name the receipt does not list"
@@ -596,7 +613,7 @@ Assert ((Get-Content -Raw (Join-Path $install "markitai.exe")) -eq "exe 2.0.1") 
 Remove-Item -LiteralPath (Join-Path $install "NOTICE")
 
 # A failure halfway through the swap puts the previous release back.
-$script:FailMove = "mkai.exe"
+$script:FailMove = "markitai-mcp.exe"
 function Move-Item {
     [CmdletBinding()] param([string]$LiteralPath, [string]$Destination)
     if ($script:FailMove -and (Split-Path -Leaf $Destination) -eq $script:FailMove) { $script:FailMove = $null; throw "disk full" }
@@ -604,7 +621,7 @@ function Move-Item {
 }
 $failed = $false; try { Install-Release $second $install @{ Version = "2.0.2" } "x86_64-pc-windows-msvc" } catch { $failed = $true }
 Assert $failed "the swap failed"
-foreach ($name in @("markitai.exe", "mkai.exe")) { Assert ((Get-Content -Raw (Join-Path $install $name)) -eq "exe 2.0.1") "$name restored" }
+foreach ($name in @("markitai.exe", "markitai-mcp.exe")) { Assert ((Get-Content -Raw (Join-Path $install $name)) -eq "exe 2.0.1") "$name restored" }
 Assert (Test-Path (Join-Path $install "licenses/example/LICENSE")) "licenses restored"
 Assert ((Get-Content -Raw (Join-Path $install "receipt")) -match "version=2.0.1") "receipt restored"
 Assert (@(Get-ChildItem $install -Force | Where-Object { $_.Name -match '\.old-[0-9a-f]{32}$|^\.markitai-' }).Count -eq 0) "nothing left aside"
@@ -612,12 +629,12 @@ Remove-Item function:Move-Item
 
 # A `markitai update` killed between its renames left its journal: undone.
 $id = "ab" * 16
-Set-Content -LiteralPath (Join-Path $install ".markitai-swap-$id") -Value @("format=1", "aside=markitai.exe", "aside=mkai.exe", "aside=receipt", "place=markitai.exe", "place=mkai.exe", "place=NOTICE", "place=receipt")
-foreach ($name in @("markitai.exe", "mkai.exe", "receipt")) { Move-Item -LiteralPath (Join-Path $install $name) -Destination (Join-Path $install "$name.old-$id") }
+Set-Content -LiteralPath (Join-Path $install ".markitai-swap-$id") -Value @("format=1", "aside=markitai.exe", "aside=markitai-mcp.exe", "aside=receipt", "place=markitai.exe", "place=markitai-mcp.exe", "place=NOTICE", "place=receipt")
+foreach ($name in @("markitai.exe", "markitai-mcp.exe", "receipt")) { Move-Item -LiteralPath (Join-Path $install $name) -Destination (Join-Path $install "$name.old-$id") }
 Set-Content -LiteralPath (Join-Path $install "NOTICE") -Value "new"
 Set-Content -NoNewline -LiteralPath (Join-Path $install "markitai.exe") -Value "exe 2.2.0"
 [void](Remove-Leftovers $install)
-foreach ($name in @("markitai.exe", "mkai.exe")) { Assert ((Get-Content -Raw (Join-Path $install $name)) -eq "exe 2.0.1") "$name back after a killed update" }
+foreach ($name in @("markitai.exe", "markitai-mcp.exe")) { Assert ((Get-Content -Raw (Join-Path $install $name)) -eq "exe 2.0.1") "$name back after a killed update" }
 Assert ((Get-Content -Raw (Join-Path $install "receipt")) -match "version=2.0.1") "receipt back after a killed update"
 Assert (-not (Test-Path (Join-Path $install "NOTICE"))) "a killed update's new name goes"
 Assert (@(Get-ChildItem $install -Force | Where-Object { $_.Name -match '\.old-[0-9a-f]{32}$|^\.markitai-' }).Count -eq 0) "its journal and copies go"
@@ -699,7 +716,8 @@ Set-Content -LiteralPath (Join-Path $env:MARKITAI_HOME "config.json") -Value "{}
 Invoke-Install
 $programs = Join-Path $env:LOCALAPPDATA "Programs/markitai"
 Assert (-not (Test-Path (Join-Path $env:LOCALAPPDATA "markitai"))) "the default folder needs no record"
-Assert ((Get-Content -Raw (Join-Path $programs "mkai.exe")) -eq "exe 2.0.0") "installed latest"
+Assert ((Get-Content -Raw (Join-Path $programs "markitai-mcp.exe")) -eq "exe 2.0.0") "installed latest"
+Assert (-not (Test-Path (Join-Path $programs "mkai.exe"))) "no mkai alias installed"
 Assert ($script:FakeUserPath.StartsWith("$programs;")) "on the user Path"
 Assert (@(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter "markitai-setup-*").Count -eq 0) "work folder removed"
 Assert ((Get-Content -Raw (Join-Path $programs "receipt")) -match "path_added=1") "the receipt says setup added it"
@@ -863,11 +881,15 @@ class SetupPs1Tests(unittest.TestCase):
             self.addCleanup(releases.close)
             for version in ["2.0.0", "2.0.1"]:
                 releases.publish(version, {
-                    f"markitai-v{version}-{target}.zip": release_zip(version)
+                    f"markitai-cli-v{version}-{target}.zip": release_zip(version)
                     for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
                 }, latest=version == "2.0.0")
+            releases.publish("2.0.9", {
+                f"markitai-v2.0.9-{target}.zip": release_zip("2.0.9")
+                for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+            }, latest=False)
             with zipfile.ZipFile(work / "releases/evil.zip", "w") as bundle:
-                for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe"]:
+                for name in ["markitai.exe", "markitai-mcp.exe"]:
                     bundle.writestr(name, "x")
                 bundle.writestr("../escape.txt", "x")
             harness = work / "harness.ps1"
@@ -878,9 +900,8 @@ class SetupPs1Tests(unittest.TestCase):
             fake.write_text('#!/bin/sh\nif [ "$2" = --json ]; then cat "$(dirname "$0")/doctor.json"; '
                             'else echo fix >> "$(dirname "$0")/fixes"; fi\n')
             fake.chmod(0o755)
-            (work / "scratch/fake-markitai.cmd").write_text(
-                '@echo off\r\nif "%2"=="--json" (type "%~dp0doctor.json") else (echo fix>>"%~dp0fixes")\r\n',
-                newline="")
+            (work / "scratch/fake-markitai.cmd").write_bytes(
+                b'@echo off\r\nif "%2"=="--json" (type "%~dp0doctor.json") else (echo fix>>"%~dp0fixes")\r\n')
             home = work / "home"
             home.mkdir()
             # Windows' temp folder is TMP/TEMP: setup.ps1's work folders, which the
@@ -905,7 +926,7 @@ class SetupPs1Tests(unittest.TestCase):
             work = Path(directory)
             releases = FakeReleases(work / "releases")
             self.addCleanup(releases.close)
-            releases.publish("2.0.0", {"markitai-v2.0.0-x86_64-pc-windows-msvc.zip": release_zip("2.0.0")})
+            releases.publish("2.0.0", {"markitai-cli-v2.0.0-x86_64-pc-windows-msvc.zip": release_zip("2.0.0")})
             # As on Windows x64; the unpacked stand-in "exe" is not started.
             code = SETUP_PS1.read_text(encoding="utf-8")
             for old, new in [

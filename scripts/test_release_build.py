@@ -40,7 +40,7 @@ def tar_with(path, members):
                 bundle.addfile(info, io.BytesIO(value))
 
 
-GOOD = [("markitai", "file", 0o755, b"\x7fELF"), ("mkai", "link", 0o777, "markitai"),
+GOOD = [("markitai", "file", 0o755, b"\x7fELF"),
         ("markitai-mcp", "link", 0o777, "markitai"), ("LICENSE", "file", 0o644, b"MIT"),
         ("NOTICE", "file", 0o644, b"n"), ("licenses/x/LICENSE", "file", 0o644, b"x")]
 
@@ -193,9 +193,9 @@ class PrepareVersionTests(unittest.TestCase):
 class AssetTests(unittest.TestCase):
     def test_names(self):
         self.assertEqual(archive_name("2.0.0", "x86_64-unknown-linux-gnu"),
-                         "markitai-v2.0.0-x86_64-unknown-linux-gnu.tar.gz")
+                         "markitai-cli-v2.0.0-x86_64-unknown-linux-gnu.tar.gz")
         self.assertEqual(archive_name("2.0.0", "aarch64-pc-windows-msvc"),
-                         "markitai-v2.0.0-aarch64-pc-windows-msvc.zip")
+                         "markitai-cli-v2.0.0-aarch64-pc-windows-msvc.zip")
         assets = expected_assets("2.0.0")
         self.assertEqual(len(assets), 15)
         self.assertIn("RELEASE-NOTES.md", assets)
@@ -204,9 +204,9 @@ class AssetTests(unittest.TestCase):
         self.assertIn("markitai-2.0.0.tar.gz", assets)
         dual = expected_assets("2.0.0", include_xz=True)
         self.assertEqual(len(dual), 19)
-        self.assertIn("markitai-v2.0.0-aarch64-apple-darwin.tar.xz", dual)
-        self.assertIn("markitai-v2.0.0-x86_64-unknown-linux-gnu.tar.xz", dual)
-        self.assertNotIn("markitai-v2.0.0-x86_64-pc-windows-msvc.tar.xz", dual)
+        self.assertIn("markitai-cli-v2.0.0-aarch64-apple-darwin.tar.xz", dual)
+        self.assertIn("markitai-cli-v2.0.0-x86_64-unknown-linux-gnu.tar.xz", dual)
+        self.assertNotIn("markitai-cli-v2.0.0-x86_64-pc-windows-msvc.tar.xz", dual)
 
     def test_sums_require_the_release_assets(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -245,7 +245,7 @@ class AssetTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r'"([\w]+-pc-windows-msvc)"', powershell)),
                          {target for target in TARGETS if "windows" in target})
         for text in [shell, powershell]:
-            self.assertTrue("markitai-v" in text and "SHA256SUMS" in text)
+            self.assertTrue("markitai-cli-v" in text and "markitai-v" in text and "SHA256SUMS" in text)
 
     def test_the_release_carries_its_notes_as_an_asset(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -349,7 +349,7 @@ class LicenseSetTests(unittest.TestCase):
     def write(self, directory, version, licenses, drop=None):
         target = "aarch64-unknown-linux-gnu"
         archive = directory / archive_name(version, target)
-        members = [("markitai", "file", 0o755, b"\x7fELF"), ("mkai", "link", 0o777, "markitai"),
+        members = [("markitai", "file", 0o755, b"\x7fELF"), ("markitai-mcp", "link", 0o777, "markitai"),
                    ("README.md", "file", 0o644, b"# guide")]
         members += [(name, "file", 0o644, value) for name, value in licenses.items()]
         tar_with(archive, members)
@@ -378,7 +378,7 @@ class LicenseSetTests(unittest.TestCase):
             self.assertIn("2 packages", printed.getvalue())
             # Companion .tar.xz archive is checked alongside .tar.gz and the wheel.
             xz = folder / archive_name("9.8.7", "aarch64-unknown-linux-gnu", "xz")
-            members = [("markitai", "file", 0o755, b"\x7fELF"), ("mkai", "link", 0o777, "markitai"),
+            members = [("markitai", "file", 0o755, b"\x7fELF"), ("markitai-mcp", "link", 0o777, "markitai"),
                        ("README.md", "file", 0o644, b"# guide"),
                        *((name, "file", 0o644, value) for name, value in licenses.items())]
             with tarfile.open(xz, "w:xz") as bundle:
@@ -435,7 +435,7 @@ class SdistTests(unittest.TestCase):
 
 
 class ArchiveTests(unittest.TestCase):
-    def extract(self, members, name="markitai-v2.0.0-x86_64-unknown-linux-gnu.tar.gz"):
+    def extract(self, members, name="markitai-cli-v2.0.0-x86_64-unknown-linux-gnu.tar.gz"):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         archive = Path(directory.name) / name
@@ -448,7 +448,8 @@ class ArchiveTests(unittest.TestCase):
     def test_rejects_other_links_executables_and_paths(self):
         for members in [
             GOOD + [("evil", "link", 0o777, "/etc/passwd")],
-            [*GOOD[:1], ("mkai", "link", 0o777, "../markitai"), *GOOD[2:]],
+            GOOD + [("mkai", "link", 0o777, "markitai")],
+            [*GOOD[:1], ("markitai-mcp", "link", 0o777, "../markitai"), *GOOD[2:]],
             GOOD + [("tool", "file", 0o755, b"x")],
             GOOD + [("../escape", "file", 0o644, b"x")],
             GOOD + [("/abs", "file", 0o644, b"x")],
@@ -460,27 +461,27 @@ class ArchiveTests(unittest.TestCase):
 
     def test_windows_zip_shape(self):
         with tempfile.TemporaryDirectory() as directory:
-            archive = Path(directory) / "markitai-v2.0.0-x86_64-pc-windows-msvc.zip"
+            archive = Path(directory) / "markitai-cli-v2.0.0-x86_64-pc-windows-msvc.zip"
             with zipfile.ZipFile(archive, "w") as bundle:
-                for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe", "LICENSE", "NOTICE"]:
+                for name in ["markitai.exe", "markitai-mcp.exe", "LICENSE", "NOTICE"]:
                     bundle.writestr(name, b"x")
-            self.assertEqual(extract_release_archive(archive, Path(directory) / "out")["members"], 5)
+            self.assertEqual(extract_release_archive(archive, Path(directory) / "out")["members"], 4)
             bad = Path(directory) / "bad.zip"
             with zipfile.ZipFile(bad, "w") as bundle:
-                for name in ["markitai.exe", "mkai.exe", "LICENSE", "NOTICE", "../x"]:
+                for name in ["markitai.exe", "markitai-mcp.exe", "LICENSE", "NOTICE", "../x"]:
                     bundle.writestr(name, b"x")
             with self.assertRaises(SystemExit):
                 extract_release_archive(bad, Path(directory) / "bad")
 
     def test_archive_name_and_extract_support_xz_compression(self):
         self.assertEqual(archive_name("2.0.0", "x86_64-unknown-linux-gnu", "xz"),
-                         "markitai-v2.0.0-x86_64-unknown-linux-gnu.tar.xz")
+                         "markitai-cli-v2.0.0-x86_64-unknown-linux-gnu.tar.xz")
         self.assertEqual(archive_name("2.0.0", "aarch64-apple-darwin", "zst"),
-                         "markitai-v2.0.0-aarch64-apple-darwin.tar.zst")
+                         "markitai-cli-v2.0.0-aarch64-apple-darwin.tar.zst")
         self.assertEqual(archive_name("2.0.0", "x86_64-pc-windows-msvc", "xz"),
-                         "markitai-v2.0.0-x86_64-pc-windows-msvc.zip")
+                         "markitai-cli-v2.0.0-x86_64-pc-windows-msvc.zip")
         with tempfile.TemporaryDirectory() as directory:
-            archive = Path(directory) / "markitai-v2.0.0-x86_64-unknown-linux-gnu.tar.xz"
+            archive = Path(directory) / "markitai-cli-v2.0.0-x86_64-unknown-linux-gnu.tar.xz"
             with tarfile.open(archive, "w:xz") as bundle:
                 for name, kind, mode, content in GOOD:
                     info = tarfile.TarInfo(name)

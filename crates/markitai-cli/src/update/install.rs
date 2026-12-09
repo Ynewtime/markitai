@@ -4,8 +4,8 @@
 //! volume), checked, unpacked and dry-started before anything installed is
 //! touched; then the files are swapped, and on any error put back.
 //!
-//! `setup.sh` installs keep `bin_dir/markitai` (its `mkai` and `markitai-mcp`
-//! links stay) and `~/.local/share/markitai/current` (notices, guides,
+//! `setup.sh` installs keep `bin_dir/markitai` (its `markitai-mcp`
+//! link stays) and `~/.local/share/markitai/current` (notices, guides,
 //! receipt). The program is replaced by one atomic rename; the old one is
 //! kept beside it as `.markitai.old-<id>` until the update is committed.
 //! `setup.ps1` installs are one folder: every name its receipt lists is
@@ -216,7 +216,7 @@ pub(crate) fn resolve(
     let sums = check::sums(base, version, timeouts).map_err(Error::Fetch)?;
     let (sha256, archive) = check::archive_line(&sums, version, target).ok_or_else(|| {
         Error::Fetch(Failure::Missing {
-            what: format!("markitai-v{version}-{target}"),
+            what: format!("markitai-cli-v{version}-{target}"),
         })
     })?;
     Ok(Release {
@@ -665,7 +665,7 @@ fn unpack_tar_xz(
 }
 
 /// Unpack the archive into `work/unpacked`: plain files and folders only
-/// (the Unix archive's `mkai`/`markitai-mcp` links are left out: the install
+/// (the Unix archive's `markitai-mcp` link is left out: the install
 /// keeps its own), within size limits. Returns the unpacked folder.
 pub(crate) fn unpack(work: &Work, downloaded: &Downloaded) -> Result<PathBuf, Error> {
     let destination = work.path.join("unpacked");
@@ -759,7 +759,7 @@ pub(crate) fn unpack(work: &Work, downloaded: &Downloaded) -> Result<PathBuf, Er
 pub(crate) fn program(unpacked: &Path, script: Script) -> Result<PathBuf, Error> {
     let required: &[&str] = match script {
         Script::Shell => &["markitai"],
-        Script::PowerShell => &["markitai.exe", "mkai.exe", "markitai-mcp.exe"],
+        Script::PowerShell => &["markitai.exe", "markitai-mcp.exe"],
     };
     for name in required {
         if !unpacked.join(name).is_file() {
@@ -1003,10 +1003,10 @@ fn swap_split(
         let _ = remove_any(&kept);
         return Err(error);
     }
-    // The links setup made stay; missing ones come back.
+    // The link setup made stays; a missing one comes back.
     #[cfg(unix)]
-    for name in ["mkai", "markitai-mcp"] {
-        let link = install.dir.join(name);
+    {
+        let link = install.dir.join("markitai-mcp");
         if std::fs::symlink_metadata(&link).is_err() {
             let _ = std::os::unix::fs::symlink("markitai", &link);
         }
@@ -1368,7 +1368,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(current.join("licenses")).unwrap();
         std::fs::write(bin.join("markitai"), "old program").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink("markitai", bin.join("mkai")).unwrap();
+        std::os::unix::fs::symlink("markitai", bin.join("markitai-mcp")).unwrap();
         std::fs::write(current.join("LICENSE"), "old licence").unwrap();
         let receipt = format!(
             "version=2.1.0\ntarget=x86_64-unknown-linux-gnu\nbin_dir={}\n",
@@ -1409,7 +1409,7 @@ pub(crate) mod tests {
         );
         let release = release(
             "2.2.0",
-            "markitai-v2.2.0-x86_64-unknown-linux-gnu.tar.gz",
+            "markitai-cli-v2.2.0-x86_64-unknown-linux-gnu.tar.gz",
             "",
         );
         let swapped = swap(&install, &release, &unpacked).unwrap();
@@ -1431,7 +1431,10 @@ pub(crate) mod tests {
         let kept = swapped.old_program.clone().unwrap();
         assert_eq!(read(&kept), "old program");
         #[cfg(unix)]
-        assert!(std::fs::symlink_metadata(install.dir.join("markitai-mcp")).is_ok());
+        {
+            assert!(std::fs::symlink_metadata(install.dir.join("markitai-mcp")).is_ok());
+            assert!(std::fs::symlink_metadata(install.dir.join("mkai")).is_err());
+        }
         // A rollback after the swap (the new server did not start).
         swapped.rollback().unwrap();
         assert_eq!(read(&install.dir.join("markitai")), "old program");
@@ -1515,7 +1518,7 @@ pub(crate) mod tests {
             assert!(
                 names
                     .iter()
-                    .all(|name| ["markitai", "mkai", "markitai-mcp"].contains(&name.as_str())),
+                    .all(|name| ["markitai", "markitai-mcp"].contains(&name.as_str())),
                 "{step}: {names:?}"
             );
         }
@@ -1525,12 +1528,12 @@ pub(crate) mod tests {
     fn folder_install(root: &Path) -> SetupInstall {
         let dir = root.join("Programs/markitai");
         std::fs::create_dir_all(dir.join("docs")).unwrap();
-        for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe", "LICENSE"] {
+        for name in ["markitai.exe", "markitai-mcp.exe", "LICENSE"] {
             std::fs::write(dir.join(name), format!("old {name}")).unwrap();
         }
         std::fs::write(dir.join("docs/index.md"), "old docs").unwrap();
         std::fs::write(dir.join("notes.txt"), "the user's own file").unwrap();
-        let receipt = "version=2.1.0\ntarget=x86_64-pc-windows-msvc\npath_added=1\nfile=LICENSE\nfile=docs\nfile=markitai-mcp.exe\nfile=markitai.exe\nfile=mkai.exe\n";
+        let receipt = "version=2.1.0\ntarget=x86_64-pc-windows-msvc\npath_added=1\nfile=LICENSE\nfile=docs\nfile=markitai-mcp.exe\nfile=markitai.exe\n";
         std::fs::write(dir.join("receipt"), receipt).unwrap();
         SetupInstall {
             script: Script::PowerShell,
@@ -1546,7 +1549,6 @@ pub(crate) mod tests {
             work,
             &[
                 ("markitai.exe", "new markitai.exe"),
-                ("mkai.exe", "new mkai.exe"),
                 ("markitai-mcp.exe", "new markitai-mcp.exe"),
                 ("LICENSE", "new LICENSE"),
                 ("docs/index.md", "new docs"),
@@ -1563,7 +1565,11 @@ pub(crate) mod tests {
         let unpacked = new_folder_release(&work.path);
         let swapped = swap(
             &install,
-            &release("2.2.0", "markitai-v2.2.0-x86_64-pc-windows-msvc.zip", ""),
+            &release(
+                "2.2.0",
+                "markitai-cli-v2.2.0-x86_64-pc-windows-msvc.zip",
+                "",
+            ),
             &unpacked,
         )
         .unwrap();
@@ -1585,8 +1591,7 @@ pub(crate) mod tests {
                 "NOTICE",
                 "docs",
                 "markitai-mcp.exe",
-                "markitai.exe",
-                "mkai.exe"
+                "markitai.exe"
             ]
         );
         assert!(swapped.old_program.as_ref().unwrap().exists());
@@ -1606,7 +1611,6 @@ pub(crate) mod tests {
                 "docs",
                 "markitai-mcp.exe",
                 "markitai.exe",
-                "mkai.exe",
                 "notes.txt",
                 "receipt"
             ]
@@ -1615,7 +1619,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_file_in_use_rolls_the_folder_back_whole() {
-        for step in ["busy:markitai-mcp.exe", "place:mkai.exe", "place:receipt"] {
+        for step in [
+            "busy:markitai-mcp.exe",
+            "place:markitai-mcp.exe",
+            "place:receipt",
+        ] {
             let root = tempfile::tempdir().unwrap();
             let install = folder_install(root.path());
             let work = prepare(&install).unwrap();
@@ -1631,7 +1639,7 @@ pub(crate) mod tests {
                 assert_eq!(error.code(), "file_busy");
             }
             assert!(error.rolled_back(), "{step}");
-            for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe", "LICENSE"] {
+            for name in ["markitai.exe", "markitai-mcp.exe", "LICENSE"] {
                 assert_eq!(
                     read(&install.dir.join(name)),
                     format!("old {name}"),
@@ -1659,7 +1667,7 @@ pub(crate) mod tests {
         let rolled = swapped.rollback();
         fail_at(None);
         rolled.unwrap();
-        for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe", "LICENSE"] {
+        for name in ["markitai.exe", "markitai-mcp.exe", "LICENSE"] {
             assert_eq!(read(&install.dir.join(name)), format!("old {name}"));
         }
         assert!(!install.dir.join("NOTICE").exists());
@@ -1699,7 +1707,7 @@ pub(crate) mod tests {
         std::mem::forget(work);
         // The next update's cleanup puts the old files back, not deletes them.
         remove_leftovers(&install, &[]);
-        for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe", "LICENSE"] {
+        for name in ["markitai.exe", "markitai-mcp.exe", "LICENSE"] {
             assert_eq!(read(&install.dir.join(name)), format!("old {name}"));
         }
         assert_eq!(read(&install.dir.join("docs/index.md")), "old docs");
@@ -1719,7 +1727,6 @@ pub(crate) mod tests {
                 "docs",
                 "markitai-mcp.exe",
                 "markitai.exe",
-                "mkai.exe",
                 "notes.txt",
                 "receipt"
             ]
@@ -1856,7 +1863,6 @@ pub(crate) mod tests {
             &archive,
             zip_bytes(&[
                 ("markitai.exe", b"MZ"),
-                ("mkai.exe", b"MZ"),
                 ("markitai-mcp.exe", b"MZ"),
                 ("docs/cli.md", b"x"),
             ]),

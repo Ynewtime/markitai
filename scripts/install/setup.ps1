@@ -7,8 +7,8 @@
 #   & ([scriptblock]::Create((irm https://markitai.dev/setup.ps1))) -Uninstall         # remove it
 #   .\setup.ps1 [-Uninstall]
 #
-# It downloads markitai-v<version>-<target>.zip and the release's SHA256SUMS,
-# checks the archive against it, and installs markitai.exe, mkai.exe and
+# It downloads markitai-cli-v<version>-<target>.zip and the release's SHA256SUMS,
+# checks the archive against it, and installs markitai.exe and
 # markitai-mcp.exe with the license notices and offline guides into
 # %LOCALAPPDATA%\Programs\markitai, which it adds to the user Path. No
 # administrator rights needed.
@@ -48,7 +48,7 @@ $ScriptUrl = "https://markitai.dev/setup.ps1"
 # breaks its PDF support.
 $Python1xInstall = 'uv tool install "git+https://github.com/Ynewtime/markitai@v1.2.0#subdirectory=packages/markitai" --with "pymupdf4llm<2"'
 $Targets = @{ "AMD64" = "x86_64-pc-windows-msvc"; "ARM64" = "aarch64-pc-windows-msvc" }
-$Executables = @("markitai.exe", "mkai.exe", "markitai-mcp.exe")
+$Executables = @("markitai.exe", "markitai-mcp.exe")
 
 # Windows PowerShell 5.1 has no $IsWindows; it only runs on Windows.
 $OnWindows = ($PSVersionTable.PSEdition -ne "Core") -or $IsWindows
@@ -400,13 +400,16 @@ function Resolve-Release {
     }
     $sums = Join-Path $Work "SHA256SUMS"
     try { Save-Download $sumsUrl $sums } catch { Stop-Setup (Msg "error_download") "$sumsUrl ($($_.Exception.Message))" }
-    $pattern = '^([0-9a-f]{64})  (markitai-v(\S+)-' + [regex]::Escape($Target) + '\.zip)$'
-    foreach ($line in [IO.File]::ReadAllLines($sums)) {
-        $match = [regex]::Match($line, $pattern)
-        if ($match.Success) {
-            $release = @{ Sha256 = $match.Groups[1].Value; Archive = $match.Groups[2].Value; Version = $match.Groups[3].Value; Base = $Base }
-            if ($Wanted -and $release.Version -ne $Wanted) { Stop-Setup (Msg "error_no_asset") $release.Archive }
-            return $release
+    $lines = [IO.File]::ReadAllLines($sums)
+    foreach ($prefix in @("markitai-cli-v", "markitai-v")) {
+        $pattern = '^([0-9a-f]{64})  (' + [regex]::Escape($prefix) + '(\S+)-' + [regex]::Escape($Target) + '\.zip)$'
+        foreach ($line in $lines) {
+            $match = [regex]::Match($line, $pattern)
+            if ($match.Success) {
+                $release = @{ Sha256 = $match.Groups[1].Value; Archive = $match.Groups[2].Value; Version = $match.Groups[3].Value; Base = $Base }
+                if ($Wanted -and $release.Version -ne $Wanted) { Stop-Setup (Msg "error_no_asset") $release.Archive }
+                return $release
+            }
         }
     }
     Stop-Setup (Msg "error_no_asset") "$Target ($sumsUrl)"
@@ -422,7 +425,7 @@ function Test-Checksum {
 }
 
 # Members are checked before anything is written: plain relative names, the
-# three executables at the root.
+# two executables at the root.
 function Expand-Release {
     param([string]$Zip, [string]$Destination)
     Add-Type -AssemblyName System.IO.Compression.FileSystem

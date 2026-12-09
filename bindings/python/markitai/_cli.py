@@ -1,4 +1,4 @@
-"""The wheel's `markitai`, `mkai` and `markitai-mcp` commands.
+"""The wheel's `markitai` and `markitai-mcp` commands.
 
 Each runs the native command-line program, the one the `markitai`
 executable runs, in this process, which then ends with the program's exit
@@ -47,11 +47,6 @@ def _run(name: str) -> None:
 def markitai() -> None:
     """`markitai`."""
     _run("markitai")
-
-
-def mkai() -> None:
-    """`mkai`, the short name of `markitai`."""
-    _run("mkai")
 
 
 def markitai_mcp() -> None:

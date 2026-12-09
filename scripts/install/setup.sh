@@ -6,9 +6,9 @@
 #   curl -fsSL https://markitai.dev/setup.sh | sh                    # install or update
 #   curl -fsSL https://markitai.dev/setup.sh | sh -s -- --uninstall  # remove it
 #
-# It downloads markitai-v<version>-<target>.tar.xz (or .tar.gz fallback) and the release's
-# SHA256SUMS, checks the archive against it, and installs `markitai` with its `mkai` and
-# `markitai-mcp` links into ~/.local/bin; the license notices and offline guides
+# It downloads markitai-cli-v<version>-<target>.tar.xz (or .tar.gz fallback) and the release's
+# SHA256SUMS, checks the archive against it, and installs `markitai` with its
+# `markitai-mcp` link into ~/.local/bin; the license notices and offline guides
 # the archive carries go to ~/.local/share/markitai/current. No root needed.
 #
 # Environment:
@@ -333,16 +333,22 @@ resolve_release() {
     fi
     download "$_sums_url" "$WORK/SHA256SUMS" 2>"$WORK/error" || fail "$(msg error_download)" "$_sums_url"
     _line=""
-    if can_extract_xz; then
-        _line=$(grep -E "^[0-9a-f]{64}  markitai-v[^ ]+-$TARGET\.tar\.xz\$" "$WORK/SHA256SUMS" | head -n 1) || true
-    fi
-    if [ -z "$_line" ]; then
-        _line=$(grep -E "^[0-9a-f]{64}  markitai-v[^ ]+-$TARGET\.tar\.gz\$" "$WORK/SHA256SUMS" | head -n 1) || true
-    fi
+    for _prefix in markitai-cli-v markitai-v; do
+        if can_extract_xz; then
+            _line=$(grep -E "^[0-9a-f]{64}  ${_prefix}[^ ]+-$TARGET\.tar\.xz\$" "$WORK/SHA256SUMS" | head -n 1) || true
+        fi
+        if [ -z "$_line" ]; then
+            _line=$(grep -E "^[0-9a-f]{64}  ${_prefix}[^ ]+-$TARGET\.tar\.gz\$" "$WORK/SHA256SUMS" | head -n 1) || true
+        fi
+        [ -z "$_line" ] || break
+    done
     [ -n "$_line" ] || fail "$(msg error_no_asset)" "$TARGET ($_sums_url)"
     EXPECTED_SHA256=${_line%% *}
     ARCHIVE=${_line#*  }
-    VERSION=${ARCHIVE#markitai-v}
+    case "$ARCHIVE" in
+        markitai-cli-v*) VERSION=${ARCHIVE#markitai-cli-v} ;;
+        *) VERSION=${ARCHIVE#markitai-v} ;;
+    esac
     case "$ARCHIVE" in
         *.tar.xz) VERSION=${VERSION%-"$TARGET".tar.xz} ;;
         *) VERSION=${VERSION%-"$TARGET".tar.gz} ;;
@@ -416,7 +422,6 @@ install_release() {
     # Renaming over the old executable is atomic, and a running markitai keeps its file.
     mv -f "$STAGED" "$BIN_DIR/markitai" 2>"$WORK/error" || fail_install
     STAGED=""
-    link_alias mkai
     link_alias markitai-mcp
     ok "$(msg installed): $(pretty "$BIN_DIR/markitai") ($_reported)"
 

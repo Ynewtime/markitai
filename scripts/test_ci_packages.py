@@ -381,39 +381,37 @@ class PackageValidationTests(unittest.TestCase):
 
     def zip_inputs(self):
         binary = self.root / "markitai.exe"
-        alternate = self.root / "mkai.exe"
         binary.write_bytes(b"synthetic primary executable fixture")
-        alternate.write_bytes(b"synthetic alternate fixture")
-        return binary, alternate, {"LICENSE": b"license", "licenses/hayro/CMAP_LICENSE.txt": b"original cmap notice"}
+        return binary, {"LICENSE": b"license", "licenses/hayro/CMAP_LICENSE.txt": b"original cmap notice"}
 
     def test_zip_installs_exact_payloads_in_a_unicode_directory(self):
-        binary, alternate, licenses = self.zip_inputs()
+        binary, licenses = self.zip_inputs()
         archive = self.root / "archive.zip"
-        write_cli_zip(binary, alternate, archive, licenses, True)
+        write_cli_zip(binary, archive, licenses, True)
         installed = self.root / "安装 with spaces"
-        record = extract_cli_zip(archive, installed, binary, alternate, licenses, True)
+        record = extract_cli_zip(archive, installed, binary, licenses, True)
         self.assertEqual(record["mcp_alias"]["kind"], "executable_copy")
         self.assertEqual(identity(installed / "markitai-mcp.exe"), identity(binary))
-        self.assertEqual(identity(installed / "mkai.exe"), identity(alternate))
+        self.assertFalse((installed / "mkai.exe").exists())
         self.assertEqual(set(record["attribution"]), set(licenses))
         with self.assertRaises(FileExistsError):
-            extract_cli_zip(archive, installed, binary, alternate, licenses, True)
+            extract_cli_zip(archive, installed, binary, licenses, True)
 
-    def test_windows_zip_can_use_one_binary_for_all_three_launchers(self):
-        binary, _, licenses = self.zip_inputs()
+    def test_windows_zip_can_use_one_binary_for_both_launchers(self):
+        binary, licenses = self.zip_inputs()
         archive = self.root / "single-cli.zip"
-        write_cli_zip(binary, binary, archive, licenses, True)
+        write_cli_zip(binary, archive, licenses, True)
         installed = self.root / "single-cli-installed"
-        record = extract_cli_zip(archive, installed, binary, binary, licenses, True)
-        for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe"]:
+        record = extract_cli_zip(archive, installed, binary, licenses, True)
+        for name in ["markitai.exe", "markitai-mcp.exe"]:
             self.assertFalse((installed / name).is_symlink())
             self.assertEqual(identity(installed / name), identity(binary))
         self.assertEqual(record["mcp_alias"]["kind"], "executable_copy")
 
     def test_zip_missing_duplicate_changed_link_and_extra_payloads_are_rejected_before_extraction(self):
-        binary, alternate, licenses = self.zip_inputs()
+        binary, licenses = self.zip_inputs()
         valid = self.root / "valid.zip"
-        write_cli_zip(binary, alternate, valid, licenses, True)
+        write_cli_zip(binary, valid, licenses, True)
         for defect in ["missing", "duplicate", "mcp-bytes", "notice-bytes", "link", "extra"]:
             broken = self.root / (defect + ".zip")
             with zipfile.ZipFile(valid) as source, zipfile.ZipFile(broken, "x") as target:
@@ -425,7 +423,7 @@ class PackageValidationTests(unittest.TestCase):
                         content = bytes([content[0] ^ 1]) + content[1:]
                     if defect == "notice-bytes" and info.filename == "licenses/hayro/CMAP_LICENSE.txt":
                         content = content[::-1]
-                    if defect == "link" and info.filename == "mkai.exe":
+                    if defect == "link" and info.filename == "markitai-mcp.exe":
                         info.create_system = 3
                         info.external_attr = (stat.S_IFLNK | 0o777) << 16
                     target.writestr(info, content)
@@ -437,16 +435,16 @@ class PackageValidationTests(unittest.TestCase):
                         target.writestr("LICENSE", licenses["LICENSE"])
             destination = self.root / (defect + "-installed")
             with self.subTest(defect=defect), self.assertRaises(RuntimeError):
-                extract_cli_zip(broken, destination, binary, alternate, licenses, True)
+                extract_cli_zip(broken, destination, binary, licenses, True)
             self.assertFalse(destination.exists())
         self.assertFalse((self.root / "outside").exists())
 
     def test_zip_attribution_cannot_collide_with_executable_or_escape(self):
-        binary, alternate, _ = self.zip_inputs()
-        for name in ["markitai.exe", "MARKITAI-MCP.EXE", "mkai.exe/a", "../outside", "/absolute", ".", "",
+        binary, _ = self.zip_inputs()
+        for name in ["markitai.exe", "MARKITAI-MCP.EXE", "markitai.exe/a", "../outside", "/absolute", ".", "",
                      "C:outside", "licenses\\outside", "licenses/trailing.", "licenses/trailing ", "licenses/nul\0tail"]:
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "Unsafe"):
-                write_cli_zip(binary, alternate, self.root / "unsafe.zip", {name: b"x"}, True)
+                write_cli_zip(binary, self.root / "unsafe.zip", {name: b"x"}, True)
             self.assertFalse((self.root / "unsafe.zip").exists())
 
     def documentation_inputs(self):
@@ -454,12 +452,12 @@ class PackageValidationTests(unittest.TestCase):
                 for name in DOCUMENTATION_PATHS}
 
     def test_zip_offline_guides_are_separate_from_all_attribution(self):
-        binary, alternate, licenses = self.zip_inputs()
+        binary, licenses = self.zip_inputs()
         docs = self.documentation_inputs()
         archive = self.root / "documented.zip"
-        write_cli_zip(binary, alternate, archive, licenses, True, docs)
+        write_cli_zip(binary, archive, licenses, True, docs)
         installed = self.root / "离线 安装"
-        record = extract_cli_zip(archive, installed, binary, alternate, licenses, True, docs)
+        record = extract_cli_zip(archive, installed, binary, licenses, True, docs)
         self.assertEqual(set(record["attribution"]), set(licenses))
         self.assertEqual(set(record["documentation"]), set(DOCUMENTATION_PATHS))
         for name, content in {**licenses, **docs}.items():
@@ -468,10 +466,10 @@ class PackageValidationTests(unittest.TestCase):
             self.assertEqual(record[field][name], {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()})
 
     def test_zip_document_defects_fail_before_any_extraction(self):
-        binary, alternate, licenses = self.zip_inputs()
+        binary, licenses = self.zip_inputs()
         docs = self.documentation_inputs()
         valid = self.root / "documented.zip"
-        write_cli_zip(binary, alternate, valid, licenses, True, docs)
+        write_cli_zip(binary, valid, licenses, True, docs)
         selected = "docs/quickstart.md"
         for defect in ["missing", "duplicate", "changed", "symlink", "extra"]:
             broken = self.root / ("document-" + defect + ".zip")
@@ -494,18 +492,18 @@ class PackageValidationTests(unittest.TestCase):
                         target.writestr(selected, docs[selected])
             destination = self.root / ("document-" + defect + "-installed")
             with self.subTest(defect=defect), self.assertRaises(RuntimeError):
-                extract_cli_zip(broken, destination, binary, alternate, licenses, True, docs)
+                extract_cli_zip(broken, destination, binary, licenses, True, docs)
             self.assertFalse(destination.exists())
 
     def test_document_maps_and_collisions_are_rejected_before_archive_creation(self):
-        binary, alternate, licenses = self.zip_inputs()
+        binary, licenses = self.zip_inputs()
         docs = self.documentation_inputs()
         invalid_maps = [{}, {**docs, "docs/CONTROL.md": b"private"},
                         {**docs, "../outside": b"escape"}, {**docs, "README.md": b"\xff"}]
         for index, supplied in enumerate(invalid_maps):
             archive = self.root / f"invalid-map-{index}.zip"
             with self.subTest(index=index), self.assertRaises(RuntimeError):
-                write_cli_zip(binary, alternate, archive, licenses, True, supplied)
+                write_cli_zip(binary, archive, licenses, True, supplied)
             self.assertFalse(archive.exists())
         for index, collision in enumerate(["README.md", "readme.MD", "docs", "DOCS/cli.md", "docs/cli.md/child"]):
             supplied = {**licenses, collision: b"notice"}
@@ -513,13 +511,13 @@ class PackageValidationTests(unittest.TestCase):
                 archive = self.root / f"collision-{index}.{suffix}"
                 with self.subTest(name=collision, kind=suffix), self.assertRaises(RuntimeError):
                     if suffix == "zip":
-                        write_cli_zip(binary, alternate, archive, supplied, True, docs)
+                        write_cli_zip(binary, archive, supplied, True, docs)
                     else:
                         write_single_binary_tar(binary, archive, supplied, docs)
                 self.assertFalse(archive.exists())
 
     def test_tar_document_defects_fail_before_any_extraction(self):
-        binary, _, licenses = self.zip_inputs()
+        binary, licenses = self.zip_inputs()
         docs = self.documentation_inputs()
         valid = self.root / "documented.tar.gz"
         write_single_binary_tar(binary, valid, licenses, docs)
@@ -553,7 +551,7 @@ class PackageValidationTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "Unix tar installation creates relative symlinks")
     def test_tar_offline_guides_preserve_relative_aliases_and_all_notices(self):
-        binary, _, licenses = self.zip_inputs()
+        binary, licenses = self.zip_inputs()
         docs = self.documentation_inputs()
         archive = self.root / "documented.tar.gz"
         write_single_binary_tar(binary, archive, licenses, docs)
@@ -563,9 +561,9 @@ class PackageValidationTests(unittest.TestCase):
         self.assertEqual(set(record["documentation"]), set(DOCUMENTATION_PATHS))
         for name, content in {**licenses, **docs}.items():
             self.assertEqual((installed / name).read_bytes(), content)
-        for name in ["mkai", "markitai-mcp"]:
-            self.assertEqual(os.readlink(installed / name), "markitai")
-            self.assertEqual(identity(installed / name), identity(binary))
+        self.assertEqual(os.readlink(installed / "markitai-mcp"), "markitai")
+        self.assertEqual(identity(installed / "markitai-mcp"), identity(binary))
+        self.assertFalse((installed / "mkai").exists())
 
     def test_common_packages_include_all_portable_notices(self):
         source = Path(__file__).resolve().parents[1]
@@ -642,16 +640,13 @@ for line in sys.stdin:
 
     def test_windows_zip_contains_regular_mcp_bytes_with_matching_identity(self):
         binary = self.root / "markitai.exe"
-        alternate = self.root / "mkai.exe"
         binary.write_bytes(b"MZ" + bytes(range(256)) * 7)
-        alternate.write_bytes(b"MZ alternate CLI")
         archive = self.root / "windows.zip"
         licenses = {"LICENSE": b"license", "licenses/example/LICENSE": b"upstream"}
-        write_cli_zip(binary, alternate, archive, licenses, True)
+        write_cli_zip(binary, archive, licenses, True)
         with zipfile.ZipFile(archive) as bundle:
-            self.assertEqual(set(bundle.namelist()), {"markitai.exe", "mkai.exe", "markitai-mcp.exe", *licenses})
+            self.assertEqual(set(bundle.namelist()), {"markitai.exe", "markitai-mcp.exe", *licenses})
             self.assertEqual(bundle.read("markitai-mcp.exe"), binary.read_bytes())
-            self.assertEqual(bundle.read("mkai.exe"), alternate.read_bytes())
             self.assertFalse(any(name.endswith(".cmd") for name in bundle.namelist()))
             for name, content in licenses.items():
                 self.assertEqual(bundle.read(name), content)
@@ -661,13 +656,13 @@ for line in sys.stdin:
         binary = self.root / "markitai"
         binary.write_bytes(b"native CLI")
         archive = self.root / "unix.zip"
-        write_cli_zip(binary, binary, archive, {}, False)
+        write_cli_zip(binary, archive, {}, False)
         with zipfile.ZipFile(archive) as bundle:
             alias = bundle.getinfo("markitai-mcp")
             self.assertEqual(alias.external_attr >> 16, 0o120777)
             self.assertEqual(bundle.read(alias), b"markitai")
         installed = self.root / "Unix 安装 with spaces"
-        record = extract_cli_zip(archive, installed, binary, binary, {}, False)
+        record = extract_cli_zip(archive, installed, binary, {}, False)
         self.assertTrue((installed / "markitai-mcp").is_symlink())
         self.assertEqual(os.readlink(installed / "markitai-mcp"), "markitai")
         self.assertEqual(record["mcp_alias"]["kind"], "symlink")
@@ -794,7 +789,7 @@ for line in sys.stdin:
             digest = base64.urlsafe_b64encode(hashlib.sha256(b"program bytes").digest()).rstrip(b"=").decode()
             self.assertIn(["markitai/reader", "sha256=" + digest, "13"], rows)
 
-    def test_windows_zip_supports_tiny_launcher_shim_for_mkai_and_mcp(self):
+    def test_windows_zip_supports_tiny_launcher_shim_for_mcp(self):
         from ci_packages import windows_shim_command
         binary = self.root / "markitai.exe"
         shim = self.root / "markitai-shim.exe"
@@ -802,12 +797,12 @@ for line in sys.stdin:
         shim.write_bytes(b"MZ" + b"tiny-shim")
         archive = self.root / "shimmed.zip"
         licenses = {"LICENSE": b"MIT", "NOTICE": b"notice"}
-        write_cli_zip(binary, shim, archive, licenses, True, mcp=shim)
+        write_cli_zip(binary, archive, licenses, True, mcp=shim)
         installed = self.root / "installed-shim"
-        record = extract_cli_zip(archive, installed, binary, shim, licenses, True, mcp=shim)
+        record = extract_cli_zip(archive, installed, binary, licenses, True, mcp=shim)
         self.assertEqual(record["mcp_alias"]["kind"], "launcher_shim")
         self.assertEqual(identity(installed / "markitai.exe"), identity(binary))
-        self.assertEqual(identity(installed / "mkai.exe"), identity(shim))
+        self.assertFalse((installed / "mkai.exe").exists())
         self.assertEqual(identity(installed / "markitai-mcp.exe"), identity(shim))
         cmd = windows_shim_command(Path(__file__).resolve().parents[1], "x86_64-pc-windows-msvc", shim)
         self.assertEqual(cmd[0], "rustc")

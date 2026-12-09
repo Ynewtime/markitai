@@ -18,7 +18,6 @@ import markitai
 
 COMMANDS = {
     "markitai": "markitai._cli:markitai",
-    "mkai": "markitai._cli:mkai",
     "markitai-mcp": "markitai._cli:markitai_mcp",
 }
 
@@ -48,8 +47,7 @@ class CommandTests(unittest.TestCase):
 
     def test_the_commands_run_the_native_program_by_their_names(self):
         version = markitai.__version__
-        for name, function in (("markitai", "markitai"), ("mkai", "mkai"),
-                               ("markitai-mcp", "markitai_mcp")):
+        for name, function in (("markitai", "markitai"), ("markitai-mcp", "markitai_mcp")):
             run = self.run_python(f"import sys\nsys.argv[1:] = ['--version']\n"
                                   f"from markitai._cli import {function}\n{function}()\n"
                                   "raise SystemExit('the program returned')")

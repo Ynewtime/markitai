@@ -24,11 +24,11 @@
 an output folder are options, as in
 
   release_build.py cli --target aarch64-apple-darwin --output dist
-  release_build.py smoke --target aarch64-apple-darwin dist/markitai-v*-aarch64-apple-darwin.tar.gz
+  release_build.py smoke --target aarch64-apple-darwin dist/markitai-cli-v*-aarch64-apple-darwin.tar.gz
 
-Archives are `markitai-v<version>-<target>.tar.gz` (`.zip` on Windows) with
-the executables at the root: `markitai` and relative `mkai`/`markitai-mcp`
-links on Unix, three EXEs on Windows, beside the license notices and offline
+Archives are `markitai-cli-v<version>-<target>.tar.gz` (`.zip` on Windows) with
+the executables at the root: `markitai` and relative `markitai-mcp`
+link on Unix, two EXEs on Windows, beside the license notices and offline
 guides `ci_packages.py` defines. The setup scripts (`scripts/install/`) read
 these names. Nothing here signs or publishes.
 """
@@ -312,10 +312,10 @@ UNIX_ARCHIVE_COMPRESSIONS = ("gz", "xz", "zst")
 
 def archive_name(version, target, compression="gz"):
     if target in WINDOWS_TARGETS:
-        return f"markitai-v{version}-{target}.zip"
+        return f"markitai-cli-v{version}-{target}.zip"
     if compression not in UNIX_ARCHIVE_COMPRESSIONS:
         raise ValueError(f"Unsupported archive compression: {compression}")
-    return f"markitai-v{version}-{target}.tar.{compression}"
+    return f"markitai-cli-v{version}-{target}.tar.{compression}"
 
 
 def glibc_requirement(path):
@@ -432,10 +432,10 @@ def build_cli(target, output, compression="gz", also_xz=False):
     documentation = cli_documentation(ROOT)
     extra_archives = []
     if windows:
-        # Tiny (~4 KiB) zero-CRT Win32 launcher shim for mkai.exe and markitai-mcp.exe
-        # avoids triplicating the full ~50 MB markitai.exe inside the non-solid ZIP.
+        # Tiny (~4 KiB) zero-CRT Win32 launcher shim for markitai-mcp.exe
+        # avoids duplicating the full ~50 MB markitai.exe inside the non-solid ZIP.
         shim = build_windows_shim(ROOT, target, release, environment)
-        write_cli_zip(binary, shim, archive, licenses, True, documentation, mcp=shim)
+        write_cli_zip(binary, archive, licenses, True, documentation, mcp=shim)
     else:
         write_single_binary_tar(binary, archive, licenses, documentation)
         if also_xz and compression != "xz":
@@ -461,7 +461,7 @@ def release_attribution(root):
 
 def archive_attribution(archive):
     """The attribution files of a CLI archive: everything but the executables and guides."""
-    skip = {"markitai", "mkai", "markitai-mcp", "markitai.exe", "mkai.exe", "markitai-mcp.exe",
+    skip = {"markitai", "markitai-mcp", "markitai.exe", "markitai-mcp.exe",
             *cli_documentation(ROOT)}
     if archive.name.endswith(".zip"):
         with zipfile.ZipFile(archive) as bundle:
@@ -540,7 +540,7 @@ def extract_release_archive(archive, destination):
             names = bundle.namelist()
             if len(names) != len(set(names)) or not all(_safe_member(name) for name in names):
                 raise SystemExit("The ZIP has duplicate or unsafe member names")
-            for required in ["markitai.exe", "mkai.exe", "markitai-mcp.exe", "LICENSE", "NOTICE"]:
+            for required in ["markitai.exe", "markitai-mcp.exe", "LICENSE", "NOTICE"]:
                 if required not in names:
                     raise SystemExit(f"The ZIP lacks {required} at its root")
             for item in bundle.infolist():
@@ -555,13 +555,13 @@ def extract_release_archive(archive, destination):
             raise SystemExit("The archive has duplicate or unsafe member names")
         for member in members:
             if member.issym():
-                if member.name not in {"mkai", "markitai-mcp"} or member.linkname != "markitai":
+                if member.name != "markitai-mcp" or member.linkname != "markitai":
                     raise SystemExit(f"Unexpected link {member.name} -> {member.linkname}")
             elif not member.isfile():
                 raise SystemExit(f"Unexpected member type: {member.name}")
             elif member.mode & 0o111 and member.name != "markitai":
                 raise SystemExit(f"Only markitai is executable, not {member.name}")
-        for required in ["markitai", "mkai", "markitai-mcp", "LICENSE", "NOTICE"]:
+        for required in ["markitai", "markitai-mcp", "LICENSE", "NOTICE"]:
             if required not in names:
                 raise SystemExit(f"The archive lacks {required} at its root")
         if bundle.getmember("markitai").mode & 0o777 != 0o755:
@@ -570,14 +570,13 @@ def extract_release_archive(archive, destination):
     return {"members": len(names)}
 
 
-def smoke_commands(markitai, mkai, mcp, version, work, environment, windows):
+def smoke_commands(markitai, mcp, version, work, environment, windows):
     """The installed-package probes ci_packages runs, on whichever entry points the package installs."""
     results = {}
-    for name, command in [("markitai", markitai), ("mkai", mkai)]:
-        reported = capture([command, "--version"], cwd=work, env=environment).strip()
-        if reported.split()[-1:] != [version]:
-            raise SystemExit(f"{name} --version reported {reported!r}, not {version}")
-        results[name] = reported
+    reported = capture([markitai, "--version"], cwd=work, env=environment).strip()
+    if reported.split()[-1:] != [version]:
+        raise SystemExit(f"markitai --version reported {reported!r}, not {version}")
+    results["markitai"] = reported
     help_text = capture([mcp, "--help"], cwd=work, env=environment)
     if "mcp" not in help_text.lower() or "Commands:" in help_text:
         raise SystemExit("markitai-mcp did not select the MCP command")
@@ -609,7 +608,7 @@ def smoke_archive(archive, target):
         if problems:
             raise SystemExit("\n".join(problems))
         extension = ".exe" if windows else ""
-        names = [install / (name + extension) for name in ["markitai", "mkai", "markitai-mcp"]]
+        names = [install / (name + extension) for name in ["markitai", "markitai-mcp"]]
         verify_target_executable(names[0], target)
         if windows:
             for path in names:
@@ -677,7 +676,7 @@ def smoke_wheel(wheel, python, run_tests, release=True):
         run([interpreter, "-m", "pip", "install", "--no-index", "--no-deps", "--disable-pip-version-check", wheel],
             env=environment)
         extension = ".exe" if windows else ""
-        commands = [scripts / (name + extension) for name in ["markitai", "mkai", "markitai-mcp"]]
+        commands = [scripts / (name + extension) for name in ["markitai", "markitai-mcp"]]
         results = smoke_commands(*commands, version, work, environment, windows)
         if release and sys.platform == "darwin":
             where = capture([interpreter, "-c", "import markitai, os; print(os.path.dirname(markitai.__file__))"],
@@ -826,7 +825,7 @@ def main(argv=None):
     smoke = commands.add_parser("smoke", description="Extract a release archive and exercise the installed CLI.")
     smoke.add_argument("--target", required=True, help="the archive's target triple")
     smoke.add_argument("archives", nargs="+", type=Path,
-                       help="one or more markitai-v<version>-<target> archives that `cli` wrote")
+                       help="one or more markitai-cli-v<version>-<target> archives that `cli` wrote")
     wheel_smoke = commands.add_parser("smoke-wheel")
     wheel_smoke.add_argument("--python", default=sys.executable)
     wheel_smoke.add_argument("--no-tests", action="store_true", help="skip bindings/python/tests")

@@ -1,7 +1,7 @@
 """Package a cross-target Unix CLI or either native Windows MSVC64 CLI.
 
-Unix targets retain the single-binary tar and relative aliases. Windows targets
-require their own native host, produce a ZIP with three real EXE entries, and
+Unix targets retain the single-binary tar and relative `markitai-mcp` alias. Windows targets
+require their own native host, produce a ZIP with two real EXE entries, and
 build the CLI with a static CRT in a dedicated target directory. They verify
 PE architecture and runtime imports before exercising the installed CLI and MCP
 protocol.
@@ -179,7 +179,7 @@ def main(argv=None):
             run("build", command, env=cli_environment)
             record["cli_build"] = {"target": args.target, "crt": "static", "release_directory": str(release)}
         else:
-            run("build", ["cargo", "build", "--release", "--locked", "-p", "markitai-cli", "--bins", "--target", args.target])
+            run("build", ["cargo", "build", "--release", "--locked", "-p", "markitai-cli", "--bin", "markitai", "--target", args.target])
         record["source_after_build"] = snapshot()
         if record["source_before"] != record["source_after_build"]:
             raise RuntimeError("Source bytes changed during the build")
@@ -202,19 +202,19 @@ def main(argv=None):
         cli_docs = cli_documentation(root)
         unpacked = work / "CLI 安装 with spaces"
         if windows:
-            # Tiny (~4 KiB) zero-CRT Win32 launcher shim for mkai.exe and markitai-mcp.exe
-            # forwards verbatim argv[0] to sibling markitai.exe without triplicating the binary.
+            # Tiny (~4 KiB) zero-CRT Win32 launcher shim for markitai-mcp.exe
+            # forwards verbatim argv[0] to sibling markitai.exe without duplicating the binary.
             shim = build_windows_shim(root, args.target, release, cli_environment)
             verify_target_executable(shim, args.target)
-            archive = output / f"markitai-{version}-{args.target}.zip"
-            write_cli_zip(binary, shim, archive, cli_licenses, True, cli_docs, mcp=shim)
-            record["cli_zip"] = extract_cli_zip(archive, unpacked, binary, shim, cli_licenses, True, cli_docs, mcp=shim)
+            archive = output / f"markitai-cli-v{version}-{args.target}.zip"
+            write_cli_zip(binary, archive, cli_licenses, True, cli_docs, mcp=shim)
+            record["cli_zip"] = extract_cli_zip(archive, unpacked, binary, cli_licenses, True, cli_docs, mcp=shim)
             record["windows_cli_runtime"] = {
                 name: verify_windows_cli_runtime(unpacked / name, args.target)
-                for name in ["markitai.exe", "mkai.exe", "markitai-mcp.exe"]
+                for name in ["markitai.exe", "markitai-mcp.exe"]
             }
         else:
-            archive = output / f"markitai-{version}-{args.target}-single-binary.tar.gz"
+            archive = output / f"markitai-cli-v{version}-{args.target}-single-binary.tar.gz"
             write_single_binary_tar(binary, archive, cli_licenses, cli_docs)
             record["single_binary_cli"] = extract_single_binary_tar(archive, unpacked, binary, cli_licenses, cli_docs)
         record["artifacts"] = {archive.name: identity(archive)}
@@ -229,9 +229,6 @@ def main(argv=None):
         else:
             if reported.returncode or reported.stdout.split()[-1:] != [version]:
                 raise RuntimeError(f"Archived executable reported {reported.stdout!r}")
-            alias = run("alias-version", [unpacked / ("mkai" + extension), "--version"], cwd=unpacked).strip()
-            if alias.split()[-1] != version:
-                raise RuntimeError("Archived mkai alias reported a different version")
             help_text = run("mcp-alias-help", [unpacked / ("markitai-mcp" + extension), "--help"], cwd=unpacked)
             if "mcp" not in help_text.lower() or "Commands:" in help_text:
                 raise RuntimeError("Archived MCP alias did not select the MCP subcommand")
@@ -251,7 +248,7 @@ def main(argv=None):
             doctor_log = output / "logs" / "installed-doctor.log"
             doctor = doctor_probe(unpacked / ("markitai" + extension), work, environment, doctor_log)
             doctor["log_identity"] = identity(doctor_log)
-            record["executed"] = {"ran": True, "version": reported.stdout.strip(), "alias_version": alias,
+            record["executed"] = {"ran": True, "version": reported.stdout.strip(),
                                   "mcp_protocol": protocol, "doctor": doctor}
         record["source_after"] = snapshot()
         if record["source_before"] != record["source_after"]:

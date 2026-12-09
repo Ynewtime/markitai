@@ -191,11 +191,11 @@ jobs:
         if: '!matrix.cross'
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: python scripts/release_build.py smoke --target "$TARGET" dist/markitai-v"$VERSION"-"$TARGET".*
+        run: python scripts/release_build.py smoke --target "$TARGET" dist/markitai-cli-v"$VERSION"-"$TARGET".*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-${{ matrix.target }}
-          path: dist/markitai-v*
+          path: dist/markitai-cli-v*
           if-no-files-found: error
           retention-days: 14
 
@@ -283,7 +283,7 @@ jobs:
       - name: Install and exercise the archive
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: python scripts/release_build.py smoke --target "$TARGET" dist/markitai-v"$VERSION"-"$TARGET".*
+        run: python scripts/release_build.py smoke --target "$TARGET" dist/markitai-cli-v"$VERSION"-"$TARGET".*
       - name: Install and exercise the wheel
         run: python scripts/release_build.py smoke-wheel dist/*.whl
 

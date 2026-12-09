@@ -34,7 +34,6 @@ Changelog = "https://github.com/Ynewtime/markitai/blob/main/CHANGELOG.md"
 # The command-line program, which runs in the native extension.
 [project.scripts]
 markitai = "markitai._cli:markitai"
-mkai = "markitai._cli:mkai"
 markitai-mcp = "markitai._cli:markitai_mcp"
 
 # Python markitai's extras, kept as names so that an existing
