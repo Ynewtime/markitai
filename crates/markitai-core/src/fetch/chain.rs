@@ -619,4 +619,51 @@ mod tests {
             "No strategy could read the page: HTTP 503 from the defuddle service"
         );
     }
+
+    #[test]
+    fn a_static_login_refusal_skips_the_unauthenticated_browser_and_tries_remote() {
+        let x_status = url::Url::parse("https://x.com/foxshuo/status/2130328664705536184").unwrap();
+        let login = sites::Shown::html(
+            &x_status,
+            r#"<html><body><main><div>This post is only available in the X app</div></main></body></html>"#,
+        )
+        .refusal()
+        .and_then(sites::Refusal::message)
+        .expect("X login refusal");
+        assert!(login.contains(sites::LOGIN_PAGE), "{login}");
+
+        // With remote allowed: skips browser, defuddle succeeds with read_past_notice.
+        let run = Run::new(Err(Error::Fetch(login.clone())))
+            .browser(Err(Error::Fetch(
+                "Browser wait_for_selector timed out".into(),
+            )))
+            .remote_ok(Service::Defuddle);
+        let outcome = run.go(&DEFAULT).unwrap();
+        assert_eq!(text(&outcome), "from defuddle");
+        assert!(
+            !run.rendered.get(),
+            "unauthenticated browser must be skipped on login refusal"
+        );
+        assert_eq!(*run.asked.borrow(), [Service::Defuddle]);
+        let FetchContent::Document(document) = &outcome.content else {
+            panic!()
+        };
+        assert!(
+            document
+                .warnings
+                .iter()
+                .any(|w| w.contains("X showed a login page instead of the page")),
+            "{:?}",
+            document.warnings
+        );
+
+        // Without remote consent: skips browser and preserves the X login refusal.
+        let run = Run::new(Err(Error::Fetch(login.clone())))
+            .browser(Err(Error::Fetch(
+                "Browser wait_for_selector timed out".into(),
+            )))
+            .ready(|_| Readiness::SkipAll(None));
+        assert_eq!(run.go(&DEFAULT).err().unwrap().to_string(), login);
+        assert!(!run.rendered.get());
+    }
 }

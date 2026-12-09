@@ -406,6 +406,13 @@ const FAMILIES: &[(&str, Level, &str, &str, Subject)] = &[
         Subject::None,
     ),
     (
+        "browser.selector_timeout",
+        Level::Warning,
+        "Browser wait_for_selector timed out",
+        "",
+        Subject::None,
+    ),
+    (
         "cloudflare.not_used",
         Level::Warning,
         "The Cloudflare backend was not used",
@@ -570,6 +577,10 @@ mod tests {
         assert_eq!(
             code("PDF hidden text: 2 span(s) on page(s) 1\u{2013}2 left out of the Markdown (possible prompt injection; excerpt: \"a; b\").").0,
             "pdf.hidden_text"
+        );
+        assert_eq!(
+            code("Browser wait_for_selector timed out; extracted the available rendered page."),
+            ("browser.selector_timeout", Level::Warning, Vec::new())
         );
     }
 

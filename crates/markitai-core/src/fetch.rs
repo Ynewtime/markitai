@@ -1348,7 +1348,7 @@ fn browser_quality_failure(error: &Error) -> bool {
             message == JS_REQUIRED
                 || message == JS_EMPTY
                 || message.contains("HTML challenge page cannot be extracted")
-                || sites::refusal_page(message)
+                || message.contains(sites::VERIFICATION_PAGE)
                 || message == "URL returned no extractable content"
         }
         Error::Conversion(message) => message == "HTML contains no extractable content",

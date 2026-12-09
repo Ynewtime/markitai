@@ -163,13 +163,42 @@ fn author(
     (name, handle)
 }
 
+/// Whether `element` sits inside a link, button or author header within `post`,
+/// such as `<a href="/handle"><div dir="auto">Name</div></a>` in late-2026 X
+/// markup or `[data-testid="User-Name"]` in older React markup.
+fn inside_post_chrome(element: ElementRef<'_>, post: ElementRef<'_>) -> bool {
+    element
+        .ancestors()
+        .take_while(|node| node.id() != post.id())
+        .filter_map(ElementRef::wrap)
+        .any(|parent| {
+            matches!(parent.value().name(), "a" | "button")
+                || parent.value().attribute("data-testid") == Some("User-Name")
+        })
+}
+
 /// The element holding a post's text.
 fn text_element<'a>(
     post: ElementRef<'a>,
     exclude: Option<ElementRef<'_>>,
 ) -> Option<ElementRef<'a>> {
-    post.select(&selector(r#"[data-testid="tweetText"], div[dir="auto"]"#))
+    if let Some(tweet_text) = post
+        .select(&selector(r#"[data-testid="tweetText"]"#))
         .find(|element| !inside(*element, exclude))
+    {
+        return Some(tweet_text);
+    }
+    let mut fallback = None;
+    for element in post.select(&selector(r#"div[dir="auto"]"#)) {
+        if inside(element, exclude) || inside_post_chrome(element, post) {
+            continue;
+        }
+        if element.value().attribute("lang").is_some() {
+            return Some(element);
+        }
+        fallback.get_or_insert(element);
+    }
+    fallback
 }
 
 /// A post's text as Markdown paragraphs, one per line of the post.
@@ -263,24 +292,33 @@ fn video_files(document: &Html) -> HashMap<String, String> {
         if !text.contains("video/mp4") {
             continue;
         }
+        let normalized = if text.contains("\\\"") {
+            std::borrow::Cow::Owned(text.replace("\\\"", "\""))
+        } else {
+            std::borrow::Cow::Borrowed(text.as_str())
+        };
         let unescape = |value: &str| {
             value
+                .replace("\\\\/", "/")
                 .replace("\\/", "/")
+                .replace("\\\\u002F", "/")
                 .replace("\\u002F", "/")
+                .replace("\\\\u002f", "/")
                 .replace("\\u002f", "/")
+                .replace("\\\\u0026", "&")
                 .replace("\\u0026", "&")
         };
-        let starts: Vec<_> = MEDIA_URL.captures_iter(&text).collect();
+        let starts: Vec<_> = MEDIA_URL.captures_iter(&normalized).collect();
         for (index, captures) in starts.iter().enumerate() {
             let whole = captures.get(0).expect("match");
             let end = starts
                 .get(index + 1)
-                .map_or(text.len(), |next| next.get(0).expect("match").start());
+                .map_or(normalized.len(), |next| next.get(0).expect("match").start());
             let Some(key) = poster_key(&unescape(&captures[1])) else {
                 continue;
             };
             let best = MP4_VARIANT
-                .find_iter(&text[whole.end()..end])
+                .find_iter(&normalized[whole.end()..end])
                 .filter_map(|variant| {
                     let variant = variant.as_str();
                     let url = unescape(&VARIANT_URL.captures(variant)?[1]);
@@ -1863,5 +1901,108 @@ vault/
         ] {
             assert_eq!(original_image(other), other);
         }
+    }
+
+    #[test]
+    fn late_2026_author_dir_auto_is_skipped_for_post_text_and_media_only_posts() {
+        let dec2026_article = |handle: &str, name: &str, id: &str, text: &str, extra: &str| {
+            let body = if text.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div dir="auto" lang="en"><span>{text}</span></div>"#)
+            };
+            format!(
+                r#"<article><div><a href="/{handle}"><div class="truncate" dir="auto"><span>{name}</span></div></a>
+                <a href="/{handle}"><span>@{handle}</span></a>
+                <button><div dir="auto">Follow</div></button></div>
+                {body}{extra}
+                <div><a href="/{handle}/status/{id}">Dec 8, 2026</a></div>
+                <div data-engagement-action="like"><button aria-label="Like"><span>99</span></button></div></article>"#
+            )
+        };
+        let main = dec2026_article(
+            "GoogleDeepMind",
+            "Google DeepMind",
+            "2130347348953845824",
+            "Nano Banana 3 is here.",
+            "",
+        );
+        let reply = format!(
+            r#"<li><div role="link" data-href="/whoisonkar_/status/2130347348953845999">{}</div></li>"#,
+            dec2026_article(
+                "whoisonkar_",
+                "Onkar",
+                "2130347348953845999",
+                "Great release!",
+                ""
+            )
+        );
+        let doc = extract_html(
+            &page(&main, &reply),
+            Some("https://x.com/GoogleDeepMind/status/2130347348953845824"),
+        )
+        .unwrap();
+        assert!(
+            doc.markdown.starts_with("Nano Banana 3 is here."),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("> Great release!"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("Follow"), "{}", doc.markdown);
+        assert_eq!(doc.metadata["author"], "@GoogleDeepMind");
+        assert_eq!(doc.metadata["author_name"], "Google DeepMind");
+
+        // Media-only post with dir="auto" author name must keep only the media,
+        // never mistaking the author display name for the post body.
+        let photo = r#"<a aria-label="Image" href="/GoogleDeepMind/status/2130347348953845824/photo/1"><img src="https://pbs.twimg.com/media/ONLY?format=jpg&amp;name=medium"></a>"#;
+        let media_only = dec2026_article(
+            "GoogleDeepMind",
+            "Google DeepMind",
+            "2130347348953845824",
+            "",
+            photo,
+        );
+        let doc = extract_html(
+            &page(&media_only, ""),
+            Some("https://x.com/GoogleDeepMind/status/2130347348953845824"),
+        )
+        .unwrap();
+        assert_eq!(
+            doc.markdown,
+            "![](https://pbs.twimg.com/media/ONLY?format=jpg&name=orig)"
+        );
+        assert!(doc.metadata.get("description").is_none());
+    }
+
+    #[test]
+    fn gen1_react_prefers_tweet_text_over_user_name_dir_auto() {
+        let html = r#"<html><body><div data-testid="primaryColumn"><article data-testid="tweet">
+            <div data-testid="User-Name"><div dir="auto"><span>Ada Lovelace</span></div>
+            <a href="/ada"><span>@ada</span></a></div>
+            <div data-testid="tweetText"><span>Analytical Engine notes.</span></div>
+            <time datetime="2025-03-15T08:30:00.000Z">8:30 AM · Mar 15, 2025</time>
+        </article></div></body></html>"#;
+        let doc = extract_html(html, Some("https://x.com/ada/status/1")).unwrap();
+        assert_eq!(doc.markdown, "Analytical Engine notes.");
+        assert_eq!(doc.metadata["author"], "@ada");
+    }
+
+    #[test]
+    fn escaped_json_stream_video_variants_are_extracted() {
+        let stream = r#"<script>self.__next_f.push([1,"GraphQLRequestStream.Completed:{\"media_url_https\":\"https://pbs.twimg.com/amplify_video_thumb/2130345910605393920/img/ZYoMKVbzCzNjz9_v.jpg\",\"type\":\"video\",\"video_info\":{\"variants\":[{\"content_type\":\"application/x-mpegURL\",\"url\":\"https://video.twimg.com/amplify_video/2130345910605393920/pl/a.m3u8\"},{\"bitrate\":256000,\"content_type\":\"video/mp4\",\"url\":\"https://video.twimg.com/amplify_video/2130345910605393920/vid/avc1/480x270/small.mp4?tag=29\"},{\"bitrate\":10368000,\"content_type\":\"video/mp4\",\"url\":\"https://video.twimg.com/amplify_video/2130345910605393920/vid/avc1/1920x1080/full.mp4?tag=29\"}]}}"])</script>"#;
+        let player = r#"<div><video poster="https://pbs.twimg.com/amplify_video_thumb/2130345910605393920/img/ZYoMKVbzCzNjz9_v?format=jpg&amp;name=medium"></video></div>"#;
+        let main = article("ada", "Ada", ID, "Dec 8, 2026", "Video demo", player);
+        let html = format!("{}{stream}", page(&main, ""));
+        let doc = extract_html(&html, Some(STATUS)).unwrap();
+        assert_eq!(
+            doc.markdown,
+            "Video demo\n\n[![Video](https://pbs.twimg.com/amplify_video_thumb/2130345910605393920/img/ZYoMKVbzCzNjz9_v?format=jpg&name=medium)](https://video.twimg.com/amplify_video/2130345910605393920/vid/avc1/1920x1080/full.mp4?tag=29)"
+        );
+        let scripts = super::video_data_scripts(&html);
+        assert!(scripts.contains("video/mp4") && scripts.contains("media_url_https"));
     }
 }

@@ -101,6 +101,12 @@ const SITES: &[Site] = &[
         cause: "refuses automated clients behind a Cloudflare bot check",
         cookies: None,
     },
+    Site {
+        name: "X",
+        domains: &["x.com", "twitter.com"],
+        cause: "requires signing in to view restricted posts",
+        cookies: Some("x.com"),
+    },
 ];
 
 fn site_of(host: &str) -> Option<&'static Site> {
@@ -188,14 +194,15 @@ fn json_said(value: &Value) -> Option<String> {
 /// The marker of failures a verification page produces; `auto` renders such a
 /// page with the local browser, which an ordinary visitor's page needs.
 pub(super) const VERIFICATION_PAGE: &str = "served a verification page";
-/// The marker of failures a login page produces, routed like a verification.
+/// The marker of failures a login page produces; an unauthenticated local
+/// browser cannot sign in, so `auto` skips it and moves on to any permitted
+/// remote reader (or reports the login refusal).
 pub(super) const LOGIN_PAGE: &str = "served a login page";
 /// The words that end a remote service's failure whose reading was the
 /// site's refusal rather than the page (see [`Refusal::read_by`]).
 const INSTEAD: &str = "instead of the content";
 
-/// Whether a failure is a site's verification or login page, which `auto`
-/// gives to the local browser.
+/// Whether a failure is a site's verification or login page.
 pub(super) fn refusal_page(message: &str) -> bool {
     message.contains(VERIFICATION_PAGE) || message.contains(LOGIN_PAGE)
 }
@@ -729,6 +736,34 @@ impl<'a> Shown<'a> {
         if verification {
             return Some(Refusal::Verification(site));
         }
+        // X serves a tombstone placeholder without `<article>` for
+        // age-restricted or login-gated posts; normal posts always carry an
+        // `<article>` with text.
+        if site.name == "X"
+            && !self.article
+            && matches!(
+                host.as_str(),
+                "x.com"
+                    | "www.x.com"
+                    | "mobile.x.com"
+                    | "twitter.com"
+                    | "www.twitter.com"
+                    | "mobile.twitter.com"
+            )
+            && (markup.contains("BlurredMediaTombstone")
+                || (self.markup.is_some()
+                    && (says("Age-restricted adult content")
+                        || says("This post is only available in the X app")))
+                || (self.markup.is_none()
+                    && self.words() <= 120
+                    && (self.text.contains(
+                        "Age-restricted adult content. This content might not be appropriate",
+                    ) || self
+                        .text
+                        .contains("This post is only available in the X app"))))
+        {
+            return Some(Refusal::Login(site));
+        }
         // A site that expects a login and shows only the request for one.
         let folded = format!("{} {}", self.title, self.text).to_lowercase();
         (site.cookies.is_some()
@@ -1251,5 +1286,50 @@ mod tests {
         // An answer longer than a refused answer's words is not one.
         let long = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(9000));
         assert!(read(QUESTION, &long).is_none());
+    }
+
+    #[test]
+    fn x_age_restricted_tombstone_is_a_login_refusal_while_normal_posts_are_not() {
+        let status = Url::parse("https://x.com/foxshuo/status/2130328664705536184").unwrap();
+        let tombstone = r#"<html><head><title>X</title><meta property="og:description" content="Age-restricted adult content. This content might not be appropriate for people under 18 years old. To view this media, you’ll need to log in to X."></head><body><main><div>Sensitive Content</div><div>This post is only available in the X app</div><div>Scan to get app</div></main><script>{"tombstone":{"__typename":"BlurredMediaTombstone"}}</script></body></html>"#;
+        let refusal = Shown::html(&status, tombstone).refusal().unwrap();
+        let message = refusal.message().unwrap();
+        assert!(
+            message.starts_with("X served a login page instead of the content"),
+            "{message}"
+        );
+        assert!(message.contains("x.com"), "{message}");
+        assert!(message.contains("fetch.playwright.cookies"), "{message}");
+        assert!(refusal_page(&message) && says_what_works(&message));
+
+        // Rendered DOM with scripts stripped still matches via visible tombstone copy.
+        let dom_only = "<html><body><main><div>Sensitive Content</div><div>This post is only available in the X app</div></main></body></html>";
+        assert!(matches!(
+            Shown::html(&status, dom_only).refusal(),
+            Some(Refusal::Login(_))
+        ));
+
+        // twitter.com host also matches.
+        let twitter = Url::parse("https://twitter.com/foxshuo/status/2130328664705536184").unwrap();
+        assert!(matches!(
+            Shown::html(&twitter, dom_only).refusal(),
+            Some(Refusal::Login(_))
+        ));
+
+        // Normal tweet with `<article>` is NEVER classified as a tombstone, even
+        // if its text discusses age-restricted notices or quotes one.
+        let normal = r#"<html><body><main><article><div dir="auto" lang="en">Age-restricted adult content notice test. This post is only available in the X app.</div></article><script>{"__typename":"BlurredMediaTombstone"}</script></main></body></html>"#;
+        assert!(Shown::html(&status, normal).refusal().is_none());
+
+        // Help pages on help.x.com documenting the notice are not tombstones.
+        let help = Url::parse("https://help.x.com/en/rules-and-policies/notices-on-x").unwrap();
+        assert!(
+            Shown::html(
+                &help,
+                "<html><body><main><p>Age-restricted adult content policy.</p></main></body></html>"
+            )
+            .refusal()
+            .is_none()
+        );
     }
 }

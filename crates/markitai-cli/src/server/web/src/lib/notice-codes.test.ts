@@ -54,3 +54,12 @@ test("codes are kept only when they pair one to one with the warnings", () => {
   const cost = "Cost is incomplete: 1 request to some-model has no reviewed price.";
   assert.deepEqual(rowEntries(item([cost, layout], ["llm.cost_incomplete", "pdf.layout"])).map((entry) => entry.code), ["pdf.layout"]);
 });
+
+test("browser.selector_timeout warning is localized in every language", () => {
+  const warning = "Browser wait_for_selector timed out; extracted the available rendered page.";
+  const [group] = groupNotices(noticeEntries(item([warning], ["browser.selector_timeout"])));
+  assert.equal(group!.kind, "code:browser.selector_timeout");
+  assert.equal(en.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages), "Waiting for the page content timed out; the page was extracted as loaded");
+  assert.match(zh.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages), /超时/);
+  assert.match(ja.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages), /タイムアウト/);
+});

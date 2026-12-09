@@ -158,6 +158,11 @@ const TITLES: Record<string, Record<Locale, Title>> = {
     zh: () => "网页截图失败；已保留页面文字",
     ja: () => "ページのスクリーンショットに失敗しました。ページの文字は残しています",
   },
+  "browser.selector_timeout": {
+    en: () => "Waiting for the page content timed out; the page was extracted as loaded",
+    zh: () => "等待页面内容超时；已提取当前已加载的页面",
+    ja: () => "ページ内容の待機がタイムアウトしました。読み込み済みのページを抽出しました",
+  },
   "cloudflare.not_used": {
     en: (c) => n(c, "Cloudflare was not used for a file: OCR and screenshots need the local reader", "Cloudflare was not used for {n} files: OCR and screenshots need the local reader"),
     zh: () => "有文件未使用 Cloudflare：OCR 和截图需要本地读取",
