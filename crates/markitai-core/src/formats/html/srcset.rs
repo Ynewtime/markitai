@@ -208,11 +208,14 @@ pub(super) fn image(element: &scraper::node::Element) -> Option<&str> {
         let Some(set) = attribute(name) else {
             continue;
         };
-        let all = candidates(set);
-        let Some(top) = largest(&all).filter(|candidate| !placeholder(candidate.url)) else {
+        let usable: Vec<_> = candidates(set)
+            .into_iter()
+            .filter(|candidate| !placeholder(candidate.url))
+            .collect();
+        let Some(top) = largest(&usable) else {
             continue;
         };
-        return if replaces(plain, top, &all, element) {
+        return if replaces(plain, top, &usable, element) {
             Some(top.url)
         } else {
             plain
@@ -415,6 +418,26 @@ mod tests {
             ),
             (r#"<img data-original="o.jpg" src="p.gif">"#, "o.jpg"),
             (r#"<img src="plain.jpg">"#, "plain.jpg"),
+        ] {
+            assert_eq!(shown(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn placeholder_candidates_are_filtered_before_selecting_largest_srcset_entry() {
+        for (html, expected) in [
+            (
+                r#"<img srcset="photo.png 1x, data:image/png;base64,AA== 2x">"#,
+                "photo.png",
+            ),
+            (
+                r#"<img src="data:image/gif;base64,R0lGOD" srcset="photo.png 400w, data:image/png;base64,AA== 1200w">"#,
+                "photo.png",
+            ),
+            (
+                r#"<img src="fallback.png" srcset="photo.png 2x, data:image/png;base64,AA== 800w">"#,
+                "photo.png",
+            ),
         ] {
             assert_eq!(shown(html), expected, "{html}");
         }

@@ -272,35 +272,74 @@ fn related_root(
     }
 }
 
-fn body_part(message: &Message<'_>, warnings: &mut Vec<String>) -> Option<usize> {
-    let mut plain = None;
-    let mut pending = vec![0usize];
-    while let Some(id) = pending.pop() {
-        let part = message.parts.get(id)?;
-        if attached(part) {
-            continue;
-        }
-        match &part.body {
-            PartType::Html(_) => return Some(id),
-            PartType::Text(_)
-                if part.content_type().is_none() || part.is_content_type("text", "plain") =>
-            {
-                plain.get_or_insert(id);
-            }
-            PartType::Multipart(children) => {
-                if part.is_content_type("multipart", "related") {
-                    if let Some(root) = related_root(message, part, children, warnings) {
-                        pending.push(root as usize);
-                    }
-                } else {
-                    pending.extend(children.iter().rev().map(|id| *id as usize));
-                }
-            }
-            // An attached RFC 822 message cannot become the outer message body.
-            _ => (),
+#[derive(Clone, Copy)]
+enum SelectedBody {
+    Html(usize),
+    Plain(usize),
+}
+
+impl SelectedBody {
+    fn id(self) -> usize {
+        match self {
+            Self::Html(id) | Self::Plain(id) => id,
         }
     }
-    plain
+}
+
+fn select_body(
+    message: &Message<'_>,
+    id: usize,
+    depth: usize,
+    warnings: &mut Vec<String>,
+) -> Option<SelectedBody> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let part = message.parts.get(id)?;
+    if attached(part) {
+        return None;
+    }
+    match &part.body {
+        PartType::Html(_) => Some(SelectedBody::Html(id)),
+        PartType::Text(_)
+            if part.content_type().is_none() || part.is_content_type("text", "plain") =>
+        {
+            Some(SelectedBody::Plain(id))
+        }
+        PartType::Multipart(children) => {
+            if part.is_content_type("multipart", "related") {
+                related_root(message, part, children, warnings)
+                    .and_then(|root| select_body(message, root as usize, depth + 1, warnings))
+            } else if part.is_content_type("multipart", "alternative") {
+                let mut plain = None;
+                for &child in children {
+                    match select_body(message, child as usize, depth + 1, warnings) {
+                        Some(html @ SelectedBody::Html(_)) => return Some(html),
+                        Some(fallback @ SelectedBody::Plain(_)) => {
+                            plain.get_or_insert(fallback);
+                        }
+                        None => {}
+                    }
+                }
+                plain
+            } else {
+                for &child in children {
+                    if let Some(selected) =
+                        select_body(message, child as usize, depth + 1, warnings)
+                    {
+                        return Some(selected);
+                    }
+                }
+                None
+            }
+        }
+        // An attached RFC 822 message cannot become the outer message body.
+        _ => None,
+    }
+}
+
+fn body_part(message: &Message<'_>, warnings: &mut Vec<String>) -> Option<usize> {
+    select_body(message, 0, 0, warnings).map(SelectedBody::id)
 }
 
 fn related_scope(message: &Message<'_>, parents: &[Option<usize>], mut id: usize) -> usize {
@@ -819,6 +858,48 @@ mod tests {
             doc.assets
                 .iter()
                 .any(|asset| asset.name.ends_with("example.html"))
+        );
+    }
+
+    #[test]
+    fn mixed_multipart_preserves_first_plain_body_over_later_inline_html() {
+        let mixed = message(multipart(
+            "mixed",
+            "outer",
+            &[
+                part("Content-Type: text/plain", b"Main plain text body."),
+                part(
+                    "Content-Type: text/html\r\nContent-Disposition: inline",
+                    b"<p>Supplemental inline HTML footer.</p>",
+                ),
+            ],
+        ));
+        let doc = extract(&mixed).unwrap();
+        assert!(
+            doc.markdown.contains("Main plain text body."),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("Supplemental inline HTML footer."),
+            "{}",
+            doc.markdown
+        );
+
+        let mixed_without_disposition = message(multipart(
+            "mixed",
+            "outer",
+            &[
+                part("Content-Type: text/plain", b"Primary body."),
+                part("Content-Type: text/html", b"<p>Later HTML part.</p>"),
+            ],
+        ));
+        let doc = extract(&mixed_without_disposition).unwrap();
+        assert!(doc.markdown.contains("Primary body."), "{}", doc.markdown);
+        assert!(
+            !doc.markdown.contains("Later HTML part."),
+            "{}",
+            doc.markdown
         );
     }
 

@@ -989,13 +989,22 @@ impl Reader<'_> {
         let date1904 = tree
             .descendant(Ns::Chart, "date1904")
             .is_some_and(|node| matches!(node.attr("val"), Some("1" | "true") | None));
-        let mut rows = Vec::new();
+        struct ChartSeries {
+            name: String,
+            xy: bool,
+            values: BTreeMap<usize, String>,
+            categories: BTreeMap<usize, String>,
+            count: usize,
+        }
+        let mut parsed = Vec::with_capacity(series.len());
         for (index, series) in series.iter().enumerate() {
             let name = series
                 .child(Ns::Chart, "tx")
                 .and_then(|n| n.descendant(Ns::Chart, "v"))
                 .map(|n| n.text.clone())
                 .unwrap_or_else(|| format!("Series {}", index + 1));
+            let xy = series.child(Ns::Chart, "xVal").is_some()
+                || series.child(Ns::Chart, "yVal").is_some();
             let values = cached_points(
                 series
                     .child(Ns::Chart, "val")
@@ -1008,29 +1017,82 @@ impl Reader<'_> {
                     .or_else(|| series.child(Ns::Chart, "xVal")),
                 date1904,
             )?;
-            if rows.is_empty() {
-                rows.push(vec!["Category".into()]);
-            }
-            rows[0].push(name);
             let count = values
                 .keys()
                 .chain(categories.keys())
                 .max()
                 .map_or(0, |i| i + 1);
-            if count.max(rows.len()).saturating_mul(index + 2) > 1_000_000 {
-                return Err(error("chart exceeds cell budget"));
+            parsed.push(ChartSeries {
+                name,
+                xy,
+                values,
+                categories,
+                count,
+            });
+        }
+        let has_category = parsed.iter().any(|series| !series.xy);
+        let max_count = parsed.iter().map(|series| series.count).max().unwrap_or(0);
+        let cols = usize::from(has_category)
+            + parsed
+                .iter()
+                .map(|series| if series.xy { 2 } else { 1 })
+                .sum::<usize>();
+        if max_count.saturating_add(1).saturating_mul(cols) > 1_000_000 {
+            return Err(error("chart exceeds cell budget"));
+        }
+        let mut rows = Vec::new();
+        if !parsed.is_empty() && max_count > 0 {
+            let mut header = Vec::with_capacity(cols);
+            if has_category {
+                header.push("Category".into());
             }
-            for row in 0..count {
-                if rows.len() <= row + 1 {
-                    rows.push(vec![
-                        categories
-                            .get(&row)
-                            .cloned()
-                            .unwrap_or_else(|| (row + 1).to_string()),
-                    ]);
+            for series in &parsed {
+                if series.xy {
+                    header.push(format!("{} (X)", series.name));
+                    header.push(format!("{} (Y)", series.name));
+                } else {
+                    header.push(series.name.clone());
                 }
-                rows[row + 1].resize(index + 1, String::new());
-                rows[row + 1].push(values.get(&row).cloned().unwrap_or_default());
+            }
+            rows.push(header);
+            for row in 0..max_count {
+                let mut line = Vec::with_capacity(cols);
+                if has_category {
+                    let category = parsed
+                        .iter()
+                        .find(|series| !series.xy && row < series.count)
+                        .map(|series| {
+                            series
+                                .categories
+                                .get(&row)
+                                .cloned()
+                                .unwrap_or_else(|| (row + 1).to_string())
+                        })
+                        .unwrap_or_default();
+                    line.push(category);
+                }
+                for series in &parsed {
+                    if series.xy {
+                        if row < series.count {
+                            let x = series.categories.get(&row).cloned().unwrap_or_else(|| {
+                                if series.categories.is_empty() && series.values.contains_key(&row)
+                                {
+                                    (row + 1).to_string()
+                                } else {
+                                    String::new()
+                                }
+                            });
+                            line.push(x);
+                            line.push(series.values.get(&row).cloned().unwrap_or_default());
+                        } else {
+                            line.push(String::new());
+                            line.push(String::new());
+                        }
+                    } else {
+                        line.push(series.values.get(&row).cloned().unwrap_or_default());
+                    }
+                }
+                rows.push(line);
             }
         }
         if rows.len() < 2 {
@@ -2033,6 +2095,49 @@ mod tests {
         // The 1904 date system counts from 1904-01-01, 1,462 days later.
         let markdown = convert(chart(r#"<c:date1904/>"#, series("Users", dates, users)));
         assert!(markdown.contains("| 2029-01-02 | 100 |"), "{markdown}");
+    }
+
+    #[test]
+    fn scatter_chart_series_keep_their_own_x_and_y_coordinates() {
+        let frame = r#"<p:graphicFrame><a:graphic><a:graphicData><c:chart r:id="rC"/></a:graphicData></a:graphic></p:graphicFrame>"#;
+        let xy_series = |name: &str, xs: &[&str], ys: &[&str]| {
+            let pts = |values: &[&str]| {
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| format!(r#"<c:pt idx="{i}"><c:v>{v}</c:v></c:pt>"#))
+                    .collect::<String>()
+            };
+            format!(
+                r#"<c:ser><c:tx><c:v>{name}</c:v></c:tx><c:xVal><c:numRef><c:numCache>{}</c:numCache></c:numRef></c:xVal><c:yVal><c:numRef><c:numCache>{}</c:numCache></c:numRef></c:yVal></c:ser>"#,
+                pts(xs),
+                pts(ys),
+            )
+        };
+        let chart = format!(
+            r#"<c:chartSpace xmlns:c="{C}" xmlns:a="{A}" xmlns:r="{R}"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Correlation</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:scatterChart>{}{}</c:scatterChart></c:plotArea></c:chart></c:chartSpace>"#,
+            xy_series("Alpha", &["1", "2"], &["10", "20"]),
+            xy_series("Beta", &["10", "20", "30"], &["100", "200", "300"]),
+        );
+        let bytes = package(
+            &[("rS", "slides/one.xml")],
+            vec![
+                ("ppt/slides/one.xml", slide(frame).into_bytes()),
+                (
+                    "ppt/slides/_rels/one.xml.rels",
+                    relationships(&[("rC", "chart", "../charts/one.xml")]).into_bytes(),
+                ),
+                ("ppt/charts/one.xml", chart.into_bytes()),
+            ],
+        );
+        let markdown = extract_presentation(&bytes).unwrap().markdown;
+        assert!(markdown.contains("### Chart: Correlation"), "{markdown}");
+        assert!(
+            markdown.contains(
+                "| Alpha (X) | Alpha (Y) | Beta (X) | Beta (Y) |\n| --- | --- | --- | --- |\n| 1 | 10 | 10 | 100 |\n| 2 | 20 | 20 | 200 |\n|  |  | 30 | 300 |"
+            ),
+            "{markdown}"
+        );
     }
 
     /// A text shape whose paragraphs are `(level, pPr children, runs)`.

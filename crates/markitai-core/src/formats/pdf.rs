@@ -1708,6 +1708,14 @@ fn extract_pages_inner(
     let mut inspections = BTreeMap::new();
     let mut shapes = BTreeMap::new();
     let mut chart_candidates = BTreeMap::new();
+    struct InspectedPage {
+        number: u32,
+        id: ObjectId,
+        inspection: PageInspection,
+        content: Option<PageContent>,
+        shapes: Option<(geometry::Frame, Vec<geometry::Grid>, Vec<geometry::Mark>)>,
+        charts: Vec<geometry::Chart>,
+    }
     let inspect_one = |number: u32, id: ObjectId| {
         let (inspection, content) = inspect_page(pdf, id);
         let mut page_shapes = None;
@@ -1726,7 +1734,14 @@ fn extract_pages_inner(
             }
             page_shapes = Some((frame, grids, marks));
         }
-        (number, id, inspection, content, page_shapes, page_charts)
+        InspectedPage {
+            number,
+            id,
+            inspection,
+            content,
+            shapes: page_shapes,
+            charts: page_charts,
+        }
     };
     let parallel_workers = if page_ids.len() >= 16 {
         crate::available_parallelism()
@@ -1735,61 +1750,59 @@ fn extract_pages_inner(
     } else {
         1
     };
+    let mut consume = |page: InspectedPage| {
+        if let (Some(loaded), Some(content)) = (shared, page.content.as_ref()) {
+            loaded.keep_page_runs(page.number, page.id, &content.streams, &content.operations);
+        }
+        if !page.charts.is_empty() {
+            chart_candidates.insert(page.number, page.charts);
+        }
+        if let Some(page_shapes) = page.shapes {
+            shapes.insert(page.number, page_shapes);
+        }
+        // Retain only bounded table coordinates across pages, never their
+        // expanded streams or parsed operation trees.
+        inspections.insert(page.number, page.inspection);
+    };
     if parallel_workers > 1 {
         let entries: Vec<(u32, ObjectId)> = page_ids.iter().map(|(&n, &id)| (n, id)).collect();
-        let chunk_size = entries.len().div_ceil(parallel_workers);
         let budget = lopdf::current_decompress_budget();
-        let chunks = std::thread::scope(|scope| {
-            let handles: Vec<_> = entries
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    let budget = budget.clone();
-                    let inspect_one = &inspect_one;
-                    scope.spawn(move || {
-                        lopdf::with_current_decompress_budget(budget, || {
-                            chunk
-                                .iter()
-                                .map(|&(number, id)| inspect_one(number, id))
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("page inspection worker"))
-                .collect::<Vec<_>>()
-        });
-        for chunk in chunks {
-            for (number, id, inspection, content, page_shapes, page_charts) in chunk {
-                if let (Some(loaded), Some(content)) = (shared, content.as_ref()) {
-                    loaded.keep_page_runs(number, id, &content.streams, &content.operations);
-                }
-                if !page_charts.is_empty() {
-                    chart_candidates.insert(number, page_charts);
-                }
-                if let Some(page_shapes) = page_shapes {
-                    shapes.insert(number, page_shapes);
-                }
-                inspections.insert(number, inspection);
+        // Round-robin pages across workers with a small bounded channel per
+        // worker so decoded `PageContent` buffers are consumed and dropped in
+        // exact page order as workers run, bounding peak memory.
+        std::thread::scope(|scope| {
+            let mut receivers = Vec::with_capacity(parallel_workers);
+            let mut handles = Vec::with_capacity(parallel_workers);
+            for worker in 0..parallel_workers {
+                let (tx, rx) = std::sync::mpsc::sync_channel(2);
+                receivers.push(rx);
+                let budget = budget.clone();
+                let entries = &entries;
+                let inspect_one = &inspect_one;
+                handles.push(scope.spawn(move || {
+                    lopdf::with_current_decompress_budget(budget, || {
+                        for &(number, id) in entries.iter().skip(worker).step_by(parallel_workers) {
+                            if tx.send(inspect_one(number, id)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }));
             }
-        }
+            for index in 0..entries.len() {
+                let page = receivers[index % parallel_workers]
+                    .recv()
+                    .expect("page inspection worker");
+                consume(page);
+            }
+            drop(receivers);
+            for handle in handles {
+                handle.join().expect("page inspection worker");
+            }
+        });
     } else {
         for (&number, &id) in &page_ids {
-            let (number, id, inspection, content, page_shapes, page_charts) =
-                inspect_one(number, id);
-            if let (Some(loaded), Some(content)) = (shared, content.as_ref()) {
-                loaded.keep_page_runs(number, id, &content.streams, &content.operations);
-            }
-            if !page_charts.is_empty() {
-                chart_candidates.insert(number, page_charts);
-            }
-            if let Some(page_shapes) = page_shapes {
-                shapes.insert(number, page_shapes);
-            }
-            // Retain only bounded table coordinates across pages, never their
-            // expanded streams or parsed operation trees.
-            inspections.insert(number, inspection);
+            consume(inspect_one(number, id));
         }
     }
     let painted = |page: u32| {
@@ -3696,5 +3709,50 @@ mod tests {
         let mut warnings = Vec::new();
         page_markdown(&page(omitted, false), &mut warnings);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn parallel_inspection_streams_pages_in_deterministic_order() {
+        let mut pdf = lopdf::Document::with_version("1.4");
+        let font = pdf.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let tree = pdf.new_object_id();
+        let mut kids = Vec::new();
+        for number in 1..=32u32 {
+            let stream = format!("BT /F1 12 Tf 72 720 Td (Parallel page marker {number:02}) Tj ET");
+            let contents = pdf.add_object(lopdf::Stream::new(dictionary! {}, stream.into_bytes()));
+            let page = pdf.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => tree,
+                "Contents" => contents,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            });
+            kids.push(page.into());
+        }
+        pdf.objects.insert(
+            tree,
+            dictionary! { "Type" => "Pages", "Count" => 32, "Kids" => kids }.into(),
+        );
+        let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+        pdf.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+
+        let pages = extract_pages(&bytes).unwrap();
+        assert_eq!(pages.pages.len(), 32);
+        for (index, page) in pages.pages.iter().enumerate() {
+            let expected_number = index + 1;
+            assert_eq!(page.number, expected_number);
+            assert!(
+                page.markdown
+                    .contains(&format!("Parallel page marker {expected_number:02}")),
+                "page {expected_number}: {}",
+                page.markdown
+            );
+        }
     }
 }

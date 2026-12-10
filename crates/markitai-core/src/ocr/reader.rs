@@ -31,6 +31,8 @@ const BESIDE: &str = "markitai-vision-reader";
 const WORK: u64 = 100_000;
 /// The most an answer can hold of a string; more means the reader is not ours.
 const LONGEST_STRING: usize = 1 << 28;
+/// The most a request can carry as a PNG image; matches `pixels::MAX_ENCODED`.
+const MAX_PNG_BYTES: usize = 128 * 1024 * 1024;
 
 /// When a reader counts as stopped.
 #[derive(Clone, Copy)]
@@ -147,7 +149,7 @@ pub(super) fn serve() -> ! {
     });
     let answers = Arc::new(Mutex::new(answers));
     let mut input = std::io::stdin().lock();
-    while let Some((id, spelling, image)) = request(&mut input) {
+    while let Ok((id, spelling, image)) = request(&mut input) {
         let answers = answers.clone();
         let spawned = std::thread::Builder::new()
             .stack_size(8 << 20)
@@ -202,15 +204,25 @@ fn string_of(input: &mut impl Read) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn request(input: &mut impl Read) -> Option<(u64, String, pixels::Prepared)> {
-    let id = u64_of(input)?;
-    let spelling = string_of(input)?;
-    let width = u32_of(input)?;
-    let height = u32_of(input)?;
-    let length = usize::try_from(u64_of(input)?).ok()?;
+fn request(input: &mut impl Read) -> Result<(u64, String, pixels::Prepared)> {
+    let id = u64_of(input).ok_or_else(|| failure("truncated Vision request header"))?;
+    let spelling = string_of(input).ok_or_else(|| failure("invalid Vision request language"))?;
+    let width = u32_of(input).ok_or_else(|| failure("truncated Vision request dimensions"))?;
+    let height = u32_of(input).ok_or_else(|| failure("truncated Vision request dimensions"))?;
+    let declared = u64_of(input).ok_or_else(|| failure("truncated Vision request length"))?;
+    let length = usize::try_from(declared)
+        .ok()
+        .filter(|&length| length <= MAX_PNG_BYTES)
+        .ok_or_else(|| {
+            failure(&format!(
+                "Vision request PNG length ({declared} bytes) exceeds the {MAX_PNG_BYTES}-byte limit"
+            ))
+        })?;
     let mut png = vec![0; length];
-    input.read_exact(&mut png).ok()?;
-    Some((id, spelling, pixels::Prepared { png, width, height }))
+    input
+        .read_exact(&mut png)
+        .map_err(|_| failure("truncated Vision request payload"))?;
+    Ok((id, spelling, pixels::Prepared { png, width, height }))
 }
 
 fn put_string(out: &mut Vec<u8>, text: &str) {
@@ -363,6 +375,17 @@ impl Client {
 
     /// The reader in use, started when there is none.
     fn reader(self: &Arc<Self>) -> std::io::Result<Arc<Reader>> {
+        self.reader_with(|client, watched| {
+            std::thread::Builder::new()
+                .spawn(move || client.watch(watched))
+                .map(|_| ())
+        })
+    }
+
+    fn reader_with(
+        self: &Arc<Self>,
+        spawn_watch: impl FnOnce(Arc<Self>, Arc<Reader>) -> std::io::Result<()>,
+    ) -> std::io::Result<Arc<Reader>> {
         let mut current = lock(&self.current);
         if let Some(reader) = current.as_ref()
             && !reader.dead.load(Ordering::SeqCst)
@@ -376,6 +399,8 @@ impl Client {
             .stderr(Stdio::inherit())
             .spawn()?;
         let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(std::io::Error::other("the reader has no pipes"));
         };
         // SAFETY: An open descriptor. A host may not ignore SIGPIPE, and a reader
@@ -390,9 +415,21 @@ impl Client {
             child: Mutex::new(child),
         });
         let (client, listening) = (self.clone(), reader.clone());
-        std::thread::Builder::new().spawn(move || client.listen(listening, output))?;
+        if let Err(err) =
+            std::thread::Builder::new().spawn(move || client.listen(listening, output))
+        {
+            let mut child = lock(&reader.child);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
         let (client, watched) = (self.clone(), reader.clone());
-        std::thread::Builder::new().spawn(move || client.watch(watched))?;
+        if let Err(err) = spawn_watch(client, watched) {
+            reader.killed.store(true, Ordering::SeqCst);
+            reader.dead.store(true, Ordering::SeqCst);
+            let _ = lock(&reader.child).kill();
+            return Err(err);
+        }
         *current = Some(reader.clone());
         Ok(reader)
     }
@@ -787,6 +824,46 @@ mod tests {
             (7, "zh-Hans", 1, 1)
         );
         assert_eq!(read.png, image().png);
+    }
+
+    #[test]
+    fn oversized_png_length_in_request_returns_error_without_allocating() {
+        for declared in [MAX_PNG_BYTES as u64 + 1, isize::MAX as u64 + 1, u64::MAX] {
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&1u64.to_le_bytes());
+            put_string(&mut frame, "en");
+            frame.extend_from_slice(&10u32.to_le_bytes());
+            frame.extend_from_slice(&10u32.to_le_bytes());
+            frame.extend_from_slice(&declared.to_le_bytes());
+            let error = request(&mut frame.as_slice()).err().unwrap();
+            assert!(
+                error.to_string().contains("exceeds"),
+                "declared={declared}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn watchdog_spawn_failure_kills_child_and_terminates_listener() {
+        let (client, _directory) = client_of("exec sleep 100", LIMITS_NOW);
+        let mut pid = 0;
+        let mut weak = std::sync::Weak::new();
+        let result = client.reader_with(|_, watched| {
+            pid = watched.pid;
+            weak = Arc::downgrade(&watched);
+            Err(std::io::Error::other("simulated watchdog spawn failure"))
+        });
+        assert!(result.is_err());
+        assert_ne!(pid, 0);
+        let began = Instant::now();
+        // Wait for the listener thread to hit EOF, reap the child, and exit.
+        while weak.strong_count() > 0 {
+            assert!(began.elapsed() < Duration::from_secs(10), "listener leaked");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: Signal 0 only probes whether the child process still exists.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "child still running");
+        assert_eq!(client.gone.load(Ordering::SeqCst), 0);
     }
 
     #[test]
