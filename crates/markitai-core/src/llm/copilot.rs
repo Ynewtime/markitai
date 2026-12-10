@@ -286,6 +286,7 @@ mod tests {
             image: (pictures > 0).then(|| vec![("image/png".to_owned(), String::new()); pictures]),
             labels: Vec::new(),
             cache_scope: String::new(),
+            is_public_url: false,
         };
         assert_eq!(scaled_timeout(&prompts(1_000, 0)), Duration::from_secs(62));
         assert_eq!(

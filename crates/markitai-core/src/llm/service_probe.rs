@@ -359,6 +359,7 @@ fn perform(entry: &Deployment) -> Result<(), Failure> {
         image: None,
         labels: Vec::new(),
         cache_scope: String::new(),
+        is_public_url: false,
     };
     let mut body = payload(entry, &prompts);
     // The shared payload supplies the provider's token field and content shape.

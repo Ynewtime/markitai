@@ -38,7 +38,7 @@ pub(super) fn deployment(
             subscription::cursor_agent::valid_reasoning_effort(value)
                 .ok_or_else(|| {
                     Error::Config(
-                        "Cursor CLI reasoning_effort must be one of: low, medium, high, xhigh, max"
+                        "Cursor CLI reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
                             .into(),
                     )
                 })?
@@ -46,7 +46,7 @@ pub(super) fn deployment(
         ),
         _ => {
             return Err(Error::Config(
-                "Cursor CLI reasoning_effort must be one of: low, medium, high, xhigh, max".into(),
+                "Cursor CLI reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max".into(),
             ));
         }
     };

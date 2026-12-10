@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-/// Accepted `[effort=<level>]` values for Cursor CLI (`>= 2026.12.04`).
-pub const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Accepted reasoning effort values for Cursor CLI (`>= 2026.12.04`).
+pub const REASONING_EFFORTS: &[&str] =
+    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Validate a `reasoning_effort` value against Cursor CLI's accepted effort levels.
 pub fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
@@ -346,10 +347,128 @@ pub fn valid_model(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
 }
 
+#[derive(Clone, Debug)]
+struct VariantGroup {
+    by_effort: HashMap<String, String>,
+    default_slug: String,
+}
+
+#[derive(Clone, Debug)]
 struct ParsedModels {
     models: Vec<Model>,
-    current: Option<String>,
-    default: Option<String>,
+    current: Option<(String, Option<String>)>,
+    default: Option<(String, Option<String>)>,
+    variants: HashMap<String, VariantGroup>,
+    raw_to_base: HashMap<String, (String, Option<String>)>,
+    raw_slugs: HashSet<String>,
+}
+
+/// Split a Cursor model slug into `(base_slug, effort)` preserving `-fast` and `-thinking`
+/// modifiers cleanly (e.g. `grok-4.7-low-fast` -> `("grok-4.7-fast", Some("low"))`,
+/// `gpt-5.5-extra-high` -> `("gpt-5.5", Some("xhigh"))`,
+/// `claude-4.6-opus-high-thinking` -> `("claude-4.6-opus-thinking", Some("high"))`).
+pub(crate) fn split_slug_effort(slug: &str) -> (String, Option<&'static str>) {
+    const EFFORT_SUFFIXES: [(&str, &str); 8] = [
+        ("-extra-high", "xhigh"),
+        ("-minimal", "minimal"),
+        ("-medium", "medium"),
+        ("-xhigh", "xhigh"),
+        ("-none", "none"),
+        ("-high", "high"),
+        ("-low", "low"),
+        ("-max", "max"),
+    ];
+    let (core, tail) = if let Some(rest) = slug.strip_suffix("-fast") {
+        (rest, "-fast")
+    } else if let Some(rest) = slug.strip_suffix("-thinking") {
+        (rest, "-thinking")
+    } else {
+        (slug, "")
+    };
+    for (suffix, effort) in EFFORT_SUFFIXES {
+        if let Some(prefix) = core.strip_suffix(suffix)
+            && !prefix.is_empty()
+        {
+            let base = format!("{prefix}{tail}");
+            if valid_model(&base) {
+                return (base, Some(effort));
+            }
+        }
+    }
+    (slug.to_owned(), None)
+}
+
+fn effort_display_phrases(effort: &str) -> &'static [&'static str] {
+    match effort {
+        "xhigh" => &["extra high", "xhigh"],
+        "minimal" => &["minimal"],
+        "medium" => &["medium"],
+        "high" => &["high"],
+        "low" => &["low"],
+        "none" => &["none"],
+        "max" => &["max"],
+        _ => &[],
+    }
+}
+
+fn is_word_boundary(bytes: &[u8], index: usize) -> bool {
+    if index == 0 || index >= bytes.len() {
+        return true;
+    }
+    !bytes[index].is_ascii_alphanumeric()
+}
+
+fn find_phrase_word(label: &str, phrase: &str) -> Option<(usize, usize)> {
+    let lower = label.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = lower[start..].find(phrase) {
+        let pos = start + offset;
+        let end = pos + phrase.len();
+        let before_ok = pos == 0 || is_word_boundary(lower_bytes, pos - 1);
+        let after_ok = is_word_boundary(lower_bytes, end);
+        if before_ok && after_ok {
+            return Some((pos, end));
+        }
+        start = pos + 1;
+    }
+    None
+}
+
+fn label_mentions_effort(label: &str, effort: &str) -> bool {
+    effort_display_phrases(effort)
+        .iter()
+        .any(|phrase| find_phrase_word(label, phrase).is_some())
+}
+
+fn strip_effort_from_label(label: &str, effort: &str) -> String {
+    for phrase in effort_display_phrases(effort) {
+        let paren = format!("({phrase})");
+        if let Some((pos, end)) = find_phrase_word(label, &paren) {
+            let mut out = String::with_capacity(label.len());
+            out.push_str(&label[..pos]);
+            out.push(' ');
+            out.push_str(&label[end..]);
+            return out.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        if let Some((pos, end)) = find_phrase_word(label, phrase) {
+            let mut out = String::with_capacity(label.len());
+            out.push_str(&label[..pos]);
+            out.push(' ');
+            out.push_str(&label[end..]);
+            return out.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+    }
+    label.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_display_label(label: &str) -> String {
+    label
+        .chars()
+        .filter(|ch| !matches!(*ch, '\u{200B}' | '\u{FEFF}'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn strip_marker_tags(mut label: &str) -> (&str, bool, bool) {
@@ -388,10 +507,22 @@ fn strip_marker_tags(mut label: &str) -> (&str, bool, bool) {
 }
 
 fn parse_models_with_markers(text: &str) -> ParsedModels {
-    let mut models = Vec::new();
-    let mut seen = HashSet::new();
-    let mut current = None;
-    let mut default = None;
+    struct RawEntry {
+        slug: String,
+        label: String,
+        effort: Option<&'static str>,
+        is_current: bool,
+        is_default: bool,
+    }
+    struct Group {
+        base: String,
+        entries: Vec<RawEntry>,
+    }
+
+    let mut raw_slugs = HashSet::new();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+
     for raw in text.lines() {
         let mut line = raw.trim();
         if line.is_empty()
@@ -443,31 +574,146 @@ fn parse_models_with_markers(text: &str) -> ParsedModels {
         {
             continue;
         }
-        if !seen.insert(slug.to_owned()) {
+        if !raw_slugs.insert(slug.to_owned()) {
             continue;
         }
-        let (label, tag_current, tag_default) = strip_marker_tags(raw_label);
-        let full_id = format!("cursor-agent/{slug}");
-        if (is_current || tag_current) && current.is_none() {
-            current = Some(full_id.clone());
-        }
-        if tag_default && default.is_none() {
-            default = Some(full_id.clone());
-        }
-        models.push(Model {
-            model: full_id,
-            label: if label.is_empty() {
-                slug.to_owned()
-            } else {
-                label.to_owned()
-            },
-            supports_vision: false,
+        let (stripped_label, tag_current, tag_default) = strip_marker_tags(raw_label);
+        let label = clean_display_label(stripped_label);
+        let label = if label.is_empty() {
+            slug.to_owned()
+        } else {
+            label
+        };
+        let (base, effort) = split_slug_effort(slug);
+        let idx = *group_index.entry(base.clone()).or_insert_with(|| {
+            let i = groups.len();
+            groups.push(Group {
+                base,
+                entries: Vec::new(),
+            });
+            i
+        });
+        groups[idx].entries.push(RawEntry {
+            slug: slug.to_owned(),
+            label,
+            effort,
+            is_current: is_current || tag_current,
+            is_default: tag_default,
         });
     }
+
+    let catalog_has_effort_variants = groups
+        .iter()
+        .any(|g| g.entries.len() >= 2 && g.entries.iter().any(|e| e.effort.is_some()));
+
+    let mut models = Vec::with_capacity(groups.len());
+    let mut current: Option<(String, Option<String>)> = None;
+    let mut default: Option<(String, Option<String>)> = None;
+    let mut variants: HashMap<String, VariantGroup> = HashMap::new();
+    let mut raw_to_base: HashMap<String, (String, Option<String>)> = HashMap::new();
+
+    for group in groups {
+        if group.entries.len() >= 2 && group.entries.iter().any(|e| e.effort.is_some()) {
+            let has_explicit_medium = group.entries.iter().any(|e| e.effort == Some("medium"));
+            let mut by_effort: HashMap<String, String> = HashMap::new();
+            let mut efforts: Vec<String> = Vec::new();
+            let mut bare_entry: Option<&RawEntry> = None;
+            let mut unmarked_default: Option<&RawEntry> = None;
+
+            for entry in &group.entries {
+                let effective_effort = match entry.effort {
+                    Some(eff) => Some(eff),
+                    None => {
+                        bare_entry = Some(entry);
+                        (!has_explicit_medium).then_some("medium")
+                    }
+                };
+                if let Some(eff) = effective_effort {
+                    by_effort
+                        .entry(eff.to_owned())
+                        .or_insert_with(|| entry.slug.clone());
+                    efforts.push(eff.to_owned());
+                }
+                if unmarked_default.is_none()
+                    && let Some(eff) = entry.effort
+                    && !label_mentions_effort(&entry.label, eff)
+                {
+                    unmarked_default = Some(entry);
+                }
+                raw_to_base.insert(
+                    entry.slug.clone(),
+                    (group.base.clone(), effective_effort.map(str::to_owned)),
+                );
+                let full_id = format!("cursor-agent/{}", group.base);
+                if entry.is_current && current.is_none() {
+                    current = Some((full_id.clone(), effective_effort.map(str::to_owned)));
+                }
+                if entry.is_default && default.is_none() {
+                    default = Some((full_id, effective_effort.map(str::to_owned)));
+                }
+            }
+            super::sort_reasoning_efforts(&mut efforts);
+
+            let default_slug = bare_entry
+                .or(unmarked_default)
+                .map(|e| e.slug.clone())
+                .or_else(|| by_effort.get("medium").cloned())
+                .or_else(|| by_effort.get("high").cloned())
+                .unwrap_or_else(|| group.entries[0].slug.clone());
+
+            let label = bare_entry
+                .or(unmarked_default)
+                .map(|e| e.label.clone())
+                .unwrap_or_else(|| {
+                    let first = &group.entries[0];
+                    let cleaned = match first.effort {
+                        Some(eff) => strip_effort_from_label(&first.label, eff),
+                        None => first.label.clone(),
+                    };
+                    if cleaned.is_empty() {
+                        group.base.clone()
+                    } else {
+                        cleaned
+                    }
+                });
+
+            variants.insert(
+                group.base.clone(),
+                VariantGroup {
+                    by_effort,
+                    default_slug,
+                },
+            );
+            models.push(Model {
+                model: format!("cursor-agent/{}", group.base),
+                label,
+                supports_vision: false,
+                reasoning_efforts: Some(efforts),
+            });
+        } else if let Some(entry) = group.entries.into_iter().next() {
+            let full_id = format!("cursor-agent/{}", entry.slug);
+            if entry.is_current && current.is_none() {
+                current = Some((full_id.clone(), None));
+            }
+            if entry.is_default && default.is_none() {
+                default = Some((full_id.clone(), None));
+            }
+            models.push(Model {
+                model: full_id,
+                label: entry.label,
+                supports_vision: false,
+                reasoning_efforts: catalog_has_effort_variants.then(Vec::new),
+            });
+        }
+    }
+
     ParsedModels {
         models,
         current,
         default,
+        variants,
+        raw_to_base,
+        raw_slugs,
     }
 }
 
@@ -580,6 +826,92 @@ pub(crate) fn local_config(config: &Config) -> (Option<String>, Option<String>) 
     (Some(model), effort)
 }
 
+fn cached_catalog(
+    config: &Config,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<ParsedModels>, Failure> {
+    type CacheKey = (PathBuf, Option<String>, Option<String>, Option<String>);
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<CacheKey, (Instant, ParsedModels)>>,
+    > = std::sync::OnceLock::new();
+    const TTL: Duration = Duration::from_secs(300);
+
+    let key = (
+        config.executable.clone(),
+        super::variable(&config.environment, "CURSOR_CONFIG_DIR").map(str::to_owned),
+        super::variable(&config.environment, "XDG_CONFIG_HOME").map(str::to_owned),
+        super::variable(&config.environment, "HOME")
+            .or_else(|| super::variable(&config.environment, "USERPROFILE"))
+            .map(str::to_owned),
+    );
+    if !cfg!(test) {
+        let map = CACHE.get_or_init(Default::default);
+        if let Some((recorded, parsed)) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+            && recorded.elapsed() < TTL
+        {
+            return Ok(Some(parsed.clone()));
+        }
+    }
+    let args = [OsString::from("models")];
+    let (bytes, exit) = bounded_command(config, &args, deadline, cancel, CATALOG_LIMIT)?;
+    if !exit.success() {
+        return Ok(None);
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(None);
+    };
+    let parsed = parse_models_with_markers(text);
+    if !cfg!(test) {
+        let map = CACHE.get_or_init(Default::default);
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (Instant::now(), parsed.clone()));
+    }
+    Ok(Some(parsed))
+}
+
+/// Resolve a configured `(model, effort)` pair to the exact `--model` CLI argument
+/// accepted by Cursor CLI: maps collapsed base slugs + effort back to concrete
+/// catalog slugs (e.g. `("grok-4.7-fast", Some("low"))` -> `"grok-4.7-low-fast"`,
+/// `("gpt-5.5", Some("xhigh"))` -> `"gpt-5.5-extra-high"`), keeps legacy concrete
+/// variant slugs working verbatim, and preserves `[effort=<level>]` overrides for
+/// parameterized bare models without suffixed catalog variants.
+fn resolve_cli_model(
+    parsed: &ParsedModels,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<String, Failure> {
+    let base = if parsed.variants.contains_key(model) {
+        model
+    } else if let Some((b, _)) = parsed.raw_to_base.get(model) {
+        b.as_str()
+    } else {
+        model
+    };
+    if let Some(group) = parsed.variants.get(base) {
+        return match effort {
+            Some(level) => group.by_effort.get(level).cloned().ok_or_else(|| {
+                Failure::new(
+                    FailureKind::InvalidRequest,
+                    "Cursor CLI does not offer the requested reasoning_effort for this model",
+                )
+            }),
+            None => {
+                if parsed.raw_slugs.contains(model) {
+                    Ok(model.to_owned())
+                } else {
+                    Ok(group.default_slug.clone())
+                }
+            }
+        };
+    }
+    Ok(match effort {
+        Some(level) => format!("{model}[effort={level}]"),
+        None => model.to_owned(),
+    })
+}
+
 pub fn models_with_default(
     config: &Config,
     timeout: Duration,
@@ -606,17 +938,26 @@ pub fn models_with_default(
     let runtime_default = parsed
         .current
         .or(parsed.default)
-        .or_else(|| parsed.models.first().map(|m| m.model.clone()));
+        .or_else(|| parsed.models.first().map(|m| (m.model.clone(), None)));
     let defaults = if let Some(model) = local_model {
+        let (resolved_model, resolved_effort) =
+            if let Some((base, variant_effort)) = parsed.raw_to_base.get(&model) {
+                (
+                    base.clone(),
+                    local_effort.or_else(|| variant_effort.clone()),
+                )
+            } else {
+                (model, local_effort)
+            };
         ProviderDefault {
-            model: Some(format!("cursor-agent/{model}")),
-            effort: local_effort,
+            model: Some(format!("cursor-agent/{resolved_model}")),
+            effort: resolved_effort,
             source: Some(DefaultSource::LocalConfig),
         }
-    } else if let Some(model) = runtime_default {
+    } else if let Some((model, effort)) = runtime_default {
         ProviderDefault {
             model: Some(model),
-            effort: None,
+            effort,
             source: Some(DefaultSource::RuntimeDefault),
         }
     } else {
@@ -717,13 +1058,9 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
         Some(value) => Some(valid_reasoning_effort(value).ok_or_else(|| {
             Failure::new(
                 FailureKind::InvalidRequest,
-                "Cursor CLI reasoning_effort must be one of: low, medium, high, xhigh, max",
+                "Cursor CLI reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
             )
         })?),
-    };
-    let model_arg = match effort {
-        Some(level) => format!("{model}[effort={level}]"),
-        None => model.to_owned(),
     };
     let deadline = RUNTIME.deadline(request.timeout)?;
     version(config, deadline, request.cancel)?;
@@ -733,6 +1070,13 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
             "Cursor CLI is not signed in",
         ));
     }
+    let model_arg = match cached_catalog(config, deadline, request.cancel)? {
+        Some(parsed) => resolve_cli_model(&parsed, model, effort)?,
+        None => match effort {
+            Some(level) => format!("{model}[effort={level}]"),
+            None => model.to_owned(),
+        },
+    };
     let workspace = RUNTIME.workspace()?;
     let args: Vec<OsString> = vec![
         "--print".into(),
@@ -926,8 +1270,11 @@ Tip: pass --model to override
                 ("cursor-agent/composer-1", "Composer 1", false),
             ]
         );
-        assert_eq!(parsed.default.as_deref(), Some("cursor-agent/auto"));
-        assert_eq!(parsed.current.as_deref(), Some("cursor-agent/composer-1"));
+        assert_eq!(parsed.default, Some(("cursor-agent/auto".to_owned(), None)));
+        assert_eq!(
+            parsed.current,
+            Some(("cursor-agent/composer-1".to_owned(), None))
+        );
 
         // Prefer (current) -> (default) -> first.
         let only_default = parse_models_with_markers(
@@ -935,13 +1282,19 @@ Tip: pass --model to override
         );
         assert_eq!(only_default.current, None);
         assert_eq!(
-            only_default.default.as_deref(),
-            Some("cursor-agent/claude-opus-4-8")
+            only_default.default,
+            Some(("cursor-agent/claude-opus-4-8".to_owned(), None))
         );
         let current_tag =
             parse_models_with_markers("auto - Auto (default)\ngpt-5.2 - GPT-5.2 (current)\n");
-        assert_eq!(current_tag.current.as_deref(), Some("cursor-agent/gpt-5.2"));
-        assert_eq!(current_tag.default.as_deref(), Some("cursor-agent/auto"));
+        assert_eq!(
+            current_tag.current,
+            Some(("cursor-agent/gpt-5.2".to_owned(), None))
+        );
+        assert_eq!(
+            current_tag.default,
+            Some(("cursor-agent/auto".to_owned(), None))
+        );
     }
 
     #[test]
@@ -1224,7 +1577,7 @@ Tip: pass --model to override
         assert_eq!(auth_err.kind, FailureKind::Authentication);
 
         // Unsupported per-provider reasoning_effort fails before spawning Cursor CLI.
-        for rejected in ["none", "minimal", "extreme"] {
+        for rejected in ["ultra", "extreme"] {
             let err = complete(
                 &cfg,
                 Request {
@@ -1240,5 +1593,211 @@ Tip: pass --model to override
             .unwrap_err();
             assert_eq!(err.kind, FailureKind::InvalidRequest, "{rejected}");
         }
+    }
+
+    #[test]
+    fn collapses_effort_variants_preserves_modifiers_and_resolves_concrete_cli_slugs() {
+        let real_output = "\
+Available models
+
+auto - Auto (default)
+gpt-5.3-codex-low - Codex 5.3 Low
+gpt-5.3-codex-low-fast - Codex 5.3 Low Fast
+gpt-5.3-codex - Codex 5.3
+gpt-5.3-codex-fast - Codex 5.3 Fast
+gpt-5.3-codex-high - Codex 5.3 High
+gpt-5.3-codex-high-fast - Codex 5.3 High Fast
+gpt-5.3-codex-xhigh - Codex 5.3 Extra High
+gpt-5.3-codex-xhigh-fast - Codex 5.3 Extra High Fast
+composer-2.5 - Composer 2.5
+grok-4.7-low - Grok 4.7 Low
+grok-4.7-low-fast - Grok 4.7 Low Fast\u{200b}\u{200b}
+grok-4.7-medium - Grok 4.7 Medium
+grok-4.7-medium-fast - Grok 4.7 Medium Fast\u{200b}\u{200b}
+grok-4.7-high - Grok 4.7 High
+grok-4.7-high-fast - Grok 4.7 High Fast\u{200b}\u{200b}
+grok-4.7-xhigh - Grok 4.7 Extra High
+grok-4.7-xhigh-fast - Grok 4.7 Extra High Fast\u{200b}\u{200b}
+gpt-5.5-none - GPT-5.5 1M None
+gpt-5.5-low - GPT-5.5 1M Low
+gpt-5.5-medium - GPT-5.5 1M
+gpt-5.5-high - GPT-5.5 1M High
+gpt-5.5-extra-high - GPT-5.5 1M Extra High
+claude-4.6-opus-high-thinking - Claude Opus 4.6 1M Thinking
+claude-4.6-opus-max-thinking - Claude Opus 4.6 1M Max Thinking
+claude-fable-5-thinking-high - Claude Fable 5 1M Thinking (NO ZDR)
+claude-fable-5-thinking-xhigh - Claude Fable 5 1M Extra High Thinking (NO ZDR)
+muse-ember-1.1-minimal - Muse Ember 1.1 Minimal
+muse-ember-1.1-low - Muse Ember 1.1 Low
+muse-ember-1.1-max - Muse Ember 1.1 Max
+";
+        let parsed = parse_models_with_markers(real_output);
+        let summary: Vec<_> = parsed
+            .models
+            .iter()
+            .map(|m| {
+                (
+                    m.model.as_str(),
+                    m.label.as_str(),
+                    m.reasoning_efforts.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("cursor-agent/auto", "Auto", Some(vec![])),
+                (
+                    "cursor-agent/gpt-5.3-codex",
+                    "Codex 5.3",
+                    Some(vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into()
+                    ])
+                ),
+                (
+                    "cursor-agent/gpt-5.3-codex-fast",
+                    "Codex 5.3 Fast",
+                    Some(vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into()
+                    ])
+                ),
+                ("cursor-agent/composer-2.5", "Composer 2.5", Some(vec![])),
+                (
+                    "cursor-agent/grok-4.7",
+                    "Grok 4.7",
+                    Some(vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into()
+                    ])
+                ),
+                (
+                    "cursor-agent/grok-4.7-fast",
+                    "Grok 4.7 Fast",
+                    Some(vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into()
+                    ])
+                ),
+                (
+                    "cursor-agent/gpt-5.5",
+                    "GPT-5.5 1M",
+                    Some(vec![
+                        "none".into(),
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into()
+                    ])
+                ),
+                (
+                    "cursor-agent/claude-4.6-opus-thinking",
+                    "Claude Opus 4.6 1M Thinking",
+                    Some(vec!["high".into(), "max".into()])
+                ),
+                (
+                    "cursor-agent/claude-fable-5-thinking",
+                    "Claude Fable 5 1M Thinking (NO ZDR)",
+                    Some(vec!["high".into(), "xhigh".into()])
+                ),
+                (
+                    "cursor-agent/muse-ember-1.1",
+                    "Muse Ember 1.1",
+                    Some(vec!["minimal".into(), "low".into(), "max".into()])
+                ),
+            ]
+        );
+
+        // Concrete CLI slug resolution for collapsed bases, `-fast`, `extra-high`, bare=`medium`,
+        // and legacy suffixed configs.
+        assert_eq!(
+            resolve_cli_model(&parsed, "grok-4.7", Some("low")).unwrap(),
+            "grok-4.7-low"
+        );
+        assert_eq!(
+            resolve_cli_model(&parsed, "grok-4.7-fast", Some("low")).unwrap(),
+            "grok-4.7-low-fast"
+        );
+        assert_eq!(
+            resolve_cli_model(&parsed, "grok-4.7-fast", None).unwrap(),
+            "grok-4.7-medium-fast"
+        );
+        assert_eq!(
+            resolve_cli_model(&parsed, "gpt-5.5", Some("xhigh")).unwrap(),
+            "gpt-5.5-extra-high"
+        );
+        assert_eq!(
+            resolve_cli_model(&parsed, "gpt-5.3-codex", Some("medium")).unwrap(),
+            "gpt-5.3-codex"
+        );
+        assert_eq!(
+            resolve_cli_model(&parsed, "gpt-5.3-codex", None).unwrap(),
+            "gpt-5.3-codex"
+        );
+        assert_eq!(
+            resolve_cli_model(&parsed, "gpt-5.3-codex-high", None).unwrap(),
+            "gpt-5.3-codex-high"
+        );
+        assert_eq!(
+            resolve_cli_model(&parsed, "gpt-5.3-codex-high", Some("low")).unwrap(),
+            "gpt-5.3-codex-low"
+        );
+        assert_eq!(
+            resolve_cli_model(&parsed, "claude-4.6-opus-thinking", Some("max")).unwrap(),
+            "claude-4.6-opus-max-thinking"
+        );
+        assert_eq!(
+            resolve_cli_model(&parsed, "grok-4.7", Some("max"))
+                .unwrap_err()
+                .kind,
+            FailureKind::InvalidRequest
+        );
+
+        // End-to-end local config normalization + concrete slug execution via fake runtime.
+        let root = tempfile::tempdir().unwrap();
+        let env = fake_env(
+            root.path(),
+            &json!({"name": "ok", "models_text": real_output}),
+        );
+        std::fs::write(
+            root.path().join("cli-config.json"),
+            json!({"selectedModel": {"modelId": "gpt-5.3-codex-high"}}).to_string(),
+        )
+        .unwrap();
+        let cfg = Config::from_env(&env).unwrap();
+        let (_, defaults) = models_with_default(&cfg, Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            defaults.model.as_deref(),
+            Some("cursor-agent/gpt-5.3-codex")
+        );
+        assert_eq!(defaults.effort.as_deref(), Some("high"));
+        assert_eq!(defaults.source, Some(DefaultSource::LocalConfig));
+
+        complete(
+            &cfg,
+            Request {
+                model: "cursor-agent/grok-4.7-fast",
+                system: "",
+                user: "hi",
+                images: &[],
+                reasoning_effort: Some("low"),
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            },
+        )
+        .unwrap();
+        let observed: Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("observed.json")).unwrap())
+                .unwrap();
+        assert_eq!(observed["model"], "grok-4.7-low-fast");
     }
 }

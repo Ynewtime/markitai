@@ -64,7 +64,7 @@ fn unsupported_reasoning_settings_are_explicit_errors() {
         let error = entry(json!({"model":model,"reasoning_effort":"extreme"})).unwrap_err();
         assert!(
             error.to_string().contains(
-                "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max"
+                "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra"
             ),
             "{model}: {error}"
         );
@@ -82,7 +82,9 @@ fn subscription_deployments_enforce_per_provider_reasoning_effort_and_reject_api
         ("CURSOR_AGENT_CLI_PATH".into(), program.clone()),
         ("AGY_CLI_PATH".into(), program),
     ]);
-    let all = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let all = [
+        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    ];
     let cases: &[(&str, &[&str])] = &[
         (
             "claude-agent/sonnet",
@@ -91,11 +93,13 @@ fn subscription_deployments_enforce_per_provider_reasoning_effort_and_reject_api
         ("copilot/fixture", &["low", "medium", "high", "xhigh"]),
         (
             "chatgpt/gpt-5.5",
-            &["none", "minimal", "low", "medium", "high", "xhigh"],
+            &[
+                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+            ],
         ),
         (
             "cursor-agent/claude-opus-4-8",
-            &["low", "medium", "high", "xhigh", "max"],
+            &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
         ),
         (
             "agy/gemini-4-hydrogen",

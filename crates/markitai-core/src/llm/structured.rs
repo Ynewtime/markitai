@@ -676,6 +676,7 @@ mod tests {
             image: None,
             labels: Vec::new(),
             cache_scope: String::new(),
+            is_public_url: false,
         };
         let body = Wire {
             mode: Mode::Tools,

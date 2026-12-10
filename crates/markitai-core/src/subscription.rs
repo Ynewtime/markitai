@@ -726,6 +726,8 @@ pub struct Model {
     pub model: String,
     pub label: String,
     pub supports_vision: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_efforts: Option<Vec<String>>,
 }
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UsageEvidence {
@@ -776,8 +778,9 @@ pub struct Completion {
     pub usage: UsageEvidence,
 }
 /// Valid `reasoning_effort` values across Markitai deployments and official CLI adapters.
-pub const REASONING_EFFORTS: [&str; 7] =
-    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const REASONING_EFFORTS: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 
 /// Validate a `reasoning_effort` value strictly against [`REASONING_EFFORTS`].
 pub fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
@@ -785,6 +788,17 @@ pub fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
     REASONING_EFFORTS
         .into_iter()
         .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
+
+/// Sort and deduplicate reasoning effort strings in canonical [`REASONING_EFFORTS`] order.
+pub(crate) fn sort_reasoning_efforts(efforts: &mut Vec<String>) {
+    efforts.sort_by_key(|level| {
+        REASONING_EFFORTS
+            .iter()
+            .position(|allowed| level.eq_ignore_ascii_case(allowed))
+            .unwrap_or(usize::MAX)
+    });
+    efforts.dedup();
 }
 
 /// Where a subscription provider's default model / effort came from.
@@ -831,7 +845,10 @@ pub struct Request<'a> {
     pub cancel: Option<&'a AtomicBool>,
 }
 
-pub use copilot::models_with_default;
+pub use copilot::{
+    REASONING_EFFORTS as COPILOT_REASONING_EFFORTS, models_with_default,
+    valid_reasoning_effort as valid_copilot_reasoning_effort,
+};
 
 pub mod claude;
 

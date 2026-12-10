@@ -163,6 +163,7 @@ fn invalid_or_unknown_budget_admission_never_contacts_loopback_or_spends_attempt
         image: None,
         labels: Vec::new(),
         cache_scope: String::new(),
+        is_public_url: false,
     };
     let error = run_with_runtime(
         &prompt,

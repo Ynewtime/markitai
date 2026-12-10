@@ -408,14 +408,18 @@ model_reasoning_effort = "none"
     assert_eq!(resolved.effort.as_deref(), Some("low"));
     assert_eq!(resolved.source, Some(DefaultSource::LocalConfig));
 
-    // Invalid model / effort in config.toml are strictly rejected.
+    // Invalid model / effort in config.toml are strictly rejected, while Codex's `max` and `ultra` are accepted.
     assert_eq!(
-        parse_local_config_toml("model = \"bad; rm\"\nmodel_reasoning_effort = \"ultra\"\n"),
+        parse_local_config_toml("model = \"bad; rm\"\nmodel_reasoning_effort = \"extreme\"\n"),
         (None, None)
     );
     assert_eq!(
+        parse_local_config_toml("model = \"gpt-6-astra\"\nmodel_reasoning_effort = \"ultra\"\n"),
+        (Some("gpt-6-astra".into()), Some("ultra".into()))
+    );
+    assert_eq!(
         parse_local_config_toml("model = \"gpt-6-astra\"\nmodel_reasoning_effort = \"max\"\n"),
-        (Some("gpt-6-astra".into()), None)
+        (Some("gpt-6-astra".into()), Some("max".into()))
     );
     // Multi-line root arrays containing `[` do not terminate root parsing early.
     assert_eq!(
@@ -469,39 +473,71 @@ fn codex_local_config_and_reasoning_effort_forwarding_work_end_to_end() {
         default_model(&f.config, Duration::from_secs(5)).as_deref(),
         Some("gpt-6-astra")
     );
-    let (_, defaults) = models_with_default(&f.config, Duration::from_secs(5)).unwrap();
+    let (list, defaults) = models_with_default(&f.config, Duration::from_secs(5)).unwrap();
     assert_eq!(defaults.model.as_deref(), Some("chatgpt/gpt-6-astra"));
     assert_eq!(defaults.effort.as_deref(), Some("xhigh"));
     assert_eq!(defaults.source, Some(DefaultSource::LocalConfig));
-
-    // Forwarding reasoning_effort passes `-c model_reasoning_effort="high"`.
-    let mut req = f.request("chatgpt/gpt-6-astra", &[]);
-    req.reasoning_effort = Some("high");
-    complete(&f.config, req).unwrap();
-    let calls = f.calls();
-    let exec_call = calls
+    let astra = list
         .iter()
-        .rev()
-        .find(|call| {
-            call["args"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == "exec"))
-        })
+        .find(|m| m.model == "chatgpt/gpt-6-astra")
         .unwrap();
-    let args: Vec<&str> = exec_call["args"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    assert!(
-        args.windows(2)
-            .any(|pair| pair == ["-c", "model_reasoning_effort=\"high\""]),
-        "{args:?}"
+    assert_eq!(
+        astra.reasoning_efforts.as_deref(),
+        Some(
+            &[
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+                "ultra".to_owned()
+            ][..]
+        )
+    );
+    let gpt55 = list.iter().find(|m| m.model == "chatgpt/gpt-5.5").unwrap();
+    assert_eq!(
+        gpt55.reasoning_efforts.as_deref(),
+        Some(
+            &[
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned()
+            ][..]
+        )
     );
 
+    // Forwarding reasoning_effort passes `-c model_reasoning_effort="ultra"` (and `"high"`).
+    for level in ["high", "ultra"] {
+        let mut req = f.request("chatgpt/gpt-6-astra", &[]);
+        req.reasoning_effort = Some(level);
+        complete(&f.config, req).unwrap();
+        let calls = f.calls();
+        let exec_call = calls
+            .iter()
+            .rev()
+            .find(|call| {
+                call["args"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "exec"))
+            })
+            .unwrap();
+        let args: Vec<&str> = exec_call["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let expected = format!("model_reasoning_effort=\"{level}\"");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", expected.as_str()]),
+            "{args:?}"
+        );
+    }
+
     // Invalid or unsupported per-provider effort fails before spawning Codex.
-    for rejected in ["bogus", "max"] {
+    for rejected in ["bogus", "extreme"] {
         let before = f.calls().len();
         let mut bad = f.request("chatgpt/gpt-6-astra", &[]);
         bad.reasoning_effort = Some(rejected);

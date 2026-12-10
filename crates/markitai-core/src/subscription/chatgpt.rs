@@ -18,7 +18,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// Accepted `model_reasoning_effort` values across supported Codex CLI releases (`>= 0.159.0`).
-pub const REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+pub const REASONING_EFFORTS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 
 /// Validate a `reasoning_effort` value against Codex CLI's accepted levels.
 pub fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
@@ -667,6 +669,23 @@ pub fn models_with_default(
         .iter()
         .filter_map(|entry| {
             let slug = entry["slug"].as_str()?;
+            let reasoning_efforts = entry
+                .get("supported_reasoning_levels")
+                .and_then(Value::as_array)
+                .map(|levels| {
+                    let mut parsed: Vec<String> = levels
+                        .iter()
+                        .filter_map(|item| {
+                            item.get("effort")
+                                .and_then(Value::as_str)
+                                .or_else(|| item.as_str())
+                                .and_then(valid_reasoning_effort)
+                                .map(str::to_owned)
+                        })
+                        .collect();
+                    super::sort_reasoning_efforts(&mut parsed);
+                    parsed
+                });
             Some(Model {
                 model: format!("chatgpt/{slug}"),
                 label: entry["display_name"]
@@ -677,6 +696,7 @@ pub fn models_with_default(
                 supports_vision: entry["input_modalities"]
                     .as_array()
                     .is_some_and(|kinds| kinds.iter().any(|kind| kind == "image")),
+                reasoning_efforts,
             })
         })
         .collect();
@@ -819,7 +839,7 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
         Some(value) => Some(valid_reasoning_effort(value).ok_or_else(|| {
             Failure::new(
                 FailureKind::InvalidRequest,
-                "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh",
+                "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra",
             )
         })?),
     };

@@ -236,6 +236,20 @@ struct Prompts {
     /// for a page of a visual batch); empty when the images go unlabelled.
     labels: Vec<String>,
     cache_scope: String,
+    /// True when the conversion source is a public `http://` or `https://` URL
+    /// rather than a local file or uploaded document.
+    is_public_url: bool,
+}
+
+/// Whether `source` names a public HTTP(S) URL rather than a local file/document.
+fn is_http_url(source: &str) -> bool {
+    let trimmed = source.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
 /// The request that follows a rejected answer: the system prompt names the
@@ -251,6 +265,7 @@ fn corrected(prompts: &Prompts, rejection: &Error) -> Prompts {
         image: prompts.image.clone(),
         labels: prompts.labels.clone(),
         cache_scope: prompts.cache_scope.clone(),
+        is_public_url: prompts.is_public_url,
     }
 }
 
@@ -602,6 +617,7 @@ pub(crate) fn analyze_images_with_runtime(
             image: Some(encoded.clone()),
             labels: Vec::new(),
             cache_scope: String::new(),
+            is_public_url: is_http_url(source),
         })
     };
     let prompts = make_prompts("image_analysis")?;
@@ -976,6 +992,7 @@ fn prompts(
         image,
         labels: Vec::new(),
         cache_scope: String::new(),
+        is_public_url: is_http_url(source),
     })
 }
 
@@ -1085,7 +1102,8 @@ pub(crate) fn capabilities(cfg: &Value, env: &HashMap<String, String>) -> crate:
     }
 }
 
-/// Uses the actual deployment resolver; model names do not imply vision support.
+/// Uses the actual deployment resolver; excludes models marked
+/// `supports_vision: false` and text-only headless subscription runtimes.
 pub(crate) fn vision_models(cfg: &Value, env: &HashMap<String, String>) -> Vec<String> {
     let Ok(entries) = deployments(cfg, env) else {
         return Vec::new();
@@ -1098,7 +1116,7 @@ pub(crate) fn vision_models(cfg: &Value, env: &HashMap<String, String>) -> Vec<S
         .into_iter()
         .filter(|entry| {
             groups.contains(&entry.group)
-                && entry.supports_vision != Some(false)
+                && can_receive_images(entry)
                 && (providers::key_optional(&entry.provider)
                     || entry.key.as_ref().is_some_and(|key| !key.is_empty()))
                 && seen.insert(entry.id.clone())
@@ -1762,13 +1780,23 @@ fn run_mode(
     // The last failed request's error, for a budget refusal that follows it.
     let mut previous: Option<String> = None;
     for (group_index, group) in groups.iter().enumerate() {
-        let candidates: Vec<_> = entries
+        let mut candidates: Vec<_> = entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.group == *group)
-            .filter(|(_, entry)| prompts.image.is_none() || entry.supports_vision != Some(false))
+            .filter(|(_, entry)| prompts.image.is_none() || can_receive_images(entry))
             .map(|(index, _)| index)
             .collect();
+        if candidates.is_empty() && prompts.image.is_some() {
+            // Preserve the explicit unsupported-images error when a group contains
+            // only text-only subscription runtimes (`agy`/`cursor-agent`).
+            candidates = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.group == *group && entry.supports_vision != Some(false))
+                .map(|(index, _)| index)
+                .collect();
+        }
         if candidates.is_empty() {
             continue;
         }
@@ -1867,9 +1895,8 @@ fn run_mode(
                 if prompts.image.is_some() {
                     disclose_images(
                         crate::fetch::consent::Gate::installed(),
-                        &entries,
-                        &candidates,
-                        selected,
+                        &entries[selected],
+                        prompts.is_public_url,
                     );
                 }
                 let mut observation = routing::Observation::default();
@@ -1964,7 +1991,7 @@ fn run_mode(
                     }
                     let future = entries.iter().any(|entry| {
                         groups[group_index + 1..].contains(&entry.group)
-                            && (prompts.image.is_none() || entry.supports_vision != Some(false))
+                            && (prompts.image.is_none() || can_receive_images(entry))
                     });
                     if (failure.fatal
                         || failure.document_fatal
@@ -2110,25 +2137,23 @@ fn leaves_machine(entry: &Deployment) -> bool {
     }
 }
 
-/// The one-time notice before images first go to a model off this machine.
-/// It names every model of the group that may receive them off this machine,
-/// not just the one this request happened to select.
-fn disclose_images(
-    gate: &crate::fetch::consent::Gate,
-    entries: &[Deployment],
-    candidates: &[usize],
-    selected: usize,
-) {
-    if !leaves_machine(&entries[selected]) {
+/// Whether a deployment can actually receive image attachments: excludes models
+/// explicitly marked `supports_vision: false` and headless subscription runtimes
+/// (`agy`, `cursor-agent`) that unconditionally reject image attachments.
+fn can_receive_images(entry: &Deployment) -> bool {
+    entry.supports_vision != Some(false)
+        && !matches!(entry.provider.as_str(), "agy" | "cursor-agent")
+}
+
+/// The one-time notice before local-document images first go to a remote
+/// vision-capable model. Public URL conversions, local loopback models, and
+/// text-only models never trigger this notice; only the model actually selected
+/// to receive the image request is named.
+fn disclose_images(gate: &crate::fetch::consent::Gate, entry: &Deployment, is_public_url: bool) {
+    if is_public_url || !leaves_machine(entry) || !can_receive_images(entry) {
         return;
     }
-    let mut models: Vec<&str> = Vec::new();
-    for entry in candidates.iter().map(|&index| &entries[index]) {
-        if leaves_machine(entry) && !models.contains(&entry.id.as_str()) {
-            models.push(&entry.id);
-        }
-    }
-    gate.images(&models);
+    gate.images(&[entry.id.as_str()]);
 }
 
 fn payload(entry: &Deployment, prompts: &Prompts) -> Value {
@@ -3042,6 +3067,7 @@ mod tests {
             image: None,
             labels: Vec::new(),
             cache_scope: String::new(),
+            is_public_url: false,
         }
     }
     fn success(text: &str) -> Value {

@@ -28,7 +28,7 @@ pub(super) fn failed(
     detail: &str,
     key_variable: Option<&str>,
 ) -> Value {
-    let mut value = json!({"provider":provider,"status":"unavailable","source":"live_api","authoritative":false,"cached":false,"stale":false,"models":[],"detail":detail,"reason":reason.name()});
+    let mut value = json!({"provider":provider,"status":"unavailable","source":"live_api","authoritative":false,"cached":false,"stale":false,"models":[],"reasoning_efforts":super::provider_reasoning_efforts(provider),"detail":detail,"reason":reason.name()});
     if let Some(variable) = key_variable {
         value["key_variable"] = variable.into();
     }
@@ -338,7 +338,11 @@ pub(super) fn parse(provider: &str, data: &Value) -> Result<Value> {
                     .pointer("/architecture/input_modalities")
                     .and_then(Value::as_array)
                     .is_some_and(|items| items.iter().any(|item| item == "image"));
-        models.push(json!({"model":model,"label":label,"supports_vision":vision}));
+        let mut item = json!({"model":model,"label":label,"supports_vision":vision});
+        if let Some(efforts) = super::model_reasoning_efforts(provider, raw, Some(record)) {
+            item["reasoning_efforts"] = json!(efforts);
+        }
+        models.push(item);
     }
     let paginated = data.get("has_more").and_then(Value::as_bool) == Some(true)
         || ["nextPageToken", "next_page_token"].iter().any(|token| {
@@ -347,7 +351,7 @@ pub(super) fn parse(provider: &str, data: &Value) -> Result<Value> {
                 .is_some_and(|s| !s.is_empty())
         });
     let authoritative = provider != "azure" && !paginated;
-    let mut result = json!({"provider":provider,"status":if authoritative{"ok"}else{"partial"},"source":"live_api","authoritative":authoritative,"cached":false,"stale":false,"models":models});
+    let mut result = json!({"provider":provider,"status":if authoritative{"ok"}else{"partial"},"source":"live_api","authoritative":authoritative,"cached":false,"stale":false,"models":models,"reasoning_efforts":super::provider_reasoning_efforts(provider)});
     if provider == "azure" {
         result["detail"] =
             "Azure lists regional base models; routing still requires a deployment name".into();

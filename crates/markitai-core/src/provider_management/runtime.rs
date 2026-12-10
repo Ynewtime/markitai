@@ -158,6 +158,7 @@ pub(super) fn unavailable(runtime: &Runtime, cause: &Cause) -> Value {
     let mut result = json!({
         "provider": runtime.provider, "status": "unavailable", "source": "official_cli",
         "authoritative": false, "cached": false, "stale": false, "models": [],
+        "reasoning_efforts": super::provider_reasoning_efforts(runtime.provider),
         "detail": detail, "reason": reason,
         "runtime": {"name": name, "required": runtime.required},
     });
@@ -213,7 +214,37 @@ pub(super) fn claude_models(
     }
 }
 
-fn with_defaults(mut response: Value, defaults: &subscription::ProviderDefault) -> Value {
+fn aggregate_efforts(provider: &str, models: &[subscription::Model]) -> Vec<String> {
+    let mut saw_explicit = false;
+    let mut combined: Vec<String> = Vec::new();
+    for model in models {
+        if let Some(efforts) = &model.reasoning_efforts {
+            saw_explicit = true;
+            for level in efforts {
+                if !combined.iter().any(|existing| existing == level) {
+                    combined.push(level.clone());
+                }
+            }
+        }
+    }
+    if saw_explicit {
+        subscription::sort_reasoning_efforts(&mut combined);
+        combined
+    } else {
+        super::provider_reasoning_efforts(provider)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn with_defaults(
+    mut response: Value,
+    provider: &str,
+    models: &[subscription::Model],
+    defaults: &subscription::ProviderDefault,
+) -> Value {
+    response["reasoning_efforts"] = json!(aggregate_efforts(provider, models));
     if let Some(model) = &defaults.model {
         response["default_model"] = json!(model);
     }
@@ -241,6 +272,8 @@ pub(super) fn discover(provider: &str, env: &std::collections::HashMap<String, S
             match result {
                 Ok((models, defaults)) => with_defaults(
                     json!({"provider":"copilot","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models reported by the authenticated official Copilot runtime"}),
+                    "copilot",
+                    &models,
                     &defaults,
                 ),
                 Err(cause) => unavailable(&COPILOT, &cause),
@@ -249,6 +282,8 @@ pub(super) fn discover(provider: &str, env: &std::collections::HashMap<String, S
         "claude-agent" => match claude_models(env) {
             Ok((models, defaults)) => with_defaults(
                 json!({"provider":"claude-agent","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models reported by the authenticated official Claude runtime"}),
+                "claude-agent",
+                &models,
                 &defaults,
             ),
             Err(cause) => unavailable(&CLAUDE, &cause),
@@ -275,6 +310,8 @@ pub(super) fn discover(provider: &str, env: &std::collections::HashMap<String, S
             match result {
                 Ok((models, defaults)) => with_defaults(
                     json!({"provider":"cursor-agent","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models reported by the authenticated official Cursor CLI"}),
+                    "cursor-agent",
+                    &models,
                     &defaults,
                 ),
                 Err(cause) => unavailable(&CURSOR, &cause),
@@ -299,6 +336,8 @@ pub(super) fn discover(provider: &str, env: &std::collections::HashMap<String, S
             match result {
                 Ok((models, defaults)) => with_defaults(
                     json!({"provider":"agy","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models reported by the authenticated official Antigravity CLI"}),
+                    "agy",
+                    &models,
                     &defaults,
                 ),
                 Err(cause) => unavailable(&AGY, &cause),
@@ -314,6 +353,8 @@ pub(super) fn discover(provider: &str, env: &std::collections::HashMap<String, S
             match result {
                 Ok((models, defaults)) => with_defaults(
                     json!({"provider":"chatgpt","status":"ok","source":"official_cli","authoritative":true,"cached":false,"stale":false,"models":models,"detail":"Models the installed Codex offers for the signed-in account, its default first"}),
+                    "chatgpt",
+                    &models,
                     &defaults,
                 ),
                 Err(cause) => unavailable(&CODEX, &cause),

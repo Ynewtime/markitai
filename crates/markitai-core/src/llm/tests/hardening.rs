@@ -375,27 +375,38 @@ fn images_to_a_model_off_this_machine_are_announced_once() {
         }),
         Some(home.path().into()),
     );
-    // One group: a local model, two remote ones and a second endpoint of the
-    // first remote model.
-    let group = [
-        entry("ollama", "http://localhost:11434/v1"),
-        entry("openai", "https://api.openai.com/v1"),
-        entry("gemini", "https://generativelanguage.googleapis.com"),
-        entry("openai", "https://eu.api.openai.com/v1"),
-    ];
-    let all = [0, 1, 2, 3];
-    // Selecting the local model sends nothing off the machine yet.
-    disclose_images(&gate, &group, &all, 0);
+    let local = entry("ollama", "http://localhost:11434/v1");
+    let openai = entry("openai", "https://api.openai.com/v1");
+    let gemini = entry("gemini", "https://generativelanguage.googleapis.com");
+    let mut text_only = entry("openai", "https://api.openai.com/v1");
+    text_only.supports_vision = Some(false);
+    let agy_entry = entry("agy", "agy-cli://0123");
+    let cursor_entry = entry("cursor-agent", "cursor-cli://0123");
+
+    // Local models, public URLs, text-only models, and text-only subscription runtimes
+    // (`agy`, `cursor-agent`) must never trigger the local-document privacy warning.
+    disclose_images(&gate, &local, false);
+    disclose_images(&gate, &openai, true);
+    disclose_images(&gate, &text_only, false);
+    disclose_images(&gate, &agy_entry, false);
+    disclose_images(&gate, &cursor_entry, false);
     assert!(seen.lock().unwrap().is_empty());
+    assert!(!home.path().join("remote-images").exists());
+
+    assert!(is_http_url("https://example.com/page"));
+    assert!(is_http_url("HTTP://example.com/a"));
+    assert!(!is_http_url("report.pdf"));
+    assert!(!is_http_url("/tmp/report.pdf"));
+
+    // Only the actually selected remote vision model is announced, once per MARKITAI_HOME.
     for _ in 0..3 {
-        disclose_images(&gate, &group, &all, 2);
-        disclose_images(&gate, &group, &all, 1);
+        disclose_images(&gate, &gemini, false);
+        disclose_images(&gate, &openai, false);
     }
-    // Every remote model of the group is named once, whichever was selected.
     assert_eq!(
         *seen.lock().unwrap(),
         [RemoteNotice::Images {
-            models: vec!["openai/model".into(), "gemini/model".into()]
+            models: vec!["gemini/model".into()]
         }]
     );
     assert!(home.path().join("remote-images").is_file());

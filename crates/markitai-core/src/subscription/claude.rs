@@ -424,6 +424,25 @@ fn catalog(value: &Value) -> Result<Vec<(Model, Option<String>)>, Failure> {
             .filter(|v| !v.is_null())
             .map(|v| name(v).map(str::to_owned))
             .transpose()?;
+        let reasoning_efforts =
+            if entry.get("supportsEffort").and_then(Value::as_bool) == Some(false) {
+                Some(Vec::new())
+            } else if let Some(levels) = entry
+                .get("supportedEffortLevels")
+                .or_else(|| entry.get("supported_effort_levels"))
+                .and_then(Value::as_array)
+            {
+                let mut parsed: Vec<String> = levels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(valid_reasoning_effort)
+                    .map(str::to_owned)
+                    .collect();
+                super::sort_reasoning_efforts(&mut parsed);
+                Some(parsed)
+            } else {
+                Some(REASONING_EFFORTS.iter().map(|s| (*s).to_owned()).collect())
+            };
         // The official catalog does not expose vision support. False means not
         // advertised here; callers may explicitly choose the supported image path.
         models.push((
@@ -431,6 +450,7 @@ fn catalog(value: &Value) -> Result<Vec<(Model, Option<String>)>, Failure> {
                 model: format!("claude-agent/{id}"),
                 label: label.into(),
                 supports_vision: false,
+                reasoning_efforts,
             },
             resolved,
         ));

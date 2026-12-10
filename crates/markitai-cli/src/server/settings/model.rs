@@ -484,12 +484,10 @@ fn validate_reasoning_effort_value(value: &str, model_id: &str) -> ApiResult<Str
             .map(str::to_owned)
             .ok_or_else(|| {
                 invalid(
-                    "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh",
+                    "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra",
                 )
             }),
-        "copilot" => ["low", "medium", "high", "xhigh"]
-            .into_iter()
-            .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+        "copilot" => markitai_core::subscription::valid_copilot_reasoning_effort(trimmed)
             .map(str::to_owned)
             .ok_or_else(|| {
                 invalid("Copilot reasoning_effort must be one of: low, medium, high, xhigh")
@@ -499,7 +497,7 @@ fn validate_reasoning_effort_value(value: &str, model_id: &str) -> ApiResult<Str
                 .map(str::to_owned)
                 .ok_or_else(|| {
                     invalid(
-                        "Cursor CLI reasoning_effort must be one of: low, medium, high, xhigh, max",
+                        "Cursor CLI reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
                     )
                 })
         }
@@ -541,7 +539,7 @@ fn validate_reasoning_effort_value(value: &str, model_id: &str) -> ApiResult<Str
             .map(str::to_owned)
             .ok_or_else(|| {
                 invalid(
-                    "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max",
+                    "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra",
                 )
             }),
     }

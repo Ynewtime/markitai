@@ -1606,7 +1606,7 @@
           "api_base_configured": { "type": "boolean" },
           "api_base": { "type": ["string", "null"], "description": "The endpoint's HTTP(S) origin only" },
           "persisted": { "type": "boolean" },
-          "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "v1.30. Configured reasoning effort level when set (`litellm_params.reasoning_effort`); absent when unset" },
+          "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], "description": "v1.30 (v1.31 adds `ultra`). Configured reasoning effort level when set (`litellm_params.reasoning_effort`); absent when unset" },
           "share": { "type": "string", "enum": ["private", "shared"], "description": "An admin's saved model: `shared` when users' conversions may use it (`model_info.share` in the configuration file). Absent on detected rows and on a user's own models" }
         }
       },
@@ -1680,7 +1680,8 @@
           "key_variable": { "type": ["string", "null"], "description": "The environment variable read for the key" },
           "key_optional": { "type": "boolean", "description": "No key needs to be entered: a local server, a subscription runtime, or a cloud that reads its own credentials" },
           "model_count": { "type": "integer" },
-          "supports_discovery": { "type": "boolean", "description": "False when the provider has no model list endpoint: enter model IDs by hand" }
+          "supports_discovery": { "type": "boolean", "description": "False when the provider has no model list endpoint: enter model IDs by hand" },
+          "reasoning_efforts": { "type": "array", "items": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] }, "description": "v1.31. Supported reasoning effort levels for this provider; an empty array means this provider does not expose a reasoning effort selector" }
         }
       },
       "ProviderList": {
@@ -1710,7 +1711,7 @@
           "api_key": { "type": "string", "description": "A literal key or `env:NAME`" },
           "api_base": { "type": "string" },
           "weight": { "type": "integer", "minimum": 0, "maximum": 100, "default": 1 },
-          "reasoning_effort": { "type": ["string", "null"], "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null], "description": "v1.30. Optional reasoning effort (`litellm_params.reasoning_effort`), validated against the provider's supported levels" },
+          "reasoning_effort": { "type": ["string", "null"], "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", null], "description": "v1.30 (v1.31 adds `ultra`). Optional reasoning effort (`litellm_params.reasoning_effort`), validated against the provider's supported levels" },
           "credential_provider_id": { "type": "string", "description": "A saved connection's id, or `env:<provider>` for an environment card. With an environment card, `api_base` may only be one of that provider's documented region endpoints (Moonshot AI, Kimi Code; v1.21), the address a discovery returned as `api_base`; any other address is 422 `invalid_settings_request`" },
           "credential_deployment_id": { "type": "string" },
           "expected_revision": { "type": "string" }
@@ -1736,7 +1737,7 @@
           "api_key": { "type": ["string", "null"] },
           "api_base": { "type": ["string", "null"] },
           "weight": { "type": "integer", "minimum": 0, "maximum": 100 },
-          "reasoning_effort": { "type": ["string", "null"], "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null], "description": "v1.30. Set or clear (`null`) `litellm_params.reasoning_effort`, validated against the provider's supported levels" },
+          "reasoning_effort": { "type": ["string", "null"], "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", null], "description": "v1.30 (v1.31 adds `ultra`). Set or clear (`null`) `litellm_params.reasoning_effort`, validated against the provider's supported levels" },
           "share": { "type": "string", "enum": ["private", "shared"], "description": "The admin's route only: `shared` lets users' conversions use this model, `private` (the default) stops that; may be sent alone with `expected_revision`" },
           "expected_revision": { "type": "string" }
         }
@@ -1751,7 +1752,7 @@
           "api_key": { "type": ["string", "null"] },
           "api_base": { "type": ["string", "null"] },
           "weight": { "type": "integer", "minimum": 0, "maximum": 100 },
-          "reasoning_effort": { "type": ["string", "null"], "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null], "description": "v1.30. Set or clear (`null`) `litellm_params.reasoning_effort`, validated against the provider's supported levels" },
+          "reasoning_effort": { "type": ["string", "null"], "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", null], "description": "v1.30 (v1.31 adds `ultra`). Set or clear (`null`) `litellm_params.reasoning_effort`, validated against the provider's supported levels" },
           "expected_revision": { "type": "string" }
         }
       },
@@ -1810,9 +1811,10 @@
           "authoritative": { "type": "boolean" },
           "cached": { "type": "boolean" },
           "stale": { "type": "boolean" },
-          "models": { "type": "array", "items": { "type": "object", "required": ["model", "label", "supports_vision"], "properties": { "model": { "type": "string" }, "label": { "type": "string" }, "supports_vision": { "type": "boolean" } } } },
+          "models": { "type": "array", "items": { "type": "object", "required": ["model", "label", "supports_vision"], "properties": { "model": { "type": "string" }, "label": { "type": "string" }, "supports_vision": { "type": "boolean" }, "reasoning_efforts": { "type": "array", "items": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] }, "description": "v1.31. Supported reasoning effort levels for this model; an empty array means this model does not expose a reasoning effort selector, and absent defers to response-level or provider-level `reasoning_efforts`" } } } },
+          "reasoning_efforts": { "type": "array", "items": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] }, "description": "v1.31. Supported reasoning effort levels across the discovered provider/models; an empty array means no reasoning effort selector should be shown" },
           "default_model": { "type": "string", "description": "v1.30. Prefilled default model ID from the subscription CLI's local config or runtime default, when available" },
-          "default_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "v1.30. Prefilled default reasoning effort from the subscription CLI's local config or runtime default, when available" },
+          "default_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], "description": "v1.30 (v1.31 adds `ultra`). Prefilled default reasoning effort from the subscription CLI's local config or runtime default, when available" },
           "default_source": { "type": "string", "enum": ["local_config", "runtime_default"], "description": "v1.30. Origin of `default_model` / `default_effort`: `local_config` (user's local CLI config file) or `runtime_default` (CLI catalog default)" },
           "detail": { "type": "string", "description": "English summary; for a failure its cause, such as `Model discovery returned HTTP 401: <the provider's message>`, `Model discovery timed out`, `Model discovery request failed: <cause>` or `DEEPSEEK_API_KEY is not set on the server, so nothing was sent`; never the key" },
           "reason": {

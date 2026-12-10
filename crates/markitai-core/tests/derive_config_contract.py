@@ -54,7 +54,7 @@ def main() -> None:
     schema["$defs"]["OutputConfig"]["properties"]["text_only"] = {"default": False, "type": "boolean"}
     # Rust-only reasoning control of a deployment, after max_tokens.
     params = schema["$defs"]["LiteLLMParams"]["properties"]
-    efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
     schema["$defs"]["LiteLLMParams"]["properties"] = {
         **{key: params[key] for key in list(params)[: list(params).index("max_tokens") + 1]},
         "reasoning_effort": {"anyOf": [{"enum": efforts, "type": "string"}, {"type": "null"}], "default": None},

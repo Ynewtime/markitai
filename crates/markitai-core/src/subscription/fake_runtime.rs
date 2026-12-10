@@ -908,24 +908,44 @@ fn codex(home: &Path, scenario: &Value) -> i32 {
             stderr("error: unrecognized subcommand 'models'\n");
             return 2;
         }
-        let entry = |slug: &str, priority: i64, visibility: &str| {
+        let entry = |slug: &str, priority: i64, visibility: &str, efforts: &[&str]| {
+            let levels: Vec<Value> = efforts
+                .iter()
+                .map(|effort| json!({"effort": effort, "description": effort}))
+                .collect();
             json!({"slug":slug,"display_name":slug.to_uppercase(),"priority":priority,
                 "visibility":visibility,"input_modalities":["text","image"],
                 "default_reasoning_level":"low",
+                "supported_reasoning_levels":levels,
                 "apply_patch_tool_type":"freeform","tool_mode":"code_mode_only",
                 "experimental_supported_tools":["clock"],"multi_agent_version":"v2",
                 "supports_search_tool":true,"shell_type":"unified_exec"})
         };
         let mut models = vec![
-            entry("gpt-5.5", 3, "list"),
-            entry("gpt-6-luna", 2, "list"),
-            entry("gpt-6-astra", 1, "list"),
-            entry("codex-auto-review", 43, "hide"),
+            entry("gpt-5.5", 3, "list", &["low", "medium", "high", "xhigh"]),
+            entry(
+                "gpt-6-luna",
+                2,
+                "list",
+                &["low", "medium", "high", "xhigh", "max"],
+            ),
+            entry(
+                "gpt-6-astra",
+                1,
+                "list",
+                &["low", "medium", "high", "xhigh", "max", "ultra"],
+            ),
+            entry("codex-auto-review", 43, "hide", &[]),
         ];
         // The account's list knows a model newer than the binary.
         if !args.iter().any(|arg| arg == "--bundled") {
             append(&home.join("refreshes.jsonl"), &json!({"refresh":true}));
-            models.push(entry("gpt-6.2-nova", 0, "list"));
+            models.push(entry(
+                "gpt-6.2-nova",
+                0,
+                "list",
+                &["low", "medium", "high", "xhigh", "max", "ultra"],
+            ));
         }
         println!("{}", json!({"models":models}));
         return 0;

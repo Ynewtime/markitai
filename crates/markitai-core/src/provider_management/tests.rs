@@ -370,7 +370,7 @@ fn a_failed_discovery_says_why_in_the_probes_reasons() {
         assert_eq!(
             result,
             json!({"provider":"openai","status":"unavailable","source":"live_api","authoritative":false,
-                "cached":false,"stale":false,"models":[],"detail":detail,"reason":reason}),
+                "cached":false,"stale":false,"models":[],"reasoning_efforts":provider_reasoning_efforts("openai"),"detail":detail,"reason":reason}),
             "{status} {body}"
         );
         assert!(!result.to_string().contains("sk-secret-discovery-key"));
@@ -455,10 +455,12 @@ fn a_missing_discovery_key_is_reported_before_any_request() {
             discover(&request).unwrap(),
             discover_explicit(&request).unwrap(),
         ] {
+            let provider_name = request["provider"].as_str().unwrap();
             assert_eq!(
                 result,
                 json!({"provider":request["provider"],"status":"unavailable","source":"live_api",
-                    "authoritative":false,"cached":false,"stale":false,"models":[],"reason":"no_key",
+                    "authoritative":false,"cached":false,"stale":false,"models":[],
+                    "reasoning_efforts":provider_reasoning_efforts(provider_name),"reason":"no_key",
                     "key_variable":unset,"detail":format!("{unset} is not set on the server, so nothing was sent")})
             );
         }
@@ -1267,8 +1269,8 @@ fn a_key_refused_at_one_region_is_tried_at_the_others_and_names_the_one_that_lis
     assert_eq!(
         found["models"],
         json!([
-            {"model":"kimi_code/k3","label":"Kimi K3","supports_vision":true},
-            {"model":"kimi_code/kimi-for-coding","label":"kimi-for-coding","supports_vision":false}
+            {"model":"kimi_code/k3","label":"Kimi K3","supports_vision":true,"reasoning_efforts":[]},
+            {"model":"kimi_code/kimi-for-coding","label":"kimi-for-coding","supports_vision":false,"reasoning_efforts":[]}
         ])
     );
     // Kimi lists its models as an OpenAI-compatible API does: a bearer key.
@@ -1658,4 +1660,151 @@ fn subscription_discovery_surfaces_two_tier_default_model_and_effort() {
     assert_eq!(tier1["default_model"], "agy/claude-opus-4-6");
     assert_eq!(tier1["default_effort"], "high");
     assert_eq!(tier1["default_source"], "local_config");
+}
+
+#[test]
+fn dynamic_reasoning_efforts_reflect_cloud_and_subscription_capabilities() {
+    // DeepSeek and Anthropic never advertise OpenAI's 7-level reasoning_effort dropdown.
+    assert!(provider_reasoning_efforts("deepseek").is_empty());
+    assert!(provider_reasoning_efforts("anthropic").is_empty());
+    assert!(provider_reasoning_efforts("kimi_code").is_empty());
+    assert!(provider_reasoning_efforts("bedrock").is_empty());
+
+    let deepseek = discovery::parse(
+        "deepseek",
+        &json!({"data": [{"id": "deepseek-chat"}, {"id": "deepseek-reasoner"}]}),
+    )
+    .unwrap();
+    assert_eq!(deepseek["reasoning_efforts"], json!([]));
+    assert_eq!(deepseek["models"][0]["reasoning_efforts"], json!([]));
+    assert_eq!(deepseek["models"][1]["reasoning_efforts"], json!([]));
+
+    // OpenAI distinguishes reasoning models (`gpt-5.4`, `gpt-5`, `o3`) from non-reasoning (`gpt-4o`).
+    let openai = discovery::parse(
+        "openai",
+        &json!({"data": [
+            {"id": "gpt-4o"},
+            {"id": "o3"},
+            {"id": "gpt-5"},
+            {"id": "gpt-5.4"}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(
+        openai["reasoning_efforts"],
+        json!(["none", "minimal", "low", "medium", "high", "xhigh"])
+    );
+    assert_eq!(openai["models"][0]["reasoning_efforts"], json!([]));
+    assert_eq!(
+        openai["models"][1]["reasoning_efforts"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(
+        openai["models"][2]["reasoning_efforts"],
+        json!(["minimal", "low", "medium", "high"])
+    );
+    assert_eq!(
+        openai["models"][3]["reasoning_efforts"],
+        json!(["none", "minimal", "low", "medium", "high", "xhigh"])
+    );
+
+    // Gemini distinguishes Gemini 2.5+/3+/4+ from Gemini 1.5/2.0 non-thinking models.
+    let gemini = discovery::parse(
+        "gemini",
+        &json!({"models": [
+            {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-1.5-flash", "supportedGenerationMethods": ["generateContent"]}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(
+        gemini["reasoning_efforts"],
+        json!(["none", "minimal", "low", "medium", "high"])
+    );
+    assert_eq!(
+        gemini["models"][0]["reasoning_efforts"],
+        json!(["none", "minimal", "low", "medium", "high"])
+    );
+    assert_eq!(gemini["models"][1]["reasoning_efforts"], json!([]));
+
+    // OpenRouter honors `supported_parameters` when reported by `/models`.
+    let openrouter = discovery::parse(
+        "openrouter",
+        &json!({"data": [
+            {"id": "openai/o3", "supported_parameters": ["reasoning", "temperature"]},
+            {"id": "meta-llama/llama-3.3-70b", "supported_parameters": ["temperature"]}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(
+        openrouter["models"][0]["reasoning_efforts"],
+        json!(["none", "minimal", "low", "medium", "high", "xhigh"])
+    );
+    assert_eq!(openrouter["models"][1]["reasoning_efforts"], json!([]));
+
+    // Codex subscription discovery exposes per-model `supported_reasoning_levels` including `ultra`.
+    let (_codex_dir, codex_env) =
+        fake_runtime_env("CODEX_CLI_PATH", "CODEX_HOME", json!({"name": "ok"}));
+    let codex = runtime::discover("chatgpt", &codex_env);
+    assert_eq!(
+        codex["reasoning_efforts"],
+        json!(["low", "medium", "high", "xhigh", "max", "ultra"])
+    );
+    let models = codex["models"].as_array().unwrap();
+    let gpt55 = models
+        .iter()
+        .find(|m| m["model"] == "chatgpt/gpt-5.5")
+        .unwrap();
+    assert_eq!(
+        gpt55["reasoning_efforts"],
+        json!(["low", "medium", "high", "xhigh"])
+    );
+    let nova = models
+        .iter()
+        .find(|m| m["model"] == "chatgpt/gpt-6.2-nova")
+        .unwrap();
+    assert_eq!(
+        nova["reasoning_efforts"],
+        json!(["low", "medium", "high", "xhigh", "max", "ultra"])
+    );
+
+    // Antigravity subscription discovery aggregates exact per-model efforts from collapsed variants.
+    let agy_home = tempfile::tempdir().unwrap();
+    crate::subscription::fake_runtime::install_agy(
+        agy_home.path(),
+        &json!({
+            "name": "ok",
+            "models_text": "gemini-4-neon-low  Gemini 4 Neon (Low)\ngemini-4-neon-high  Gemini 4 Neon (High)\ngemini-pro-orchestrator-neon  Orchestrator (Neon)\n"
+        }),
+    );
+    let agy_env = HashMap::from([
+        (
+            "AGY_CLI_PATH".into(),
+            crate::subscription::fake_runtime::program()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "HOME".into(),
+            agy_home.path().to_string_lossy().into_owned(),
+        ),
+        (
+            "USERPROFILE".into(),
+            agy_home.path().to_string_lossy().into_owned(),
+        ),
+        ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+    ]);
+    let agy = runtime::discover("agy", &agy_env);
+    assert_eq!(agy["reasoning_efforts"], json!(["low", "high"]));
+    assert_eq!(agy["models"].as_array().unwrap().len(), 2);
+    assert_eq!(agy["models"][0]["model"], "agy/gemini-4-neon");
+    assert_eq!(
+        agy["models"][0]["reasoning_efforts"],
+        json!(["low", "high"])
+    );
+    assert_eq!(
+        agy["models"][1]["model"],
+        "agy/gemini-pro-orchestrator-neon"
+    );
+    assert_eq!(agy["models"][1]["reasoning_efforts"], json!([]));
 }

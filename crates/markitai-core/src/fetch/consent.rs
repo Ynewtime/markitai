@@ -48,9 +48,9 @@ pub enum RemoteNotice {
     /// A selected remote strategy (`-s` or `fetch.strategy`) is about to send
     /// a URL to this service. Shown once per `MARKITAI_HOME` and service.
     Strategy { service: &'static str },
-    /// Images (page renders, screenshots or pictures) are about to be sent to
-    /// a model that is not on this machine. `models` names, as configured,
-    /// every model off this machine the request's group can route images to.
+    /// Images (page renders, screenshots or pictures) from a local document are
+    /// about to be sent to a model that is not on this machine. `models` names
+    /// the remote vision-capable model(s) selected to receive them.
     /// Shown once per `MARKITAI_HOME`.
     Images { models: Vec<String> },
 }
@@ -283,9 +283,12 @@ impl Gate {
         });
     }
 
-    /// The notice before images first go to a model off this machine;
-    /// `models` are all the models off this machine that may receive them.
+    /// The notice before local-document images first go to a remote vision-capable
+    /// model; `models` names the model(s) selected to receive them.
     pub(crate) fn images(&self, models: &[&str]) {
+        if models.is_empty() {
+            return;
+        }
         self.once("remote-images", || RemoteNotice::Images {
             models: models.iter().map(|model| (*model).to_owned()).collect(),
         });

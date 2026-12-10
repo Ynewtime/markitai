@@ -2352,7 +2352,7 @@ fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_dep
         "medium"
     );
 
-    // Updating and clearing reasoning_effort works; invalid values return 422.
+    // Updating and clearing reasoning_effort works (including `ultra` on Codex); invalid values return 422.
     let id = deployments[0]["deployment_id"].as_str().unwrap().to_owned();
     let rev = current(&store);
     let err = store
@@ -2360,7 +2360,7 @@ fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_dep
             key: id.clone(),
             legacy: false,
             share: None,
-            body: json!({"expected_revision": rev, "reasoning_effort": "ultra"}),
+            body: json!({"expected_revision": rev, "reasoning_effort": "extreme"}),
         })
         .unwrap_err();
     assert_eq!(err.status.as_u16(), 422);
@@ -2369,9 +2369,9 @@ fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_dep
         key: id.clone(),
         legacy: false,
         share: None,
-        body: json!({"expected_revision": rev, "reasoning_effort": "xhigh"}),
+        body: json!({"expected_revision": rev, "reasoning_effort": "ultra"}),
     }));
-    assert_eq!(updated["deployments"][0]["reasoning_effort"], "xhigh");
+    assert_eq!(updated["deployments"][0]["reasoning_effort"], "ultra");
 
     let rev = current(&store);
     let cleared = ok(store.mutate(Mutation::Update {
@@ -2392,8 +2392,8 @@ fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_dep
     for (model, bad_effort, expected_fragment) in [
         (
             "chatgpt/gpt-6.2-sol",
-            "max",
-            "none, minimal, low, medium, high, xhigh",
+            "extreme",
+            "none, minimal, low, medium, high, xhigh, max, ultra",
         ),
         (
             "claude-agent/default",
@@ -2409,8 +2409,8 @@ fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_dep
         ("copilot/auto", "none", "low, medium, high, xhigh"),
         (
             "cursor-agent/claude-opus-4-8",
-            "none",
-            "low, medium, high, xhigh, max",
+            "ultra",
+            "none, minimal, low, medium, high, xhigh, max",
         ),
         (
             "agy/gemini-4-hydrogen",
@@ -2437,4 +2437,38 @@ fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_dep
             err.detail
         );
     }
+
+    // Provider cards carry dynamic `reasoning_efforts` (empty `[]` for DeepSeek/Anthropic).
+    let cards = store.providers();
+    let list = cards["providers"].as_array().unwrap();
+    let efforts_of = |provider: &str| {
+        list.iter()
+            .find(|card| card["provider"] == provider)
+            .unwrap_or_else(|| panic!("missing provider card for {provider}"))["reasoning_efforts"]
+            .clone()
+    };
+    assert_eq!(efforts_of("deepseek"), json!([]));
+    assert_eq!(efforts_of("anthropic"), json!([]));
+    assert_eq!(
+        efforts_of("openai"),
+        json!(["none", "minimal", "low", "medium", "high", "xhigh"])
+    );
+    assert_eq!(
+        efforts_of("gemini"),
+        json!(["none", "minimal", "low", "medium", "high"])
+    );
+    assert_eq!(
+        efforts_of("chatgpt"),
+        json!([
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"
+        ])
+    );
+    assert_eq!(
+        efforts_of("agy"),
+        json!(["none", "low", "medium", "high", "xhigh", "max"])
+    );
+    assert_eq!(
+        efforts_of("cursor-agent"),
+        json!(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    );
 }

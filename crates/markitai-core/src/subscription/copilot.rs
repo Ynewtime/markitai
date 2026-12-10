@@ -145,10 +145,10 @@ pub(crate) fn local_config(config: &CopilotConfig) -> (Option<String>, Option<St
 }
 
 /// Accepted `reasoningEffort` values for GitHub Copilot CLI (`>= 1.0.90-2`, protocol 3).
-pub(crate) const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+pub const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 
 /// Validate a `reasoning_effort` value against Copilot CLI's accepted levels.
-pub(crate) fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
+pub fn valid_reasoning_effort(value: &str) -> Option<&'static str> {
     let trimmed = value.trim();
     REASONING_EFFORTS
         .iter()
@@ -292,12 +292,36 @@ pub fn models_with_default(
             .pointer("/capabilities/supports/vision")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let reasoning_efforts = if let Some(levels) = row
+            .get("supportedReasoningEfforts")
+            .or_else(|| row.get("supported_reasoning_efforts"))
+            .or_else(|| row.pointer("/capabilities/supports/reasoningEfforts"))
+            .and_then(Value::as_array)
+        {
+            let mut parsed: Vec<String> = levels
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(valid_reasoning_effort)
+                .map(str::to_owned)
+                .collect();
+            super::sort_reasoning_efforts(&mut parsed);
+            Some(parsed)
+        } else if row
+            .pointer("/capabilities/supports/reasoningEffort")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            Some(Vec::new())
+        } else {
+            None
+        };
         models.insert(
             id.clone(),
             Model {
                 model: format!("copilot/{id}"),
                 label,
                 supports_vision,
+                reasoning_efforts,
             },
         );
     }

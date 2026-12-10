@@ -553,6 +553,9 @@ fn visual_prompts(
             })
             .collect(),
         cache_scope: scope,
+        is_public_url: request.kind == VisionKind::WebCapture
+            || is_http_url(request.source_label)
+            || is_http_url(request.cache_context),
     })
 }
 
@@ -739,6 +742,7 @@ fn run_batch(
         user: item.prompts.user.clone(),
         cache_scope: item.prompts.cache_scope.clone(),
         labels: item.prompts.labels.clone(),
+        is_public_url: item.prompts.is_public_url,
         image: Some(
             item.frames
                 .iter()
@@ -927,6 +931,7 @@ mod tests {
                 image: None,
                 labels: Vec::new(),
                 cache_scope: String::new(),
+                is_public_url: false,
             },
             key: None,
             cached: None,

@@ -177,11 +177,25 @@ pub(super) fn notice_text(notice: &RemoteNotice, lang: Lang) -> String {
             )
         }
         RemoteNotice::Images { models } => {
+            const MAX_NAMED: usize = 3;
             let receivers = match models.as_slice() {
                 [model] => format!("the model {model}"),
-                _ => format!("the models {}", models.join(", ")),
+                list if list.len() <= MAX_NAMED => format!("the models {}", list.join(", ")),
+                list => format!(
+                    "the models {} (+{} more)",
+                    list[..MAX_NAMED].join(", "),
+                    list.len() - MAX_NAMED
+                ),
             };
-            let names = models.join("、");
+            let names = if models.len() <= MAX_NAMED {
+                models.join("、")
+            } else {
+                format!(
+                    "{}（另 {} 个）",
+                    models[..MAX_NAMED].join("、"),
+                    models.len() - MAX_NAMED
+                )
+            };
             text!(lang =>
                 "Note: images from your documents (page renders, screenshots or pictures) are sent to {receivers} to be read. Use a model running on this machine, or leave out --llm, to keep them here. This note is shown once.",
                 "提示：文档中的图像（页面渲染、截图或图片）会发送给模型 {names} 进行识别。使用在本机运行的模型，或不使用 --llm，即可让图像留在本机。此提示只显示一次。",
@@ -328,5 +342,39 @@ mod tests {
             notice_text(&several, Lang::Zh)
                 .contains("发送给模型 openai/gpt-test、deepseek/deepseek-flash 进行识别")
         );
+        // Up to three models are named verbatim; more than three are truncated concisely.
+        let three = RemoteNotice::Images {
+            models: vec!["openai/a".into(), "gemini/b".into(), "chatgpt/c".into()],
+        };
+        assert!(
+            notice_text(&three, Lang::En)
+                .contains("sent to the models openai/a, gemini/b, chatgpt/c to be read")
+        );
+        assert!(
+            notice_text(&three, Lang::Zh)
+                .contains("发送给模型 openai/a、gemini/b、chatgpt/c 进行识别")
+        );
+        let many = RemoteNotice::Images {
+            models: vec![
+                "openai/a".into(),
+                "gemini/b".into(),
+                "chatgpt/c".into(),
+                "claude-agent/d".into(),
+                "copilot/e".into(),
+            ],
+        };
+        let many_en = notice_text(&many, Lang::En);
+        assert!(
+            many_en
+                .contains("sent to the models openai/a, gemini/b, chatgpt/c (+2 more) to be read"),
+            "{many_en}"
+        );
+        assert!(!many_en.contains("claude-agent/d"), "{many_en}");
+        let many_zh = notice_text(&many, Lang::Zh);
+        assert!(
+            many_zh.contains("发送给模型 openai/a、gemini/b、chatgpt/c（另 2 个） 进行识别"),
+            "{many_zh}"
+        );
+        assert!(!many_zh.contains("copilot/e"), "{many_zh}");
     }
 }

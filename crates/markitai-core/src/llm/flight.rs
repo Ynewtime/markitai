@@ -434,6 +434,7 @@ mod tests {
             cache_scope: "v1".into(),
             image: None,
             labels: Vec::new(),
+            is_public_url: false,
         };
         let env = HashMap::from([("FLIGHT_KEY".into(), "secret-one".into())]);
         let make = |cfg: &Value, env: &HashMap<String, String>, prompt: &Prompts, bytes: &[u8]| {

@@ -49,6 +49,7 @@ The workbench depends exclusively on `openapi.json` and feature-gates optional c
 | Provider `regions` / `endpoints`, item `notices` | v1.25–v1.27 | Regional auto-discovery, documented endpoint picker, structured notice codes |
 | `Capabilities.supervised` | v1.29 | Hides Access token & update UI; labels PDF export **Export…** |
 | `reasoning_effort` (on `Deployment`, `NewDeployment`, `DeploymentPatch`, `UserDeploymentPatch`), `default_model` / `default_effort` / `default_source` (on `DiscoveryResult`) | v1.30 | Per-provider reasoning effort selector (hidden on Anthropic/Claude deployments) and local-CLI / runtime default prefill on subscription discovery |
+| `reasoning_efforts` (on `ProviderCard`, `DiscoveryResult`, and `DiscoveryResult.models[]`), `"ultra"` effort level | v1.31 | Dynamic per-provider and per-model reasoning effort options (empty `[]` hides the selector; collapsed effort variants for `agy` and `cursor-agent`; Codex `ultra` support) |
 
 - **Docs links:** `docs_url` targets `https://markitai.dev/` (Chinese opens `/zh/`); `docsPage()` resolves `guide/<page>` (or sibling `<page>.md` for legacy `index.md` URLs). Subscription Setup guides always open `markitai.dev` in the page's language.
 - **Desktop drag-and-drop hooks (WebKitGTK `>= 2.52`):** Desktop shells dispatch `markitai:drag` (`enter`/`leave`) on `window` and populate hidden `input[data-drop-input]` with dropped files/folders.

@@ -1,7 +1,8 @@
 use super::{SettingsSource, identity, model, store::Data};
 use markitai_core::provider_management::{
     catalog, environment_key_variable, held_key_variable, provider_default_base,
-    provider_endpoints, provider_entry as entry, provider_label, provider_regions,
+    provider_endpoints, provider_entry as entry, provider_label, provider_reasoning_efforts,
+    provider_regions,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -36,6 +37,7 @@ fn facts(name: &str, card: &mut Value) {
     }
     card["key_variable"] = json!(variable);
     card["key_optional"] = json!(entry.as_ref().is_some_and(|entry| entry.key_optional));
+    card["reasoning_efforts"] = json!(provider_reasoning_efforts(name));
     if card
         .get("supports_discovery")
         .is_none_or(|value| value == true)

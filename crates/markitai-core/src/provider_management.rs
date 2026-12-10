@@ -333,6 +333,210 @@ pub fn provider_region_base(provider: &str, base: &str) -> bool {
     provider_regions(provider).contains(&base)
 }
 
+const OPENAI_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+const OPENAI_GPT5_INITIAL_EFFORTS: &[&str] = &["minimal", "low", "medium", "high"];
+const REASONING_THREE_EFFORTS: &[&str] = &["low", "medium", "high"];
+const GEMINI_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high"];
+const GROQ_EFFORTS: &[&str] = &["none", "low", "medium", "high"];
+const XAI_EFFORTS: &[&str] = &["low", "high"];
+
+/// Supported `reasoning_effort` levels for a provider as a whole.
+/// An empty vector means this provider does not expose a reasoning effort
+/// selector (for example, Anthropic Messages endpoints or DeepSeek's API).
+pub fn provider_reasoning_efforts(provider: &str) -> Vec<&'static str> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude-agent" => crate::subscription::claude::REASONING_EFFORTS.to_vec(),
+        "chatgpt" => crate::subscription::chatgpt::REASONING_EFFORTS.to_vec(),
+        "copilot" => crate::subscription::COPILOT_REASONING_EFFORTS.to_vec(),
+        "cursor-agent" => crate::subscription::cursor_agent::REASONING_EFFORTS.to_vec(),
+        "agy" => crate::subscription::agy::REASONING_EFFORTS.to_vec(),
+        "openai"
+        | "azure"
+        | "openrouter"
+        | "azure_ai"
+        | "bedrock_mantle"
+        | "custom"
+        | "ollama"
+        | "ollama_chat"
+        | "lm_studio"
+        | "hosted_vllm"
+        | "docker_model_runner"
+        | "litellm_proxy"
+        | "aihubmix"
+        | "vercel_ai_gateway"
+        | "cometapi"
+        | "helicone"
+        | "aiml"
+        | "apertis"
+        | "edenai"
+        | "huggingface"
+        | "nano-gpt"
+        | "nadir"
+        | "poe" => OPENAI_EFFORTS.to_vec(),
+        "gemini" | "vertex_ai" | "vertex_ai_beta" => GEMINI_EFFORTS.to_vec(),
+        "groq" => GROQ_EFFORTS.to_vec(),
+        "xai" => XAI_EFFORTS.to_vec(),
+        "together_ai" | "fireworks_ai" | "deepinfra" | "nebius" | "novita" | "nvidia_nim"
+        | "cerebras" => REASONING_THREE_EFFORTS.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+fn is_o_series_model(name: &str) -> bool {
+    for prefix in ["o1", "o3", "o4"] {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && (rest.is_empty() || matches!(rest.as_bytes()[0], b'-' | b'.' | b'_'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_non_reasoning_openai_model(name: &str) -> bool {
+    name.starts_with("gpt-4")
+        || name.starts_with("gpt-3")
+        || name.starts_with("chatgpt-4o")
+        || name.starts_with("whisper")
+        || name.starts_with("tts-")
+        || name.starts_with("dall-e")
+        || name.starts_with("text-embedding")
+        || name.starts_with("embedding")
+        || name.starts_with("davinci")
+        || name.starts_with("babbage")
+        || name.starts_with("omni-moderation")
+        || name.starts_with("text-moderation")
+        || name.starts_with("sora")
+        || name.starts_with("gpt-image")
+        || name.starts_with("gpt-audio")
+        || name.starts_with("gpt-realtime")
+        || name.starts_with("computer-use")
+}
+
+fn is_gpt5_initial_model(name: &str) -> bool {
+    name == "gpt-5"
+        || name.starts_with("gpt-5-mini")
+        || name.starts_with("gpt-5-nano")
+        || name.starts_with("gpt-5-chat")
+        || name.starts_with("gpt-5-20")
+}
+
+/// Supported `reasoning_effort` levels for a specific discovered cloud model.
+/// Returns `Some(vec![])` when the model is known not to accept `reasoning_effort`,
+/// `Some(levels)` when exact levels are known, or `None` to defer to provider-level.
+pub(crate) fn model_reasoning_efforts(
+    provider: &str,
+    raw_model: &str,
+    record: Option<&Value>,
+) -> Option<Vec<&'static str>> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let provider_efforts = provider_reasoning_efforts(&provider);
+    if provider_efforts.is_empty() {
+        return Some(Vec::new());
+    }
+    let bare = raw_model
+        .trim()
+        .strip_prefix(&format!("{provider}/"))
+        .unwrap_or(raw_model.trim())
+        .to_ascii_lowercase();
+    let tail = bare.rsplit('/').next().unwrap_or(&bare);
+    match provider.as_str() {
+        "azure_ai" if bare.contains("claude") => Some(Vec::new()),
+        "vertex_ai" | "vertex_ai_beta" if tail.starts_with("claude") => Some(Vec::new()),
+        "openrouter" => {
+            if let Some(params) = record
+                .and_then(|r| r.get("supported_parameters"))
+                .and_then(Value::as_array)
+            {
+                if params.iter().any(|p| p.as_str() == Some("reasoning")) {
+                    Some(OPENAI_EFFORTS.to_vec())
+                } else {
+                    Some(Vec::new())
+                }
+            } else if is_non_reasoning_openai_model(tail) {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+        "openai" | "azure" => {
+            if is_gpt5_initial_model(tail) {
+                Some(OPENAI_GPT5_INITIAL_EFFORTS.to_vec())
+            } else if tail.starts_with("gpt-5")
+                || tail.starts_with("gpt-6")
+                || tail.starts_with("codex-")
+            {
+                Some(OPENAI_EFFORTS.to_vec())
+            } else if is_o_series_model(tail) {
+                Some(REASONING_THREE_EFFORTS.to_vec())
+            } else if is_non_reasoning_openai_model(tail) {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+        "gemini" | "vertex_ai" | "vertex_ai_beta" => {
+            if tail.starts_with("gemini-2.5")
+                || tail.starts_with("gemini-3")
+                || tail.starts_with("gemini-4")
+                || tail.contains("thinking")
+            {
+                Some(GEMINI_EFFORTS.to_vec())
+            } else if tail.starts_with("gemini-1")
+                || tail.starts_with("gemini-2.0")
+                || tail == "gemini-pro"
+                || tail == "gemini-flash"
+                || tail.starts_with("gemma")
+                || tail.starts_with("embedding")
+                || tail.starts_with("text-embedding")
+                || tail.starts_with("imagen")
+                || tail.starts_with("veo")
+                || tail.starts_with("aqa")
+            {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+        "xai" => {
+            if tail.starts_with("grok-3-mini") {
+                Some(XAI_EFFORTS.to_vec())
+            } else {
+                Some(Vec::new())
+            }
+        }
+        "groq" => {
+            if tail.starts_with("qwen3")
+                || tail.starts_with("gpt-oss")
+                || tail.starts_with("deepseek-r1")
+                || tail.starts_with("qwq")
+            {
+                Some(GROQ_EFFORTS.to_vec())
+            } else if tail.starts_with("llama")
+                || tail.starts_with("whisper")
+                || tail.starts_with("mixtral")
+                || tail.starts_with("gemma")
+                || tail.starts_with("playai")
+                || tail.starts_with("allam")
+            {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+        _ => {
+            if is_non_reasoning_openai_model(tail)
+                || tail.starts_with("flux")
+                || tail.starts_with("sdxl")
+            {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub fn provider_default_base(provider: &str) -> Option<&'static str> {
     match provider {
         "openai" => Some("https://api.openai.com/v1"),
@@ -547,7 +751,7 @@ fn discover_with_environment(
             checked_url(&base)?;
         }
         return Ok(
-            json!({"provider":entry.provider,"status":"unavailable","source":"manual","authoritative":false,"cached":false,"stale":false,"models":[],"detail":"This provider does not publish a model list; enter model IDs manually"}),
+            json!({"provider":entry.provider,"status":"unavailable","source":"manual","authoritative":false,"cached":false,"stale":false,"models":[],"reasoning_efforts":provider_reasoning_efforts(entry.provider),"detail":"This provider does not publish a model list; enter model IDs manually"}),
         );
     }
     // A key the provider needs and nothing supplies: say so before sending

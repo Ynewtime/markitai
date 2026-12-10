@@ -300,6 +300,7 @@ pub(super) fn document_prompts(
         image: None,
         labels: Vec::new(),
         cache_scope,
+        is_public_url: is_http_url(source),
     })
 }
 

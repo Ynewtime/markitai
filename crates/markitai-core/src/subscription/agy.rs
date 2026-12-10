@@ -269,12 +269,52 @@ pub fn valid_model(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
 }
 
-/// Parse two-column `<slug>  <display-name>` output from `agy models` into `Vec<Model>`.
+/// Split a trailing `-<effort>` suffix from an Antigravity model slug
+/// (e.g. `gemini-4-neon-high` -> `("gemini-4-neon", "high")`).
+pub(crate) fn strip_slug_effort(slug: &str) -> Option<(&str, &'static str)> {
+    const SUFFIXES: [(&str, &str); 6] = [
+        ("-medium", "medium"),
+        ("-xhigh", "xhigh"),
+        ("-none", "none"),
+        ("-high", "high"),
+        ("-low", "low"),
+        ("-max", "max"),
+    ];
+    for (suffix, effort) in SUFFIXES {
+        if let Some(base) = slug.strip_suffix(suffix)
+            && !base.is_empty()
+            && valid_model(base)
+        {
+            return Some((base, effort));
+        }
+    }
+    None
+}
+
+/// Parse two-column `<slug>  <display-name>` output from `agy models` into `Vec<Model>`,
+/// collapsing effort-suffixed variants (`<base>-{low,medium,high,xhigh,...}`) into a
+/// single base model with its exact `reasoning_efforts` list.
 pub(crate) fn parse_models(text: &str) -> Vec<Model> {
-    let mut models = Vec::new();
+    struct RawEntry {
+        slug: String,
+        label: String,
+        effort: Option<&'static str>,
+    }
+    struct Group {
+        base: String,
+        entries: Vec<RawEntry>,
+    }
+
     let mut seen = HashSet::new();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+
     for raw in text.lines() {
-        let line = raw.trim();
+        let segment = raw
+            .rsplit('\r')
+            .find(|part| !part.trim().is_empty())
+            .unwrap_or(raw);
+        let line = segment.trim();
         if line.is_empty()
             || line.starts_with("---")
             || line.starts_with("===")
@@ -303,15 +343,70 @@ pub(crate) fn parse_models(text: &str) -> Vec<Model> {
         if !seen.insert(slug.to_owned()) {
             continue;
         }
-        models.push(Model {
-            model: format!("agy/{slug}"),
-            label: if label.is_empty() {
-                slug.to_owned()
-            } else {
-                label.to_owned()
-            },
-            supports_vision: false,
+        let clean_label = if label.is_empty() {
+            slug.to_owned()
+        } else {
+            label.to_owned()
+        };
+        let (base, effort) = match strip_slug_effort(slug) {
+            Some((b, e)) => (b.to_owned(), Some(e)),
+            None => (slug.to_owned(), None),
+        };
+        let idx = *group_index.entry(base.clone()).or_insert_with(|| {
+            let i = groups.len();
+            groups.push(Group {
+                base,
+                entries: Vec::new(),
+            });
+            i
         });
+        groups[idx].entries.push(RawEntry {
+            slug: slug.to_owned(),
+            label: clean_label,
+            effort,
+        });
+    }
+
+    let catalog_has_effort_variants = groups
+        .iter()
+        .any(|g| g.entries.len() >= 2 && g.entries.iter().any(|e| e.effort.is_some()));
+
+    let mut models = Vec::with_capacity(groups.len());
+    for group in groups {
+        if group.entries.len() >= 2 && group.entries.iter().any(|e| e.effort.is_some()) {
+            let mut efforts: Vec<String> = group
+                .entries
+                .iter()
+                .filter_map(|e| e.effort.map(str::to_owned))
+                .collect();
+            super::sort_reasoning_efforts(&mut efforts);
+            let label = group
+                .entries
+                .iter()
+                .find(|e| e.effort.is_none())
+                .map(|e| e.label.clone())
+                .unwrap_or_else(|| {
+                    let candidate = split_trailing_effort(&group.entries[0].label).0;
+                    if candidate.is_empty() {
+                        group.base.clone()
+                    } else {
+                        candidate.to_owned()
+                    }
+                });
+            models.push(Model {
+                model: format!("agy/{}", group.base),
+                label,
+                supports_vision: false,
+                reasoning_efforts: Some(efforts),
+            });
+        } else if let Some(entry) = group.entries.into_iter().next() {
+            models.push(Model {
+                model: format!("agy/{}", entry.slug),
+                label: entry.label,
+                supports_vision: false,
+                reasoning_efforts: catalog_has_effort_variants.then(Vec::new),
+            });
+        }
     }
     models
 }
@@ -358,7 +453,7 @@ pub(crate) fn match_local_model(
     }
     // 2. Match base label after stripping trailing parenthesized effort (e.g. "(High)").
     let (base, effort) = split_trailing_effort(trimmed);
-    if effort.is_some()
+    if let Some(eff) = effort
         && let Some(found) = models.iter().find(|m| {
             m.label.eq_ignore_ascii_case(base)
                 || m.model
@@ -366,7 +461,26 @@ pub(crate) fn match_local_model(
                     .is_some_and(|slug| slug.eq_ignore_ascii_case(base))
         })
     {
-        return (Some(found.model.clone()), effort);
+        let accepted = found
+            .reasoning_efforts
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|level| level == &eff));
+        return (Some(found.model.clone()), accepted.then_some(eff));
+    }
+    // 3. Match a concrete effort-suffixed slug (e.g. "gemini-4-neon-high" or "agy/gemini-4-neon-high")
+    // back to its collapsed base model + extracted effort.
+    if let Some((base_slug, eff)) = strip_slug_effort(stripped)
+        && let Some(found) = models.iter().find(|m| {
+            m.model
+                .strip_prefix("agy/")
+                .is_some_and(|slug| slug.eq_ignore_ascii_case(base_slug))
+        })
+    {
+        let accepted = found
+            .reasoning_efforts
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|level| level == eff));
+        return (Some(found.model.clone()), accepted.then(|| eff.to_owned()));
     }
     (None, None)
 }
@@ -534,6 +648,17 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
     let lockdown = workspace
         .file("lockdown.json", LOCKDOWN_SETTINGS)
         .map_err(|_| protocol())?;
+    // Antigravity CLI accepts `--model <base> --effort <level>` as well as legacy
+    // concrete variant slugs (`--model gemini-4-neon-high`). When an explicit
+    // `reasoning_effort` is given alongside a legacy suffixed slug, strip the
+    // suffix so the explicit `--effort` cleanly overrides it without conflict.
+    let cli_model = if effort.is_some()
+        && let Some((base, _)) = strip_slug_effort(model)
+    {
+        base
+    } else {
+        model
+    };
     let mut args: Vec<OsString> = vec![
         "--input-format".into(),
         "stream-json".into(),
@@ -544,7 +669,7 @@ pub fn complete(config: &Config, request: Request<'_>) -> Result<Completion, Fai
         "--settings".into(),
         lockdown.into_os_string(),
         "--model".into(),
-        model.into(),
+        cli_model.into(),
     ];
     if let Some(level) = effort {
         args.push("--effort".into());
@@ -917,5 +1042,167 @@ gpt-oss-120b\tGPT OSS 120B
         );
         let old_err = status(&cfg, Duration::from_secs(5)).unwrap_err();
         assert_eq!(old_err.kind, FailureKind::Unsupported);
+    }
+
+    #[test]
+    fn collapses_effort_variants_resolves_local_config_and_keeps_legacy_slugs_working() {
+        let real_output = "\
+gemini-4-neon-high             Gemini 4 Neon (High)
+gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)
+gemini-4-neon-medium           Gemini 4 Neon (Medium)
+gemini-4-neon-low              Gemini 4 Neon (Low)
+gemini-4-carbon-medium         Gemini 4 Carbon (Medium)
+gemini-4-carbon-high           Gemini 4 Carbon (High)
+gemini-4-carbon-low            Gemini 4 Carbon (Low)
+gemini-4-hydrogen-high         Gemini 4 Hydrogen (High)
+gemini-4-hydrogen-xhigh        Gemini 4 Hydrogen (XHigh)
+gemini-4-hydrogen-medium       Gemini 4 Hydrogen (Medium)
+gemini-4-hydrogen-low          Gemini 4 Hydrogen (Low)
+gemini-pro-orchestrator-neon   Orchestrator (Neon)
+gemini-pro-orchestrator        Orchestrator (Carbon)
+gemini-pro-orchestrator-argon  Orchestrator (Argon)
+claude-opus-5-5-low            Claude Opus 5.5 (Low)
+claude-opus-5-5-medium         Claude Opus 5.5 (Medium)
+claude-opus-5-5-high           Claude Opus 5.5 (High)
+claude-sonnet-5-5-low          Claude Sonnet 5.5 (Low)
+claude-sonnet-5-5-medium       Claude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-high         Claude Sonnet 5.5 (High)
+";
+        let parsed = parse_models(real_output);
+        let summary: Vec<_> = parsed
+            .iter()
+            .map(|m| {
+                (
+                    m.model.as_str(),
+                    m.label.as_str(),
+                    m.reasoning_efforts.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "agy/gemini-4-neon",
+                    "Gemini 4 Neon",
+                    Some(vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into()
+                    ])
+                ),
+                (
+                    "agy/gemini-4-carbon",
+                    "Gemini 4 Carbon",
+                    Some(vec!["low".into(), "medium".into(), "high".into()])
+                ),
+                (
+                    "agy/gemini-4-hydrogen",
+                    "Gemini 4 Hydrogen",
+                    Some(vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into()
+                    ])
+                ),
+                (
+                    "agy/gemini-pro-orchestrator-neon",
+                    "Orchestrator (Neon)",
+                    Some(vec![])
+                ),
+                (
+                    "agy/gemini-pro-orchestrator",
+                    "Orchestrator (Carbon)",
+                    Some(vec![])
+                ),
+                (
+                    "agy/gemini-pro-orchestrator-argon",
+                    "Orchestrator (Argon)",
+                    Some(vec![])
+                ),
+                (
+                    "agy/claude-opus-5-5",
+                    "Claude Opus 5.5",
+                    Some(vec!["low".into(), "medium".into(), "high".into()])
+                ),
+                (
+                    "agy/claude-sonnet-5-5",
+                    "Claude Sonnet 5.5",
+                    Some(vec!["low".into(), "medium".into(), "high".into()])
+                ),
+            ]
+        );
+        // Local display label & legacy suffixed slug both resolve cleanly to base + effort.
+        assert_eq!(
+            match_local_model("Gemini 4 Neon (High)", &parsed),
+            (Some("agy/gemini-4-neon".into()), Some("high".into()))
+        );
+        assert_eq!(
+            match_local_model("gemini-4-neon-xhigh", &parsed),
+            (Some("agy/gemini-4-neon".into()), Some("xhigh".into()))
+        );
+        assert_eq!(
+            match_local_model("agy/claude-opus-5-5-medium", &parsed),
+            (Some("agy/claude-opus-5-5".into()), Some("medium".into()))
+        );
+        assert_eq!(
+            match_local_model("Orchestrator (Neon)", &parsed),
+            (Some("agy/gemini-pro-orchestrator-neon".into()), None)
+        );
+        // Unsupported effort for a model (e.g. xhigh on claude-opus-5-5) is dropped.
+        assert_eq!(
+            match_local_model("Claude Opus 5.5 (XHigh)", &parsed),
+            (Some("agy/claude-opus-5-5".into()), None)
+        );
+
+        // Execution compatibility: legacy slug with no effort stays intact, while legacy slug +
+        // explicit effort strips the old suffix so `--effort` wins cleanly.
+        let root = tempfile::tempdir().unwrap();
+        let env = fake_env(
+            root.path(),
+            &json!({"name": "ok", "models_text": real_output}),
+        );
+        let cfg = Config::from_env(&env).unwrap();
+
+        complete(
+            &cfg,
+            Request {
+                model: "agy/gemini-4-neon-high",
+                system: "",
+                user: "legacy",
+                images: &[],
+                reasoning_effort: None,
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            },
+        )
+        .unwrap();
+        let obs_path = root
+            .path()
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("observed.json");
+        let observed: Value = serde_json::from_slice(&std::fs::read(&obs_path).unwrap()).unwrap();
+        assert_eq!(observed["model"], "gemini-4-neon-high");
+        assert!(observed["effort"].is_null());
+
+        complete(
+            &cfg,
+            Request {
+                model: "agy/gemini-4-neon-high",
+                system: "",
+                user: "override",
+                images: &[],
+                reasoning_effort: Some("low"),
+                timeout: Duration::from_secs(10),
+                cancel: None,
+            },
+        )
+        .unwrap();
+        let observed: Value = serde_json::from_slice(&std::fs::read(&obs_path).unwrap()).unwrap();
+        assert_eq!(observed["model"], "gemini-4-neon");
+        assert_eq!(observed["effort"], "low");
     }
 }

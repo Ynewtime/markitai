@@ -40,7 +40,7 @@ pub(super) fn deployment(
             subscription::chatgpt::valid_reasoning_effort(value)
                 .ok_or_else(|| {
                     Error::Config(
-                        "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh"
+                        "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra"
                             .into(),
                     )
                 })?
@@ -48,7 +48,7 @@ pub(super) fn deployment(
         ),
         _ => {
             return Err(Error::Config(
-                "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh"
+                "ChatGPT reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra"
                     .into(),
             ));
         }
@@ -271,6 +271,7 @@ mod tests {
             image: None,
             labels: Vec::new(),
             cache_scope: String::new(),
+            is_public_url: false,
         };
         let scope = DocumentScope::new(&cfg);
         super::super::run(&prompts, &cfg, &env, &mut |_| {}).unwrap();
@@ -311,6 +312,7 @@ mod tests {
             image: None,
             labels: Vec::new(),
             cache_scope: String::new(),
+            is_public_url: false,
         };
         let mut waited = 0;
         let (text, _) = super::super::run(&prompts, &cfg, &env, &mut |_| waited += 1).unwrap();
