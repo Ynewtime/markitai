@@ -35,9 +35,9 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
   '/zh/guide/serve':
     '运行本地 markitai 网页工作台：上传文件或 URL、查看实时进度、预览结果，并回看七天内的历史记录。',
   '/guide/serve-reference':
-    "Web workspace reference: access tokens and user tokens, users' and shared models, LLM key and address rules, Edit config, and every API route and error code.",
+    "Web workspace reference: access tokens and user tokens, users' and shared models, LLM key and address rules, Config, and every API route and error code.",
   '/zh/guide/serve-reference':
-    '网页工作台参考：访问令牌与用户令牌、用户与共享模型、LLM key 与地址规则、编辑配置，以及全部 API 路由和错误代码。',
+    '网页工作台参考：访问令牌与用户令牌、用户与共享模型、LLM key 与地址规则、配置，以及全部 API 路由和错误代码。',
   '/guide/configuration':
     'Every markitai setting: configuration file and environment variables, LLM providers, image, screenshot, OCR, cache and security options.',
   '/zh/guide/configuration':
@@ -67,13 +67,9 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
   '/zh/guide/fetch-policy':
     'markitai 如何抓取 URL：先用 static 与本机浏览器，经你同意后才用 Defuddle、Jina 与 Cloudflare，以及域名配置与远程抓取同意。',
   '/guide/subscriptions':
-    'Use a Claude Code or GitHub Copilot subscription with markitai: install the official CLI, sign in, and fix what the web workbench reports.',
+    'Use a Claude Code, GitHub Copilot, ChatGPT (Codex CLI), Cursor CLI, or Antigravity CLI subscription with markitai: install the official CLI, sign in, and troubleshoot.',
   '/zh/guide/subscriptions':
-    '在 markitai 中使用 Claude Code 或 GitHub Copilot 订阅：安装官方命令行、登录，并处理网页工作台给出的提示。',
-  '/guide/subscription-chatgpt':
-    'Use a ChatGPT subscription with markitai: install the Codex CLI and sign in through it.',
-  '/zh/guide/subscription-chatgpt':
-    '在 markitai 中使用 ChatGPT 订阅：安装 Codex 命令行并通过它登录。',
+    '在 markitai 中使用 Claude Code、GitHub Copilot、ChatGPT（Codex CLI）、Cursor CLI 或 Antigravity CLI 订阅：安装官方命令行、登录并排查常见问题。',
   '/guide/pricing':
     'How markitai prices a conversion, what an unknown price means, how to get a cost for a model, and the per-document spending limit.',
   '/zh/guide/pricing':
@@ -233,8 +229,7 @@ export default defineConfig({
               text: '指南',
               items: [
                 { text: '网页工作台', link: '/zh/guide/serve' },
-                { text: 'Claude 与 Copilot 订阅', link: '/zh/guide/subscriptions' },
-                { text: 'ChatGPT 订阅', link: '/zh/guide/subscription-chatgpt' },
+                { text: '订阅模型', link: '/zh/guide/subscriptions' },
                 { text: '价格与费用显示', link: '/zh/guide/pricing' },
                 { text: '抓取策略', link: '/zh/guide/fetch-policy' },
                 { text: '转换性能', link: '/zh/guide/performance' },
@@ -356,8 +351,7 @@ export default defineConfig({
           text: 'Guide',
           items: [
             { text: 'Web Workspace', link: '/guide/serve' },
-            { text: 'Claude and Copilot', link: '/guide/subscriptions' },
-            { text: 'ChatGPT', link: '/guide/subscription-chatgpt' },
+            { text: 'Subscriptions', link: '/guide/subscriptions' },
             { text: 'Prices and Cost', link: '/guide/pricing' },
             { text: 'Fetch Policy', link: '/guide/fetch-policy' },
             { text: 'Performance', link: '/guide/performance' },

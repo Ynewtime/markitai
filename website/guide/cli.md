@@ -387,7 +387,7 @@ It exits `1` only when the configuration asks for something this machine cannot 
 | `auth copilot status`, `auth copilot login` | Copilot CLI (runs `copilot login`) |
 | `auth chatgpt status`, `auth chatgpt login` | ChatGPT through the Codex CLI (runs `codex login`) |
 
-`status` takes `--json`. See [Claude and Copilot](/guide/subscriptions) and [ChatGPT](/guide/subscription-chatgpt).
+`status` takes `--json`. See [Subscriptions](/guide/subscriptions).
 
 ### `markitai serve`
 

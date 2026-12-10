@@ -18,7 +18,7 @@ Entry points are `markitai` and `markitai-mcp` (`markitai mcp`). Python wheel ex
 | **Cloudflare** | `serve` requires explicit per-request consent; Cloudflare charges are excluded from LLM cost totals. |
 | **Output & symlinks** | Native ownership receipts protect concurrent batches. Directory batches skip symlinks by default (`skip_reason: "symlink"`); set `output.allow_symlinks: true` to follow ([output](output.md#atomic-publication-and-ownership)). |
 | **Caching** | Content/model/prompt-keyed native cache; legacy 1.x rows remain inspectable but are not reused as typed answers. |
-| **ChatGPT login** | Uses official Codex CLI (`npm install -g @openai/codex` + `markitai auth chatgpt login`), not LiteLLM's `~/.config/litellm/chatgpt/` device-code login ([ChatGPT](subscription-chatgpt.md)). |
+| **ChatGPT login** | Uses official Codex CLI (`npm install -g @openai/codex` + `markitai auth chatgpt login`), not LiteLLM's `~/.config/litellm/chatgpt/` device-code login ([Subscriptions](subscriptions.md)). |
 | **Bindings** | Python, Node.js, and Go share the core conversion envelope with idiomatic APIs; Windows Go/cgo packages are not delivered ([bindings](bindings.md)). |
 
 ## Coming from Python markitai 1.2

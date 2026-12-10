@@ -71,7 +71,7 @@ The token URL is a credential. Whoever holds it can run conversions with your LL
 | **Options** | A dialog (a sheet from the bottom on a phone): Preset, Enhance (LLM, OCR and its language), Images, Output (profile, [document JSON](/guide/cli#format)), Advanced (URL, Files, Pages, Other), and the equivalent command line to copy. A dot on **Options** means the choices differ from the defaults; **Save as default** stores them |
 | **Conversions** | Every item, grouped by submission, live. Filter by name, Failed or Notices; check rows to **Re-convert…** or delete several; **Stop remaining** stops what has not started; "⋯" has **Download all .zip** and **Retry failed** |
 | **Conversion window** | Click an item: **Preview** (Rendered with tables, math and diagrams, Source, Files, Diff), **Compare** (the original beside the Markdown, with matching parts outlined), **Details** (status, sizes, models, cost, the request options as a command line, notices, the result's start) |
-| **Settings** | Appearance and language, Models, Access token, Edit config |
+| **Settings** | Appearance and language, Models, Access token, Config |
 
 In the window, ↑/↓ moves between items, **C** opens Compare, **F** fills the browser and Escape closes it. On a phone the places move to a bottom bar and the window fills the screen.
 
@@ -99,9 +99,9 @@ No preset turns on OCR: you pick it yourself. Picking a preset resets those five
 
 **Test** says why a model failed: no key, key rejected, unknown model, rate-limited, unreachable, timed out, or another provider error, with the provider's own message.
 
-The settings page never sends a key to an address you did not save it with, and never sends the server's own logins anywhere: see [key and address rules](/guide/serve-reference#llm-settings-rules). Subscriptions run through their CLIs on the server's machine; the picker names the command that installs or signs in a missing one ([Claude and Copilot](/guide/subscriptions), [ChatGPT](/guide/subscription-chatgpt)).
+The settings page never sends a key to an address you did not save it with, and never sends the server's own logins anywhere: see [key and address rules](/guide/serve-reference#llm-settings-rules). Subscriptions run through their CLIs on the server's machine; the picker names the command that installs or signs in a missing one ([Subscriptions](/guide/subscriptions)).
 
-**Settings → Edit config** edits the configuration file as text, secrets masked, with a line diff before saving: see [Edit config](/guide/serve-reference#edit-config).
+**Settings → Config** edits the configuration file as text, secrets masked, with a line diff before saving: see [Config](/guide/serve-reference#edit-config).
 
 ## History
 

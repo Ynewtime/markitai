@@ -7,7 +7,7 @@ Details behind the [web workspace guide](/guide/serve): access rules, user token
 | Caller | Converts | Sees | Settings |
 |--------|----------|------|----------|
 | Server (admin) token | Files & URLs | All conversions | All |
-| User token | Files & public URLs (no remote services) | Own conversions | Appearance, own Models & Edit config |
+| User token | Files & public URLs (no remote services) | Own conversions | Appearance, own Models & Config |
 | No token (incl. localhost) | Nothing (401) | Nothing | None |
 | Localhost, `--no-auth` | Files & URLs | All conversions | All |
 | Other device, `--no-auth` | Files only (no URLs) | All conversions | None |
@@ -21,7 +21,7 @@ Details behind the [web workspace guide](/guide/serve): access rules, user token
 Create named tokens under **Settings → Access token → User tokens** (shown once with Copy, sign-in link, and QR; listed by last 4 chars and last-used time).
 
 - **Scope:** Converts files and public URLs only (blocks server-network/private fetches and all remote services—defuddle, Jina, Cloudflare—regardless of `fetch.remote_consent`). Sees, downloads, stops, retries, and deletes only its own jobs.
-- **Settings & revoke:** Sees Appearance, its [own models](#users-models-and-shared-models), and their Edit config. Revoking ends active streams/tickets and deletes its models immediately.
+- **Settings & revoke:** Sees Appearance, its [own models](#users-models-and-shared-models), and its Config. Revoking ends active streams/tickets and deletes its models immediately.
 - **Storage:** SHA-256 digests only in `~/.markitai/serve/access.json` (owner-only, survives restarts/admin regeneration; logs record labels only).
 
 ## Workspace Details
@@ -89,11 +89,11 @@ flowchart LR
 
 - **User's own models (`Settings → Models`):** Up to 50 models stored in `~/.markitai/serve/user-models/<token-id>.json` (owner-only, invisible to CLI/admin config; deleted on revoke). Inline weights `0–100`. Requires user's key or keyless public host; refuses server subscriptions/Vertex AI/keyless Bedrock, `env:` refs, and non-public/loopback/private/link-local hosts (no proxy/redirects).
 - **Shared models:** Admin marks deployments **Shared** (`"model_info": {"share": "shared"}`). Users see model ID, provider, and weight only (keys/hosts hidden), can override per-user weight (`0` disables; **Use the admin's N** resets), and can test shared models (1 concurrent, 6/min; reports pass/fail only). Users with neither own nor shared models get `llm_unavailable`.
-- **User Edit config:** Same masked JSON/diff/revision flow as [admin Edit config](#edit-config), scoped to `{models, providers, shared}` only.
+- **User Config:** Same masked JSON/diff/revision flow as [admin Config](#edit-config), scoped to `{models, providers, shared}` only.
 
-## Edit Config
+## Config {#edit-config}
 
-**Settings → Edit config** edits the active config file with secrets and HTTP headers masked (`sk…7890`; `env:` refs verbatim; unchanged masks keep stored values). Validates JSON live, previews a line diff (**Review changes**), preserves layout/CRLF, refuses stale revisions (**Load current file**), applies model changes immediately, and flags when other settings need a restart.
+**Settings → Config** edits the active config file with secrets and HTTP headers masked (`sk…7890`; `env:` refs verbatim; unchanged masks keep stored values). Validates JSON live, previews a line diff (**Review changes**), preserves layout/CRLF, refuses stale revisions (**Load current file**), applies model changes immediately, and flags when other settings need a restart.
 
 ## API
 
@@ -119,6 +119,6 @@ Errors return `{"detail", "code", "reason"}`. Full schema: `GET /api/openapi.jso
 | `GET …/items/{item_id}/original` (`/file`, `/view`, `/pages/{n}`, `/outline`, `/blocks`) | Compare original metadata, PDF pages/text/bookmarks, web capture & blocks |
 | `GET /api/jobs/{job_id}/archive`, `/files/{path}`, `POST /api/download-tickets` | Job `.zip`, sibling files, single-use 60 s `?ticket=` |
 | `GET/DELETE /api/history`, `/archive`, `POST /api/history/delete` | List (`?include=items`), download all `.zip`, single or batch delete (`<=1000`) |
-| `/api/settings/llm*`, `GET/PUT /api/convert-defaults`, `GET/PUT /api/settings/config` | Admin models/providers, composer defaults (`expected_revision`), masked Edit config |
+| `/api/settings/llm*`, `GET/PUT /api/convert-defaults`, `GET/PUT /api/settings/config` | Admin models/providers, composer defaults (`expected_revision`), masked Config |
 | `POST /api/access-token/regenerate`, `/api/access-tokens[/{id}]` | Regenerate admin token; list/create/revoke user tokens (admin only) |
-| `/api/me/models*`, `GET/PUT /api/me/config` | User token's own models, shared weights (`PATCH …/shared/{id}`), shared test (`POST …/test`), masked Edit config |
+| `/api/me/models*`, `GET/PUT /api/me/config` | User token's own models, shared weights (`PATCH …/shared/{id}`), shared test (`POST …/test`), masked Config |

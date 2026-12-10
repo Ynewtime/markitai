@@ -25,9 +25,8 @@ License: markitai is MIT. Its Rust dependencies are under permissive licences (M
 - [Configuration](https://markitai.dev/guide/configuration): Config file and env vars, LLM providers, image/screenshot/OCR settings, cache, security
 - [Fetch Policy](https://markitai.dev/guide/fetch-policy): URL fetch strategy cascade (static/local browser, then Defuddle/Jina/Cloudflare once allowed), domain profiles, remote-fetch consent
 - [Web Workspace](https://markitai.dev/guide/serve): `markitai serve` local UI, access token, job history, REST + SSE API
-- [Web Workspace Reference](https://markitai.dev/guide/serve-reference): Access and user tokens, model rules, Edit config, the REST API and its error codes
-- [Claude and Copilot](https://markitai.dev/guide/subscriptions): use a Claude Code or GitHub Copilot subscription through the official CLIs
-- [ChatGPT](https://markitai.dev/guide/subscription-chatgpt): use a ChatGPT subscription through the Codex CLI
+- [Web Workspace Reference](https://markitai.dev/guide/serve-reference): Access and user tokens, model rules, Config, the REST API and its error codes
+- [Subscriptions](https://markitai.dev/guide/subscriptions): use Claude Code, GitHub Copilot, ChatGPT (Codex CLI), Cursor CLI, or Antigravity CLI subscriptions through their official CLIs
 - [Prices and Cost](https://markitai.dev/guide/pricing): how a conversion is priced, what an unknown price means, the spending limit
 - [Conversion Performance](https://markitai.dev/guide/performance): what keeps a run fast, diagnosing a slow run
 - [Changelog](https://markitai.dev/changelog): Release history
@@ -43,11 +42,10 @@ License: markitai is MIT. Its Rust dependencies are under permissive licences (M
 - [MCP 服务器](https://markitai.dev/zh/guide/mcp): `markitai-mcp` 通过 stdio 向 AI Agent 提供转换工具
 - [配置说明](https://markitai.dev/zh/guide/configuration): 配置文件与环境变量、LLM 提供商、缓存、安全设置
 - [抓取策略](https://markitai.dev/zh/guide/fetch-policy): URL 抓取策略级联、域名配置、远程抓取同意
-- [Claude 与 Copilot 订阅](https://markitai.dev/zh/guide/subscriptions): 通过官方命令行使用 Claude Code 或 GitHub Copilot 订阅
-- [ChatGPT 订阅](https://markitai.dev/zh/guide/subscription-chatgpt): 通过 Codex 命令行使用 ChatGPT 订阅
+- [订阅模型](https://markitai.dev/zh/guide/subscriptions): 通过官方命令行使用 Claude Code、GitHub Copilot、ChatGPT（Codex CLI）、Cursor CLI 或 Antigravity CLI 订阅
 - [价格与费用显示](https://markitai.dev/zh/guide/pricing): 转换如何计费、价格未知意味着什么、费用上限
 - [网页工作台](https://markitai.dev/zh/guide/serve): `markitai serve` 本地界面、访问令牌、历史记录、REST + SSE API
-- [工作台参考](https://markitai.dev/zh/guide/serve-reference): 访问令牌与用户令牌、模型规则、编辑配置、REST API 与错误代码
+- [工作台参考](https://markitai.dev/zh/guide/serve-reference): 访问令牌与用户令牌、模型规则、配置、REST API 与错误代码
 - [转换性能](https://markitai.dev/zh/guide/performance): 让转换更快的做法、慢速转换排查
 - [更新日志](https://markitai.dev/zh/changelog): 发布历史
 

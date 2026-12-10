@@ -30,7 +30,7 @@ uv tool install "git+https://github.com/Ynewtime/markitai@v1.2.0#subdirectory=pa
 
 - The extras are built in (`markitai[ocr]` and the others install and add nothing). `markitai doctor --fix` fetches the OCR models (PaddleOCR, not RapidOCR) and, without Chrome or Chromium, Chrome's headless shell (not Playwright).
 - PyMuPDF and its AGPL licence are gone ([NOTICE](https://github.com/Ynewtime/markitai/blob/main/NOTICE)); Office page images come from LibreOffice only.
-- ChatGPT subscription: sign in again with the Codex CLI ([ChatGPT](/guide/subscription-chatgpt)).
+- ChatGPT subscription: sign in again with the Codex CLI ([Subscriptions](/guide/subscriptions)).
 
 ### Command line
 

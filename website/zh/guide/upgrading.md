@@ -30,7 +30,7 @@ uv tool install "git+https://github.com/Ynewtime/markitai@v1.2.0#subdirectory=pa
 
 - extra 已内置（`markitai[ocr]` 等仍可安装，但不再添加任何东西）。`markitai doctor --fix` 下载 OCR 模型（PaddleOCR，不再是 RapidOCR），找不到 Chrome 或 Chromium 时还会安装 Chrome 的 headless shell（不再用 Playwright）。
 - PyMuPDF 及其 AGPL 许可已不复存在（[NOTICE](https://github.com/Ynewtime/markitai/blob/main/NOTICE)）；Office 页面图片只来自 LibreOffice。
-- ChatGPT 订阅：用 Codex CLI 重新登录（[ChatGPT](/zh/guide/subscription-chatgpt)）。
+- ChatGPT 订阅：用 Codex CLI 重新登录（[订阅模型](/zh/guide/subscriptions)）。
 
 ### 命令行
 

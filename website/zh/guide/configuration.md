@@ -274,7 +274,7 @@ markitai 自己对接每家提供商的 API。模型写作 `prefix/model`：
 | Cursor CLI | `cursor-agent/` | Cursor CLI 2026.12.04+ | `agent login` |
 | Antigravity CLI | `agy/` | Antigravity CLI 1.5.25+ | `agy` |
 
-安装命令：[订阅 CLI](/zh/guide/subscriptions)、[ChatGPT](/zh/guide/subscription-chatgpt)。Gemini 没有订阅：用带 key 的 `gemini/` 或 `openrouter/google/...`。
+安装命令：[订阅模型](/zh/guide/subscriptions)。Gemini 没有订阅：用带 key 的 `gemini/` 或 `openrouter/google/...`。
 
 ### 模型命名 {#model-naming}
 
@@ -286,9 +286,9 @@ markitai 自己对接每家提供商的 API。模型写作 `prefix/model`：
 
 | 提供商 | 默认模型 |
 |---|---|
-| Claude Code | `claude-agent/haiku` |
-| GitHub Copilot | `copilot/auto` |
-| ChatGPT | 本地 Codex 配置，否则取 Codex 列出的最轻量模型（目前是 `chatgpt/gpt-6-luna`） |
+| Claude Code | 本地 Claude Code 配置，否则 `claude-agent/default` |
+| GitHub Copilot | 本地 Copilot 配置，否则 `copilot/auto` |
+| ChatGPT | 本地 Codex 配置，否则取 Codex 官方旗舰模型 |
 | Cursor CLI | 本地 `cli-config.json`，否则取 `agent models` 列出的首个模型 |
 | Antigravity CLI | 本地 `settings.json`，否则取 `agy models` 列出的首个模型 |
 | Anthropic | `anthropic/claude-haiku-5-5` |

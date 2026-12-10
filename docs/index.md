@@ -27,7 +27,7 @@ Markitai 2.0 converts documents, web pages, and images to Markdown from one nati
 
 - **Formats:** [Formats & readers](formats.md) (Office, EPUB, CSV, IPYNB, EML/MSG, RST/Org/TeX) · [Numbers](numbers.md) · [HTML & CSS](html.md) · [Images & enrichment](images.md)
 - **PDF & OCR:** [PDF layout & page OCR](pdf.md) · [PDF & Office page rendering](pdf-rendering.md) · [Local OCR](ocr.md)
-- **Web & LLM:** [URL & browser fetching](fetch.md) · [LLM & Provider Batch](llm.md) · [Pricing](pricing.md) · [Subscriptions](subscriptions.md) · [ChatGPT (Codex)](subscription-chatgpt.md) · [Cache](cache.md)
+- **Web & LLM:** [URL & browser fetching](fetch.md) · [LLM & Provider Batch](llm.md) · [Pricing](pricing.md) · [Subscriptions](subscriptions.md) · [Cache](cache.md)
 
 ## Output, services and bindings
 

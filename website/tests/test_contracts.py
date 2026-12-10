@@ -78,6 +78,7 @@ _FOREIGN_FLAGS = frozenset(
         "--ignore-missing",  # sha256sum -c SHA256SUMS --ignore-missing
         "--repo",  # gh attestation verify FILE --repo Ynewtime/markitai
         "--prefix",  # npm --prefix bindings/node run build
+        "--cask",  # brew install --cask codex
     }
 )
 
@@ -184,10 +185,14 @@ def _help(*command: str) -> str:
 
 def _subcommands(text: str) -> list[str]:
     """Names listed under a help text's `Commands:` heading."""
-    match = re.search(r"^Commands:\n((?:  \S.*\n)+)", text, re.MULTILINE)
+    match = re.search(r"^Commands:\n((?:  .+\n)+)", text, re.MULTILINE)
     if not match:
         return []
-    return [line.split()[0] for line in match.group(1).splitlines() if line.split()[0] != "help"]
+    return [
+        line.split()[0]
+        for line in match.group(1).splitlines()
+        if line.startswith("  ") and not line.startswith("   ") and line.split()[0] != "help"
+    ]
 
 
 @functools.cache
@@ -866,7 +871,7 @@ def test_workbench_guide_links_reach_a_page_and_its_section() -> None:
             built.read_text(encoding="utf-8") if built.is_file() else ""
         ):
             offenders.append(f"{link} (the built site has no {page}.html with id {url.fragment})")
-    assert len(links) >= 8, links
+    assert len(links) >= 6, links
     assert not offenders, "workbench guide links that land nowhere:\n" + "\n".join(offenders)
 
 

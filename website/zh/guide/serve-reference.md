@@ -7,7 +7,7 @@
 | 调用者 | 能转换 | 能看到 | 系统设置 |
 |--------|--------|--------|----------|
 | 服务器（管理员）令牌 | 文件和 URL | 所有转换 | 全部 |
-| 用户令牌 | 文件和公网 URL（不用远程服务） | 自己的转换 | 外观、自己的模型及其编辑配置 |
+| 用户令牌 | 文件和公网 URL（不用远程服务） | 自己的转换 | 外观、自己的模型及其配置 |
 | 不带令牌（含本机） | 无（401） | 无 | 无 |
 | 本机，`--no-auth` | 文件和 URL | 所有转换 | 全部 |
 | 其他设备，`--no-auth` | 仅文件（不能提交 URL） | 所有转换 | 无 |
@@ -21,7 +21,7 @@
 在**系统设置 → 访问令牌 → 用户令牌**中按名称创建（仅显示一次，含复制、登录链接和二维码；列表显示末尾 4 位和最近使用时间）。
 
 - **范围**：仅转换文件和公网 URL（禁止访问服务器内网及 defuddle、Jina、Cloudflare 等远程服务，不论 `fetch.remote_consent` 如何设置）。仅能查看、下载、停止、重试和删除自己的任务。
-- **设置与撤销**：可见外观、[自己的模型](#users-models-and-shared-models)及对应编辑配置。撤销立即断开实时流/票据并删除其模型。
+- **设置与撤销**：可见外观、[自己的模型](#users-models-and-shared-models)及对应配置。撤销立即断开实时流/票据并删除其模型。
 - **存储**：仅在 `~/.markitai/serve/access.json` 保存 SHA-256 摘要（仅当前用户可读，重启和重新生成管理员令牌后保留；日志只记名称）。
 
 ## 工作台细节 {#workspace-details}
@@ -89,11 +89,11 @@ flowchart LR
 
 - **用户自己的模型（`系统设置 → 模型`）**：最多 50 个，存于 `~/.markitai/serve/user-models/<令牌-id>.json`（仅当前用户可读，CLI 与管理员不可见；撤销令牌即删除）。行内修改权重 `0–100`。需用户自己的 key 或无 key 公网地址；拒绝服务器订阅/Vertex AI/无 key Bedrock、`env:` 引用及非公网/回环/内网/链路本地地址（不走代理和重定向）。
 - **共享模型**：管理员设为**共享**（`"model_info": {"share": "shared"}`）。用户只见模型 ID、服务商和权重（隐藏 key/地址），可单独设权重（`0` 关闭，**改用管理员的 N** 恢复），并可测试（单并发、每分钟 6 次，仅告知通断）。既无自有也无共享模型时返回 `llm_unavailable`。
-- **用户的编辑配置**：与[管理员编辑配置](#edit-config)相同的打码、差异与版本冲突流程，仅限 `{models, providers, shared}`。
+- **用户的配置**：与[管理员配置](#edit-config)相同的打码、差异与版本冲突流程，仅限 `{models, providers, shared}`。
 
-## 编辑配置 {#edit-config}
+## 配置 {#edit-config}
 
-**系统设置 → 编辑配置**以文本编辑当前配置文件，密钥和 HTTP 请求头均打码（`sk…7890`；`env:` 原样保留；未改动的打码值保留原密钥）。实时校验 JSON、**查看修改**展示差异、保留排版与 CRLF、拒绝过期版本（**加载当前文件**）；模型改动立即生效，其他改动提示重启。
+**系统设置 → 配置**以文本编辑当前配置文件，密钥和 HTTP 请求头均打码（`sk…7890`；`env:` 原样保留；未改动的打码值保留原密钥）。实时校验 JSON、**查看修改**展示差异、保留排版与 CRLF、拒绝过期版本（**加载当前文件**）；模型改动立即生效，其他改动提示重启。
 
 ## API {#api}
 
@@ -119,6 +119,6 @@ flowchart LR
 | `GET …/items/{item_id}/original`（`/file`、`/view`、`/pages/{n}`、`/outline`、`/blocks`） | 对照原件元数据、PDF 页面/文本/书签、网页快照与区块 |
 | `GET /api/jobs/{job_id}/archive`、`/files/{path}`、`POST /api/download-tickets` | 任务 `.zip`、配套文件、60 秒单次 `?ticket=` |
 | `GET/DELETE /api/history`、`/archive`、`POST /api/history/delete` | 列表（`?include=items`）、打包全部 `.zip`、单条或批量删除（≤1000） |
-| `/api/settings/llm*`、`GET/PUT /api/convert-defaults`、`GET/PUT /api/settings/config` | 管理员模型/服务商、选项默认值（`expected_revision`）、打码编辑配置 |
+| `/api/settings/llm*`、`GET/PUT /api/convert-defaults`、`GET/PUT /api/settings/config` | 管理员模型/服务商、选项默认值（`expected_revision`）、打码配置 |
 | `POST /api/access-token/regenerate`、`/api/access-tokens[/{id}]` | 重新生成管理员令牌；列表/创建/撤销用户令牌（仅管理员） |
-| `/api/me/models*`、`GET/PUT /api/me/config` | 用户令牌自有模型、共享权重（`PATCH …/shared/{id}`）、共享测试（`POST …/test`）、打码编辑配置 |
+| `/api/me/models*`、`GET/PUT /api/me/config` | 用户令牌自有模型、共享权重（`PATCH …/shared/{id}`）、共享测试（`POST …/test`）、打码配置 |

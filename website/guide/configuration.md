@@ -274,7 +274,7 @@ The full list with key and address variables is in [`docs/llm.md`](https://githu
 | Cursor CLI | `cursor-agent/` | Cursor CLI 2026.12.04+ | `agent login` |
 | Antigravity CLI | `agy/` | Antigravity CLI 1.5.25+ | `agy` |
 
-Install commands: [Subscriptions](/guide/subscriptions), [ChatGPT](/guide/subscription-chatgpt). Gemini has no subscription: use `gemini/` with a key or `openrouter/google/...`.
+Install commands: [Subscriptions](/guide/subscriptions). Gemini has no subscription: use `gemini/` with a key or `openrouter/google/...`.
 
 ### Model Naming
 
@@ -286,9 +286,9 @@ Install commands: [Subscriptions](/guide/subscriptions), [ChatGPT](/guide/subscr
 
 | Provider | Default model |
 |---|---|
-| Claude Code | `claude-agent/haiku` |
-| GitHub Copilot | `copilot/auto` |
-| ChatGPT | local Codex config, else the lightest model Codex lists (`chatgpt/gpt-6-luna` today) |
+| Claude Code | local Claude Code config, else `claude-agent/default` |
+| GitHub Copilot | local Copilot config, else `copilot/auto` |
+| ChatGPT | local Codex config, else Codex's official flagship model |
 | Cursor CLI | local `cli-config.json`, else the first model `agent models` lists |
 | Antigravity CLI | local `settings.json`, else the first model `agy models` lists |
 | Anthropic | `anthropic/claude-haiku-5-5` |

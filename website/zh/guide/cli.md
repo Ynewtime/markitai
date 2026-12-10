@@ -387,7 +387,7 @@ markitai doctor | Out-File -Encoding utf8 doctor.txt
 | `auth copilot status`、`auth copilot login` | Copilot CLI（运行 `copilot login`） |
 | `auth chatgpt status`、`auth chatgpt login` | 经由 Codex CLI 使用 ChatGPT（运行 `codex login`） |
 
-`status` 接受 `--json`。见 [Claude 与 Copilot](/zh/guide/subscriptions) 和 [ChatGPT](/zh/guide/subscription-chatgpt)。
+`status` 接受 `--json`。见 [订阅模型](/zh/guide/subscriptions)。
 
 ### `markitai serve`
 
