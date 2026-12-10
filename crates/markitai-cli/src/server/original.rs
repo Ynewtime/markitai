@@ -294,6 +294,11 @@ pub(super) fn kept(job: &Job, item_id: &str) -> Option<(PathBuf, String)> {
 /// its files does, so a retry's publication is never seen half done.
 fn resolve(job: &Job, item_id: &str) -> ApiResult<Original> {
     let _access = job.access.lock().unwrap();
+    resolve_locked(job, item_id)
+}
+
+/// Find an item's original while the caller holds `job.access`.
+fn resolve_locked(job: &Job, item_id: &str) -> ApiResult<Original> {
     let (data, item) = {
         let data = job.data.lock().unwrap();
         let item = data
@@ -588,6 +593,191 @@ pub(super) async fn descriptor(
         .await
         .map_err(ApiError::internal)?;
     let mut response = Json(value).into_response();
+    guard(&mut response, "original.json");
+    Ok(response)
+}
+
+enum CapturePlan {
+    Existing(Box<Original>),
+    Fetch { target: String },
+}
+
+fn plan_capture(job: &Job, item_id: &str) -> ApiResult<CapturePlan> {
+    let _access = job.access.lock().unwrap();
+    let item = {
+        let data = job.data.lock().unwrap();
+        data.items
+            .iter()
+            .find(|item| item.item_id == item_id)
+            .ok_or_else(item_missing)?
+            .clone()
+    };
+    if item.kind != "url" {
+        return Err(ApiError::new(
+            400,
+            "invalid_url",
+            "only URL items support on-demand snapshot capture",
+        ));
+    }
+    let original = resolve_locked(job, item_id)?;
+    if original.stored.is_some() || !original.screenshots.is_empty() {
+        return Ok(CapturePlan::Existing(Box::new(original)));
+    }
+    if item.address.is_none() && item.address_withheld {
+        return Err(ApiError::new(
+            409,
+            "no_source",
+            "the URL carried credentials, which are not kept after the server restarts",
+        ));
+    }
+    if snapshots::names(&item.item_id).is_none() {
+        return Err(ApiError::new(
+            400,
+            "original_unavailable",
+            "item identifier cannot hold a page snapshot",
+        ));
+    }
+    let target = item.source_address().to_owned();
+    let parsed =
+        url::Url::parse(&target).map_err(|_| ApiError::new(400, "invalid_url", "invalid URL"))?;
+    if !["http", "https"].contains(&parsed.scheme()) || parsed.host_str().is_none() {
+        return Err(ApiError::new(
+            400,
+            "unsupported_url_scheme",
+            "URLs must use http or https",
+        ));
+    }
+    Ok(CapturePlan::Fetch { target })
+}
+
+/// `POST /api/jobs/{job_id}/items/{item_id}/original/capture`: capture and
+/// persist a URL item's page snapshot on demand for the Compare view, or
+/// return its existing descriptor when a snapshot or screenshot is already kept.
+pub(super) async fn capture_url(
+    ExtractState(state): ExtractState<Arc<State>>,
+    Path((id, item_id)): Path<(String, String)>,
+    principal: super::security::Principal,
+    request: axum::extract::Request,
+) -> ApiResult<Response> {
+    if state.closing.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::new(
+            503,
+            "shutting_down",
+            "server is shutting down",
+        ));
+    }
+    let _admission = super::update::admit(&state)?;
+    let trusted = request
+        .extensions()
+        .get::<super::security::Trusted>()
+        .is_some_and(|value| value.0);
+    if !trusted {
+        return Err(ApiError::new(
+            403,
+            "remote_url_forbidden",
+            "URL capture requires loopback or token authentication; safe remote URL fetching is not yet available",
+        ));
+    }
+    let job = if principal.user().is_some() {
+        jobs::get(&state, &id)?
+    } else {
+        super::http::registered(&state, &id).await?
+    };
+    let plan_job = job.clone();
+    let plan_item = item_id.clone();
+    let plan = crate::task::blocking(move || plan_capture(&plan_job, &plan_item))
+        .await
+        .map_err(ApiError::internal)??;
+    let original = match plan {
+        CapturePlan::Existing(original) => *original,
+        CapturePlan::Fetch { target } => {
+            let mut closing = state.shutdown.subscribe();
+            let permit = if state.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = closing.changed() => None,
+                    permit = state.url_slots.clone().acquire_owned() => permit.ok(),
+                }
+            };
+            let Some(permit) = permit else {
+                return Err(ApiError::new(
+                    503,
+                    "shutting_down",
+                    "server is shutting down",
+                ));
+            };
+            let public_only = principal.user().is_some() || job.owner.is_some();
+            let base_cfg = state.settings.snapshot();
+            let captured = crate::task::blocking(move || {
+                let _permit = permit;
+                snapshots::capture_url(&target, &base_cfg, public_only)
+            })
+            .await
+            .map_err(ApiError::internal)?
+            .map_err(|error| {
+                let detail: String = error.to_string().chars().take(512).collect();
+                if detail.contains("public addresses only")
+                    || detail.contains("private or local address")
+                {
+                    ApiError::new(403, "remote_url_forbidden", detail)
+                } else {
+                    ApiError::new(422, "render_failed", detail)
+                }
+            })?;
+            let save_state = state.clone();
+            let save_job = job.clone();
+            let save_id = id.clone();
+            let save_item = item_id.clone();
+            crate::task::blocking(move || -> ApiResult<Original> {
+                let _access = save_job.access.lock().unwrap();
+                if !save_state
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .get(&save_id)
+                    .is_some_and(|known| Arc::ptr_eq(known, &save_job))
+                {
+                    return Err(jobs::not_found());
+                }
+                let existing = resolve_locked(&save_job, &save_item)?;
+                if existing.stored.is_some() || !existing.screenshots.is_empty() {
+                    return Ok(existing);
+                }
+                let snapshots_dir = save_job.folder.join("snapshots");
+                markitai_core::output::create_private_dir(&snapshots_dir)
+                    .map_err(ApiError::internal)?;
+                snapshots::keep(&snapshots_dir, &save_item, &captured, false);
+                let fresh = resolve_locked(&save_job, &save_item)?;
+                if fresh.stored.is_none() && fresh.screenshots.is_empty() {
+                    return Err(ApiError::new(
+                        422,
+                        "render_failed",
+                        "captured page snapshot could not be saved",
+                    ));
+                }
+                Ok(fresh)
+            })
+            .await
+            .map_err(ApiError::internal)??
+        }
+    };
+    let _slot = state
+        .previews
+        .renders
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(ApiError::internal)?;
+    let shared = state.clone();
+    let value = crate::task::blocking(move || describe(original, &shared.previews))
+        .await
+        .map_err(ApiError::internal)?;
+    let mut response = Json(value).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     guard(&mut response, "original.json");
     Ok(response)
 }

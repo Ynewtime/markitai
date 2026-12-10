@@ -424,3 +424,97 @@ fn a_supervised_server_needs_the_apps_token_and_refuses_no_auth() {
         "{stderr}"
     );
 }
+
+#[test]
+fn coexisting_cli_and_desktop_do_not_interrupt_each_others_running_jobs() {
+    let origin = Origin::start();
+    let temp = tempfile::tempdir().unwrap();
+    let cli_token = "cli-coexist-token-0001";
+    let cli_auth = format!("Bearer {cli_token}");
+    let desktop_auth = format!("Bearer {TOKEN}");
+
+    // Start CLI first, then Desktop `--supervised` on the exact same MARKITAI_HOME.
+    let cli = Server::start_with(
+        temp.path(),
+        &[("MARKITAI_SERVE_TOKEN", OsStr::new(cli_token))],
+    );
+    let control_before = std::fs::read(temp.path().join("home/serve/control")).unwrap();
+
+    let (desktop, desktop_stdin) = start(temp.path(), &[]);
+    // Desktop must not overwrite CLI's control file when CLI is already running.
+    assert_eq!(
+        std::fs::read(temp.path().join("home/serve/control")).unwrap(),
+        control_before
+    );
+
+    // Start a held URL job on CLI (`service_scope: "cli"`) and one on Desktop (`service_scope: "desktop"`).
+    let cli_job = {
+        let (content_type, body) = multipart(
+            &[],
+            json!([origin.url("/hold")]),
+            json!({"strategy":"static"}),
+        );
+        let reply = cli.request(
+            "POST",
+            "/api/jobs",
+            &[
+                ("Content-Type", &content_type),
+                ("Authorization", &cli_auth),
+            ],
+            &body,
+        );
+        assert_eq!(reply.status, 201, "{}", reply.text());
+        reply.json()["job_id"].as_str().unwrap().to_owned()
+    };
+    let desktop_job = submit(
+        &desktop,
+        &[],
+        json!([origin.url("/hold")]),
+        json!({"strategy":"static"}),
+    );
+    until("both servers hold active URL jobs", || {
+        origin.entered.load(Ordering::SeqCst) == 2
+    });
+
+    // Cross-polling `/api/history` triggers `store::rehydrate_for` on both instances;
+    // neither instance may mark the other's running job as interrupted!
+    assert_eq!(get(&desktop, "/api/history", &desktop_auth).status, 200);
+    assert_eq!(get(&cli, "/api/history", &cli_auth).status, 200);
+    let cli_meta: Value =
+        serde_json::from_slice(&std::fs::read(cli.jobdir(&cli_job).join("meta.json")).unwrap())
+            .unwrap();
+    let desktop_meta: Value = serde_json::from_slice(
+        &std::fs::read(desktop.jobdir(&desktop_job).join("meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cli_meta["status"], "running", "{cli_meta}");
+    assert_eq!(desktop_meta["status"], "running", "{desktop_meta}");
+
+    // Release both held requests and confirm both jobs finish cleanly without interruption.
+    origin.release();
+    until("CLI job finishes", || {
+        get(&cli, &format!("/api/jobs/{cli_job}"), &cli_auth).json()["status"] != "running"
+    });
+    until("Desktop job finishes", || {
+        get(&desktop, &format!("/api/jobs/{desktop_job}"), &desktop_auth).json()["status"]
+            != "running"
+    });
+    assert_eq!(
+        get(&cli, &format!("/api/jobs/{cli_job}"), &cli_auth).json()["items"][0]["status"],
+        "done"
+    );
+    assert_eq!(
+        get(&desktop, &format!("/api/jobs/{desktop_job}"), &desktop_auth).json()["items"][0]["status"],
+        "done"
+    );
+
+    drop(desktop_stdin);
+    let (code, stderr) = exit(desktop);
+    assert_eq!(code, Some(0), "{stderr}");
+    // CLI's control file is still untouched after Desktop exits.
+    assert_eq!(
+        std::fs::read(temp.path().join("home/serve/control")).unwrap(),
+        control_before
+    );
+    cli.stop();
+}

@@ -641,3 +641,289 @@ fn a_browser_load_keeps_compare_screenshots_blocks_and_qualities() {
     assert_eq!(original["capture"]["screenshot"]["state"], "ok");
     server.stop();
 }
+
+#[test]
+fn on_demand_url_capture_fetches_cli_history_page_and_is_idempotent() {
+    let origin = Origin::start();
+    let temp = tempfile::tempdir().unwrap();
+    configure(temp.path());
+    let cli_id = "01234567abcd";
+    let folder = temp.path().join("home/serve/jobs").join(cli_id);
+    std::fs::create_dir_all(folder.join("out")).unwrap();
+    std::fs::write(folder.join("out/article.md"), "# Article\n").unwrap();
+    std::fs::write(folder.join("out/notes.txt.md"), "# Notes\n").unwrap();
+    let url = origin.url("/article");
+    let meta = json!({
+        "job_id": cli_id,
+        "created_at": hours_ago(1),
+        "finished_at": hours_ago(1),
+        "status": "done",
+        "options": {"origin": "cli"},
+        "items": [
+            {
+                "item_id": "i1",
+                "name": url,
+                "kind": "url",
+                "status": "done",
+                "output": "article.md",
+                "output_name": "article.md"
+            },
+            {
+                "item_id": "i2",
+                "name": "notes.txt",
+                "kind": "file",
+                "status": "done",
+                "output": "notes.txt.md",
+                "output_name": "notes.txt.md"
+            }
+        ]
+    });
+    std::fs::write(folder.join("meta.json"), meta.to_string()).unwrap();
+
+    let server = Server::start(temp.path());
+    assert_eq!(
+        server.json("/api/capabilities")["features"]["original_capture"],
+        true
+    );
+
+    // Before capture: CLI-recorded URL job has no kept snapshot.
+    let before = server.json(&format!("/api/jobs/{cli_id}/items/i1/original"));
+    assert_eq!(before["kind"], "none", "{before}");
+    assert_eq!(before["reason"], "not_kept", "{before}");
+
+    // Non-URL file items are refused with 400.
+    let non_url = server.request(
+        "POST",
+        &format!("/api/jobs/{cli_id}/items/i2/original/capture"),
+        &[],
+        &[],
+    );
+    assert_eq!(
+        (non_url.status, non_url.json()["reason"].clone()),
+        (400, json!("invalid_url")),
+        "{}",
+        non_url.text()
+    );
+
+    // On-demand capture fetches the loopback HTML page and persists it under snapshots/.
+    let captured = server.request(
+        "POST",
+        &format!("/api/jobs/{cli_id}/items/i1/original/capture"),
+        &[],
+        &[],
+    );
+    assert_eq!(captured.status, 200, "{}", captured.text());
+    assert_eq!(
+        captured.headers["content-security-policy"],
+        "sandbox; default-src 'none'"
+    );
+    assert_eq!(captured.headers["x-content-type-options"], "nosniff");
+    assert_eq!(captured.headers["cache-control"], "no-store");
+    let descriptor = captured.json();
+    assert_eq!(descriptor["kind"], "html", "{descriptor}");
+    assert_eq!(descriptor["media_type"], "text/html");
+    assert_eq!(descriptor["reason"], Value::Null);
+    assert_eq!(
+        descriptor["view"],
+        format!("/api/jobs/{cli_id}/items/i1/original/view")
+    );
+    assert_eq!(
+        descriptor["download"],
+        format!("/api/jobs/{cli_id}/items/i1/original/file")
+    );
+    assert_eq!(descriptor["capture"]["page"]["title"], "Local page");
+    assert_eq!(origin.entered.load(Ordering::SeqCst), 1);
+
+    // Saved snapshot bytes are private, viewable, and returned by GET .../original.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(folder.join("snapshots/i1.html"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    let after = server.json(&format!("/api/jobs/{cli_id}/items/i1/original"));
+    assert_eq!(after["kind"], "html", "{after}");
+    let view = server.request(
+        "GET",
+        &format!("/api/jobs/{cli_id}/items/i1/original/view"),
+        &[],
+        &[],
+    );
+    assert_eq!(view.status, 200, "{}", view.text());
+    assert!(
+        view.text().contains("Origin response for /article."),
+        "{}",
+        view.text()
+    );
+    assert!(
+        view.text().contains(&format!("<base href=\"{url}\"")),
+        "{}",
+        view.text()
+    );
+
+    // Calling capture a second time is idempotent and makes no additional network fetch.
+    let again = server.request(
+        "POST",
+        &format!("/api/jobs/{cli_id}/items/i1/original/capture"),
+        &[],
+        &[],
+    );
+    assert_eq!(again.status, 200, "{}", again.text());
+    assert_eq!(again.json()["kind"], "html");
+    assert_eq!(origin.entered.load(Ordering::SeqCst), 1);
+
+    server.stop();
+}
+
+#[test]
+fn on_demand_url_capture_enforces_public_only_and_job_isolation_for_user_tokens() {
+    let origin = Origin::start();
+    let temp = tempfile::tempdir().unwrap();
+    configure(temp.path());
+    let admin_token = "admin-capture-token-0001";
+    let admin_auth = format!("Bearer {admin_token}");
+    // Start WITHOUT MARKITAI_TEST_PUBLIC_NET_ALLOW so PublicOnly blocks loopback for user tokens.
+    let server = Server::start_with(
+        temp.path(),
+        &[("MARKITAI_SERVE_TOKEN", std::ffi::OsStr::new(admin_token))],
+    );
+
+    // Create a user token.
+    let created = server.request(
+        "POST",
+        "/api/access-tokens",
+        &[
+            ("Authorization", &admin_auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"label":"capture-user"}"#,
+    );
+    assert_eq!(created.status, 201, "{}", created.text());
+    let user_auth = format!("Bearer {}", created.json()["token"].as_str().unwrap());
+
+    // Write a CLI-recorded admin URL job on disk (no snapshot kept).
+    let admin_job = "abcdef012345";
+    let admin_folder = server.jobdir(admin_job);
+    std::fs::create_dir_all(admin_folder.join("out")).unwrap();
+    std::fs::write(admin_folder.join("out/page.md"), "# Admin\n").unwrap();
+    let admin_url = origin.url("/admin-only");
+    std::fs::write(
+        admin_folder.join("meta.json"),
+        json!({
+            "job_id": admin_job,
+            "created_at": hours_ago(1),
+            "finished_at": hours_ago(1),
+            "status": "done",
+            "options": {"origin": "cli"},
+            "items": [{
+                "item_id": "i1",
+                "name": admin_url,
+                "kind": "url",
+                "status": "done",
+                "output": "page.md",
+                "output_name": "page.md"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Refresh admin history so the CLI job is registered.
+    let hist = server.request(
+        "GET",
+        "/api/history",
+        &[("Authorization", &admin_auth)],
+        &[],
+    );
+    assert_eq!(hist.status, 200);
+
+    // User token cannot access or capture admin's job (404 job_not_found).
+    let isolated = server.request(
+        "POST",
+        &format!("/api/jobs/{admin_job}/items/i1/original/capture"),
+        &[("Authorization", &user_auth)],
+        &[],
+    );
+    assert_eq!(
+        (isolated.status, isolated.json()["reason"].clone()),
+        (404, json!("job_not_found")),
+        "{}",
+        isolated.text()
+    );
+    assert_eq!(origin.entered.load(Ordering::SeqCst), 0);
+
+    // User submits its own loopback URL job (refused during conversion, so no snapshot is kept).
+    let (content_type, body) = multipart(
+        &[],
+        json!([origin.url("/private-lan")]),
+        json!({"strategy": "static"}),
+    );
+    let submitted = server.request(
+        "POST",
+        "/api/jobs",
+        &[
+            ("Content-Type", &content_type),
+            ("Authorization", &user_auth),
+        ],
+        &body,
+    );
+    assert_eq!(submitted.status, 201, "{}", submitted.text());
+    let user_job = submitted.json()["job_id"].as_str().unwrap().to_owned();
+    until("user job finishes", || {
+        server
+            .request(
+                "GET",
+                &format!("/api/jobs/{user_job}"),
+                &[("Authorization", &user_auth)],
+                &[],
+            )
+            .json()["status"]
+            != "running"
+    });
+    assert_eq!(origin.entered.load(Ordering::SeqCst), 0);
+
+    // User calling on-demand capture on its loopback URL is refused under PublicOnly (403).
+    let refused = server.request(
+        "POST",
+        &format!("/api/jobs/{user_job}/items/i1/original/capture"),
+        &[("Authorization", &user_auth)],
+        &[],
+    );
+    assert_eq!(
+        (refused.status, refused.json()["reason"].clone()),
+        (403, json!("remote_url_forbidden")),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(origin.entered.load(Ordering::SeqCst), 0);
+
+    // Admin calling capture on a user-owned job also preserves PublicOnly refusal.
+    let admin_on_user = server.request(
+        "POST",
+        &format!("/api/jobs/{user_job}/items/i1/original/capture"),
+        &[("Authorization", &admin_auth)],
+        &[],
+    );
+    assert_eq!(
+        (admin_on_user.status, admin_on_user.json()["reason"].clone()),
+        (403, json!("remote_url_forbidden")),
+        "{}",
+        admin_on_user.text()
+    );
+    assert_eq!(origin.entered.load(Ordering::SeqCst), 0);
+
+    // Admin capturing its own loopback URL job succeeds cleanly.
+    let admin_capture = server.request(
+        "POST",
+        &format!("/api/jobs/{admin_job}/items/i1/original/capture"),
+        &[("Authorization", &admin_auth)],
+        &[],
+    );
+    assert_eq!(admin_capture.status, 200, "{}", admin_capture.text());
+    assert_eq!(admin_capture.json()["kind"], "html");
+    assert_eq!(origin.entered.load(Ordering::SeqCst), 1);
+
+    server.stop();
+}

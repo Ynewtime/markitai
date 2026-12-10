@@ -276,6 +276,135 @@ pub(super) fn prune(job: &Path, item_id: &str) {
     }
 }
 
+/// Close a single-use browser runtime even if on-demand capture returns early.
+struct BrowserGuard(markitai_core::BrowserRuntime);
+impl Drop for BrowserGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Maximum browser timeout (in ms) for on-demand Compare URL capture.
+const ON_DEMAND_BROWSER_TIMEOUT_MS: u64 = 30_000;
+
+/// Fetch a URL's page snapshot (and, under `auto` with a local browser when
+/// the static HTML is blank, JS-only or a challenge, its compare screenshots
+/// and block boxes) without running LLM, OCR, remote services or writing
+/// conversion outputs.
+pub(super) fn capture_url(
+    url: &str,
+    base_cfg: &Value,
+    public_only: bool,
+) -> Result<PageCapture, markitai_core::Error> {
+    let mut cfg = base_cfg.clone();
+    cfg["llm"]["enabled"] = json!(false);
+    cfg["ocr"]["enabled"] = json!(false);
+    cfg["image"]["alt_enabled"] = json!(false);
+    cfg["image"]["desc_enabled"] = json!(false);
+    cfg["screenshot"]["enabled"] = json!(false);
+    cfg["screenshot"]["screenshot_only"] = json!(false);
+    cfg["cache"]["enabled"] = json!(false);
+    cfg["cache"]["no_cache"] = json!(true);
+    cfg["history"]["record"] = json!(false);
+    cfg["output"]["allow_symlinks"] = json!(false);
+    cfg["fetch"]["remote_consent"] = json!("never");
+    cfg["fetch"]["cloudflare"]["convert_enabled"] = json!(false);
+    // On-demand Compare capture always runs locally: remote readers return
+    // Markdown without HTML snapshots or compare screenshots.
+    if cfg["fetch"]["strategy"]
+        .as_str()
+        .is_some_and(|strategy| super::types::REMOTE_STRATEGIES.contains(&strategy))
+    {
+        cfg["fetch"]["strategy"] = json!("auto");
+    }
+    if cfg
+        .pointer("/fetch/policy/strategy_priority")
+        .and_then(Value::as_array)
+        .is_some_and(|list| {
+            !list
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|strategy| matches!(strategy, "static" | "playwright"))
+        })
+    {
+        cfg["fetch"]["policy"]["strategy_priority"] = Value::Null;
+    }
+    if cfg["fetch"]["playwright"]["timeout"]
+        .as_u64()
+        .is_none_or(|ms| ms == 0 || ms > ON_DEMAND_BROWSER_TIMEOUT_MS)
+    {
+        cfg["fetch"]["playwright"]["timeout"] = json!(ON_DEMAND_BROWSER_TIMEOUT_MS);
+    }
+    let cfg = markitai_core::config::normalize(&cfg)?;
+    let browser =
+        BrowserGuard(markitai_core::BrowserRuntime::new(1)?.keeping_compare_screenshots());
+    let mut capture = PageCapture::default();
+    let first = markitai_core::convert_with_page_capture(
+        url,
+        markitai_core::ConvertOptions {
+            output_dir: None,
+            config: Some(cfg.clone()),
+            ..Default::default()
+        },
+        markitai_core::ConvertContext {
+            explicit_fetch_strategy: None,
+            llm_runtime: None,
+            browser_runtime: Some(&browser.0),
+            stdout_assets: None,
+            public_only,
+            remote_services_refused: true,
+        },
+        &mut capture,
+    );
+    let strategy = cfg["fetch"]["strategy"].as_str().unwrap_or("auto");
+    let blank_or_challenge = capture
+        .page
+        .as_ref()
+        .is_some_and(|quality| quality.state != markitai_core::page_capture::CaptureState::Ok);
+    if strategy == "auto"
+        && markitai_core::browser_available()
+        && capture.compare_shots.is_empty()
+        && blank_or_challenge
+    {
+        let mut browser_cfg = cfg;
+        browser_cfg["fetch"]["strategy"] = json!("playwright");
+        let mut rendered = PageCapture::default();
+        let _ = markitai_core::convert_with_page_capture(
+            url,
+            markitai_core::ConvertOptions {
+                output_dir: None,
+                config: Some(browser_cfg),
+                ..Default::default()
+            },
+            markitai_core::ConvertContext {
+                explicit_fetch_strategy: Some("playwright"),
+                llm_runtime: None,
+                browser_runtime: Some(&browser.0),
+                stdout_assets: None,
+                public_only,
+                remote_services_refused: true,
+            },
+            &mut rendered,
+        );
+        if !rendered.compare_shots.is_empty() || rendered.html.is_some() {
+            if rendered.html.is_none() {
+                rendered.html = capture.html;
+                rendered.page = capture.page;
+            }
+            capture = rendered;
+        }
+    }
+    if capture.html.is_some() || !capture.compare_shots.is_empty() {
+        return Ok(capture);
+    }
+    match first {
+        Err(failure) => Err(failure.error),
+        Ok(_) => Err(markitai_core::Error::Conversion(
+            "no web page snapshot could be captured for this URL".into(),
+        )),
+    }
+}
+
 /// The recorded qualities of an item's views: `capture.json`'s `page` and
 /// `screenshot`, or `None` when there is no usable record.
 pub(super) fn recorded(path: &Path) -> Option<(Option<CaptureQuality>, Option<CaptureQuality>)> {

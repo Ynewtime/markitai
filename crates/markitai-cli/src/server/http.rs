@@ -218,7 +218,7 @@ pub(super) async fn capabilities(
         "ocr_languages":super::types::ocr_languages(&cfg),
         "ocr_lang":super::types::ocr_lang(&cfg),
         "features":{"cancel":true,"download_tickets":true,"url_lists":true,"history_items":true,
-            "original":true,"result_excerpt":true,"job_labels":true,"item_assets":true,
+            "original":true,"original_capture":true,"result_excerpt":true,"job_labels":true,"item_assets":true,
             "item_archive":true,"token_regenerate":state.issues_tokens(),
             "user_tokens":state.issues_tokens(),"config_edit":true,"batch_delete":true,
             "user_models":state.issues_tokens(),"user_config":state.issues_tokens(),
@@ -357,7 +357,7 @@ pub(super) async fn create(
         .tempdir_in(&state.root)
         .map_err(ApiError::internal)?;
     create_private_dir(stage.path()).map_err(ApiError::internal)?;
-    store::mark_upload(stage.path()).map_err(ApiError::internal)?;
+    store::mark_upload(stage.path(), state.scope()).map_err(ApiError::internal)?;
     create_private_dir(&stage.path().join("uploads")).map_err(ApiError::internal)?;
     create_private_dir(&stage.path().join("out")).map_err(ApiError::internal)?;
     let mut items = Vec::new();
@@ -600,6 +600,7 @@ pub(super) async fn create(
         .iter()
         .map(|item| (item.item_id.clone(), options.clone()))
         .collect();
+    options["service_scope"] = json!(state.scope().name());
     let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
     let folder = state.root.join(&id);
     let data = JobData {
@@ -890,7 +891,7 @@ pub(super) async fn events(
 
 pub(super) async fn refresh(state: &Arc<State>) -> ApiResult<()> {
     let state = state.clone();
-    crate::task::blocking(move || store::rehydrate(&state.root, &state.jobs))
+    crate::task::blocking(move || store::rehydrate_for(&state.root, &state.jobs, state.scope()))
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)

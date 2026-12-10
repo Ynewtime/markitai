@@ -122,6 +122,7 @@ api_routes! {
     get "/api/jobs/{job_id}/items/{item_id}/document" => documents::document;
     get "/api/jobs/{job_id}/items/{item_id}/assets/{*relpath}" => files::asset;
     get "/api/jobs/{job_id}/items/{item_id}/original" => original::descriptor;
+    post "/api/jobs/{job_id}/items/{item_id}/original/capture" => original::capture_url;
     get "/api/jobs/{job_id}/items/{item_id}/original/file" => original::file;
     get "/api/jobs/{job_id}/items/{item_id}/original/view" => original::view;
     get "/api/jobs/{job_id}/items/{item_id}/original/blocks" => original::blocks;
@@ -157,6 +158,10 @@ impl State {
                 owner,
             )),
         }
+    }
+    /// Which server scope (`cli` vs `desktop`) this instance runs under.
+    fn scope(&self) -> store::ServiceScope {
+        store::ServiceScope::from_supervised(self.supervised)
     }
     /// Whether the workbench manages tokens here: it replaces the access
     /// token and issues user tokens. Not without a token (`--no-auth`), nor
@@ -559,7 +564,8 @@ async fn serve(
     }
     let serve_home = markitai_core::config::home().join("serve");
     let root = serve_home.join("jobs");
-    let service_lock = store::service_lock(&root).map_err(|e| e.to_string())?;
+    let scope = store::ServiceScope::from_supervised(options.supervised);
+    let service_lock = store::service_lock(&root, scope).map_err(|e| e.to_string())?;
     store::clean_uploads(&root, &service_lock).map_err(|e| e.to_string())?;
     let (shutdown, _) = watch::channel(false);
     let configured = configured_token();
@@ -654,18 +660,19 @@ async fn serve(
     });
     state.users.check_formats()?;
     // The models of tokens revoked while the server was not running; with
-    // unreadable tokens, none is known to be revoked.
-    if state.access.tokens_read() {
+    // unreadable tokens, none is known to be revoked. A supervised desktop
+    // server never issues or sweeps CLI user tokens/models.
+    if !options.supervised && state.access.tokens_read() {
         state.users.sweep(|id| state.access.exists(id));
     }
-    // Under the lifetime lock: no other server sweeps this history.
+    // Under the lifetime lock: no other server of this scope sweeps its state.
     let _ = &service_lock;
     let rehydrate_gate = if options.supervised {
         let (tx, rx) = watch::channel(false);
         let bg_state = state.clone();
         let task = crate::task::spawn(async move {
             let _ = crate::task::blocking(move || {
-                if let Err(error) = store::rehydrate(&bg_state.root, &bg_state.jobs) {
+                if let Err(error) = store::rehydrate_for(&bg_state.root, &bg_state.jobs, scope) {
                     eprintln!("Warning: Serve: history rehydration failed: {error}");
                 }
                 let _ = tx.send(true);
@@ -680,7 +687,7 @@ async fn serve(
         state.tasks.lock().unwrap().push(task);
         Some(rx)
     } else {
-        store::rehydrate(&state.root, &state.jobs).map_err(|e| e.to_string())?;
+        store::rehydrate_for(&state.root, &state.jobs, scope).map_err(|e| e.to_string())?;
         if let Err(error) = retention::sweep(&state.root, &state.jobs, std::time::SystemTime::now())
         {
             eprintln!("Warning: Serve: history retention sweep failed: {error}");
@@ -697,7 +704,9 @@ async fn serve(
     {
         pending.commit(&markitai_core::config::home());
     }
-    update::publish_control(&state, address);
+    if !options.supervised || !store::other_scope_locked(&state.root, scope) {
+        update::publish_control(&state, address);
+    }
     update::start_checks(&state, &check_cfg);
     // The first OCR job would wait for the engine to load; with its models
     // installed (once OCR has been used here) it loads now, beside startup.

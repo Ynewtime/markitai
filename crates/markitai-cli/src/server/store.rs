@@ -13,15 +13,105 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// One service owns recovery and temporary uploads for the lifetime of this handle.
-/// Do not unlink the lock: another process must observe the same locked inode.
-pub(super) struct ServiceLock(File);
-impl Drop for ServiceLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
+/// Which server mode owns a lifetime lock, upload staging folder or running job.
+/// CLI (`markitai serve`) and Desktop (`markitai serve --supervised`) hold
+/// distinct locks so both can coexist on the same `MARKITAI_HOME`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ServiceScope {
+    Cli,
+    Desktop,
+}
+
+impl ServiceScope {
+    pub(super) fn from_supervised(supervised: bool) -> Self {
+        if supervised { Self::Desktop } else { Self::Cli }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Desktop => "desktop",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "cli" => Some(Self::Cli),
+            "desktop" => Some(Self::Desktop),
+            _ => None,
+        }
+    }
+
+    fn from_meta(value: &Value) -> Option<Self> {
+        value
+            .pointer("/options/service_scope")
+            .or_else(|| value.get("native_scope"))
+            .and_then(Value::as_str)
+            .and_then(Self::from_name)
+    }
+
+    fn lock_file(self) -> &'static str {
+        match self {
+            Self::Cli => ".serve.lock",
+            Self::Desktop => ".serve-desktop.lock",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Cli => Self::Desktop,
+            Self::Desktop => Self::Cli,
+        }
+    }
+
+    fn upload_owner(self) -> &'static [u8] {
+        match self {
+            Self::Cli => UPLOAD_OWNER_CLI,
+            Self::Desktop => UPLOAD_OWNER_DESKTOP,
+        }
     }
 }
-pub(super) fn service_lock(root: &Path) -> std::io::Result<ServiceLock> {
+
+/// One service owns recovery and temporary uploads for its scope for the
+/// lifetime of this handle.
+/// Do not unlink the lock: another process must observe the same locked inode.
+pub(super) struct ServiceLock {
+    file: File,
+    scope: ServiceScope,
+}
+impl Drop for ServiceLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Whether a live server currently holds `scope`'s lifetime lock.
+/// Never creates the lock file; returns `true` conservatively if an existing
+/// lock file cannot be opened or probed.
+pub(super) fn scope_locked(root: &Path, scope: ServiceScope) -> bool {
+    let path = root.join(scope.lock_file());
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    let Ok(file) = platform::open_no_follow(&options, &path) else {
+        return !matches!(
+            fs::symlink_metadata(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+pub(super) fn other_scope_locked(root: &Path, scope: ServiceScope) -> bool {
+    scope_locked(root, scope.other())
+}
+
+pub(super) fn service_lock(root: &Path, scope: ServiceScope) -> std::io::Result<ServiceLock> {
     markitai_core::output::check_path(root, false).map_err(std::io::Error::other)?;
     if !root.try_exists()? {
         create_private_dir(root)?;
@@ -41,7 +131,7 @@ pub(super) fn service_lock(root: &Path) -> std::io::Result<ServiceLock> {
             ));
         }
     }
-    let path = root.join(".serve.lock");
+    let path = root.join(scope.lock_file());
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     platform::private_file(&mut options);
@@ -60,7 +150,7 @@ pub(super) fn service_lock(root: &Path) -> std::io::Result<ServiceLock> {
     file.try_lock().map_err(|_| std::io::Error::other(
         "another serve instance is using this MARKITAI_HOME; stop it before starting a new server",
     ))?;
-    let held = ServiceLock(file);
+    let held = ServiceLock { file, scope };
     if platform::status(root)?.id() != directory.id()
         || platform::status(&path)?.id() != opened.id()
     {
@@ -77,13 +167,17 @@ pub(super) fn service_lock(root: &Path) -> std::io::Result<ServiceLock> {
 }
 
 const UPLOAD_MARKER: &str = ".markitai-upload-v1";
-const UPLOAD_OWNER: &[u8] = b"markitai serve upload v1\n";
-pub(super) fn mark_upload(stage: &Path) -> std::io::Result<()> {
+const UPLOAD_OWNER_LEGACY: &[u8] = b"markitai serve upload v1\n";
+const UPLOAD_OWNER_CLI: &[u8] = b"markitai serve upload v1 cli\n";
+const UPLOAD_OWNER_DESKTOP: &[u8] = b"markitai serve upload v1 desktop\n";
+const MAX_UPLOAD_OWNER_LEN: usize = UPLOAD_OWNER_DESKTOP.len();
+
+pub(super) fn mark_upload(stage: &Path, scope: ServiceScope) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     platform::private_file(&mut options);
     let mut marker = platform::open_no_follow(&options, &stage.join(UPLOAD_MARKER))?;
-    marker.write_all(UPLOAD_OWNER)?;
+    marker.write_all(scope.upload_owner())?;
     marker.sync_all()?;
     platform::sync_directory(stage)
 }
@@ -93,10 +187,22 @@ pub(super) fn unmark_upload(folder: &Path) -> std::io::Result<()> {
 
 /// Only called at startup while holding the service lifetime lock. Unknown old
 /// temporary directories are retained: their name alone does not prove ownership.
-pub(super) fn clean_uploads(root: &Path, _owner: &ServiceLock) -> std::io::Result<()> {
-    clean_uploads_at(root, std::time::SystemTime::now())
+/// Staging folders tagged with the other scope are left for that scope; legacy
+/// untagged staging folders are cleaned only when the other scope is not active.
+pub(super) fn clean_uploads(root: &Path, owner: &ServiceLock) -> std::io::Result<()> {
+    clean_uploads_at(
+        root,
+        owner.scope,
+        || other_scope_locked(root, owner.scope),
+        std::time::SystemTime::now(),
+    )
 }
-fn clean_uploads_at(root: &Path, now: std::time::SystemTime) -> std::io::Result<()> {
+fn clean_uploads_at(
+    root: &Path,
+    scope: ServiceScope,
+    mut other_active: impl FnMut() -> bool,
+    now: std::time::SystemTime,
+) -> std::io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         if !entry.file_name().to_string_lossy().starts_with(".upload-") {
@@ -112,11 +218,13 @@ fn clean_uploads_at(root: &Path, now: std::time::SystemTime) -> std::io::Result<
         let Ok(status) = platform::status(&marker) else {
             continue;
         };
+        let len = status.metadata().len();
         if !status.metadata().is_file()
             || !status.private()
             || !status.owned_by_current_user()
             || status.links() != 1
-            || status.metadata().len() != UPLOAD_OWNER.len() as u64
+            || len < UPLOAD_OWNER_LEGACY.len() as u64
+            || len > MAX_UPLOAD_OWNER_LEN as u64
             || status
                 .metadata()
                 .modified()
@@ -132,10 +240,13 @@ fn clean_uploads_at(root: &Path, now: std::time::SystemTime) -> std::io::Result<
         if platform::file_status(&file)?.id() != status.id() {
             continue;
         }
-        let mut bytes = vec![0; UPLOAD_OWNER.len() + 1];
+        let mut bytes = vec![0; MAX_UPLOAD_OWNER_LEN + 1];
         use std::io::Read;
         let length = file.read(&mut bytes)?;
-        if &bytes[..length] != UPLOAD_OWNER {
+        let content = &bytes[..length];
+        let owned =
+            content == scope.upload_owner() || (content == UPLOAD_OWNER_LEGACY && !other_active());
+        if !owned {
             continue;
         }
         let mut count = 0;
@@ -343,6 +454,22 @@ pub(super) fn rehydrate(
     root: &Path,
     known: &Mutex<HashMap<String, Arc<Job>>>,
 ) -> std::io::Result<()> {
+    rehydrate_inner(root, known, None)
+}
+
+pub(super) fn rehydrate_for(
+    root: &Path,
+    known: &Mutex<HashMap<String, Arc<Job>>>,
+    scope: ServiceScope,
+) -> std::io::Result<()> {
+    rehydrate_inner(root, known, Some(scope))
+}
+
+fn rehydrate_inner(
+    root: &Path,
+    known: &Mutex<HashMap<String, Arc<Job>>>,
+    scope: Option<ServiceScope>,
+) -> std::io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let id = entry.file_name().to_string_lossy().into_owned();
@@ -375,7 +502,7 @@ pub(super) fn rehydrate(
         }
         // One damaged job folder must not hide every other job or stop the
         // server. It stays in place and is tried again on the next scan.
-        let data = match load(&folder, &id, preloaded) {
+        let data = match load(root, &folder, &id, preloaded, scope) {
             Ok(Some(data)) => data,
             Ok(None) => continue,
             Err(error) => {
@@ -435,14 +562,30 @@ fn has_pending_transaction(folder: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// Reads one job folder; `None` for folders that are not saved jobs.
-fn load(folder: &Path, id: &str, preloaded: Option<Value>) -> std::io::Result<Option<JobData>> {
+/// Reads one job folder; `None` for folders that are not saved jobs or
+/// currently belong to another live server scope.
+fn load(
+    root: &Path,
+    folder: &Path,
+    id: &str,
+    preloaded: Option<Value>,
+    scope: Option<ServiceScope>,
+) -> std::io::Result<Option<JobData>> {
     if !fs::symlink_metadata(folder)?.is_dir()
         || markitai_core::output::check_path(folder, false).is_err()
     {
         return Ok(None);
     }
-    let value = if has_pending_transaction(folder)? {
+    let mut value = if has_pending_transaction(folder)? {
+        let safe_to_recover_tx = match scope {
+            Some(my_scope) => !other_scope_locked(root, my_scope),
+            None => {
+                !scope_locked(root, ServiceScope::Cli) && !scope_locked(root, ServiceScope::Desktop)
+            }
+        };
+        if !safe_to_recover_tx {
+            return Ok(None);
+        }
         super::transaction::recover(folder)?;
         match read_meta(folder) {
             Some(value) => value,
@@ -454,12 +597,42 @@ fn load(folder: &Path, id: &str, preloaded: Option<Value>) -> std::io::Result<Op
             None => return Ok(None),
         }
     };
-    let interrupted = value["status"] == "running";
+    let mut interrupted = value["status"] == "running";
     if value["status"] != "done" && !interrupted {
         return Ok(None);
     }
-    if interrupted && (value["job_id"] != id || value["version"] != FORMAT) {
-        return Ok(None);
+    if interrupted {
+        if value["job_id"] != id || value["version"] != FORMAT {
+            return Ok(None);
+        }
+        let job_scope = ServiceScope::from_meta(&value);
+        let own_scope = scope.is_some() && job_scope == scope;
+        if !own_scope {
+            let safe_to_recover = match (scope, job_scope) {
+                (Some(my_scope), _) => !other_scope_locked(root, my_scope),
+                (None, Some(owner_scope)) => !scope_locked(root, owner_scope),
+                (None, None) => {
+                    !scope_locked(root, ServiceScope::Cli)
+                        && !scope_locked(root, ServiceScope::Desktop)
+                }
+            };
+            if !safe_to_recover {
+                return Ok(None);
+            }
+            // Re-read after confirming the other scope is not running so a job
+            // that just finished before the other server exited is loaded as done.
+            let Some(fresh) = read_meta(folder) else {
+                return Ok(None);
+            };
+            value = fresh;
+            interrupted = value["status"] == "running";
+            if value["status"] != "done" && !interrupted {
+                return Ok(None);
+            }
+            if interrupted && (value["job_id"] != id || value["version"] != FORMAT) {
+                return Ok(None);
+            }
+        }
     }
     let Some(raw_items) = value["items"].as_array() else {
         return Ok(None);
@@ -718,10 +891,19 @@ mod recovery_tests {
     fn lifetime_lock_refuses_a_second_server_and_releases_on_drop() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("jobs");
-        let first = service_lock(&root).unwrap();
-        assert!(service_lock(&root).is_err());
+        let first = service_lock(&root, ServiceScope::Cli).unwrap();
+        assert!(service_lock(&root, ServiceScope::Cli).is_err());
+        // Desktop scope coexists on the same MARKITAI_HOME while refusing a second Desktop.
+        let desktop = service_lock(&root, ServiceScope::Desktop).unwrap();
+        assert!(service_lock(&root, ServiceScope::Desktop).is_err());
+        assert!(other_scope_locked(&root, ServiceScope::Cli));
+        assert!(other_scope_locked(&root, ServiceScope::Desktop));
         drop(first);
-        let _next = service_lock(&root).unwrap();
+        assert!(!other_scope_locked(&root, ServiceScope::Desktop));
+        let _next = service_lock(&root, ServiceScope::Cli).unwrap();
+        drop(desktop);
+        assert!(!other_scope_locked(&root, ServiceScope::Cli));
+        let _next_desktop = service_lock(&root, ServiceScope::Desktop).unwrap();
     }
 
     #[cfg(unix)]
@@ -732,14 +914,14 @@ mod recovery_tests {
         let root = tmp.path().join("jobs");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        let guard = service_lock(&root).unwrap();
+        let guard = service_lock(&root, ServiceScope::Cli).unwrap();
         assert_eq!(
             fs::metadata(&root).unwrap().permissions().mode() & 0o777,
             0o700
         );
         drop(guard);
         fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(service_lock(&root).is_err());
+        assert!(service_lock(&root, ServiceScope::Cli).is_err());
         assert_eq!(
             fs::metadata(&root).unwrap().permissions().mode() & 0o777,
             0o770
@@ -750,7 +932,7 @@ mod recovery_tests {
     fn interrupted_history_keeps_outputs_and_completed_items_and_can_reload() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("jobs");
-        let _owner = service_lock(&root).unwrap();
+        let _owner = service_lock(&root, ServiceScope::Cli).unwrap();
         let folder = root.join("012345abcdef");
         create_private_dir(&folder.join("out")).unwrap();
         create_private_dir(&folder.join("uploads")).unwrap();
@@ -772,7 +954,7 @@ mod recovery_tests {
             finished_at: None,
             status: "running".into(),
             persistence_error: None,
-            options: json!({}),
+            options: json!({"service_scope":"cli"}),
             items: vec![kept.clone(), active, queued, failed.clone()],
             size: 0,
             bases: HashMap::new(),
@@ -784,7 +966,7 @@ mod recovery_tests {
         };
         persist(&folder, &data).unwrap();
         let known = Mutex::new(HashMap::new());
-        rehydrate(&root, &known).unwrap();
+        rehydrate_for(&root, &known, ServiceScope::Cli).unwrap();
         {
             let registry = known.lock().unwrap();
             let restored = registry["012345abcdef"].data.lock().unwrap();
@@ -811,15 +993,87 @@ mod recovery_tests {
             "retry input"
         );
         let before = fs::read(folder.join("meta.json")).unwrap();
-        rehydrate(&root, &Mutex::new(HashMap::new())).unwrap();
+        rehydrate_for(&root, &Mutex::new(HashMap::new()), ServiceScope::Cli).unwrap();
         assert_eq!(fs::read(folder.join("meta.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn rehydrate_leaves_other_live_scopes_running_jobs_alone_and_recovers_dead_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("jobs");
+        let cli_lock = service_lock(&root, ServiceScope::Cli).unwrap();
+        let desktop_lock = service_lock(&root, ServiceScope::Desktop).unwrap();
+        let write_running = |id: &str, scope: Option<&str>| {
+            let folder = root.join(id);
+            create_private_dir(&folder.join("out")).unwrap();
+            let mut item = Item::new(1, "doc.txt".into(), "file", None);
+            item.status = "running".into();
+            let options = match scope {
+                Some(scope) => json!({"service_scope": scope}),
+                None => json!({}),
+            };
+            let data = JobData {
+                id: id.into(),
+                created_at: now(),
+                finished_at: None,
+                status: "running".into(),
+                persistence_error: None,
+                options,
+                items: vec![item],
+                size: 0,
+                bases: HashMap::new(),
+                assets: HashMap::new(),
+                item_options: HashMap::new(),
+                transactions: Vec::new(),
+                label: None,
+                owner: None,
+            };
+            persist(&folder, &data).unwrap();
+            folder
+        };
+        let cli_job = write_running("aaaaaaaaaaaa", Some("cli"));
+        let desktop_job = write_running("bbbbbbbbbbbb", Some("desktop"));
+        let legacy_job = write_running("cccccccccccc", None);
+
+        // Desktop rehydrate recovers ONLY its own scope while CLI is alive.
+        let desktop_known = Mutex::new(HashMap::new());
+        rehydrate_for(&root, &desktop_known, ServiceScope::Desktop).unwrap();
+        {
+            let registry = desktop_known.lock().unwrap();
+            assert!(registry.contains_key("bbbbbbbbbbbb"));
+            assert!(!registry.contains_key("aaaaaaaaaaaa"));
+            assert!(!registry.contains_key("cccccccccccc"));
+        }
+        assert_eq!(
+            read_meta(&cli_job).unwrap()["status"],
+            "running",
+            "CLI job must stay running while CLI lock is held"
+        );
+        assert_eq!(
+            read_meta(&legacy_job).unwrap()["status"],
+            "running",
+            "legacy running job must stay untouched while CLI lock is held"
+        );
+        assert_eq!(read_meta(&desktop_job).unwrap()["status"], "done");
+
+        // Once CLI exits (lock dropped), Desktop can safely recover legacy and orphaned CLI jobs.
+        drop(cli_lock);
+        rehydrate_for(&root, &desktop_known, ServiceScope::Desktop).unwrap();
+        {
+            let registry = desktop_known.lock().unwrap();
+            assert!(registry.contains_key("aaaaaaaaaaaa"));
+            assert!(registry.contains_key("cccccccccccc"));
+        }
+        assert_eq!(read_meta(&cli_job).unwrap()["status"], "done");
+        assert_eq!(read_meta(&legacy_job).unwrap()["status"], "done");
+        drop(desktop_lock);
     }
 
     #[test]
     fn a_damaged_job_folder_is_skipped_without_hiding_the_others() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("jobs");
-        let _owner = service_lock(&root).unwrap();
+        let _owner = service_lock(&root, ServiceScope::Cli).unwrap();
         let saved = |id: &str| {
             let folder = root.join(id);
             create_private_dir(&folder.join("out")).unwrap();
@@ -852,7 +1106,7 @@ mod recovery_tests {
         saved("cccccccccccc");
         let known = Mutex::new(HashMap::new());
         for _ in 0..2 {
-            rehydrate(&root, &known).unwrap();
+            rehydrate_for(&root, &known, ServiceScope::Cli).unwrap();
             let registry = known.lock().unwrap();
             let mut ids: Vec<_> = registry.keys().cloned().collect();
             ids.sort();
@@ -870,19 +1124,45 @@ mod recovery_tests {
     fn cleanup_only_removes_expired_marked_private_stages() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("jobs");
-        let _owner = service_lock(&root).unwrap();
-        let marked = root.join(".upload-owned");
-        let legacy = root.join(".upload-legacy");
-        for stage in [&marked, &legacy] {
+        let _owner = service_lock(&root, ServiceScope::Cli).unwrap();
+        let cli_stage = root.join(".upload-cli");
+        let desktop_stage = root.join(".upload-desktop");
+        let legacy_tagged = root.join(".upload-legacy-v1");
+        let unmarked = root.join(".upload-legacy");
+        for stage in [&cli_stage, &desktop_stage, &legacy_tagged, &unmarked] {
             create_private_dir(stage).unwrap();
         }
-        mark_upload(&marked).unwrap();
+        mark_upload(&cli_stage, ServiceScope::Cli).unwrap();
+        mark_upload(&desktop_stage, ServiceScope::Desktop).unwrap();
+        {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            platform::private_file(&mut options);
+            let mut marker =
+                platform::open_no_follow(&options, &legacy_tagged.join(UPLOAD_MARKER)).unwrap();
+            marker.write_all(UPLOAD_OWNER_LEGACY).unwrap();
+        }
         let now = std::time::SystemTime::now();
-        clean_uploads_at(&root, now).unwrap();
-        assert!(marked.exists());
-        clean_uploads_at(&root, now + std::time::Duration::from_secs(25 * 60 * 60)).unwrap();
-        assert!(!marked.exists());
-        assert!(legacy.exists());
+        let expired = now + std::time::Duration::from_secs(25 * 60 * 60);
+        clean_uploads_at(&root, ServiceScope::Cli, || false, now).unwrap();
+        assert!(cli_stage.exists());
+        // With the other scope active, CLI removes only its own expired stage;
+        // desktop-tagged and legacy untagged stages stay untouched.
+        clean_uploads_at(&root, ServiceScope::Cli, || true, expired).unwrap();
+        assert!(!cli_stage.exists());
+        assert!(desktop_stage.exists());
+        assert!(legacy_tagged.exists());
+        assert!(unmarked.exists());
+        // Once the other scope is not active, legacy untagged stage is cleaned,
+        // while desktop-tagged stage still waits for desktop scope.
+        clean_uploads_at(&root, ServiceScope::Cli, || false, expired).unwrap();
+        assert!(!legacy_tagged.exists());
+        assert!(desktop_stage.exists());
+        assert!(unmarked.exists());
+        // Desktop scope cleans its own expired stage.
+        clean_uploads_at(&root, ServiceScope::Desktop, || true, expired).unwrap();
+        assert!(!desktop_stage.exists());
+        assert!(unmarked.exists());
     }
 
     #[cfg(unix)]
@@ -890,15 +1170,17 @@ mod recovery_tests {
     fn cleanup_keeps_a_marked_stage_containing_a_link_and_its_target() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("jobs");
-        let _owner = service_lock(&root).unwrap();
+        let _owner = service_lock(&root, ServiceScope::Cli).unwrap();
         let stage = root.join(".upload-linked");
         create_private_dir(&stage).unwrap();
-        mark_upload(&stage).unwrap();
+        mark_upload(&stage, ServiceScope::Cli).unwrap();
         let outside = tmp.path().join("outside.txt");
         fs::write(&outside, "untouched").unwrap();
         std::os::unix::fs::symlink(&outside, stage.join("link")).unwrap();
         clean_uploads_at(
             &root,
+            ServiceScope::Cli,
+            || false,
             std::time::SystemTime::now() + std::time::Duration::from_secs(25 * 60 * 60),
         )
         .unwrap();
