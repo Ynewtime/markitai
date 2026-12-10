@@ -17,8 +17,9 @@ import bounded_run
 import ci_packages
 import package_cli_target
 import release_build
-from desktop_web_build import PLATFORMS, SHIPPED
-from release_build import (TARGETS, archive_name, check_build_host, check_macos_extension, check_versions, expected_assets, extract_release_archive,
+from desktop_web_build import PLATFORMS, SHIPPED, layout as desktop_layout
+from release_build import (TARGETS, archive_name, check_build_host, check_macos_extension, check_versions,
+                           desktop_assets, expected_assets, extract_release_archive,
                            github_anchor, glibc_requirement, python_version, release_body, release_notes,
                            server_errors, write_sums)
 
@@ -197,13 +198,25 @@ class AssetTests(unittest.TestCase):
         self.assertEqual(archive_name("2.0.0", "aarch64-pc-windows-msvc"),
                          "markitai-cli-v2.0.0-aarch64-pc-windows-msvc.zip")
         assets = expected_assets("2.0.0")
-        self.assertEqual(len(assets), 15)
+        self.assertEqual(len(assets), 19)
         self.assertIn("RELEASE-NOTES.md", assets)
         self.assertIn("RELEASE-NOTES.zh.md", assets)
         self.assertIn("markitai-2.0.0-cp310-abi3-manylinux_2_28_aarch64.whl", assets)
         self.assertIn("markitai-2.0.0.tar.gz", assets)
+        for pkg in ["markitai-2.0.0-arm64.dmg", "markitai-setup-2.0.0-amd64.exe",
+                    "markitai_2.0.0_amd64.deb", "markitai-2.0.0-linux-amd64.tar.gz"]:
+            self.assertIn(pkg, assets)
+        # Desktop asset names match desktop_web_build.layout for every shipped platform (installers only).
+        for version in ("2.0.0", "2.4.0-rc.1"):
+            from_layout = {
+                name
+                for platform in SHIPPED
+                for name in desktop_layout(platform, version)[2]
+                if name.endswith((".dmg", ".exe", ".deb", ".tar.gz"))
+            }
+            self.assertEqual(desktop_assets(version), from_layout)
         dual = expected_assets("2.0.0", include_xz=True)
-        self.assertEqual(len(dual), 19)
+        self.assertEqual(len(dual), 23)
         self.assertIn("markitai-cli-v2.0.0-aarch64-apple-darwin.tar.xz", dual)
         self.assertIn("markitai-cli-v2.0.0-x86_64-unknown-linux-gnu.tar.xz", dual)
         self.assertNotIn("markitai-cli-v2.0.0-x86_64-pc-windows-msvc.tar.xz", dual)
@@ -216,9 +229,17 @@ class AssetTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 write_sums(folder, "2.0.0")
             lines = (folder / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 15)
+            self.assertEqual(len(lines), 19)
             self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}  \S+", line) for line in lines))
-            (folder / "stray.txt").write_text("x")
+            listed = {line.split("  ", 1)[1] for line in lines}
+            self.assertTrue(desktop_assets("2.0.0").issubset(listed))
+            # Missing a desktop installer fails sums.
+            (folder / "markitai-2.0.0-arm64.dmg").unlink()
+            with self.assertRaises(SystemExit):
+                write_sums(folder, "2.0.0")
+            (folder / "markitai-2.0.0-arm64.dmg").write_bytes(b"dmg")
+            # Helper files from the desktop artifact (install.sh, PKGBUILD, etc.) must be rejected.
+            (folder / "install.sh").write_text("#!/bin/sh\n")
             with self.assertRaises(SystemExit):
                 write_sums(folder, "2.0.0")
         with tempfile.TemporaryDirectory() as directory:
@@ -228,7 +249,7 @@ class AssetTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 write_sums(folder, "2.0.0", include_xz=True)
             lines = (folder / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 19)
+            self.assertEqual(len(lines), 23)
 
     def test_workflow_and_setup_scripts_use_the_release_targets(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -282,12 +303,14 @@ class AssetTests(unittest.TestCase):
         named = re.findall(r'"linux-amd64": "(quay\.io/pypa/manylinux_2_28_\w+@sha256:[0-9a-f]{64})"', desktop)
         self.assertEqual(named, [image for image in sorted(set(images)) if "manylinux_2_28_x86_64@" in image])
 
-    def test_a_dry_run_builds_markitai_web_around_its_own_archives_and_a_release_does_not(self):
+    def test_release_builds_and_publishes_markitai_desktop_around_its_own_archives(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         job = workflow.split("\n  desktop:\n", 1)[1].split("\n  github-release:", 1)[0]
-        for line in ["    needs: [prepare, cli]\n", "    if: needs.prepare.outputs.publish != 'true'\n",
+        for line in ["    needs: [prepare, cli]\n",
                      "    uses: ./.github/workflows/desktop-web.yml\n", "      archive: artifact\n"]:
             self.assertIn(line, job)
+        # Runs on both dry runs and publish runs.
+        self.assertNotIn("publish != 'true'", job)
         self.assertEqual(job.split("permissions:\n", 1)[1].split("\n    uses:", 1)[0].split(), ["contents:", "read"])
         platforms = json.loads(re.search(r"\n      platforms: '(\[[^']*\])'\n", job).group(1))
         self.assertEqual(sorted(platforms), sorted(platform.replace("/", "-") for platform in SHIPPED))
@@ -315,14 +338,26 @@ class AssetTests(unittest.TestCase):
                      "Install and exercise the archive", "Keep the archive", "Build the e2e app"]:
             condition = desktop.split(f"\n      - name: {step}\n", 1)[1].split("\n        if: ", 1)[1].split("\n", 1)[0]
             self.assertIn("inputs.archive != 'artifact'", condition, step)
+        pkg_upload = desktop.split("\n      - name: Keep the package\n", 1)[1]
+        self.assertIn("name: markitai-desktop-${{ matrix.platform }}\n", pkg_upload)
+        self.assertIn("retention-days: 14\n", pkg_upload)
 
-        # No job that publishes waits for the app or takes its packages.
-        for name in ["github-release", "pypi", "mcp-registry", "website"]:
+        # github-release waits for desktop and stages only the desktop installer files into assets/
+        # before license validation and SHA256SUMS generation (never copying helper files or SHA256SUMS).
+        gh_needs = re.search(r"\n  github-release:\n    needs: \[([^\]]*)\]\n", workflow).group(1)
+        self.assertIn("desktop", [part.strip() for part in gh_needs.split(",")])
+        gh_job = workflow.split("\n  github-release:", 1)[1].split("\n  pypi:", 1)[0]
+        self.assertIn("path: desktop-assets\n", gh_job)
+        self.assertIn("pattern: 'markitai-desktop-*'\n", gh_job)
+        for pat in ["markitai-*.dmg", "markitai-setup-*.exe", "markitai_*.deb", "markitai-*-linux-*.tar.gz"]:
+            self.assertIn(pat, gh_job)
+        self.assertLess(gh_job.index("Stage desktop release packages"), gh_job.index("release_build.py licenses"))
+        self.assertLess(gh_job.index("Stage desktop release packages"), gh_job.index("release_build.py sums"))
+
+        # Downstream publish jobs wait on github-release / pypi, not desktop directly.
+        for name in ["pypi", "mcp-registry", "website"]:
             needs = re.search(rf"\n  {name}:\n(?:    name: [^\n]*\n)?    needs: \[([^\]]*)\]\n", workflow).group(1)
             self.assertNotIn("desktop", needs, name)
-        published = workflow.split("\n  github-release:", 1)[1]
-        self.assertNotIn("markitai-web", published)
-        self.assertNotIn("desktop", published)
 
 
 class LicenseSetTests(unittest.TestCase):
@@ -392,6 +427,12 @@ class LicenseSetTests(unittest.TestCase):
                     else:
                         info.size = len(value)
                         bundle.addfile(info, io.BytesIO(value))
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                release_build.check_release_licenses(folder, "9.8.7")
+            self.assertIn("3 packages", printed.getvalue())
+            # Desktop installer files alongside CLI archives and wheels are cleanly ignored by `licenses`.
+            for desktop_pkg in desktop_assets("9.8.7"):
+                (folder / desktop_pkg).write_bytes(b"desktop-package-bytes")
             with contextlib.redirect_stdout(io.StringIO()) as printed:
                 release_build.check_release_licenses(folder, "9.8.7")
             self.assertIn("3 packages", printed.getvalue())

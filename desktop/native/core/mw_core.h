@@ -183,6 +183,11 @@ void mw_fit_size(int width, int height, int area_w, int area_h, int *out_w, int 
 bool mw_format_ext_matches(const char *suggested_ext, const char *chosen_ext);
 const char *mw_format_label(const char *ext_no_dot);
 
+/* ---- Release updater helpers (SHA256SUMS & version safety) ---- */
+bool mw_safe_version_str(const char *ver);
+bool mw_sha256sums_find(const char *sums, const char *asset_name, char out_hex[65]);
+bool mw_sha256_hex_equal(const char *a, const char *b);
+
 /* ---- Localization (en, zh, ja) ---- */
 typedef enum {
     MW_LANG_EN = 0,
@@ -250,12 +255,22 @@ typedef struct {
     const char *menu_close_window;
     const char *menu_bring_all;
 
-    /* Native fallback update alerts (when webview is not ready) */
+    /* Native fallback update alerts & updater errors */
     const char *update_available_fmt; /* "New version %s" */
     const char *update_latest_fmt;    /* "Already on the latest version %s" */
     const char *update_offline_fmt;   /* "Can't reach %s" */
     const char *update_release_notes;
     const char *update_ok;
+    const char *update_now;
+    const char *update_download;
+    const char *update_downloaded_fmt;
+    const char *update_downloaded_detail;
+    const char *update_failed_title;
+    const char *update_err_download;
+    const char *update_err_checksum;
+    const char *update_err_mount;
+    const char *update_err_verify;
+    const char *update_err_install;
 } mw_texts_t;
 
 const mw_texts_t *mw_texts_for(mw_lang_t lang);

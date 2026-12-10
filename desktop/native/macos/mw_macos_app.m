@@ -1,14 +1,21 @@
 #import "mw_macos.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+extern char **environ;
 
 /* ---- Custom WKWebView with filtered, localized context menu ---- */
 @interface MWWebView : WKWebView
@@ -125,6 +132,54 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     (void)response;
     (void)request;
     completionHandler(nil);
+}
+
+@end
+
+/* ---- Redirect-guard NSURLSession delegate for SHA256SUMS and DMG downloads ---- */
+static BOOL mwIsLoopbackHost(NSString *host) {
+    if (!host || host.length == 0) return NO;
+    NSString *lower = host.lowercaseString;
+    return [lower isEqualToString:@"127.0.0.1"] ||
+           [lower isEqualToString:@"localhost"] ||
+           [lower isEqualToString:@"::1"] ||
+           [lower isEqualToString:@"[::1]"];
+}
+
+@interface MWRedirectGuardDelegate : NSObject <NSURLSessionTaskDelegate> {
+    BOOL _allowLoopbackHTTP;
+}
+- (instancetype)initWithAllowLoopbackHTTP:(BOOL)allowLoopback;
+@end
+
+@implementation MWRedirectGuardDelegate
+
+- (instancetype)initWithAllowLoopbackHTTP:(BOOL)allowLoopback {
+    self = [super init];
+    if (self) {
+        _allowLoopbackHTTP = allowLoopback;
+    }
+    return self;
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    (void)session;
+    (void)task;
+    (void)response;
+    NSURL *url = request.URL;
+    if (!url || url.user != nil || url.password != nil) {
+        completionHandler(nil);
+        return;
+    }
+    NSString *scheme = url.scheme.lowercaseString;
+    NSString *host = url.host;
+    BOOL okHttps = [scheme isEqualToString:@"https"] && host.length > 0;
+    BOOL okLoopback = _allowLoopbackHTTP && [scheme isEqualToString:@"http"] && mwIsLoopbackHost(host);
+    completionHandler((okHttps || okLoopback) ? request : nil);
 }
 
 @end
@@ -252,29 +307,334 @@ static NSString *mwNewestVersionInSums(NSString *sums) {
     NSString *best = nil;
     NSArray<NSString *> *lines = [sums componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
     for (NSString *line in lines) {
-        NSRange sep = [line rangeOfString:@"  "];
-        if (sep.location == NSNotFound) continue;
-        NSString *name = [[line substringFromIndex:sep.location + sep.length]
+        if (line.length < 66) continue;
+        NSString *sep = [line substringWithRange:NSMakeRange(64, 2)];
+        if (![sep isEqualToString:@"  "] && ![sep isEqualToString:@" *"]) continue;
+        NSString *name = [[line substringFromIndex:66]
             stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        NSString *rest = nil;
-        if ([name hasPrefix:@"markitai-cli-v"]) {
-            rest = [name substringFromIndex:[@"markitai-cli-v" length]];
-        } else if ([name hasPrefix:@"markitai-v"]) {
-            rest = [name substringFromIndex:[@"markitai-v" length]];
+        NSString *ver = nil;
+        if ([name hasPrefix:@"markitai-cli-v"] || [name hasPrefix:@"markitai-v"]) {
+            NSUInteger prefixLen = [name hasPrefix:@"markitai-cli-v"]
+                ? [@"markitai-cli-v" length]
+                : [@"markitai-v" length];
+            NSString *rest = [name substringFromIndex:prefixLen];
+            NSRange arch = [rest rangeOfString:@"-x86_64"];
+            if (arch.location == NSNotFound) arch = [rest rangeOfString:@"-aarch64"];
+            if (arch.location != NSNotFound) {
+                ver = mwNormalizeVersion([rest substringToIndex:arch.location]);
+            }
+        } else if ([name hasPrefix:@"markitai-"] && [name hasSuffix:@".dmg"]) {
+            NSString *rest = [name substringFromIndex:[@"markitai-" length]];
+            NSRange suffix = [rest rangeOfString:@"-arm64.dmg"];
+            if (suffix.location == NSNotFound) suffix = [rest rangeOfString:@"-amd64.dmg"];
+            if (suffix.location == NSNotFound) suffix = [rest rangeOfString:@"-x86_64.dmg"];
+            if (suffix.location != NSNotFound) {
+                ver = mwNormalizeVersion([rest substringToIndex:suffix.location]);
+            }
         }
-        if (!rest || rest.length == 0) continue;
-        NSRange arch = [rest rangeOfString:@"-x86_64"];
-        if (arch.location == NSNotFound) arch = [rest rangeOfString:@"-aarch64"];
-        if (arch.location == NSNotFound) continue;
-        NSString *ver = mwNormalizeVersion([rest substringToIndex:arch.location]);
-        if (ver.length == 0 || [ver rangeOfString:@"."].location == NSNotFound) continue;
-        unichar c = [ver characterAtIndex:0];
-        if (c < '0' || c > '9') continue;
+        if (!ver || ver.length == 0 || !mw_safe_version_str(ver.UTF8String)) continue;
         if (!best || mwCompareSemver(ver, best) > 0) {
             best = ver;
         }
     }
     return best;
+}
+
+static NSArray<NSString *> *mwCandidateMacOSDmgAssets(NSString *version) {
+    if (!version || !mw_safe_version_str(version.UTF8String)) return @[];
+#if defined(__x86_64__)
+    return @[
+        [NSString stringWithFormat:@"markitai-%@-amd64.dmg", version],
+        [NSString stringWithFormat:@"markitai-%@-x86_64.dmg", version],
+    ];
+#else
+    return @[
+        [NSString stringWithFormat:@"markitai-%@-arm64.dmg", version],
+    ];
+#endif
+}
+
+static BOOL mwFindMacOSDmgInSums(NSString *sums,
+                                 NSString *version,
+                                 NSString * __autoreleasing *outAsset,
+                                 NSString * __autoreleasing *outSha256) {
+    if (!sums || sums.length == 0 || !version || !mw_safe_version_str(version.UTF8String)) {
+        return NO;
+    }
+    const char *sumsC = sums.UTF8String;
+    if (!sumsC) return NO;
+    for (NSString *cand in mwCandidateMacOSDmgAssets(version)) {
+        char hex[65];
+        if (mw_sha256sums_find(sumsC, cand.UTF8String, hex)) {
+            if (outAsset) *outAsset = cand;
+            if (outSha256) *outSha256 = [NSString stringWithUTF8String:hex];
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL mwComputeFileSHA256Hex(NSString *path, char outHex[65]) {
+    if (outHex) outHex[0] = '\0';
+    if (!path || path.length == 0 || !outHex) return NO;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NO;
+
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    unsigned char buf[65536];
+    BOOL ok = YES;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            ok = NO;
+            break;
+        }
+    }
+    close(fd);
+    if (!ok) return NO;
+
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        outHex[i * 2] = HEX[(digest[i] >> 4) & 0xF];
+        outHex[i * 2 + 1] = HEX[digest[i] & 0xF];
+    }
+    outHex[64] = '\0';
+    return YES;
+}
+
+static BOOL mwRunSubprocess(NSString *execPath, NSArray<NSString *> *args, int timeoutSec, int *outExitCode) {
+    if (outExitCode) *outExitCode = -1;
+    if (!execPath || execPath.length == 0) return NO;
+
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:execPath];
+    task.arguments = args ?: @[];
+    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
+    NSPipe *outPipe = [NSPipe pipe];
+    NSPipe *errPipe = [NSPipe pipe];
+    task.standardOutput = outPipe;
+    task.standardError = errPipe;
+
+    /* Drain stdout/stderr asynchronously so subprocesses never deadlock on full pipe buffers. */
+    outPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *fh) {
+        @autoreleasepool {
+            NSData *chunk = [fh availableData];
+            if (chunk.length == 0) fh.readabilityHandler = nil;
+        }
+    };
+    errPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *fh) {
+        @autoreleasepool {
+            NSData *chunk = [fh availableData];
+            if (chunk.length == 0) fh.readabilityHandler = nil;
+        }
+    };
+
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    task.terminationHandler = ^(NSTask *t) {
+        (void)t;
+        dispatch_semaphore_signal(done);
+    };
+
+    NSError *launchErr = nil;
+    if (![task launchAndReturnError:&launchErr]) {
+        outPipe.fileHandleForReading.readabilityHandler = nil;
+        errPipe.fileHandleForReading.readabilityHandler = nil;
+        [outPipe.fileHandleForReading closeFile];
+        [errPipe.fileHandleForReading closeFile];
+        return NO;
+    }
+
+    long waitRes = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutSec * NSEC_PER_SEC));
+    BOOL completed = (waitRes == 0);
+    if (!completed) {
+        [task terminate];
+        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC));
+    }
+
+    outPipe.fileHandleForReading.readabilityHandler = nil;
+    errPipe.fileHandleForReading.readabilityHandler = nil;
+    [outPipe.fileHandleForReading closeFile];
+    [errPipe.fileHandleForReading closeFile];
+
+    if (!completed) return NO;
+    int status = task.terminationStatus;
+    if (outExitCode) *outExitCode = status;
+    return (task.terminationReason == NSTaskTerminationReasonExit && status == 0);
+}
+
+static void mwDetachDiskImage(NSString *mountPoint) {
+    if (!mountPoint || mountPoint.length == 0) return;
+    int rc = -1;
+    for (int i = 0; i < 2; i++) {
+        if (mwRunSubprocess(@"/usr/bin/hdiutil", @[ @"detach", mountPoint ], 20, &rc)) {
+            return;
+        }
+        usleep(250000);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (mwRunSubprocess(@"/usr/bin/hdiutil", @[ @"detach", @"-force", mountPoint ], 20, &rc)) {
+            return;
+        }
+        usleep(250000);
+    }
+}
+
+static BOOL mwVerifyAppBundle(NSString *appPath, NSString *expectedBundleID) {
+    if (!appPath || appPath.length == 0) return NO;
+    struct stat st;
+    if (lstat(appPath.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return NO;
+    }
+    NSString *launcher = [appPath stringByAppendingPathComponent:@"Contents/MacOS/Markitai"];
+    if (lstat(launcher.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return NO;
+    }
+    NSString *sidecar = [appPath stringByAppendingPathComponent:@"Contents/Resources/bin/markitai"];
+    if (lstat(sidecar.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return NO;
+    }
+    NSString *plistPath = [appPath stringByAppendingPathComponent:@"Contents/Info.plist"];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+    if (![info isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    NSString *execName = [info[@"CFBundleExecutable"] isKindOfClass:[NSString class]] ? info[@"CFBundleExecutable"] : @"";
+    if (![execName isEqualToString:@"Markitai"]) {
+        return NO;
+    }
+    if (expectedBundleID.length > 0 && ![expectedBundleID hasSuffix:@".e2e"]) {
+        NSString *newBid = [info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? info[@"CFBundleIdentifier"] : @"";
+        if (![newBid isEqualToString:expectedBundleID]) {
+            return NO;
+        }
+    }
+    int rc = -1;
+    return mwRunSubprocess(@"/usr/bin/codesign", @[ @"--verify", @"--deep", @"--strict", appPath ], 60, &rc);
+}
+
+static BOOL mwBundleIsReplaceableInPlace(NSString *bundlePath) {
+    if (!bundlePath || bundlePath.length == 0) return NO;
+    if (![bundlePath.pathExtension.lowercaseString isEqualToString:@"app"]) return NO;
+    struct stat st;
+    if (lstat(bundlePath.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return NO;
+    }
+    NSString *parentDir = [bundlePath stringByDeletingLastPathComponent];
+    if (!parentDir || parentDir.length == 0) return NO;
+    struct statfs sfs;
+    if (statfs(parentDir.fileSystemRepresentation, &sfs) != 0) return NO;
+    if ((sfs.f_flags & MNT_RDONLY) != 0) return NO;
+    if (access(parentDir.fileSystemRepresentation, W_OK | X_OK) != 0) return NO;
+    if (access(bundlePath.fileSystemRepresentation, W_OK) != 0) return NO;
+    return YES;
+}
+
+static BOOL mwCopyFileAtomically(NSString *srcPath, NSString *destPath) {
+    if (!srcPath || !destPath || srcPath.length == 0 || destPath.length == 0) return NO;
+    NSString *destDir = [destPath stringByDeletingLastPathComponent];
+    if (!destDir || destDir.length == 0) return NO;
+    if (mw_mkdir_p(destDir.fileSystemRepresentation, 0755) != 0) return NO;
+
+    char tmpl[PATH_MAX];
+    int n = snprintf(tmpl, sizeof(tmpl), "%s/.markitai-upd-XXXXXX", destDir.fileSystemRepresentation);
+    if (n <= 0 || (size_t)n >= sizeof(tmpl)) return NO;
+    int dstFd = mkstemp(tmpl);
+    if (dstFd < 0) return NO;
+    (void)fcntl(dstFd, F_SETFD, FD_CLOEXEC);
+
+    int srcFd = open(srcPath.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    if (srcFd < 0) {
+        close(dstFd);
+        unlink(tmpl);
+        return NO;
+    }
+
+    unsigned char buf[65536];
+    BOOL ok = YES;
+    for (;;) {
+        ssize_t r = read(srcFd, buf, sizeof(buf));
+        if (r > 0) {
+            ssize_t off = 0;
+            while (off < r) {
+                ssize_t w = write(dstFd, buf + off, (size_t)(r - off));
+                if (w > 0) {
+                    off += w;
+                } else if (w < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    ok = NO;
+                    break;
+                }
+            }
+            if (!ok) break;
+        } else if (r == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            ok = NO;
+            break;
+        }
+    }
+    close(srcFd);
+    if (ok) {
+        (void)fchmod(dstFd, 0644);
+        if (fsync(dstFd) != 0) ok = NO;
+    }
+    if (close(dstFd) != 0) ok = NO;
+    if (!ok) {
+        unlink(tmpl);
+        return NO;
+    }
+    if (rename(tmpl, destPath.fileSystemRepresentation) != 0) {
+        unlink(tmpl);
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL mwSpawnRelaunchHelper(pid_t selfPid, NSString *appPath, NSString *oldPath) {
+    if (!appPath || appPath.length == 0 || !oldPath || oldPath.length == 0) return NO;
+    char pidBuf[32];
+    snprintf(pidBuf, sizeof(pidBuf), "%d", (int)selfPid);
+
+    const char *script =
+        "pid=\"$1\"; app=\"$2\"; old=\"$3\"; i=0; "
+        "while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 300 ]; do sleep 0.2; i=$((i+1)); done; "
+        "if ! kill -0 \"$pid\" 2>/dev/null; then rm -rf -- \"$old\" 2>/dev/null || true; open -n \"$app\"; fi";
+
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) return NO;
+    (void)posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    (void)posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return NO;
+    }
+    short flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSID;
+    (void)posix_spawnattr_setflags(&attr, flags);
+
+    const char *appC = appPath.fileSystemRepresentation;
+    const char *oldC = oldPath.fileSystemRepresentation;
+    const char *argv[] = { "/bin/sh", "-c", script, "--", pidBuf, appC, oldC, NULL };
+
+    pid_t child = 0;
+    int rc = posix_spawn(&child, "/bin/sh", &actions, &attr, (char *const *)argv, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    return rc == 0;
 }
 
 static NSString *mwReleaseBaseURL(void) {
@@ -297,11 +657,7 @@ static NSString *mwReleaseBaseURL(void) {
             NSString *scheme = comps.scheme.lowercaseString;
             NSString *host = comps.host.lowercaseString;
             BOOL okHttps = [scheme isEqualToString:@"https"] && host.length > 0;
-            BOOL okLoopback = [scheme isEqualToString:@"http"] &&
-                ([host isEqualToString:@"127.0.0.1"] ||
-                 [host isEqualToString:@"localhost"] ||
-                 [host isEqualToString:@"::1"] ||
-                 [host isEqualToString:@"[::1]"]);
+            BOOL okLoopback = [scheme isEqualToString:@"http"] && mwIsLoopbackHost(host);
             if (okHttps || okLoopback) {
                 return raw;
             }
@@ -380,6 +736,7 @@ typedef struct {
     mw_phase_t _gracePhase;
     BOOL _hasGracePhase;
     BOOL _checkingUpdates;
+    BOOL _installingUpdate;
 
     dispatch_source_t _sigTerm;
     dispatch_source_t _sigInt;
@@ -394,6 +751,11 @@ typedef struct {
 @property (nonatomic, strong) NSMutableSet<WKDownload *> *activeDownloads;
 @property (nonatomic, strong) NSMapTable<WKDownload *, NSDictionary<NSString *, NSString *> *> *downloadTargets;
 @property (nonatomic, strong) NSPrintOperation *activePrintOp;
+@property (nonatomic, copy) NSString *pendingUpdateVersion;
+@property (nonatomic, copy) NSString *pendingUpdateAsset;
+@property (nonatomic, copy) NSString *pendingUpdateSha256;
+@property (nonatomic, copy) NSString *pendingUpdateBaseURL;
+@property (nonatomic, copy) NSString *pendingUpdateNotesURL;
 
 - (void)showPhase:(mw_phase_t)phase;
 - (int)unfinishedCount:(int *)outN;
@@ -670,9 +1032,58 @@ static void persist_apple_language(const char *locale_tag) {
     }];
 }
 
+- (void)clearPendingUpdate {
+    self.pendingUpdateVersion = nil;
+    self.pendingUpdateAsset = nil;
+    self.pendingUpdateSha256 = nil;
+    self.pendingUpdateBaseURL = nil;
+    self.pendingUpdateNotesURL = nil;
+}
+
+- (void)showUpdateNoticeTitle:(NSString *)title detail:(NSString * _Nullable)detail isError:(BOOL)isError {
+#ifdef MARKITAI_E2E
+    if (_cfg.is_e2e) return;
+#endif
+    const mw_texts_t *t = [self currentTexts];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = isError ? NSAlertStyleWarning : NSAlertStyleInformational;
+    alert.messageText = title ?: @"";
+    if (detail.length > 0) {
+        alert.informativeText = detail;
+    }
+    [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_ok]];
+    if (self.window) {
+        [alert beginSheetModalForWindow:self.window completionHandler:nil];
+    } else {
+        [alert runModal];
+    }
+}
+
+- (void)emitUpdateProgressDetail:(NSDictionary *)detail
+                   fallbackTitle:(NSString * _Nullable)fallbackTitle
+                  fallbackDetail:(NSString * _Nullable)fallbackDetail
+                         isError:(BOOL)isError {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        mw_phase_t cur = self->_sidecar ? mw_sidecar_phase(self->_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        BOOL webReady = (self.webView != nil && cur.kind == MW_PHASE_READY);
+        if (webReady) {
+            __weak typeof(self) weakSelf = self;
+            [self dispatchCheckUpdatesDetail:detail completion:^(BOOL handled) {
+                MWAppController *s = weakSelf;
+                if (s && !handled && fallbackTitle.length > 0) {
+                    [s showUpdateNoticeTitle:fallbackTitle detail:fallbackDetail isError:isError];
+                }
+            }];
+        } else if (fallbackTitle.length > 0) {
+            [self showUpdateNoticeTitle:fallbackTitle detail:fallbackDetail isError:isError];
+        }
+    });
+}
+
 - (void)finishUpdateCheckDetail:(NSDictionary *)detail
                   fallbackTitle:(NSString *)fallbackTitle
-                  fallbackNotes:(NSString * _Nullable)fallbackNotes {
+                  fallbackNotes:(NSString * _Nullable)fallbackNotes
+             fallbackCanInstall:(BOOL)canInstall {
     _checkingUpdates = NO;
     mw_phase_t cur = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
     BOOL webReady = (self.webView != nil && cur.kind == MW_PHASE_READY);
@@ -681,18 +1092,20 @@ static void persist_apple_language(const char *locale_tag) {
         [self dispatchCheckUpdatesDetail:detail completion:^(BOOL handled) {
             MWAppController *s = weakSelf;
             if (s && !handled) {
-                [s showFallbackUpdateAlertTitle:fallbackTitle notesURL:fallbackNotes];
+                [s showFallbackUpdateAlertTitle:fallbackTitle notesURL:fallbackNotes canInstall:canInstall];
             }
         }];
     } else {
         if (self.webView) {
             [self dispatchCheckUpdatesDetail:@{ @"phase": @"cancel" } completion:nil];
         }
-        [self showFallbackUpdateAlertTitle:fallbackTitle notesURL:fallbackNotes];
+        [self showFallbackUpdateAlertTitle:fallbackTitle notesURL:fallbackNotes canInstall:canInstall];
     }
 }
 
-- (void)showFallbackUpdateAlertTitle:(NSString *)title notesURL:(NSString *)notesURL {
+- (void)showFallbackUpdateAlertTitle:(NSString *)title
+                            notesURL:(NSString * _Nullable)notesURL
+                          canInstall:(BOOL)canInstall {
 #ifdef MARKITAI_E2E
     if (_cfg.is_e2e) return;
 #endif
@@ -700,8 +1113,14 @@ static void persist_apple_language(const char *locale_tag) {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
     alert.messageText = title ?: @"";
-    if (notesURL.length > 0) {
-        [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_release_notes]];
+    if (canInstall) {
+        [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_now]];
+        if (notesURL.length > 0) {
+            [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_release_notes]];
+        }
+        [alert addButtonWithTitle:[NSString stringWithUTF8String:t->cancel]];
+    } else if (notesURL.length > 0) {
+        [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_download]];
         [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_ok]];
     } else {
         [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_ok]];
@@ -709,7 +1128,14 @@ static void persist_apple_language(const char *locale_tag) {
     __weak typeof(self) weakSelf = self;
     void (^done)(NSModalResponse) = ^(NSModalResponse resp) {
         MWAppController *s = weakSelf;
-        if (s && notesURL.length > 0 && resp == NSAlertFirstButtonReturn) {
+        if (!s) return;
+        if (canInstall) {
+            if (resp == NSAlertFirstButtonReturn) {
+                [s startDesktopUpdateInstall];
+            } else if (notesURL.length > 0 && resp == NSAlertSecondButtonReturn) {
+                [s openExternalURL:notesURL];
+            }
+        } else if (notesURL.length > 0 && resp == NSAlertFirstButtonReturn) {
             [s openExternalURL:notesURL];
         }
     };
@@ -720,29 +1146,371 @@ static void persist_apple_language(const char *locale_tag) {
     }
 }
 
-- (void)finishUpdateCheckWithLatest:(NSString *)latest
-                           notesURL:(NSString *)notesURL
-                               host:(NSString *)host {
+- (void)completeUpdateCheckWithLatest:(NSString *)latest
+                             notesURL:(NSString *)notesURL
+                              baseURL:(NSString *)baseURL
+                             sumsBody:(NSString * _Nullable)sumsBody
+                                 host:(NSString *)host {
     (void)host;
     id rawVer = [NSBundle.mainBundle.infoDictionary objectForKey:@"CFBundleShortVersionString"];
     NSString *currentVer = [rawVer isKindOfClass:[NSString class]] ? mwNormalizeVersion((NSString *)rawVer) : @"";
     const mw_texts_t *t = [self currentTexts];
+    BOOL isNewer = (latest.length > 0 && (currentVer.length == 0 || mwCompareSemver(latest, currentVer) > 0));
     NSString *fallbackTitle = nil;
     NSString *fallbackNotes = nil;
-    if (currentVer.length > 0 && mwCompareSemver(latest, currentVer) <= 0) {
-        fallbackTitle = mwFormatText(t->update_latest_fmt, currentVer);
+    BOOL canInstall = NO;
+
+    [self clearPendingUpdate];
+    if (!isNewer) {
+        fallbackTitle = mwFormatText(t->update_latest_fmt, currentVer.length > 0 ? currentVer : latest);
     } else {
         fallbackTitle = mwFormatText(t->update_available_fmt, latest);
         fallbackNotes = notesURL;
+        NSString *asset = nil;
+        NSString *sha256 = nil;
+        if (sumsBody.length > 0 && mwFindMacOSDmgInSums(sumsBody, latest, &asset, &sha256)) {
+            self.pendingUpdateVersion = latest;
+            self.pendingUpdateAsset = asset;
+            self.pendingUpdateSha256 = sha256;
+            self.pendingUpdateBaseURL = baseURL;
+            self.pendingUpdateNotesURL = notesURL;
+            canInstall = YES;
+        }
     }
     [self finishUpdateCheckDetail:@{
         @"phase": @"result",
         @"latest": latest,
         @"notesUrl": notesURL,
-        @"current": currentVer ?: @""
+        @"current": currentVer ?: @"",
+        @"canInstall": @(canInstall)
     }
                     fallbackTitle:fallbackTitle
-                    fallbackNotes:fallbackNotes];
+                    fallbackNotes:fallbackNotes
+               fallbackCanInstall:canInstall];
+}
+
+- (void)resolveUpdateAssetForLatest:(NSString *)latest
+                           notesURL:(NSString *)notesURL
+                            baseURL:(NSString *)baseURL
+                               host:(NSString *)host {
+    id rawVer = [NSBundle.mainBundle.infoDictionary objectForKey:@"CFBundleShortVersionString"];
+    NSString *currentVer = [rawVer isKindOfClass:[NSString class]] ? mwNormalizeVersion((NSString *)rawVer) : @"";
+    if ((currentVer.length > 0 && mwCompareSemver(latest, currentVer) <= 0) ||
+        !mw_safe_version_str(latest.UTF8String)) {
+        [self completeUpdateCheckWithLatest:latest notesURL:notesURL baseURL:baseURL sumsBody:nil host:host];
+        return;
+    }
+
+    NSURL *sumsURL = [NSURL URLWithString:[baseURL stringByAppendingFormat:@"/download/v%@/SHA256SUMS", latest]];
+    if (!sumsURL) {
+        [self completeUpdateCheckWithLatest:latest notesURL:notesURL baseURL:baseURL sumsBody:nil host:host];
+        return;
+    }
+
+    NSURLSessionConfiguration *scfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    scfg.timeoutIntervalForRequest = 8.0;
+    scfg.timeoutIntervalForResource = 15.0;
+    BOOL allowLoopback = [baseURL.lowercaseString hasPrefix:@"http://"];
+    MWRedirectGuardDelegate *del = [[MWRedirectGuardDelegate alloc] initWithAllowLoopbackHTTP:allowLoopback];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:scfg delegate:del delegateQueue:nil];
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:sumsURL
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:8.0];
+    req.HTTPMethod = @"GET";
+    [req setValue:@"markitai" forHTTPHeaderField:@"User-Agent"];
+
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        [session finishTasksAndInvalidate];
+        NSString *body = nil;
+        NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+        if (!error && http && http.statusCode == 200 && data && data.length > 0 && data.length <= 64 * 1024) {
+            body = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MWAppController *s = weakSelf;
+            if (s) {
+                [s completeUpdateCheckWithLatest:latest notesURL:notesURL baseURL:baseURL sumsBody:body host:host];
+            }
+        });
+    }];
+    [task resume];
+}
+
+- (void)startDesktopUpdateInstall {
+    if (_installingUpdate || _checkingUpdates) return;
+    NSString *version = self.pendingUpdateVersion;
+    NSString *asset = self.pendingUpdateAsset;
+    NSString *expectedSha = self.pendingUpdateSha256;
+    NSString *baseURL = self.pendingUpdateBaseURL;
+    if (version.length == 0 || asset.length == 0 || expectedSha.length != 64 || baseURL.length == 0) {
+        return;
+    }
+    if (!mw_safe_version_str(version.UTF8String)) {
+        return;
+    }
+    NSString *downloadURLStr = [baseURL stringByAppendingFormat:@"/download/v%@/%@", version, asset];
+    NSURL *downloadURL = [NSURL URLWithString:downloadURLStr];
+    if (!downloadURL) return;
+    NSString *host = downloadURL.host ?: @"github.com";
+
+    _installingUpdate = YES;
+    BOOL allowLoopback = [baseURL.lowercaseString hasPrefix:@"http://"];
+    NSString *expectedBundleID = [NSString stringWithUTF8String:_cfg.bundle_id];
+    NSString *downloadsDir = [NSString stringWithUTF8String:_cfg.downloads_dir];
+    NSString *currentBundlePath = [NSBundle.mainBundle bundlePath];
+#ifdef MARKITAI_E2E
+    BOOL isE2E = _cfg.is_e2e ? YES : NO;
+    NSString *e2eDir = [NSString stringWithUTF8String:_cfg.e2e_dir];
+#endif
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            MWAppController *s = weakSelf;
+            if (!s) return;
+
+            const mw_texts_t *t = [s currentTexts];
+            NSString *failedTitle = [NSString stringWithUTF8String:t->update_failed_title];
+            void (^failWith)(const char *) = ^(const char *errUtf8) {
+                NSString *detail = [NSString stringWithUTF8String:errUtf8 ?: ""];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    MWAppController *ms = weakSelf;
+                    if (ms) ms->_installingUpdate = NO;
+                });
+                [s emitUpdateProgressDetail:@{
+                    @"phase": @"error",
+                    @"host": host,
+                    @"latest": version,
+                    @"detail": detail
+                }
+                              fallbackTitle:failedTitle
+                             fallbackDetail:detail
+                                    isError:YES];
+            };
+
+            /* 1. Create private temp directory (0700). */
+            NSString *sysTmp = NSTemporaryDirectory() ?: @"/tmp";
+            while (sysTmp.length > 1 && [sysTmp hasSuffix:@"/"]) {
+                sysTmp = [sysTmp substringToIndex:sysTmp.length - 1];
+            }
+            char tmpTmpl[PATH_MAX];
+            int n = snprintf(tmpTmpl, sizeof(tmpTmpl), "%s/markitai-update-XXXXXX", sysTmp.fileSystemRepresentation);
+            if (n <= 0 || (size_t)n >= sizeof(tmpTmpl) || mkdtemp(tmpTmpl) == NULL) {
+                failWith(t->update_err_download);
+                return;
+            }
+            NSString *tmpDir = [NSString stringWithUTF8String:tmpTmpl];
+            NSString *dmgPath = [tmpDir stringByAppendingPathComponent:asset];
+            NSString *mntDir = [tmpDir stringByAppendingPathComponent:@"mnt"];
+            __block BOOL mounted = NO;
+
+            void (^cleanup)(void) = ^{
+                if (mounted) {
+                    mwDetachDiskImage(mntDir);
+                    mounted = NO;
+                }
+                [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+            };
+
+            /* 2. Download verified .dmg asset to private temp dir. */
+            [s emitUpdateProgressDetail:@{ @"phase": @"downloading", @"latest": version }
+                          fallbackTitle:nil
+                         fallbackDetail:nil
+                                isError:NO];
+
+            NSURLSessionConfiguration *scfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+            scfg.timeoutIntervalForRequest = 30.0;
+            scfg.timeoutIntervalForResource = 600.0;
+            MWRedirectGuardDelegate *del = [[MWRedirectGuardDelegate alloc] initWithAllowLoopbackHTTP:allowLoopback];
+            NSURLSession *session = [NSURLSession sessionWithConfiguration:scfg delegate:del delegateQueue:nil];
+
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:downloadURL
+                                                               cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                           timeoutInterval:30.0];
+            req.HTTPMethod = @"GET";
+            [req setValue:@"markitai" forHTTPHeaderField:@"User-Agent"];
+
+            dispatch_semaphore_t dlSem = dispatch_semaphore_create(0);
+            __block BOOL dlOK = NO;
+            NSURLSessionDownloadTask *dlTask = [session downloadTaskWithRequest:req
+                                                              completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+                NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+                if (!error && http && http.statusCode == 200 && location != nil) {
+                    struct stat st;
+                    if (stat(location.fileSystemRepresentation, &st) == 0 &&
+                        st.st_size > 0 && st.st_size <= (off_t)(512LL * 1024LL * 1024LL)) {
+                        NSError *mvErr = nil;
+                        if ([[NSFileManager defaultManager] moveItemAtURL:location
+                                                                    toURL:[NSURL fileURLWithPath:dmgPath]
+                                                                    error:&mvErr]) {
+                            dlOK = YES;
+                        }
+                    }
+                }
+                dispatch_semaphore_signal(dlSem);
+            }];
+            [dlTask resume];
+            dispatch_semaphore_wait(dlSem, DISPATCH_TIME_FOREVER);
+            [session finishTasksAndInvalidate];
+
+            if (!dlOK) {
+                cleanup();
+                failWith(t->update_err_download);
+                return;
+            }
+
+            /* 3. Verify SHA-256 strictly against SHA256SUMS entry (fail closed). */
+            [s emitUpdateProgressDetail:@{ @"phase": @"verifying", @"latest": version }
+                          fallbackTitle:nil
+                         fallbackDetail:nil
+                                isError:NO];
+
+            char actualHex[65];
+            if (!mwComputeFileSHA256Hex(dmgPath, actualHex) ||
+                !mw_sha256_hex_equal(actualHex, expectedSha.UTF8String)) {
+                cleanup();
+                failWith(t->update_err_checksum);
+                return;
+            }
+
+            /* 4. Mount DMG read-only and verify Markitai.app signature. */
+            if (mkdir(mntDir.fileSystemRepresentation, 0700) != 0) {
+                cleanup();
+                failWith(t->update_err_mount);
+                return;
+            }
+            int rc = -1;
+            BOOL attached = mwRunSubprocess(@"/usr/bin/hdiutil",
+                                            @[ @"attach", @"-nobrowse", @"-readonly", @"-noautoopen",
+                                               @"-mountpoint", mntDir, dmgPath ],
+                                            90, &rc);
+            if (!attached) {
+                cleanup();
+                failWith(t->update_err_mount);
+                return;
+            }
+            mounted = YES;
+
+            NSString *mountedApp = [mntDir stringByAppendingPathComponent:@"Markitai.app"];
+            if (!mwVerifyAppBundle(mountedApp, expectedBundleID)) {
+                cleanup();
+                failWith(t->update_err_verify);
+                return;
+            }
+
+            /* 5. Atomic in-place replace when running bundle is writable; else copy DMG to Downloads. */
+            BOOL tryInPlace = mwBundleIsReplaceableInPlace(currentBundlePath);
+#ifdef MARKITAI_E2E
+            if (isE2E) {
+                tryInPlace = NO;
+            }
+#endif
+
+            if (tryInPlace) {
+                [s emitUpdateProgressDetail:@{ @"phase": @"installing", @"latest": version }
+                              fallbackTitle:nil
+                             fallbackDetail:nil
+                                    isError:NO];
+
+                NSString *stagePath = [currentBundlePath stringByAppendingString:@".new"];
+                NSString *oldPath = [currentBundlePath stringByAppendingString:@".old"];
+                NSFileManager *fm = [NSFileManager defaultManager];
+                [fm removeItemAtPath:stagePath error:nil];
+                [fm removeItemAtPath:oldPath error:nil];
+
+                int dittoRC = -1;
+                BOOL copied = mwRunSubprocess(@"/usr/bin/ditto", @[ mountedApp, stagePath ], 180, &dittoRC);
+                if (copied && mwVerifyAppBundle(stagePath, expectedBundleID)) {
+                    if (rename(currentBundlePath.fileSystemRepresentation, oldPath.fileSystemRepresentation) == 0) {
+                        if (rename(stagePath.fileSystemRepresentation, currentBundlePath.fileSystemRepresentation) == 0) {
+                            /* Swap succeeded: detach DMG & delete temp dir before spawning relauncher. */
+                            cleanup();
+                            if (!mwSpawnRelaunchHelper(getpid(), currentBundlePath, oldPath)) {
+                                [fm removeItemAtPath:oldPath error:nil];
+                                failWith(t->update_err_install);
+                                return;
+                            }
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                [NSApp terminate:nil];
+                            });
+                            return;
+                        }
+                        /* Rollback current bundle on second rename failure. */
+                        (void)rename(oldPath.fileSystemRepresentation, currentBundlePath.fileSystemRepresentation);
+                        [fm removeItemAtPath:stagePath error:nil];
+                        cleanup();
+                        failWith(t->update_err_install);
+                        return;
+                    }
+                    int swapErr = errno;
+                    [fm removeItemAtPath:stagePath error:nil];
+                    if (swapErr != EACCES && swapErr != EPERM && swapErr != EROFS) {
+                        cleanup();
+                        failWith(t->update_err_install);
+                        return;
+                    }
+                    /* Permission denied (e.g. macOS TCC / root-owned /Applications): fall back to Downloads. */
+                } else {
+                    [fm removeItemAtPath:stagePath error:nil];
+                    /* If ditto failed due to permissions, fall back to Downloads; otherwise fail if copy corrupted. */
+                    if (copied) {
+                        cleanup();
+                        failWith(t->update_err_verify);
+                        return;
+                    }
+                }
+            }
+
+            /* Read-only / non-writable fallback: copy verified DMG to ~/Downloads and open it in Finder. */
+            NSString *destDmg = [downloadsDir stringByAppendingPathComponent:asset];
+            BOOL saved = mwCopyFileAtomically(dmgPath, destDmg);
+            cleanup();
+            if (!saved) {
+                failWith(t->update_err_install);
+                return;
+            }
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                MWAppController *ms = weakSelf;
+                if (!ms) return;
+                ms->_installingUpdate = NO;
+#ifdef MARKITAI_E2E
+                if (isE2E) {
+                    char recPath[1100];
+                    snprintf(recPath, sizeof(recPath), "%s/external", e2eDir.UTF8String);
+                    FILE *f = fopen(recPath, "ab");
+                    if (f) {
+                        fprintf(f, "%s\n", destDmg.UTF8String);
+                        fclose(f);
+                    }
+                } else {
+                    NSURL *dmgURL = [NSURL fileURLWithPath:destDmg];
+                    if (![[NSWorkspace sharedWorkspace] openURL:dmgURL]) {
+                        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ dmgURL ]];
+                    }
+                }
+#else
+                NSURL *dmgURL = [NSURL fileURLWithPath:destDmg];
+                if (![[NSWorkspace sharedWorkspace] openURL:dmgURL]) {
+                    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ dmgURL ]];
+                }
+#endif
+                const mw_texts_t *mt = [ms currentTexts];
+                NSString *doneTitle = mwFormatText(mt->update_downloaded_fmt, version);
+                NSString *doneDetail = [NSString stringWithUTF8String:mt->update_downloaded_detail];
+                [ms emitUpdateProgressDetail:@{
+                    @"phase": @"downloaded",
+                    @"latest": version,
+                    @"path": destDmg
+                }
+                               fallbackTitle:doneTitle
+                              fallbackDetail:doneDetail
+                                     isError:NO];
+            });
+        }
+    });
 }
 
 - (void)checkDesktopUpdatesViaSumsBase:(NSString *)base
@@ -754,7 +1522,8 @@ static void persist_apple_language(const char *locale_tag) {
         const mw_texts_t *t = [self currentTexts];
         [self finishUpdateCheckDetail:@{ @"phase": @"error", @"host": host }
                         fallbackTitle:mwFormatText(t->update_offline_fmt, host)
-                        fallbackNotes:nil];
+                        fallbackNotes:nil
+                   fallbackCanInstall:NO];
         return;
     }
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:sumsURL
@@ -776,37 +1545,39 @@ static void persist_apple_language(const char *locale_tag) {
                 NSString *retryAt = mwISO8601RetryAt(http);
                 [s finishUpdateCheckDetail:@{ @"phase": @"limited", @"retryAt": retryAt ?: @"" }
                              fallbackTitle:mwFormatText(t->update_offline_fmt, host)
-                             fallbackNotes:nil];
+                             fallbackNotes:nil
+                        fallbackCanInstall:NO];
                 return;
             }
             if (!error && http && http.statusCode >= 300 && http.statusCode < 400) {
                 NSString *loc = [http valueForHTTPHeaderField:@"Location"];
                 NSString *latest = mwExtractVersionFromLocation(loc);
-                if (latest.length > 0) {
+                if (latest.length > 0 && mw_safe_version_str(latest.UTF8String)) {
                     NSString *notesURL = [base stringByAppendingFormat:@"/tag/v%@", latest];
-                    [s finishUpdateCheckWithLatest:latest notesURL:notesURL host:host];
+                    [s resolveUpdateAssetForLatest:latest notesURL:notesURL baseURL:base host:host];
                     return;
                 }
             }
             if (!error && http && http.statusCode == 200 && data && data.length > 0 && data.length <= 64 * 1024) {
                 NSString *body = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
                 NSString *latest = mwNewestVersionInSums(body);
-                if (latest.length > 0) {
+                if (latest.length > 0 && mw_safe_version_str(latest.UTF8String)) {
                     NSString *notesURL = [base stringByAppendingFormat:@"/tag/v%@", latest];
-                    [s finishUpdateCheckWithLatest:latest notesURL:notesURL host:host];
+                    [s completeUpdateCheckWithLatest:latest notesURL:notesURL baseURL:base sumsBody:body host:host];
                     return;
                 }
             }
             [s finishUpdateCheckDetail:@{ @"phase": @"error", @"host": host }
                          fallbackTitle:mwFormatText(t->update_offline_fmt, host)
-                         fallbackNotes:nil];
+                         fallbackNotes:nil
+                    fallbackCanInstall:NO];
         });
     }];
     [task resume];
 }
 
 - (void)checkDesktopUpdates {
-    if (_checkingUpdates) return;
+    if (_checkingUpdates || _installingUpdate) return;
     _checkingUpdates = YES;
 
     mw_phase_t phase = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
@@ -838,14 +1609,14 @@ static void persist_apple_language(const char *locale_tag) {
             if (http.statusCode >= 300 && http.statusCode < 400) {
                 NSString *loc = [http valueForHTTPHeaderField:@"Location"];
                 NSString *latest = mwExtractVersionFromLocation(loc);
-                if (latest.length > 0) {
+                if (latest.length > 0 && mw_safe_version_str(latest.UTF8String)) {
                     [session finishTasksAndInvalidate];
                     NSString *notesURL = ([loc hasPrefix:@"https://"] || [loc hasPrefix:@"http://"])
                         ? loc
                         : [base stringByAppendingFormat:@"/tag/v%@", latest];
                     dispatch_async(dispatch_get_main_queue(), ^{
                         MWAppController *s = weakSelf;
-                        if (s) [s finishUpdateCheckWithLatest:latest notesURL:notesURL host:host];
+                        if (s) [s resolveUpdateAssetForLatest:latest notesURL:notesURL baseURL:base host:host];
                     });
                     return;
                 }
@@ -872,12 +1643,14 @@ static void persist_apple_language(const char *locale_tag) {
                 NSString *retryAt = mwISO8601RetryAt(http);
                 [s finishUpdateCheckDetail:@{ @"phase": @"limited", @"retryAt": retryAt ?: @"" }
                              fallbackTitle:mwFormatText(t->update_offline_fmt, host)
-                             fallbackNotes:nil];
+                             fallbackNotes:nil
+                        fallbackCanInstall:NO];
                 return;
             }
             [s finishUpdateCheckDetail:@{ @"phase": @"error", @"host": host }
                          fallbackTitle:mwFormatText(t->update_offline_fmt, host)
-                         fallbackNotes:nil];
+                         fallbackNotes:nil
+                    fallbackCanInstall:NO];
         });
     }];
     [task resume];
@@ -972,6 +1745,7 @@ static void persist_apple_language(const char *locale_tag) {
                                                forMainFrameOnly:NO];
     [wcfg.userContentController addUserScript:script];
     [wcfg.userContentController addScriptMessageHandler:self name:@"markitaiWeb"];
+    [wcfg.userContentController addScriptMessageHandler:self name:@"markitaiUpdate"];
     wcfg.preferences.javaScriptCanOpenWindowsAutomatically = YES;
 
     MWWebView *wv = [[MWWebView alloc] initWithFrame:self.window.contentView.bounds configuration:wcfg];
@@ -1124,6 +1898,28 @@ static void persist_apple_language(const char *locale_tag) {
     if (!message.frameInfo.isMainFrame) return;
     if (![message.body isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *dict = (NSDictionary *)message.body;
+
+    if ([message.name isEqualToString:@"markitaiUpdate"]) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        NSString *action = [dict[@"action"] isKindOfClass:[NSString class]] ? dict[@"action"] : @"";
+        if ([action isEqualToString:@"install"]) {
+            NSString *reqVer = [dict[@"version"] isKindOfClass:[NSString class]]
+                ? mwNormalizeVersion(dict[@"version"])
+                : @"";
+            if (reqVer.length > 0 && self.pendingUpdateVersion.length > 0 &&
+                ![reqVer isEqualToString:self.pendingUpdateVersion]) {
+                return;
+            }
+            [self startDesktopUpdateInstall];
+        }
+        return;
+    }
+
+    if (![message.name isEqualToString:@"markitaiWeb"]) return;
     NSString *method = dict[@"method"];
     NSArray *args = [dict[@"args"] isKindOfClass:[NSArray class]] ? dict[@"args"] : @[];
 
@@ -1698,6 +2494,8 @@ typedef enum {
     _automation = nil;
 #endif
     if (self.webView) {
+        [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"markitaiWeb"];
+        [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"markitaiUpdate"];
         [self.webView removeObserver:self forKeyPath:@"title"];
     }
     if (_sidecar) {

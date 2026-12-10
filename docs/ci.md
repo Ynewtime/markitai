@@ -25,8 +25,8 @@ Workflows under `.github/workflows/` validate source builds, cross-platform CLI 
 | `wheel` | Builds & smoke-tests 6 `cp310-abi3` wheels with full license set |
 | `smoke-intel` | Runs cross-compiled `x86_64-apple-darwin` archive + wheel checks on Intel Mac |
 | `sdist` | Builds sdist (including vendored `[patch.crates-io]` crates & notices) and verifies pip build from it |
-| `desktop` | Dry-run only: calls `desktop-web.yml` (`archive: artifact`) for 7-day Markitai desktop app artifacts |
-| `github-release` | Compares archive/wheel licenses, generates `SHA256SUMS`, attestations, `RELEASE-NOTES[.zh].md`, and publishes Release |
+| `desktop` | Builds and install-checks Markitai Desktop packages (`darwin-arm64` `.dmg`, `linux-amd64` `.deb`/`.tar.gz`, `windows-amd64` `-setup-*.exe`) around this run's `cli` archives via `desktop-web.yml` (`archive: artifact`, 14-day artifacts) on both dry runs and publish runs |
+| `github-release` | Compares archive/wheel licenses, stages CLI/wheel/sdist/desktop packages + `RELEASE-NOTES[.zh].md`, generates `SHA256SUMS` and attestations, and publishes Release |
 | `pypi` / `mcp-registry` / `website` | Publishes 6 wheels (no sdist) via PyPI OIDC + PEP 740, publishes `server.json` to MCP Registry, and triggers `deploy-website.yml` |
 
 On failed tag runs, use **Re-run failed jobs** within 14 days (never start a fresh workflow run after `github-release` publishes, as rebuilt archives differ from published `SHA256SUMS`).

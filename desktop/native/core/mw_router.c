@@ -219,3 +219,82 @@ const char *mw_format_label(const char *ext_no_dot) {
     if (eq_ci(ext_no_dot, "txt"))  return "Text";
     return NULL;
 }
+
+bool mw_safe_version_str(const char *ver) {
+    if (!ver || !ver[0]) return false;
+    if (ver[0] < '0' || ver[0] > '9') return false;
+    bool has_dot = false;
+    size_t len = 0;
+    for (const char *p = ver; *p; p++, len++) {
+        if (len >= 63) return false;
+        unsigned char c = (unsigned char)*p;
+        if (c == '.') {
+            has_dot = true;
+            if (p[1] == '.') return false;
+        } else if (!isalnum(c) && c != '-' && c != '_') {
+            return false;
+        }
+    }
+    return has_dot;
+}
+
+static bool is_hex_digit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+bool mw_sha256_hex_equal(const char *a, const char *b) {
+    if (!a || !b) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < 64; i++) {
+        if (!is_hex_digit(a[i]) || !is_hex_digit(b[i])) return false;
+        unsigned char ca = (unsigned char)tolower((unsigned char)a[i]);
+        unsigned char cb = (unsigned char)tolower((unsigned char)b[i]);
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    if (a[64] != '\0' || b[64] != '\0') return false;
+    return diff == 0;
+}
+
+bool mw_sha256sums_find(const char *sums, const char *asset_name, char out_hex[65]) {
+    if (out_hex) out_hex[0] = '\0';
+    if (!sums || !asset_name || !asset_name[0] || !out_hex) return false;
+    size_t want_len = strlen(asset_name);
+    for (size_t i = 0; i < want_len; i++) {
+        char c = asset_name[i];
+        if (c == '/' || c == '\\' || c == '\r' || c == '\n') return false;
+        if (c == '.' && i + 1 < want_len && asset_name[i + 1] == '.') return false;
+    }
+
+    const char *p = sums;
+    while (*p) {
+        const char *line_start = p;
+        while (*p && *p != '\n') p++;
+        size_t line_len = (size_t)(p - line_start);
+        if (*p == '\n') p++;
+        while (line_len > 0 && line_start[line_len - 1] == '\r') {
+            line_len--;
+        }
+        if (line_len < 66) continue;
+        bool hex_ok = true;
+        for (size_t i = 0; i < 64; i++) {
+            if (!is_hex_digit(line_start[i])) {
+                hex_ok = false;
+                break;
+            }
+        }
+        if (!hex_ok) continue;
+        if (line_start[64] != ' ' || (line_start[65] != ' ' && line_start[65] != '*')) {
+            continue;
+        }
+        const char *name = line_start + 66;
+        size_t name_len = line_len - 66;
+        if (name_len == want_len && memcmp(name, asset_name, want_len) == 0) {
+            for (size_t i = 0; i < 64; i++) {
+                out_hex[i] = (char)tolower((unsigned char)line_start[i]);
+            }
+            out_hex[64] = '\0';
+            return true;
+        }
+    }
+    return false;
+}

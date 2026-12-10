@@ -1,16 +1,15 @@
 name: Release
 
 # One run builds, tests and publishes a release (docs/ci.md#releases).
-# Pushing a v2.* tag publishes it: CLI archives, wheels, the sdist, SHA256SUMS
-# and build provenance in a GitHub Release, the wheels on PyPI (trusted
-# publishing from the `pypi` environment), then server.json on the MCP
-# Registry, and it redeploys markitai.dev for the new notes. Started by hand, it
-# builds and tests everything and publishes nothing unless dry_run is off and
-# the run is on a tag; such a dry run also builds Markitai Web's packages
-# around its archives and installs them (desktop), which no release carries
-# yet. Nothing here needs a stored secret. The release builds
-# (cli, wheel, sdist) use no caches; only the test job (check.yml) restores a
-# Cargo cache, saved by runs on main.
+# Pushing a v2.* tag publishes it: CLI archives, wheels, the sdist, Markitai
+# Desktop packages (macOS arm64, Linux x86-64, Windows x86-64), SHA256SUMS and
+# build provenance in a GitHub Release, the wheels on PyPI (trusted publishing
+# from the `pypi` environment), then server.json on the MCP Registry, and it
+# redeploys markitai.dev for the new notes. Started by hand, it builds and
+# tests everything (including desktop packages) and publishes nothing unless
+# dry_run is off and the run is on a tag. Nothing here needs a stored secret.
+# The release builds (cli, wheel, sdist) use no caches; only the test job
+# (check.yml) restores a Cargo cache, saved by runs on main.
 on:
   push:
     tags: ['v2.*']
@@ -315,16 +314,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # A dry run only: Markitai Web (docs/desktop-web.md) with its packages for
-  # macOS arm64, Linux x86-64 and Windows x86-64, each built around the archive
-  # the cli job made in this run, then installed, started, used to convert a
-  # file, closed and removed on that system's runner (desktop-web.yml, which
-  # keeps the packages as artifacts). No release carries the app yet: a run
-  # that publishes skips this, and no job below waits for it or takes its
-  # packages.
+  # Markitai Desktop (docs/desktop-web.md) packages for macOS arm64, Linux
+  # x86-64 and Windows x86-64, each built around the archive the cli job made
+  # in this run, then installed, started, used to convert a file, closed and
+  # removed on that system's runner (desktop-web.yml). Runs on both dry runs
+  # and publish runs; publish runs attach the desktop installer packages to the
+  # GitHub Release alongside CLI archives, wheels and the sdist.
   desktop:
     needs: [prepare, cli]
-    if: needs.prepare.outputs.publish != 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-web.yml
@@ -333,7 +330,7 @@ jobs:
       archive: artifact
 
   github-release:
-    needs: [prepare, test, cli, wheel, smoke-intel, sdist]
+    needs: [prepare, test, cli, wheel, smoke-intel, sdist, desktop]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -359,6 +356,16 @@ jobs:
         with:
           path: assets
           name: sdist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: desktop-assets
+          pattern: 'markitai-desktop-*'
+          merge-multiple: true
+      - name: Stage desktop release packages
+        run: |
+          find desktop-assets -type f ! -path '*.app/*' \
+            \( -name 'markitai-*.dmg' -o -name 'markitai-setup-*.exe' -o -name 'markitai_*.deb' -o -name 'markitai-*-linux-*.tar.gz' \) \
+            -exec cp -- {} assets/ \;
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: notes

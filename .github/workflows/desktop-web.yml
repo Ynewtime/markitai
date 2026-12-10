@@ -10,9 +10,10 @@ name: Desktop Web
 # (desktop_web_build.py archive-key), so a change to the app, a guide the
 # archive does not carry, a test of the scripts or a workflow does not build
 # it again.
-# release.yml's dry run calls this for the three systems with `archive:
-# artifact`: each archive is then the one that run's cli job built, nothing is
-# built or cached for it here, and the e2e round stays with the push runs.
+# release.yml calls this for the three systems with `archive: artifact` on both
+# dry runs and publish runs: each archive is then the one that run's cli job
+# built, nothing is built or cached for it here, and the e2e round stays with
+# the push runs.
 
 on:
   push:
@@ -362,4 +363,4 @@ jobs:
             desktop/web/build/${{ matrix.platform }}/PKGBUILD
             desktop/web/build/${{ matrix.platform }}/markitai-*x*.png
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14

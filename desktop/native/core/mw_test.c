@@ -516,6 +516,58 @@ TEST(port_and_single_instance) {
     rmdir(dir);
 }
 
+TEST(update_sums_and_version_validation) {
+    assert(mw_safe_version_str("2.4.1"));
+    assert(mw_safe_version_str("2.4.1-rc.1"));
+    assert(!mw_safe_version_str(""));
+    assert(!mw_safe_version_str("v2.4.1"));
+    assert(!mw_safe_version_str("2.4..1"));
+    assert(!mw_safe_version_str("2.4.1/evil"));
+    assert(!mw_safe_version_str("2.4.1 evil"));
+    assert(!mw_safe_version_str("240"));
+
+    const char *good_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char *good_A = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    const char *diff_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee";
+    assert(mw_sha256_hex_equal(good_a, good_a));
+    assert(mw_sha256_hex_equal(good_a, good_A));
+    assert(!mw_sha256_hex_equal(good_a, diff_a));
+    assert(!mw_sha256_hex_equal(good_a, "short"));
+    assert(!mw_sha256_hex_equal(good_a, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+
+    const char *sums =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  markitai-cli-v2.4.1-aarch64-apple-darwin.tar.gz\n"
+        "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF  markitai-2.4.1-arm64.dmg\r\n"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *markitai-2.4.1-amd64.dmg\n"
+        "not-a-valid-hash  markitai-2.4.1-bad.dmg\n"
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  markitai-2.4.1-arm64.dmg.sig\n";
+    char hex[65];
+    assert(mw_sha256sums_find(sums, "markitai-2.4.1-arm64.dmg", hex));
+    assert(strcmp(hex, good_a) == 0);
+    assert(mw_sha256sums_find(sums, "markitai-2.4.1-amd64.dmg", hex));
+    assert(strcmp(hex, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") == 0);
+    assert(!mw_sha256sums_find(sums, "markitai-2.4.1-bad.dmg", hex));
+    assert(hex[0] == '\0');
+    assert(!mw_sha256sums_find(sums, "markitai-2.4.1-missing.dmg", hex));
+    assert(!mw_sha256sums_find(sums, "../markitai-2.4.1-arm64.dmg", hex));
+
+    /* All update text fields must be populated for EN, ZH, and JA. */
+    mw_lang_t langs[3] = { MW_LANG_EN, MW_LANG_ZH, MW_LANG_JA };
+    for (int i = 0; i < 3; i++) {
+        const mw_texts_t *t = mw_texts_for(langs[i]);
+        assert(t->update_now && t->update_now[0]);
+        assert(t->update_download && t->update_download[0]);
+        assert(t->update_downloaded_fmt && t->update_downloaded_fmt[0]);
+        assert(t->update_downloaded_detail && t->update_downloaded_detail[0]);
+        assert(t->update_failed_title && t->update_failed_title[0]);
+        assert(t->update_err_download && t->update_err_download[0]);
+        assert(t->update_err_checksum && t->update_err_checksum[0]);
+        assert(t->update_err_mount && t->update_err_mount[0]);
+        assert(t->update_err_verify && t->update_err_verify[0]);
+        assert(t->update_err_install && t->update_err_install[0]);
+    }
+}
+
 int main(void) {
     RUN(lifecycle_happy_and_retry);
     RUN(lifecycle_not_ready_and_dying_retry);
@@ -527,6 +579,7 @@ int main(void) {
     RUN(env_and_log_tail);
     RUN(http_loopback_content_length_and_chunked);
     RUN(port_and_single_instance);
+    RUN(update_sums_and_version_validation);
     printf("mw_test: %d/%d passed\n", tests_run, tests_run);
     return 0;
 }

@@ -493,7 +493,11 @@ def attribution_differences(label, found, expected):
 
 
 def check_release_licenses(directory, version=None):
-    """Every CLI archive and wheel in `directory` carries the same license set, the checkout's."""
+    """Every CLI archive and wheel in `directory` carries the same license set, the checkout's.
+
+    Desktop installer files (`.dmg`, `markitai-setup-*.exe`, `.deb`,
+    `markitai-<ver>-linux-*.tar.gz`) in `directory` are ignored here.
+    """
     version = version or workspace_version((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     expected = release_attribution(ROOT)
     problems, checked = [], []
@@ -767,14 +771,31 @@ NOTES_ASSET = "RELEASE-NOTES.md"
 NOTES_ZH_ASSET = "RELEASE-NOTES.zh.md"
 
 
+def deb_version(version):
+    """Debian package version for `version`: a pre-release sorts before its release with `~`."""
+    release, dash, pre = version.removeprefix("v").partition("-")
+    return (release + ("~" + pre.replace("-", ".") if dash else "")).replace("+", "~")
+
+
+def desktop_assets(version):
+    """Desktop installer packages shipped alongside CLI archives and wheels in a GitHub Release."""
+    return {
+        f"markitai-{version}-arm64.dmg",
+        f"markitai-setup-{version}-amd64.exe",
+        f"markitai_{deb_version(version)}_amd64.deb",
+        f"markitai-{version}-linux-amd64.tar.gz",
+    }
+
+
 def expected_assets(version, include_xz=False):
-    """Every file a release carries besides SHA256SUMS: archives, wheels, the sdist, the notes."""
+    """Every file a release carries besides SHA256SUMS: archives, wheels, the sdist, desktop packages, the notes."""
     python = python_version(version)
     names = {archive_name(version, target) for target in TARGETS}
     if include_xz:
         names |= {archive_name(version, target, "xz") for target in TARGETS if target not in WINDOWS_TARGETS}
     names |= {f"markitai-{python}-cp310-abi3-{tag}.whl" for tag in TARGETS.values()}
     names.add(f"markitai-{python}.tar.gz")
+    names |= desktop_assets(version)
     names |= {NOTES_ASSET, NOTES_ZH_ASSET}
     return names
 
