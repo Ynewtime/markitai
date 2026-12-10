@@ -167,18 +167,27 @@ fn write_text(path: &Path, text: &str) {
     std::fs::rename(staging, path).unwrap();
 }
 
+/// Append one JSONL record in a single write syscall so a forced process-tree
+/// termination (such as Windows `TerminateJobObject` on a short timeout)
+/// cannot interrupt `serde_json::Value`'s multi-write `Display` formatting and
+/// leave a truncated line.
 fn append(path: &Path, value: &Value) {
+    let mut bytes = serde_json::to_vec(value).unwrap();
+    bytes.push(b'\n');
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .unwrap();
-    writeln!(file, "{value}").unwrap();
+    file.write_all(&bytes).unwrap();
+    let _ = file.flush();
 }
 
 fn emit(value: &Value) {
+    let mut bytes = serde_json::to_vec(value).unwrap();
+    bytes.push(b'\n');
     let mut out = std::io::stdout().lock();
-    writeln!(out, "{value}").unwrap();
+    out.write_all(&bytes).unwrap();
     out.flush().unwrap();
 }
 

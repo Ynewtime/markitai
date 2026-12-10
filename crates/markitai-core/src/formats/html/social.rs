@@ -6,9 +6,11 @@
 //! `data-testid` (`tweet`, `User-Name`, `tweetText`, `tweetPhoto`); the next
 //! carries `data-tweet-id` on the post and no test ids; the server-rendered
 //! page of late 2026 has neither: a post is an `article` holding engagement
-//! buttons (`data-engagement-action`), its text is a `div[dir=auto]`, its date
-//! the text of its `/status/<id>` link, and a quoted post is a nested `article`
-//! in a clickable `div[role=link][data-href]`.
+//! buttons (`data-engagement-action`), its text is a `div[dir=auto]`, its
+//! photos are `pbs.twimg.com/media/` `<img>` elements inside `<div inert="">`
+//! with a sibling overlay link, its date is the text of its `/status/<id>`
+//! link, and a quoted post is a nested `article` in a clickable
+//! `div[role=link][data-href]`.
 //! Long-form Articles have a separate `x-article-body` beside their heading;
 //! a status page can embed the complete Article instead of ordinary post text.
 
@@ -360,18 +362,66 @@ pub(crate) fn video_data_scripts(html: &str) -> String {
     scripts
 }
 
+/// Whether `url` is a post photo hosted on X's media CDN
+/// (`https://pbs.twimg.com/media/...`), as distinct from avatars
+/// (`/profile_images/`), banners (`/profile_banners/`), link card thumbnails
+/// (`/card_img/`), video thumbnails (`/*_video_thumb/`), and emojis
+/// (`abs*.twimg.com/emoji/`).
+fn is_x_media_image(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|parsed| {
+        parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port().is_none()
+            && parsed.host_str() == Some("pbs.twimg.com")
+            && parsed.path().starts_with("/media/")
+    })
+}
+
+/// Whether `element` sits inside a photo wrapper of the older X page
+/// generations (`[data-testid="tweetPhoto"]` or `a[aria-label="Image"]`).
+fn in_photo_wrapper(element: ElementRef<'_>, post: ElementRef<'_>) -> bool {
+    element
+        .ancestors()
+        .take_while(|node| node.id() != post.id())
+        .filter_map(ElementRef::wrap)
+        .any(|parent| {
+            parent.value().attribute("data-testid") == Some("tweetPhoto")
+                || (parent.value().name() == "a"
+                    && parent.value().attribute("aria-label") == Some("Image"))
+        })
+}
+
+/// Whether `element` sits inside a `<template>` or `<noscript>` element within
+/// `post`. The HTML `inert` attribute is intentionally NOT excluded because
+/// late-2026 X SSR places active photo `<img>` elements inside `<div inert="">`.
+fn in_non_rendered_tag(element: ElementRef<'_>, post: ElementRef<'_>) -> bool {
+    element
+        .ancestors()
+        .take_while(|node| node.id() != post.id())
+        .filter_map(ElementRef::wrap)
+        .any(|parent| matches!(parent.value().name(), "template" | "noscript"))
+}
+
 /// Images and videos of a post in page order, each once, as Markdown: a photo
 /// at its original size, a video as its poster linked to its file
 /// (`[![Video](poster)](file.mp4)`, as a page's `<video>` is written) when
 /// the page names one, either as the element's address or in the post's data
 /// (`files`), and as its poster alone when it only has the browser-local
 /// `blob:` handle.
+///
+/// Older page generations wrap photos in `[data-testid="tweetPhoto"]` or
+/// `a[aria-label="Image"]`; late-2026 SSR places the `<img>` inside
+/// `<div inert="">` with a sibling overlay `<a href=".../photo/N">`, so any
+/// `https://pbs.twimg.com/media/...` `<img>` in the post (outside `exclude`
+/// and not matching a video's poster) is also recognized.
 fn media(
     post: ElementRef<'_>,
     exclude: Option<ElementRef<'_>>,
     files: &HashMap<String, String>,
 ) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
+    let mut seen_photos: HashSet<String> = HashSet::new();
     let mut add = |line: String| {
         if !lines.contains(&line) {
             lines.push(line);
@@ -385,12 +435,11 @@ fn media(
     // A player draws its poster as a picture too, which is not a photo.
     let posters: HashSet<String> = post
         .select(&selector("video[poster]"))
+        .filter(|video| !inside(*video, exclude) && !in_non_rendered_tag(*video, post))
         .filter_map(|video| poster_key(video.value().attribute("poster")?))
         .collect();
-    for element in post.select(&selector(
-        r#"video, [data-testid="tweetPhoto"] img, a[aria-label="Image"] img"#,
-    )) {
-        if inside(element, exclude) {
+    for element in post.select(&selector("video, img")) {
+        if inside(element, exclude) || in_non_rendered_tag(element, post) {
             continue;
         }
         if element.value().name() == "video" {
@@ -426,9 +475,24 @@ fn media(
                 (None, Some(file)) => add(format!("[{label}]({})", link_destination(&file))),
                 (None, None) => {}
             }
-        } else if let Some(photo) = https(element.value().attribute("src"))
-            && !poster_key(&photo).is_some_and(|key| posters.contains(&key))
-        {
+        } else {
+            let Some(photo) = https(element.value().attribute("src"))
+                .or_else(|| https(super::srcset::image(element.value())))
+            else {
+                continue;
+            };
+            if !(in_photo_wrapper(element, post) || is_x_media_image(&photo)) {
+                continue;
+            }
+            let key = poster_key(&photo);
+            if key.as_deref().is_some_and(|key| posters.contains(key)) {
+                continue;
+            }
+            if let Some(key) = key
+                && !seen_photos.insert(key)
+            {
+                continue;
+            }
             add(image_markdown(&original_image(&photo)));
         }
     }
@@ -2004,5 +2068,189 @@ vault/
         );
         let scripts = super::video_data_scripts(&html);
         assert!(scripts.contains("video/mp4") && scripts.contains("media_url_https"));
+    }
+
+    #[test]
+    fn late_2026_ssr_photos_with_sibling_overlay_links_and_quote_photos_are_extracted() {
+        let ssr_photo = |handle: &str, id: &str, idx: usize, media_id: &str, query: &str| {
+            format!(
+                r#"<div class="relative h-full w-full"><div inert="" class="h-full w-full"><div data-slot="xds-context-menu-trigger" class="h-full w-full"><img alt="Image" src="https://pbs.twimg.com/media/{media_id}?{query}" srcset="https://pbs.twimg.com/media/{media_id}?format=jpg&amp;name=small 680w, https://pbs.twimg.com/media/{media_id}?format=jpg&amp;name=large 2048w"></div></div><a class="absolute inset-0 z-10" href="/{handle}/status/{id}/photo/{idx}"><span class="sr-only">View media</span></a></div>"#
+            )
+        };
+        let main_media = format!(
+            concat!(
+                r#"<div>{}{}{}{}"#,
+                // Duplicate of photo 1 in another format/size must be deduplicated.
+                r#"<div><img alt="Image" src="https://pbs.twimg.com/media/MARS1?format=webp&amp;name=medium"></div>"#,
+                // Lazy srcset-only photo with data: placeholder src is still extracted.
+                r#"<div inert=""><img alt="Custom alt" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" srcset="https://pbs.twimg.com/media/MARS4?format=png&amp;name=small 680w, https://pbs.twimg.com/media/MARS4?format=png&amp;name=large 2048w"></div>"#,
+                // Link preview card thumbnail, emoji, and non-rendered tags must be ignored.
+                r#"<div><img alt="👇" src="https://abs-0.twimg.com/emoji/v2/svg/1f447.svg"></div>"#,
+                r#"<div><img alt="Card" src="https://pbs.twimg.com/card_img/99/thumb?format=jpg&amp;name=large"></div>"#,
+                r#"<noscript><img src="https://pbs.twimg.com/media/NOSCRIPT?format=jpg&amp;name=large"></noscript>"#,
+                r#"<template><img src="https://pbs.twimg.com/media/TEMPLATE?format=jpg&amp;name=large"></template>"#,
+                r#"</div>"#
+            ),
+            ssr_photo(
+                "johnny",
+                "2130806349584118004",
+                1,
+                "MARS1",
+                "format=jpg&amp;name=large"
+            ),
+            ssr_photo(
+                "johnny",
+                "2130806349584118004",
+                2,
+                "MARS2",
+                "format=jpg&amp;name=large"
+            ),
+            ssr_photo(
+                "johnny",
+                "2130806349584118004",
+                3,
+                "MARS3",
+                "format=webp&amp;name=medium"
+            ),
+            "",
+        );
+        let quote_media = format!(
+            r#"<div>{}{}</div>"#,
+            ssr_photo(
+                "midjourney",
+                "2130759354194518145",
+                1,
+                "MJ1",
+                "format=jpg&amp;name=large"
+            ),
+            ssr_photo(
+                "midjourney",
+                "2130759354194518145",
+                2,
+                "MJ2",
+                "format=jpg&amp;name=large"
+            ),
+        );
+        let quote = format!(
+            r#"<div data-slot="embedded-tweet-frame" role="link" data-href="/midjourney/status/2130759354194518145"><a aria-hidden="true" href="/midjourney/status/2130759354194518145"></a><article>
+                <div><a href="/midjourney"><img alt="@midjourney" src="https://pbs.twimg.com/profile_images/1/mj_normal.jpg"></a>
+                <a href="/midjourney"><div dir="auto">Midjourney</div></a><a href="/midjourney"><span>@midjourney</span></a>
+                <a href="/midjourney/status/2130759354194518145">Dec 9, 2026</a></div>
+                <div dir="auto" lang="en">Releasing V9 today.</div>
+                {quote_media}
+            </article></div>"#
+        );
+        let main = article(
+            "johnny",
+            "Johnny Wang",
+            "2130806349584118004",
+            "11:26 PM · Dec 9, 2026",
+            "10 Mars cities 👇",
+            &format!("{main_media}{quote}"),
+        );
+        let reply_photo = ssr_photo(
+            "farzam",
+            "2130849104121176324",
+            1,
+            "REPLY1",
+            "format=jpg&amp;name=large",
+        );
+        let reply = format!(
+            r#"<li><div role="link" data-href="/farzam/status/2130849104121176324">{}</div></li>"#,
+            article(
+                "farzam",
+                "Farzam",
+                "2130849104121176324",
+                "Dec 10, 2026",
+                "Amazing!",
+                &reply_photo,
+            )
+        );
+        let doc = extract_html(
+            &page(&main, &reply),
+            Some("https://x.com/johnny/status/2130806349584118004"),
+        )
+        .unwrap();
+
+        let (body, comments) = doc
+            .markdown
+            .split_once("\n\n---\n\n## Comments\n\n")
+            .expect("comments section");
+        let (main_part, quote_part) = body
+            .split_once("\n\n> **Midjourney @midjourney**")
+            .expect("quote section");
+
+        // All 4 main tweet photos appear in exact DOM order and upgraded resolution.
+        let main_urls = [
+            "![](https://pbs.twimg.com/media/MARS1?format=jpg&name=orig)",
+            "![](https://pbs.twimg.com/media/MARS2?format=jpg&name=orig)",
+            "![](https://pbs.twimg.com/media/MARS3?format=webp&name=large)",
+            "![](https://pbs.twimg.com/media/MARS4?format=png&name=orig)",
+        ];
+        let mut last_pos = 0;
+        for expected in main_urls {
+            let pos = main_part
+                .find(expected)
+                .unwrap_or_else(|| panic!("missing {expected} in main_part:\n{main_part}"));
+            assert!(pos >= last_pos, "wrong order for {expected} in {main_part}");
+            assert_eq!(main_part.matches(expected).count(), 1, "{expected}");
+            last_pos = pos;
+        }
+        // Main part must not leak quoted/reply photos, avatars, emojis, cards, or non-rendered tags.
+        for forbidden in [
+            "MJ1",
+            "MJ2",
+            "REPLY1",
+            "profile_images",
+            "card_img",
+            "NOSCRIPT",
+            "TEMPLATE",
+            "format=webp&name=medium",
+            "abs-0.twimg.com",
+        ] {
+            assert!(
+                !main_part.contains(forbidden),
+                "unexpected {forbidden} in main_part:\n{main_part}"
+            );
+        }
+
+        // Quote block has both quoted photos in order and no avatars.
+        let mj1 = quote_part
+            .find("> ![](https://pbs.twimg.com/media/MJ1?format=jpg&name=orig)")
+            .unwrap_or_else(|| panic!("missing MJ1 in quote_part:\n{quote_part}"));
+        let mj2 = quote_part
+            .find("> ![](https://pbs.twimg.com/media/MJ2?format=jpg&name=orig)")
+            .unwrap_or_else(|| panic!("missing MJ2 in quote_part:\n{quote_part}"));
+        assert!(mj1 < mj2, "quote photos out of order:\n{quote_part}");
+        assert!(!quote_part.contains("profile_images"), "{quote_part}");
+
+        // Reply photo stays in the Comments section.
+        assert!(
+            comments.contains("> ![](https://pbs.twimg.com/media/REPLY1?format=jpg&name=orig)"),
+            "{comments}"
+        );
+        assert!(!comments.contains("profile_images"), "{comments}");
+    }
+
+    #[test]
+    fn late_2026_video_poster_img_is_not_duplicated_and_preserves_media_order() {
+        let stream = r#"<script>self.__next_f.push([1,"{\"media_url_https\":\"https://pbs.twimg.com/media/VidPoster1.jpg\",\"type\":\"video\",\"video_info\":{\"variants\":[{\"bitrate\":2176000,\"content_type\":\"video/mp4\",\"url\":\"https://video.twimg.com/amplify_video/5/vid/1280x720/clip.mp4\"}]}}"])</script>"#;
+        let media = concat!(
+            r#"<div inert=""><img alt="Image" src="https://pbs.twimg.com/media/FirstPhoto?format=jpg&amp;name=large"></div>"#,
+            r#"<div><video poster="https://pbs.twimg.com/media/VidPoster1?format=jpg&amp;name=medium"></video>"#,
+            r#"<img alt="" src="https://pbs.twimg.com/media/VidPoster1?format=jpg&amp;name=large"></div>"#,
+            r#"<div inert=""><img alt="Image" src="https://pbs.twimg.com/media/LastPhoto?format=png&amp;name=small"></div>"#,
+        );
+        let main = article("ada", "Ada", ID, "Dec 9, 2026", "Mixed media", media);
+        let doc = extract_html(&format!("{}{stream}", page(&main, "")), Some(STATUS)).unwrap();
+        assert_eq!(
+            doc.markdown,
+            concat!(
+                "Mixed media\n\n",
+                "![](https://pbs.twimg.com/media/FirstPhoto?format=jpg&name=orig)\n\n",
+                "[![Video](https://pbs.twimg.com/media/VidPoster1?format=jpg&name=medium)](https://video.twimg.com/amplify_video/5/vid/1280x720/clip.mp4)\n\n",
+                "![](https://pbs.twimg.com/media/LastPhoto?format=png&name=orig)",
+            )
+        );
     }
 }

@@ -42,7 +42,15 @@ impl Fixture {
         std::fs::read_to_string(&self.record)
             .unwrap_or_default()
             .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str(line).unwrap_or_else(|err| {
+                    panic!(
+                        "invalid JSONL row in {}: {err}: {line:?}",
+                        self.record.display()
+                    )
+                })
+            })
             .collect()
     }
     fn clean(&self) {
@@ -226,7 +234,7 @@ fn assert_deadline_or_stderr_limit(mode: &str) {
             Duration::from_secs(30),
         ]
     };
-    let mut paid_seen = false;
+    let mut reached_phase = false;
     for &timeout in deadlines {
         let f = Fixture::new(mode);
         let start = Instant::now();
@@ -248,14 +256,26 @@ fn assert_deadline_or_stderr_limit(mode: &str) {
             "{mode}"
         );
         assert!(start.elapsed() < timeout + Duration::from_secs(4), "{mode}");
-        paid_seen = failure.usage.calls.len() == 1;
+        let rows = f.rows();
+        let print_started = rows.iter().any(|row| {
+            row["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == "--print"))
+        });
         f.clean();
-        if mode != "hang-paid" || paid_seen {
-            paid_seen = true;
+        reached_phase = match mode {
+            "hang-paid" => failure.usage.calls.len() == 1,
+            "hang-init" => print_started,
+            _ => true,
+        };
+        if reached_phase {
             break;
         }
     }
-    assert!(paid_seen, "{mode}: no paid call before the deadline");
+    assert!(
+        reached_phase,
+        "{mode}: runtime did not reach target phase before any deadline"
+    );
 }
 
 #[test]
