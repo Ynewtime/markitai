@@ -1039,3 +1039,414 @@ fn a_photo_the_page_binds_but_never_draws_does_not_make_it_a_scan() {
         pages.document.warnings
     );
 }
+
+#[test]
+fn vertical_margin_stamps_are_excluded_from_headings_and_body() {
+    let mut pdf = lopdf::Document::with_version("1.7");
+    let tree = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+    });
+    let bold = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold"
+    });
+    let page1 = [
+        "BT /F2 17 Tf 1 0 0 1 120 720 Tm (Measuring Machine Intelligence Progress) Tj ET",
+        "BT /F2 12 Tf 1 0 0 1 85 650 Tm (Introduction) Tj ET",
+        "BT /F1 10 Tf 1 0 0 1 85 630 Tm (Advances in artificial intelligence will transform modern science and industry across the globe.) Tj ET",
+        "BT /F1 10 Tf 1 0 0 1 85 616 Tm (We conducted a comprehensive empirical survey of researchers working across major laboratories.) Tj ET",
+        "BT /F2 12 Tf 1 0 0 1 85 570 Tm (Survey Method) Tj ET",
+        "BT /F1 10 Tf 1 0 0 1 85 550 Tm (Our sample includes authors who published peer reviewed papers at leading conferences.) Tj ET",
+        // 90-degree vertical stamp in left margin (x=12..32, upright body starts at 85)
+        "q 0.5 g BT /F1 20 Tf 0 1 -1 0 32 240 Tm (Preprint:2026.00001v1  [cs.AI]  10 Dec 2026) Tj ET Q",
+        // 270-degree vertical stamp in right margin
+        "q 0.5 g BT /F1 16 Tf 0 -1 1 0 568 520 Tm (CONFIDENTIAL REVIEW COPY) Tj ET Q",
+        // Bottom folio stripped by the page reader
+        "BT /F1 10 Tf 1 0 0 1 295 28 Tm (1) Tj ET",
+    ]
+    .join("\n");
+    let page_body = |num: u32, heading: &str, body_line: &str| {
+        [
+            format!("BT /F2 12 Tf 1 0 0 1 85 700 Tm ({heading}) Tj ET"),
+            format!("BT /F1 10 Tf 1 0 0 1 85 680 Tm ({body_line}) Tj ET"),
+            format!("BT /F1 10 Tf 1 0 0 1 295 28 Tm ({num}) Tj ET"),
+        ]
+        .join("\n")
+    };
+    let streams = [
+        page1,
+        page_body(
+            2,
+            "Results",
+            "Researchers reported wide disagreement on timelines across geographic regions and fields.",
+        ),
+        page_body(
+            3,
+            "Discussion",
+            "Careful methodology helps separate calibration artifacts from genuine expert disagreement.",
+        ),
+    ];
+    let mut kids = Vec::new();
+    for s in streams {
+        let content = pdf.add_object(Stream::new(Dictionary::new(), s.into_bytes()));
+        let page = pdf.add_object(dictionary! {
+            "Type" => "Page", "Parent" => tree, "Contents" => content,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font, "F2" => bold } }
+        });
+        kids.push(page.into());
+    }
+    pdf.objects.insert(
+        tree,
+        dictionary! {
+            "Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()]
+        }
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+
+    let document = extract_pages(&bytes).unwrap().finish().unwrap();
+    let md = &document.markdown;
+    assert!(!md.contains("Preprint:2026.00001v1"), "{md}");
+    assert!(!md.contains("CONFIDENTIAL REVIEW COPY"), "{md}");
+    assert!(
+        md.lines()
+            .any(|l| l.starts_with("# ") && l.contains("Measuring Machine Intelligence Progress")),
+        "{md}"
+    );
+    assert!(md.contains("Survey Method"), "{md}");
+    assert!(md.contains("Our sample includes authors"), "{md}");
+    assert!(
+        !md.lines().any(|l| matches!(l.trim(), "1" | "2" | "3")),
+        "{md}"
+    );
+}
+
+fn synthetic_vector_chart_form(
+    pdf: &mut lopdf::Document,
+    font: ObjectId,
+    bold: ObjectId,
+    include_clipped_title: bool,
+) -> ObjectId {
+    let icc_profile = pdf.add_object(Stream::new(
+        dictionary! { "N" => 3, "Alternate" => "DeviceRGB" },
+        vec![0u8; 16],
+    ));
+    let gs_alpha = pdf.add_object(dictionary! { "Type" => "ExtGState", "ca" => 0.4, "CA" => 0.5 });
+    let mut s = String::new();
+    s.push_str("q /sRGB cs 1 1 1 scn 0 0 400 280 re f Q\n");
+    s.push_str("q 60 60 320 200 re W n\n");
+    s.push_str("/sRGB CS 0.85 0.85 0.85 SCN 1 w\n");
+    for y in [60, 110, 160, 210, 260] {
+        s.push_str(&format!("60 {y} m 380 {y} l S\n"));
+    }
+    s.push_str("60 60 m 60 260 l S\n");
+    // Translucent confidence band polygon + stroked curve across full plot width.
+    s.push_str("q /GS1 gs /sRGB cs 1 0.4 0.4 scn 60 65 m 140 120 l 260 190 l 380 230 l 380 200 l 260 160 l 140 95 l 60 60 l h f Q\n");
+    s.push_str("/sRGB CS 0.9 0.1 0.1 SCN 2 w 60 62 m 140 108 l 220 155 l 300 195 l 380 218 l S\n");
+    s.push_str("Q\n");
+    s.push_str("/sRGB cs 0 0 0 scn\n");
+    for (y, tick) in [
+        (58, "0.00"),
+        (108, "0.25"),
+        (158, "0.50"),
+        (208, "0.75"),
+        (258, "1.00"),
+    ] {
+        s.push_str(&format!("BT /F1 9 Tf 1 0 0 1 32 {y} Tm ({tick}) Tj ET\n"));
+    }
+    for (x, tick) in [
+        (58, "0"),
+        (135, "25"),
+        (215, "50"),
+        (295, "75"),
+        (370, "100"),
+    ] {
+        s.push_str(&format!("BT /F1 9 Tf 1 0 0 1 {x} 44 Tm ({tick}) Tj ET\n"));
+    }
+    // Rotated Y-axis label inside the chart Form.
+    s.push_str("BT /F2 11 Tf 0 1 -1 0 18 110 Tm (Probability of Event) Tj ET\n");
+    s.push_str("BT /F2 11 Tf 1 0 0 1 175 24 Tm (Years from Baseline) Tj ET\n");
+    s.push_str("BT /F1 9 Tf 1 0 0 1 140 8 Tm (Aggregate Forecast Curve) Tj ET\n");
+    if include_clipped_title {
+        // Painted above BBox y1=280 so PDF viewers clip it away.
+        s.push_str("BT /F2 12 Tf 1 0 0 1 120 295 Tm (Clipped Unwanted Plot Title) Tj ET\n");
+    }
+    pdf.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "FormType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 400.into(), 280.into()],
+            "Resources" => dictionary! {
+                "ColorSpace" => dictionary! {
+                    "sRGB" => vec!["ICCBased".into(), icc_profile.into()]
+                },
+                "ExtGState" => dictionary! { "GS1" => gs_alpha },
+                "Font" => dictionary! { "F1" => font, "F2" => bold }
+            }
+        },
+        s.into_bytes(),
+    ))
+}
+
+#[test]
+fn form_xobject_vector_chart_with_icc_colors_and_clipped_title_becomes_asset() {
+    let mut pdf = lopdf::Document::with_version("1.7");
+    let tree = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+    });
+    let bold = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold"
+    });
+    let form = synthetic_vector_chart_form(&mut pdf, font, bold, true);
+    let page1 = [
+        "BT /F1 10 Tf 1 0 0 1 85 730 Tm (Each respondent estimated the probability of the milestone arriving in future years.) Tj ET",
+        "BT /F1 10 Tf 1 0 0 1 85 716 Tm (Figure 1 below displays the aggregate forecast together with its confidence interval.) Tj ET",
+        "q 1 0 0 1 95 390 cm /Fm1 Do Q",
+        "BT /F2 9 Tf 1 0 0 1 85 360 Tm (Figure 1: Aggregate subjective probability curve across future years.) Tj ET",
+        "BT /F1 10 Tf 1 0 0 1 85 320 Tm (Subsequent analysis compares these predictions across demographic groups.) Tj ET",
+        "BT /F1 10 Tf 1 0 0 1 295 28 Tm (1) Tj ET",
+    ]
+    .join("\n");
+    let filler = |n: u32| {
+        [
+            format!("BT /F1 10 Tf 1 0 0 1 85 720 Tm (Additional appendix notes for section {n} remain ordinary body paragraphs.) Tj ET"),
+            format!("BT /F1 10 Tf 1 0 0 1 295 28 Tm ({n}) Tj ET"),
+        ]
+        .join("\n")
+    };
+    let mut kids = Vec::new();
+    for (idx, s) in [page1, filler(2), filler(3)].into_iter().enumerate() {
+        let content = pdf.add_object(Stream::new(Dictionary::new(), s.into_bytes()));
+        let mut res = dictionary! { "Font" => dictionary! { "F1" => font, "F2" => bold } };
+        if idx == 0 {
+            res.set("XObject", dictionary! { "Fm1" => form });
+        }
+        let page = pdf.add_object(dictionary! {
+            "Type" => "Page", "Parent" => tree, "Contents" => content, "Resources" => res
+        });
+        kids.push(page.into());
+    }
+    pdf.objects.insert(
+        tree,
+        dictionary! {
+            "Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()]
+        }
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+
+    let document = extract_pages(&bytes).unwrap().finish().unwrap();
+    assert!(
+        !document
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported color space")),
+        "{:?}",
+        document.warnings
+    );
+    let chart = document
+        .assets
+        .iter()
+        .find(|a| a.name.starts_with("pdf-chart-1-"))
+        .expect("Form XObject vector chart should be rendered as an asset");
+    let reference = format!("![Chart on page 1](.markitai/assets/{})", chart.name);
+    let md = &document.markdown;
+    assert!(md.contains(&reference), "{md}");
+    assert!(
+        md.find("displays the aggregate forecast").unwrap() < md.find(&reference).unwrap()
+            && md.find(&reference).unwrap() < md.find("Figure 1: Aggregate").unwrap(),
+        "{md}"
+    );
+    for forbidden in [
+        "Probability of Event",
+        "Years from Baseline",
+        "Aggregate Forecast Curve",
+        "Clipped Unwanted Plot Title",
+        "0.75",
+        "\n1\n",
+    ] {
+        assert!(!md.contains(forbidden), "{forbidden} leaked:\n{md}");
+    }
+}
+
+#[test]
+fn form_xobject_with_smask_image_composites_cleanly_while_text_form_stays_text() {
+    let mut pdf = lopdf::Document::with_version("1.7");
+    let tree = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+    });
+    let smask = pdf.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 2, "Height" => 2,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8
+        },
+        vec![255, 255, 128, 255],
+    ));
+    let masked_img = pdf.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 2, "Height" => 2,
+            "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "SMask" => smask
+        },
+        vec![200, 40, 40, 40, 200, 40, 40, 40, 200, 120, 120, 40],
+    ));
+    let masked_form = pdf.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form", "FormType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 320.into(), 200.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Img1" => masked_img } }
+        },
+        b"q 300 0 0 180 10 10 cm /Img1 Do Q\n".to_vec(),
+    ));
+    let text_form = pdf.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form", "FormType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 400.into(), 200.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } }
+        },
+        b"BT /F1 10 Tf 1 0 0 1 10 150 Tm (Embedded text form content must remain searchable text.) Tj ET\n".to_vec(),
+    ));
+
+    let p1 = [
+        "BT /F1 10 Tf 1 0 0 1 85 730 Tm (The timeline figure below summarizes median milestone estimates.) Tj ET",
+        "q 1 0 0 1 100 480 cm /FmMask Do Q",
+        "BT /F1 9 Tf 1 0 0 1 85 450 Tm (Figure 2: Timeline of median estimates for selected milestones.) Tj ET",
+    ]
+    .join("\n");
+    let p2 = [
+        "BT /F1 10 Tf 1 0 0 1 85 730 Tm (Appendix survey questions are embedded below.) Tj ET",
+        "q 1 0 0 1 85 450 cm /FmText Do Q",
+    ]
+    .join("\n");
+    let c1 = pdf.add_object(Stream::new(Dictionary::new(), p1.into_bytes()));
+    let c2 = pdf.add_object(Stream::new(Dictionary::new(), p2.into_bytes()));
+    let page1 = pdf.add_object(dictionary! {
+        "Type" => "Page", "Parent" => tree, "Contents" => c1,
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => font },
+            "XObject" => dictionary! { "FmMask" => masked_form }
+        }
+    });
+    let page2 = pdf.add_object(dictionary! {
+        "Type" => "Page", "Parent" => tree, "Contents" => c2,
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => font },
+            "XObject" => dictionary! { "FmText" => text_form }
+        }
+    });
+    pdf.objects.insert(
+        tree,
+        dictionary! {
+            "Type" => "Pages", "Count" => 2, "Kids" => vec![page1.into(), page2.into()],
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()]
+        }
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+
+    let document = extract_pages(&bytes).unwrap().finish().unwrap();
+    assert!(
+        !document
+            .warnings
+            .iter()
+            .any(|w| w.contains("was not extracted")),
+        "masked image covered by composited figure should not warn: {:?}",
+        document.warnings
+    );
+    assert!(
+        document
+            .assets
+            .iter()
+            .any(|a| a.name.starts_with("pdf-chart-1-")),
+        "page 1 SMask Form should become a composited figure asset"
+    );
+    assert!(
+        !document
+            .assets
+            .iter()
+            .any(|a| a.name.starts_with("pdf-chart-2-")),
+        "page 2 text-only Form must not be rasterized"
+    );
+    assert!(
+        document
+            .markdown
+            .contains("Embedded text form content must remain searchable text."),
+        "{}",
+        document.markdown
+    );
+    let img_pos = document.markdown.find("![Chart on page 1](").unwrap();
+    assert!(
+        document.markdown.find("timeline figure below").unwrap() < img_pos
+            && img_pos < document.markdown.find("Figure 2: Timeline").unwrap(),
+        "{}",
+        document.markdown
+    );
+}
+
+#[test]
+fn side_by_side_form_charts_merge_into_one_horizontal_band() {
+    let mut pdf = lopdf::Document::with_version("1.7");
+    let tree = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+    });
+    let bold = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold"
+    });
+    let left_form = synthetic_vector_chart_form(&mut pdf, font, bold, false);
+    let right_form = synthetic_vector_chart_form(&mut pdf, font, bold, false);
+    let stream = [
+        "BT /F2 12 Tf 1 0 0 1 85 730 Tm (Supplementary Figures) Tj ET",
+        "BT /F1 9 Tf 1 0 0 1 85 695 Tm ((a) First Subgroup) Tj ET",
+        "BT /F1 9 Tf 1 0 0 1 310 695 Tm ((b) Second Subgroup) Tj ET",
+        "q 0.5 0 0 0.5 85 520 cm /FmL Do Q",
+        "q 0.5 0 0 0.5 305 520 cm /FmR Do Q",
+        "BT /F1 9 Tf 1 0 0 1 85 490 Tm (Figure S1: Side by side comparison across subgroups.) Tj ET",
+    ]
+    .join("\n");
+    let content = pdf.add_object(Stream::new(Dictionary::new(), stream.into_bytes()));
+    let page = pdf.add_object(dictionary! {
+        "Type" => "Page", "Parent" => tree, "Contents" => content,
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => font, "F2" => bold },
+            "XObject" => dictionary! { "FmL" => left_form, "FmR" => right_form }
+        }
+    });
+    pdf.objects.insert(
+        tree,
+        dictionary! {
+            "Type" => "Pages", "Count" => 1, "Kids" => vec![page.into()],
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()]
+        }
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+
+    let document = extract_pages(&bytes).unwrap().finish().unwrap();
+    let charts: Vec<_> = document
+        .assets
+        .iter()
+        .filter(|a| a.name.starts_with("pdf-chart-1-"))
+        .collect();
+    assert_eq!(charts.len(), 1, "{}", document.markdown);
+    let md = &document.markdown;
+    assert!(!md.contains("Probability of Event"), "{md}");
+    assert!(!md.contains("Aggregate Forecast Curve"), "{md}");
+    assert!(md.contains("Figure S1: Side by side comparison"), "{md}");
+}

@@ -353,6 +353,7 @@ fn chart_pixels_replace_only_the_validated_band_and_preserve_repeated_prose() {
         x1: 360.,
         y1: 400.,
         labels: false,
+        raster_only: false,
     };
     let items = vec![
         body(
@@ -376,6 +377,7 @@ fn chart_pixels_replace_only_the_validated_band_and_preserve_repeated_prose() {
         bounds: chart,
         name: "chart.png".into(),
         page: 1,
+        clipped_text: Vec::new(),
     };
     let figures = [figure];
     let mut pitch = None;

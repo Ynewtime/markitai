@@ -55,22 +55,53 @@ pub(super) enum ColorSpace {
 }
 
 impl ColorSpace {
-    fn named(pdf: &Document, resources: &[&Dictionary], name: &[u8]) -> Self {
-        let name = match name {
-            b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" => Some(name),
-            _ => named_resource(pdf, resources, b"ColorSpace", name)
-                .and_then(|v| super::resolved(pdf, v).ok())
-                .and_then(|v| v.as_name().ok()),
-        };
+    pub(super) fn named(pdf: &Document, resources: &[&Dictionary], name: &[u8]) -> Self {
         match name {
-            Some(b"DeviceGray") => Self::Gray,
-            Some(b"DeviceRGB") => Self::Rgb,
-            Some(b"DeviceCMYK") => Self::Cmyk,
+            b"DeviceGray" => return Self::Gray,
+            b"DeviceRGB" => return Self::Rgb,
+            b"DeviceCMYK" => return Self::Cmyk,
+            _ => {}
+        }
+        let Some(value) = named_resource(pdf, resources, b"ColorSpace", name)
+            .and_then(|v| super::resolved(pdf, v).ok())
+        else {
+            return Self::Unknown;
+        };
+        if let Ok(resolved) = value.as_name() {
+            return match resolved {
+                b"DeviceGray" => Self::Gray,
+                b"DeviceRGB" => Self::Rgb,
+                b"DeviceCMYK" => Self::Cmyk,
+                _ => Self::Unknown,
+            };
+        }
+        let Ok(items) = value.as_array() else {
+            return Self::Unknown;
+        };
+        let Some(family) = items.first().and_then(|v| v.as_name().ok()) else {
+            return Self::Unknown;
+        };
+        match (family, items.len()) {
+            (b"CalGray", 2) => Self::Gray,
+            (b"CalRGB", 2) => Self::Rgb,
+            (b"ICCBased", 2) => {
+                let Ok(profile) = super::resolved(pdf, &items[1])
+                    .and_then(|v| v.as_stream().map_err(|e| e.to_string()))
+                else {
+                    return Self::Unknown;
+                };
+                match profile.dict.get(b"N").and_then(Object::as_i64) {
+                    Ok(1) => Self::Gray,
+                    Ok(3) => Self::Rgb,
+                    Ok(4) => Self::Cmyk,
+                    _ => Self::Unknown,
+                }
+            }
             _ => Self::Unknown,
         }
     }
 
-    fn white(self, operands: &[Object]) -> bool {
+    pub(super) fn white(self, operands: &[Object]) -> bool {
         let values: Option<Vec<_>> = operands
             .iter()
             .map(|v| v.as_float().ok().filter(|v| v.is_finite()))

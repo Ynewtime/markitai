@@ -1,6 +1,7 @@
 //! Preserve high-confidence vector charts as pixels, never inferred data values.
 use super::geometry::{Chart, Frame};
 use crate::{Asset, pdf_raster::PdfRasterSession};
+use lopdf::ObjectId;
 use pdf_inspector::{TextItem, types::ItemType};
 
 pub(super) struct Figure {
@@ -8,50 +9,97 @@ pub(super) struct Figure {
     pub name: String,
     /// Its page's number.
     pub page: u32,
+    /// Page-frame anchors of text drawn inside a Form XObject outside its `/BBox`.
+    pub clipped_text: Vec<[f32; 2]>,
+}
+
+/// A chart or composited raster figure candidate together with optional Form
+/// XObject metadata.
+#[derive(Clone, Debug)]
+pub(super) struct Candidate {
+    pub chart: Chart,
+    pub masked_images: Vec<ObjectId>,
+    pub clipped_text: Vec<[f32; 2]>,
+}
+
+impl Candidate {
+    pub(super) fn from_chart(chart: Chart) -> Self {
+        Self {
+            chart,
+            masked_images: Vec::new(),
+            clipped_text: Vec::new(),
+        }
+    }
+}
+
+/// Whether `item` sits at an anchor recorded as Form-`/BBox`-clipped text.
+pub(super) fn matches_clipped(item: &TextItem, clipped: &[[f32; 2]]) -> bool {
+    clipped
+        .iter()
+        .any(|&[x, y]| (item.x - x).abs() <= 3.0 && (item.y - y).abs() <= 3.0)
 }
 
 /// Only isolated horizontal bands can replace text without changing its order.
 /// Require short numeric ticks and labels inside the complete clipping region;
 /// refuse prose, crossing text, side columns and overlapping candidate regions.
+#[cfg(test)]
 pub(super) fn regions(items: &[TextItem], charts: &[Chart]) -> Vec<Chart> {
-    if charts.len() > 4 || items.len() > 20_000 {
+    let candidates: Vec<Candidate> = charts.iter().copied().map(Candidate::from_chart).collect();
+    resolve_regions(items, &candidates)
+        .into_iter()
+        .map(|candidate| candidate.chart)
+        .collect()
+}
+
+/// Validate chart and composited-figure candidates, merging horizontally
+/// adjacent side-by-side subfigures in the same horizontal band when no prose
+/// lies between them.
+pub(super) fn resolve_regions(items: &[TextItem], candidates: &[Candidate]) -> Vec<Candidate> {
+    if candidates.len() > 8 || items.len() > 20_000 {
         return Vec::new();
     }
-    let mut accepted = Vec::new();
-    for &chart in charts {
-        let chart = if chart.labels {
-            match with_labels(items, chart) {
-                Some(chart) => chart,
-                None => continue,
-            }
-        } else {
-            chart
-        };
+    let all_clipped: Vec<[f32; 2]> = candidates
+        .iter()
+        .flat_map(|c| c.clipped_text.iter().copied())
+        .collect();
+    let validate = |chart: Chart, max_bytes: usize, ignore_x_siblings: &[Chart]| -> bool {
         let mut numeric = 0;
         let mut labels = 0;
         let mut bytes = 0;
-        let mut safe = true;
-        for item in items
-            .iter()
-            .filter(|i| matches!(i.item_type, ItemType::Text) && !i.text.trim().is_empty())
-        {
+        for item in items.iter().filter(|i| {
+            matches!(i.item_type, ItemType::Text)
+                && !i.text.trim().is_empty()
+                && !matches_clipped(i, &all_clipped)
+        }) {
             let low = item.y - item.font_size * 0.25;
             let high = item.y + item.height;
             if high < chart.y0 || low > chart.y1 {
                 continue;
             }
+            if ignore_x_siblings.iter().any(|sib| {
+                item.x >= sib.x0 - 1.5
+                    && item.x + item.width <= sib.x1 + 1.5
+                    && low >= sib.y0 - 3.0
+                    && high <= sib.y1 + 3.0
+            }) {
+                continue;
+            }
+            let y_tol = if item.y >= chart.y0 - 0.5 && item.y <= chart.y1 + 0.5 {
+                (item.font_size * 0.25).clamp(1.0, 2.5)
+            } else {
+                1.0
+            };
             if ![item.x, item.y, item.width, item.height, item.font_size]
                 .iter()
                 .all(|v| v.is_finite())
-                || item.x < chart.x0 - 1.
-                || item.x + item.width > chart.x1 + 1.
-                || low < chart.y0 - 1.
-                || high > chart.y1 + 1.
+                || item.x < chart.x0 - 1.5
+                || item.x + item.width > chart.x1 + 1.5
+                || low < chart.y0 - y_tol
+                || high > chart.y1 + y_tol
                 || item.text.chars().count() > 80
                 || item.text.split_whitespace().count() > 10
             {
-                safe = false;
-                break;
+                return false;
             }
             bytes += item.text.len();
             if item.text.trim().parse::<f64>().is_ok_and(f64::is_finite) {
@@ -60,15 +108,145 @@ pub(super) fn regions(items: &[TextItem], charts: &[Chart]) -> Vec<Chart> {
                 labels += 1;
             }
         }
-        if safe && numeric >= 3 && labels >= 2 && bytes <= 2048 {
-            accepted.push(chart);
+        if bytes > max_bytes {
+            return false;
+        }
+        chart.raster_only || (numeric >= 3 && labels >= 2)
+    };
+
+    // Expand `labels: true` candidates first so sibling detection uses final bounds.
+    let mut expanded: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let chart = if candidate.chart.labels {
+            match with_labels(items, candidate.chart) {
+                Some(chart) => chart,
+                None => continue,
+            }
+        } else {
+            candidate.chart
+        };
+        expanded.push(Candidate {
+            chart,
+            masked_images: candidate.masked_images.clone(),
+            clipped_text: candidate.clipped_text.clone(),
+        });
+    }
+
+    let mut accepted = Vec::new();
+    for (idx, candidate) in expanded.iter().enumerate() {
+        let chart = candidate.chart;
+        let siblings: Vec<Chart> = expanded
+            .iter()
+            .enumerate()
+            .filter(|&(other_idx, other)| {
+                other_idx != idx
+                    && other.chart.y0 <= chart.y1
+                    && chart.y0 <= other.chart.y1
+                    && (other.chart.x1 <= chart.x0 + 4.0 || chart.x1 <= other.chart.x0 + 4.0)
+            })
+            .map(|(_, other)| other.chart)
+            .collect();
+        if validate(chart, 2048, &siblings) {
+            accepted.push(candidate.clone());
         }
     }
-    accepted.sort_by(|a, b| b.y1.total_cmp(&a.y1));
-    if accepted.windows(2).any(|pair| pair[0].y0 <= pair[1].y1) {
+    accepted.sort_by(|a, b| {
+        b.chart
+            .y1
+            .total_cmp(&a.chart.y1)
+            .then(a.chart.x0.total_cmp(&b.chart.x0))
+    });
+
+    // Merge horizontally disjoint side-by-side figures that share a vertical band.
+    let mut bands: Vec<Vec<Candidate>> = Vec::new();
+    for cand in accepted {
+        if let Some(band) = bands.last_mut() {
+            let band_y0 = band
+                .iter()
+                .map(|c| c.chart.y0)
+                .fold(f32::INFINITY, f32::min);
+            let band_y1 = band
+                .iter()
+                .map(|c| c.chart.y1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if cand.chart.y0 <= band_y1 && band_y0 <= cand.chart.y1 {
+                band.push(cand);
+                continue;
+            }
+        }
+        bands.push(vec![cand]);
+    }
+
+    let mut merged = Vec::new();
+    for mut band in bands {
+        if band.len() == 1 {
+            let only = band.pop().unwrap();
+            if validate(only.chart, 2048, &[]) {
+                merged.push(only);
+            }
+            continue;
+        }
+        band.sort_by(|a, b| a.chart.x0.total_cmp(&b.chart.x0));
+        if band
+            .windows(2)
+            .any(|pair| pair[0].chart.x1 > pair[1].chart.x0 + 4.0)
+        {
+            return Vec::new();
+        }
+        let x0 = band
+            .iter()
+            .map(|c| c.chart.x0)
+            .fold(f32::INFINITY, f32::min);
+        let y0 = band
+            .iter()
+            .map(|c| c.chart.y0)
+            .fold(f32::INFINITY, f32::min);
+        let x1 = band
+            .iter()
+            .map(|c| c.chart.x1)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let y1 = band
+            .iter()
+            .map(|c| c.chart.y1)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let raster_only = band.iter().all(|c| c.chart.raster_only);
+        let combined_chart = Chart {
+            x0,
+            y0,
+            x1,
+            y1,
+            labels: false,
+            raster_only,
+        };
+        if !validate(combined_chart, 4096, &[]) {
+            continue;
+        }
+        let mut masked_images = Vec::new();
+        let mut clipped_text = Vec::new();
+        for c in band {
+            for id in c.masked_images {
+                if !masked_images.contains(&id) {
+                    masked_images.push(id);
+                }
+            }
+            clipped_text.extend(c.clipped_text);
+        }
+        merged.push(Candidate {
+            chart: combined_chart,
+            masked_images,
+            clipped_text,
+        });
+    }
+
+    merged.sort_by(|a, b| b.chart.y1.total_cmp(&a.chart.y1));
+    if merged.len() > 4
+        || merged
+            .windows(2)
+            .any(|pair| pair[0].chart.y0 <= pair[1].chart.y1)
+    {
         return Vec::new();
     }
-    accepted
+    merged
 }
 
 /// A plot found without a frame or clip of its own (`Chart::labels`) grown
@@ -151,7 +329,7 @@ impl Raster {
         bytes: &[u8],
         number: u32,
         frame: Frame,
-        charts: &[Chart],
+        candidates: &[Candidate],
     ) -> std::result::Result<Vec<(Figure, Asset)>, &'static str> {
         let session = self
             .session
@@ -164,7 +342,7 @@ impl Raster {
             .dimensions(number as usize, dpi)
             .map_err(|_| "page geometry could not be rendered")?;
         let pixels = u64::from(width) * u64::from(height);
-        if pixels > 8_000_000 || self.pixels + pixels > 64_000_000 || charts.len() > 4 {
+        if pixels > 8_000_000 || self.pixels + pixels > 64_000_000 || candidates.len() > 4 {
             return Err("chart rendering exceeds the pixel budget");
         }
         // Upright frame only; tolerate the renderer's integer rounding.
@@ -185,8 +363,9 @@ impl Raster {
             return Err("rendered page dimensions changed");
         }
         let mut output = Vec::new();
-        for (index, chart) in charts.iter().enumerate() {
-            let (x, y, w, h) = crop(*chart, frame, width, height)
+        for (index, candidate) in candidates.iter().enumerate() {
+            let chart = candidate.chart;
+            let (x, y, w, h) = crop(chart, frame, width, height)
                 .ok_or("chart bounds do not fit the rendered page")?;
             let pixels = image::imageops::crop_imm(&image, x, y, w, h).to_image();
             let mut png = Vec::new();
@@ -204,9 +383,10 @@ impl Raster {
             let name = format!("pdf-chart-{number}-{}.png", index + 1);
             output.push((
                 Figure {
-                    bounds: *chart,
+                    bounds: chart,
                     name: name.clone(),
                     page: number,
+                    clipped_text: candidate.clipped_text.clone(),
                 },
                 Asset { name, bytes: png },
             ));
@@ -265,6 +445,7 @@ mod tests {
             x1: 120.,
             y1: 140.,
             labels: false,
+            raster_only: false,
         };
         assert_eq!(crop(chart, frame, 400, 600), Some((40, 320, 200, 200)));
         assert_eq!(crop(Chart { x0: -1., ..chart }, frame, 400, 600), None);

@@ -172,6 +172,7 @@ pub(super) fn detect(edges: &[Edge], bars: &[Bar], frame: Frame) -> Vec<Chart> {
             x1: clip[2],
             y1: clip[3],
             labels: false,
+            raster_only: false,
         };
         if result.iter().any(|r| {
             candidate.x0 < r.x1 && candidate.x1 > r.x0 && candidate.y0 < r.y1 && candidate.y1 > r.y0
@@ -328,6 +329,7 @@ pub(super) fn plots(
             x1: bounds[2].min(clip[2]).min(frame.width),
             y1: bounds[3].min(clip[3]).min(frame.height),
             labels: framed.is_none(),
+            raster_only: false,
         };
         if candidate.x1 - candidate.x0 < 50.
             || candidate.y1 - candidate.y0 < 30.

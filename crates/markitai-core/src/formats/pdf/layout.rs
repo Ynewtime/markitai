@@ -193,11 +193,11 @@ impl Layout {
     pub(super) fn chart_regions(
         &self,
         number: u32,
-        charts: &[super::geometry::Chart],
-    ) -> Vec<super::geometry::Chart> {
-        self.pages
-            .get(&number)
-            .map_or_else(Vec::new, |items| super::figures::regions(items, charts))
+        candidates: &[super::figures::Candidate],
+    ) -> Vec<super::figures::Candidate> {
+        self.pages.get(&number).map_or_else(Vec::new, |items| {
+            super::figures::resolve_regions(items, candidates)
+        })
     }
 
     pub(super) fn set_figures(&mut self, figures: Vec<super::figures::Figure>) {
@@ -468,6 +468,302 @@ fn character_counts(text: &str) -> BTreeMap<char, usize> {
         *counts.entry(c).or_default() += 1;
     }
     counts
+}
+
+/// Indices of 90°/270° rotated vertical margin stamps (for example arXiv or
+/// journal preprint identifiers printed in the outer left/right page margin
+/// outside the upright body text column).
+pub(super) fn vertical_margin_stamp_indices(
+    items: &[TextItem],
+    frame: Frame,
+    figures: &[super::figures::Figure],
+) -> HashSet<usize> {
+    if frame.width <= 0. || frame.height <= 0. {
+        return HashSet::new();
+    }
+    let mut upright_count = 0usize;
+    let mut upright_chars = 0usize;
+    let mut upright_left = f32::INFINITY;
+    let mut upright_right = f32::NEG_INFINITY;
+    for item in items {
+        if matches!(item.item_type, ItemType::Text)
+            && !item.text.trim().is_empty()
+            && valid(item)
+            && item.x >= -1.
+            && item.x <= frame.width + 2.
+        {
+            upright_count += 1;
+            upright_chars += item.text.chars().filter(|c| c.is_alphanumeric()).count();
+            upright_left = upright_left.min(item.x);
+            upright_right = upright_right.max(item.x + item.width);
+        }
+    }
+    if (upright_count < 4 && upright_chars < 80)
+        || !upright_left.is_finite()
+        || !upright_right.is_finite()
+        || upright_right - upright_left < frame.width * 0.25
+    {
+        return HashSet::new();
+    }
+    let left_edge = (frame.width * 0.14).min(upright_left - 8.0);
+    let right_edge = (frame.width * 0.86).max(upright_right + 8.0);
+    let mut stamps = HashSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        if !matches!(item.item_type, ItemType::Text) || item.text.trim().is_empty() {
+            continue;
+        }
+        if ![
+            item.x,
+            item.y,
+            item.width,
+            item.height,
+            item.font_size,
+            item.rotation,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+            || item.font_size <= 1.
+            || item.font_size >= 1000.
+            || matches!(item.render_mode, Some(3 | 7))
+        {
+            continue;
+        }
+        let angle = item.rotation.rem_euclid(180.0);
+        if (angle - 90.0).abs() > 5.0 {
+            continue;
+        }
+        if item.width > (item.font_size * 2.5).max(36.0) {
+            continue;
+        }
+        let in_left_margin = item.x >= -2.0 && item.x + item.width <= left_edge;
+        let in_right_margin = item.x <= frame.width + 2.0 && item.x >= right_edge;
+        if !in_left_margin && !in_right_margin {
+            continue;
+        }
+        let cx = item.x + item.width / 2.0;
+        let cy = item.y + item.height / 2.0;
+        if figures.iter().any(|f| {
+            cx >= f.bounds.x0 - 2.0
+                && cx <= f.bounds.x1 + 2.0
+                && cy >= f.bounds.y0 - 2.0
+                && cy <= f.bounds.y1 + 2.0
+        }) {
+            continue;
+        }
+        stamps.insert(idx);
+    }
+    stamps
+}
+
+/// Remove standalone lines or headings matching geometrically confirmed
+/// vertical margin stamps when `layout::page` declined a page and fell back
+/// to the raw page reader output.
+pub(super) fn strip_vertical_margin_stamps_from_markdown(
+    markdown: &str,
+    items: &[TextItem],
+    frame: Frame,
+) -> String {
+    let indices = vertical_margin_stamp_indices(items, frame, &[]);
+    if indices.is_empty() {
+        return markdown.to_owned();
+    }
+    let normalize = |s: &str| {
+        s.trim()
+            .trim_start_matches('#')
+            .trim()
+            .replace("**", "")
+            .replace('*', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut stamp_texts: HashSet<String> = indices
+        .iter()
+        .map(|&i| normalize(&items[i].text))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if indices.len() > 1 {
+        let mut runs: Vec<&TextItem> = indices.iter().map(|&i| &items[i]).collect();
+        runs.sort_by(|a, b| a.y.total_cmp(&b.y));
+        let asc = normalize(
+            &runs
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        if !asc.is_empty() {
+            stamp_texts.insert(asc);
+        }
+        runs.reverse();
+        let desc = normalize(
+            &runs
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        if !desc.is_empty() {
+            stamp_texts.insert(desc);
+        }
+    }
+    let mut out = Vec::new();
+    for block in markdown.split("\n\n") {
+        let kept_lines: Vec<&str> = block
+            .lines()
+            .filter(|line| !stamp_texts.contains(&normalize(line)))
+            .collect();
+        let joined = kept_lines.join("\n");
+        if !joined.trim().is_empty() {
+            out.push(joined);
+        }
+    }
+    out.join("\n\n")
+}
+
+/// Identify top/bottom isolated edge-margin furniture lines (folios, running
+/// headers/footers) that the page reader already stripped from `baseline`.
+/// Only returns indices when dropping those exact edge items reconciles the
+/// character count agreement with `baseline`.
+#[allow(clippy::too_many_arguments)]
+fn stripped_edge_furniture_indices(
+    items: &[TextItem],
+    frame: Frame,
+    grids: &[Grid],
+    in_figure: &dyn Fn(&TextItem) -> bool,
+    margin_stamps: &HashSet<usize>,
+    all: &BTreeMap<char, usize>,
+    read: &BTreeMap<char, usize>,
+    outside: Option<&BTreeMap<char, usize>>,
+) -> Option<HashSet<usize>> {
+    let count = |counts: &BTreeMap<char, usize>, c: &char| counts.get(c).copied().unwrap_or(0);
+    // `read` must never contain characters absent from `all`.
+    if read.iter().any(|(c, &n)| n > count(all, c)) {
+        return None;
+    }
+    let in_grid = |item: &TextItem| {
+        let (x, y) = (item.x + item.width / 2., item.y + item.height / 2.);
+        grids.iter().any(|g| {
+            x >= g.xs[0] && x <= g.xs[g.xs.len() - 1] && y >= g.ys[0] && y <= g.ys[g.ys.len() - 1]
+        })
+    };
+    let mut grouped: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+    let mut order: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(idx, item)| !margin_stamps.contains(idx) && !in_figure(item))
+        .map(|(idx, _)| idx)
+        .collect();
+    order.sort_by(|&a, &b| line_y(&items[b]).total_cmp(&line_y(&items[a])));
+    for idx in order {
+        let item = &items[idx];
+        let y = line_y(item);
+        if let Some(line) = grouped.last_mut()
+            && (line.0 - y).abs() <= (line.1.min(item.font_size) * 0.2).min(2.)
+        {
+            line.1 = line.1.max(item.font_size);
+            line.2.push(idx);
+        } else {
+            grouped.push((y, item.font_size, vec![idx]));
+        }
+    }
+    if grouped.len() < 2 {
+        return None;
+    }
+    let edge_candidate = |line: &(f32, f32, Vec<usize>), gap: f32| -> Option<Vec<usize>> {
+        if gap < line.1 * 1.5 {
+            return None;
+        }
+        if line.2.iter().any(|&idx| in_grid(&items[idx])) {
+            return None;
+        }
+        let text: String = line
+            .2
+            .iter()
+            .map(|&idx| items[idx].text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 90 {
+            return None;
+        }
+        Some(line.2.clone())
+    };
+    let top_cand = {
+        let top = &grouped[0];
+        let below = &grouped[1];
+        (top.0 + top.1 >= frame.height * 0.88)
+            .then(|| edge_candidate(top, top.0 - below.0))
+            .flatten()
+    };
+    let bot_cand = {
+        let bot = &grouped[grouped.len() - 1];
+        let above = &grouped[grouped.len() - 2];
+        (bot.0 <= frame.height * 0.12)
+            .then(|| edge_candidate(bot, above.0 - bot.0))
+            .flatten()
+    };
+    let mut subsets: Vec<Vec<usize>> = Vec::new();
+    if let Some(b) = &bot_cand {
+        subsets.push(b.clone());
+    }
+    if let Some(t) = &top_cand {
+        subsets.push(t.clone());
+    }
+    if let (Some(t), Some(b)) = (&top_cand, &bot_cand) {
+        let mut both = t.clone();
+        both.extend(b.iter().copied());
+        subsets.push(both);
+    }
+    for subset in subsets {
+        let drop_text: String = subset.iter().map(|&idx| items[idx].text.as_str()).collect();
+        let drop_counts = character_counts(&drop_text);
+        if drop_counts.is_empty() {
+            continue;
+        }
+        // Every dropped character must be genuinely absent from `baseline` (`read`).
+        if drop_counts
+            .iter()
+            .any(|(c, &n)| count(all, c).saturating_sub(count(read, c)) < n)
+        {
+            continue;
+        }
+        let mut all_kept = all.clone();
+        for (c, &n) in &drop_counts {
+            if let Some(v) = all_kept.get_mut(c) {
+                *v -= n;
+                if *v == 0 {
+                    all_kept.remove(c);
+                }
+            }
+        }
+        match outside {
+            None => {
+                if all_kept == *read {
+                    return Some(subset.into_iter().collect());
+                }
+            }
+            Some(outside) => {
+                let mut outside_kept = outside.clone();
+                for (c, &n) in &drop_counts {
+                    if let Some(v) = outside_kept.get_mut(c) {
+                        *v = v.saturating_sub(n);
+                        if *v == 0 {
+                            outside_kept.remove(c);
+                        }
+                    }
+                }
+                let ok = all_kept.keys().chain(read.keys()).all(|c| {
+                    count(read, c) <= count(&all_kept, c)
+                        && count(read, c) >= count(&outside_kept, c)
+                });
+                if ok {
+                    return Some(subset.into_iter().collect());
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2080,18 +2376,24 @@ fn render(
     };
     let links = links::LinkBox::collect(&items);
     items.retain(|i| matches!(i.item_type, ItemType::Text) && !i.text.trim().is_empty());
-    // Text in a chart's box (a rotated axis title among it) is carried by
-    // the chart's pixels, which `render_figures` checks it fits.
+    // Text in a chart's box (a rotated axis title among it) or clipped outside
+    // a chart Form's `/BBox` is carried by the chart's pixels, which
+    // `render_figures` checks it fits.
     let in_figure = |i: &TextItem| {
         let (x, y) = (i.x + i.width / 2., i.y + i.height / 2.);
         [x, y].iter().all(|v| v.is_finite())
             && context.figures.iter().any(|f| {
-                x >= f.bounds.x0 && x <= f.bounds.x1 && y >= f.bounds.y0 && y <= f.bounds.y1
+                super::figures::matches_clipped(i, &f.clipped_text)
+                    || (x >= f.bounds.x0 - 1.5
+                        && x <= f.bounds.x1 + 1.5
+                        && y >= f.bounds.y0 - 2.5
+                        && y <= f.bounds.y1 + 2.5)
             })
     };
+    let margin_stamps = vertical_margin_stamp_indices(&items, frame, context.figures);
     if items.is_empty()
-        || items.iter().any(|i| {
-            (!valid(i) && !in_figure(i))
+        || items.iter().enumerate().any(|(idx, i)| {
+            (!valid(i) && !in_figure(i) && !margin_stamps.contains(&idx))
                 || i.x < -1.
                 || i.y < -1.
                 // A line may run past the right edge (its width is the
@@ -2112,25 +2414,62 @@ fn render(
         return None;
     }
     let (all, read) = (character_counts(&all_text), character_counts(baseline));
+    let mut dropped_indices: HashSet<usize> = margin_stamps.clone();
     if all != read {
-        // The page reader may miss labels a chart's pixels carry (it drops
-        // some tick numbers), never text outside the charts.
-        let outside = character_counts(
-            &items
-                .iter()
-                .filter(|i| !in_figure(i))
-                .map(|i| i.text.as_str())
-                .collect::<String>(),
-        );
-        let count = |counts: &BTreeMap<char, usize>, c: &char| counts.get(c).copied().unwrap_or(0);
-        if context.figures.is_empty()
-            || all
-                .keys()
-                .chain(read.keys())
-                .any(|c| count(&read, c) > count(&all, c) || count(&read, c) < count(&outside, c))
-        {
-            return None;
+        // First check if removing isolated page-edge folios/running furniture
+        // accounts for the exact character difference with `baseline` (this also
+        // strips page numbers on pages that hold vector charts whose ticks share
+        // digits with the folio).
+        if let Some(exact_edge) = stripped_edge_furniture_indices(
+            &items,
+            frame,
+            &grids,
+            &in_figure,
+            &margin_stamps,
+            &all,
+            &read,
+            None,
+        ) {
+            dropped_indices.extend(exact_edge);
+        } else {
+            // The page reader may miss labels a chart's pixels carry (it drops
+            // some tick numbers), never text outside the charts.
+            let outside = character_counts(
+                &items
+                    .iter()
+                    .filter(|i| !in_figure(i))
+                    .map(|i| i.text.as_str())
+                    .collect::<String>(),
+            );
+            let count =
+                |counts: &BTreeMap<char, usize>, c: &char| counts.get(c).copied().unwrap_or(0);
+            let figures_reconciled = !context.figures.is_empty()
+                && all.keys().chain(read.keys()).all(|c| {
+                    count(&read, c) <= count(&all, c) && count(&read, c) >= count(&outside, c)
+                });
+            if !figures_reconciled {
+                let edge_dropped = stripped_edge_furniture_indices(
+                    &items,
+                    frame,
+                    &grids,
+                    &in_figure,
+                    &margin_stamps,
+                    &all,
+                    &read,
+                    (!context.figures.is_empty()).then_some(&outside),
+                )?;
+                dropped_indices.extend(edge_dropped);
+            }
         }
+    }
+    if !dropped_indices.is_empty() {
+        let mut kept = Vec::with_capacity(items.len().saturating_sub(dropped_indices.len()));
+        for (idx, item) in items.into_iter().enumerate() {
+            if !dropped_indices.contains(&idx) {
+                kept.push(item);
+            }
+        }
+        items = kept;
     }
     // A large icon (a symbol font's pointing hand before a section's title)
     // decorates the text beside it and is left out, as Python markitai
@@ -2235,8 +2574,16 @@ fn render_figures(
     marks: &[Mark],
     context: &mut Tables,
 ) -> Option<Rendered> {
-    let charts: Vec<_> = context.figures.iter().map(|f| f.bounds).collect();
-    if super::figures::regions(&items, &charts).len() != charts.len() {
+    let candidates: Vec<_> = context
+        .figures
+        .iter()
+        .map(|f| super::figures::Candidate {
+            chart: f.bounds,
+            masked_images: Vec::new(),
+            clipped_text: f.clipped_text.clone(),
+        })
+        .collect();
+    if super::figures::resolve_regions(&items, &candidates).len() != candidates.len() {
         return None;
     }
     let mut blocks = Vec::new();
@@ -2253,12 +2600,21 @@ fn render_figures(
         let mut band = Vec::new();
         let mut rest = Vec::new();
         for item in items {
+            if figure.is_some_and(|f| {
+                super::figures::matches_clipped(&item, &f.clipped_text)
+                    || (matches!(item.item_type, ItemType::Text)
+                        && item.y + item.height >= bottom
+                        && item.y - item.font_size * 0.25 <= top)
+            }) {
+                // Labels in this figure's validated box (and text clipped outside
+                // its Form `/BBox`) are carried by its pixels.
+                continue;
+            }
             if item.y > top {
                 band.push(item);
             } else if figure.is_none() || item.y < bottom {
                 rest.push(item);
             }
-            // Labels in this figure's validated box are carried by its pixels.
         }
         items = rest;
         let mut band_grids = Vec::new();

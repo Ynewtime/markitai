@@ -1714,7 +1714,7 @@ fn extract_pages_inner(
         inspection: PageInspection,
         content: Option<PageContent>,
         shapes: Option<(geometry::Frame, Vec<geometry::Grid>, Vec<geometry::Mark>)>,
-        charts: Vec<geometry::Chart>,
+        charts: Vec<figures::Candidate>,
     }
     let inspect_one = |number: u32, id: ObjectId| {
         let (inspection, content) = inspect_page(pdf, id);
@@ -1730,7 +1730,26 @@ fn extract_pages_inner(
                 geometry::page_shapes_with_charts(&content.operations, frame, &resources);
             if preserve_charts && !inspection.incomplete && inspection.visibility_unknown.is_empty()
             {
-                page_charts = charts;
+                let mut combined: Vec<figures::Candidate> = charts
+                    .into_iter()
+                    .map(figures::Candidate::from_chart)
+                    .collect();
+                for form_fig in geometry::form_figures(pdf, id, &content.operations, frame) {
+                    let overlaps = combined.iter().any(|existing| {
+                        form_fig.chart.x0 < existing.chart.x1
+                            && form_fig.chart.x1 > existing.chart.x0
+                            && form_fig.chart.y0 < existing.chart.y1
+                            && form_fig.chart.y1 > existing.chart.y0
+                    });
+                    if !overlaps {
+                        combined.push(figures::Candidate {
+                            chart: form_fig.chart,
+                            masked_images: form_fig.masked_images,
+                            clipped_text: form_fig.clipped_text,
+                        });
+                    }
+                }
+                page_charts = combined;
             }
             page_shapes = Some((frame, grids, marks));
         }
@@ -2089,14 +2108,24 @@ fn extract_pages_inner(
                 .contains(&number)
         };
         let mut continues_table = false;
+        let mut covered_masked_images: HashSet<ObjectId> = HashSet::new();
         if let Some((frame, grids, marks)) = page_geometry.remove(&number)
             && let Some(layout) = layout.as_mut()
         {
             let mut chart_assets = Vec::new();
             let mut chart_boxes = Vec::new();
+            let mut pending_covered: Vec<ObjectId> = Vec::new();
             if let Some(candidates) = chart_candidates.remove(&number) {
                 let regions = layout.chart_regions(number, &candidates);
-                if regions.len() != candidates.len() {
+                let all_covered = candidates.iter().all(|c| {
+                    regions.iter().any(|r| {
+                        c.chart.x0 >= r.chart.x0 - 1.5
+                            && c.chart.x1 <= r.chart.x1 + 1.5
+                            && c.chart.y0 >= r.chart.y0 - 1.5
+                            && c.chart.y1 <= r.chart.y1 + 1.5
+                    })
+                });
+                if !all_covered {
                     document.warnings.push(format!("PDF page {number}: some vector charts could not be isolated safely; those labels are retained without a chart image."));
                 }
                 if !regions.is_empty() {
@@ -2105,6 +2134,10 @@ fn extract_pages_inner(
                             <= MAX_ASSET_BYTES.saturating_sub(total_asset_bytes) => {
                             let (figures, assets): (Vec<_>, Vec<_>) = rendered.into_iter().unzip();
                             chart_boxes = figures.iter().map(|figure| figure_box(figure.bounds, frame)).collect();
+                            pending_covered = regions
+                                .iter()
+                                .flat_map(|r| r.masked_images.iter().copied())
+                                .collect();
                             layout.set_figures(figures);
                             chart_assets = assets;
                         }
@@ -2118,6 +2151,7 @@ fn extract_pages_inner(
             {
                 page.markdown = refined;
                 continues_table = continues;
+                covered_masked_images.extend(pending_covered);
                 total_asset_bytes += chart_assets.iter().map(|a| a.bytes.len()).sum::<usize>();
                 if !chart_assets.is_empty() {
                     let images: Vec<serde_json::Value> = chart_boxes
@@ -2127,8 +2161,17 @@ fn extract_pages_inner(
                     chart_pages.push(serde_json::json!({ "page": number, "images": images }));
                 }
                 document.assets.extend(chart_assets);
-            } else if !chart_assets.is_empty() {
-                document.warnings.push(format!("PDF page {number}: chart placement could not be verified; original text is retained."));
+            } else {
+                if !chart_assets.is_empty() {
+                    document.warnings.push(format!("PDF page {number}: chart placement could not be verified; original text is retained."));
+                }
+                if let Some(items) = layout.page_items(number) {
+                    page.markdown = layout::strip_vertical_margin_stamps_from_markdown(
+                        &page.markdown,
+                        items,
+                        frame,
+                    );
+                }
             }
         }
         let warning_index = document.warnings.len();
@@ -2154,6 +2197,9 @@ fn extract_pages_inner(
             ));
         }
         for image_id in inspection.images {
+            if covered_masked_images.contains(&image_id) {
+                continue;
+            }
             let name = image_names.entry(image_id).or_insert_with(|| {
                 let extracted = pdf
                     .get_object(image_id)
