@@ -377,6 +377,25 @@
         }
       }
     },
+    "/api/jobs/{job_id}/items/{item_id}/original/capture": {
+      "post": {
+        "tags": ["jobs"],
+        "operationId": "captureOriginal",
+        "summary": "Capture and keep a URL item's page snapshot on demand for Compare",
+        "description": "For a URL item whose source snapshot was not kept (for example a CLI-recorded history item). Idempotent: when a snapshot or compare screenshot is already kept, returns the current `OriginalDescriptor` without fetching. Enforces trusted client access (`403 remote_url_forbidden`), job ownership, and public-only URL validation for user tokens and user-owned jobs (`403 remote_url_forbidden`). Rejects non-URL or invalid URLs (`400 invalid_url`, `400 unsupported_url_scheme`, `400 original_unavailable`), credential-stripped URLs (`409 no_source`), fetch/render failures (`422 render_failed`), and shutdown/update draining (`503 shutting_down`, `503 updating`). Responses carry `Cache-Control: no-store` and the sandboxed original headers.",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/ItemId" }],
+        "responses": {
+          "200": { "description": "Descriptor", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OriginalDescriptor" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "422": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/api/jobs/{job_id}/items/{item_id}/original/file": {
       "get": {
         "tags": ["jobs"],
@@ -1106,13 +1125,14 @@
       "Features": {
         "type": "object",
         "description": "What this service implements beyond the base job API, for a client shared with other backends",
-        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "result_excerpt", "job_labels", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers"],
+        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers"],
         "properties": {
           "cancel": { "type": "boolean", "description": "POST /api/jobs/{job_id}/cancel" },
           "download_tickets": { "type": "boolean", "description": "POST /api/download-tickets" },
           "url_lists": { "type": "boolean", "description": "Uploaded `.urls` files expand into URL items" },
           "history_items": { "type": "boolean", "description": "GET /api/history?include=items" },
           "original": { "type": "boolean", "description": "The /original routes of an item" },
+          "original_capture": { "type": "boolean", "description": "v1.31: POST /api/jobs/{job_id}/items/{item_id}/original/capture (on-demand URL page snapshot capture for Compare)" },
           "result_excerpt": { "type": "boolean", "description": "GET …/result?max_bytes=" },
           "job_labels": { "type": "boolean", "description": "`label` on POST /api/jobs, echoed in snapshots and history" },
           "item_assets": { "type": "boolean", "description": "GET /api/jobs/{job_id}/items/{item_id}/assets/{relpath}" },
