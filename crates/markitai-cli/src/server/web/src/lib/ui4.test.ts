@@ -68,20 +68,28 @@ test("the request options stay open or folded for the browser, and storage that 
   storeRequestOpen(true, broken); // does not throw
 });
 
-test("Details (owner 2026-10-25): the status line first, the request toggle under it, the command block straight under the toggle", () => {
+test("Details: ItemInspector uses the Plan C structured panel and JobInspector keeps its toggle before Facts", () => {
   const inspector = read("../components/inspector.tsx");
-  for (const [from, to] of [["export function ItemInspector", "export function fmtWhen"], ["export function JobInspector", "export function stopAct"]]) {
-    const body = inspector.slice(inspector.indexOf(from), inspector.indexOf(to));
-    const line = body.indexOf('class={failed ? "insp-line is-error" : "insp-line"}') >= 0 ? body.indexOf('class={failed ? "insp-line is-error" : "insp-line"}') : body.indexOf('<p class="insp-line">');
-    const toggle = body.indexOf("<RequestToggle");
-    const strip = body.indexOf("<RequestStrip");
-    assert.ok(line > 0 && line < toggle && toggle < strip, `${from}: status line, toggle, then the strip`);
-    // nothing between the toggle and its block
-    assert.match(body.slice(toggle), /^<RequestToggle [^\n]*\/>\}\n\s*\{request && requestOpen && <RequestStrip /);
-    assert.ok(strip < body.indexOf("<Facts>"), "the strip comes before the facts");
-  }
+  const itemBody = inspector.slice(inspector.indexOf("export function ItemInspector"), inspector.indexOf("export function fmtWhen"));
+  assert.ok(itemBody.includes('class="insp-kpis"'), "ItemInspector renders the 4-cell KPI strip");
+  assert.ok(itemBody.includes('class="insp-card"'), "ItemInspector renders the structured property card");
+  assert.ok(itemBody.includes('class="insp-card-req"') && itemBody.includes("<RequestStrip"), "ItemInspector embeds the request disclosure in the property card");
+  assert.ok(itemBody.includes('class="insp-diag is-warn"'), "ItemInspector wraps notices in a warning diagnostic panel");
+  assert.ok(itemBody.includes("t.failureReasonHeading") && itemBody.includes("insp-diag is-error"), "ItemInspector renders failures in an error diagnostic panel");
+  assert.ok(!itemBody.includes("t.noModelLine"), "ItemInspector merges unconfigured LLM into the LLM / Cost KPI cell");
+
+  const jobBody = inspector.slice(inspector.indexOf("export function JobInspector"), inspector.indexOf("export function stopAct"));
+  const line = jobBody.indexOf('<p class="insp-line">');
+  const toggle = jobBody.indexOf("<RequestToggle");
+  const strip = jobBody.indexOf("<RequestStrip");
+  assert.ok(line > 0 && line < toggle && toggle < strip, "JobInspector: status line, toggle, then the strip");
+  // nothing between the toggle and its block
+  assert.match(jobBody.slice(toggle), /^<RequestToggle [^\n]*\/>\}\n\s*\{request && requestOpen && <RequestStrip /);
+  assert.ok(strip < jobBody.indexOf("<Facts>"), "the strip comes before the facts");
+
   assert.ok(!/<dt>\{t\.factOptions\}<\/dt>\s*<dd class="fact-request">/.test(inspector), "no command line row in the facts any more");
   assert.match(inspector, /aria-expanded=\{open\}/);
+  assert.match(inspector, /aria-expanded=\{requestOpen\}/);
   assert.match(inspector, /<Icon name="Terminal" size=\{14\} \/>/);
   const css = read("../styles/app.css");
   const block = (selector: string) => css.slice(css.indexOf(`\n${selector} {`) + 1, css.indexOf("}", css.indexOf(`\n${selector} {`)));
@@ -91,6 +99,7 @@ test("Details (owner 2026-10-25): the status line first, the request toggle unde
   assert.match(block(".insp.is-peek .insp-line"), /gap: 8px;/);
   assert.match(block(".req-toggle"), /gap: 8px;[\s\S]*padding: 0;/);
   assert.match(block(".insp-request"), /margin-top: 4px;/);
+  assert.match(block(".insp-kpis"), /grid-template-columns: repeat\(4, minmax\(0, 1fr\)\);/);
 });
 
 test("Details facts: the label column takes its labels' width up to 120 px (96 px on a phone), a longer label scrolls on one line", () => {

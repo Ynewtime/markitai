@@ -153,6 +153,11 @@ const TITLES: Record<string, Record<Locale, Title>> = {
     zh: () => "源文件中有格式不正确的表格",
     ja: () => "元の文書に形式の崩れた表があります",
   },
+  "fetch.x_mirror_fallback": {
+    en: () => "X required signing in; this post was read via the public X mirror (api.vxtwitter.com)",
+    zh: () => "X 要求登录查看此帖子，已通过公开镜像（api.vxtwitter.com）读取正文与图片",
+    ja: () => "X がログインを求めたため、公開ミラー（api.vxtwitter.com）から投稿を読み取りました",
+  },
   "browser.screenshot_failed": {
     en: () => "The page screenshot failed; the page's text is kept",
     zh: () => "网页截图失败；已保留页面文字",

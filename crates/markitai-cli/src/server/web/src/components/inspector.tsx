@@ -30,7 +30,7 @@ import { watchScrollCells } from "../lib/scroll-cells.ts";
 import { canRetry, isPreviewable, type SessionItem } from "../lib/session.ts";
 import type { MenuDanger } from "./action-menu.tsx";
 import { FileName } from "./file-name.tsx";
-import { Duration, glyphOf, StatusGlyph, statusWord, useElapsed } from "./item-bits.tsx";
+import { Duration, type Glyph, glyphOf, StatusGlyph, statusWord, useElapsed } from "./item-bits.tsx";
 import type { IconName } from "./icon-paths.ts";
 import { Icon } from "./icons.tsx";
 import type { DownloadEntry } from "./pick-menu.tsx";
@@ -299,22 +299,18 @@ function optionsText(t: Dict, item: { options?: SessionItem["options"] | null })
   return parts.join(" · ");
 }
 
-/** The status sentence under an item's name. */
-function itemLine(ctx: InspectorContext, item: SessionItem, elapsed: number | null, images: number): ComponentChildren {
-  const { t, locale } = ctx;
-  const glyph = glyphOf(item);
-  if (glyph === "running") return elapsed === null ? t.statusRunning : <>{t.convertingFor} <Duration t={t} ms={elapsed} /></>;
+/** Concise status label for the KPI Status cell; detailed error text goes in the diagnostic panel. */
+function itemStatusLabel(t: Dict, item: SessionItem, glyph: Glyph): string {
+  if (glyph === "done") return item.llmEnhanced ? t.convertedWithLlm : t.convertedPlain;
+  return statusWord(t, glyph);
+}
+
+/** Secondary explanation for non-done, non-failed states (skipped, stopped, queued). */
+function itemStateHint(t: Dict, item: SessionItem, glyph: Glyph): string | null {
   if (glyph === "queued") return t.waitingSlot;
   if (glyph === "stopped") return t.stoppedLine;
-  if (glyph === "skipped") return item.skipReason === "image_only" ? t.skipImageOnly : t.skippedLine(item.skipReason ?? "");
-  if (glyph === "failed") return itemErrorText(locale, { error: item.error, error_code: item.errorCode, kind: item.kind }).text;
-  const how = item.llmEnhanced ? t.convertedWithLlm : t.convertedPlain;
-  return (
-    <>
-      {item.durationMs === null ? how : <>{how} {t.inDuration} <Duration t={t} ms={item.durationMs} /></>}
-      {images > 0 && ` · ${t.imagesSaved(images)}`}
-    </>
-  );
+  if (glyph === "skipped") return item.skipReason === "image_only" ? t.skipImageOnly : item.skipReason ? t.skippedLine(item.skipReason) : null;
+  return null;
 }
 
 /** One wording seen several times (a count to show, since the title does not say it). */
@@ -669,102 +665,191 @@ export function ItemInspector({
   const url = item.kind === "url" && /^https?:\/\//i.test(item.name) ? item.name : null;
   const request = requestOf(ctx, { inputs: [item.name], options: item.options ?? job?.options, settings: item.settings ?? (item.options ? null : job?.settings), url: item.kind === "url", origin: job?.origin ?? "web" });
   const [requestOpen, toggleRequest] = useRequestOpen();
+  const statusLabel = itemStatusLabel(t, item, glyph);
+  const stateHint = itemStateHint(t, item, glyph);
+  const costPhase = itemCostPhase(item);
+  const noModelConfigured = !ctx.llmReady && item.status === "done" && !item.llmEnhanced && !item.skipped;
+  const costUnknown = cost.kind === "unknown" && costPhase === "amount";
+  const costNumeric = costPhase === "amount" && (cost.kind === "complete" || cost.kind === "partial");
+  const costLabel = itemCostText(t, item);
+  const legacyOptions = !request ? optionsText(t, { options: item.options ?? job?.options }) : "";
+  const durationMs = glyph === "running" ? elapsed : item.durationMs;
+  const noticeCount = notices.reduce((sum, group) => sum + group.count, 0);
   return (
     <section class={peek ? "insp is-peek" : "insp"} aria-labelledby={peek ? undefined : headingId}>
       <ActionError t={t} failure={ctx.failure?.key === item.key ? ctx.failure : null} />
-      <header class="insp-head">
-        {/* In the peek window the name is the window's own heading. */}
-        {!peek && (
+      {!peek && (
+        <header class="insp-head">
           <h2 id={headingId} class="insp-title">
             <StatusGlyph glyph={glyph} label={statusWord(t, glyph)} />
             <span class="insp-name">{readable(item.name)}</span>
           </h2>
-        )}
-        <p class={failed ? "insp-line is-error" : "insp-line"}>
-          {peek && <StatusGlyph glyph={glyph} label={statusWord(t, glyph)} />}
-          {itemLine(ctx, item, elapsed, images)}
-        </p>
-        {request && <RequestToggle t={t} open={requestOpen} onToggle={toggleRequest} controls={`${headingId}-request`} />}
-        {request && requestOpen && <RequestStrip t={t} view={request} id={`${headingId}-request`} />}
-      </header>
-      {job?.persistenceError && <ConditionLine tone="error" text={persistenceText(locale, job.persistenceError).text} />}
-      {!ctx.llmReady && item.status === "done" && !item.llmEnhanced && !item.skipped && (
-        <ConditionLine tone="info" text={t.noModelLine} action={ctx.admin ? { label: t.configureModels, run: actions.openModels } : undefined} />
+        </header>
       )}
-      {problem && (
-        <div class={failed ? "problem is-error" : "problem is-retained"}>
-          {item.rerunFailure && !failed && <p class="problem-title">{t.rerunRetained(item.rerunFailure.operation)}</p>}
-          {item.rerunFailure && !failed && <p>{problem.text}</p>}
-          {problem.formats && (
-            <details class="notice-details">
-              <summary>{t.supportedFormats}</summary>
-              <p class="formats">{problem.formats}</p>
-            </details>
-          )}
-          {problem.detail && (
-            <details class="notice-details">
-              <summary>{t.notificationDetails}</summary>
-              <p class="raw">{problem.detail}</p>
-            </details>
+      <div class="insp-stack">
+        <div class="insp-kpis">
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.kpiStatus}</div>
+            <div class={`insp-kpi-val is-${glyph}`} title={statusLabel}>
+              <StatusGlyph glyph={glyph} />
+              <span class="insp-kpi-text">{statusLabel}</span>
+            </div>
+          </div>
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.kpiDuration}</div>
+            <div class="insp-kpi-val insp-kpi-num">
+              {durationMs !== null ? <Duration t={t} ms={durationMs} /> : <span class="insp-kpi-muted">—</span>}
+            </div>
+          </div>
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.kpiLlmCost}</div>
+            <div class={`insp-kpi-val${costUnknown && !noModelConfigured ? " is-unknown" : ""}`}>
+              {noModelConfigured ? (
+                <>
+                  <span class="insp-kpi-text">{t.kpiLlmNotSet}</span>
+                  {ctx.admin && (
+                    <button type="button" class="inline-action insp-kpi-action" onClick={actions.openModels}>
+                      {t.configureModels}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <span class={costNumeric ? "mono insp-kpi-cost" : costUnknown ? "insp-kpi-cost" : "insp-kpi-cost is-desc"} title={costLabel}>
+                  {costLabel}
+                </span>
+              )}
+            </div>
+          </div>
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.factKept}</div>
+            <div class="insp-kpi-val insp-kpi-num">
+              {kept && job?.status !== "running" ? kept : <span class="insp-kpi-muted">—</span>}
+            </div>
+          </div>
+        </div>
+
+        {stateHint && <p class="insp-state-hint">{stateHint}</p>}
+
+        <div class="insp-card">
+          <dl class="insp-rows">
+            <div class="insp-row">
+              <dt>{t.factSource}</dt>
+              <dd>
+                {url ? (
+                  <a class="text-link fact-link" href={url} target="_blank" rel="noopener noreferrer">
+                    {readable(url)}
+                    <span class="sr-only"> {t.opensNewTab}</span>
+                  </a>
+                ) : (
+                  <span class="fact-name">{readable(item.name)}</span>
+                )}
+                {item.sizeBytes !== null && <span class="fact-dim"> {fmtBytes(item.sizeBytes)}</span>}
+              </dd>
+            </div>
+            {item.output && (
+              <div class="insp-row">
+                <dt>{t.factOutput}</dt>
+                <dd class="insp-val-output">
+                  <span class="mono insp-output-name">
+                    <FileName name={basename(item.output)} />
+                  </span>
+                  {output && <span class="fact-dim fact-size">{fmtBytes(output.size)}</span>}
+                  {also.length > 0 && <span class="fact-dim">· {also.join(" · ")}</span>}
+                </dd>
+              </div>
+            )}
+            {!item.output && also.length > 0 && (
+              <div class="insp-row">
+                <dt>{t.factAlso}</dt>
+                <dd>{also.join(" · ")}</dd>
+              </div>
+            )}
+            {(item.models.length > 0 || (item.llmEnhanced && cost.kind !== "none")) && (
+              <div class="insp-row">
+                <dt>{t.factModels}</dt>
+                <dd class="mono">{item.models.length ? item.models.join(", ") : t.modelsNotReported}</dd>
+              </div>
+            )}
+            {!request && legacyOptions && (
+              <div class="insp-row">
+                <dt>{t.factOptions}</dt>
+                <dd>{legacyOptions}</dd>
+              </div>
+            )}
+            {item.finishedAt && (
+              <div class="insp-row">
+                <dt>{t.factFinished}</dt>
+                <dd class="insp-val-num">{fmtWhen(item.finishedAt, locale)}</dd>
+              </div>
+            )}
+          </dl>
+          {request && (
+            <div class="insp-card-req">
+              <button
+                type="button"
+                class="insp-req-btn"
+                aria-expanded={requestOpen}
+                aria-controls={requestOpen ? `${headingId}-request` : undefined}
+                onClick={toggleRequest}
+              >
+                <span class="insp-req-label">
+                  <Icon name="Terminal" size={14} />
+                  <span>{t.requestParamsLabel}</span>
+                </span>
+                <span class="req-caret" aria-hidden="true">
+                  <Icon name="CaretDown" size={12} />
+                </span>
+              </button>
+              {requestOpen && <RequestStrip t={t} view={request} id={`${headingId}-request`} />}
+            </div>
           )}
         </div>
-      )}
-      <Facts>
-        <dt>{t.factSource}</dt>
-        <dd>
-          {url ? (
-            <a class="text-link fact-link" href={url} target="_blank" rel="noopener noreferrer">
-              {readable(url)}
-              <span class="sr-only"> {t.opensNewTab}</span>
-            </a>
-          ) : (
-            <span class="fact-name">{readable(item.name)}</span>
-          )}
-          {item.sizeBytes !== null && <span class="fact-dim"> {fmtBytes(item.sizeBytes)}</span>}
-        </dd>
-        {item.output && (
-          <>
-            <dt>{t.factOutput}</dt>
-            <dd class="mono fact-file">
-              <FileName name={basename(item.output)} />
-              {output && <span class="fact-dim fact-size">· {fmtBytes(output.size)}</span>}
-            </dd>
-          </>
+
+        {job?.persistenceError && (
+          <div class="insp-diag is-error is-banner" role="alert">
+            <StatusGlyph glyph="failed" />
+            <span>{persistenceText(locale, job.persistenceError).text}</span>
+          </div>
         )}
-        {also.length > 0 && (
-          <>
-            <dt>{t.factAlso}</dt>
-            <dd>{also.join(", ")}</dd>
-          </>
+
+        {problem && (
+          <div class={failed ? "insp-diag is-error" : "insp-diag is-error is-retained"}>
+            <div class="insp-diag-body">
+              <p class="insp-diag-title">
+                {item.rerunFailure && !failed ? t.rerunRetained(item.rerunFailure.operation) : t.failureReasonHeading}
+              </p>
+              <p class="insp-diag-text">{problem.text}</p>
+              {problem.formats && (
+                <details class="notice-details">
+                  <summary>{t.supportedFormats}</summary>
+                  <p class="formats">{problem.formats}</p>
+                </details>
+              )}
+              {problem.detail && (
+                <details class="notice-details">
+                  <summary>{t.notificationDetails}</summary>
+                  <p class="raw">{problem.detail}</p>
+                </details>
+              )}
+            </div>
+          </div>
         )}
-        {(item.models.length > 0 || (item.llmEnhanced && cost.kind !== "none")) && (
-          <>
-            <dt>{t.factModels}</dt>
-            <dd>{item.models.length ? item.models.join(", ") : t.modelsNotReported}</dd>
-          </>
+
+        {notices.length > 0 && (
+          <section class="insp-diag is-warn" aria-labelledby={`${headingId}-notices`}>
+            <div class="insp-diag-head">
+              <h3 id={`${headingId}-notices`} class="insp-diag-heading">
+                <span class="insp-diag-icon" aria-hidden="true">
+                  <Icon name="Warning" size={14} />
+                </span>
+                <span>{t.noticesTitle}</span>
+              </h3>
+              <span class="insp-diag-badge">{noticeCount}</span>
+            </div>
+            <NoticeList t={t} groups={notices} docsUrl={ctx.docsUrl} where={false} />
+          </section>
         )}
-        <dt>{t.factCost}</dt>
-        <dd class={cost.kind === "unknown" && itemCostPhase(item) === "amount" ? "is-unknown" : undefined}>{itemCostText(t, item)}</dd>
-        {!request && <OptionsFact t={t} options={item.options ?? job?.options} />}
-        {item.finishedAt && (
-          <>
-            <dt>{t.factFinished}</dt>
-            <dd>{fmtWhen(item.finishedAt, locale)}</dd>
-          </>
-        )}
-        {kept && job?.status !== "running" && (
-          <>
-            <dt>{t.factKept}</dt>
-            <dd>{kept}</dd>
-          </>
-        )}
-      </Facts>
-      {notices.length > 0 && (
-        <section class="insp-section" aria-labelledby={`${headingId}-notices`}>
-          <h3 id={`${headingId}-notices`}>{t.noticesHeading(notices.reduce((sum, group) => sum + group.count, 0))}</h3>
-          <NoticeList t={t} groups={notices} docsUrl={ctx.docsUrl} where={false} />
-        </section>
-      )}
+      </div>
       {isPreviewable(item) && (
         <section class="insp-section" aria-labelledby={`${headingId}-start`}>
           <Excerpt ctx={ctx} item={item} headingId={`${headingId}-start`} onOpen={() => actions.preview(item)} />

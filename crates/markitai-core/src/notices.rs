@@ -399,6 +399,13 @@ const FAMILIES: &[(&str, Level, &str, &str, Subject)] = &[
     ("mail.msg", Level::Warning, "MSG ", "", Subject::None),
     // Pages fetched from the web.
     (
+        "fetch.x_mirror_fallback",
+        Level::Warning,
+        "X gated this post behind a login prompt, so it was read via the public X mirror (",
+        "",
+        Subject::None,
+    ),
+    (
         "browser.screenshot_failed",
         Level::Warning,
         "Browser screenshot failed",
@@ -581,6 +588,12 @@ mod tests {
         assert_eq!(
             code("Browser wait_for_selector timed out; extracted the available rendered page."),
             ("browser.selector_timeout", Level::Warning, Vec::new())
+        );
+        assert_eq!(
+            code(
+                "X gated this post behind a login prompt, so it was read via the public X mirror (api.vxtwitter.com). Set fetch.remote_consent: never or pass --no-remote-fetch to disable external fallbacks."
+            ),
+            ("fetch.x_mirror_fallback", Level::Warning, Vec::new())
         );
     }
 

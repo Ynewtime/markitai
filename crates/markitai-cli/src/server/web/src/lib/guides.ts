@@ -17,7 +17,7 @@ export const sitePage = (locale: Locale, page: string, anchor = ""): string =>
 const RUNTIME_PAGES: Record<string, string> = {
   "claude-agent": "subscriptions",
   copilot: "subscriptions",
-  chatgpt: "subscription-chatgpt",
+  chatgpt: "subscriptions",
   "cursor-agent": "subscriptions",
   agy: "subscriptions",
 };

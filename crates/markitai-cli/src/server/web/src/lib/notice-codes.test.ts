@@ -63,3 +63,23 @@ test("browser.selector_timeout warning is localized in every language", () => {
   assert.match(zh.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages), /超时/);
   assert.match(ja.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages), /タイムアウト/);
 });
+
+test("fetch.x_mirror_fallback warning is localized in every language", () => {
+  const warning =
+    "X gated this post behind a login prompt, so it was read via the public X mirror (api.vxtwitter.com). Set fetch.remote_consent: never or pass --no-remote-fetch to disable external fallbacks.";
+  const [group] = groupNotices(noticeEntries(item([warning], ["fetch.x_mirror_fallback"])));
+  assert.equal(group!.kind, "code:fetch.x_mirror_fallback");
+  assert.equal(
+    en.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages),
+    "X required signing in; this post was read via the public X mirror (api.vxtwitter.com)",
+  );
+  assert.equal(
+    zh.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages),
+    "X 要求登录查看此帖子，已通过公开镜像（api.vxtwitter.com）读取正文与图片",
+  );
+  assert.equal(
+    ja.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages),
+    "X がログインを求めたため、公開ミラー（api.vxtwitter.com）から投稿を読み取りました",
+  );
+  assert.deepEqual(group!.samples, [warning]);
+});
