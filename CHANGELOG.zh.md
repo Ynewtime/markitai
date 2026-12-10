@@ -8,6 +8,36 @@
 1.x 版本是 Python 实现，其说明见
 [1.2.0 更新日志](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.zh.md)。
 
+## [2.4.0] - 2026-12-10
+
+面向性能、启动速度与包体积的大版本升级：以纯 Rust `qppocr` 替代 `tract-onnx`，在 macOS/Linux 上用原生 C11/ObjC/GTK 外壳替代 Go 桌面外壳，新增本地转换缓存与 SQLite WAL 批处理账本，接入 Cursor CLI（`cursor-agent/`）与 Antigravity CLI（`agy/`）订阅并引入动态主力/本机默认模型与 `reasoning_effort`，补齐 SOCKS5/SOCKS5H 代理与订阅代理透传，将桌面端更名为 `Markitai`、CLI 归档更名为 `markitai-cli` 并移除 `mkai` 别名，重设计工作台 Toast 与详情页分区指标栏，并完成全仓双模型审计涉及的安全、隔离、更新器与稳定性加固。获取 2.4.0 请运行 `markitai update`（2.2.0 及以后），或按原来的安装方式更新：重新运行安装命令，或执行 `uv tool upgrade markitai` / `pip install -U markitai`。
+
+### 新增
+
+- **Cursor CLI（`cursor-agent/`）与 Antigravity CLI（`agy/`）订阅 Provider**：接入按需模型发现、登录状态检查（`agent status --format json` / `agy usage --json`）、本机配置默认模型与 `reasoning_effort` 只读解析、分 Provider 校验的 `reasoning_effort` 透传、fail-closed 无头流式执行（显式拒绝图片附件，意外工具调用仅按文档级失败不中断整批任务）以及工作台「添加模型」支持（全程零启动自动探测）。
+- **macOS 桌面版菜单栏「检查更新…」**：在 `Markitai` 应用菜单新增中/英/日三语 `Check for Updates…` 菜单项，支持原生桌面版更新检查（兼容静态镜像 `SHA256SUMS`、UTF-8 安全弹窗与工作台通知联动）。
+- **本地转换缓存与 v3 SQLite WAL 批处理账本**：新增本地内容寻址转换缓存（尊重 `--no-cache`、自动截断 WAL 并限制属主权限），并将批处理所有权升级为单库 v3 SQLite WAL 账本（`PRAGMA user_version = 3`，无缝兼容读取与续跑 v2 `.json`）。
+- **SOCKS5 / SOCKS5H 代理与订阅 CLI 代理透传**：为静态抓取、云端 LLM API、模型发现与运行时下载开启 `socks5://` 与 `socks5h://`（Chromium 自动映射 `socks5h://` → `socks5://`）；新增 macOS（`scutil`）、Windows（`Internet Settings`）及 Linux KDE/GNOME 纯 SOCKS 系统代理兜底；向订阅 CLI 子进程透传代理环境变量（Node 运行时仅透传 HTTP(S)，继续剥离 API Key/Base URL）；在桌面版 `env-cache.json` 指纹中纳入继承的代理/证书变量。
+
+### 变更
+
+- **桌面端与 CLI 命名调整（`Markitai` / `markitai-cli`）及移除 `mkai` 别名**：桌面端统一更名为 `Markitai`（`Markitai.app`、`markitai-<ver>-arm64.dmg`、`Markitai.exe`、`markitai-setup-<ver>-amd64.exe`、`markitai_<ver>_amd64.deb` 及 Linux 启动器 `markitai-desktop`，标识 `dev.markitai.app`）；CLI 发布归档更名为 `markitai-cli-v<ver>-<target>`（`setup.sh`、`setup.ps1` 与 `markitai update` 兼容回退旧 `markitai-v<ver>-<target>`；终端命令保持 `markitai`，MCP 服务保持 `markitai-mcp`）；移除安装包、安装脚本、Python 绑定与文档中的自动 `mkai` 别名/shim 生成（保留升级清理旧别名的安全逻辑）。
+- **动态主力/本机默认模型与订阅 `reasoning_effort` 支持**：移除写死的轻量订阅默认模型（`gpt-6-luna` / `haiku`），改为按需两级解析（优先只读本机 CLI 配置中的 `model` 与 `effort`，否则取运行时官方默认主力模型与默认 effort），全链路打通 `codex`、`claude`、`copilot`、`cursor-agent`、`agy` 的分 Provider 校验 `reasoning_effort`（OpenAPI `v1.30`），并将侧边栏「编辑配置」精简为「配置」（`Config` / `設定ファイル`）。
+- **工作台详情页与 Toast 重设计**：将预览弹窗「详情」页重构为分区指标栏（4 格 KPI 速览：状态、耗时、LLM/费用含内联「去配置」入口、保留至；细线分隔属性卡片内嵌「请求参数与等价 CLI 命令」折叠行；独立的报错与运行提示诊断框），并重设计 Toast 消息弹框（Phosphor 语义图标徽章、垂直居中单行操作按钮、错误详情双栏底栏，完整适配浅/深色主题）。
+- **CLI 性能、包体积与依赖升级**：以纯 Rust `qppocr 0.5.0` 替代 `tract-onnx`，以轻量 JSON-RPC 2.0 stdio MCP 实现替代 `rmcp`/`schemars`，并行化 PDF 截图渲染与 JPEG 编码（macOS 优先原生 ImageIO），压缩内嵌 `openapi.json` 与 Brotli-10 固实 `vendor/pdf-inspector` `.bcmap` 表，精简并去重 Adobe Glyph List，对非热路径启用体积优化同时保持核心与热编解码 `opt-level = 3`，Windows `markitai-mcp.exe` 改用 4 KiB 零 CRT 原生启动器 shim，提供 `.tar.xz`/`.tar.gz` 双格式 CLI 归档，并升级工作区 Rust/Go/网站依赖（`hayro 0.10`、`resvg 0.50`、`skrifa 0.49`、`rusqlite 0.43`、`zip 9.9`、`pulldown-cmark 0.13.6`、`purego 0.11.3`）。
+- **桌面端启动速度与包体积**：在 macOS 与 Linux 上分别以原生 C11/ObjC（约 `140 KiB`）和 C11 GTK3/WebKitGTK（约 `103 KiB`）外壳替代 Go 外壳，引入 stat 指纹登录环境与认证缓存、`MARKITAI_READY_FD` 即时就绪信号、150 ms 启动屏宽限、路由拆包与初始接口并行预取，精简 Windows Go 包体积，并将 Linux `.deb` 切换至 `data.tar.xz`。
+- **文档与站点**：将全部 5 类订阅 CLI 合并为统一的「订阅模型」文档，采用首推 `curl`、不写进注释、不锁死版本的安装命令；活跃仓库文档精简约 65%，并同步更新全部 CLI/桌面/代理/订阅指南。
+
+### 修复
+
+- **X / Twitter 抓取、登录墙帖子救援与提示国际化**：修复 2026 年底 X SSR DOM 与转义 JSON `GraphQLRequestStream` 1080p MP4 视频链接提取；在 `auto` 策略下为被 X 登录/年龄限制墙拦截的公开帖子（`BlurredMediaTombstone`）新增 `api.vxtwitter.com` 公开镜像兜底（4 MiB 响应上限、`twimg.com` 白名单，在 `fetch.remote_consent: never` / `--no-remote-fetch` / `local_only` / `NO_PROXY` / 已配 Cookie / 用户令牌拒绝场景下严格禁用）；并为 `browser.selector_timeout` 与 `fetch.x_mirror_fallback` 补齐中/英/日三语提示标题。
+- **模型设置与输入区 UI**：移除「模型」页对本机订阅会话模型的自动探测与展示（仅在点击「添加模型」并选择具体 Provider 后按需探测），对不支持 effort 的 Anthropic 协议 Provider 隐藏 effort 选项，防止本机配置文件读取被 FIFO 阻塞，并统一空 URL 输入框 placeholder 上下留白高度。
+- **安全、隔离、稳定性与自更新器加固**：
+  - **原生桌面与安装脚本**：修复 Linux GTK 打印失败路径双重释放/解引用、`mw_env.c` `realloc` 悬垂指针与重复 `PATH=`、主线程环境变量快照与 `GTK_USE_PORTAL` 竞态、单实例 IPC Socket 读阻塞、`mw_sidecar.c` 已回收 PID `SIGKILL` 误杀与等待线程创建失败泄漏、fail-closed `getrandom`/`arc4random_buf` 令牌生成、macOS/Linux 另存为原子临时文件替换、Go `awaitReady` 取消时关闭管道、`setup.sh` 卸载前收据 SHA-256 校验、`setup.ps1` `Move-Item` 前切换日志恢复及 Linux `install.sh` 临时目录原子切换。
+  - **核心网络、浏览器、进程组与缓存**：强化 `PublicOnly` 浏览器身份剥离与禁用代理，引入进程内 DNS 固定 `PublicProxy` 防范 DNS 重绑定，按 `PublicOnly` 隔离 `fetch_cache` 键空间；修复 `process_groups::kill_tree` 复用 PGID 误杀与订阅管道线程退出挂起；修复浏览器 404/410 远程兜底判断、`conversion_cache::clear` 事务清空替代删 WAL、浏览器池退槽过驱逐、缓存命中节流写入及 Anthropic 批处理对账完整性与 `proven()` 超时/字节预算。
+  - **核心格式解析与 Vision OCR**：保留 PPTX 散点图按系列独立的 X/Y 列，将 EML 优先选 HTML 收敛至 `multipart/alternative`，在 `srcset` 选最大图前过滤占位图，为 macOS Vision reader 增加 `128 MiB` PNG 上限与 watchdog 清理，并用 `sync_channel(2)` 有界流式化 PDF 并行页检。
+  - **CLI 服务、自更新、MCP 与 Web UI**：将启动期更新恢复前置到收据检测之前，补齐 Unix 拆分安装切换日志、幂等回滚与归档目录 `ENTRY_LIMIT` 计数；修复更新器 `waiting()` 准入竞态、断连遗留 `running` 重试/上传任务、multipart 慢连接超时与 `.urls` 膨胀、O(1) 兼容 macOS APFS NFC/NFD 的 `unique_name`、SSE `/events` 令牌轮换竞态、配置 JSON 扫描器二次内存膨胀、`stop()` 状态跃迁竞态、单用户下载票据上限及 `/document` 64 MiB 读取上限；MCP stdio 改用有界原始字节帧解析（非法 UTF-8/JSON 返回 `-32700`/`-32600` 不断连）、增加并发信号量与 `TempDir` 清理守卫；批处理重放先核验已有 blob 再扣配额；Web UI 修复 SVG CSS 转义绕过、SSE `CLOSED` 指数退避、PDF 导出取消竞态与 O(n) 标题定位。
+
 ## [2.3.2] - 2026-10-27
 
 修复工作台的更新检查：重启后仍记得 GitHub 的频率限制，代理的拒绝也不再被当作频率限制。获取 2.3.2 请运行 `markitai update`（2.2.0 及以后），或按原来的安装方式更新：重新运行安装命令，或执行 `uv tool upgrade markitai` / `pip install -U markitai`。
