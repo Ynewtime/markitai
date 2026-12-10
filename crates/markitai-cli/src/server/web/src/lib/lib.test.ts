@@ -421,6 +421,8 @@ test("drawing values resolve only to elements of the same drawing and never load
     "image-set(\"https://evil.example/a.png\" 1x)", "-webkit-image-set(url(a.png) 1x)", "cross-fade(url(a), url(b))",
     "element(#x)", "expression(alert(1))", "javascript:alert(1)", " JavaScript:alert(1)", "data:text/html,<b>",
     "paint(worklet)", "attr(data-x url)", "env(safe-area-inset-top)",
+    "\\75rl(https://evil.example/x)", "\\75rl(#other)", "u\\72l(https://evil.example/x)", "\\0075rl(#grad)",
+    "url(#grad)\u0000", "#fff\u0007", "red\u007f", "url(\n#grad)",
   ]) {
     assert.equal(drawingValue(hostile, ids), null, hostile);
   }
@@ -438,7 +440,61 @@ test("a drawing's style becomes drawing attributes, never references or other pr
     [["fill", "url(#g)"], ["color", "red"]],
   );
   assert.deepEqual(presentationFromStyle("fill:url(#g) url(https://evil.example/a);stroke:url(https://evil.example/s.svg#g)"), []);
+  assert.deepEqual(
+    presentationFromStyle("fill:\\75rl(https://evil.example/a);stroke:\\75rl(#other);color:red\u0000;opacity:0.5\u007f;fill-opacity:0.8"),
+    [["fill-opacity", "0.8"]],
+  );
   assert.deepEqual(presentationFromStyle("no declaration; :empty; fill:"), []);
+});
+
+test("pinDrawings strips SVG attributes containing CSS backslash escapes or control characters", () => {
+  const svgElement = (localName: string, attrs: Record<string, string>, children: unknown[] = []) => {
+    const map = new Map(Object.entries(attrs));
+    const classes = new Set<string>();
+    return {
+      localName,
+      namespaceURI: "http://www.w3.org/2000/svg",
+      parentElement: null as { closest: (selector: string) => unknown } | null,
+      get attributes() {
+        return [...map.entries()].map(([name, value]) => ({ name, value }));
+      },
+      getAttribute: (name: string) => map.get(name) ?? null,
+      getAttributeNS: () => null,
+      setAttribute: (name: string, value: string) => void map.set(name, value),
+      removeAttribute: (name: string) => void map.delete(name),
+      removeAttributeNS: () => undefined,
+      hasAttribute: (name: string) => map.has(name),
+      querySelectorAll: () => children,
+      classList: { add: (name: string) => void classes.add(name), has: (name: string) => classes.has(name) },
+      remove: () => undefined,
+    };
+  };
+  const rect = svgElement("rect", {
+    fill: "\\75rl(https://evil.example/leak.svg#p)",
+    filter: "\\75rl(#other)",
+    stroke: "#111\u0000",
+    width: "10",
+  });
+  const svg = svgElement("svg", { viewBox: "0 0 10 10" }, [rect]);
+  const fragment = {
+    ownerDocument: { createElement: (tag: string) => fakeElement(tag) },
+    querySelectorAll: (selector: string) => (selector === "svg" ? [svg] : []),
+  };
+  rewrite(fragment as never, {
+    documentPath: "doc.md",
+    artifacts: [],
+    imageURL: () => null,
+    fileURL: (path) => path,
+    placeholder: (alt) => alt,
+    fallbackAlt: "figure",
+    tableLabel: "table",
+    codeLabel: "code",
+  });
+  assert.equal(rect.getAttribute("fill"), null);
+  assert.equal(rect.getAttribute("filter"), null);
+  assert.equal(rect.getAttribute("stroke"), null);
+  assert.equal(rect.getAttribute("width"), "10");
+  assert.equal(svg.classList.has("md-drawing"), true);
 });
 
 test("an empty header cell becomes a plain cell; a named one stays a header", () => {

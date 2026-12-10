@@ -76,6 +76,82 @@ export interface StreamOptions {
   origin?: string;
 }
 
+export interface BackoffOptions {
+  baseMs?: number;
+  maxMs?: number;
+  setTimeout?: (callback: () => void, ms: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
+}
+
+/** Per-key exponential backoff scheduler (1 s -> 2 s -> 4 s -> ... -> 30 s) for
+ * retrying refused SSE streams without spinning in a tight request loop. */
+export class ReconnectBackoff {
+  private readonly attempts = new Map<string, number>();
+  private readonly timers = new Map<string, unknown>();
+  private readonly tokens = new Map<string, object>();
+  private readonly baseMs: number;
+  private readonly maxMs: number;
+  private readonly scheduleTimer: (callback: () => void, ms: number) => unknown;
+  private readonly cancelTimer: (handle: unknown) => void;
+
+  constructor(options: BackoffOptions = {}) {
+    this.baseMs = options.baseMs ?? 1000;
+    this.maxMs = options.maxMs ?? 30_000;
+    this.scheduleTimer = options.setTimeout ?? ((callback, ms) => globalThis.setTimeout(callback, ms));
+    this.cancelTimer = options.clearTimeout ?? ((handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>));
+  }
+
+  /** Schedule `run` after the next backoff delay for `key`, cancelling any
+   * earlier pending timer for the same key. Returns the scheduled delay in ms. */
+  schedule(key: string, run: () => void): number {
+    this.cancel(key);
+    const attempt = this.attempts.get(key) ?? 0;
+    const delay = Math.min(this.maxMs, this.baseMs * 2 ** Math.min(attempt, 30));
+    this.attempts.set(key, attempt + 1);
+    const token = {};
+    this.tokens.set(key, token);
+    const handle = this.scheduleTimer(() => {
+      if (this.tokens.get(key) !== token) return;
+      this.tokens.delete(key);
+      this.timers.delete(key);
+      run();
+    }, delay);
+    if (this.tokens.get(key) === token) this.timers.set(key, handle);
+    return delay;
+  }
+
+  /** Whether a reconnect timer is currently pending for `key`. */
+  pending(key: string): boolean {
+    return this.tokens.has(key);
+  }
+
+  /** Cancel a pending timer for `key` while keeping its backoff count (used
+   * when opening the next connection attempt). */
+  cancel(key: string): void {
+    this.tokens.delete(key);
+    const handle = this.timers.get(key);
+    if (handle !== undefined) {
+      this.cancelTimer(handle);
+      this.timers.delete(key);
+    }
+  }
+
+  /** Cancel any pending timer and reset the backoff count for `key` (used on
+   * successful open/event, job completion, or job removal). */
+  reset(key: string): void {
+    this.cancel(key);
+    this.attempts.delete(key);
+  }
+
+  /** Cancel every pending timer and clear all backoff state (used on unmount). */
+  clear(): void {
+    this.tokens.clear();
+    for (const handle of this.timers.values()) this.cancelTimer(handle);
+    this.timers.clear();
+    this.attempts.clear();
+  }
+}
+
 export class EventStream {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;

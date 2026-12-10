@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { EventParser, EventStream, type StreamEvent } from "./events.ts";
+import { EventParser, EventStream, ReconnectBackoff, type StreamEvent } from "./events.ts";
 
 const ORIGIN = "http://127.0.0.1:3600";
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -146,4 +147,97 @@ test("closing while connected stops dispatch and aborts the request", async () =
   assert.deepEqual(seen, ["1"]);
   assert.equal(aborted, true);
   assert.equal(stream.readyState, EventStream.CLOSED);
+});
+
+test("closed-stream reconnect backoff grows exponentially up to 30 s, resets on open and cleans up on unmount", async () => {
+  type Scheduled = { id: number; delay: number; run: () => void; cleared: boolean };
+  let nextId = 1;
+  const scheduled: Scheduled[] = [];
+  const backoff = new ReconnectBackoff({
+    setTimeout: (callback, ms) => {
+      const entry: Scheduled = { id: nextId++, delay: ms, run: callback, cleared: false };
+      scheduled.push(entry);
+      return entry;
+    },
+    clearTimeout: (handle) => {
+      (handle as Scheduled).cleared = true;
+    },
+  });
+
+  let streamAttempts = 0;
+  let openOnAttempt = 7;
+  const active: { current: EventStream | null } = { current: null };
+  let unmounted = false;
+
+  const listen = (jobId: string) => {
+    backoff.cancel(jobId);
+    active.current?.close();
+    const attempt = ++streamAttempts;
+    const stream = new EventStream(`/api/jobs/${jobId}/events`, {
+      origin: ORIGIN,
+      headers: () => ({}),
+      fetch: async () =>
+        attempt >= openOnAttempt
+          ? streamResponse(['event: snapshot\ndata: {"status":"running"}\n\n'])
+          : streamResponse(['{"detail":"proxy error"}'], { status: 503, type: "application/json" }),
+      setTimeout: () => 0,
+    });
+    active.current = stream;
+    stream.addEventListener("open", () => {
+      if (active.current === stream && !unmounted) backoff.reset(jobId);
+    });
+    stream.addEventListener("error", () => {
+      if (active.current !== stream || unmounted || stream.readyState !== EventStream.CLOSED) return;
+      // Mirrors use-conversions.ts: snapshot still says running after a CLOSED refusal.
+      backoff.schedule(jobId, () => {
+        if (!unmounted) listen(jobId);
+      });
+    });
+  };
+
+  listen("job-1");
+  for (let i = 0; i < 6; i++) {
+    for (let t = 0; t < 10; t++) await tick();
+    // Without firing the backoff timer, no spin loop occurs: only one attempt ran.
+    assert.equal(streamAttempts, i + 1);
+    assert.equal(backoff.pending("job-1"), true);
+    const next = scheduled[scheduled.length - 1]!;
+    assert.equal(next.cleared, false);
+    next.run();
+  }
+  // 1s -> 2s -> 4s -> 8s -> 16s -> 30s (capped).
+  assert.deepEqual(
+    scheduled.map((entry) => entry.delay),
+    [1000, 2000, 4000, 8000, 16_000, 30_000],
+  );
+  // Attempt 7 opens cleanly and resets the backoff back to 1 s.
+  for (let t = 0; t < 10; t++) await tick();
+  assert.equal(streamAttempts, 7);
+  assert.equal(backoff.pending("job-1"), false);
+
+  // Subsequent CLOSED refusal starts fresh at 1000 ms, and unmount cancels the pending timer.
+  openOnAttempt = 99;
+  listen("job-1");
+  for (let t = 0; t < 10; t++) await tick();
+  assert.equal(streamAttempts, 8);
+  assert.equal(scheduled[scheduled.length - 1]?.delay, 1000);
+  assert.equal(backoff.pending("job-1"), true);
+
+  const pendingHandle = scheduled[scheduled.length - 1]!;
+  unmounted = true;
+  backoff.clear();
+  active.current?.close();
+  assert.equal(pendingHandle.cleared, true);
+  assert.equal(backoff.pending("job-1"), false);
+  // Even if a timer callback were somehow invoked late, it must be a no-op.
+  pendingHandle.run();
+  for (let t = 0; t < 10; t++) await tick();
+  assert.equal(streamAttempts, 8);
+
+  // Verify use-conversions.ts uses ReconnectBackoff for CLOSED streams, resets on open/events, and clears on unmount.
+  const hook = readFileSync(new URL("../hooks/use-conversions.ts", import.meta.url), "utf8");
+  assert.match(hook, /const reconnects = useRef\(new ReconnectBackoff\(\)\);/);
+  assert.match(hook, /source\.addEventListener\("open", \(\) => \{\s*if \(live\(\)\) reconnects\.current\.reset\(jobId\);/);
+  assert.match(hook, /reconnects\.current\.schedule\(jobId, \(\) => \{\s*if \(current\(\)\) listen\(jobId\);/);
+  assert.match(hook, /pending\.clear\(\);/);
 });

@@ -346,6 +346,9 @@ const PRESENTATION = new Set([
   "dominant-baseline", "stop-color", "stop-opacity", "clip-rule", "paint-order",
 ]);
 
+/** Backslashes (CSS escapes) and ASCII control characters are never valid in drawing values. */
+const UNSAFE_DRAWING_CHARS = /[\\\u0000-\u001f\u007f]/;
+
 /** A drawing element's `style` as attributes: drawing properties only, with
  * values that load or run nothing; a `url(#id)` paint stays for `pinDrawings`
  * to resolve within its drawing or drop. */
@@ -356,8 +359,9 @@ export function presentationFromStyle(style: string): Array<[string, string]> {
     if (colon < 0) continue;
     const name = declaration.slice(0, colon).trim().toLowerCase();
     const value = declaration.slice(colon + 1).replace(/!\s*important\s*$/i, "").trim();
+    if (!PRESENTATION.has(name) || !value || UNSAFE_DRAWING_CHARS.test(value)) continue;
     const outside = value.replace(/url\(\s*(['"]?)#[\w.:-]+\1\s*\)/gi, "");
-    if (!PRESENTATION.has(name) || !value || /url\s*\(/i.test(outside) || drawingValue(outside, new Map()) === null) continue;
+    if (/url\s*\(/i.test(outside) || drawingValue(outside, new Map()) === null) continue;
     result.push([name, value]);
   }
   return result;
@@ -369,9 +373,9 @@ const UNSAFE_FUNCTION = /(?:image-set|image|cross-fade|element|src|expression|pa
 /** An attribute value of a drawing with every `url(#id)` pointed at the
  * drawing's renamed element, or null when the value loads or runs anything:
  * a `url()` to anything but an element of the same drawing, an image or
- * script function, or a `javascript:` value. */
+ * script function, a CSS escape or control character, or a `javascript:` value. */
 export function drawingValue(value: string, ids: ReadonlyMap<string, string>): string | null {
-  if (UNSAFE_FUNCTION.test(value) || /^\s*(?:javascript|vbscript|data):/i.test(value)) return null;
+  if (UNSAFE_DRAWING_CHARS.test(value) || UNSAFE_FUNCTION.test(value) || /^\s*(?:javascript|vbscript|data):/i.test(value)) return null;
   let safe = true;
   const pinned = value.replace(/url\(\s*(['"]?)([^'")]*)\1\s*\)/gi, (_, _quote: string, target: string) => {
     const id = target.trim().startsWith("#") ? ids.get(target.trim().slice(1)) : undefined;

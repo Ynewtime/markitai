@@ -411,12 +411,22 @@ function PeekDocument({
   const [furniture, setFurniture] = useState(readFurniture);
   const rendered = useRef<RenderedState>({ printable: null, images: null, complete: null });
   const printing = useRef<PrintJob | null>(null);
+  const exportGen = useRef(0);
   useEffect(() => {
     if (shownKey.current !== item.key) setTab("rendered");
     shownKey.current = item.key;
     setError(null);
   }, [item.key]);
-  useEffect(() => () => printing.current?.cancel(), []);
+  useEffect(() => {
+    exportGen.current += 1;
+    printing.current?.cancel();
+    printing.current = null;
+    return () => {
+      exportGen.current += 1;
+      printing.current?.cancel();
+      printing.current = null;
+    };
+  }, [item.key, doc.path]);
   useEffect(() => {
     if (!wantFiles || mode !== "preview") return;
     setTab("files");
@@ -425,25 +435,31 @@ function PeekDocument({
 
   const exportPdf = useCallback(async () => {
     if (doc.markdown === null) return;
+    const gen = ++exportGen.current;
+    printing.current?.cancel();
+    printing.current = null;
     // The document must be on screen (Rendered, not Compare) to be printed.
     if (tab !== "rendered" || mode !== "preview") {
       onTab("preview");
       setTab("rendered");
       await new Promise((resolve) => setTimeout(resolve, 60));
+      if (exportGen.current !== gen) return;
     }
-    const source = rendered.current.printable;
-    if (!source) return;
-    printing.current?.cancel();
+    if (!rendered.current.printable) return;
     setError(null);
     const path = doc.path;
     // A long document is drawn in steps and its pictures load as they come into view: print all of it.
     await rendered.current.complete;
+    if (exportGen.current !== gen) return;
     await rendered.current.images?.all();
+    if (exportGen.current !== gen) return;
+    const source = rendered.current.printable;
+    if (!source) return;
     const job = printDocument({
       source,
       title: readable(basename(path || item.name)).replace(/\.llm\.md$/i, "").replace(/\.md$/i, ""),
       furniture,
-      isCurrent: () => path === doc.path,
+      isCurrent: () => exportGen.current === gen,
       messages: { loading: t.printImagesLoading, broken: t.printImageBroken },
     });
     printing.current = job;
@@ -451,7 +467,7 @@ function PeekDocument({
     job.done.then(
       () => undefined,
       (failure: Error) => {
-        if (failure.name !== "AbortError") setError(failure.message);
+        if (failure.name !== "AbortError" && exportGen.current === gen) setError(failure.message);
       },
     );
   }, [doc.markdown, doc.path, tab, mode, furniture, item.name, t, announce, onTab]);

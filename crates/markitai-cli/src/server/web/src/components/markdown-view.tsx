@@ -362,6 +362,7 @@ export function MarkdownView({
           const tables = { offset: 0 };
           const width = target.clientWidth || 760;
           let next = 0;
+          let headingCursor = 0;
           const more = () => {
             while (next >= plan.chunks.length && read < pieces.length) readPiece(libraries, plan, pieces[read++] ?? "");
             return next < plan.chunks.length;
@@ -394,14 +395,31 @@ export function MarkdownView({
             chunk.style.setProperty("contain-intrinsic-size", `auto ${estimateHeight(plan.sizes[index] ?? 0, fragment.querySelectorAll("img").length, width)}px`);
             chunk.append(fragment);
             // The chunk's top-level headings, in order, are the plan's headings of this chunk.
-            const wanted = plan.headings.map((heading, position) => ({ heading, position })).filter(({ heading }) => heading.chunk === index);
-            const found = [...chunk.children].filter((element): element is HTMLElement => /^H[1-6]$/.test(element.tagName));
-            let cursor = 0;
-            for (const { heading, position } of wanted) {
-              const exact = found.length === wanted.length ? found[cursor] : found.slice(cursor).find((element) => (element.textContent ?? "").trim() === heading.text);
-              if (!exact) continue;
-              cursor = found.indexOf(exact) + 1;
-              current.headings[position] = exact;
+            while (headingCursor < plan.headings.length && (plan.headings[headingCursor] as Heading).chunk < index) headingCursor++;
+            const start = headingCursor;
+            while (headingCursor < plan.headings.length && (plan.headings[headingCursor] as Heading).chunk === index) headingCursor++;
+            if (headingCursor > start) {
+              const count = headingCursor - start;
+              const found = [...chunk.children].filter((element): element is HTMLElement => /^H[1-6]$/.test(element.tagName));
+              let cursor = 0;
+              for (let position = start; position < headingCursor; position++) {
+                const heading = plan.headings[position] as Heading;
+                let exact: HTMLElement | undefined;
+                if (found.length === count) {
+                  exact = found[cursor];
+                  if (exact) cursor += 1;
+                } else {
+                  for (let i = cursor; i < found.length; i++) {
+                    if ((found[i]?.textContent ?? "").trim() === heading.text) {
+                      exact = found[i];
+                      cursor = i + 1;
+                      break;
+                    }
+                  }
+                }
+                if (!exact) continue;
+                current.headings[position] = exact;
+              }
             }
             target.append(chunk);
             void typeset(chunk);

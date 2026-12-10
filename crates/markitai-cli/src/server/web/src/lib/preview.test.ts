@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { entryAt, tocEntries } from "./toc.ts";
 import { compareLines, foldRows } from "./diff.ts";
@@ -130,4 +131,22 @@ test("a failed model test is named by its category, from the server's reason or 
   for (const [text, reason] of cases) assert.equal(classifyTestText(text), reason, text);
   assert.equal(testFailure({ detail: cases[7]?.[0] ?? "" }).variable, "OPENAI_API_KEY");
   assert.equal(testFailure({ detail: cases[0]?.[0] ?? "" }).variable, null);
+});
+
+test("peek PDF export tracks a monotonic generation invalidated on item/path change and unmount", () => {
+  const peek = readFileSync(new URL("../components/peek.tsx", import.meta.url), "utf8");
+  assert.match(peek, /const exportGen = useRef\(0\);/);
+  assert.match(peek, /exportGen\.current \+= 1;\s*printing\.current\?\.cancel\(\);[\s\S]*?\}, \[item\.key, doc\.path\]\);/);
+  assert.match(peek, /const gen = \+\+exportGen\.current;/);
+  assert.match(peek, /await rendered\.current\.complete;\s*if \(exportGen\.current !== gen\) return;/);
+  assert.match(peek, /await rendered\.current\.images\?\.all\(\);\s*if \(exportGen\.current !== gen\) return;/);
+  assert.match(peek, /isCurrent: \(\) => exportGen\.current === gen,/);
+  assert.ok(!/isCurrent: \(\) => path === doc\.path/.test(peek), "stale always-true isCurrent closure must be gone");
+});
+
+test("markdown view advances a monotonic headingCursor instead of rescanning all headings per chunk", () => {
+  const view = readFileSync(new URL("../components/markdown-view.tsx", import.meta.url), "utf8");
+  assert.match(view, /let headingCursor = 0;/);
+  assert.match(view, /while \(headingCursor < plan\.headings\.length && \(plan\.headings\[headingCursor\] as Heading\)\.chunk === index\) headingCursor\+\+;/);
+  assert.ok(!/plan\.headings\.map\([\s\S]*?\.filter\(/.test(view), "O(chunks * headings) scan must be gone");
 });

@@ -18,7 +18,7 @@ import {
   stopJob,
   type UploadHooks,
 } from "../api/client.ts";
-import { EventStream, type StreamEvent } from "../api/events.ts";
+import { EventStream, ReconnectBackoff, type StreamEvent } from "../api/events.ts";
 import type { CreateJobResponse, Features, HistoryEntry, ItemPayload, JobOptions, JobProgress, JobSnapshot } from "../api/types.ts";
 import { placeholderJob, type ConvJob } from "../lib/conversions.ts";
 import { askNotifyPermission, notifyDone } from "../lib/notify.ts";
@@ -144,6 +144,7 @@ export function useConversions(
   const [restoreFailed, setRestoreFailed] = useState<Set<string>>(() => new Set());
   const sources = useRef(new Map<string, EventStream>());
   const generations = useRef(new Map<string, symbol>());
+  const reconnects = useRef(new ReconnectBackoff());
   const notified = useRef(new Set<string>());
   const restoredQuiet = useRef(new Set<string>());
   const itemsRef = useRef(items);
@@ -163,6 +164,7 @@ export function useConversions(
   }, []);
 
   const close = useCallback((jobId: string) => {
+    reconnects.current.cancel(jobId);
     sources.current.get(jobId)?.close();
     sources.current.delete(jobId);
   }, []);
@@ -201,7 +203,7 @@ export function useConversions(
         for (const entry of entries) if (entry.items) payloads.set(entry.job_id, entry.items);
       } else payloads = await snapshotsOf(entries, jobsRef.current, itemsRef.current, () => id === historyRequest.current);
       if (id !== historyRequest.current) return;
-      const watched = (jobId: string) => sources.current.has(jobId) || jobsRef.current[jobId]?.status === "running";
+      const watched = (jobId: string) => sources.current.has(jobId) || reconnects.current.pending(jobId) || jobsRef.current[jobId]?.status === "running";
       const now = Date.now();
       setJobs((previous) => {
         const next: Record<string, ConvJob> = {};
@@ -245,11 +247,16 @@ export function useConversions(
         }
       };
       const ended = () => {
+        reconnects.current.reset(jobId);
         close(jobId);
         void refresh();
       };
+      source.addEventListener("open", () => {
+        if (live()) reconnects.current.reset(jobId);
+      });
       source.addEventListener("snapshot", (event) => {
         if (!live()) return;
+        reconnects.current.reset(jobId);
         const snapshot = parse<JobSnapshot>(event);
         if (snapshot === null) return;
         applySnapshot(snapshot);
@@ -260,6 +267,7 @@ export function useConversions(
       });
       source.addEventListener("item", (event) => {
         if (!live()) return;
+        reconnects.current.reset(jobId);
         const payload = parse<ItemPayload>(event);
         if (payload === null) return;
         const now = Date.now();
@@ -267,6 +275,7 @@ export function useConversions(
       });
       source.addEventListener("job", (event) => {
         if (!live()) return;
+        reconnects.current.reset(jobId);
         const progress = parse<JobProgress & { persistence_error?: string }>(event);
         if (progress === null) return;
         patchJob(jobId, { status: progress.status, persistenceError: progress.persistence_error ?? null });
@@ -291,7 +300,8 @@ export function useConversions(
         if (!live()) return;
         requestCheck();
         // While CONNECTING the reader retries by itself and the service replays a
-        // snapshot. CLOSED is final: reconcile by hand or rows would spin forever.
+        // snapshot. CLOSED is final: reconcile by hand, backing off before opening
+        // another stream so a permanent refusal never spins in a tight loop.
         if (source.readyState !== EventStream.CLOSED) return;
         const lost = () => {
           const message = textRef.current.connLost();
@@ -302,21 +312,26 @@ export function useConversions(
           );
           patchJob(jobId, { status: "done" });
           notified.current.add(jobId);
+          reconnects.current.reset(jobId);
           close(jobId);
         };
         fetchSnapshot(jobId).then(
           (snapshot) => {
-            if (sources.current.get(jobId) !== source) return;
+            if (!live()) return;
             if (snapshot === null) {
               lost();
               return;
             }
             applySnapshot(snapshot);
-            if (snapshot.status === "running") listen(jobId);
-            else ended();
+            if (snapshot.status === "running") {
+              sources.current.delete(jobId);
+              reconnects.current.schedule(jobId, () => {
+                if (current()) listen(jobId);
+              });
+            } else ended();
           },
           () => {
-            if (sources.current.get(jobId) === source) lost();
+            if (live()) lost();
           },
         );
       });
@@ -331,6 +346,7 @@ export function useConversions(
       const seeds: Seed[] = created.items.map((item, index) => ({ itemId: item.item_id, name: item.name, kind: item.kind, sizeBytes: sizes[index] ?? null }));
       setItems((previous) => [...previous, ...seeds.map((seed) => seedItem(jobId, seed))]);
       writeSeeds([...readSeeds(), { jobId, label, items: seeds }]);
+      reconnects.current.reset(jobId);
       listen(jobId);
     },
     [listen],
@@ -363,6 +379,7 @@ export function useConversions(
         const jobItems = itemsRef.current.filter((candidate) => candidate.jobId === item.jobId);
         writeSeeds([...readSeeds(), { jobId: item.jobId, label: jobsRef.current[item.jobId]?.label ?? null, items: jobItems.map((row) => ({ itemId: row.itemId, name: row.name, kind: row.kind, sizeBytes: row.sizeBytes })) }]);
       }
+      reconnects.current.reset(item.jobId);
       listen(item.jobId);
     },
     [listen, patchJob],
@@ -384,6 +401,7 @@ export function useConversions(
 
   const forgetJob = useCallback((jobId: string) => {
     generations.current.delete(jobId);
+    reconnects.current.reset(jobId);
     close(jobId);
     setJobs((previous) => {
       const next = { ...previous };
@@ -539,8 +557,10 @@ export function useConversions(
           return true;
         }
         applySnapshot(snapshot);
-        if (snapshot.status === "running") listen(jobId);
-        else notified.current.add(jobId);
+        if (snapshot.status === "running") {
+          reconnects.current.reset(jobId);
+          listen(jobId);
+        } else notified.current.add(jobId);
         return true;
       } catch {
         if (generations.current.get(jobId) !== generation) return true;
@@ -582,7 +602,9 @@ export function useConversions(
 
   useEffect(() => {
     const all = sources.current;
+    const pending = reconnects.current;
     return () => {
+      pending.clear();
       for (const source of all.values()) source.close();
       all.clear();
       generations.current.clear();
