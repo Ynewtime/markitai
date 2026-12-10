@@ -422,13 +422,22 @@ fn actual_service_reports_an_unset_key_variable_before_any_request() {
         );
     }
     // Model discovery finds the same before sending anything.
-    for (body, variable) in [
+    for (body, variable, efforts) in [
         (
             json!({"provider":"deepseek","deployment_id":ids[0]}),
             "DEEPSEEK_API_KEY",
+            json!([]),
         ),
-        (json!({"provider":"deepseek"}), "DEEPSEEK_API_KEY"),
-        (json!({"provider":"openai","deployment_id":ids[1]}), unset),
+        (
+            json!({"provider":"deepseek"}),
+            "DEEPSEEK_API_KEY",
+            json!([]),
+        ),
+        (
+            json!({"provider":"openai","deployment_id":ids[1]}),
+            unset,
+            json!(["none", "minimal", "low", "medium", "high", "xhigh"]),
+        ),
     ] {
         let (status, headers, result) =
             server.request("POST", "/api/settings/llm/model-discovery", Some(&body));
@@ -438,6 +447,7 @@ fn actual_service_reports_an_unset_key_variable_before_any_request() {
             result,
             json!({"provider":body["provider"],"status":"unavailable","source":"live_api",
                 "authoritative":false,"cached":false,"stale":false,"models":[],"reason":"no_key",
+                "reasoning_efforts":efforts,
                 "key_variable":variable,
                 "detail":format!("{variable} is not set on the server, so nothing was sent")}),
             "{body}"
