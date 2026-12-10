@@ -1,6 +1,7 @@
 #import "mw_macos.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -391,6 +392,7 @@ typedef struct {
 @property (nonatomic, strong, readwrite) WKWebView *webView;
 @property (nonatomic, assign, readwrite) BOOL isReadyForAutomation;
 @property (nonatomic, strong) NSMutableSet<WKDownload *> *activeDownloads;
+@property (nonatomic, strong) NSMapTable<WKDownload *, NSDictionary<NSString *, NSString *> *> *downloadTargets;
 @property (nonatomic, strong) NSPrintOperation *activePrintOp;
 
 - (void)showPhase:(mw_phase_t)phase;
@@ -458,9 +460,13 @@ static void persist_apple_language(const char *locale_tag) {
     _cfg = *cfg;
     _inst = inst;
     _activeDownloads = [NSMutableSet set];
+    _downloadTargets = [NSMapTable strongToStrongObjectsMapTable];
 
     char tok[MW_TOKEN_HEX_LEN + 1];
-    mw_new_token(tok);
+    if (!mw_new_token(tok)) {
+        fprintf(stderr, "markitai: failed to generate random token\n");
+        return nil;
+    }
     snprintf(_openPrint, sizeof(_openPrint), "%s%s", MW_OPEN_PRINT_PREFIX, tok);
 
     _pageLang = detect_first_preferred_lang();
@@ -1448,7 +1454,6 @@ static void persist_apple_language(const char *locale_tag) {
     decideDestinationUsingResponse:(NSURLResponse *)response
                  suggestedFilename:(NSString *)suggestedFilename
                  completionHandler:(void (^)(NSURL * _Nullable))completionHandler {
-    (void)download;
     NSString *name = suggestedFilename.length > 0 ? suggestedFilename : (response.suggestedFilename ?: @"download");
     NSString *suggested = [[NSString stringWithUTF8String:_cfg.downloads_dir] stringByAppendingPathComponent:name];
     NSString *dest = [self saveAsSuggestedPath:suggested];
@@ -1456,18 +1461,46 @@ static void persist_apple_language(const char *locale_tag) {
         completionHandler(nil);
         return;
     }
-    /* WKDownload fails if destination already exists; remove after user confirmed overwrite. */
-    unlink(dest.UTF8String);
-    completionHandler([NSURL fileURLWithPath:dest]);
+    /* Download to a unique sibling temp file in the destination directory and
+     * atomically rename over dest only after completion so cancel/error never
+     * destroys an existing file. */
+    NSString *dir = [dest stringByDeletingLastPathComponent];
+    NSString *tempName = [NSString stringWithFormat:@".markitai-dl-%@", NSUUID.UUID.UUIDString];
+    NSString *tempPath = [dir stringByAppendingPathComponent:tempName];
+    [self.downloadTargets setObject:@{ @"temp": tempPath, @"dest": dest } forKey:download];
+    completionHandler([NSURL fileURLWithPath:tempPath]);
 }
 
 - (void)downloadDidFinish:(WKDownload *)download {
+    NSDictionary<NSString *, NSString *> *info = [self.downloadTargets objectForKey:download];
+    [self.downloadTargets removeObjectForKey:download];
     [self.activeDownloads removeObject:download];
+    if (info) {
+        NSString *tempPath = info[@"temp"];
+        NSString *destPath = info[@"dest"];
+        if (tempPath.length > 0 && destPath.length > 0) {
+            if (rename(tempPath.fileSystemRepresentation, destPath.fileSystemRepresentation) != 0) {
+                int saved = errno;
+                unlink(tempPath.fileSystemRepresentation);
+                const mw_texts_t *t = [self currentTexts];
+                [self showWarning:[NSString stringWithUTF8String:t->download_failed]
+                           detail:[NSString stringWithUTF8String:strerror(saved)]];
+            }
+        }
+    }
 }
 
 - (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)resumeData {
     (void)resumeData;
+    NSDictionary<NSString *, NSString *> *info = [self.downloadTargets objectForKey:download];
+    [self.downloadTargets removeObjectForKey:download];
     [self.activeDownloads removeObject:download];
+    if (info) {
+        NSString *tempPath = info[@"temp"];
+        if (tempPath.length > 0) {
+            unlink(tempPath.fileSystemRepresentation);
+        }
+    }
     if (error && !([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled)) {
         const mw_texts_t *t = [self currentTexts];
         [self showWarning:[NSString stringWithUTF8String:t->download_failed]

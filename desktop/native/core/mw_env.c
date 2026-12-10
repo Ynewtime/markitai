@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,41 +79,70 @@ static bool app_env_is_noted_locked(const char *name, size_t nlen) {
     return false;
 }
 
+static bool env_put(mw_env_t *e, const char *kv) {
+    if (!e || !kv) return false;
+    const char *eq = strchr(kv, '=');
+    size_t nlen = eq ? (size_t)(eq - kv) : strlen(kv);
+    char *dup = strdup(kv);
+    if (!dup) return false;
+
+    size_t first_match = e->count;
+    size_t w = 0;
+    for (size_t i = 0; i < e->count; i++) {
+        const char *cur = e->items[i];
+        const char *ceq = strchr(cur, '=');
+        size_t clen = ceq ? (size_t)(ceq - cur) : strlen(cur);
+        if (clen == nlen && memcmp(cur, kv, nlen) == 0) {
+            free(e->items[i]);
+            if (first_match == e->count) {
+                first_match = w;
+                e->items[w++] = dup;
+            }
+        } else {
+            e->items[w++] = e->items[i];
+        }
+    }
+    if (first_match < e->count) {
+        e->count = w;
+        e->items[e->count] = NULL;
+        return true;
+    }
+
+    char **ni = (char **)realloc(e->items, (e->count + 2) * sizeof(char *));
+    if (!ni) {
+        free(dup);
+        return false;
+    }
+    e->items = ni;
+    e->items[e->count++] = dup;
+    e->items[e->count] = NULL;
+    return true;
+}
+
 static void restore_user_env(const mw_env_t *src, mw_env_t *dst) {
     memset(dst, 0, sizeof(*dst));
     pthread_mutex_lock(&g_app_env_mu);
-    for (size_t i = 0; i < src->count; i++) {
-        const char *kv = src->items[i];
-        const char *eq = strchr(kv, '=');
-        size_t nlen = eq ? (size_t)(eq - kv) : strlen(kv);
-        if (app_env_is_noted_locked(kv, nlen)) {
-            continue;
-        }
-        /* Copy outside lock? Keep small helper push directly. */
-        char **ni = (char **)realloc(dst->items, (dst->count + 2) * sizeof(char *));
-        if (ni) {
-            dst->items = ni;
-            dst->items[dst->count] = strdup(kv);
-            if (dst->items[dst->count]) {
-                dst->count++;
-                dst->items[dst->count] = NULL;
+    if (src) {
+        for (size_t i = 0; i < src->count; i++) {
+            const char *kv = src->items[i];
+            const char *eq = strchr(kv, '=');
+            size_t nlen = eq ? (size_t)(eq - kv) : strlen(kv);
+            if (app_env_is_noted_locked(kv, nlen)) {
+                continue;
             }
+            (void)env_put(dst, kv);
         }
     }
     for (size_t i = 0; i < g_app_env_count; i++) {
         if (g_app_env[i].had_orig && g_app_env[i].orig_val) {
             mw_buf_t b;
             mw_buf_init(&b);
-            mw_buf_append_fmt(&b, "%s=%s", g_app_env[i].key, g_app_env[i].orig_val);
-            char **ni = (char **)realloc(dst->items, (dst->count + 2) * sizeof(char *));
-            if (ni && b.data) {
-                dst->items = ni;
-                dst->items[dst->count] = mw_buf_detach(&b);
-                dst->count++;
-                dst->items[dst->count] = NULL;
-            } else {
+            if (!mw_buf_append_fmt(&b, "%s=%s", g_app_env[i].key, g_app_env[i].orig_val) || !b.data) {
                 mw_buf_free(&b);
+                continue;
             }
+            (void)env_put(dst, b.data);
+            mw_buf_free(&b);
         }
     }
     pthread_mutex_unlock(&g_app_env_mu);
@@ -155,12 +185,24 @@ const char *mw_env_get(const mw_env_t *e, const char *key) {
     return found;
 }
 
-static void copy_current_env(mw_env_t *out) {
+void mw_env_snapshot(mw_env_t *out) {
     memset(out, 0, sizeof(*out));
     if (!environ) return;
     for (char **p = environ; *p; p++) {
-        env_push(out, *p);
+        (void)env_push(out, *p);
     }
+}
+
+void mw_env_clone(const mw_env_t *src, mw_env_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!src) return;
+    for (size_t i = 0; i < src->count; i++) {
+        (void)env_push(out, src->items[i]);
+    }
+}
+
+static void copy_current_env(mw_env_t *out) {
+    mw_env_snapshot(out);
 }
 
 bool mw_has_terminal(void) {
@@ -230,18 +272,18 @@ void mw_build_child_env(const mw_env_t *login, const char *token, const char *la
             eq_ci_n(kv, nlen, "MARKITAI_READY_FD")) {
             continue;
         }
-        env_push(out, kv);
+        (void)env_put(out, kv);
     }
     const char *orig_home = mw_env_get(&restored, "MARKITAI_HOME");
     if (orig_home && orig_home[0]) {
         char buf[1200];
         snprintf(buf, sizeof(buf), "MARKITAI_HOME=%s", home ? home : "");
-        env_push(out, buf);
+        (void)env_put(out, buf);
     }
     {
         char buf[256];
         snprintf(buf, sizeof(buf), "MARKITAI_SERVE_TOKEN=%s", token ? token : "");
-        env_push(out, buf);
+        (void)env_put(out, buf);
     }
     const char *v_lang = mw_env_get(&restored, "LANG");
     const char *v_lcall = mw_env_get(&restored, "LC_ALL");
@@ -252,21 +294,38 @@ void mw_build_child_env(const mw_env_t *login, const char *token, const char *la
         const char *loc = (lang_code && strcmp(lang_code, "zh") == 0) ? "zh_CN.UTF-8" : "en_US.UTF-8";
         char buf[64];
         snprintf(buf, sizeof(buf), "LANG=%s", loc);
-        env_push(out, buf);
+        (void)env_put(out, buf);
     }
     mw_env_free(&restored);
 }
 
-void mw_build_fallback_env(mw_env_t *out) {
-    mw_env_t cur;
-    copy_current_env(&cur);
-    restore_user_env(&cur, out);
-    mw_env_free(&cur);
+static void resolve_home_from_env(const mw_env_t *env, char *out, size_t cap) {
+    const char *h = mw_env_get(env, "HOME");
+    if (h && h[0]) {
+        snprintf(out, cap, "%s", h);
+        return;
+    }
+    struct passwd pw;
+    struct passwd *res = NULL;
+    char pbuf[1024];
+    if (getpwuid_r(getuid(), &pw, pbuf, sizeof(pbuf), &res) == 0 && res && res->pw_dir && res->pw_dir[0]) {
+        snprintf(out, cap, "%s", res->pw_dir);
+        return;
+    }
+    if (cap > 0) out[0] = '\0';
+}
+
+void mw_build_fallback_env_from(const mw_env_t *base_env, mw_env_t *out) {
+    restore_user_env(base_env, out);
     const char *cur_path = mw_env_get(out, "PATH");
     char home[1024];
-    mw_user_home(home, sizeof(home));
+    resolve_home_from_env(out, home, sizeof(home));
     char local_bin[1100];
-    snprintf(local_bin, sizeof(local_bin), "%s/.local/bin", home);
+    if (home[0]) {
+        snprintf(local_bin, sizeof(local_bin), "%s/.local/bin", home);
+    } else {
+        local_bin[0] = '\0';
+    }
 
     const char *extras[3] = {"/opt/homebrew/bin", "/usr/local/bin", local_bin};
     mw_buf_t p;
@@ -297,8 +356,17 @@ void mw_build_fallback_env(mw_env_t *out) {
             mw_buf_append_str(&p, extras[i]);
         }
     }
-    env_push(out, p.data);
+    if (p.data) {
+        (void)env_put(out, p.data);
+    }
     mw_buf_free(&p);
+}
+
+void mw_build_fallback_env(mw_env_t *out) {
+    mw_env_t cur;
+    copy_current_env(&cur);
+    mw_build_fallback_env_from(&cur, out);
+    mw_env_free(&cur);
 }
 
 bool mw_parse_login_env(const char *data, size_t len, const char *marker, mw_env_t *out, char *err_buf, size_t err_cap) {
@@ -352,8 +420,8 @@ bool mw_parse_login_env(const char *data, size_t len, const char *marker, mw_env
     return false;
 }
 
-static const char *login_shell_path(void) {
-    const char *sh = getenv("SHELL");
+static const char *login_shell_path(const mw_env_t *base) {
+    const char *sh = mw_env_get(base, "SHELL");
     if (sh && sh[0]) return sh;
 #if defined(__APPLE__)
     return "/bin/zsh";
@@ -375,7 +443,7 @@ static uint64_t fnv1a_update(uint64_t h, const void *data, size_t len) {
  * systemd environment.d, Hyprland/GNOME/KDE sessions or launchctl setenv) so
  * changing or clearing them invalidates env-cache.json on relaunch even when
  * shell startup files were not edited. */
-static uint64_t inherited_net_env_hash(void) {
+static uint64_t inherited_net_env_hash(const mw_env_t *base) {
     static const char *const keys[] = {
         "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
         "https_proxy", "http_proxy", "all_proxy", "no_proxy",
@@ -383,7 +451,7 @@ static uint64_t inherited_net_env_hash(void) {
     };
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-        const char *v = getenv(keys[i]);
+        const char *v = mw_env_get(base, keys[i]);
         h = fnv1a_update(h, keys[i], strlen(keys[i]));
         h = fnv1a_update(h, "=", 1);
         if (v) {
@@ -397,10 +465,10 @@ static uint64_t inherited_net_env_hash(void) {
     return h;
 }
 
-static char *shell_fingerprint(const char *home) {
-    const char *zdot = getenv("ZDOTDIR");
+static char *shell_fingerprint(const mw_env_t *base, const char *home) {
+    const char *zdot = mw_env_get(base, "ZDOTDIR");
     if (!zdot || !zdot[0]) zdot = home ? home : "";
-    const char *mkhome = getenv("MARKITAI_HOME");
+    const char *mkhome = mw_env_get(base, "MARKITAI_HOME");
     if (!mkhome) mkhome = "";
 
     mw_buf_t b;
@@ -437,7 +505,7 @@ static char *shell_fingerprint(const char *home) {
             mw_buf_append_fmt(&b, "%llx:%llx", (unsigned long long)st.st_size, (unsigned long long)ns);
         }
     }
-    mw_buf_append_fmt(&b, "|p:%016llx", (unsigned long long)inherited_net_env_hash());
+    mw_buf_append_fmt(&b, "|p:%016llx", (unsigned long long)inherited_net_env_hash(base));
     return mw_buf_detach(&b);
 }
 
@@ -539,9 +607,12 @@ static void write_env_cache(const char *path, const char *shell, const char *hom
     mw_buf_free(&b);
 }
 
-static bool run_shell_env(const char *shell, const _Atomic int *cancel_flag, mw_env_t *out, char *err_buf, size_t err_cap) {
+static bool run_shell_env(const mw_env_t *base_env, const char *shell, const _Atomic int *cancel_flag, mw_env_t *out, char *err_buf, size_t err_cap) {
     char tok[MW_TOKEN_HEX_LEN + 1];
-    mw_new_token(tok);
+    if (!mw_new_token(tok)) {
+        snprintf(err_buf, err_cap, "failed to generate random marker");
+        return false;
+    }
     char marker[48];
     snprintf(marker, sizeof(marker), "markitai-env-%.16s", tok);
 
@@ -569,10 +640,8 @@ static bool run_shell_env(const char *shell, const _Atomic int *cancel_flag, mw_
         return false;
     }
 
-    mw_env_t shell_cur, shell_user;
-    copy_current_env(&shell_cur);
-    restore_user_env(&shell_cur, &shell_user);
-    mw_env_free(&shell_cur);
+    mw_env_t shell_user;
+    restore_user_env(base_env, &shell_user);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -732,37 +801,45 @@ static bool run_shell_env(const char *shell, const _Atomic int *cancel_flag, mw_
     return ok;
 }
 
-bool mw_resolve_cached_login_env(const char *cache_path, const _Atomic int *cancel_flag,
+bool mw_resolve_cached_login_env(const mw_env_t *base_env, const char *cache_path,
+                                 const _Atomic int *cancel_flag,
                                  mw_env_t *out, char *err_buf, size_t err_cap) {
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    mw_env_t snap;
+    const mw_env_t *base = base_env;
+    if (!base) {
+        copy_current_env(&snap);
+        base = &snap;
+    }
     if (mw_has_terminal()) {
-        mw_env_t cur;
-        copy_current_env(&cur);
-        restore_user_env(&cur, out);
-        mw_env_free(&cur);
+        restore_user_env(base, out);
+        if (!base_env) mw_env_free(&snap);
         return true;
     }
-    const char *shell = login_shell_path();
-    const char *home = getenv("HOME");
+    const char *shell = login_shell_path(base);
+    const char *home = mw_env_get(base, "HOME");
     if (!home) home = "";
-    char *key = shell_fingerprint(home);
+    char *key = shell_fingerprint(base, home);
     if (cache_path && cache_path[0] && home[0] && key) {
         if (read_env_cache(cache_path, shell, home, key, out)) {
             free(key);
+            if (!base_env) mw_env_free(&snap);
             return true;
         }
     }
     char raw_err[512];
     raw_err[0] = '\0';
-    if (run_shell_env(shell, cancel_flag, out, raw_err, sizeof(raw_err))) {
+    if (run_shell_env(base, shell, cancel_flag, out, raw_err, sizeof(raw_err))) {
         if (cache_path && cache_path[0] && home[0] && key) {
             write_env_cache(cache_path, shell, home, key, out);
         }
         free(key);
+        if (!base_env) mw_env_free(&snap);
         return true;
     }
     free(key);
-    mw_build_fallback_env(out);
+    mw_build_fallback_env_from(base, out);
     if (err_buf) snprintf(err_buf, err_cap, "%s: %s", shell, raw_err);
+    if (!base_env) mw_env_free(&snap);
     return false;
 }

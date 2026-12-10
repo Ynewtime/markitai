@@ -581,3 +581,42 @@ func TestLoopbackGetSupportsChunkedTransferEncoding(t *testing.T) {
 		t.Error("expected supervised=true")
 	}
 }
+
+func TestAwaitReadyClosesPipeOnCancel(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	// Pick an unused port so probe() fails immediately without connecting.
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := Port(l.Addr().(*net.TCPAddr).Port)
+	_ = l.Close()
+
+	s := &Sidecar{
+		cfg:    Config{ReadyTimeout: 5 * time.Second},
+		events: make(chan event, 4),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		s.awaitReady(ctx, child{PID: 1, Port: port, Token: "tok"}, 0, r)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("awaitReady did not return after context cancel")
+	}
+	// readyR must be closed deterministically when awaitReady returns, even while w is still open.
+	var b [1]byte
+	if _, err := r.Read(b[:]); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected readyR to be closed (os.ErrClosed), got err=%v", err)
+	}
+}

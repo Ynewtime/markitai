@@ -297,8 +297,10 @@ class SetupShTests(unittest.TestCase):
         self.assertFalse((current / "markitai").exists())
         receipt = (current / "receipt").read_text()
         self.assertIn("version=2.0.0", receipt)
+        expected_bin_sha = hashlib.sha256((bin_dir / "markitai").read_bytes()).hexdigest()
         # What `markitai update` reads to update this install in place.
-        for line in [f"base={self.releases.base}", "installer=setup.sh", "format=1", f"bin_dir={bin_dir}"]:
+        for line in [f"base={self.releases.base}", "installer=setup.sh", "format=1",
+                     f"bin_dir={bin_dir}", f"binary_sha256={expected_bin_sha}"]:
             self.assertIn(line + "\n", receipt)
         self.assertIn("markitai update", result.stdout)
         self.assertIn("SHA-256 verified", result.stdout)
@@ -334,6 +336,41 @@ class SetupShTests(unittest.TestCase):
         self.assertFalse((self.home / ".local/bin/markitai").exists())
         self.assertEqual(self.run_setup("--uninstall").returncode, 0)
         self.assertEqual((current / "notes.txt").read_text(), "mine")
+
+    def test_uninstall_requires_receipt_and_matching_binary_sha256(self):
+        bin_dir = self.home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        foreign = bin_dir / "markitai"
+        foreign.write_text("#!/bin/sh\necho custom-cargo-build\n")
+        foreign.chmod(0o755)
+        # Without a receipt, uninstall must not delete a foreign markitai binary.
+        res = self.run_setup("--uninstall")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(foreign.is_file())
+        self.assertIn("No markitai installed", res.stdout)
+
+        # Install cleanly, then replace binary -> hash mismatch keeps the replaced binary.
+        self.assertEqual(self.run_setup().returncode, 0)
+        foreign.write_text("#!/bin/sh\necho replaced-by-user\n")
+        foreign.chmod(0o755)
+        res = self.run_setup("--uninstall")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(foreign.is_file())
+        self.assertEqual(foreign.read_text(), "#!/bin/sh\necho replaced-by-user\n")
+        self.assertIn("left alone", res.stdout)
+        self.assertFalse((self.home / ".local/share/markitai").exists())
+
+        # Legacy receipt without binary_sha256 remains uninstallable (backward compatibility).
+        self.assertEqual(self.run_setup().returncode, 0)
+        receipt_path = self.home / ".local/share/markitai/current/receipt"
+        legacy = "\n".join(
+            line for line in receipt_path.read_text().splitlines() if not line.startswith("binary_sha256=")
+        ) + "\n"
+        receipt_path.write_text(legacy)
+        res = self.run_setup("--uninstall")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(foreign.exists())
+        self.assertFalse((self.home / ".local/share/markitai").exists())
 
     def test_no_hash_tool_says_so(self):
         tools = self.work / "no-hash-tools"
@@ -612,20 +649,32 @@ Assert ($failed -and (Get-Content -Raw (Join-Path $install "NOTICE")).Trim() -eq
 Assert ((Get-Content -Raw (Join-Path $install "markitai.exe")) -eq "exe 2.0.1") "and keeps the installed release"
 Remove-Item -LiteralPath (Join-Path $install "NOTICE")
 
-# A failure halfway through the swap puts the previous release back.
+# A failure halfway through the swap writes a journal first and puts the previous release back.
 $script:FailMove = "markitai-mcp.exe"
+$script:SawSwapJournal = $false
 function Move-Item {
     [CmdletBinding()] param([string]$LiteralPath, [string]$Destination)
+    if (@(Get-ChildItem -LiteralPath $install -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\.markitai-swap-[0-9a-f]{32}$' }).Count -gt 0) {
+        $script:SawSwapJournal = $true
+    }
     if ($script:FailMove -and (Split-Path -Leaf $Destination) -eq $script:FailMove) { $script:FailMove = $null; throw "disk full" }
     Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination
 }
 $failed = $false; try { Install-Release $second $install @{ Version = "2.0.2" } "x86_64-pc-windows-msvc" } catch { $failed = $true }
 Assert $failed "the swap failed"
+Assert $script:SawSwapJournal "Complete-Install wrote .markitai-swap-<id> before the first Move-Item"
 foreach ($name in @("markitai.exe", "markitai-mcp.exe")) { Assert ((Get-Content -Raw (Join-Path $install $name)) -eq "exe 2.0.1") "$name restored" }
 Assert (Test-Path (Join-Path $install "licenses/example/LICENSE")) "licenses restored"
 Assert ((Get-Content -Raw (Join-Path $install "receipt")) -match "version=2.0.1") "receipt restored"
 Assert (@(Get-ChildItem $install -Force | Where-Object { $_.Name -match '\.old-[0-9a-f]{32}$|^\.markitai-' }).Count -eq 0) "nothing left aside"
 Remove-Item function:Move-Item
+
+# Unresolved swap journals abort Install-Release instead of continuing blindly.
+$origRestore = ${function:Restore-Swaps}
+function Restore-Swaps { param([string]$Directory) return @("deadbeef" * 4) }
+$failed = $false; try { Install-Release $second $install @{ Version = "2.0.2" } "x86_64-pc-windows-msvc" } catch { $failed = $true }
+Assert $failed "unresolved swap journal aborts Install-Release"
+Set-Item function:Restore-Swaps $origRestore
 
 # A `markitai update` killed between its renames left its journal: undone.
 $id = "ab" * 16

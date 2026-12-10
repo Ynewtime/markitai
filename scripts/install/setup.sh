@@ -73,6 +73,7 @@ msg() {
             off_path_fix) echo "把它加入 PATH，然后打开新终端" ;;
             shadowed) echo "PATH 中更靠前的另一个 markitai 会被优先使用" ;;
             alias_skipped) echo "已存在同名命令，未覆盖" ;;
+            binary_kept) echo "此命令已被替换，未删除" ;;
             convert_file) echo "转换文件" ;;
             interactive) echo "交互模式" ;;
             web_ui) echo "启动 Web UI" ;;
@@ -133,6 +134,7 @@ msg() {
         off_path_fix) echo "Add it to PATH, then open a new terminal" ;;
         shadowed) echo "Another markitai comes first on PATH and runs instead" ;;
         alias_skipped) echo "A command of that name exists; left alone" ;;
+        binary_kept) echo "This command was replaced; left alone" ;;
         convert_file) echo "Convert a file" ;;
         interactive) echo "Interactive mode" ;;
         web_ui) echo "Start Web UI" ;;
@@ -363,7 +365,8 @@ resolve_release() {
 # $SHARE_ROOT/current is replaced whole on every install and removed by
 # --uninstall; only a folder holding this script's receipt is its own.
 owned_current() {
-    grep -q '^version=' "$SHARE_ROOT/current/receipt" 2>/dev/null
+    [ -f "$SHARE_ROOT/current/receipt" ] && [ ! -L "$SHARE_ROOT/current/receipt" ] &&
+        grep -q '^version=' "$SHARE_ROOT/current/receipt" 2>/dev/null
 }
 
 check_share_folder() {
@@ -420,6 +423,7 @@ install_release() {
     { cp "$_unpacked/markitai" "$STAGED" && chmod 755 "$STAGED"; } 2>"$WORK/error" || fail_install
     remove_python_markitai
     # Renaming over the old executable is atomic, and a running markitai keeps its file.
+    _bin_sha256=$(sha256_of "$STAGED") || fail "$(msg error_hash_tool)"
     mv -f "$STAGED" "$BIN_DIR/markitai" 2>"$WORK/error" || fail_install
     STAGED=""
     link_alias markitai-mcp
@@ -430,8 +434,8 @@ install_release() {
         mkdir -p "$SHARE_ROOT" &&
             rm -rf "$SHARE_ROOT/current.new" "$SHARE_ROOT/current.old" &&
             mv "$_unpacked" "$SHARE_ROOT/current.new" &&
-            printf 'version=%s\ntarget=%s\nbin_dir=%s\nbase=%s\ninstaller=setup.sh\nformat=1\n' \
-                "$VERSION" "$TARGET" "$BIN_DIR" "$BASE" >"$SHARE_ROOT/current.new/receipt" &&
+            printf 'version=%s\ntarget=%s\nbin_dir=%s\nbase=%s\ninstaller=setup.sh\nformat=1\nbinary_sha256=%s\n' \
+                "$VERSION" "$TARGET" "$BIN_DIR" "$BASE" "$_bin_sha256" >"$SHARE_ROOT/current.new/receipt" &&
             { [ ! -d "$SHARE_ROOT/current" ] || mv "$SHARE_ROOT/current" "$SHARE_ROOT/current.old"; } &&
             mv "$SHARE_ROOT/current.new" "$SHARE_ROOT/current" &&
             rm -rf "$SHARE_ROOT/current.old"
@@ -544,24 +548,44 @@ getting_started() {
 
 uninstall() {
     intro "$(msg welcome_uninstall)"
-    _bin=$BIN_DIR
-    if [ -f "$SHARE_ROOT/current/receipt" ]; then
-        _recorded=$(sed -n 's/^bin_dir=//p' "$SHARE_ROOT/current/receipt")
-        [ -z "$_recorded" ] || _bin=$_recorded
-    fi
     _removed=false
-    for _name in mkai markitai-mcp; do
-        if [ -L "$_bin/$_name" ] && [ "$(readlink "$_bin/$_name")" = markitai ]; then
-            rm -f "$_bin/$_name"
-            ok "$(msg removed): $(pretty "$_bin/$_name")"
-        fi
-    done
-    if [ -f "$_bin/markitai" ] && [ ! -L "$_bin/markitai" ]; then
-        rm -f "$_bin/markitai"
-        ok "$(msg removed): $(pretty "$_bin/markitai")"
-        _removed=true
-    fi
     if owned_current; then
+        _receipt="$SHARE_ROOT/current/receipt"
+        _bin=$(sed -n 's/^bin_dir=//p' "$_receipt" | head -n 1)
+        _recorded_sha=$(sed -n 's/^binary_sha256=//p' "$_receipt" | head -n 1)
+        _delete_bin=false
+        if [ -n "$_bin" ] && [ -f "$_bin/markitai" ] && [ ! -L "$_bin/markitai" ]; then
+            if [ -z "$_recorded_sha" ]; then
+                # Backward compatibility with receipts written before binary_sha256 was recorded.
+                _delete_bin=true
+            else
+                _actual_sha=$(sha256_of "$_bin/markitai" 2>/dev/null || true)
+                if [ "$_actual_sha" = "$_recorded_sha" ]; then
+                    _delete_bin=true
+                else
+                    warn "$(msg binary_kept): $(pretty "$_bin/markitai")"
+                fi
+            fi
+        fi
+        if [ "$_delete_bin" = true ]; then
+            for _name in mkai markitai-mcp; do
+                if [ -L "$_bin/$_name" ] && [ "$(readlink "$_bin/$_name")" = markitai ]; then
+                    rm -f "$_bin/$_name"
+                    ok "$(msg removed): $(pretty "$_bin/$_name")"
+                fi
+            done
+            rm -f "$_bin/markitai"
+            ok "$(msg removed): $(pretty "$_bin/markitai")"
+            _removed=true
+        elif [ -n "$_bin" ] && [ ! -e "$_bin/markitai" ] && [ ! -L "$_bin/markitai" ]; then
+            for _name in mkai markitai-mcp; do
+                if [ -L "$_bin/$_name" ] && [ "$(readlink "$_bin/$_name")" = markitai ]; then
+                    rm -f "$_bin/$_name"
+                    ok "$(msg removed): $(pretty "$_bin/$_name")"
+                    _removed=true
+                fi
+            done
+        fi
         rm -rf "$SHARE_ROOT/current"
         rmdir "$SHARE_ROOT" 2>/dev/null || true
         ok "$(msg removed): $(pretty "$SHARE_ROOT/current")"

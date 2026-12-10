@@ -626,10 +626,22 @@ function Complete-Install {
     $names = @($Stage.Receipt.Names) + @("receipt")
     $old = @()
     if ($Previous) { $old = @($Previous.Names) }
+    $plannedAside = @(@($old) + $names | Select-Object -Unique | Where-Object {
+        Test-Path -LiteralPath ([IO.Path]::Combine($Directory, $_))
+    })
+    $journal = [IO.Path]::Combine($Directory, ".markitai-swap-$id")
+    $journalLines = @("format=1") + @($plannedAside | ForEach-Object { "aside=$_" }) + @($names | ForEach-Object { "place=$_" })
+    try {
+        [IO.File]::WriteAllText($journal, (($journalLines -join "`n") + "`n"))
+    } catch {
+        $problem = $_.Exception.Message
+        Remove-Item -LiteralPath $Stage.Path -Recurse -Force -ErrorAction SilentlyContinue
+        Stop-Setup (Msg "error_install") $problem
+    }
     $aside = New-Object System.Collections.ArrayList
     $placed = New-Object System.Collections.ArrayList
     try {
-        foreach ($name in @(@($old) + $names | Select-Object -Unique)) {
+        foreach ($name in $plannedAside) {
             $path = [IO.Path]::Combine($Directory, $name)
             if (-not (Test-Path -LiteralPath $path)) { continue }
             Move-Item -LiteralPath $path -Destination "$path.old-$id"
@@ -641,16 +653,26 @@ function Complete-Install {
         }
     } catch {
         $problem = $_.Exception.Message
+        $rolledBack = $true
         foreach ($name in $placed) {
-            Remove-Item -LiteralPath ([IO.Path]::Combine($Directory, $name)) -Recurse -Force -ErrorAction SilentlyContinue
+            $path = [IO.Path]::Combine($Directory, $name)
+            if (Test-Path -LiteralPath $path) {
+                try { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop } catch { $rolledBack = $false }
+            }
         }
         foreach ($name in $aside) {
             $path = [IO.Path]::Combine($Directory, $name)
-            Move-Item -LiteralPath "$path.old-$id" -Destination $path -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath "$path.old-$id") {
+                try { Move-Item -LiteralPath "$path.old-$id" -Destination $path -ErrorAction Stop } catch { $rolledBack = $false }
+            }
+        }
+        if ($rolledBack) {
+            Remove-Item -LiteralPath $journal -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $Stage.Path -Recurse -Force -ErrorAction SilentlyContinue
         Stop-Setup (Msg "error_install") $problem
     }
+    Remove-Item -LiteralPath $journal -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Stage.Path -Recurse -Force -ErrorAction SilentlyContinue
     $inUse = $false
     foreach ($name in $aside) {
@@ -665,7 +687,12 @@ function Complete-Install {
 function Install-Release {
     param([string]$Unpacked, [string]$Directory, [hashtable]$Release, [string]$Target)
     # A killed update's swap is undone first: its old receipt comes back.
-    if (Test-Path -LiteralPath $Directory) { [void](Restore-Swaps $Directory) }
+    if (Test-Path -LiteralPath $Directory) {
+        $stuck = @(Restore-Swaps $Directory)
+        if ($stuck.Count) {
+            Stop-Setup (Msg "error_install") "${Directory}: unresolved swap journal ($($stuck -join ', '))"
+        }
+    }
     $previous = Read-Receipt $Directory
     $stage = New-Staging $Unpacked $Directory $Release $Target $previous
     # Only now, with the new release staged, does uv's Python markitai go.
@@ -908,7 +935,12 @@ function Write-GettingStarted {
 function Invoke-Uninstall {
     Write-Intro (Msg "welcome_uninstall")
     $directory = Get-DefaultInstallDirectory
-    if (Test-Path -LiteralPath $directory) { [void](Restore-Swaps $directory) }
+    if (Test-Path -LiteralPath $directory) {
+        $stuck = @(Restore-Swaps $directory)
+        if ($stuck.Count) {
+            Stop-Setup (Msg "error_install") "${directory}: unresolved swap journal ($($stuck -join ', '))"
+        }
+    }
     $receipt = Read-Receipt $directory
     if ($receipt) {
         if (Remove-Names $directory (@($receipt.Names) + @("receipt"))) { Write-Info (Msg "old_in_use") }

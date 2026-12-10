@@ -1018,10 +1018,37 @@ def linux_install_sh(config, version, goarch):
         '\tarchive="$script_dir/$archive_name"\n'
         '\t[ -f "$archive" ] || fail "archive not found: $archive"\n'
         '\tmkdir -p "$HOME/.local" "$bin_dir" "$data_home/applications"\n'
-        '\trm -rf "$app_dir"\n'
-        '\tmkdir -p "$app_dir"\n'
-        '\ttar -xzf "$archive" -C "$app_dir"\n'
-        '\tchmod +x "$app_dir/$cmd_name" "$app_dir/bin/markitai"\n'
+        '\tstage_dir="$app_dir.new.$$"\n'
+        '\tbackup_dir="$app_dir.old.$$"\n'
+        '\trm -rf "$stage_dir" "$backup_dir"\n'
+        '\tmkdir -p "$stage_dir"\n'
+        '\tif ! tar -xzf "$archive" -C "$stage_dir"; then\n'
+        '\t\trm -rf "$stage_dir"\n'
+        '\t\tfail "failed to extract archive: $archive"\n'
+        "\tfi\n"
+        '\tif [ ! -f "$stage_dir/$cmd_name" ] || [ ! -f "$stage_dir/bin/markitai" ]; then\n'
+        '\t\trm -rf "$stage_dir"\n'
+        '\t\tfail "archive is missing expected binaries"\n'
+        "\tfi\n"
+        '\tchmod +x "$stage_dir/$cmd_name" "$stage_dir/bin/markitai"\n'
+        "\thad_prev=0\n"
+        '\tif [ -e "$app_dir" ]; then\n'
+        '\t\tif ! mv "$app_dir" "$backup_dir"; then\n'
+        '\t\t\trm -rf "$stage_dir"\n'
+        '\t\t\tfail "failed to back up existing installation"\n'
+        "\t\tfi\n"
+        "\t\thad_prev=1\n"
+        "\tfi\n"
+        '\tif ! mv "$stage_dir" "$app_dir"; then\n'
+        '\t\trm -rf "$stage_dir"\n'
+        '\t\tif [ "$had_prev" -eq 1 ]; then\n'
+        '\t\t\tmv "$backup_dir" "$app_dir" || true\n'
+        "\t\tfi\n"
+        '\t\tfail "failed to install into $app_dir"\n'
+        "\tfi\n"
+        '\tif [ "$had_prev" -eq 1 ]; then\n'
+        '\t\trm -rf "$backup_dir"\n'
+        "\tfi\n"
         '\tln -sfn "$app_dir/$cmd_name" "$bin_dir/$cmd_name"\n'
         '\tif [ -f "$app_dir/$name.desktop" ]; then\n'
         "\t\tsed -e \"s|^Exec=.*|Exec=\\\"$app_dir/$cmd_name\\\"|\" "

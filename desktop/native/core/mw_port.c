@@ -1,31 +1,52 @@
 #include "mw_core.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
-void mw_new_token(char out[MW_TOKEN_HEX_LEN + 1]) {
+bool mw_new_token(char out[MW_TOKEN_HEX_LEN + 1]) {
+    if (!out) return false;
+    out[0] = '\0';
     unsigned char raw[32];
 #if defined(__APPLE__)
     arc4random_buf(raw, sizeof(raw));
+#elif defined(__linux__)
+    size_t got = 0;
+    while (got < sizeof(raw)) {
+        ssize_t r = getrandom(raw + got, sizeof(raw) - got, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        got += (size_t)r;
+    }
 #else
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
     size_t got = 0;
-    if (fd >= 0) {
-        while (got < sizeof(raw)) {
-            ssize_t r = read(fd, raw + got, sizeof(raw) - got);
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        close(fd);
-    }
     while (got < sizeof(raw)) {
-        raw[got++] = (unsigned char)(rand() & 0xFF);
+        ssize_t r = read(fd, raw + got, sizeof(raw) - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (r == 0) {
+            close(fd);
+            return false;
+        }
+        got += (size_t)r;
     }
+    close(fd);
 #endif
     static const char HEX[] = "0123456789abcdef";
     for (size_t i = 0; i < sizeof(raw); i++) {
@@ -33,6 +54,7 @@ void mw_new_token(char out[MW_TOKEN_HEX_LEN + 1]) {
         out[2 * i + 1] = HEX[raw[i] & 0xF];
     }
     out[MW_TOKEN_HEX_LEN] = '\0';
+    return true;
 }
 
 bool mw_port_free(uint16_t port) {

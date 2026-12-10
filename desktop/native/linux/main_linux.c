@@ -23,7 +23,10 @@ static void resolve_exe_dir(char *out, size_t cap) {
             return;
         }
     }
-    snprintf(out, cap, ".");
+    if (getcwd(out, cap) != NULL) {
+        return;
+    }
+    snprintf(out, cap, "/");
 }
 
 static void resolve_xdg_dir(const char *env_name, const char *home, const char *fallback_rel,
@@ -83,7 +86,18 @@ int main(int argc, const char *argv[]) {
     snprintf(cfg.program_path, sizeof(cfg.program_path), "%.960s/bin/markitai", exe_dir);
     struct stat st;
     if (stat(cfg.program_path, &st) != 0) {
-        snprintf(cfg.program_path, sizeof(cfg.program_path), "resources/linux-amd64/bin/markitai");
+#if defined(__aarch64__)
+        const char *fallback = "resources/linux-arm64/bin/markitai";
+#else
+        const char *fallback = "resources/linux-amd64/bin/markitai";
+#endif
+        char real[PATH_MAX];
+        if (realpath(fallback, real) != NULL) {
+            size_t rlen = strlen(real);
+            if (rlen < sizeof(cfg.program_path)) {
+                memcpy(cfg.program_path, real, rlen + 1);
+            }
+        }
     }
     snprintf(cfg.icon_path, sizeof(cfg.icon_path), "%.960s/markitai.png", exe_dir);
 

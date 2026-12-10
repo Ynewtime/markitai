@@ -837,6 +837,40 @@ class LinuxPackageTests(unittest.TestCase):
         self.assertTrue(cli.is_file())
         self.assertEqual(cli.read_text(encoding="utf-8"), "#!/bin/sh\necho user-cli\n")
 
+    def test_install_sh_preserves_existing_app_on_corrupt_or_incomplete_archive(self):
+        if os.name == "nt" or not shutil.which("sh"):
+            self.skipTest("install.sh runs on Linux; this needs a POSIX sh")
+        out = self.build()
+        script = out / "install.sh"
+        archive = next(out.glob("*.tar.gz"))
+        home = self.directory / "home-atomic"
+        environment = {"PATH": os.environ["PATH"], "HOME": str(home), "MARKITAI_HOME": str(home / ".markitai")}
+        res = bounded_run.run(["sh", str(script)], env=environment, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        app_dir = home / ".local/markitai.app"
+        marker = app_dir / "existing-marker"
+        marker.write_text("previous-install", encoding="utf-8")
+
+        # Corrupt archive must fail without destroying the working installation.
+        archive.write_bytes(b"not a valid gzip archive")
+        bad = bounded_run.run(["sh", str(script)], env=environment, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "previous-install")
+        self.assertEqual(list((home / ".local").glob("markitai.app.new.*")), [])
+        self.assertEqual(list((home / ".local").glob("markitai.app.old.*")), [])
+
+        # Archive missing expected binaries must also preserve the working installation.
+        with tarfile.open(archive, "w:gz") as tf:
+            info = tarfile.TarInfo("README.txt")
+            data = b"incomplete\n"
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        missing = bounded_run.run(["sh", str(script)], env=environment, text=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "previous-install")
+        self.assertEqual(list((home / ".local").glob("markitai.app.new.*")), [])
+        self.assertEqual(list((home / ".local").glob("markitai.app.old.*")), [])
+
     def test_uninstall_removes_the_mime_cache_it_leaves_with_no_type(self):
         if os.name == "nt" or not shutil.which("sh"):
             self.skipTest("install.sh runs on Linux; this needs a POSIX sh")

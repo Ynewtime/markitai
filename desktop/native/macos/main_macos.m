@@ -1,4 +1,5 @@
 #import "mw_macos.h"
+#include <limits.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,10 +7,10 @@
 #include <unistd.h>
 
 static void resolve_program_path(char *out, size_t cap) {
-    uint32_t sz = (uint32_t)cap;
-    char exe[1024];
+    char exe[PATH_MAX];
+    uint32_t sz = (uint32_t)sizeof(exe);
     if (_NSGetExecutablePath(exe, &sz) == 0) {
-        char real[1024];
+        char real[PATH_MAX];
         const char *p = realpath(exe, real) ? real : exe;
         /* Packaged layout: <App>.app/Contents/MacOS/<Exe> -> <App>.app/Contents/Resources/bin/markitai */
         char *macos = strstr(p, "/Contents/MacOS/");
@@ -19,7 +20,22 @@ static void resolve_program_path(char *out, size_t cap) {
             return;
         }
     }
-    snprintf(out, cap, "resources/darwin-arm64/bin/markitai");
+#if defined(__x86_64__)
+    const char *fallback = "resources/darwin-amd64/bin/markitai";
+#else
+    const char *fallback = "resources/darwin-arm64/bin/markitai";
+#endif
+    char real[PATH_MAX];
+    if (realpath(fallback, real) != NULL) {
+        snprintf(out, cap, "%s", real);
+        return;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        snprintf(out, cap, "%s/%s", cwd, fallback);
+        return;
+    }
+    snprintf(out, cap, "/%s", fallback);
 }
 
 int main(int argc, const char *argv[]) {
@@ -83,6 +99,10 @@ int main(int argc, const char *argv[]) {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         MWAppController *controller = [[MWAppController alloc] initWithConfig:&cfg instance:inst];
+        if (!controller) {
+            mw_instance_release(inst);
+            return 1;
+        }
         app.delegate = controller;
         [app run];
     }

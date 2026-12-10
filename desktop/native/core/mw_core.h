@@ -341,7 +341,7 @@ void mw_memory_set_theme(mw_memory_t *m, mw_theme_t theme);
 int mw_memory_save(mw_memory_t *m);
 
 /* ---- Port & Crypto Token ---- */
-void mw_new_token(char out[MW_TOKEN_HEX_LEN + 1]);
+bool mw_new_token(char out[MW_TOKEN_HEX_LEN + 1]);
 bool mw_port_free(uint16_t port);
 uint16_t mw_pick_port(uint16_t remembered);
 
@@ -352,6 +352,8 @@ typedef struct {
 } mw_env_t;
 
 void mw_env_free(mw_env_t *e);
+void mw_env_snapshot(mw_env_t *out);
+void mw_env_clone(const mw_env_t *src, mw_env_t *out);
 const char *mw_env_get(const mw_env_t *e, const char *key);
 bool mw_has_terminal(void);
 void mw_markitai_home(const mw_env_t *env, const char *user_home, char *out, size_t cap);
@@ -359,12 +361,14 @@ bool mw_parse_login_env(const char *data, size_t len, const char *marker, mw_env
 void mw_build_child_env(const mw_env_t *login, const char *token, const char *lang_code,
                         const char *home, mw_env_t *out);
 void mw_build_fallback_env(mw_env_t *out);
+void mw_build_fallback_env_from(const mw_env_t *base_env, mw_env_t *out);
 typedef void (*mw_app_env_cb)(const char *key, const char *orig_value, bool had_orig, void *ctx);
 void mw_app_env_note(const char *key);
 void mw_app_env_set(const char *key, const char *value);
 void mw_app_env_for_each(mw_app_env_cb cb, void *ctx);
 
-bool mw_resolve_cached_login_env(const char *cache_path, const _Atomic int *cancel_flag,
+bool mw_resolve_cached_login_env(const mw_env_t *base_env, const char *cache_path,
+                                 const _Atomic int *cancel_flag,
                                  mw_env_t *out, char *err_buf, size_t err_cap);
 
 /* ---- Loopback HTTP/1.1 client ---- */
@@ -383,6 +387,7 @@ typedef struct {
     const char *program;
     const char *log_path;
     const char *env_cache_path;
+    const mw_env_t *base_env; /* optional main-thread env snapshot; snapshotted in mw_sidecar_new if NULL */
     mw_memory_t *memory;
     mw_texts_cb texts_fn;
     void *texts_ctx;

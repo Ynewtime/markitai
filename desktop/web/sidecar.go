@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -252,9 +253,12 @@ func (s *Sidecar) openLog() (*os.File, error) {
 func (s *Sidecar) awaitReady(ctx context.Context, c child, from int64, readyR *os.File) {
 	var readySig chan struct{}
 	if readyR != nil {
+		var closeOnce sync.Once
+		closeReady := func() { closeOnce.Do(func() { _ = readyR.Close() }) }
+		defer closeReady()
 		readySig = make(chan struct{}, 1)
 		go func() {
-			defer readyR.Close()
+			defer closeReady()
 			var buf [64]byte
 			if n, _ := readyR.Read(buf[:]); n > 0 {
 				select {

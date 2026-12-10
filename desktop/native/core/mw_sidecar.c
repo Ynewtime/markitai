@@ -86,34 +86,47 @@ void mw_log_tail_format(const char *data, size_t len, bool cut, const char *toke
 #define MAX_PROCS 16
 
 typedef struct {
+    pthread_mutex_t mu;
+    int pid;
+    bool reaped;
     _Atomic int cancelled;
     _Atomic int refs;
-} ready_cancel_t;
+} proc_state_t;
 
-static ready_cancel_t *ready_cancel_new(int refs) {
-    ready_cancel_t *rc = (ready_cancel_t *)calloc(1, sizeof(*rc));
-    if (!rc) return NULL;
-    atomic_init(&rc->cancelled, 0);
-    atomic_init(&rc->refs, refs);
-    return rc;
+static proc_state_t *proc_state_new(int pid, int refs) {
+    proc_state_t *ps = (proc_state_t *)calloc(1, sizeof(*ps));
+    if (!ps) return NULL;
+    pthread_mutex_init(&ps->mu, NULL);
+    ps->pid = pid;
+    ps->reaped = false;
+    atomic_init(&ps->cancelled, 0);
+    atomic_init(&ps->refs, refs);
+    return ps;
 }
 
-static void ready_cancel_release(ready_cancel_t *rc) {
-    if (rc && atomic_fetch_sub(&rc->refs, 1) == 1) {
-        free(rc);
+static void proc_state_retain(proc_state_t *ps) {
+    if (ps) atomic_fetch_add(&ps->refs, 1);
+}
+
+static void proc_state_release(proc_state_t *ps) {
+    if (ps && atomic_fetch_sub(&ps->refs, 1) == 1) {
+        pthread_mutex_destroy(&ps->mu);
+        free(ps);
     }
 }
 
 typedef struct {
     int pid;
     int stdin_w;
-    ready_cancel_t *cancel;
+    proc_state_t *ps;
 } proc_entry_t;
 
 struct mw_sidecar {
     char program[1024];
     char log_path[1024];
     char env_cache_path[1024];
+    char base_home[1024];
+    mw_env_t base_env;
     mw_memory_t *memory;
     mw_texts_cb texts_fn;
     void *texts_ctx;
@@ -200,7 +213,7 @@ typedef struct {
     mw_child_t child;
     off_t log_from;
     int ready_r;
-    ready_cancel_t *cancel;
+    proc_state_t *ps;
 } await_ctx_t;
 
 static bool probe_ready(const mw_child_t *c) {
@@ -226,20 +239,20 @@ static void *await_ready_thread(void *arg) {
     int64_t deadline = now_ms() + (int64_t)sc->ready_timeout_sec * 1000;
     int delay_ms = 2;
 
-    if (!atomic_load(&a->cancel->cancelled) && probe_ready(&a->child)) {
+    if (!atomic_load(&a->ps->cancelled) && probe_ready(&a->child)) {
         mw_event_t ev;
         memset(&ev, 0, sizeof(ev));
         ev.kind = MW_EV_READY;
         ev.pid = a->child.pid;
         sidecar_post(sc, &ev);
         if (a->ready_r >= 0) close(a->ready_r);
-        ready_cancel_release(a->cancel);
+        proc_state_release(a->ps);
         free(a);
         sidecar_worker_exit(sc);
         return NULL;
     }
 
-    while (!atomic_load(&a->cancel->cancelled)) {
+    while (!atomic_load(&a->ps->cancelled)) {
         int64_t now = now_ms();
         if (now >= deadline) {
             mw_event_t ev;
@@ -273,7 +286,7 @@ static void *await_ready_thread(void *arg) {
             usleep((useconds_t)wait_ms * 1000);
         }
 
-        if (atomic_load(&a->cancel->cancelled)) break;
+        if (atomic_load(&a->ps->cancelled)) break;
         if (probe_ready(&a->child)) {
             mw_event_t ev;
             memset(&ev, 0, sizeof(ev));
@@ -287,7 +300,7 @@ static void *await_ready_thread(void *arg) {
     }
 
     if (a->ready_r >= 0) close(a->ready_r);
-    ready_cancel_release(a->cancel);
+    proc_state_release(a->ps);
     free(a);
     sidecar_worker_exit(sc);
     return NULL;
@@ -297,15 +310,31 @@ typedef struct {
     mw_sidecar_t *sc;
     mw_child_t child;
     off_t log_from;
-    ready_cancel_t *cancel;
+    proc_state_t *ps;
 } wait_ctx_t;
 
 static void *wait_child_thread(void *arg) {
     wait_ctx_t *w = (wait_ctx_t *)arg;
     mw_sidecar_t *sc = w->sc;
+    proc_state_t *ps = w->ps;
+
+    /* Step 1: wait for exit without reaping (WNOWAIT) so the OS cannot recycle
+     * the PID before ps->reaped is set under ps->mu. */
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    int wrc;
+    do {
+        wrc = waitid(P_PID, (id_t)w->child.pid, &si, WEXITED | WNOWAIT);
+    } while (wrc < 0 && errno == EINTR);
+
+    /* Step 2: lock, mark reaped, then reap immediately via waitpid(). */
     int status = 0;
+    pthread_mutex_lock(&ps->mu);
+    ps->reaped = true;
     while (waitpid(w->child.pid, &status, 0) < 0 && errno == EINTR) {}
-    atomic_store(&w->cancel->cancelled, 1);
+    pthread_mutex_unlock(&ps->mu);
+
+    atomic_store(&ps->cancelled, 1);
 
     mw_event_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -322,24 +351,46 @@ static void *wait_child_thread(void *arg) {
     }
     sidecar_read_tail(sc, w->child.token, w->log_from, ev.tail, sizeof(ev.tail));
     sidecar_post(sc, &ev);
-    ready_cancel_release(w->cancel);
+    proc_state_release(ps);
     free(w);
     sidecar_worker_exit(sc);
     return NULL;
 }
 
 typedef struct {
-    int pid;
+    proc_state_t *ps;
 } kill_timer_ctx_t;
 
 static void *kill_grace_thread(void *arg) {
     kill_timer_ctx_t *k = (kill_timer_ctx_t *)arg;
-    struct timespec ts = { .tv_sec = MW_KILL_GRACE_MS / 1000, .tv_nsec = (MW_KILL_GRACE_MS % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
-    if (k->pid > 0) {
-        (void)kill(k->pid, SIGKILL);
-    }
+    proc_state_t *ps = k->ps;
     free(k);
+
+    int64_t deadline = now_ms() + MW_KILL_GRACE_MS;
+    for (;;) {
+        pthread_mutex_lock(&ps->mu);
+        if (ps->reaped) {
+            pthread_mutex_unlock(&ps->mu);
+            break;
+        }
+        int64_t rem = deadline - now_ms();
+        if (rem <= 0) {
+            if (ps->pid > 0) {
+                (void)kill(-ps->pid, SIGKILL);
+                (void)kill(ps->pid, SIGKILL);
+            }
+            pthread_mutex_unlock(&ps->mu);
+            break;
+        }
+        pthread_mutex_unlock(&ps->mu);
+        int64_t slice = rem > 50 ? 50 : rem;
+        struct timespec ts = {
+            .tv_sec = (time_t)(slice / 1000),
+            .tv_nsec = (long)((slice % 1000) * 1000000LL)
+        };
+        nanosleep(&ts, NULL);
+    }
+    proc_state_release(ps);
     return NULL;
 }
 
@@ -348,7 +399,7 @@ static void *prepare_thread(void *arg) {
     mw_env_t env;
     char err[512];
     err[0] = '\0';
-    (void)mw_resolve_cached_login_env(sc->env_cache_path, &sc->cancel_prepare, &env, err, sizeof(err));
+    (void)mw_resolve_cached_login_env(&sc->base_env, sc->env_cache_path, &sc->cancel_prepare, &env, err, sizeof(err));
     sc->env = env;
     snprintf(sc->env_err, sizeof(sc->env_err), "%s", err);
 
@@ -393,10 +444,8 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
     }
 
     const char *user_home = mw_env_get(&sc->env, "HOME");
-    char home_buf[1024];
     if (!user_home || !user_home[0]) {
-        mw_user_home(home_buf, sizeof(home_buf));
-        user_home = home_buf;
+        user_home = sc->base_home;
     }
     char mk_home[1024];
     mw_markitai_home(&sc->env, user_home, mk_home, sizeof(mk_home));
@@ -434,7 +483,13 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
     }
 
     char token[MW_TOKEN_HEX_LEN + 1];
-    mw_new_token(token);
+    if (!mw_new_token(token)) {
+        close(log_fd);
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "failed to generate random token");
+        return true;
+    }
 
     mw_env_t cenv;
     mw_build_child_env(&sc->env, token, texts->lang_code, mk_home, &cenv);
@@ -528,6 +583,7 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
         _exit(127);
     }
 
+    (void)setpgid(pid, pid);
     close(stdin_pipe[0]);
     close(ready_pipe[1]);
     close(log_fd);
@@ -542,16 +598,30 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
     snprintf(child.home, sizeof(child.home), "%s", mk_home);
 
     /* 3 refs: proc_entry_t + await_ready_thread + wait_child_thread. */
-    ready_cancel_t *rc = ready_cancel_new(3);
-    if (sc->proc_count < MAX_PROCS) {
-        sc->procs[sc->proc_count].pid = child.pid;
-        sc->procs[sc->proc_count].stdin_w = stdin_pipe[1];
-        sc->procs[sc->proc_count].cancel = rc;
-        sc->proc_count++;
-    } else {
+    proc_state_t *ps = proc_state_new(child.pid, 3);
+    if (!ps || sc->proc_count >= MAX_PROCS) {
         close(stdin_pipe[1]);
-        ready_cancel_release(rc);
+        close(ready_pipe[0]);
+        (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
+        int st_reap = 0;
+        while (waitpid(pid, &st_reap, 0) < 0 && errno == EINTR) {}
+        if (ps) {
+            proc_state_release(ps);
+            proc_state_release(ps);
+            proc_state_release(ps);
+        }
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail),
+                 ps ? "too many active sidecar processes" : "out of memory");
+        return true;
     }
+
+    size_t proc_idx = sc->proc_count++;
+    sc->procs[proc_idx].pid = child.pid;
+    sc->procs[proc_idx].stdin_w = stdin_pipe[1];
+    sc->procs[proc_idx].ps = ps;
 
     /* Spawn awaitReady and wait threads (detached, tracked via active_workers). */
     pthread_attr_t attr;
@@ -559,44 +629,81 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
     await_ctx_t *actx = (await_ctx_t *)malloc(sizeof(*actx));
-    if (actx && rc) {
+    bool ready_started = false;
+    if (actx) {
         actx->sc = sc;
         actx->child = child;
         actx->log_from = log_from;
         actx->ready_r = ready_pipe[0];
-        actx->cancel = rc;
+        actx->ps = ps;
         sidecar_worker_enter(sc);
         pthread_t th_ready;
-        if (pthread_create(&th_ready, &attr, await_ready_thread, actx) != 0) {
+        if (pthread_create(&th_ready, &attr, await_ready_thread, actx) == 0) {
+            ready_started = true;
+        } else {
             sidecar_worker_exit(sc);
-            close(ready_pipe[0]);
-            ready_cancel_release(rc);
             free(actx);
         }
-    } else {
+    }
+    if (!ready_started) {
         close(ready_pipe[0]);
-        ready_cancel_release(rc);
-        free(actx);
+        pthread_mutex_lock(&ps->mu);
+        ps->reaped = true;
+        (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
+        int st_reap = 0;
+        while (waitpid(pid, &st_reap, 0) < 0 && errno == EINTR) {}
+        pthread_mutex_unlock(&ps->mu);
+        close(sc->procs[proc_idx].stdin_w);
+        sc->proc_count--;
+        proc_state_release(ps); /* proc_entry */
+        proc_state_release(ps); /* await_ready_thread */
+        proc_state_release(ps); /* wait_child_thread */
+        pthread_attr_destroy(&attr);
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "failed to start readiness worker");
+        return true;
     }
 
     wait_ctx_t *wctx = (wait_ctx_t *)malloc(sizeof(*wctx));
-    if (wctx && rc) {
+    bool wait_started = false;
+    if (wctx) {
         wctx->sc = sc;
         wctx->child = child;
         wctx->log_from = log_from;
-        wctx->cancel = rc;
+        wctx->ps = ps;
         sidecar_worker_enter(sc);
         pthread_t th_wait;
-        if (pthread_create(&th_wait, &attr, wait_child_thread, wctx) != 0) {
+        if (pthread_create(&th_wait, &attr, wait_child_thread, wctx) == 0) {
+            wait_started = true;
+        } else {
             sidecar_worker_exit(sc);
-            ready_cancel_release(rc);
             free(wctx);
         }
-    } else {
-        ready_cancel_release(rc);
-        free(wctx);
     }
     pthread_attr_destroy(&attr);
+
+    if (!wait_started) {
+        /* Cancel readiness worker, kill and reap child, remove process entry,
+         * and fail spawn so the child is never leaked unreaped. */
+        atomic_store(&ps->cancelled, 1);
+        pthread_mutex_lock(&ps->mu);
+        ps->reaped = true;
+        (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
+        int st_reap = 0;
+        while (waitpid(pid, &st_reap, 0) < 0 && errno == EINTR) {}
+        pthread_mutex_unlock(&ps->mu);
+        close(sc->procs[proc_idx].stdin_w);
+        sc->proc_count--;
+        proc_state_release(ps); /* proc_entry */
+        proc_state_release(ps); /* wait_child_thread (await_ready_thread releases its own ref) */
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "failed to start wait thread");
+        return true;
+    }
 
     out_ev->kind = MW_EV_SPAWNED;
     out_ev->child = child;
@@ -611,15 +718,17 @@ static void sidecar_stop_pid(mw_sidecar_t *sc, int pid, mw_stop_mode_t mode) {
                 const char *line = (mode == MW_STOP_WHEN_DONE) ? "drain\n" : "now\n";
                 if (write(fd, line, strlen(line)) < 0) {}
             }
-            if (mode == MW_STOP_NOW) {
+            if (mode == MW_STOP_NOW && sc->procs[i].ps) {
                 kill_timer_ctx_t *k = (kill_timer_ctx_t *)malloc(sizeof(*k));
                 if (k) {
-                    k->pid = pid;
+                    proc_state_retain(sc->procs[i].ps);
+                    k->ps = sc->procs[i].ps;
                     pthread_attr_t attr;
                     pthread_attr_init(&attr);
                     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
                     pthread_t th;
                     if (pthread_create(&th, &attr, kill_grace_thread, k) != 0) {
+                        proc_state_release(k->ps);
                         free(k);
                     }
                     pthread_attr_destroy(&attr);
@@ -636,9 +745,9 @@ static void sidecar_remove_pid(mw_sidecar_t *sc, int pid) {
             if (sc->procs[i].stdin_w >= 0) {
                 close(sc->procs[i].stdin_w);
             }
-            if (sc->procs[i].cancel) {
-                atomic_store(&sc->procs[i].cancel->cancelled, 1);
-                ready_cancel_release(sc->procs[i].cancel);
+            if (sc->procs[i].ps) {
+                atomic_store(&sc->procs[i].ps->cancelled, 1);
+                proc_state_release(sc->procs[i].ps);
             }
             sc->procs[i] = sc->procs[sc->proc_count - 1];
             sc->proc_count--;
@@ -743,11 +852,20 @@ static void *sidecar_run_thread(void *arg) {
 }
 
 mw_sidecar_t *mw_sidecar_new(const mw_sidecar_cfg_t *cfg) {
+    if (!cfg || !cfg->program || cfg->program[0] != '/') {
+        return NULL;
+    }
     mw_sidecar_t *sc = (mw_sidecar_t *)calloc(1, sizeof(*sc));
     if (!sc) return NULL;
-    snprintf(sc->program, sizeof(sc->program), "%s", cfg->program ? cfg->program : "");
+    snprintf(sc->program, sizeof(sc->program), "%s", cfg->program);
     snprintf(sc->log_path, sizeof(sc->log_path), "%s", cfg->log_path ? cfg->log_path : "");
     snprintf(sc->env_cache_path, sizeof(sc->env_cache_path), "%s", cfg->env_cache_path ? cfg->env_cache_path : "");
+    if (cfg->base_env) {
+        mw_env_clone(cfg->base_env, &sc->base_env);
+    } else {
+        mw_env_snapshot(&sc->base_env);
+    }
+    mw_user_home(sc->base_home, sizeof(sc->base_home));
     sc->memory = cfg->memory;
     sc->texts_fn = cfg->texts_fn;
     sc->texts_ctx = cfg->texts_ctx;
@@ -872,13 +990,17 @@ void mw_sidecar_destroy(mw_sidecar_t *sc) {
     }
     for (size_t i = 0; i < sc->proc_count; i++) {
         if (sc->procs[i].stdin_w >= 0) close(sc->procs[i].stdin_w);
-        if (sc->procs[i].cancel) {
-            atomic_store(&sc->procs[i].cancel->cancelled, 1);
-            ready_cancel_release(sc->procs[i].cancel);
-            sc->procs[i].cancel = NULL;
-        }
-        if (sc->procs[i].pid > 0) {
-            (void)kill(sc->procs[i].pid, SIGKILL);
+        if (sc->procs[i].ps) {
+            proc_state_t *ps = sc->procs[i].ps;
+            atomic_store(&ps->cancelled, 1);
+            pthread_mutex_lock(&ps->mu);
+            if (!ps->reaped && ps->pid > 0) {
+                (void)kill(-ps->pid, SIGKILL);
+                (void)kill(ps->pid, SIGKILL);
+            }
+            pthread_mutex_unlock(&ps->mu);
+            proc_state_release(ps);
+            sc->procs[i].ps = NULL;
         }
     }
     sc->proc_count = 0;
@@ -890,6 +1012,7 @@ void mw_sidecar_destroy(mw_sidecar_t *sc) {
     }
     pthread_mutex_unlock(&sc->mu);
 
+    mw_env_free(&sc->base_env);
     mw_env_free(&sc->env);
     pthread_mutex_destroy(&sc->mu);
     pthread_cond_destroy(&sc->ev_cond);

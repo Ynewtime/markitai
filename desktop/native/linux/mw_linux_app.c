@@ -28,7 +28,41 @@ typedef struct {
     char temp_path[1024];
     char title[512];
     gboolean prev_print_bg;
+    bool failed;
+    char err_msg[256];
 } mw_print_ctx_t;
+
+typedef struct {
+    mw_linux_app_t *app;
+    char dest[1400];
+    char temp_path[1440];
+    bool has_dest;
+    bool failed;
+} mw_dl_ctx_t;
+
+static bool create_sibling_temp(const char *dest, char *tmp_out, size_t cap, int *out_fd) {
+    const char *slash = strrchr(dest, '/');
+    int n = 0;
+    if (slash && slash > dest) {
+        size_t dlen = (size_t)(slash - dest);
+        if (dlen + 26 >= cap) return false;
+        n = snprintf(tmp_out, cap, "%.*s/.markitai-dl-XXXXXX", (int)dlen, dest);
+    } else if (slash == dest) {
+        n = snprintf(tmp_out, cap, "/.markitai-dl-XXXXXX");
+    } else {
+        n = snprintf(tmp_out, cap, ".markitai-dl-XXXXXX");
+    }
+    if (n <= 0 || (size_t)n >= cap) return false;
+    int fd = mkstemp(tmp_out);
+    if (fd < 0) return false;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (out_fd) {
+        *out_fd = fd;
+    } else {
+        close(fd);
+    }
+    return true;
+}
 
 typedef struct {
     char **items;
@@ -855,24 +889,47 @@ static void finish_print_common(mw_print_ctx_t *pctx, bool ok, const char *err_m
     char suggested[1400], dest[1400];
     snprintf(suggested, sizeof(suggested), "%s/%s.pdf", app->cfg.downloads_dir, safe_name);
     if (save_as_suggested(app, suggested, dest, sizeof(dest))) {
-        int fd = open(dest, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        char tmp_path[1440];
+        int fd = -1;
         bool wrote = false;
-        if (fd >= 0) {
+        int saved_errno = 0;
+        if (create_sibling_temp(dest, tmp_path, sizeof(tmp_path), &fd)) {
             size_t off = 0;
             wrote = true;
             while (off < pdf_len) {
                 ssize_t w = write(fd, pdf_bytes + off, pdf_len - off);
                 if (w < 0) {
                     if (errno == EINTR) continue;
+                    saved_errno = errno;
+                    wrote = false;
+                    break;
+                }
+                if (w == 0) {
+                    saved_errno = EIO;
                     wrote = false;
                     break;
                 }
                 off += (size_t)w;
             }
-            if (close(fd) != 0) wrote = false;
+            if (wrote && fchmod(fd, 0644) != 0) {
+                /* Best-effort permissions; keep going if filesystem rejects chmod. */
+            }
+            if (close(fd) != 0 && wrote) {
+                saved_errno = errno;
+                wrote = false;
+            }
+            if (wrote && rename(tmp_path, dest) != 0) {
+                saved_errno = errno;
+                wrote = false;
+            }
+            if (!wrote) {
+                unlink(tmp_path);
+            }
+        } else {
+            saved_errno = errno;
         }
         if (!wrote) {
-            show_warning(app, t->save_failed, strerror(errno));
+            show_warning(app, t->save_failed, strerror(saved_errno ? saved_errno : EIO));
         }
     }
     free(pdf_bytes);
@@ -881,16 +938,18 @@ static void finish_print_common(mw_print_ctx_t *pctx, bool ok, const char *err_m
 static void on_print_finished(gpointer op, gpointer user_data) {
     mw_print_ctx_t *pctx = (mw_print_ctx_t *)user_data;
     g_gtk.g_object_unref(op);
-    finish_print_common(pctx, true, NULL);
+    bool ok = !pctx->failed;
+    char err_copy[256];
+    snprintf(err_copy, sizeof(err_copy), "%s", pctx->err_msg);
+    finish_print_common(pctx, ok, ok ? NULL : (err_copy[0] ? err_copy : "print failed"));
 }
 
 static void on_print_failed(gpointer op, GError *err, gpointer user_data) {
+    (void)op;
     mw_print_ctx_t *pctx = (mw_print_ctx_t *)user_data;
+    pctx->failed = true;
     const char *msg = (err && err->message) ? err->message : "print failed";
-    char copy[256];
-    snprintf(copy, sizeof(copy), "%s", msg);
-    g_gtk.g_object_unref(op);
-    finish_print_common(pctx, false, copy);
+    snprintf(pctx->err_msg, sizeof(pctx->err_msg), "%s", msg);
 }
 
 static void on_pdf_prep_done(gpointer src, gpointer res, gpointer user_data) {
@@ -1555,43 +1614,99 @@ static gboolean on_permission_request(gpointer web_view, gpointer req, gpointer 
     return 1;
 }
 
+static void free_dl_ctx(gpointer user_data) {
+    mw_dl_ctx_t *dctx = (mw_dl_ctx_t *)user_data;
+    if (!dctx) return;
+    if (dctx->temp_path[0]) {
+        unlink(dctx->temp_path);
+        dctx->temp_path[0] = '\0';
+    }
+    free(dctx);
+}
+
 static gboolean on_download_decide_dest(gpointer dl, const gchar *suggested_filename, gpointer user_data) {
-    mw_linux_app_t *app = (mw_linux_app_t *)user_data;
+    mw_dl_ctx_t *dctx = (mw_dl_ctx_t *)user_data;
+    mw_linux_app_t *app = dctx->app;
     const char *name = (suggested_filename && suggested_filename[0]) ? suggested_filename : "download";
-    char suggested[1400], dest[1400];
+    char suggested[1400];
     snprintf(suggested, sizeof(suggested), "%s/%s", app->cfg.downloads_dir, name);
-    if (!save_as_suggested(app, suggested, dest, sizeof(dest))) {
+    if (!save_as_suggested(app, suggested, dctx->dest, sizeof(dctx->dest))) {
+        g_gtk.webkit_download_cancel(dl);
+        return 1;
+    }
+    if (!create_sibling_temp(dctx->dest, dctx->temp_path, sizeof(dctx->temp_path), NULL)) {
+        int saved = errno;
+        dctx->failed = true;
+        show_warning(app, app_texts(app)->download_failed, strerror(saved ? saved : EIO));
         g_gtk.webkit_download_cancel(dl);
         return 1;
     }
     if (g_gtk.webkit_download_set_allow_overwrite) {
         g_gtk.webkit_download_set_allow_overwrite(dl, 1);
+    } else {
+        unlink(dctx->temp_path);
     }
-    unlink(dest);
-    char *uri = file_uri_from_path(dest);
+    dctx->has_dest = true;
+    char *uri = file_uri_from_path(dctx->temp_path);
     if (uri) {
         g_gtk.webkit_download_set_destination(dl, uri);
         free(uri);
     } else {
-        g_gtk.webkit_download_set_destination(dl, dest);
+        g_gtk.webkit_download_set_destination(dl, dctx->temp_path);
     }
     return 1;
 }
 
 static void on_download_failed(gpointer dl, GError *err, gpointer user_data) {
     (void)dl;
-    mw_linux_app_t *app = (mw_linux_app_t *)user_data;
+    mw_dl_ctx_t *dctx = (mw_dl_ctx_t *)user_data;
+    mw_linux_app_t *app = dctx->app;
+    dctx->failed = true;
+    if (dctx->temp_path[0]) {
+        unlink(dctx->temp_path);
+        dctx->temp_path[0] = '\0';
+    }
     /* WebKitDownloadError cancelled = 499; also ignore if user cancelled via save_as. */
     if (err && err->code != 499) {
         show_warning(app, app_texts(app)->download_failed, err->message ? err->message : "download error");
     }
 }
 
+static void on_download_finished(gpointer dl, gpointer user_data) {
+    (void)dl;
+    mw_dl_ctx_t *dctx = (mw_dl_ctx_t *)user_data;
+    mw_linux_app_t *app = dctx->app;
+    if (!dctx->failed && dctx->has_dest && dctx->temp_path[0]) {
+        struct stat st;
+        if (stat(dctx->temp_path, &st) == 0) {
+            (void)chmod(dctx->temp_path, 0644);
+            if (rename(dctx->temp_path, dctx->dest) != 0) {
+                int saved = errno;
+                unlink(dctx->temp_path);
+                show_warning(app, app_texts(app)->download_failed, strerror(saved));
+            }
+        } else {
+            unlink(dctx->temp_path);
+        }
+        dctx->temp_path[0] = '\0';
+    } else if (dctx->temp_path[0]) {
+        unlink(dctx->temp_path);
+        dctx->temp_path[0] = '\0';
+    }
+}
+
 static void on_download_started(gpointer ctx, gpointer dl, gpointer user_data) {
     (void)ctx;
     mw_linux_app_t *app = (mw_linux_app_t *)user_data;
-    g_gtk.g_signal_connect_data(dl, "decide-destination", (GCallback)on_download_decide_dest, app, NULL, 0);
-    g_gtk.g_signal_connect_data(dl, "failed", (GCallback)on_download_failed, app, NULL, 0);
+    mw_dl_ctx_t *dctx = (mw_dl_ctx_t *)calloc(1, sizeof(*dctx));
+    if (!dctx) {
+        g_gtk.webkit_download_cancel(dl);
+        return;
+    }
+    dctx->app = app;
+    g_gtk.g_signal_connect_data(dl, "decide-destination", (GCallback)on_download_decide_dest, dctx, NULL, 0);
+    g_gtk.g_signal_connect_data(dl, "failed", (GCallback)on_download_failed, dctx, NULL, 0);
+    g_gtk.g_signal_connect_data(dl, "finished", (GCallback)on_download_finished, dctx, free_dl_ctx, 0);
 }
 
 static const char *ctx_label_for_action(gint action, const mw_texts_t *t, bool *is_edit, bool *is_copy) {
@@ -1814,17 +1929,22 @@ static void start_after_data_ready(mw_linux_app_t *app) {
     snprintf(log_path, sizeof(log_path), "%s/serve.log", app->cfg.logs_dir);
     snprintf(env_cache, sizeof(env_cache), "%s/env-cache.json", app->cfg.user_data_dir);
 
+    mw_env_t base_env;
+    mw_env_snapshot(&base_env);
+
     mw_sidecar_cfg_t scfg;
     memset(&scfg, 0, sizeof(scfg));
     scfg.program = app->cfg.program_path;
     scfg.log_path = log_path;
     scfg.env_cache_path = env_cache;
+    scfg.base_env = &base_env;
     scfg.memory = &app->memory;
     scfg.texts_fn = cb_sidecar_texts;
     scfg.texts_ctx = app;
     scfg.show_fn = cb_sidecar_show;
     scfg.show_ctx = app;
     app->sidecar = mw_sidecar_new(&scfg);
+    mw_env_free(&base_env);
     mw_sidecar_start(app->sidecar);
 
 #ifdef MARKITAI_E2E
@@ -1879,7 +1999,12 @@ int mw_linux_run(const mw_linux_config_t *cfg, mw_instance_t *inst) {
     g_app = app;
 
     char tok[MW_TOKEN_HEX_LEN + 1];
-    mw_new_token(tok);
+    if (!mw_new_token(tok)) {
+        fprintf(stderr, "markitai: failed to generate random token\n");
+        if (inst) mw_instance_release(inst);
+        free(app);
+        return 1;
+    }
     snprintf(app->open_print, sizeof(app->open_print), "%s%s", MW_OPEN_PRINT_PREFIX, tok);
 
     /* Load persisted theme + locale BEFORE GTK starts */

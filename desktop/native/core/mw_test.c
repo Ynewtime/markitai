@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static int tests_run = 0;
@@ -328,6 +330,45 @@ TEST(env_and_log_tail) {
     mw_env_free(&child);
     mw_env_free(&env);
 
+    /* Deduplication: mw_build_fallback_env_from replaces PATH (single entry, extended wins) */
+    char *base_items[] = { (char *)"PATH=/usr/bin:/bin", (char *)"HOME=/Users/test", (char *)"FOO=old", (char *)"FOO=new", NULL };
+    mw_env_t base = { .items = base_items, .count = 4 };
+    mw_env_t fb;
+    mw_build_fallback_env_from(&base, &fb);
+    int path_count = 0;
+    int foo_count = 0;
+    const char *first_path = NULL;
+    for (size_t i = 0; i < fb.count; i++) {
+        if (strncmp(fb.items[i], "PATH=", 5) == 0) {
+            if (!first_path) first_path = fb.items[i] + 5;
+            path_count++;
+        } else if (strncmp(fb.items[i], "FOO=", 4) == 0) {
+            foo_count++;
+        }
+    }
+    assert(path_count == 1);
+    assert(first_path != NULL && strstr(first_path, "/opt/homebrew/bin") != NULL);
+    assert(strstr(first_path, "/Users/test/.local/bin") != NULL);
+    assert(foo_count == 1 && strcmp(mw_env_get(&fb, "FOO"), "new") == 0);
+
+    /* mw_build_child_env also deduplicates duplicate keys (last wins) */
+    char *dup_items[] = { (char *)"PATH=/usr/bin", (char *)"PATH=/opt/homebrew/bin:/usr/bin", (char *)"LANG=en_US.UTF-8", NULL };
+    mw_env_t dup_login = { .items = dup_items, .count = 3 };
+    mw_env_t dedup_child;
+    mw_build_child_env(&dup_login, "tok1", "en", mkhome, &dedup_child);
+    int child_path_count = 0;
+    const char *child_first_path = NULL;
+    for (size_t i = 0; i < dedup_child.count; i++) {
+        if (strncmp(dedup_child.items[i], "PATH=", 5) == 0) {
+            if (!child_first_path) child_first_path = dedup_child.items[i] + 5;
+            child_path_count++;
+        }
+    }
+    assert(child_path_count == 1);
+    assert(child_first_path != NULL && strcmp(child_first_path, "/opt/homebrew/bin:/usr/bin") == 0);
+    mw_env_free(&dedup_child);
+    mw_env_free(&fb);
+
     char tail[256];
     const char *raw_log = "partial\nline with secret123456 inside\n  ";
     mw_log_tail_format(raw_log, strlen(raw_log), true, "secret123456", tail, sizeof(tail));
@@ -398,8 +439,21 @@ static void on_inst_cmd(mw_inst_cmd_t cmd, void *ctx) {
 
 TEST(port_and_single_instance) {
     char tok[MW_TOKEN_HEX_LEN + 1];
-    mw_new_token(tok);
+    assert(mw_new_token(tok));
     assert(strlen(tok) == MW_TOKEN_HEX_LEN);
+    assert(!mw_new_token(NULL));
+
+    /* Sidecar rejects relative / missing program paths */
+    mw_sidecar_cfg_t scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.program = "resources/linux-amd64/bin/markitai";
+    assert(mw_sidecar_new(&scfg) == NULL);
+    scfg.program = "";
+    assert(mw_sidecar_new(&scfg) == NULL);
+    scfg.program = "/usr/bin/true";
+    mw_sidecar_t *sc_ok = mw_sidecar_new(&scfg);
+    assert(sc_ok != NULL);
+    mw_sidecar_destroy(sc_ok);
 
     uint16_t port = mw_pick_port(0);
     assert(port >= MW_FIRST_PORT && port < MW_FIRST_PORT + MW_FIRST_PORTS);
@@ -414,13 +468,48 @@ TEST(port_and_single_instance) {
     inst_received = -1;
     mw_instance_listen(inst, on_inst_cmd, NULL);
 
+    /* Partial/unrecognized command must not dispatch MW_INST_FOCUS */
+    char sock_path[256];
+    snprintf(sock_path, sizeof(sock_path), "%s/instance.sock", dir);
+    {
+        int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(sfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
+        assert(connect(sfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        if (write(sfd, "quit", 4) < 0) {}
+        close(sfd);
+        usleep(50000);
+        assert(inst_received == -1);
+    }
+
     mw_instance_t *second = mw_instance_acquire(dir, MW_INST_QUIT_NOW, &already);
     assert(second == NULL && already);
 
     for (int i = 0; i < 50 && inst_received < 0; i++) usleep(10000);
     assert(inst_received == (int)MW_INST_QUIT_NOW);
 
+    /* Stalled client that connects without sending data must not wedge mw_instance_release */
+    int stalled = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(stalled >= 0);
+    {
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
+        assert(connect(stalled, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        usleep(30000);
+    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     mw_instance_release(inst);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    close(stalled);
+    int64_t elapsed_ms = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    assert(elapsed_ms < 1000);
+
     char lockf[256];
     snprintf(lockf, sizeof(lockf), "%s/instance.lock", dir);
     unlink(lockf);

@@ -9,7 +9,14 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
+
+static int64_t inst_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 struct mw_instance {
     int lock_fd;
@@ -86,6 +93,8 @@ mw_instance_t *mw_instance_acquire(const char *lock_dir, mw_inst_cmd_t cmd_if_he
         int srv = socket(AF_UNIX, SOCK_STREAM, 0);
         if (srv >= 0) {
             fcntl(srv, F_SETFD, FD_CLOEXEC);
+            int sfl = fcntl(srv, F_GETFL, 0);
+            if (sfl >= 0) (void)fcntl(srv, F_SETFL, sfl | O_NONBLOCK);
             struct sockaddr_un addr;
             memset(&addr, 0, sizeof(addr));
             addr.sun_family = AF_UNIX;
@@ -131,16 +140,74 @@ static void *instance_thread(void *arg) {
         if (inst->srv_fd >= 0 && (fds[sidx].revents & POLLIN)) {
             int cfd = accept(inst->srv_fd, NULL, NULL);
             if (cfd >= 0) {
+                (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
+                int cfl = fcntl(cfd, F_GETFL, 0);
+                if (cfl >= 0) (void)fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);
+
                 char buf[64];
-                ssize_t n = read(cfd, buf, sizeof(buf) - 1);
+                size_t len = 0;
+                bool complete = false;
+                bool waking = false;
+                int64_t deadline = inst_now_ms() + 250;
+                while (len + 1 < sizeof(buf)) {
+                    int64_t rem = deadline - inst_now_ms();
+                    if (rem <= 0) break;
+                    struct pollfd cfds[2];
+                    int cnfds = 0;
+                    if (inst->wake_pipe[0] >= 0) {
+                        cfds[cnfds].fd = inst->wake_pipe[0];
+                        cfds[cnfds].events = POLLIN;
+                        cfds[cnfds].revents = 0;
+                        cnfds++;
+                    }
+                    int cidx = cnfds;
+                    cfds[cnfds].fd = cfd;
+                    cfds[cnfds].events = POLLIN;
+                    cfds[cnfds].revents = 0;
+                    cnfds++;
+                    int pr = poll(cfds, (nfds_t)cnfds, (int)rem);
+                    if (pr < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (pr == 0) break;
+                    if (inst->wake_pipe[0] >= 0 && (cfds[0].revents & (POLLIN | POLLHUP))) {
+                        waking = true;
+                        break;
+                    }
+                    if (cfds[cidx].revents & (POLLIN | POLLHUP | POLLERR)) {
+                        ssize_t n = read(cfd, buf + len, sizeof(buf) - 1 - len);
+                        if (n > 0) {
+                            len += (size_t)n;
+                            if (memchr(buf, '\n', len) != NULL) {
+                                complete = true;
+                                break;
+                            }
+                        } else if (n == 0) {
+                            if (len > 0) complete = true;
+                            break;
+                        } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 close(cfd);
-                if (n > 0 && inst->cb) {
-                    buf[n] = '\0';
-                    if (strncmp(buf, "quit-now", 8) == 0) {
+                if (waking) break;
+                if (complete && inst->cb) {
+                    buf[len] = '\0';
+                    char *nl = strchr(buf, '\n');
+                    if (nl) *nl = '\0';
+                    size_t cmd_len = strlen(buf);
+                    if (cmd_len > 0 && buf[cmd_len - 1] == '\r') {
+                        buf[cmd_len - 1] = '\0';
+                    }
+                    if (strcmp(buf, "quit-now") == 0) {
                         inst->cb(MW_INST_QUIT_NOW, inst->ctx);
-                    } else if (strncmp(buf, "is-running", 10) == 0) {
+                    } else if (strcmp(buf, "is-running") == 0) {
                         inst->cb(MW_INST_IS_RUNNING, inst->ctx);
-                    } else {
+                    } else if (strcmp(buf, "focus") == 0) {
                         inst->cb(MW_INST_FOCUS, inst->ctx);
                     }
                 }
