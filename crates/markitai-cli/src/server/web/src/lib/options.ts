@@ -463,3 +463,32 @@ export function changedOptions(state: Composer, defaults: ConvertDefaults, table
 export function groupValue(parts: string[], off: string): string {
   return parts.length ? parts.join(" · ") : off;
 }
+
+/** Deep-copy a composer state for staging inside the Options dialog. */
+export function cloneComposer(state: Composer): Composer {
+  return { ...state, advanced: { ...state.advanced } };
+}
+
+/** Whether two composer states hold the exact same choices. */
+export function sameComposer(a: Composer, b: Composer): boolean {
+  return (
+    a.preset === b.preset &&
+    a.llm === b.llm &&
+    a.ocr === b.ocr &&
+    a.profile === b.profile &&
+    a.format === b.format &&
+    a.ocrLang === b.ocrLang &&
+    a.advanced.alt === b.advanced.alt &&
+    a.advanced.desc === b.advanced.desc &&
+    a.advanced.screenshot === b.advanced.screenshot &&
+    a.advanced.screenshotOnly === b.advanced.screenshotOnly &&
+    a.advanced.pure === b.advanced.pure &&
+    a.advanced.textOnly === b.advanced.textOnly &&
+    a.advanced.noCache === b.advanced.noCache &&
+    a.advanced.noCompress === b.advanced.noCompress &&
+    a.advanced.strategy === b.advanced.strategy &&
+    a.advanced.backend === b.advanced.backend &&
+    a.advanced.pageMarkers === b.advanced.pageMarkers &&
+    a.advanced.ocrAllPages === b.advanced.ocrAllPages
+  );
+}

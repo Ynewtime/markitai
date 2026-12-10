@@ -39,7 +39,8 @@ import { prepareRetryBatch, retryBatchAnnouncement, retryOptions, submitRetryBat
 import { ADMIN_SECTIONS, DIALOG_ENTRY, entryOnly, listEntry, listQuery, ONLY_ENTRY, OPEN_MODE, parseListState, parseRoute, routePath, settingsSections, SUMMARY_ENTRY, type PaneMode, type Route } from "./lib/route.ts";
 import { canRetry, waitingJobs, type SessionItem } from "./lib/session.ts";
 import { hasUnsaved } from "./lib/unsaved.ts";
-import { checkText, checkView, notesFor } from "./lib/update.ts";
+import { checkText, notesFor } from "./lib/update.ts";
+import { resolveDesktopUpdateEvent, triggerDesktopInstall } from "./lib/desktop-update.ts";
 import { parseUrls } from "./lib/urls.ts";
 
 const DEFAULT_DOCS = "https://markitai.dev";
@@ -916,43 +917,30 @@ export function App() {
         }
         return;
       }
-      const phase = detail.phase;
-      if (phase === "checking") {
-        event.preventDefault();
-        note({ id: "update-check", tone: "success", busy: true, line: true, text: words.updChecking });
-        armMenuUpdateTimer();
-      } else if (phase === "result") {
-        event.preventDefault();
-        clearMenuUpdateTimer();
-        const latest = typeof detail.latest === "string" ? detail.latest.trim() : "";
-        const fallbackCurrent = typeof detail.current === "string" ? detail.current.trim() : "";
-        const running = capsRef.current?.build?.version ?? capsRef.current?.version ?? fallbackCurrent;
-        const rawNotes = typeof detail.notesUrl === "string" ? detail.notesUrl : "";
-        const safeNotes = /^https?:\/\//.test(rawNotes) ? rawNotes : latest ? notesFor(sourceUrlRef.current, latest) : sourceUrlRef.current;
-        if (latest && (!running || compareSemver(latest, running) > 0)) {
+      const running = capsRef.current?.build?.version ?? capsRef.current?.version ?? "";
+      const outcome = resolveDesktopUpdateEvent(detail, {
+        words,
+        running,
+        sourceUrl: sourceUrlRef.current,
+        compareSemver,
+        onInstall: (version) => {
+          clearMenuUpdateTimer();
           note({
             id: "update-check",
             tone: "success",
+            busy: true,
             line: true,
-            text: words.updAvailable(latest),
-            action: { label: words.updNotes, href: safeNotes },
+            text: dicts[localeRef.current].updDesktopDownloading(version),
           });
-        } else {
-          note({ id: "update-check", tone: "success", line: true, text: words.updLatest(running || latest) });
-        }
-      } else if (phase === "limited") {
+          triggerDesktopInstall(version);
+        },
+      });
+      if (outcome.kind === "note") {
         event.preventDefault();
-        clearMenuUpdateTimer();
-        const retryAt = typeof detail.retryAt === "string" && detail.retryAt ? detail.retryAt : null;
-        const limited = retryAt ? checkView({ kind: "limited", retryAt }, false, null, Date.now()) : { phase: "rest" as const };
-        const text = checkText(words, limited) ?? words.updErrOffline("github.com");
-        note({ id: "update-check", tone: "warning", line: true, text });
-      } else if (phase === "error") {
-        event.preventDefault();
-        clearMenuUpdateTimer();
-        const host = typeof detail.host === "string" && detail.host.trim() ? detail.host.trim() : "github.com";
-        note({ id: "update-check", tone: "error", line: true, text: words.updErrOffline(host) });
-      } else if (phase === "cancel") {
+        if (outcome.armTimer) armMenuUpdateTimer();
+        else clearMenuUpdateTimer();
+        note(outcome.note);
+      } else if (outcome.kind === "cancel") {
         event.preventDefault();
         clearMenuUpdateTimer();
         menuUpdateCheck.current = "idle";
@@ -1130,6 +1118,7 @@ export function App() {
         jobActions={jobActions}
         labelWords={labelWords}
         compareAvailable={features?.original === true}
+        originalCapture={features?.original_capture === true}
         supervised={caps?.supervised === true}
         head={{
           stopping: busy.has("all:stop"),

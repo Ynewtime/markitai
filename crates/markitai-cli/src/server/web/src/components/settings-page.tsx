@@ -293,7 +293,7 @@ export function AccessSettings({
   return (
     <section class="settings-page" aria-labelledby="access-title">
       <div class="page-head">
-        <h1 id="access-title">{t.navAccess}</h1>
+        <h1 id="access-title">{t.accessTitle}</h1>
       </div>
       <div class="settings-body access">
         <p class={refused ? "access-state is-error" : "access-state"} role="status">

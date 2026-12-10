@@ -215,6 +215,7 @@ export const ja: Dict = {
   deletePermanently: "完全に削除",
   deleting: "削除しています…",
   cancel: "キャンセル",
+  confirm: "適用",
   histDeleted: (name: string) => `${name} を完全に削除しました`,
   retryLoad: "再試行",
   connLost: "サーバーとの接続が切れました",
@@ -378,6 +379,7 @@ export const ja: Dict = {
         high: "高",
         xhigh: "非常に高い",
         max: "最大",
+        ultra: "ウルトラ",
       }) as Record<string, string>
     )[level] ?? level,
   localDefaultBadge: "ローカル CLI 既定",
@@ -563,7 +565,8 @@ export const ja: Dict = {
   navModels: "モデル",
   navAppearance: "外観と言語",
   navAppearanceShort: "外観",
-  navAccess: "アクセストークン",
+  navAccess: "アクセス",
+  accessTitle: "アクセストークン",
   navLive: (n: number) => `${n} 件を変換中`,
   navAllDone: "すべての変換が完了しました",
   titleSettings: "設定 · Markitai",
@@ -877,6 +880,9 @@ export const ja: Dict = {
         render_unavailable: "このサーバーでは、この原本を描画できません。",
       }) as Record<string, string>
     )[reason] ?? "ここには原本を表示できません。",
+  urlPreviewLoading: "ウェブページのプレビューを読み込み中…",
+  urlPreviewUnavailable: "このウェブページのプレビューをここで読み込めませんでした。サイトがスナップショットを制限している可能性があります。再試行するか、直接ページを開いてください。",
+  retryPreview: "プレビューを再試行",
 
   // settings pages
   accessHeld: "このタブはアクセストークンでサインインしています。",
@@ -1116,4 +1122,31 @@ export const ja: Dict = {
   updChecking: "更新を確認中…",
   updLatest: (version) => `すでに最新バージョン ${version} です`,
   updRetryAt: (time, tomorrow) => `${tomorrow ? "明日 " : ""}${time} 以降に再試行`,
+  updNow: "今すぐ更新",
+  updDownload: "ダウンロード",
+  updDesktopDownloading: (version) => (version ? `${version} をダウンロード中…` : "アップデートをダウンロード中…"),
+  updDesktopVerifying: "インストーラーを検証中…",
+  updDesktopInstalling: "インストールして再起動中…",
+  updDesktopDownloaded: (version) =>
+    version
+      ? `${version} のインストーラーをダウンロードしました。開いたディスクイメージからドラッグして上書きインストールしてください。`
+      : "インストーラーをダウンロードしました。開いたディスクイメージからドラッグして上書きインストールしてください。",
+  // モデルの一括編集モード
+  batchEdit: "一括編集",
+  batchEditAria: "保存済みモデルの一括編集",
+  batchSelectModel: (model) => `${model} を選択`,
+  batchSelectedCount: (n) => `${n} 件選択中`,
+  batchSelectByProvider: "プロバイダー別",
+  batchKeepCurrent: "変更しない",
+  batchVisibility: "共有範囲",
+  batchApply: "変更を適用",
+  batchApplying: "適用中…",
+  batchUpdated: (n) => `${n} 件のモデルを更新しました`,
+  batchUpdatedSkipped: (updated, skipped) => `${updated} 件を更新しました（${skipped} 件は対象外のためスキップ）`,
+  batchNoChanges: "選択したモデルはすでにこの設定と一致しています。",
+  batchDeleteSelected: (n) => (n > 0 ? `選択を削除（${n}）` : "選択を削除"),
+  batchDeleteTitle: (n) => `選択した ${n} 件のモデルを削除しますか？`,
+  batchDeleteDescription: "設定ファイルからこれらのモデルを削除します。プロバイダーの認証情報はそのまま残ります。",
+  batchDeleted: (n) => `${n} 件のモデルを削除しました`,
+  batchPartialError: (done, total, reason) => `${total} 件中 ${done} 件を更新しました：${reason}`,
 };

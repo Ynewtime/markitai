@@ -46,9 +46,12 @@ export const isSubscriptionModel = (model: string): boolean => {
 };
 
 /** Valid reasoning effort levels accepted by Markitai deployments and subscription CLIs. */
-export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
-/** Per-subscription CLI allow-lists matching the Rust backend validators. */
+/** Legacy fallback levels for older backends that do not report `reasoning_efforts`. */
+export const LEGACY_REASONING_EFFORTS: readonly ReasoningEffort[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Per-subscription CLI allow-lists for older backends that omit `reasoning_efforts`. */
 const SUBSCRIPTION_EFFORTS: Record<string, readonly ReasoningEffort[]> = {
   "claude-agent": ["low", "medium", "high", "xhigh", "max"],
   chatgpt: ["none", "minimal", "low", "medium", "high", "xhigh"],
@@ -60,6 +63,35 @@ const SUBSCRIPTION_EFFORTS: Record<string, readonly ReasoningEffort[]> = {
 /** Providers using the Anthropic Messages protocol (reject reasoning_effort != "none"). */
 const NO_REASONING_EFFORT_PROVIDERS = new Set(["anthropic", "kimi_code", "bedrock"]);
 
+/** Dynamic `reasoning_efforts` metadata reported by newer backends. */
+export interface ReasoningEffortContext {
+  candidates?: readonly Pick<ModelCandidate, "model" | "reasoning_efforts">[];
+  discoveryEfforts?: readonly string[] | null;
+  providerEfforts?: readonly string[] | null;
+}
+
+/** Normalize an API-provided effort array (`undefined`/`null` = unspecified; `[]` = explicitly unsupported). */
+function normalizeEffortList(raw: readonly string[] | null | undefined): ReasoningEffort[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<ReasoningEffort>();
+  const out: ReasoningEffort[] = [];
+  for (const item of raw) {
+    const level = parseReasoningEffort(item, REASONING_EFFORTS);
+    if (level && !seen.has(level)) {
+      seen.add(level);
+      out.push(level);
+    }
+  }
+  return out;
+}
+
+function intersectEfforts(lists: readonly (readonly ReasoningEffort[])[]): ReasoningEffort[] {
+  if (lists.length === 0) return [];
+  const [first, ...rest] = lists;
+  const sets = rest.map((list) => new Set(list));
+  return (first ?? []).filter((level) => sets.every((set) => set.has(level)));
+}
+
 /** Whether a deployment uses the Anthropic Messages protocol and rejects reasoning_effort != "none". */
 export function isAnthropicProtocolModel(provider: string, model: string): boolean {
   const normalized = provider.trim().toLowerCase();
@@ -70,14 +102,69 @@ export function isAnthropicProtocolModel(provider: string, model: string): boole
   return false;
 }
 
-/** Allowed reasoning effort values for a provider (and selected models), or null when the selector should be hidden. */
-export function reasoningEffortOptions(provider: string, selectedModels: readonly string[] = []): readonly ReasoningEffort[] | null {
-  const normalized = provider.trim().toLowerCase();
+function legacyReasoningEffortOptions(normalized: string, selectedModels: readonly string[]): readonly ReasoningEffort[] | null {
   if (!normalized || NO_REASONING_EFFORT_PROVIDERS.has(normalized)) return null;
   const subscription = SUBSCRIPTION_EFFORTS[normalized];
   if (subscription) return subscription;
   if (selectedModels.length > 0 && selectedModels.every((model) => isAnthropicProtocolModel(normalized, model))) return null;
-  return REASONING_EFFORTS;
+  return LEGACY_REASONING_EFFORTS;
+}
+
+/** Allowed reasoning effort values for a provider (and selected models), or null when the selector should be hidden.
+ * Prefers server-supplied per-model `reasoning_efforts`, falling back to discovery-level, provider-level,
+ * and finally legacy static rules for older backends. An explicit `[]` hides the selector. */
+export function reasoningEffortOptions(
+  provider: string,
+  selectedModels: readonly string[] = [],
+  context?: ReasoningEffortContext,
+): readonly ReasoningEffort[] | null {
+  const normalized = provider.trim().toLowerCase();
+  if (!normalized) return null;
+
+  const discoveryList = normalizeEffortList(context?.discoveryEfforts);
+  const providerList = normalizeEffortList(context?.providerEfforts);
+  const byModel = new Map<string, ReasoningEffort[]>();
+  if (context?.candidates) {
+    for (const candidate of context.candidates) {
+      const list = normalizeEffortList(candidate.reasoning_efforts);
+      if (list !== undefined) byModel.set(candidate.model.toLowerCase(), list);
+    }
+  }
+
+  if (selectedModels.length > 0 && (byModel.size > 0 || discoveryList !== undefined || providerList !== undefined)) {
+    const nonEmpty: (readonly ReasoningEffort[])[] = [];
+    let resolvedAny = false;
+    for (const model of selectedModels) {
+      const explicit = byModel.get(model.toLowerCase()) ?? discoveryList ?? providerList;
+      if (explicit !== undefined) {
+        resolvedAny = true;
+        if (explicit.length > 0) nonEmpty.push(explicit);
+      } else {
+        const legacy = legacyReasoningEffortOptions(normalized, [model]);
+        if (legacy && legacy.length > 0) nonEmpty.push(legacy);
+      }
+    }
+    if (resolvedAny) {
+      if (nonEmpty.length === 0) return null;
+      const common = intersectEfforts(nonEmpty);
+      return common.length > 0 ? common : null;
+    }
+  }
+
+  if (discoveryList !== undefined) return discoveryList.length > 0 ? discoveryList : null;
+  if (providerList !== undefined) return providerList.length > 0 ? providerList : null;
+  return legacyReasoningEffortOptions(normalized, selectedModels);
+}
+
+/** Whether a specific model accepts the given reasoning effort level. */
+export function modelSupportsEffort(
+  provider: string,
+  model: string,
+  effort: ReasoningEffort,
+  context?: ReasoningEffortContext,
+): boolean {
+  const options = reasoningEffortOptions(provider, [model], context);
+  return options !== null && options.includes(effort);
 }
 
 /** Validate a reasoning effort string strictly against `REASONING_EFFORTS` (or a provider-specific subset). */
@@ -104,25 +191,32 @@ export interface DiscoveryPrefill {
 
 /** Compute the Add Model form prefill from a provider discovery response without duplicating configured models. */
 export function prefillDiscovery(
-  result: Pick<DiscoveryResult, "status" | "models" | "default_model" | "default_effort" | "default_source"> & { provider?: string },
+  result: Pick<DiscoveryResult, "status" | "models" | "default_model" | "default_effort" | "default_source" | "reasoning_efforts"> & { provider?: string },
   deployments: readonly Deployment[],
   group: string,
   endpoint: string,
   defaultBase?: string | null,
+  providerEfforts?: readonly string[] | null,
 ): DiscoveryPrefill {
   if (result.status === "unavailable") {
     return { model: null, extraCandidate: null, effort: null, source: null };
   }
-  const allowed = result.provider ? reasoningEffortOptions(result.provider) : REASONING_EFFORTS;
-  const effort = allowed ? parseReasoningEffort(result.default_effort, allowed) : null;
   const source: DefaultSource | null =
     result.default_source === "local_config" || result.default_source === "runtime_default" ? result.default_source : null;
   const rawDefault = result.default_model?.trim() || "";
+  const listed = result.models.map((candidate) => candidate.model);
+  const resolved = rawDefault ? (listed.includes(rawDefault) ? rawDefault : (aliasTarget(rawDefault, listed) ?? rawDefault)) : "";
+  const allowed = result.provider
+    ? reasoningEffortOptions(result.provider, resolved ? [resolved] : [], {
+        candidates: result.models,
+        discoveryEfforts: result.reasoning_efforts,
+        providerEfforts,
+      })
+    : REASONING_EFFORTS;
+  const effort = allowed ? parseReasoningEffort(result.default_effort, allowed) : null;
   if (!rawDefault) {
     return { model: null, extraCandidate: null, effort, source };
   }
-  const listed = result.models.map((candidate) => candidate.model);
-  const resolved = listed.includes(rawDefault) ? rawDefault : (aliasTarget(rawDefault, listed) ?? rawDefault);
   const extraCandidate: ModelCandidate | null = listed.includes(resolved)
     ? null
     : { model: resolved, label: modelName(resolved), supports_vision: false };

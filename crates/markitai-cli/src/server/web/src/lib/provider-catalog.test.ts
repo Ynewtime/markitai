@@ -5,7 +5,7 @@ import type { ProviderCard } from "../api/types.ts";
 import { en } from "../i18n/en.ts";
 import { ja } from "../i18n/ja.ts";
 import { zh } from "../i18n/zh.ts";
-import { arrangeProviders, iconKey, isAnthropicProtocolModel, isSubscription, isSubscriptionModel, listsModels, matches, monogram, ownEndpointLogin, parseReasoningEffort, prefillDiscovery, providerLabel, REASONING_EFFORTS, reasoningEffortOptions, usesCloudCredentials, visibleDetected } from "./provider-catalog.ts";
+import { arrangeProviders, iconKey, isAnthropicProtocolModel, isSubscription, isSubscriptionModel, LEGACY_REASONING_EFFORTS, listsModels, matches, modelSupportsEffort, monogram, ownEndpointLogin, parseReasoningEffort, prefillDiscovery, providerLabel, REASONING_EFFORTS, reasoningEffortOptions, usesCloudCredentials, visibleDetected } from "./provider-catalog.ts";
 
 const card = (provider: string, label: string, extra: Partial<ProviderCard> = {}): ProviderCard => ({
   id: `common:${provider}`,
@@ -203,7 +203,8 @@ test("composer input box keeps equal top and bottom whitespace around the single
 test("discovery prefills default model and reasoning effort from local CLI config or runtime flagship", () => {
   assert.equal(parseReasoningEffort("high"), "high");
   assert.equal(parseReasoningEffort(" XHIGH "), "xhigh");
-  assert.equal(parseReasoningEffort("ultra"), null);
+  assert.equal(parseReasoningEffort("ultra"), "ultra");
+  assert.equal(parseReasoningEffort("turbo"), null);
   assert.equal(parseReasoningEffort(null), null);
 
   // Tier 2 flagship model + effort present in catalog.
@@ -303,6 +304,9 @@ test("discovery prefills default model and reasoning effort from local CLI confi
   assert.equal(en.reasoningEffortLevel("xhigh"), "Extra high");
   assert.equal(zh.reasoningEffortLevel("xhigh"), "极高");
   assert.equal(ja.reasoningEffortLevel("xhigh"), "非常に高い");
+  assert.equal(en.reasoningEffortLevel("ultra"), "Ultra");
+  assert.equal(zh.reasoningEffortLevel("ultra"), "极限");
+  assert.equal(ja.reasoningEffortLevel("ultra"), "ウルトラ");
   assert.equal(providerLabel(en, { provider: "cursor-agent", label: "" }), "Cursor CLI");
   assert.equal(providerLabel(zh, { provider: "agy", label: "Unknown provider" }), "Antigravity CLI");
 });
@@ -312,9 +316,9 @@ test("reasoningEffortOptions matches backend per-provider allow-lists and hides 
   assert.equal(reasoningEffortOptions("kimi_code"), null);
   assert.equal(reasoningEffortOptions("bedrock"), null);
   assert.equal(reasoningEffortOptions("azure_ai", ["azure_ai/Claude-Sonnet-5-5"]), null);
-  assert.deepEqual(reasoningEffortOptions("azure_ai", ["azure_ai/gpt-5"]), REASONING_EFFORTS);
+  assert.deepEqual(reasoningEffortOptions("azure_ai", ["azure_ai/gpt-5"]), LEGACY_REASONING_EFFORTS);
   assert.equal(reasoningEffortOptions("vertex_ai", ["vertex_ai/claude-sonnet-5-5"]), null);
-  assert.deepEqual(reasoningEffortOptions("vertex_ai", ["vertex_ai/gemini-3.5-pro"]), REASONING_EFFORTS);
+  assert.deepEqual(reasoningEffortOptions("vertex_ai", ["vertex_ai/gemini-3.5-pro"]), LEGACY_REASONING_EFFORTS);
   assert.equal(isAnthropicProtocolModel("azure_ai", "azure_ai/my-claude-deployment"), true);
   assert.equal(isAnthropicProtocolModel("azure_ai", "azure_ai/gpt-5"), false);
 
@@ -323,12 +327,88 @@ test("reasoningEffortOptions matches backend per-provider allow-lists and hides 
   assert.deepEqual(reasoningEffortOptions("copilot"), ["low", "medium", "high", "xhigh"]);
   assert.deepEqual(reasoningEffortOptions("cursor-agent"), ["low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(reasoningEffortOptions("agy"), ["none", "low", "medium", "high", "xhigh", "max"]);
-  assert.deepEqual(reasoningEffortOptions("openai"), REASONING_EFFORTS);
-  assert.deepEqual(reasoningEffortOptions("deepseek"), REASONING_EFFORTS);
+  assert.deepEqual(reasoningEffortOptions("openai"), LEGACY_REASONING_EFFORTS);
+  assert.deepEqual(reasoningEffortOptions("deepseek"), LEGACY_REASONING_EFFORTS);
+  assert.ok(REASONING_EFFORTS.includes("ultra"));
 
   const settingsSrc = readFileSync(new URL("../components/settings-models.tsx", import.meta.url), "utf8");
   assert.match(settingsSrc, /onReasoningEffort=\{effortOptions \? setReasoningEffort : undefined\}/);
   assert.match(settingsSrc, /!isAnthropicProtocolModel\(target\.provider, model\)/);
+});
+
+test("dynamic server reasoning_efforts drive per-model options, intersection, empty hiding, and ultra prefill", () => {
+  const candidates = [
+    { model: "agy/gemini-4-neon", reasoning_efforts: ["low", "medium", "high", "xhigh"] },
+    { model: "agy/claude-opus-5-5", reasoning_efforts: ["low", "medium", "high"] },
+    { model: "agy/gemini-pro-orchestrator", reasoning_efforts: [] },
+  ];
+  const ctx = {
+    candidates,
+    discoveryEfforts: ["low", "medium", "high", "xhigh"],
+    providerEfforts: ["low", "medium", "high", "xhigh"],
+  };
+  // Single reasoning model shows its exact supported list.
+  assert.deepEqual(reasoningEffortOptions("agy", ["agy/gemini-4-neon"], ctx), ["low", "medium", "high", "xhigh"]);
+  // Multiple reasoning models intersect their supported arrays.
+  assert.deepEqual(
+    reasoningEffortOptions("agy", ["agy/gemini-4-neon", "agy/claude-opus-5-5"], ctx),
+    ["low", "medium", "high"],
+  );
+  // Explicitly empty [] on selected model hides the control completely.
+  assert.equal(reasoningEffortOptions("agy", ["agy/gemini-pro-orchestrator"], ctx), null);
+  // Mixed selection keeps options for the reasoning model, while per-model guard filters out the orchestrator.
+  assert.deepEqual(
+    reasoningEffortOptions("agy", ["agy/gemini-4-neon", "agy/gemini-pro-orchestrator"], ctx),
+    ["low", "medium", "high", "xhigh"],
+  );
+  assert.equal(modelSupportsEffort("agy", "agy/gemini-4-neon", "xhigh", ctx), true);
+  assert.equal(modelSupportsEffort("agy", "agy/gemini-pro-orchestrator", "high", ctx), false);
+
+  // Explicit [] at response or provider level hides the control (e.g. DeepSeek non-effort models).
+  assert.equal(reasoningEffortOptions("deepseek", [], { discoveryEfforts: [], providerEfforts: [] }), null);
+  assert.equal(reasoningEffortOptions("deepseek", ["deepseek/deepseek-chat"], { providerEfforts: [] }), null);
+
+  // Fallback chain: per-model -> discovery-level -> provider-level.
+  assert.deepEqual(
+    reasoningEffortOptions("chatgpt", ["chatgpt/gpt-6.2-sol"], {
+      candidates: [{ model: "chatgpt/gpt-6.2-sol", reasoning_efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] }],
+    }),
+    ["low", "medium", "high", "xhigh", "max", "ultra"],
+  );
+  assert.deepEqual(
+    reasoningEffortOptions("openai", [], { providerEfforts: ["low", "medium", "high"] }),
+    ["low", "medium", "high"],
+  );
+
+  // prefillDiscovery accepts "ultra" when model advertises it, and drops effort when model reports [].
+  const codexUltra = prefillDiscovery(
+    {
+      provider: "chatgpt",
+      status: "ok",
+      models: [{ model: "chatgpt/gpt-6.2-sol", label: "GPT-6.2-Sol", supports_vision: true, reasoning_efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] }],
+      default_model: "chatgpt/gpt-6.2-sol",
+      default_effort: "ultra",
+      default_source: "local_config",
+    },
+    [],
+    "default",
+    "",
+  );
+  assert.equal(codexUltra.effort, "ultra");
+  const orch = prefillDiscovery(
+    {
+      provider: "agy",
+      status: "ok",
+      models: [{ model: "agy/gemini-pro-orchestrator", label: "Orchestrator", supports_vision: false, reasoning_efforts: [] }],
+      default_model: "agy/gemini-pro-orchestrator",
+      default_effort: "high",
+      default_source: "local_config",
+    },
+    [],
+    "default",
+    "",
+  );
+  assert.equal(orch.effort, null);
 });
 
 test("toast details toggle wires aria-controls and app.tsx guards update busy toasts and semver prereleases", () => {

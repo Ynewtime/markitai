@@ -350,6 +350,8 @@ export interface Features {
   page_markers?: boolean;
   /** v1.17: GET/PUT /api/convert-defaults, the composer's defaults (the server's, a user's own). */
   convert_defaults?: boolean;
+  /** POST /api/jobs/{id}/items/{item_id}/original/capture: on-demand URL snapshot capture for Compare. */
+  original_capture?: boolean;
 }
 
 /** v1.13: a user token as the admin's list shows it; `token` only in the answer that created it. */
@@ -426,7 +428,7 @@ export interface HistoryEntry {
   items?: ItemPayload[];
 }
 
-export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 export type DefaultSource = "local_config" | "runtime_default";
 
 export interface Deployment {
@@ -526,6 +528,8 @@ export interface ProviderCard {
    * `regions`, then plan endpoints (`plan: "coding"`, never tried with a key). Absent for a provider
    * with one address or none, and from older backends: offer `regions` or `default_base` then. */
   endpoints?: ProviderEndpoint[];
+  /** Supported reasoning effort levels for this provider; explicit `[]` means none supported. */
+  reasoning_efforts?: string[];
 }
 
 /** v1.27: one documented address of a provider. */
@@ -552,6 +556,8 @@ export interface ModelCandidate {
   model: string;
   label: string;
   supports_vision: boolean;
+  /** Supported reasoning effort levels for this specific model; explicit `[]` means none supported. */
+  reasoning_efforts?: string[];
 }
 
 export interface DiscoveryResult {
@@ -581,6 +587,8 @@ export interface DiscoveryResult {
   default_effort?: ReasoningEffort | null;
   /** Where `default_model` / `default_effort` came from (`local_config` or `runtime_default`). */
   default_source?: DefaultSource | null;
+  /** Provider/response-level supported reasoning effort levels; explicit `[]` means none supported. */
+  reasoning_efforts?: string[];
 }
 
 export interface ProbeResult {

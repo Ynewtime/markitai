@@ -43,6 +43,7 @@ export function CompareView({
   createdAt,
   describe,
   phone,
+  originalCapture = false,
 }: {
   t: Dict;
   locale: Locale;
@@ -51,8 +52,9 @@ export function CompareView({
   createdAt: string | null;
   describe: (error: unknown) => { text: string; detail: string };
   phone: boolean;
+  originalCapture?: boolean;
 }) {
-  const { descriptor, error } = useOriginal(item);
+  const { descriptor, error, capturing, captureError, capture } = useOriginal(item, true, originalCapture);
   const [tab, setTab] = useState<Tab>("rendered");
   const [targets, setTargets] = useState<{ element: HTMLElement; target: Target }[]>([]);
   const [hover, setHover] = useState<Linked | null>(null);
@@ -183,6 +185,11 @@ export function CompareView({
       {header()}
       {error ? (
         <p class="pane-note line-error">{describe(error).text}</p>
+      ) : capturing ? (
+        <div class="orig-none orig-capturing" role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true" />
+          <p>{t.urlPreviewLoading}</p>
+        </div>
       ) : descriptor === null ? (
         <Skeleton label={t.loading} kind="page" />
       ) : webPage && url ? (
@@ -203,6 +210,8 @@ export function CompareView({
         ) : (
           <PageNotKept t={t} url={url} failed={web?.failed ?? null} />
         )
+      ) : url && descriptor.kind === "none" ? (
+        <UrlPreviewUnavailable t={t} url={url} detail={captureError ? describe(captureError).text : null} onRetry={capture} />
       ) : (
         <OriginalBody t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onOriginalHover} onPaired={setPaired} />
       )}
@@ -235,6 +244,28 @@ function PageNotKept({ t, url, failed }: { t: Dict; url: string; failed: Capture
         {t.openPage}
         <span class="sr-only"> {t.opensNewTab}</span>
       </a>
+    </div>
+  );
+}
+
+/** A web page whose preview snapshot couldn't be loaded here (site refused snapshot or server lacks capture). */
+function UrlPreviewUnavailable({ t, url, detail, onRetry }: { t: Dict; url: string; detail: string | null; onRetry: () => void }) {
+  return (
+    <div class="orig-none">
+      <Icon name="Globe" size={28} />
+      <p>{t.urlPreviewUnavailable}</p>
+      {detail && <p class="orig-none-detail">{detail}</p>}
+      <div class="orig-none-actions">
+        <button type="button" class="btn btn-sm" onClick={onRetry}>
+          <Icon name="ArrowCounterClockwise" size={14} />
+          {t.retryPreview}
+        </button>
+        <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer">
+          <Icon name="ArrowSquareOut" size={14} />
+          {t.openPage}
+          <span class="sr-only"> {t.opensNewTab}</span>
+        </a>
+      </div>
     </div>
   );
 }

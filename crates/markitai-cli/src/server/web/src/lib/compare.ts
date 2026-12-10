@@ -572,3 +572,20 @@ export function webViews(descriptor: Pick<OriginalDescriptor, "kind" | "view" | 
   const failed = page || shot ? null : ((kept && !usable(quality?.page) ? quality?.page : null) ?? (shots && !usable(quality?.screenshot) ? quality?.screenshot : null) ?? null);
   return { page, shot, failed };
 }
+
+/** Whether Compare should auto-capture a URL's web preview snapshot on demand. */
+export function shouldAutoCaptureOriginal(
+  url: string | null,
+  descriptor: Pick<OriginalDescriptor, "kind" | "reason"> | null,
+  supported: boolean,
+  attempted: boolean,
+): boolean {
+  return (
+    url !== null &&
+    supported &&
+    !attempted &&
+    descriptor !== null &&
+    descriptor.kind === "none" &&
+    descriptor.reason === "not_kept"
+  );
+}

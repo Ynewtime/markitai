@@ -210,6 +210,7 @@ export const zh: Dict = {
   deletePermanently: "永久删除",
   deleting: "删除中…",
   cancel: "取消",
+  confirm: "确定",
   histDeleted: (name) => `${name} 已永久删除`,
   retryLoad: "重试",
   connLost: "与服务器的连接已断开",
@@ -365,6 +366,7 @@ export const zh: Dict = {
         high: "高",
         xhigh: "极高",
         max: "最高",
+        ultra: "极限",
       }) as Record<string, string>
     )[level] ?? level,
   localDefaultBadge: "本地 CLI 默认",
@@ -550,7 +552,8 @@ export const zh: Dict = {
   navModels: "模型",
   navAppearance: "外观与语言",
   navAppearanceShort: "外观",
-  navAccess: "访问令牌",
+  navAccess: "访问",
+  accessTitle: "访问令牌",
   navLive: (n: number) => `${n} 个正在转换`,
   navAllDone: "全部转换已完成",
   titleSettings: "设置 · Markitai",
@@ -858,6 +861,9 @@ export const zh: Dict = {
         render_unavailable: "此服务器无法绘制此原件。",
       }) as Record<string, string>
     )[reason] ?? "无法在此显示原件。",
+  urlPreviewLoading: "正在加载网页预览…",
+  urlPreviewUnavailable: "无法在此加载该网页的预览，可能是网站限制了快照抓取。你可以重试，或直接打开网页查看。",
+  retryPreview: "重试预览",
 
   // settings pages
   accessHeld: "这个标签页已用访问令牌登录。",
@@ -1095,4 +1101,31 @@ export const zh: Dict = {
   updChecking: "正在检查…",
   updLatest: (version) => `已是最新版本 ${version}`,
   updRetryAt: (time, tomorrow) => `${tomorrow ? "明天 " : ""}${time} 后再试`,
+  updNow: "立即更新",
+  updDownload: "前往下载",
+  updDesktopDownloading: (version) => (version ? `正在下载 ${version}…` : "正在下载更新…"),
+  updDesktopVerifying: "正在校验安装包…",
+  updDesktopInstalling: "正在安装并重启…",
+  updDesktopDownloaded: (version) =>
+    version
+      ? `已下载 ${version} 安装包，请从已打开的镜像拖拽覆盖安装`
+      : "已下载安装包，请从已打开的镜像拖拽覆盖安装",
+  // 模型批量编辑模式
+  batchEdit: "批量编辑",
+  batchEditAria: "批量编辑已保存的模型",
+  batchSelectModel: (model) => `选择 ${model}`,
+  batchSelectedCount: (n) => `已选 ${n} 项`,
+  batchSelectByProvider: "按服务商",
+  batchKeepCurrent: "保持不变",
+  batchVisibility: "共享范围",
+  batchApply: "应用更改",
+  batchApplying: "正在应用…",
+  batchUpdated: (n) => `已更新 ${n} 个模型`,
+  batchUpdatedSkipped: (updated, skipped) => `已更新 ${updated} 个模型（跳过 ${skipped} 个不支持的项）`,
+  batchNoChanges: "所选模型已符合当前设置，无需更改。",
+  batchDeleteSelected: (n) => (n > 0 ? `删除所选（${n}）` : "删除所选"),
+  batchDeleteTitle: (n) => `删除选中的 ${n} 个模型？`,
+  batchDeleteDescription: "将从配置文件中删除这些模型。服务商凭据仍会保留。",
+  batchDeleted: (n) => `已删除 ${n} 个模型`,
+  batchPartialError: (done, total, reason) => `已更新 ${done}/${total} 个模型：${reason}`,
 };

@@ -13,12 +13,14 @@ import {
   BUILTIN_DEFAULTS,
   changeAdvanced,
   changedOptions,
+  cloneComposer,
   composerFromDefaults,
   groupValue,
   initialComposer,
   OPTION_GROUPS,
   readRemembered,
   sameAsDefaults,
+  sameComposer,
 } from "./options.ts";
 
 const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), "utf8");
@@ -87,13 +89,35 @@ test("the dialog: modal, rows that name their value, a group in place with Back,
   // Cloudflare is a dimmed choice with its reason; there is no separate Cloudflare group.
   assert.match(dialog, /value === "cloudflare" && reason\n\s+\? short\(t\.cloudflareReason\(reason\)\)/);
   assert.ok(!/text="Cloudflare"/.test(dialog));
-  // The foot: the command on one line with a copy button, then Reset and Save as default.
+  // The foot: the command on one line with a copy button, Reset/Save on the left, Cancel/Confirm on the right.
   assert.match(dialog, /class="icon-btn sheet-copy"/);
-  assert.match(dialog, /\{t\.defaultsReset\}[\s\S]*\{t\.defaultsSave\}/);
+  assert.match(dialog, /class="sheet-foot-left"[\s\S]*\{t\.defaultsReset\}[\s\S]*\{t\.defaultsSave\}[\s\S]*class="sheet-foot-right"[\s\S]*\{t\.cancel\}[\s\S]*\{t\.confirm\}/);
+  // Staged draft: edits mutate local draft, only Confirm commits via onChange.
+  assert.match(dialog, /const \[draft, setDraft\] = useState<Composer>\(\(\) => cloneComposer\(state\)\);/);
+  assert.match(dialog, /const confirm = \(\) => \{\s*if \(!sameComposer\(draft, state\)\) onChange\(draft\);\s*onClose\(\);\s*\};/);
   // The handle pulls the sheet down (on a phone only); far enough closes it.
   assert.match(dialog, /const SHEET = "\(max-width: 760px\)";/);
   assert.match(dialog, /!window\.matchMedia\(SHEET\)\.matches\) return;/);
   assert.match(dialog, /if \(distance > SWIPE_CLOSE\) onClose\(\);/);
+});
+
+test("staged draft helpers isolate unsaved edits until confirmed", () => {
+  const committed = initialComposer(readRemembered(null));
+  const draft = cloneComposer(committed);
+  assert.equal(sameComposer(committed, draft), true);
+  // Mutating the draft does not alter committed state.
+  draft.ocr = true;
+  draft.advanced.noCache = true;
+  assert.equal(committed.ocr, false);
+  assert.equal(committed.advanced.noCache, false);
+  assert.equal(sameComposer(committed, draft), false);
+  // Resetting draft back to defaults restores equality with committed built-in defaults.
+  const reset = composerFromDefaults(BUILTIN_DEFAULTS);
+  assert.equal(sameComposer(committed, reset), true);
+  // Confirm label exists in every locale.
+  assert.equal(en.confirm, "Apply");
+  assert.equal(zh.confirm, "确定");
+  assert.equal(ja.confirm, "適用");
 });
 
 test("a sheet on a phone, a dialog near the top on a wider screen", () => {

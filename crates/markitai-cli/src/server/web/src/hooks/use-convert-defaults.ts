@@ -4,15 +4,16 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, fetchConvertDefaults, saveConvertDefaults } from "../api/client.ts";
 import type { ConvertDefaultsView } from "../api/types.ts";
-import { composerFromDefaults, defaultsOf, type Composer, type PresetTable } from "../lib/options.ts";
+import { cloneComposer, composerFromDefaults, defaultsOf, type Composer, type PresetTable } from "../lib/options.ts";
 
 export interface DefaultsControl {
   view: ConvertDefaultsView;
   saving: boolean;
   /** A failed save, already in words; `stale` when the defaults changed meanwhile (reloaded). */
   failure: { text: string; stale: boolean } | null;
-  save: () => void;
+  save: (target?: Composer) => void;
   reset: () => void;
+  clearFailure?: () => void;
   /** A user's own defaults removed: the server's apply again. */
   useServer: () => void;
 }
@@ -54,9 +55,10 @@ export function useConvertDefaults({
     };
   }, [enabled, presets]);
   const write = useCallback(
-    (removing: boolean) => {
+    (removing: boolean, target?: Composer) => {
       if (!view || saving) return;
-      const wanted = removing ? null : defaultsOf(composerRef.current, presets);
+      const chosen = target ?? composerRef.current;
+      const wanted = removing ? null : defaultsOf(chosen, presets);
       if (!removing && wanted === null) return;
       setSaving(true);
       setFailure(null);
@@ -65,6 +67,7 @@ export function useConvertDefaults({
           setView(next);
           setSaving(false);
           if (removing) setComposer(composerFromDefaults(next.defaults, presets));
+          else if (target !== undefined) setComposer(cloneComposer(target));
           onSaved(next, removing);
         },
         (error: unknown) => {
@@ -81,11 +84,12 @@ export function useConvertDefaults({
     view,
     saving,
     failure,
-    save: () => write(false),
+    save: (target?: Composer) => write(false, target),
     reset: () => {
       setFailure(null);
       setComposer(composerFromDefaults(view.defaults, presets));
     },
+    clearFailure: () => setFailure(null),
     useServer: () => write(true),
   };
   return { control, touch: () => (touched.current = true) };

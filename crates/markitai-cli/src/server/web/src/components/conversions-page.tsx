@@ -52,6 +52,7 @@ export interface ConversionsPageProps {
   labelWords: LabelWords;
   head: { stopping: boolean; retrying: boolean; waiting: boolean; retryable: number; canZip: boolean; onStop: () => void; onRetry: () => void; onZip: () => void };
   compareAvailable: boolean;
+  originalCapture?: boolean;
   supervised: boolean;
   onSelect: (key: string | null, from?: "pointer" | "keyboard") => void;
   onMode: (mode: PaneMode) => void;
@@ -204,6 +205,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
       tab={tab}
       phone={phone}
       compareAvailable={props.compareAvailable}
+      originalCapture={props.originalCapture}
       supervised={props.supervised}
       originals={props.compareAvailable}
       onDownloadAll={selectedItem ? props.downloadAll(selectedItem) : null}

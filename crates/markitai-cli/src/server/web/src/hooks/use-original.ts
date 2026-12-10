@@ -1,37 +1,100 @@
 // An item's original descriptor (`GET …/original`), read once per item and
-// shared by Compare and Preview's Files.
-import { useEffect, useState } from "preact/hooks";
-import { fetchOriginal } from "../api/client.ts";
+// shared by Compare and Preview's Files. For URL items whose original was not
+// kept, Compare can trigger on-demand capture (`POST …/original/capture`).
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { captureOriginal, fetchOriginal } from "../api/client.ts";
 import type { OriginalDescriptor } from "../api/types.ts";
+import { shouldAutoCaptureOriginal } from "../lib/compare.ts";
 import type { SessionItem } from "../lib/session.ts";
 
 const descriptors = new Map<string, OriginalDescriptor>();
+const captureAttempted = new Set<string>();
 
 export interface OriginalState {
   descriptor: OriginalDescriptor | null;
   error: unknown;
+  capturing: boolean;
+  captureError: unknown;
+  capture: () => void;
 }
 
-/** `enabled` false (the server keeps no originals) reads nothing. */
-export function useOriginal(item: SessionItem, enabled = true): OriginalState {
+/** `enabled` false (the server keeps no originals) reads nothing.
+ * `autoCapture` true allows Compare to capture a URL snapshot on demand when `not_kept`. */
+export function useOriginal(item: SessionItem, enabled = true, autoCapture = false): OriginalState {
   // A rerun gives the item a new result, and may replace its original.
   const key = `${item.key}|${item.finishedAt ?? ""}`;
-  const [state, setState] = useState<OriginalState>(() => ({ descriptor: descriptors.get(key) ?? null, error: null }));
+  const url = item.kind === "url" && /^https?:\/\//i.test(item.name) ? item.name : null;
+  const [state, setState] = useState<{
+    descriptor: OriginalDescriptor | null;
+    error: unknown;
+    capturing: boolean;
+    captureError: unknown;
+  }>(() => ({
+    descriptor: descriptors.get(key) ?? null,
+    error: null,
+    capturing: false,
+    captureError: null,
+  }));
+  const activeKey = useRef(key);
+  activeKey.current = key;
+  const captureSeq = useRef(0);
+
+  const runCapture = useCallback(
+    (targetKey: string, jobId: string, itemId: string) => {
+      captureAttempted.add(targetKey);
+      const seq = ++captureSeq.current;
+      setState((previous) => ({ ...previous, capturing: true, captureError: null }));
+      captureOriginal(jobId, itemId).then(
+        (fresh) => {
+          descriptors.set(targetKey, fresh);
+          if (activeKey.current === targetKey && captureSeq.current === seq) {
+            setState({ descriptor: fresh, error: null, capturing: false, captureError: null });
+          }
+        },
+        (captureError: unknown) => {
+          if (activeKey.current === targetKey && captureSeq.current === seq) {
+            setState((previous) => ({ ...previous, capturing: false, captureError }));
+          }
+        },
+      );
+    },
+    [],
+  );
+
   useEffect(() => {
     const known = descriptors.get(key) ?? null;
-    setState({ descriptor: known, error: null });
-    if (known || !enabled) return;
+    captureSeq.current += 1;
+    setState({ descriptor: known, error: null, capturing: false, captureError: null });
+    if (known) {
+      if (shouldAutoCaptureOriginal(url, known, autoCapture, captureAttempted.has(key))) {
+        runCapture(key, item.jobId, item.itemId);
+      }
+      return;
+    }
+    if (!enabled) return;
     let stale = false;
     fetchOriginal(item.jobId, item.itemId).then(
       (value) => {
         descriptors.set(key, value);
-        if (!stale) setState({ descriptor: value, error: null });
+        if (stale) return;
+        if (shouldAutoCaptureOriginal(url, value, autoCapture, captureAttempted.has(key))) {
+          setState({ descriptor: value, error: null, capturing: true, captureError: null });
+          runCapture(key, item.jobId, item.itemId);
+        } else {
+          setState({ descriptor: value, error: null, capturing: false, captureError: null });
+        }
       },
-      (error: unknown) => !stale && setState({ descriptor: null, error }),
+      (error: unknown) => !stale && setState({ descriptor: null, error, capturing: false, captureError: null }),
     );
     return () => {
       stale = true;
     };
-  }, [key, enabled]);
-  return state;
+  }, [key, enabled, autoCapture, url, item.jobId, item.itemId, runCapture]);
+
+  const capture = useCallback(() => {
+    if (url === null) return;
+    runCapture(key, item.jobId, item.itemId);
+  }, [url, key, item.jobId, item.itemId, runCapture]);
+
+  return { ...state, capture };
 }

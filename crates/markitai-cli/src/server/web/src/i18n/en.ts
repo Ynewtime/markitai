@@ -220,6 +220,7 @@ export const en = {
   deletePermanently: "Delete permanently",
   deleting: "Deleting…",
   cancel: "Cancel",
+  confirm: "Apply",
   histDeleted: (name: string) => `${name} permanently deleted`,
   retryLoad: "Retry",
   connLost: "Lost connection to the server",
@@ -392,6 +393,7 @@ export const en = {
         high: "High",
         xhigh: "Extra high",
         max: "Max",
+        ultra: "Ultra",
       }) as Record<string, string>
     )[level] ?? level,
   localDefaultBadge: "Local CLI default",
@@ -579,7 +581,8 @@ export const en = {
   navModels: "Models",
   navAppearance: "Appearance and language",
   navAppearanceShort: "Appearance",
-  navAccess: "Access token",
+  navAccess: "Access",
+  accessTitle: "Access token",
   navLive: (n: number) => `${n} converting`,
   navAllDone: "All conversions finished",
   titleSettings: "Settings · Markitai",
@@ -907,6 +910,9 @@ export const en = {
         render_unavailable: "This server cannot draw this original.",
       }) as Record<string, string>
     )[reason] ?? "The original cannot be shown here.",
+  urlPreviewLoading: "Loading web page preview…",
+  urlPreviewUnavailable: "Couldn't load a preview of this web page here. The site may block snapshots, or you can open it directly.",
+  retryPreview: "Retry preview",
 
   // settings pages
   accessHeld: "This tab is signed in with the access token.",
@@ -1158,6 +1164,33 @@ export const en = {
   updChecking: "Checking…",
   updLatest: (version: string) => `Already on the latest version ${version}`,
   updRetryAt: (time: string, tomorrow: boolean) => `Retry after ${time}${tomorrow ? " tomorrow" : ""}`,
+  updNow: "Update now",
+  updDownload: "Download",
+  updDesktopDownloading: (version: string) => (version ? `Downloading ${version}…` : "Downloading update…"),
+  updDesktopVerifying: "Verifying installer…",
+  updDesktopInstalling: "Installing and restarting…",
+  updDesktopDownloaded: (version: string) =>
+    version
+      ? `Downloaded ${version} installer. Drag Markitai from the opened disk image to replace the app.`
+      : "Downloaded the installer. Drag Markitai from the opened disk image to replace the app.",
+  // Models batch edit mode
+  batchEdit: "Batch edit",
+  batchEditAria: "Batch edit saved models",
+  batchSelectModel: (model: string) => `Select ${model}`,
+  batchSelectedCount: (n: number) => `${n} selected`,
+  batchSelectByProvider: "By provider",
+  batchKeepCurrent: "No change",
+  batchVisibility: "Visibility",
+  batchApply: "Apply changes",
+  batchApplying: "Applying…",
+  batchUpdated: (n: number) => plural(n, "Updated 1 model", `Updated ${n} models`),
+  batchUpdatedSkipped: (updated: number, skipped: number) => `Updated ${updated} (${skipped} skipped)`,
+  batchNoChanges: "Selected models already match these values.",
+  batchDeleteSelected: (n: number) => (n > 0 ? `Delete (${n})` : "Delete selected"),
+  batchDeleteTitle: (n: number) => plural(n, "Delete 1 model?", `Delete ${n} models?`),
+  batchDeleteDescription: "Removed from the configuration file. Provider credentials stay saved.",
+  batchDeleted: (n: number) => plural(n, "Deleted 1 model", `Deleted ${n} models`),
+  batchPartialError: (done: number, total: number, reason: string) => `Updated ${done} of ${total} models: ${reason}`,
 };
 
 export type Dict = typeof en;

@@ -1,10 +1,11 @@
 // The conversion options in a dialog (owner, 2026-10-24): a sheet from the bottom edge on a phone, a
 // centred dialog near the top on a wider screen, the same content in both. The first page has the
 // preset and one row per group with its current value; a row opens its group in place (Back returns)
-// and a choice applies at once. The foot keeps the CLI line and the defaults' two buttons.
+// and edits stay in a staged draft until Confirm applies them (Cancel / Esc / backdrop discards).
+// The foot keeps the CLI line, Reset/Save as default on the left, and Cancel/Confirm on the right.
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { CloudflareCapability, ConversionBackend, FetchStrategy, OutputProfile, Preset } from "../api/types.ts";
+import type { CloudflareCapability, ConversionBackend, ConvertDefaults, FetchStrategy, OutputProfile, Preset } from "../api/types.ts";
 import type { DefaultsControl } from "../hooks/use-convert-defaults.ts";
 import { useModal } from "../hooks/use-modal.ts";
 import type { Dict } from "../i18n/index.ts";
@@ -12,8 +13,12 @@ import { cloudflareReason } from "../lib/cloudflare.ts";
 import { copyText } from "../lib/clipboard.ts";
 import {
   applyPreset,
+  BUILTIN_DEFAULTS,
   BUILTIN_PRESETS,
   changeAdvanced,
+  changedOptions,
+  cloneComposer,
+  composerFromDefaults,
   defaultsOf,
   featuresOf,
   groupValue,
@@ -23,6 +28,7 @@ import {
   PRESETS,
   resolveOptions,
   sameAsDefaults,
+  sameComposer,
   type Advanced,
   type Composer,
   type OptionGroup,
@@ -182,6 +188,8 @@ export function OptionsDialog({
   onAddModel,
   cloudflare,
   command,
+  commandFor,
+  reference,
   pathsNote,
   announce,
   defaults,
@@ -205,6 +213,10 @@ export function OptionsDialog({
   onAddModel?: () => void;
   cloudflare?: CloudflareCapability;
   command: string;
+  /** Live CLI command computed from the staged draft. */
+  commandFor?: (composer: Composer) => string;
+  /** Effective defaults the staged draft is compared against. */
+  reference?: ConvertDefaults;
   /** Files are named relative to their folder: say where to run the command. */
   pathsNote: boolean;
   announce: (message: string) => void;
@@ -223,6 +235,8 @@ export function OptionsDialog({
 }) {
   const dialog = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
+  const [draft, setDraft] = useState<Composer>(() => cloneComposer(state));
+  const pendingUseServer = useRef(false);
   const [stack, setStack] = useState<Page[]>([]);
   const page = stack[stack.length - 1] ?? null;
   const left = useRef<Page | null>(null);
@@ -231,6 +245,21 @@ export function OptionsDialog({
   const [copied, setCopied] = useState<"idle" | "copied" | "failed">("idle");
   const cli = useRef<HTMLElement>(null);
   useModal(dialog, onClose);
+  // Sync draft when "Use server defaults" completes on the server.
+  useEffect(() => {
+    if (!pendingUseServer.current || !defaults || defaults.saving) return;
+    pendingUseServer.current = false;
+    if (!defaults.failure) {
+      const target = llmReady ? defaults.view.defaults : { ...defaults.view.defaults, llm: false };
+      setDraft(composerFromDefaults(target, presets));
+    }
+  }, [defaults?.saving, defaults?.view.revision, defaults?.failure, llmReady, presets]);
+
+  const liveCommand = commandFor ? commandFor(draft) : command;
+  const effectiveReference =
+    reference ?? (defaults ? (llmReady ? defaults.view.defaults : { ...defaults.view.defaults, llm: false }) : BUILTIN_DEFAULTS);
+  const draftChanged = commandFor || reference ? changedOptions(draft, effectiveReference, presets) : changed;
+
   // The command stays on one line and scrolls sideways in its box; its right edge fades while
   // there is more (measured again when the box resizes, the web font arrives or the command changes).
   useLayoutEffect(() => {
@@ -242,7 +271,7 @@ export function OptionsDialog({
     const resized = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
     resized?.observe(line);
     return () => resized?.disconnect();
-  }, [command]);
+  }, [liveCommand]);
   // A group opened: focus its Back; back again: the row it was opened from.
   useEffect(() => {
     body.current?.scrollTo(0, 0);
@@ -262,12 +291,12 @@ export function OptionsDialog({
     setStack((current) => current.slice(0, -1));
   };
 
-  const a = state.advanced;
-  const effective = resolveOptions(state, presets);
+  const a = draft.advanced;
+  const effective = resolveOptions(draft, presets);
   const reason = cloudflareReason(cloudflare);
-  const matched = matchingPreset(state, presets);
-  const analysisOff = !state.llm || a.pure;
-  const set = <K extends keyof Advanced>(key: K, value: Advanced[K]) => onChange({ ...state, advanced: changeAdvanced(a, key, value) });
+  const matched = matchingPreset(draft, presets);
+  const analysisOff = !draft.llm || a.pure;
+  const set = <K extends keyof Advanced>(key: K, value: Advanced[K]) => setDraft((cur) => ({ ...cur, advanced: changeAdvanced(cur.advanced, key, value) }));
   const presetLabel: Record<Preset, string> = { minimal: t.presetMinimal, standard: t.presetStandard, rich: t.presetRich };
   const presetOff = (preset: Preset) => !llmReady && featuresOf(preset, presets).llm;
   const presetHelp = (preset: Preset) => {
@@ -299,21 +328,21 @@ export function OptionsDialog({
   const backendOff = (value: ConversionBackend) => value === "cloudflare" && (reason !== null || !cloudflare?.file_conversion);
   const backendSub = (value: ConversionBackend) =>
     value === "native" ? t.helpNative : reason ? short(t.cloudflareReason(reason)) : t.helpCloudflareFile;
-  const picker = ocrLanguages !== null && ocrLanguages.length > 0 && state.ocr && !state.llm;
-  const ocrLang = state.ocrLang ?? serverOcrLang;
-  const markersOn = state.profile === "rag" || a.pageMarkers === true;
+  const picker = ocrLanguages !== null && ocrLanguages.length > 0 && draft.ocr && !draft.llm;
+  const ocrLang = draft.ocrLang ?? serverOcrLang;
+  const markersOn = draft.profile === "rag" || a.pageMarkers === true;
   const pagesRow = pageMarkers || ocrAllPages;
   const on = (parts: [boolean, string][]) => parts.filter(([value]) => value).map(([, label]) => label);
 
   const groups: { page: OptionGroup; name: string; value: string; shown: boolean }[] = [
-    { page: "enhance", name: t.advEnhance, value: groupValue(on([[state.llm, t.llmEnhance], [state.ocr, t.ocr]]), t.optionOff), shown: true },
+    { page: "enhance", name: t.advEnhance, value: groupValue(on([[draft.llm, t.llmEnhance], [draft.ocr, t.ocr]]), t.optionOff), shown: true },
     {
       page: "images",
       name: t.advImages,
       value: groupValue(on([[effective.alt === true, t.advAlt], [effective.desc === true, t.advDesc], [effective.screenshot === true, t.advScreenshot]]), t.optionOff),
       shown: true,
     },
-    { page: "output", name: t.advOutput, value: [profileLabel(state.profile), ...on([[state.format === "json", t.advJson]])].join(" · "), shown: true },
+    { page: "output", name: t.advOutput, value: [profileLabel(draft.profile), ...on([[draft.format === "json", t.advJson]])].join(" · "), shown: true },
     { page: "url", name: t.advStrategy, value: strategyLabel[a.strategy], shown: true },
     { page: "files", name: t.advBackend, value: backendLabel(a.backend), shown: !localOnly },
     {
@@ -332,7 +361,7 @@ export function OptionsDialog({
       shown: true,
     },
   ];
-  const differs = (group: OptionGroup) => (OPTION_GROUPS[group] as readonly OptionKey[]).some((key) => changed.has(key));
+  const differs = (group: OptionGroup) => (OPTION_GROUPS[group] as readonly OptionKey[]).some((key) => draftChanged.has(key));
   const row = (group: (typeof groups)[number]) => (
     <button
       key={group.page}
@@ -400,7 +429,7 @@ export function OptionsDialog({
                       aria-describedby={`opts-preset-${preset}`}
                       aria-disabled={off || undefined}
                       onClick={() => {
-                        if (!off) onChange(applyPreset(state, preset, presets));
+                        if (!off) setDraft((cur) => applyPreset(cur, preset, presets));
                       }}
                     >
                       {presetLabel[preset]}
@@ -426,21 +455,21 @@ export function OptionsDialog({
               id="opts-llm"
               name={t.llmEnhance}
               sub={llmReady ? t.helpLlm : noModel}
-              on={state.llm}
+              on={draft.llm}
               disabled={!llmReady}
-              onToggle={(llm) => onChange({ ...state, llm })}
+              onToggle={(llm) => setDraft((cur) => ({ ...cur, llm }))}
             />
             <SwitchRow
               id="opts-ocr"
               name={t.ocr}
-              sub={state.ocr && state.llm ? t.advVlmOcr : t.helpOcr}
-              on={state.ocr}
-              onToggle={(ocr) => onChange({ ...state, ocr })}
+              sub={draft.ocr && draft.llm ? t.advVlmOcr : t.helpOcr}
+              on={draft.ocr}
+              onToggle={(ocr) => setDraft((cur) => ({ ...cur, ocr }))}
             />
             {picker && (
               <button type="button" class="sheet-row" data-page="ocrLang" aria-label={t.optionRow(t.ocrLangLabel, languageName(ocrLang, t.ocrLangAutoShort))} onClick={() => open("ocrLang")}>
                 <span class="sheet-row-name">{t.ocrLangLabel}</span>
-                <span class={changed.has("ocr_lang") ? "sheet-row-value is-changed" : "sheet-row-value"}>
+                <span class={draftChanged.has("ocr_lang") ? "sheet-row-value is-changed" : "sheet-row-value"}>
                   {languageName(ocrLang, t.ocrLangAutoShort)}
                 </span>
                 <Icon name="CaretRight" size={14} />
@@ -458,7 +487,7 @@ export function OptionsDialog({
             label={(code) => languageName(code, t.ocrLangAutoShort)}
             sub={(code) => (code === "en" ? t.ocrLangAutoHint : undefined)}
             lang={languageTag}
-            onPick={(code) => onChange({ ...state, ocrLang: code })}
+            onPick={(code) => setDraft((cur) => ({ ...cur, ocrLang: code }))}
           />
         );
       case "images": {
@@ -481,10 +510,10 @@ export function OptionsDialog({
       case "output":
         return (
           <>
-            <RadioList id="opts-profile" labelledBy="opts-page" value={state.profile} choices={PROFILES} label={profileLabel} sub={profileSub} onPick={(profile) => onChange({ ...state, profile })} />
+            <RadioList id="opts-profile" labelledBy="opts-page" value={draft.profile} choices={PROFILES} label={profileLabel} sub={profileSub} onPick={(profile) => setDraft((cur) => ({ ...cur, profile }))} />
             {documentJson && (
               <div class="sheet-card">
-                <SwitchRow id="opts-json" name={t.advJson} sub={t.helpJson} on={state.format === "json"} onToggle={(json) => onChange({ ...state, format: json ? "json" : "markdown" })} />
+                <SwitchRow id="opts-json" name={t.advJson} sub={t.helpJson} on={draft.format === "json"} onToggle={(json) => setDraft((cur) => ({ ...cur, format: json ? "json" : "markdown" }))} />
               </div>
             )}
           </>
@@ -523,9 +552,9 @@ export function OptionsDialog({
                 id="opts-page-markers"
                 name={t.advPageMarkers}
                 // RAG output keeps its own page provenance either way.
-                sub={state.profile === "rag" ? t.advRagPageMarkers : t.helpPageMarkers}
+                sub={draft.profile === "rag" ? t.advRagPageMarkers : t.helpPageMarkers}
                 on={markersOn}
-                disabled={state.profile === "rag"}
+                disabled={draft.profile === "rag"}
                 onToggle={(value) => set("pageMarkers", value)}
               />
             )}
@@ -533,9 +562,9 @@ export function OptionsDialog({
               <SwitchRow
                 id="opts-ocr-all-pages"
                 name={t.advOcrAllPages}
-                sub={state.ocr ? t.helpOcrAllPages : t.advNeedsOcr}
+                sub={draft.ocr ? t.helpOcrAllPages : t.advNeedsOcr}
                 on={effective.ocr_all_pages === true}
-                disabled={!state.ocr}
+                disabled={!draft.ocr}
                 onToggle={(value) => set("ocrAllPages", value)}
               />
             )}
@@ -547,7 +576,7 @@ export function OptionsDialog({
             <SwitchRow
               id="opts-screenshot-only"
               name={t.advScreenshotOnly}
-              sub={state.llm ? t.helpSource : t.advCaptureOnly}
+              sub={draft.llm ? t.helpSource : t.advCaptureOnly}
               on={a.screenshotOnly}
               onToggle={(value) => set("screenshotOnly", value)}
             />
@@ -561,10 +590,20 @@ export function OptionsDialog({
   })();
 
   const copy = () => {
-    void copyText(command).then((ok) => {
+    void copyText(liveCommand).then((ok) => {
       setCopied(ok ? "copied" : "failed");
       announce(ok ? t.copied : t.copyFailed);
     });
+  };
+  const resetDraft = () => {
+    if (!defaults) return;
+    defaults.clearFailure?.();
+    const target = llmReady ? defaults.view.defaults : { ...defaults.view.defaults, llm: false };
+    setDraft(composerFromDefaults(target, presets));
+  };
+  const confirm = () => {
+    if (!sameComposer(draft, state)) onChange(draft);
+    onClose();
   };
   // The handle (and the head around it) pulls the phone sheet down; far enough closes it.
   const grab = {
@@ -626,11 +665,11 @@ export function OptionsDialog({
         </div>
         <div class="sheet-foot">
           <div class="sheet-cli">
-            <code ref={cli} class="cli-text" role="group" tabIndex={0} aria-label={t.cliAria} title={command} onScroll={(event) => markMore(event.currentTarget)}>
+            <code ref={cli} class="cli-text" role="group" tabIndex={0} aria-label={t.cliAria} title={liveCommand} onScroll={(event) => markMore(event.currentTarget)}>
               <span class="cli-prompt" aria-hidden="true">
                 ${" "}
               </span>
-              {command}
+              {liveCommand}
             </code>
             {pathsNote && (
               <HelpTooltip text={t.cliPathsNote}>
@@ -651,14 +690,29 @@ export function OptionsDialog({
               <Icon name={copied === "copied" ? "Check" : "Copy"} size={15} />
             </button>
           </div>
-          {defaults && <DefaultsBar t={t} state={state} presets={presets} control={defaults} llmReady={llmReady} changed={changed.size > 0} />}
+          <DefaultsBar
+            t={t}
+            state={draft}
+            presets={presets}
+            control={defaults}
+            llmReady={llmReady}
+            changed={draftChanged.size > 0}
+            onReset={resetDraft}
+            onSave={() => defaults?.save(draft)}
+            onUseServer={() => {
+              pendingUseServer.current = true;
+              defaults?.useServer();
+            }}
+            onCancel={onClose}
+            onConfirm={confirm}
+          />
         </div>
       </div>
     </div>
   );
 }
 
-/** Reset to defaults and Save as default, with the same meaning as before the dialog. */
+/** Footer bar: Reset to defaults / Save as default on the left, Cancel / Confirm on the right. */
 function DefaultsBar({
   t,
   state,
@@ -666,48 +720,76 @@ function DefaultsBar({
   control,
   llmReady,
   changed,
+  onReset,
+  onSave,
+  onUseServer,
+  onCancel,
+  onConfirm,
 }: {
   t: Dict;
   state: Composer;
   presets: PresetTable;
-  control: DefaultsControl;
+  control: DefaultsControl | null;
   llmReady: boolean;
   changed: boolean;
+  onReset: () => void;
+  onSave: () => void;
+  onUseServer: () => void;
+  onCancel: () => void;
+  onConfirm: () => void;
 }) {
-  const { view, saving, failure } = control;
+  const view = control?.view ?? null;
+  const saving = control?.saving ?? false;
+  const failure = control?.failure ?? null;
   // Without a model the defaults apply without LLM (the composer turns it off), so they still count as met.
-  const same = sameAsDefaults(state, llmReady ? view.defaults : { ...view.defaults, llm: false }, presets);
+  const same = view ? sameAsDefaults(state, llmReady ? view.defaults : { ...view.defaults, llm: false }, presets) : true;
   const remote = defaultsOf(state, presets) === null;
-  const own = view.origin === "user";
+  const own = view?.origin === "user";
   return (
     <div class="sheet-defaults" role="group" aria-label={t.defaultsGroup}>
-      <div class="sheet-defaults-actions">
-        {own && view.can_save && (
-          <button type="button" class="text-link" disabled={saving} onClick={control.useServer}>
+      {view && own && view.can_save && (
+        <div class="sheet-defaults-origin">
+          <button type="button" class="text-link" disabled={saving} onClick={onUseServer}>
             {t.defaultsUseServer}
           </button>
-        )}
-        {/* aria-disabled, not disabled: the pressed button turns unavailable and must keep focus */}
-        <button type="button" class="btn btn-sm" aria-disabled={!changed || undefined} onClick={() => changed && control.reset()}>
-          {t.defaultsReset}
-        </button>
-        {view.can_save && (
-          <button
-            type="button"
-            class="btn btn-sm"
-            aria-disabled={same || remote || saving || undefined}
-            aria-busy={saving || undefined}
-            aria-describedby="opts-defaults-scope"
-            onClick={() => !(same || remote || saving) && control.save()}
-          >
-            {t.defaultsSave}
+        </div>
+      )}
+      <div class="sheet-defaults-actions">
+        <div class="sheet-foot-left">
+          {view && (
+            <>
+              {/* aria-disabled, not disabled: the pressed button turns unavailable and must keep focus */}
+              <button type="button" class="btn btn-sm" aria-disabled={!changed || undefined} onClick={() => changed && onReset()}>
+                {t.defaultsReset}
+              </button>
+              {view.can_save && (
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  aria-disabled={same || remote || saving || undefined}
+                  aria-busy={saving || undefined}
+                  aria-describedby="opts-defaults-scope"
+                  onClick={() => !(same || remote || saving) && onSave()}
+                >
+                  {t.defaultsSave}
+                </button>
+              )}
+              <span id="opts-defaults-scope" hidden>
+                {view.scope === "user" ? t.defaultsScopeUser : t.defaultsScopeServer}
+              </span>
+            </>
+          )}
+        </div>
+        <div class="sheet-foot-right">
+          <button type="button" class="btn btn-sm" onClick={onCancel}>
+            {t.cancel}
           </button>
-        )}
-        <span id="opts-defaults-scope" hidden>
-          {view.scope === "user" ? t.defaultsScopeUser : t.defaultsScopeServer}
-        </span>
+          <button type="button" class="btn btn-sm btn-primary" onClick={onConfirm}>
+            {t.confirm}
+          </button>
+        </div>
       </div>
-      {view.can_save && remote && <p class="sheet-note">{t.defaultsNoCloudflare}</p>}
+      {view?.can_save && remote && <p class="sheet-note">{t.defaultsNoCloudflare}</p>}
       {failure && (
         <p class="sheet-note line-error" role="alert">
           {failure.stale ? t.defaultsStale : failure.text}

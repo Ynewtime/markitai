@@ -922,8 +922,16 @@ main:focus {
   gap: 10px;
   margin-top: 8px;
 }
-.toast-foot .note-action {
+.toast-foot .note-action,
+.toast-foot .toast-actions {
   margin-left: auto;
+}
+.toast-actions {
+  display: inline-flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 .toast-detail-toggle {
   display: inline-flex;
@@ -994,6 +1002,16 @@ main:focus {
 .note-action:hover {
   border-color: var(--text-3);
   background: color-mix(in srgb, var(--text-1) 9%, var(--surface));
+}
+.note-action.is-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: none;
+  color: var(--accent-contrast);
+}
+.note-action.is-primary:hover {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
 }
 .note-action:active {
   transform: scale(0.97);
@@ -3283,6 +3301,22 @@ kbd {
 .orig-none svg {
   color: var(--text-3);
 }
+.orig-none-detail {
+  max-width: 44ch;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+.orig-none-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.orig-capturing .spinner {
+  width: 20px;
+  height: 20px;
+}
 /* a web page as fetched: a white page in a frame, its caption under it */
 .orig-views {
   margin-left: 4px;
@@ -3991,6 +4025,13 @@ kbd {
 .opt-choice:active {
   transform: scale(0.97);
 }
+.opt-choice:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.opt-choice:disabled:active {
+  transform: none;
+}
 .opt-choice-menu {
   width: auto;
   min-width: 180px;
@@ -4339,16 +4380,32 @@ kbd {
   flex-direction: column;
   gap: 8px;
 }
+.sheet-defaults-origin {
+  display: flex;
+  align-items: center;
+}
+.sheet-defaults-origin .text-link {
+  font-size: var(--text-sm);
+}
 .sheet-defaults-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
   gap: 8px;
 }
-.sheet-defaults-actions .text-link {
-  margin-right: auto;
-  font-size: var(--text-sm);
+.sheet-foot-left,
+.sheet-foot-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sheet-foot-right {
+  margin-left: auto;
+}
+.sheet-foot-left:empty {
+  display: none;
 }
 .sheet-note {
   font-size: var(--text-xs);
@@ -4797,6 +4854,7 @@ kbd {
 }
 .settings-summary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -4805,6 +4863,71 @@ kbd {
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   color: var(--text-2);
+}
+.settings-summary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.batch-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+.batch-bar-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.batch-count {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+.batch-providers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.batch-providers-label {
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+.batch-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+.batch-fields .field {
+  min-width: 0;
+}
+.batch-fields .menu-wrap,
+.batch-fields .opt-choice {
+  width: 100%;
+  justify-content: space-between;
+  height: 32px;
+}
+.batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+.batch-actions-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .model-rows {
   display: flex;
@@ -4816,6 +4939,25 @@ kbd {
 }
 .model-row:first-child {
   padding-top: 0;
+}
+.model-row.is-batch {
+  padding: 10px 8px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) ease;
+}
+.model-row.is-batch:first-child {
+  padding-top: 10px;
+}
+.model-row.is-batch.is-selected {
+  background: var(--sel);
+}
+.batch-check {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 .model-line {
   display: flex;
@@ -6757,7 +6899,8 @@ input[type="password"],
   .diff-fold:hover {
     color: var(--text-1);
   }
-  .opt-choice:hover,
+  .opt-choice:not(:disabled):hover,
+  .model-row.is-batch:not(.is-selected):hover,
   .phone-links .icon-btn:hover,
   .menu > button:hover,
   .menu > a:hover,
@@ -7260,6 +7403,15 @@ input[type="password"],
   }
   .sheet-foot {
     padding: 10px 16px calc(12px + env(safe-area-inset-bottom));
+  }
+  .sheet-defaults-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .sheet-foot-left,
+  .sheet-foot-right {
+    width: 100%;
+    margin-left: 0;
   }
   .sheet-defaults-actions .btn {
     flex: 1;
@@ -8240,21 +8392,26 @@ input[type="password"],
     letter-spacing: 0;
     text-transform: none;
   }
-  .toast.has-inline-action:not(.is-line) {
+  .toast.has-inline-action:not(.is-line),
+  .toast.has-inline-action.has-multi-action {
     display: grid;
     grid-template-columns: 24px minmax(0, 1fr) auto;
     align-items: start;
     column-gap: 11px;
     row-gap: 10px;
   }
-  .toast.has-inline-action:not(.is-line) .toast-copy {
+  .toast.has-inline-action:not(.is-line) .toast-copy,
+  .toast.has-inline-action.has-multi-action .toast-copy {
     padding-top: 2px;
   }
-  .toast.has-inline-action:not(.is-line) > .note-action {
+  .toast.has-inline-action:not(.is-line) > .note-action,
+  .toast.has-inline-action:not(.is-line) > .toast-actions,
+  .toast.has-inline-action.has-multi-action > .toast-actions {
     grid-column: 2 / 4;
     justify-self: end;
   }
-  .toast.has-inline-action:not(.is-line) > .toast-close {
+  .toast.has-inline-action:not(.is-line) > .toast-close,
+  .toast.has-inline-action.has-multi-action > .toast-close {
     grid-column: 3;
     grid-row: 1;
   }

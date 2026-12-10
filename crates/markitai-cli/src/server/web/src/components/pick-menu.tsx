@@ -85,6 +85,7 @@ export function ChoiceMenu<T extends string | null>({
   label,
   describedBy,
   disabled,
+  inactive = false,
   class: extra,
   onPick,
 }: {
@@ -95,6 +96,7 @@ export function ChoiceMenu<T extends string | null>({
   label: (choice: T) => string;
   describedBy?: (choice: T) => string;
   disabled?: (choice: T) => boolean;
+  inactive?: boolean;
   class?: string;
   onPick: (choice: T) => void;
 }) {
@@ -125,10 +127,11 @@ export function ChoiceMenu<T extends string | null>({
         ref={menu.trigger}
         type="button"
         class="opt-choice"
+        disabled={inactive}
         aria-haspopup="menu"
         aria-expanded={menu.open}
         aria-describedby={current !== undefined ? describedBy?.(current) : undefined}
-        onClick={() => menu.setOpen((open) => !open)}
+        onClick={() => !inactive && menu.setOpen((open) => !open)}
       >
         <span class="sr-only">{name}: </span>
         <span class="opt-choice-value">{current !== undefined ? label(current) : "—"}</span>

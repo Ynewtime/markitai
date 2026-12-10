@@ -116,6 +116,7 @@ export const PAIRS = [
   ["var(--danger-on-fill)", ["var(--danger-fill-hover)"], T, "hovered Delete"],
   ["var(--err)", ["var(--bg)"], T, "error lines on the page"],
   ["var(--err)", ["var(--surface)"], T, "error lines in cards and dialogs"],
+  ["var(--err)", ["color-mix(in srgb, var(--err) 7%, var(--surface))"], T, "hovered danger button in batch edit and selection bar"],
   ["var(--err)", ["var(--row-hover)"], T, "failed-row cause in a hovered row"],
   ["var(--warning)", ["var(--bg)"], T, "conversion warnings in the ledger"],
   ["var(--warning)", ["var(--surface)"], T, "warnings in the preview"],

@@ -11,15 +11,27 @@ import { withLead } from "../lib/toast.ts";
 import { Icon } from "./icons.tsx";
 import type { IconName } from "./icon-paths.ts";
 
+export interface NoteAction {
+  label: string;
+  run?: () => void;
+  href?: string;
+  /** Render as a primary CTA button. */
+  primary?: boolean;
+}
+
 export interface Note {
   id: string;
   tone: "error" | "warning" | "success";
   text: string;
   title?: string;
   detail?: string;
-  action?: { label: string; run?: () => void; href?: string };
+  action?: NoteAction;
+  /** Optional secondary link/button beside `action` (e.g., Release notes next to Update now). */
+  secondaryAction?: NoteAction;
   /** Busy notices (an upload, an update) show a spinner and never leave by themselves. */
   busy?: boolean;
+  /** Stay open until dismissed (actionable prompts such as desktop update offers). */
+  sticky?: boolean;
   /** One short line: its parts centred on one line. */
   line?: boolean;
 }
@@ -35,13 +47,14 @@ const MARK_ICON: Record<Note["tone"], { name: IconName; size: number }> = {
   success: { name: "Check", size: 13 },
 };
 
-function ToastAction({ action }: { action: NonNullable<Note["action"]> }) {
+function ToastAction({ action }: { action: NoteAction }) {
+  const cls = action.primary ? "note-action is-primary" : "note-action";
   return action.href ? (
-    <a class="note-action" href={action.href} target="_blank" rel="noopener noreferrer" onClick={action.run}>
+    <a class={cls} href={action.href} target="_blank" rel="noopener noreferrer" onClick={action.run}>
       {action.label}
     </a>
   ) : (
-    <button type="button" class="note-action" onClick={action.run}>
+    <button type="button" class={cls} onClick={action.run}>
       {action.label}
     </button>
   );
@@ -54,7 +67,9 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
   const [leaving, setLeaving] = useState(false);
   const start = useRef<number | null>(null);
   const hasDetail = Boolean(note.detail);
-  const hasInlineAction = Boolean(note.action) && !hasDetail;
+  const hasActions = Boolean(note.action || note.secondaryAction);
+  const hasMultiAction = Boolean(note.action && note.secondaryAction);
+  const hasInlineAction = hasActions && !hasDetail;
   const paused = held.pointer || held.focus || held.press || detailOpen;
   const leave = () => {
     if (leaving) return;
@@ -62,13 +77,23 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
     setTimeout(() => onDismiss(note.id), LEAVE_MS);
   };
   useEffect(() => {
-    if (note.busy || note.tone === "error" || paused || leaving) return;
+    if (note.busy || note.sticky || note.tone === "error" || paused || leaving) return;
     const timer = setTimeout(leave, STAY_MS);
     return () => clearTimeout(timer);
   }, [note, paused, leaving]);
+  const actionsNode = hasMultiAction ? (
+    <div class="toast-actions">
+      {note.action && <ToastAction action={note.action} />}
+      {note.secondaryAction && <ToastAction action={note.secondaryAction} />}
+    </div>
+  ) : note.action ? (
+    <ToastAction action={note.action} />
+  ) : note.secondaryAction ? (
+    <ToastAction action={note.secondaryAction} />
+  ) : null;
   return (
     <li
-      class={`toast is-${note.tone}${note.line ? " is-line" : ""}${hasDetail ? " has-detail" : ""}${hasInlineAction ? " has-inline-action" : ""}${leaving ? " is-leaving" : ""}`}
+      class={`toast is-${note.tone}${note.line ? " is-line" : ""}${hasDetail ? " has-detail" : ""}${hasInlineAction ? " has-inline-action" : ""}${hasMultiAction ? " has-multi-action" : ""}${leaving ? " is-leaving" : ""}`}
       onPointerEnter={() => setHeld((state) => ({ ...state, pointer: true }))}
       onPointerLeave={() => setHeld((state) => ({ ...state, pointer: false, press: false }))}
       onPointerDown={(event) => {
@@ -112,7 +137,7 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
               <Icon name={detailOpen ? "CaretDown" : "CaretRight"} size={12} />
               <span>{detailsLabel}</span>
             </button>
-            {note.action && <ToastAction action={note.action} />}
+            {actionsNode}
           </div>
         )}
         {hasDetail && (
@@ -121,7 +146,7 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
           </p>
         )}
       </div>
-      {hasInlineAction && note.action && <ToastAction action={note.action} />}
+      {hasInlineAction && actionsNode}
       {!note.busy && (
         <button type="button" class="icon-btn toast-close" aria-label={closeLabel} title={closeLabel} onClick={leave}>
           <Icon name="X" size={13} />

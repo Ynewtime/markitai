@@ -11,12 +11,23 @@ import { NARROW, useMedia } from "../hooks/use-media.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { serviceNote } from "../i18n/errors.ts";
 import { addingIsBlocked, listFailure, providerWords, regionBlocked, runtimeFailure, testFailure, type TestFailure } from "../lib/model-test.ts";
-import { endpointFor, modelName, pickerRows, refusedHosts, removals } from "../lib/models.ts";
+import { endpointFor, modelName, pickerRows, refusedHosts, removals, WEIGHT_MAX } from "../lib/models.ts";
+import {
+  batchProviderGroups,
+  batchReasoningEffortOptions,
+  buildBatchPatches,
+  EMPTY_BATCH_DRAFT,
+  executeBatchDelete,
+  executeBatchUpdate,
+  type BatchDraft,
+  type BatchEffortChoice,
+  type BatchShareChoice,
+} from "../lib/model-batch.ts";
 import { isKimiCard, kimiOrder, kimiServiceAt, kimiServices, kimiTypedBase, type KimiService } from "../lib/kimi.ts";
 import { foundFromKey } from "../lib/regions.ts";
 import { cardEndpoints, type EndpointChoice, kimiEndpoints, matchingChoice } from "../lib/endpoints.ts";
 import { AddressField } from "./address-field.tsx";
-import { isAnthropicProtocolModel, isSubscription, listsModels, ownEndpointLogin, prefillDiscovery, reasoningEffortOptions, usesCloudCredentials, visibleDetected } from "../lib/provider-catalog.ts";
+import { isAnthropicProtocolModel, isSubscription, listsModels, modelSupportsEffort, ownEndpointLogin, prefillDiscovery, reasoningEffortOptions, usesCloudCredentials, visibleDetected } from "../lib/provider-catalog.ts";
 import {
   CredentialInputError,
   deploymentCredentials,
@@ -31,6 +42,7 @@ import { ConfirmPopover } from "./confirm-popover.tsx";
 import { InfoTip } from "./help-tooltip.tsx";
 import { Icon } from "./icons.tsx";
 import { ModelPicker } from "./model-picker.tsx";
+import { ChoiceMenu } from "./pick-menu.tsx";
 import { RuntimeNotice } from "./runtime-notice.tsx";
 import { loadBrandMarks } from "./brand-icon.tsx";
 import { manageable, providerLabel, ProviderPicker } from "./provider-picker.tsx";
@@ -510,6 +522,163 @@ export function ModelsSettings({
     }
   };
 
+  // ---- batch edit mode for saved models
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchSelected, setBatchSelected] = useState<Set<string>>(() => new Set());
+  const [batchDraft, setBatchDraft] = useState<BatchDraft>(EMPTY_BATCH_DRAFT);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const batchDeleteBtn = useRef<HTMLButtonElement>(null);
+  const batchSelectAll = useRef<HTMLInputElement>(null);
+
+  const editableDeployments = useMemo(
+    () => (settings?.deployments ?? []).filter((item) => item.persisted),
+    [settings?.deployments],
+  );
+  const canBatchEdit = editableDeployments.length >= 2;
+  const selectedDeployments = useMemo(
+    () => editableDeployments.filter((item) => batchSelected.has(item.deployment_id)),
+    [editableDeployments, batchSelected],
+  );
+  const providerGroups = useMemo(() => batchProviderGroups(editableDeployments), [editableDeployments]);
+  const batchEffortOptions = useMemo(
+    () => batchReasoningEffortOptions(selectedDeployments.length > 0 ? selectedDeployments : editableDeployments, providers),
+    [selectedDeployments, editableDeployments, providers],
+  );
+  const batchPlan = useMemo(
+    () => buildBatchPatches(selectedDeployments, batchDraft, { user, canShare, providers }),
+    [selectedDeployments, batchDraft, user, canShare, providers],
+  );
+  const allBatchSelected = editableDeployments.length > 0 && selectedDeployments.length === editableDeployments.length;
+
+  useEffect(() => {
+    if (batchSelectAll.current) {
+      batchSelectAll.current.indeterminate = selectedDeployments.length > 0 && !allBatchSelected;
+    }
+  }, [allBatchSelected, selectedDeployments.length]);
+
+  useEffect(() => {
+    if (!batchMode) return;
+    if (!canBatchEdit) {
+      setBatchMode(false);
+      setBatchSelected(new Set());
+      setBatchDraft(EMPTY_BATCH_DRAFT);
+      setBatchDeleteOpen(false);
+      return;
+    }
+    const valid = new Set(editableDeployments.map((item) => item.deployment_id));
+    setBatchSelected((previous) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of previous) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : previous;
+    });
+  }, [batchMode, canBatchEdit, editableDeployments]);
+
+  useEffect(() => {
+    if (
+      batchDraft.effort !== "" &&
+      batchDraft.effort !== "__default__" &&
+      (!batchEffortOptions || !batchEffortOptions.includes(batchDraft.effort))
+    ) {
+      setBatchDraft((previous) => ({ ...previous, effort: "" }));
+    }
+  }, [batchEffortOptions, batchDraft.effort]);
+
+  const enterBatchMode = () => {
+    setBatchMode(true);
+    setBatchSelected(new Set());
+    setBatchDraft(EMPTY_BATCH_DRAFT);
+    setBatchDeleteOpen(false);
+    setListError(null);
+  };
+  const exitBatchMode = () => {
+    setBatchMode(false);
+    setBatchSelected(new Set());
+    setBatchDraft(EMPTY_BATCH_DRAFT);
+    setBatchDeleteOpen(false);
+  };
+  const toggleBatchRow = (id: string) => {
+    setBatchSelected((previous) => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const toggleBatchAll = () => {
+    if (allBatchSelected) setBatchSelected(new Set());
+    else setBatchSelected(new Set(editableDeployments.map((item) => item.deployment_id)));
+  };
+  const toggleBatchProvider = (ids: string[]) => {
+    setBatchSelected((previous) => {
+      const next = new Set(previous);
+      const allOn = ids.every((id) => next.has(id));
+      for (const id of ids) {
+        if (allOn) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  };
+  const applyBatchChanges = async () => {
+    if (revision === null || batchBusy || selectedDeployments.length === 0 || !batchPlan.hasChanges || batchPlan.weightInvalid) return;
+    if (batchPlan.patches.length === 0) {
+      const msg = batchPlan.skipped > 0 ? t.batchUpdatedSkipped(0, batchPlan.skipped) : t.batchNoChanges;
+      announce(msg);
+      toast({ tone: "success", text: msg });
+      return;
+    }
+    setBatchBusy(true);
+    setListError(null);
+    try {
+      const result = await executeBatchUpdate(batchPlan, revision, updateDeployment);
+      if (result.lastView !== null) accept(result.lastView, true);
+      if (result.error) {
+        if (result.updated > 0 && !isRevisionConflict(result.error)) {
+          const info = describe(result.error);
+          setListError({ text: t.batchPartialError(result.updated, batchPlan.patches.length, info.text), detail: info.detail });
+        } else {
+          await fail(result.error);
+        }
+        return;
+      }
+      setBatchDraft(EMPTY_BATCH_DRAFT);
+      const msg = result.skipped > 0 ? t.batchUpdatedSkipped(result.updated, result.skipped) : t.batchUpdated(result.updated);
+      announce(msg);
+      toast({ tone: "success", text: msg });
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+  const confirmBatchDelete = async (): Promise<boolean> => {
+    if (revision === null || batchBusy || selectedDeployments.length === 0) return false;
+    const ids = selectedDeployments.map((item) => item.deployment_id);
+    setBatchBusy(true);
+    setListError(null);
+    try {
+      const result = await executeBatchDelete(ids, revision, settings?.batch_remove === true, {
+        batchRemove: (rev, remove) => addDeployments(rev, [], remove),
+        deleteOne: deleteDeployment,
+      });
+      if (result.lastView !== null) accept(result.lastView, true);
+      if (result.error) {
+        await fail(result.error);
+        return result.deleted > 0;
+      }
+      setBatchSelected(new Set());
+      const msg = t.batchDeleted(result.deleted);
+      announce(msg);
+      toast({ tone: "success", text: msg });
+      return true;
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   // ---- add models: provider, then its catalogue
   const [adding, setAdding] = useState(false);
   const [provider, setProvider] = useState<ProviderCard | null>(null);
@@ -709,7 +878,7 @@ export function ModelsSettings({
   };
   const focusHeading = () => requestAnimationFrame(() => card.current?.querySelector<HTMLElement>("#settings-title")?.focus());
 
-  // Escape steps back one level: an open form, then the provider, then Add models.
+  // Escape steps back one level: an open form, then the provider, then Add models, or Batch edit.
   const stepBack = () => {
     if (connMode !== null) {
       // An open key or address form closes first; its toggle takes the focus back.
@@ -721,6 +890,9 @@ export function ModelsSettings({
       focusHeading();
     } else if (adding) {
       resetAdd();
+      focusHeading();
+    } else if (batchMode && !batchBusy) {
+      exitBatchMode();
       focusHeading();
     } else return false;
     return true;
@@ -803,7 +975,7 @@ export function ModelsSettings({
         if (kept) setDraftBase(elsewhere);
         setRegion({ base: elsewhere, kept });
       } else setRegion((current) => (current?.kept && draftBase.trim() === current.base ? current : null));
-      const prefill = prefillDiscovery(result, settings?.deployments ?? [], group, endpointFor(draftBase, from.api_base), from.default_base);
+      const prefill = prefillDiscovery(result, settings?.deployments ?? [], group, endpointFor(draftBase, from.api_base), from.default_base, from.reasoning_efforts);
       setExtraDefault(prefill.extraCandidate);
       const available = new Set([
         ...result.models.map((candidate) => candidate.model),
@@ -847,11 +1019,24 @@ export function ModelsSettings({
       : pickerRows(target.provider, discoveryCandidates, settings.deployments, group, endpoint, target.default_base);
 
   const selectedList = useMemo(() => [...selected], [selected]);
+  const effortContext = useMemo(
+    () => ({
+      candidates: discoveryCandidates,
+      discoveryEfforts: discovery?.reasoning_efforts,
+      providerEfforts: target?.reasoning_efforts,
+    }),
+    [discoveryCandidates, discovery?.reasoning_efforts, target?.reasoning_efforts],
+  );
   const effortOptions = useMemo(
-    () => (target ? reasoningEffortOptions(target.provider, selectedList) : null),
-    [target, selectedList],
+    () => (target ? reasoningEffortOptions(target.provider, selectedList, effortContext) : null),
+    [target, selectedList, effortContext],
   );
   const activeEffort = effortOptions && reasoningEffort && effortOptions.includes(reasoningEffort) ? reasoningEffort : null;
+  useEffect(() => {
+    if (reasoningEffort !== null && (!effortOptions || !effortOptions.includes(reasoningEffort))) {
+      setReasoningEffort(null);
+    }
+  }, [effortOptions, reasoningEffort]);
 
   const addSelected = async () => {
     if (!provider || !target || (!selected.size && !dropped.size) || revision === null || addBusy || !weightValid) return;
@@ -870,7 +1055,9 @@ export function ModelsSettings({
       model_name: group.trim() || "default",
       model,
       weight,
-      ...(activeEffort && !isAnthropicProtocolModel(target.provider, model) ? { reasoning_effort: activeEffort } : {}),
+      ...(activeEffort && !isAnthropicProtocolModel(target.provider, model) && modelSupportsEffort(target.provider, model, activeEffort, effortContext)
+        ? { reasoning_effort: activeEffort }
+        : {}),
       ...credentials,
     }));
     // The saved models of every unticked row (also one saved under an alias, or
@@ -939,15 +1126,39 @@ export function ModelsSettings({
 
   const modelRow = (deployment: Deployment, detected = false) => {
     const test = tests[deployment.deployment_id];
+    const inBatch = batchMode && !detected && deployment.persisted;
+    const isChecked = inBatch && batchSelected.has(deployment.deployment_id);
     return (
-      <div class="model-row" data-deployment={deployment.deployment_id} key={`${detected ? "d" : "c"}:${deployment.deployment_id}`}>
+      <div
+        class={`model-row${inBatch ? " is-batch" : ""}${isChecked ? " is-selected" : ""}`}
+        data-deployment={deployment.deployment_id}
+        key={`${detected ? "d" : "c"}:${deployment.deployment_id}`}
+        onClick={
+          inBatch
+            ? (event) => {
+                if (batchBusy || (event.target as Element).closest("input, button, a, label")) return;
+                toggleBatchRow(deployment.deployment_id);
+              }
+            : undefined
+        }
+      >
         <div class="model-line">
+          {inBatch && (
+            <input
+              type="checkbox"
+              class="batch-check"
+              aria-label={t.batchSelectModel(deployment.model)}
+              checked={isChecked}
+              disabled={batchBusy}
+              onChange={() => toggleBatchRow(deployment.deployment_id)}
+            />
+          )}
           {/* A user's models are one pool: its rows lead with the model's name, as the shared ones do. */}
           <span class="model-group">{user ? modelName(deployment.model) : deployment.routing_group}</span>
           <span class="model-id" title={deployment.model}>
             {deployment.model}
           </span>
-          {detected || !deployment.persisted ? (
+          {detected || !deployment.persisted || inBatch ? (
             <span class="mini-pill" title={t.weightHint}>
               {detected ? t.sessionBadge : narrow ? t.modelWeightShort(deployment.weight) : t.modelWeight(deployment.weight)}
             </span>
@@ -969,46 +1180,52 @@ export function ModelsSettings({
             </span>
           )}
           {canShare && !detected && deployment.persisted && (
-            <ShareToggle
-              t={t}
-              model={deployment.model}
-              value={deployment.share === "shared" ? "shared" : "private"}
-              busy={sharing === deployment.deployment_id}
-              onChange={(next) => void changeShare(deployment, next)}
-            />
-          )}
-          <span class="text-actions">
-            <TestButton t={t} model={deployment.model} state={test} onTest={() => void runTest(deployment.deployment_id, deployment.model, { deployment_id: deployment.deployment_id })} />
-            {detected ? (
-              <button type="button" class="text-btn" onClick={() => void saveDetected(deployment)}>
-                {t.saveToConfig}
-              </button>
+            inBatch ? (
+              <span class="mini-pill">{deployment.share === "shared" ? t.shareShared : t.sharePrivate}</span>
             ) : (
-              <>
-                <button
-                  type="button"
-                  class="row-icon edit-btn"
-                  aria-label={t.editModel(deployment.model)}
-                  title={t.edit}
-                  onClick={() => openEdit(deployment)}
-                >
-                  <Icon name="PencilSimple" size={15} />
+              <ShareToggle
+                t={t}
+                model={deployment.model}
+                value={deployment.share === "shared" ? "shared" : "private"}
+                busy={sharing === deployment.deployment_id}
+                onChange={(next) => void changeShare(deployment, next)}
+              />
+            )
+          )}
+          {!inBatch && (
+            <span class="text-actions">
+              <TestButton t={t} model={deployment.model} state={test} onTest={() => void runTest(deployment.deployment_id, deployment.model, { deployment_id: deployment.deployment_id })} />
+              {detected ? (
+                <button type="button" class="text-btn" onClick={() => void saveDetected(deployment)}>
+                  {t.saveToConfig}
                 </button>
-                <ConfirmPopover
-                  triggerLabel={t.deleteModel(deployment.model)}
-                  title={t.deleteModelTitle(deployment.model)}
-                  description={t.deleteModelDescription}
-                  confirmLabel={t.deletePermanently}
-                  cancelLabel={t.cancel}
-                  busyLabel={t.deleting}
-                  onConfirm={() => removeDeployment(deployment)}
-                />
-              </>
-            )}
-          </span>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    class="row-icon edit-btn"
+                    aria-label={t.editModel(deployment.model)}
+                    title={t.edit}
+                    onClick={() => openEdit(deployment)}
+                  >
+                    <Icon name="PencilSimple" size={15} />
+                  </button>
+                  <ConfirmPopover
+                    triggerLabel={t.deleteModel(deployment.model)}
+                    title={t.deleteModelTitle(deployment.model)}
+                    description={t.deleteModelDescription}
+                    confirmLabel={t.deletePermanently}
+                    cancelLabel={t.cancel}
+                    busyLabel={t.deleting}
+                    onConfirm={() => removeDeployment(deployment)}
+                  />
+                </>
+              )}
+            </span>
+          )}
         </div>
-        {!detected && <WeightErrorLine t={t} shown={weightErrors[deployment.deployment_id] === true} />}
-        <TestFailureLine t={t} failure={failures[deployment.deployment_id]} />
+        {!detected && !inBatch && <WeightErrorLine t={t} shown={weightErrors[deployment.deployment_id] === true} />}
+        {!inBatch && <TestFailureLine t={t} failure={failures[deployment.deployment_id]} />}
       </div>
     );
   };
@@ -1542,10 +1759,161 @@ export function ModelsSettings({
                       {settings.deployments.length === 0 ? t.userModelsOwnNone : user ? t.userModelsOwn(settings.deployments.length) : t.modelsConfigured(settings.deployments.length)}
                       {user && <InfoTip label={t.routingInfo} text={t.userModelsRouting} />}
                     </span>
-                    <button ref={addButton} type="button" class="btn btn-primary" onClick={() => setAdding(true)}>
-                      {t.addModels}
-                    </button>
+                    <div class="settings-summary-actions">
+                      {batchMode ? (
+                        <button type="button" class="btn btn-primary" disabled={batchBusy} onClick={exitBatchMode}>
+                          {t.done}
+                        </button>
+                      ) : (
+                        <>
+                          {canBatchEdit && (
+                            <button type="button" class="btn" onClick={enterBatchMode}>
+                              {t.batchEdit}
+                            </button>
+                          )}
+                          <button ref={addButton} type="button" class="btn btn-primary" onClick={() => setAdding(true)}>
+                            {t.addModels}
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
+                  {batchMode && (
+                    <section class="batch-panel" aria-label={t.batchEditAria} aria-busy={batchBusy || undefined}>
+                      <div class="batch-bar-head">
+                        <label class="check-line">
+                          <input ref={batchSelectAll} type="checkbox" checked={allBatchSelected} disabled={batchBusy} onChange={toggleBatchAll} />
+                          <span>{t.selectAll}</span>
+                        </label>
+                        <span class="batch-count" role="status">
+                          {t.batchSelectedCount(selectedDeployments.length)}
+                        </span>
+                        {selectedDeployments.length > 0 && (
+                          <button type="button" class="text-btn" disabled={batchBusy} onClick={() => setBatchSelected(new Set())}>
+                            {t.clearSelection}
+                          </button>
+                        )}
+                      </div>
+                      {providerGroups.length >= 2 && (
+                        <div class="batch-providers" role="group" aria-label={t.batchSelectByProvider}>
+                          <span class="batch-providers-label">{t.batchSelectByProvider}</span>
+                          {providerGroups.map(({ provider: name, ids }) => {
+                            const allOn = ids.every((id) => batchSelected.has(id));
+                            const match = providers.find((item) => item.provider === name);
+                            const chipLabel = match ? providerLabel(t, match) : name === "custom" ? t.providerCustom : name;
+                            return (
+                              <button
+                                key={name}
+                                type="button"
+                                class={allOn ? "filter-chip is-on" : "filter-chip"}
+                                aria-pressed={allOn}
+                                disabled={batchBusy}
+                                onClick={() => toggleBatchProvider(ids)}
+                              >
+                                {chipLabel}
+                                <span class="chip-count">{ids.length}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <div class="batch-fields">
+                        {!user && (
+                          <label class="field">
+                            <span class="field-label">{t.routingGroup}</span>
+                            <input
+                              type="text"
+                              value={batchDraft.group}
+                              placeholder={t.batchKeepCurrent}
+                              disabled={batchBusy || selectedDeployments.length === 0}
+                              onInput={(event) => setBatchDraft((prev) => ({ ...prev, group: event.currentTarget.value }))}
+                            />
+                          </label>
+                        )}
+                        <label class="field">
+                          <span class="field-label">{t.weight}</span>
+                          <input
+                            type="number"
+                            inputMode="numeric"
+                            min={0}
+                            max={WEIGHT_MAX}
+                            step={1}
+                            value={batchDraft.weight}
+                            placeholder={t.batchKeepCurrent}
+                            aria-invalid={batchPlan.weightInvalid || undefined}
+                            disabled={batchBusy || selectedDeployments.length === 0}
+                            onInput={(event) => setBatchDraft((prev) => ({ ...prev, weight: event.currentTarget.value }))}
+                          />
+                        </label>
+                        {canShare && (
+                          <div class="field">
+                            <span class="field-label">{t.batchVisibility}</span>
+                            <ChoiceMenu<BatchShareChoice>
+                              name={t.batchVisibility}
+                              value={batchDraft.share}
+                              choices={["", "private", "shared"]}
+                              inactive={batchBusy || selectedDeployments.length === 0}
+                              label={(choice) => (choice === "" ? t.batchKeepCurrent : choice === "shared" ? t.shareShared : t.sharePrivate)}
+                              onPick={(share) => setBatchDraft((prev) => ({ ...prev, share }))}
+                            />
+                          </div>
+                        )}
+                        {batchEffortOptions !== null && (
+                          <div class="field">
+                            <span class="field-label">{t.reasoningEffort}</span>
+                            <ChoiceMenu<BatchEffortChoice>
+                              name={t.reasoningEffort}
+                              value={batchDraft.effort}
+                              choices={["", "__default__", ...batchEffortOptions]}
+                              inactive={batchBusy || selectedDeployments.length === 0}
+                              label={(choice) =>
+                                choice === "" ? t.batchKeepCurrent : choice === "__default__" ? t.reasoningEffortDefault : t.reasoningEffortLevel(choice)
+                              }
+                              onPick={(effort) => setBatchDraft((prev) => ({ ...prev, effort }))}
+                            />
+                          </div>
+                        )}
+                      </div>
+                      {batchPlan.weightInvalid && <WeightErrorLine t={t} shown />}
+                      <div class="batch-actions">
+                        <div class="batch-actions-left">
+                          <button
+                            ref={batchDeleteBtn}
+                            type="button"
+                            class="btn btn-sm btn-danger"
+                            disabled={batchBusy || selectedDeployments.length === 0}
+                            aria-haspopup="dialog"
+                            aria-expanded={batchDeleteOpen}
+                            onClick={() => setBatchDeleteOpen(true)}
+                          >
+                            <Icon name="Trash" size={14} />
+                            {t.batchDeleteSelected(selectedDeployments.length)}
+                          </button>
+                          <ConfirmPopover
+                            triggerLabel={t.batchDeleteSelected(selectedDeployments.length)}
+                            title={t.batchDeleteTitle(selectedDeployments.length)}
+                            description={t.batchDeleteDescription}
+                            confirmLabel={t.deletePermanently}
+                            cancelLabel={t.cancel}
+                            busyLabel={t.deleting}
+                            anchor={() => batchDeleteBtn.current}
+                            open={batchDeleteOpen && selectedDeployments.length > 0}
+                            onClose={() => setBatchDeleteOpen(false)}
+                            onConfirm={confirmBatchDelete}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-primary"
+                          disabled={batchBusy || selectedDeployments.length === 0 || !batchPlan.hasChanges || batchPlan.weightInvalid}
+                          aria-busy={batchBusy || undefined}
+                          onClick={() => void applyBatchChanges()}
+                        >
+                          {batchBusy ? t.batchApplying : t.batchApply}
+                        </button>
+                      </div>
+                    </section>
+                  )}
                   {settings.deployments.length > 0 && <div class="model-rows">{settings.deployments.map((deployment) => modelRow(deployment))}</div>}
                 </>
               )}

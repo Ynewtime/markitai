@@ -61,9 +61,9 @@ test("L7: focus stays on a button that turns unavailable, and goes back to a men
   const dialog = read("../components/options-dialog.tsx");
   const bar = dialog.slice(dialog.indexOf("function DefaultsBar"));
   // Reset and Save as default are aria-disabled (focusable), never disabled under the pressed key
-  assert.match(bar, /aria-disabled=\{!changed \|\| undefined\} onClick=\{\(\) => changed && control\.reset\(\)\}/);
+  assert.match(bar, /aria-disabled=\{!changed \|\| undefined\} onClick=\{\(\) => changed && onReset\(\)\}/);
   assert.match(bar, /aria-disabled=\{same \|\| remote \|\| saving \|\| undefined\}/);
-  assert.match(bar, /onClick=\{\(\) => !\(same \|\| remote \|\| saving\) && control\.save\(\)\}/);
+  assert.match(bar, /onClick=\{\(\) => !\(same \|\| remote \|\| saving\) && onSave\(\)\}/);
   assert.ok(!/disabled=\{!changed\}|disabled=\{same \|\| remote \|\| saving\}/.test(bar));
   assert.match(css, /\.btn:disabled,\n\.btn\[aria-disabled="true"\] \{\n {2}opacity: 0\.55;/);
   assert.match(css, /\.btn:not\(:disabled\):not\(\[aria-disabled="true"\]\):active/);

@@ -52,6 +52,8 @@ export interface PeekProps {
   tab: PeekTab;
   phone: boolean;
   compareAvailable: boolean;
+  /** The server can capture URL snapshots on demand for Compare (`features.original_capture`). */
+  originalCapture?: boolean;
   /** Capabilities `supervised`: an app saves the exported PDF itself (PdfExportCard). */
   supervised: boolean;
   /** The server keeps originals (`features.original`): Files lists the item's own. */
@@ -400,6 +402,7 @@ function PeekDocument({
   wantFiles,
   onFilesShown,
   originals,
+  originalCapture = false,
   onDownloadAll,
 }: PeekProps & { item: SessionItem; mode: "preview" | "compare"; onTools: (tools: DocTools | null) => void; barHost: HTMLElement | null; compactBar: boolean; wantFiles: boolean; onFilesShown: () => void }) {
   const doc = useResultDocument(item);
@@ -496,7 +499,7 @@ function PeekDocument({
   return (
     <>
       {mode === "compare" ? (
-        <CompareView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} phone={phone} />
+        <CompareView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} phone={phone} originalCapture={originalCapture} />
       ) : (
         <MarkdownView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} tab={tab} onTab={setTab} rendered={rendered} onError={setError} barHost={barHost} compactBar={compactBar} originals={originals} onDownloadAll={onDownloadAll} />
       )}

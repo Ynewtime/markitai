@@ -525,3 +525,16 @@ test("sidebar Config item uses concise labels distinct from the Settings heading
     assert.notEqual(dict.navConfigUser, dict.settingsTitle);
   }
 });
+
+test("sidebar Access item uses concise labels while keeping the Access page H1 explicit", () => {
+  assert.equal(en.navAccess, "Access");
+  assert.equal(zh.navAccess, "访问");
+  assert.equal(ja.navAccess, "アクセス");
+  assert.equal(en.accessTitle, "Access token");
+  assert.equal(zh.accessTitle, "访问令牌");
+  assert.equal(ja.accessTitle, "アクセストークン");
+  const settingsPage = read("../components/settings-page.tsx", new URL(import.meta.url));
+  assert.match(settingsPage, /<h1 id="access-title">\{t\.accessTitle\}<\/h1>/);
+  const shell = read("../components/shell.tsx", new URL(import.meta.url));
+  assert.match(shell, /access: t\.navAccess/);
+});

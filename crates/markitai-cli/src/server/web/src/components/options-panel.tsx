@@ -138,6 +138,11 @@ export function OptionsPanel({
   const reference = defaults ? (llmReady ? defaults.view.defaults : { ...defaults.view.defaults, llm: false }) : BUILTIN_DEFAULTS;
   const changed = changedOptions(state, reference, presets);
   const paths = stagedPaths(staged);
+  const commandFor = (candidate: Composer) => {
+    const resolved = resolveOptions(candidate, presets);
+    const preset = matchingPreset(candidate, presets) ?? candidate.preset;
+    return cliCommand([...paths, ...urls], { ...resolved, preset }, presets);
+  };
   const command = cliCommand([...paths, ...urls], { ...effective, preset: shownPreset }, presets);
 
   return (
@@ -192,6 +197,8 @@ export function OptionsPanel({
           }
           cloudflare={cloudflare}
           command={command}
+          commandFor={commandFor}
+          reference={reference}
           pathsNote={paths.length > 0}
           announce={announce}
           defaults={defaults}
