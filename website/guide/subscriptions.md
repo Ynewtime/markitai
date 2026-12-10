@@ -15,7 +15,7 @@ flowchart LR
 | Check | `markitai auth claude status` | `markitai auth copilot status` | `markitai auth chatgpt status` | `agent status --format json` | `agy usage --json` |
 | Path override | `CLAUDE_CLI_PATH` | `COPILOT_CLI_PATH` | `CODEX_CLI_PATH` | `CURSOR_AGENT_CLI_PATH` | `AGY_CLI_PATH` |
 | Default model | Local CLI config, else `claude-agent/default` | Local CLI config, else `copilot/auto` | Local Codex config, else Codex's flagship model | Local `cli-config.json`, else first `agent models` entry | Local `settings.json`, else first `agy models` entry |
-| `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `low`, `medium`, `high`, `xhigh` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` | `low`, `medium`, `high`, `xhigh`, `max` | `none`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `low`, `medium`, `high`, `xhigh` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `none`, `low`, `medium`, `high`, `xhigh`, `max` |
 
 ## Install {#install}
 
@@ -105,7 +105,7 @@ With no `llm.model_list` and no `MODEL`, signed-in subscriptions join the automa
 
 In the workbench's **Add models** view, prefilling a model or `reasoning_effort` from local CLI config copies that snapshot into markitai's configuration when saved—later edits to the CLI's own config file will not update saved markitai deployments automatically.
 
-Subscription models take no `api_key`, `api_base`, or `max_tokens`. They accept `reasoning_effort` within each CLI's supported levels (see the table above; Codex rejects `max`) and forward it when configured. Tokens are counted where reported, cost shows as unknown, and a positive `llm.max_cost_per_document_usd` refuses subscription routes ([Prices](/guide/pricing)).
+Subscription models take no `api_key`, `api_base`, or `max_tokens`. They accept `reasoning_effort` within each CLI and model's supported levels (see the table above; effort-suffixed catalog entries in Cursor CLI and Antigravity CLI are collapsed into base models with per-model effort options, while legacy suffixed IDs continue to work) and forward it when configured. Tokens are counted where reported, cost shows as unknown, and a positive `llm.max_cost_per_document_usd` refuses subscription routes ([Prices](/guide/pricing)).
 
 ## If it still fails {#troubleshooting}
 

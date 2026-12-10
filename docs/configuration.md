@@ -61,7 +61,7 @@ markitai config edit                   # interactive terminal editor
 | `llm.enabled` / `llm.keep_base` | `false` / `false` | Enable LLM enhancement / keep unenhanced `.md` alongside `.llm.md` |
 | `llm.model_list` | `[]` | Deployments; empty auto-selects from `MODEL`, signed-in subscriptions, then provider API keys ([LLM](llm.md#providers-and-request-parameters)) |
 | `llm.model_list[].model_info.max_input_tokens` | `null` | Caps chunking window across enabled deployments (90% after prompt, never > 32,000 chars) |
-| `llm.model_list[].litellm_params.reasoning_effort` | `null` | `none\|minimal\|low\|medium\|high\|xhigh\|max` (`anthropic/`, `kimi_code/`, `bedrock/`, and `azure_ai/` Claude accept only `none`; subscription CLIs validate against each CLI's supported levels and forward it when set) |
+| `llm.model_list[].litellm_params.reasoning_effort` | `null` | `none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra` (`anthropic/`, `kimi_code/`, `bedrock/`, and `azure_ai/` Claude accept only `none`; subscription CLIs validate dynamically against each CLI/model's supported levels and forward it when set) |
 | `llm.on_failure` / `llm.concurrency` | `fallback` / `10` | Keep base `.md` with warning vs fail / max concurrent LLM requests |
 | `llm.max_requests_per_document` / `max_cost_per_document_usd` | `50` / `0` | Per-document request and USD caps (`0` = unlimited; [pricing](pricing.md)) |
 | `image.compress` / `format` / `quality` / `max_width` | `true` / `jpeg` / `75` / `1920` | Asset compression (JPEG/WebP quality; lossless alpha in WebP; PNG ignores quality) |

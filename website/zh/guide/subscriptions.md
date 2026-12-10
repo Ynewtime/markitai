@@ -15,7 +15,7 @@ flowchart LR
 | 检查 | `markitai auth claude status` | `markitai auth copilot status` | `markitai auth chatgpt status` | `agent status --format json` | `agy usage --json` |
 | 路径覆盖 | `CLAUDE_CLI_PATH` | `COPILOT_CLI_PATH` | `CODEX_CLI_PATH` | `CURSOR_AGENT_CLI_PATH` | `AGY_CLI_PATH` |
 | 默认模型 | 本地 CLI 配置，否则 `claude-agent/default` | 本地 CLI 配置，否则 `copilot/auto` | 本地 Codex 配置，否则 Codex 官方旗舰模型 | 本地 `cli-config.json`，否则 `agent models` 首个模型 | 本地 `settings.json`，否则 `agy models` 首个模型 |
-| `reasoning_effort` | `low`、`medium`、`high`、`xhigh`、`max` | `low`、`medium`、`high`、`xhigh` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh` | `low`、`medium`、`high`、`xhigh`、`max` | `none`、`low`、`medium`、`high`、`xhigh`、`max` |
+| `reasoning_effort` | `low`、`medium`、`high`、`xhigh`、`max` | `low`、`medium`、`high`、`xhigh` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` | `none`、`low`、`medium`、`high`、`xhigh`、`max` |
 
 ## 安装 {#install}
 
@@ -105,7 +105,7 @@ irm https://cursor.com/install.ps1 | iex
 
 在工作台的**添加模型**页面中，从本地 CLI 配置预填的模型和 `reasoning_effort` 在保存后会作为快照写入 markitai 配置——后续修改 CLI 自身的配置文件不会自动同步到已保存的 markitai 部署中。
 
-订阅模型不接受 `api_key`、`api_base` 或 `max_tokens`。它们支持在各自 CLI 允许范围内配置 `reasoning_effort`（见上表；Codex 拒绝 `max`）并在调用时透传。支持上报的 CLI 会统计 token，但费用始终显示为未知，`llm.max_cost_per_document_usd` 为正数时会拒绝订阅路线（[价格](/zh/guide/pricing)）。
+订阅模型不接受 `api_key`、`api_base` 或 `max_tokens`。它们支持在各自 CLI 与模型允许范围内配置 `reasoning_effort`（见上表；Cursor CLI 和 Antigravity CLI 带思考等级后缀的模型会自动折叠为基础模型并单独提供可选强度，旧版带后缀 ID 仍保持兼容）并在调用时透传。支持上报的 CLI 会统计 token，但费用始终显示为未知，`llm.max_cost_per_document_usd` 为正数时会拒绝订阅路线（[价格](/zh/guide/pricing)）。
 
 ## 仍然失败时 {#troubleshooting}
 

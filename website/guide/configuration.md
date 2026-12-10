@@ -363,7 +363,7 @@ Image analysis (`--alt`, `--desc`) needs a vision model; a model counts as one u
 | Field | Default | Description |
 |-------|---------|-------------|
 | `litellm_params.max_tokens` | `null` | Max output tokens per request (else `model_info.max_tokens`, else the provider's limit) |
-| `litellm_params.reasoning_effort` | `null` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (Anthropic/Claude deployments accept only `none`; subscription CLIs validate against each CLI's supported levels). Unset: thinking off for DeepSeek, OpenAI models that accept `none` and Claude Haiku 5.5; the model's default elsewhere |
+| `litellm_params.reasoning_effort` | `null` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra` (Anthropic/Claude deployments accept only `none`; subscription CLIs validate dynamically against each CLI/model's supported levels). Unset: thinking off for DeepSeek, OpenAI models that accept `none` and Claude Haiku 5.5; the model's default elsewhere |
 | `litellm_params.weight` | `1` | `10` ten times as likely, `0` disabled |
 | `model_info.max_input_tokens` | `null` | Context window; long documents are split to fit it |
 | `model_info.supports_vision` | — | `false` keeps the model out of image analysis |

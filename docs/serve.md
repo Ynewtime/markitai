@@ -13,6 +13,7 @@
 `markitai serve --supervised` runs embedded behind the desktop app ([Markitai desktop](desktop-web.md)):
 
 - Requires `MARKITAI_SERVE_TOKEN` (incompatible with `--no-auth`), opens no browser, suppresses token/URL stdout lines, and sets `Capabilities.supervised: true`.
+- Uses a separate instance lock (`.serve-desktop.lock`), upload markers, and startup recovery scope so `--supervised` desktop and standalone `markitai serve` coexist on the same `MARKITAI_HOME` without interrupting each other's running jobs or overwriting `serve/control`.
 - Reads line commands on stdin: `drain` or EOF drains active jobs and saves history (like `SIGTERM`); `now` kills external subprocesses immediately and exits `129` (in-flight items mark `interrupted` on next start).
 - Disables user tokens, token regeneration (`409 token_disabled`), `/api/me/*` (`403 user_token_required`), and update routes (`409 update_unavailable`).
 
@@ -25,7 +26,7 @@
 - **Capabilities & submission:** `GET /api/capabilities` reports `version`, `implementation: "rust"`, `docs_url` (`https://markitai.dev/`), `features`, `limits` (`1,000` items/job, `7`-day history retention), `ocr_languages`, `access` (`role: "admin"|"user"`). `POST /api/jobs` accepts multipart `files` + JSON `urls`, `options`, optional `label` (`<= 120` chars, else `422 invalid_label`).
 - **Options:** Includes `format: "json"` (publishes `<name>.json` alongside Markdown), `ocr_lang`, `ocr_all_pages`, `page_markers`, `text_only`, plus presets/profiles. Finished items serve [document JSON](json-output.md) at `GET /api/jobs/{job_id}/items/{item_id}/document`.
 - **Events, retries & deletion:** `GET /api/jobs/{job_id}/events` streams SSE updates (accepts `Authorization: Bearer`). Supports cancel remaining, per-item retry, enhance with LLM, and single/batch delete. Failed reruns preserve the prior successful result and record attempt usage/pricing accurately.
-- **Originals for Compare:** Retains uploaded originals and fetched web-page snapshots (plus browser compare screenshots) for sandboxed side-by-side preview without sending compare-only screenshots to LLMs.
+- **Originals for Compare:** Retains uploaded originals and fetched web-page snapshots (plus browser compare screenshots) for sandboxed side-by-side preview without sending compare-only screenshots to LLMs. For URL items without a kept snapshot (such as CLI-recorded history jobs), `POST /api/jobs/{job_id}/items/{item_id}/original/capture` (`features.original_capture`) fetches and saves a sandboxed page snapshot/screenshot on demand.
 - **Cloudflare request authorization:** Requires server configuration **and** explicit `remote_processing: "cloudflare"` in every create, retry, or enhance request (`Item.options` and history are never consent). Refused for user tokens (`403 remote_processing_forbidden`). External charges are excluded from LLM subtotals.
 - **History & shutdown:** Persists 7 days of jobs under `MARKITAI_HOME/serve/jobs/`. `SIGINT`/`SIGTERM` drains active conversions and marks queued items cancelled (restoring prior results on queued reruns).
 

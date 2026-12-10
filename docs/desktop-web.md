@@ -1,12 +1,12 @@
 # Markitai desktop app
 
-Markitai (`dev.markitai.app`) is the native desktop app wrapping the [browser workbench](web-ui.md) and a bundled `markitai serve --supervised` server ([serve](serve.md#running-under-another-app)). Built in Go (`>= 1.27.3`, `mygo`) from a source checkout (not yet published on Releases; release dry runs build 7-day CI artifacts for all three platforms).
+Markitai (`dev.markitai.app`) is the native desktop app wrapping the [browser workbench](web-ui.md) and a bundled `markitai serve --supervised` server ([serve](serve.md#running-under-another-app)). Built in Go (`>= 1.27.3`, `mygo`) and published on GitHub Releases alongside CLI archives (`markitai-<version>-arm64.dmg`, `markitai-setup-<version>-amd64.exe`, `markitai_<version>_amd64.deb`, `markitai-<version>-linux-amd64.tar.gz`) with `SHA256SUMS`.
 
 ## Shared CLI state and desktop behavior
 
-- **Shared `MARKITAI_HOME`:** Shares config, keys, models, browsers, and history with the CLI (one server per `MARKITAI_HOME`). macOS/Linux inherit login shell env (10 s cap, falls back to app env with log note); Windows inherits app/user env.
+- **Shared `MARKITAI_HOME`:** Shares config, keys, models, browsers, and history with the CLI. Desktop (`--supervised`) and CLI (`markitai serve`) coexist on the same `MARKITAI_HOME` using separate scope locks (`.serve-desktop.lock` vs `.serve.lock`), upload markers, and startup recovery (duplicate CLI or duplicate desktop instances are still refused). macOS/Linux inherit login shell env (10 s cap, falls back to app env with log note); Windows inherits app/user env.
 - **Dedicated port:** Picks and remembers a free loopback port in `23600..=23699` (never `3600`) with an app-private token; Access token and server-update pages are hidden.
-- **Window UX:** Native Save dialogs (auto-append extension), **Export…** writes A4 PDF directly (white background even in dark mode), zoom (`Cmd/Ctrl` `+`/`-`/`0`), fullscreen (`F11` / View menu), macOS app menu **Check for Updates…** (checks latest release via `markitai:check-updates` with native alert fallback), external links open in default browser, language & theme sync with workbench Settings.
+- **Window UX:** Native Save dialogs (auto-append extension), **Export…** writes A4 PDF directly (white background even in dark mode), zoom (`Cmd/Ctrl` `+`/`-`/`0`), fullscreen (`F11` / View menu), macOS app menu **Check for Updates…** (checks latest release via `markitai:check-updates`, supports one-click **Update now** with `SHA256SUMS` and bundle verification + atomic replace/relaunch or DMG download when read-only, with native alert fallback), external links open in default browser, language & theme sync with workbench Settings.
 - **Quit safety:** Quits immediately when idle; prompts **Quit When Done** / **Stop and Quit** / **Cancel** if conversions are running/queued (crashed app lets server drain and exit).
 
 ## Building from source
@@ -63,4 +63,4 @@ User-level installer targets `%LOCALAPPDATA%\Programs\Markitai` with `Markitai.e
 | **Linux** | `~/.config/dev.markitai.app/logs/serve.log` | `~/.local/share/dev.markitai.app`, `~/.cache/dev.markitai.app` |
 | **Windows** | `%APPDATA%\Markitai\logs\serve.log` | `%LOCALAPPDATA%\Markitai\WebView2` |
 
-**Limits:** macOS Apple silicon, Linux x86-64, and Windows x86-64 only. No automatic in-place updates (use **Check for Updates…** on macOS or check Releases and install the newer app; `markitai update` leaves the app's server alone).
+**Limits:** macOS Apple silicon, Linux x86-64, and Windows x86-64 only. In-app **Check for Updates…** self-update is available on macOS; on Linux and Windows, install newer packages from GitHub Releases (`markitai update` leaves the app's server alone).

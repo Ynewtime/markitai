@@ -363,7 +363,7 @@ flowchart TD
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
 | `litellm_params.max_tokens` | `null` | 每次请求的最大输出 token（否则取 `model_info.max_tokens`，再否则取提供商的上限） |
-| `litellm_params.reasoning_effort` | `null` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`（Anthropic/Claude 部署只接受 `none`；订阅 CLI 按各自支持档位校验）。未设置时：DeepSeek、接受 `none` 的 OpenAI 模型和 Claude Haiku 5.5 关闭思考；其他模型用模型自己的默认值 |
+| `litellm_params.reasoning_effort` | `null` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` 或 `ultra`（Anthropic/Claude 部署只接受 `none`；订阅 CLI 按各自与模型支持的档位动态校验）。未设置时：DeepSeek、接受 `none` 的 OpenAI 模型和 Claude Haiku 5.5 关闭思考；其他模型用模型自己的默认值 |
 | `litellm_params.weight` | `1` | `10` 为十倍概率，`0` 为禁用 |
 | `model_info.max_input_tokens` | `null` | 上下文窗口；长文档会切分以适应它 |
 | `model_info.supports_vision` | — | `false` 让该模型不参与图片分析 |

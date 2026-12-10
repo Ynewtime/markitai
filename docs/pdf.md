@@ -40,12 +40,12 @@ In `--json` and `-f json` output, PDF items report per-page `page_sources`:
 
 | Area | Native behavior & known limits |
 |---|---|
-| **Layout & furniture** | Reconstructs multi-column reading order, headings, lists, and tables after page-reliability checks. Strips standalone folios (`Page 3 of 10`) and repeated running headers/footers (8–160 chars ignoring digits, appearing at top/bottom fifth across `>= 2` pages). Keeps substantive prose starting with `Page N`. |
+| **Layout & furniture** | Reconstructs multi-column reading order, headings, lists, and tables after page-reliability checks. Strips standalone folios (`Page 3 of 10`), repeated running headers/footers (8–160 chars ignoring digits, appearing at top/bottom fifth across `>= 2` pages), and 90°/270° rotated outer-margin stamps (such as arXiv/preprint identifiers) outside the upright body column. Keeps substantive prose starting with `Page N`. |
 | **Type3 & CJK fonts** | Handles mirrored Skia/Chrome Type3 `FontMatrix`/`FontBBox` baselines. Decodes non-embedded Shift-JIS, GBK, Big5, UHC, and Unicode CMap CJK fonts directly. Unmapped/glyph-index-only text runs emit a warning (or `suspected_garbled_text` if most of a page fails) recommending `--ocr`. |
 | **Links & blocks** | Preserves URI link annotations and escapes Markdown metacharacters only where needed; code and literal blocks stay protected. |
 | **RTL & scripts** | Preserves logical/visual ordering cues where font metadata allows; complex bidi layouts remain a known fidelity boundary. |
 | **Forms & encryption** | Extracts AcroForm field values where present; owner-password-only PDFs decrypt automatically with the empty user password; open-password encrypted PDFs fail explicitly (no password flag). |
-| **Embedded images & charts** | Extracts referenced embedded images and conservative vector bar/line chart crops into `.markitai/assets/`. Placement of unlocated floating images and complex multi-span PDF tables remain open compatibility work. |
+| **Embedded images & charts** | Extracts referenced embedded images, conservative vector bar/line chart crops (including Form XObject vector charts using `ICCBased`/`CalRGB`/`CalGray` color spaces and side-by-side subfigure bands), and composited figure crops for Form XObjects holding masked (`/SMask`/`/Mask`/`ImageMask`) raster images into `.markitai/assets/`. Placement of unlocated floating images and complex multi-span PDF tables remain open compatibility work. |
 
 ## Page OCR and screenshots
 
