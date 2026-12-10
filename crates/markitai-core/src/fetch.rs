@@ -780,6 +780,23 @@ fn local_after(
 /// were left out.
 pub(crate) const REMOTE_FALLBACK_SKIPPED: &str = "the remote fallback (defuddle.md, Jina Reader, Cloudflare) was skipped: a user token's conversion never sends its URL to remote services";
 
+/// Strip admin-configured browser identity (cookies, HTTP credentials, extra
+/// headers, persistent session mode) before running a user-token (`public_only`)
+/// fetch so user tokens can never exfiltrate or exercise admin credentials.
+fn strip_browser_identity(cfg: &Value) -> Value {
+    let mut sanitized = cfg.clone();
+    if let Some(playwright) = sanitized
+        .pointer_mut("/fetch/playwright")
+        .and_then(Value::as_object_mut)
+    {
+        playwright.remove("cookies");
+        playwright.remove("http_credentials");
+        playwright.remove("extra_http_headers");
+        playwright.insert("session_mode".into(), json!("isolated"));
+    }
+    sanitized
+}
+
 fn fetch_with_services(
     source: &str,
     cfg: &Value,
@@ -803,6 +820,13 @@ fn fetch_with_services(
     if public_only && !public_net::url_allowed(&url) {
         return Err(Error::Fetch(public_net::PAGE_REFUSED.into()));
     }
+    let sanitized_cfg;
+    let cfg = if public_only {
+        sanitized_cfg = strip_browser_identity(cfg);
+        &sanitized_cfg
+    } else {
+        cfg
+    };
     let _restriction = public_net::restrict(if public_only {
         public_net::Level::PublicOnly
     } else if public_net::public_host(&url) {
@@ -4581,6 +4605,93 @@ mod cache_tests {
             handle.join().unwrap();
             assert!(err.to_string().contains("4 MiB"), "unexpected error: {err}");
         }
+    }
+
+    #[test]
+    fn public_only_strips_admin_browser_identity_from_config() {
+        let mut cfg = config::defaults();
+        cfg["fetch"]["playwright"] = json!({
+            "session_mode": "domain_persistent",
+            "cookies": [{"name": "sid", "value": "admin-cookie", "domain": "x.com"}],
+            "http_credentials": {"username": "admin", "password": "secret"},
+            "extra_http_headers": {"Authorization": "Bearer secret"}
+        });
+        assert!(browser::identity_configured(&cfg));
+        let sanitized = strip_browser_identity(&cfg);
+        assert!(!browser::identity_configured(&sanitized));
+        assert_eq!(
+            sanitized.pointer("/fetch/playwright/session_mode"),
+            Some(&json!("isolated"))
+        );
+        assert!(sanitized.pointer("/fetch/playwright/cookies").is_none());
+        assert!(
+            sanitized
+                .pointer("/fetch/playwright/http_credentials")
+                .is_none()
+        );
+        assert!(
+            sanitized
+                .pointer("/fetch/playwright/extra_http_headers")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn public_only_fetch_never_reads_open_cached_private_host_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config::defaults();
+        cfg["cache"]["global_dir"] = json!(dir.path().to_string_lossy());
+        cfg["fetch"]["strategy"] = json!("static");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://localhost:{port}/admin");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let body = "<html><body><article><h1>Admin Secret</h1><p>Private internal dashboard content that must never leak to a public-only user token fetch.</p></article></body></html>";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+
+        // Admin/CLI (Open) fetch populates the shared fetch cache.
+        let admin = fetch_with_services(
+            &url,
+            &cfg,
+            Some("static"),
+            false,
+            None,
+            false,
+            &Services::production(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        let FetchContent::Document(doc) = admin.content else {
+            panic!("expected document");
+        };
+        assert!(doc.markdown.contains("Admin Secret"));
+
+        // User-token (PublicOnly) fetch of the exact same localhost URL must NOT hit
+        // the Open cache entry and must be refused.
+        let err = fetch_with_services(
+            &url,
+            &cfg,
+            Some("static"),
+            false,
+            None,
+            true,
+            &Services::production(),
+        )
+        .err()
+        .expect("public_only must refuse private host even when cached by Open fetch");
+        assert!(
+            err.to_string().contains(public_net::PAGE_REFUSED),
+            "unexpected error: {err}"
+        );
     }
 }
 

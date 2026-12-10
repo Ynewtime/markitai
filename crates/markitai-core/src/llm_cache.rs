@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DEFAULT_CAPACITY: i64 = 512 * 1024 * 1024;
 const MAX_ENTRY_BYTES: i64 = 100 * 1024 * 1024;
 const MAX_LIST_ENTRIES: usize = 1000;
+const ACCESS_TOUCH_INTERVAL_SECS: i64 = 300;
+const TOUCH_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS cache (
     key TEXT PRIMARY KEY, value TEXT NOT NULL, model TEXT DEFAULT '',
     created_at INTEGER NOT NULL, accessed_at INTEGER NOT NULL, size_bytes INTEGER NOT NULL
@@ -234,24 +236,34 @@ impl Cache {
             return Ok(None);
         };
         // A corrupt/malicious row cannot force an unbounded answer allocation.
-        let value: Option<Option<String>> = connection
+        let row: Option<(Option<String>, i64)> = connection
             .query_row(
-                "SELECT CASE WHEN length(CAST(value AS BLOB)) <= ?2 THEN value ELSE NULL END FROM cache WHERE key = ?1",
+                "SELECT CASE WHEN length(CAST(value AS BLOB)) <= ?2 THEN value ELSE NULL END, accessed_at FROM cache WHERE key = ?1",
                 params![key, MAX_ENTRY_BYTES],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some(value) = value.flatten() else {
+        let Some((Some(value), accessed_at)) = row else {
             return Ok(None);
         };
         let answer: Value = serde_json::from_str(&value)
             .map_err(|_| Fault::permanent("a cached answer is not JSON"))?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE cache SET accessed_at = ?2 WHERE key = ?1",
-            params![key, now()],
-        )?;
-        transaction.commit()?;
+        let timestamp = now();
+        if timestamp.saturating_sub(accessed_at) >= ACCESS_TOUCH_INTERVAL_SECS {
+            let _ = connection.busy_timeout(TOUCH_BUSY_TIMEOUT);
+            if let Ok(transaction) =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)
+                && transaction
+                    .execute(
+                        "UPDATE cache SET accessed_at = ?2 WHERE key = ?1",
+                        params![key, timestamp],
+                    )
+                    .is_ok()
+            {
+                let _ = transaction.commit();
+            }
+            let _ = connection.busy_timeout(Duration::from_secs(30));
+        }
         Ok(Some(answer))
     }
 
@@ -1056,5 +1068,30 @@ mod tests {
         assert!(!error.contains("private"));
         assert!(!error.contains(&root.path().to_string_lossy().to_string()));
         assert!(stats(&cfg, false, 20).unwrap()["cache"]["error"].is_string());
+    }
+
+    #[test]
+    fn read_hit_throttles_touch_and_does_not_stall_behind_active_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = configuration(root.path(), 1024);
+        let cache = Cache::configured(&cfg, "file.md").unwrap();
+        cache.set("k", "pool", "cached-answer").unwrap();
+        let mut writer = existing(&cache.path, false).unwrap().unwrap();
+        // Force accessed_at to be stale so the best-effort touch path executes.
+        writer
+            .execute("UPDATE cache SET accessed_at = 1 WHERE key = 'k'", [])
+            .unwrap();
+        let tx = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let start = Instant::now();
+        let hit = cache.get("k").unwrap();
+        let elapsed = start.elapsed();
+        drop(tx);
+        assert_eq!(hit.as_deref(), Some("cached-answer"));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "LLM cache read hit stalled for {elapsed:?} behind an active writer"
+        );
     }
 }

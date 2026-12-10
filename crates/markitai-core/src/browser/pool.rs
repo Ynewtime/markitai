@@ -77,6 +77,10 @@ impl Pool {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn can_evict_idle(state: &State, identity_busy: bool, capacity: usize) -> bool {
+        !identity_busy && state.retiring == 0 && state.entries.len() + state.retiring >= capacity
+    }
+
     fn key(
         &self,
         executable: &Path,
@@ -111,6 +115,7 @@ impl Pool {
                 &options.proxy,
                 &options.bypass,
                 options.persistent,
+                options.restrict_public == crate::public_net::Level::PublicOnly,
             ),
         )
         .map_err(|_| Error::Config("Browser session identity exceeds its resource limit".into()))?;
@@ -197,8 +202,9 @@ impl Pool {
                     .entries
                     .iter()
                     .any(|entry| entry.persistent && entry.key == key);
-            if !identity_busy
-                && state.entries.len() + state.retiring >= self.capacity
+            // If another thread is already retiring a browser, wait for that
+            // capacity to free up before evicting another idle browser.
+            if Self::can_evict_idle(&state, identity_busy, self.capacity)
                 && let Some(index) = state
                     .entries
                     .iter()
@@ -538,5 +544,63 @@ mod tests {
                 .to_string(),
             "Browser runtime waiting capacity exceeded"
         );
+    }
+
+    #[test]
+    fn public_only_uses_distinct_pool_key_from_open_and_public_host() {
+        let pool = Pool::new(2).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let url = url::Url::parse("https://example.test/a").unwrap();
+        let open = Options::diagnostic();
+        let mut public_host = Options::diagnostic();
+        public_host.restrict_public = crate::public_net::Level::PublicHost;
+        let mut public_only = Options::diagnostic();
+        public_only.restrict_public = crate::public_net::Level::PublicOnly;
+
+        let open_key = pool.key(&executable, &url, &json!({}), &open).unwrap();
+        let host_key = pool
+            .key(&executable, &url, &json!({}), &public_host)
+            .unwrap();
+        let only_key = pool
+            .key(&executable, &url, &json!({}), &public_only)
+            .unwrap();
+        assert!(open_key == host_key);
+        assert!(open_key != only_key);
+    }
+
+    #[test]
+    fn retiring_browser_prevents_over_eviction_and_waits_for_capacity() {
+        let pool = Pool::new(2).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let url = url::Url::parse("http://example.test/a").unwrap();
+        let options = Options::diagnostic();
+        let key = pool.key(&executable, &url, &json!({}), &options).unwrap();
+        {
+            let mut state = pool.lock();
+            state.entries.push(Entry {
+                id: 0,
+                key,
+                persistent: false,
+                browser: None,
+                last_used: Instant::now(),
+                ttl: ISOLATED_IDLE,
+                process: None,
+            });
+            state.retiring = 1;
+            // Capacity is 2 (1 entry + 1 retiring): must NOT evict while retiring > 0.
+            assert!(!Pool::can_evict_idle(&state, false, pool.capacity));
+            state.retiring = 0;
+            state.entries.push(Entry {
+                id: 1,
+                key,
+                persistent: false,
+                browser: None,
+                last_used: Instant::now(),
+                ttl: ISOLATED_IDLE,
+                process: None,
+            });
+            assert!(Pool::can_evict_idle(&state, false, pool.capacity));
+            assert!(!Pool::can_evict_idle(&state, true, pool.capacity));
+        }
     }
 }

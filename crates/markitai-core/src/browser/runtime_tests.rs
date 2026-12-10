@@ -859,7 +859,7 @@ fn a_restricted_browser_fetch_refuses_a_redirect_to_a_host_on_this_machine() {
         .err()
         .unwrap()
         .to_string();
-    assert!(error.contains("ERR_BLOCKED_BY_CLIENT"), "{error}");
+    assert!(error.contains(crate::public_net::PAGE_REFUSED), "{error}");
     assert_eq!(site.count(&path), 1);
 }
 
@@ -882,10 +882,7 @@ fn a_restricted_browser_fetch_refuses_a_host_on_this_machine() {
         .err()
         .unwrap()
         .to_string();
-    assert!(
-        error.contains("BlockedByClient") || error.contains("navigation failed"),
-        "{error}"
-    );
+    assert!(error.contains(crate::public_net::PAGE_REFUSED), "{error}");
 }
 
 /// A loopback site for the render wait: `/static` is complete at load,

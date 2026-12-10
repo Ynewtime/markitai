@@ -515,14 +515,20 @@ pub(crate) fn put(
 /// Clear all local conversion cache entries (called alongside `markitai cache clear`).
 pub fn clear(cfg: &Value) {
     let path = db_path(cfg);
-    if let Ok(mut guard) = connections().lock() {
-        guard.remove(&path);
+    if !path.is_file() {
+        return;
     }
-    for suffix in ["", "-wal", "-shm"] {
-        let mut p = path.as_os_str().to_os_string();
-        p.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(p));
-    }
+    let _ = with_conn(&path, false, |pooled| {
+        let conn = &mut pooled.conn;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .ok()?;
+        let _ = tx.execute("DELETE FROM conversion_cache", []);
+        tx.commit().ok()?;
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        pooled.uncheckpointed_bytes = 0;
+        Some(())
+    });
 }
 
 #[cfg(test)]
@@ -695,5 +701,50 @@ mod tests {
         assert!(get(&cfg, "k2").is_some());
         clear(&cfg);
         assert!(get(&cfg, "k2").is_none());
+    }
+
+    #[test]
+    fn clear_deletes_rows_in_place_without_unlinking_open_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        let doc = Document {
+            markdown: "hello".into(),
+            metadata: Map::new(),
+            assets: Vec::new(),
+            warnings: Vec::new(),
+        };
+        put(&cfg, "k1", &doc, &[], true);
+        let db = db_path(&cfg);
+        // Simulate an independent open connection (e.g. another process or worker).
+        let peer = Connection::open(&db).unwrap();
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&db).unwrap().ino()
+        };
+
+        clear(&cfg);
+
+        assert!(db.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&db).unwrap().ino(), inode_before);
+        }
+        let count: i64 = peer
+            .query_row("SELECT COUNT(*) FROM conversion_cache", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Subsequent writes remain visible on the same database file to peer.
+        put(&cfg, "k2", &doc, &[], true);
+        let count_after: i64 = peer
+            .query_row("SELECT COUNT(*) FROM conversion_cache", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count_after, 1);
     }
 }

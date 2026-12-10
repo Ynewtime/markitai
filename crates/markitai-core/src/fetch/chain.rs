@@ -132,6 +132,7 @@ pub(super) fn run(steps: &[Step], attempts: Attempts<'_>) -> Result<FetchOutcome
                 match (attempts.render)(javascript_said) {
                     Ok(outcome) => return Ok(outcome),
                     Err(Error::Fetch(after)) => {
+                        remote_blocked |= !remote_may_help(&Error::Fetch(after.clone()));
                         if kept.is_none() {
                             // A site's verification page is what the reader
                             // needs to hear about, not only that the browser
@@ -665,5 +666,21 @@ mod tests {
             .ready(|_| Readiness::SkipAll(None));
         assert_eq!(run.go(&DEFAULT).err().unwrap().to_string(), login);
         assert!(!run.rendered.get());
+    }
+
+    #[test]
+    fn browser_404_and_410_block_remote_fallback() {
+        for status in ["HTTP 404 Not Found", "HTTP 410 Gone"] {
+            let run = Run::new(Err(Error::Fetch(JS_REQUIRED.into())))
+                .browser(Err(Error::Fetch(status.into())))
+                .remote_ok(Service::Defuddle);
+            let error = run.go(&DEFAULT).err().unwrap().to_string();
+            assert_eq!(error, status);
+            assert!(run.rendered.get());
+            assert!(
+                run.asked.borrow().is_empty(),
+                "remote fallback must be blocked after browser {status}"
+            );
+        }
     }
 }

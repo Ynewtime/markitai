@@ -364,6 +364,18 @@ impl Client {
     /// first result names one of the submission's custom IDs, which no other
     /// submission can use. Reads one bounded result line.
     fn proven(&self, batch: &Batch, uploaded: &UploadedInput, nonce: &str) -> Result<bool, Error> {
+        self.proven_with_budget(batch, uploaded, nonce, self.timeout, self.limits.line_bytes)
+            .map(|(matched, _)| matched)
+    }
+
+    fn proven_with_budget(
+        &self,
+        batch: &Batch,
+        uploaded: &UploadedInput,
+        nonce: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<(bool, usize), Error> {
         if !identifier(&batch.id, "msgbatch") {
             return Err(Error::Protocol);
         }
@@ -372,21 +384,26 @@ impl Client {
                 self.http
                     .get(self.endpoint(&format!("messages/batches/{}/results", batch.id))?),
             )
+            .timeout(timeout)
             .send()
             .map_err(|_| Error::Transport)?;
         if !response.status().is_success() {
             return Err(Error::Http(response.status().as_u16()));
         }
-        let row = input::line(&mut BufReader::new(response), self.limits.line_bytes)?;
+        let row = input::line(&mut BufReader::new(response), max_bytes)?;
+        let consumed = row.len();
         if row.is_empty() {
-            return Ok(false);
+            return Ok((false, consumed));
         }
         let value: Value = serde_json::from_slice(&row).map_err(|_| Error::Protocol)?;
         let id = value
             .get("custom_id")
             .and_then(Value::as_str)
             .ok_or(Error::Protocol)?;
-        Ok(id.starts_with(&nonce_prefix(nonce)) && uploaded.custom_ids.iter().any(|own| own == id))
+        Ok((
+            id.starts_with(&nonce_prefix(nonce)) && uploaded.custom_ids.iter().any(|own| own == id),
+            consumed,
+        ))
     }
 
     /// Only GET requests are possible here, including after empty or ambiguous searches.
@@ -615,11 +632,35 @@ impl Client {
                     unproven = true;
                     continue;
                 }
-                if proofs == MAX_PROOFS || Instant::now() >= deadline {
+                if proofs == MAX_PROOFS || remaining_bytes == 0 {
                     return Ok(Reconciliation::Incomplete);
                 }
+                let Some(remaining_time) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|time| !time.is_zero())
+                else {
+                    return Ok(Reconciliation::Incomplete);
+                };
                 proofs += 1;
-                if self.proven(&batch, uploaded, nonce)? {
+                let (matched, consumed) = match self.proven_with_budget(
+                    &batch,
+                    uploaded,
+                    nonce,
+                    remaining_time.min(self.timeout),
+                    remaining_bytes.min(self.limits.line_bytes),
+                ) {
+                    Ok(value) => value,
+                    Err(Error::Limit(_)) => return Ok(Reconciliation::Incomplete),
+                    Err(_) if Instant::now() >= deadline => return Ok(Reconciliation::Incomplete),
+                    Err(error) => return Err(error),
+                };
+                remaining_bytes = remaining_bytes
+                    .checked_sub(consumed)
+                    .ok_or(Error::Protocol)?;
+                if Instant::now() >= deadline {
+                    return Ok(Reconciliation::Incomplete);
+                }
+                if matched {
                     if let Some(prior) = &matching {
                         return Ok(Reconciliation::Ambiguous(vec![prior.id.clone(), batch.id]));
                     }
@@ -640,13 +681,15 @@ impl Client {
             }
             cursor = Some(next.to_owned());
         }
+        if !complete || unproven {
+            return Ok(Reconciliation::Incomplete);
+        }
         let Some(found) = matching else {
-            return Ok(if complete && !unproven {
-                Reconciliation::NotFound
-            } else {
-                Reconciliation::Incomplete
-            });
+            return Ok(Reconciliation::NotFound);
         };
+        if remaining_bytes == 0 {
+            return Ok(Reconciliation::Incomplete);
+        }
         let Some(remaining_time) = deadline
             .checked_duration_since(Instant::now())
             .filter(|time| !time.is_zero())
@@ -656,13 +699,16 @@ impl Client {
         let (mut checked, _) = match self.inspect_with_budget(
             &found.id,
             remaining_time.min(self.timeout),
-            remaining_bytes.clamp(1, self.limits.control_bytes),
+            remaining_bytes.min(self.limits.control_bytes),
         ) {
             Ok(value) => value,
             Err(Error::Limit(_)) => return Ok(Reconciliation::Incomplete),
             Err(_) if Instant::now() >= deadline => return Ok(Reconciliation::Incomplete),
             Err(error) => return Err(error),
         };
+        if Instant::now() >= deadline {
+            return Ok(Reconciliation::Incomplete);
+        }
         if !checked.batch.status.terminal() {
             return Err(Error::Invalid(
                 "Batch identity changed during reconciliation",
@@ -1179,4 +1225,272 @@ impl<'a> Collection<'a> {
 #[cfg(test)]
 pub(super) fn tests_parse(value: Value) -> Result<Batch, Error> {
     parse_message_batch(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    struct MockServer {
+        base: String,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start(
+            handler: impl Fn(&str) -> (u16, String, Duration) + Send + Sync + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let handler = Arc::new(handler);
+            let thread = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(pair) => pair,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let handler = Arc::clone(&handler);
+                    let stop_conn = Arc::clone(&stop_flag);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, body, delay) = handler(path);
+                        let waited = Instant::now();
+                        while waited.elapsed() < delay && !stop_conn.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    });
+                }
+            });
+            Self {
+                base,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn anthropic_client(base: &str, timeout: Duration) -> Client {
+        Client::for_api(Api::Anthropic, base, "test-key", timeout, Limits::default()).unwrap()
+    }
+
+    fn uploaded() -> UploadedInput {
+        UploadedInput {
+            file_id: "file_test000000000000000000".into(),
+            sha256: "a".repeat(64),
+            bytes: 128,
+            model: "claude-sonnet-4-20250514".into(),
+            custom_ids: vec![format!("{NONCE}-0"), format!("{NONCE}-1")],
+        }
+    }
+
+    fn ended_batch(id: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "message_batch",
+            "processing_status": "ended",
+            "request_counts": {
+                "processing": 0,
+                "succeeded": 2,
+                "errored": 0,
+                "canceled": 0,
+                "expired": 0
+            },
+            "created_at": "2026-01-01T00:00:00Z",
+            "ended_at": "2026-01-01T00:01:00Z",
+            "expires_at": "2026-01-02T00:00:00Z",
+            "results_url": format!("https://api.anthropic.com/v1/messages/batches/{id}/results")
+        })
+    }
+
+    fn processing_batch(id: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "message_batch",
+            "processing_status": "in_progress",
+            "request_counts": {
+                "processing": 2,
+                "succeeded": 0,
+                "errored": 0,
+                "canceled": 0,
+                "expired": 0
+            },
+            "created_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-01-02T00:00:00Z"
+        })
+    }
+
+    #[test]
+    fn anthropic_reconcile_returns_incomplete_when_unproven_or_incomplete_even_with_one_match() {
+        let matched_id = "msgbatch_01Matched000000000000000";
+        let pending_id = "msgbatch_02Pending000000000000000";
+        let result_line = format!(
+            "{}\n",
+            json!({"custom_id": format!("{NONCE}-0"), "result": {"type": "succeeded"}})
+        );
+
+        // Case 1: One proven match PLUS a same-size still-processing batch -> Incomplete.
+        let line_clone = result_line.clone();
+        let server = MockServer::start(move |path| match path {
+            "/v1/messages/batches?limit=100" => (
+                200,
+                json!({
+                    "data": [ended_batch(matched_id), processing_batch(pending_id)],
+                    "has_more": false,
+                    "first_id": matched_id,
+                    "last_id": pending_id
+                })
+                .to_string(),
+                Duration::ZERO,
+            ),
+            p if p == format!("/v1/messages/batches/{matched_id}/results") => {
+                (200, line_clone.clone(), Duration::ZERO)
+            }
+            other => panic!("unexpected path {other}"),
+        });
+        let client = anthropic_client(&server.base, Duration::from_secs(5));
+        let outcome = client
+            .reconcile(&uploaded(), NONCE, ReconcileLimits::default())
+            .unwrap();
+        assert!(matches!(outcome, Reconciliation::Incomplete));
+
+        // Case 2: One proven match on page 1 with has_more=true and pages=1 -> Incomplete.
+        let line_clone = result_line;
+        let server = MockServer::start(move |path| match path {
+            "/v1/messages/batches?limit=100" => (
+                200,
+                json!({
+                    "data": [ended_batch(matched_id)],
+                    "has_more": true,
+                    "first_id": matched_id,
+                    "last_id": matched_id
+                })
+                .to_string(),
+                Duration::ZERO,
+            ),
+            p if p == format!("/v1/messages/batches/{matched_id}/results") => {
+                (200, line_clone.clone(), Duration::ZERO)
+            }
+            other => panic!("unexpected path {other}"),
+        });
+        let client = anthropic_client(&server.base, Duration::from_secs(5));
+        let outcome = client
+            .reconcile(
+                &uploaded(),
+                NONCE,
+                ReconcileLimits {
+                    pages: 1,
+                    ..ReconcileLimits::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(outcome, Reconciliation::Incomplete));
+    }
+
+    #[test]
+    fn anthropic_proven_enforces_reconcile_byte_and_time_budgets() {
+        let matched_id = "msgbatch_01Budget0000000000000000";
+        let list_body = json!({
+            "data": [ended_batch(matched_id)],
+            "has_more": false,
+            "first_id": matched_id,
+            "last_id": matched_id
+        })
+        .to_string();
+        let list_len = list_body.len();
+        let big_result = format!(
+            "{}\n",
+            json!({
+                "custom_id": format!("{NONCE}-0"),
+                "result": {"type": "succeeded", "pad": "x".repeat(400)}
+            })
+        );
+
+        // Byte budget: enough for the list response, but not enough for the result line.
+        let list_clone = list_body.clone();
+        let big_clone = big_result.clone();
+        let server = MockServer::start(move |path| match path {
+            "/v1/messages/batches?limit=100" => (200, list_clone.clone(), Duration::ZERO),
+            p if p == format!("/v1/messages/batches/{matched_id}/results") => {
+                (200, big_clone.clone(), Duration::ZERO)
+            }
+            other => panic!("unexpected path {other}"),
+        });
+        let client = anthropic_client(&server.base, Duration::from_secs(5));
+        let outcome = client
+            .reconcile(
+                &uploaded(),
+                NONCE,
+                ReconcileLimits {
+                    bytes: list_len + 64,
+                    ..ReconcileLimits::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(outcome, Reconciliation::Incomplete));
+
+        // Time budget: client timeout is 10s, reconcile timeout is 200ms, probe stalls 2s.
+        let server = MockServer::start(move |path| match path {
+            "/v1/messages/batches?limit=100" => (200, list_body.clone(), Duration::ZERO),
+            p if p == format!("/v1/messages/batches/{matched_id}/results") => {
+                (200, big_result.clone(), Duration::from_secs(2))
+            }
+            other => panic!("unexpected path {other}"),
+        });
+        let client = anthropic_client(&server.base, Duration::from_secs(10));
+        let start = Instant::now();
+        let outcome = client
+            .reconcile(
+                &uploaded(),
+                NONCE,
+                ReconcileLimits {
+                    timeout: Duration::from_millis(200),
+                    ..ReconcileLimits::default()
+                },
+            )
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(matches!(outcome, Reconciliation::Incomplete));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "proven() ignored reconcile deadline and waited {elapsed:?}"
+        );
+    }
 }

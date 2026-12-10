@@ -17,6 +17,8 @@ const MAX_METADATA: usize = 4 * 1024 * 1024;
 const MAX_LABEL: usize = 64 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCESS_TOUCH_INTERVAL_SECS: i64 = 300;
+const TOUCH_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS fetch_cache (
     key TEXT PRIMARY KEY, url TEXT NOT NULL, content TEXT NOT NULL,
     strategy_used TEXT NOT NULL, title TEXT, final_url TEXT, metadata TEXT,
@@ -102,6 +104,9 @@ fn key(url: &str, explicit_strategy: Option<&str>) -> String {
     let mut hash = Sha256::new();
     hash.update(NAMESPACE.as_bytes());
     hash.update(b"\0");
+    if crate::public_net::level() == crate::public_net::Level::PublicOnly {
+        hash.update(b"public-only\0");
+    }
     hash.update(url.as_bytes());
     if let Some(strategy) = explicit_strategy.filter(|value| *value != "auto") {
         hash.update(b"\0");
@@ -250,9 +255,14 @@ impl Cache {
             return Ok(None);
         }
         let optional = |name: &'static str| if columns.contains(name) { name } else { "NULL" };
+        let accessed = if columns.contains("accessed_at") {
+            "accessed_at"
+        } else {
+            "0"
+        };
         // Bounds run inside SQLite before strings are transferred to Rust.
         let query = format!(
-            "SELECT content,metadata,strategy_used,title,final_url,{etag},{modified},created_at
+            "SELECT content,metadata,strategy_used,title,final_url,{etag},{modified},created_at,{accessed}
              FROM fetch_cache WHERE key=?1
              AND length(CAST(content AS BLOB))<=?2
              AND length(CAST(COALESCE(metadata,'') AS BLOB))<=?3
@@ -288,11 +298,12 @@ impl Cache {
                             created_at: row.get(7)?,
                         },
                         row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((mut entry, metadata)) = row else {
+        let Some((mut entry, metadata, accessed_at)) = row else {
             return Ok(None);
         };
         if entry.content.trim().is_empty()
@@ -306,7 +317,9 @@ impl Cache {
             entry.metadata = serde_json::from_str(&metadata)
                 .map_err(|_| Fault::permanent("stored metadata is not a JSON object"))?;
         }
-        touch_connection(&mut connection, &key, timestamp)?;
+        if timestamp.saturating_sub(accessed_at) >= ACCESS_TOUCH_INTERVAL_SECS {
+            try_touch_connection(&mut connection, &key, timestamp);
+        }
         Ok(Some(entry))
     }
 
@@ -474,6 +487,23 @@ fn touch_connection(connection: &mut Connection, key: &str, timestamp: i64) -> A
     )?;
     transaction.commit()?;
     Ok(())
+}
+
+/// Best-effort LRU timestamp refresh with a short busy timeout so read hits
+/// never stall behind active writers.
+fn try_touch_connection(connection: &mut Connection, key: &str, timestamp: i64) {
+    let _ = connection.busy_timeout(TOUCH_BUSY_TIMEOUT);
+    if let Ok(transaction) = connection.transaction_with_behavior(TransactionBehavior::Immediate)
+        && transaction
+            .execute(
+                "UPDATE fetch_cache SET accessed_at=?2 WHERE key=?1",
+                params![key, timestamp],
+            )
+            .is_ok()
+    {
+        let _ = transaction.commit();
+    }
+    let _ = connection.busy_timeout(BUSY_TIMEOUT);
 }
 
 #[cfg(test)]
@@ -822,13 +852,12 @@ mod tests {
     #[test]
     fn ttl_is_based_on_creation_and_validators_survive_expiration() {
         let root = tempfile::tempdir().unwrap();
-        let cfg = cfg(root.path(), 1024, 10);
+        let cfg = cfg(root.path(), 1024, 500);
         let cache = Cache::from_config(&cfg).unwrap();
         let url = "https://example.com/a";
         cache.set_at(url, None, &entry("old"), 100).unwrap();
+        // Within the touch throttle interval, reads do not rewrite accessed_at.
         assert!(cache.get_at(url, None, 109).unwrap().is_some());
-        assert!(cache.get_at(url, None, 110).unwrap().is_none());
-        assert_eq!(stats(&cfg).unwrap()["count"], 1);
         let connection = existing(&cache.path, true).unwrap().unwrap();
         let timestamps: (i64, i64) = connection
             .query_row(
@@ -837,7 +866,20 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(timestamps, (100, 109));
+        assert_eq!(timestamps, (100, 100));
+        // Once past the throttle interval, a read refreshes accessed_at while
+        // TTL remains anchored to created_at.
+        assert!(cache.get_at(url, None, 450).unwrap().is_some());
+        assert!(cache.get_at(url, None, 600).unwrap().is_none());
+        assert_eq!(stats(&cfg).unwrap()["count"], 1);
+        let timestamps: (i64, i64) = connection
+            .query_row(
+                "SELECT created_at,accessed_at FROM fetch_cache",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(timestamps, (100, 450));
         for (etag, modified) in [
             (Some("v1"), None),
             (None, Some("Mon, 28 Sep 2026 01:00:00 GMT")),
@@ -936,23 +978,23 @@ mod tests {
         let cache = Cache::from_config(&cfg).unwrap();
         cache.set_at("a", None, &entry("aaa"), 100).unwrap();
         cache.set_at("b", None, &entry("bbb"), 101).unwrap();
-        cache.get_at("a", None, 102).unwrap();
-        cache.set_at("c", None, &entry("ccc"), 103).unwrap();
-        assert!(cache.get_at("b", None, 104).unwrap().is_none());
-        cache.set_at("a", None, &entry("too large"), 104).unwrap();
-        assert!(cache.get_at("a", None, 105).unwrap().is_none());
-        assert!(cache.get_at("c", None, 105).unwrap().is_some());
-        cache.set_at("a", None, &entry("aaa"), 106).unwrap();
+        cache.get_at("a", None, 450).unwrap();
+        cache.set_at("c", None, &entry("ccc"), 451).unwrap();
+        assert!(cache.get_at("b", None, 452).unwrap().is_none());
+        cache.set_at("a", None, &entry("too large"), 452).unwrap();
+        assert!(cache.get_at("a", None, 453).unwrap().is_none());
+        assert!(cache.get_at("c", None, 453).unwrap().is_some());
+        cache.set_at("a", None, &entry("aaa"), 454).unwrap();
         let connection = existing(&cache.path, false).unwrap().unwrap();
         connection.execute_batch("CREATE TRIGGER reject_new BEFORE INSERT ON fetch_cache BEGIN SELECT RAISE(ABORT,'private SQL URL and credentials'); END").unwrap();
         let error = cache
-            .set_at("new", None, &entry("xxxx"), 107)
+            .set_at("new", None, &entry("xxxx"), 455)
             .unwrap_err()
             .to_string();
         assert_eq!(error, "Persistent URL fetch cache is unavailable");
         assert_eq!(stats(&cfg).unwrap()["count"], 2);
-        assert!(cache.get_at("c", None, 108).unwrap().is_some());
-        assert!(cache.get_at("a", None, 108).unwrap().is_some());
+        assert!(cache.get_at("c", None, 456).unwrap().is_some());
+        assert!(cache.get_at("a", None, 456).unwrap().is_some());
     }
 
     #[test]
@@ -1201,5 +1243,63 @@ mod tests {
         assert_eq!(stats(&table_cfg).unwrap()["count"], 2);
         assert_eq!(cache.get("a", None).unwrap().unwrap().content, "aaa");
         assert_eq!(cache.get("b", None).unwrap().unwrap().content, "bbb");
+    }
+
+    #[test]
+    fn public_only_cache_namespace_is_isolated_from_open_and_public_host() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = cfg(root.path(), 1024, 3600);
+        let cache = Cache::from_config(&cfg).unwrap();
+        let url = "http://intranet.corp.example/secret";
+
+        cache.set_at(url, None, &entry("open secret"), 100).unwrap();
+        {
+            let _public_host = crate::public_net::restrict(crate::public_net::Level::PublicHost);
+            assert_eq!(
+                cache.get_at(url, None, 101).unwrap().unwrap().content,
+                "open secret"
+            );
+        }
+        {
+            let _public_only = crate::public_net::restrict(crate::public_net::Level::PublicOnly);
+            assert!(cache.get_at(url, None, 101).unwrap().is_none());
+            cache
+                .set_at(url, None, &entry("public-only page"), 102)
+                .unwrap();
+            assert_eq!(
+                cache.get_at(url, None, 103).unwrap().unwrap().content,
+                "public-only page"
+            );
+        }
+        // Open entry remains unaffected by PublicOnly writes.
+        assert_eq!(
+            cache.get_at(url, None, 104).unwrap().unwrap().content,
+            "open secret"
+        );
+    }
+
+    #[test]
+    fn read_hit_does_not_stall_behind_active_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = cfg(root.path(), 1024, 3600);
+        let cache = Cache::from_config(&cfg).unwrap();
+        let url = "https://example.com/busy";
+        cache.set_at(url, None, &entry("cached body"), 100).unwrap();
+
+        let mut writer = existing(&cache.path, false).unwrap().unwrap();
+        let tx = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let start = Instant::now();
+        // Even past the 300s touch interval, best-effort touch returns quickly
+        // instead of stalling for the 30s busy timeout.
+        let hit = cache.get_at(url, None, 1000).unwrap().unwrap();
+        let elapsed = start.elapsed();
+        drop(tx);
+        assert_eq!(hit.content, "cached body");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "read hit stalled for {elapsed:?} behind an active writer"
+        );
     }
 }

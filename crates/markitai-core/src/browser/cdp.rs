@@ -1,3 +1,6 @@
+#[path = "public_proxy.rs"]
+mod public_proxy;
+
 use super::options::Options;
 use crate::{Error, Result};
 use serde_json::{Value, json};
@@ -5,6 +8,8 @@ use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tungstenite::{Message, WebSocket};
@@ -117,6 +122,9 @@ struct Process {
     child: Child,
     group: crate::process_groups::Slot,
     _profile: TempDir,
+    // Kept alive for the Chromium process lifetime; dropped only after
+    // `Process::drop` kills and reaps Chromium.
+    _public_proxy: Option<public_proxy::PublicProxy>,
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -138,8 +146,17 @@ impl Drop for Process {
 }
 
 impl Process {
-    fn launch(executable: &Path, options: &Options) -> Result<(Self, u16, String)> {
+    fn launch(
+        executable: &Path,
+        options: &Options,
+    ) -> Result<(Self, u16, String, Option<Arc<AtomicBool>>)> {
         let profile = private_profile()?;
+        let public_proxy = if options.restrict_public == crate::public_net::Level::PublicOnly {
+            Some(public_proxy::PublicProxy::start()?)
+        } else {
+            None
+        };
+        let proxy_refused = public_proxy.as_ref().map(|proxy| proxy.refused_flag());
         let mut command = Command::new(executable);
         command
             .env_clear()
@@ -184,7 +201,15 @@ impl Process {
             "--disk-cache-dir={}",
             profile.path().join("cache").display()
         ));
-        if let Some(proxy) = &options.proxy {
+        if let Some(proxy) = &public_proxy {
+            // Route every HTTP(S) connection (including loopback) through the
+            // in-process public-only pinning proxy, and prevent Chromium from
+            // bypassing it via direct DNS/QUIC connections.
+            command.arg(format!("--proxy-server=http://{}", proxy.addr()));
+            command.arg("--proxy-bypass-list=<-loopback>");
+            command.arg("--disable-quic");
+            command.arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
+        } else if let Some(proxy) = &options.proxy {
             command.arg(format!("--proxy-server={proxy}"));
             command.arg(format!("--proxy-bypass-list={}", options.bypass));
         } else {
@@ -198,6 +223,7 @@ impl Process {
             child,
             group,
             _profile: profile,
+            _public_proxy: public_proxy,
         };
         let deadline = Instant::now() + options.startup;
         loop {
@@ -216,7 +242,7 @@ impl Process {
                     && path.starts_with("/devtools/browser/")
                     && !path.contains(['\r', '\n', '?', '#'])
                 {
-                    return Ok((process, port, path.to_owned()));
+                    return Ok((process, port, path.to_owned(), proxy_refused));
                 }
             }
             if Instant::now() >= deadline {
@@ -263,6 +289,7 @@ pub(super) struct Browser {
     /// The page's own document (or a redirect of it) was refused as a private
     /// or local address; Chromium reports only `net::ERR_BLOCKED_BY_CLIENT`.
     pub navigation_refused: bool,
+    proxy_refused: Option<Arc<AtomicBool>>,
     navigation_id: Option<u64>,
     navigation_reply: Option<Value>,
     document_response_seen: bool,
@@ -289,7 +316,7 @@ impl Browser {
     }
 
     pub fn connect(executable: &Path, options: &Options) -> Result<Self> {
-        let (process, port, path) = Process::launch(executable, options)?;
+        let (process, port, path, proxy_refused) = Process::launch(executable, options)?;
         let stream = TcpStream::connect_timeout(
             &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             Duration::from_secs(3),
@@ -329,6 +356,7 @@ impl Browser {
             status: None,
             navigation_failed: false,
             navigation_refused: false,
+            proxy_refused,
             navigation_id: None,
             navigation_reply: None,
             document_response_seen: false,
@@ -721,6 +749,9 @@ impl Browser {
         );
         self.document_response_seen = false;
         self.navigation_refused = false;
+        if let Some(flag) = &self.proxy_refused {
+            flag.store(false, Ordering::Release);
+        }
         self.navigation_reply = None;
         self.navigation_id = Some(self.send("Page.navigate", json!({"url":source}))?);
         loop {
@@ -747,6 +778,14 @@ impl Browser {
                     || result.get("errorText").is_some()
                     || result["isDownload"].as_bool() == Some(true)
                 {
+                    if result.get("errorText").is_some()
+                        && self
+                            .proxy_refused
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    {
+                        self.navigation_refused = true;
+                    }
                     self.navigation_id = None;
                     self.navigation_reply = None;
                     return Ok(Navigation::Page(result));
@@ -1006,6 +1045,7 @@ mod tests {
                 status: None,
                 navigation_failed: false,
                 navigation_refused: false,
+                proxy_refused: None,
                 navigation_id: None,
                 navigation_reply: None,
                 document_response_seen: false,

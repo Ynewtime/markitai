@@ -11,7 +11,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, Receiver, SyncSender},
 };
@@ -19,10 +19,70 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub(super) const TICK: Duration = Duration::from_millis(20);
+/// Bounded grace period for pipe reader/writer threads to exit after the child
+/// process tree is killed, before detaching stuck threads so an escaped
+/// descendant holding an inherited pipe never wedges teardown or leaks a permit.
+pub(super) const WORKER_JOIN_GRACE: Duration = Duration::from_millis(500);
 /// Processes one runtime may run at once. Each runtime counts its own.
 const MAX_PROCESSES: usize = 8;
 /// Stderr beyond this many bytes fails the request.
 const STDERR_LIMIT: usize = 1024 * 1024;
+
+/// A worker thread paired with a completion signal so teardown can wait up to
+/// a bounded deadline before detaching a blocked pipe reader.
+pub(super) struct Worker {
+    handle: Option<JoinHandle<()>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Worker {
+    pub(super) fn spawn(
+        name: String,
+        body: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = Arc::clone(&done);
+        let handle = std::thread::Builder::new().name(name).spawn(move || {
+            struct Done(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    let (lock, condvar) = &*self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    condvar.notify_all();
+                }
+            }
+            let _guard = Done(signal);
+            body();
+        })?;
+        Ok(Self {
+            handle: Some(handle),
+            done,
+        })
+    }
+
+    pub(super) fn join_until(&mut self, deadline: Instant) -> bool {
+        let Some(handle) = self.handle.take() else {
+            return true;
+        };
+        let (lock, condvar) = &*self.done;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, timeout) = condvar
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            finished = guard;
+            if timeout.timed_out() && !*finished {
+                return false;
+            }
+        }
+        drop(finished);
+        let _ = handle.join();
+        true
+    }
+}
 
 /// A supervisor failure; `?` turns it into the calling runtime's own failure.
 pub(super) struct ProcessFailure {
@@ -220,40 +280,36 @@ impl Runtime {
         let (tx, rx) = mpsc::sync_channel(2);
         process.incoming = Some(rx);
         process.workers.push(
-            std::thread::Builder::new()
-                .name(format!("{}-read", self.name))
-                .spawn(move || {
-                    let mut reader = BufReader::new(stdout);
-                    let mut total = 0;
-                    loop {
-                        let line = read_line(&mut reader, &mut total);
-                        let end = !matches!(&line, Ok(Some(_)));
-                        if tx.send(line).is_err() || end {
-                            break;
-                        }
+            Worker::spawn(format!("{}-read", self.name), move || {
+                let mut reader = BufReader::new(stdout);
+                let mut total = 0;
+                loop {
+                    let line = read_line(&mut reader, &mut total);
+                    let end = !matches!(&line, Ok(Some(_)));
+                    if tx.send(line).is_err() || end {
+                        break;
                     }
-                })
-                .map_err(|_| self.transport())?,
+                }
+            })
+            .map_err(|_| self.transport())?,
         );
         let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(1);
         process.outgoing = Some(tx);
         process.workers.push(
-            std::thread::Builder::new()
-                .name(format!("{}-write", self.name))
-                .spawn(move || {
-                    while let Ok(Some(bytes)) = rx.recv() {
-                        if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
-                            break;
-                        }
+            Worker::spawn(format!("{}-write", self.name), move || {
+                while let Ok(Some(bytes)) = rx.recv() {
+                    if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
+                        break;
                     }
-                })
-                .map_err(|_| self.transport())?,
+                }
+            })
+            .map_err(|_| self.transport())?,
         );
         process.workers.push(
-            std::thread::Builder::new()
-                .name(format!("{}-stderr", self.name))
-                .spawn(move || drain.drain(stderr))
-                .map_err(|_| self.transport())?,
+            Worker::spawn(format!("{}-stderr", self.name), move || {
+                drain.drain(stderr);
+            })
+            .map_err(|_| self.transport())?,
         );
         Ok(process)
     }
@@ -270,7 +326,7 @@ pub(super) struct Process {
     child: Child,
     incoming: Option<Receiver<Result<Option<Vec<u8>>, FailureKind>>>,
     outgoing: Option<SyncSender<Option<Vec<u8>>>>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Vec<Worker>,
     stderr: Arc<Stderr>,
     deadline: Instant,
     events: usize,
@@ -376,8 +432,9 @@ impl Drop for Process {
         let _ = self.child.wait();
         self.outgoing.take();
         self.incoming.take();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        let deadline = Instant::now() + WORKER_JOIN_GRACE;
+        for mut worker in self.workers.drain(..) {
+            worker.join_until(deadline);
         }
     }
 }
@@ -449,5 +506,27 @@ mod tests {
         drop(held);
         drop(FIRST.acquire(ready).unwrap());
         assert_eq!(FIRST.0.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn worker_join_until_detaches_stuck_worker_at_deadline_and_joins_fast_worker() {
+        let mut fast = Worker::spawn("fast-test".into(), || {}).unwrap();
+        assert!(fast.join_until(Instant::now() + Duration::from_secs(2)));
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let mut stuck = Worker::spawn("stuck-test".into(), move || {
+            let _ = rx.recv();
+        })
+        .unwrap();
+        let start = Instant::now();
+        let joined = stuck.join_until(Instant::now() + Duration::from_millis(80));
+        let elapsed = start.elapsed();
+        assert!(!joined, "blocked worker should detach after grace period");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded join took too long: {elapsed:?}"
+        );
+        // Unblock the detached thread so the test exits cleanly.
+        let _ = tx.send(());
     }
 }

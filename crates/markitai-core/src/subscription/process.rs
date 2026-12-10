@@ -1,4 +1,4 @@
-use super::supervisor::{Admission, Permit, Stderr, TICK};
+use super::supervisor::{Admission, Permit, Stderr, TICK, WORKER_JOIN_GRACE, Worker};
 use super::{CopilotConfig, Failure, FailureKind};
 use serde_json::{Value, json};
 use std::io::{BufReader, Read, Write};
@@ -8,7 +8,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, SyncSender},
 };
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_FRAME: usize = 100 * 1024 * 1024;
@@ -25,7 +24,7 @@ pub(super) struct Process {
     group: crate::process_groups::Slot,
     incoming: Option<Receiver<FrameResult>>,
     outgoing: Option<SyncSender<Vec<u8>>>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Vec<Worker>,
     stderr: Arc<Stderr>,
     pub(super) workspace: crate::process_groups::Workspace,
     deadline: Instant,
@@ -125,39 +124,35 @@ impl Process {
         let (outgoing_tx, outgoing_rx) = mpsc::sync_channel::<Vec<u8>>(1);
         process.incoming = Some(incoming_rx);
         process.outgoing = Some(outgoing_tx);
-        let reader = std::thread::Builder::new()
-            .name("copilot-read".into())
-            .spawn(move || {
-                let mut input = BufReader::new(stdout);
-                let mut total = 0usize;
-                loop {
-                    let message = read_frame(&mut input, &mut total);
-                    let failed = message.is_err();
-                    if incoming_tx.send(message).is_err() || failed {
-                        break;
-                    }
+        let reader = Worker::spawn("copilot-read".into(), move || {
+            let mut input = BufReader::new(stdout);
+            let mut total = 0usize;
+            loop {
+                let message = read_frame(&mut input, &mut total);
+                let failed = message.is_err();
+                if incoming_tx.send(message).is_err() || failed {
+                    break;
                 }
-            })
-            .map_err(|_| transport())?;
+            }
+        })
+        .map_err(|_| transport())?;
         process.workers.push(reader);
-        let writer = std::thread::Builder::new()
-            .name("copilot-write".into())
-            .spawn(move || {
-                while let Ok(bytes) = outgoing_rx.recv() {
-                    if write!(stdin, "Content-Length: {}\r\n\r\n", bytes.len()).is_err()
-                        || stdin.write_all(&bytes).is_err()
-                        || stdin.flush().is_err()
-                    {
-                        break;
-                    }
+        let writer = Worker::spawn("copilot-write".into(), move || {
+            while let Ok(bytes) = outgoing_rx.recv() {
+                if write!(stdin, "Content-Length: {}\r\n\r\n", bytes.len()).is_err()
+                    || stdin.write_all(&bytes).is_err()
+                    || stdin.flush().is_err()
+                {
+                    break;
                 }
-            })
-            .map_err(|_| transport())?;
+            }
+        })
+        .map_err(|_| transport())?;
         process.workers.push(writer);
-        let errors = std::thread::Builder::new()
-            .name("copilot-stderr".into())
-            .spawn(move || drain.drain(stderr))
-            .map_err(|_| transport())?;
+        let errors = Worker::spawn("copilot-stderr".into(), move || {
+            drain.drain(stderr);
+        })
+        .map_err(|_| transport())?;
         process.workers.push(errors);
         Ok(process)
     }
@@ -286,8 +281,9 @@ impl Drop for Process {
         let _ = self.child.wait();
         self.incoming.take();
         self.outgoing.take();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        let deadline = Instant::now() + WORKER_JOIN_GRACE;
+        for mut worker in self.workers.drain(..) {
+            worker.join_until(deadline);
         }
     }
 }

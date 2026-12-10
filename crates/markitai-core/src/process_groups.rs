@@ -101,11 +101,24 @@ impl Slot {
         leader_exited(child)
     }
 
-    /// Nonblocking reap that retires the entry first. A leader that has not
+    /// Whether this entry still addresses `child`'s live Unix process group.
+    #[cfg(unix)]
+    fn is_live(&self, child: &Child) -> bool {
+        isize::try_from(child.id())
+            .ok()
+            .is_some_and(|pid| pid > 0 && TREES[self.0].load(Ordering::Acquire) == pid)
+    }
+
+    /// Nonblocking reap that kills any remaining descendants in the group and
+    /// retires the entry before reaping the leader. A leader that has not
     /// exited stays registered.
     pub(crate) fn try_reap(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
         if !leader_exited(child) {
             return Ok(None);
+        }
+        #[cfg(unix)]
+        if self.is_live(child) {
+            signal_group(child, libc::SIGKILL);
         }
         self.retire();
         child.try_wait()
@@ -115,19 +128,24 @@ impl Slot {
     /// request for these runtimes; [`Slot::kill_tree`] follows either way.
     pub(crate) fn request_stop(&self, child: &Child) {
         #[cfg(unix)]
-        signal_group(child, libc::SIGTERM);
+        if self.is_live(child) {
+            signal_group(child, libc::SIGTERM);
+        }
         #[cfg(not(unix))]
         let _ = child;
     }
 
     /// Kill every process in the tree now. On Unix the group is addressed by
-    /// the leader's id, which callers keep valid by not reaping it first. On
-    /// Windows the job is terminated and this waits, briefly, until its
+    /// the leader's id only while this entry is still live (unretired); once
+    /// retired/reaped, this is a no-op so a recycled PGID is never signaled.
+    /// On Windows the job is terminated and this waits, briefly, until its
     /// processes are gone, so their files are closed before callers remove
     /// a private workspace.
     pub(crate) fn kill_tree(&self, child: &Child) {
         #[cfg(unix)]
-        signal_group(child, libc::SIGKILL);
+        if self.is_live(child) {
+            signal_group(child, libc::SIGKILL);
+        }
         #[cfg(windows)]
         {
             let _ = child;
@@ -734,6 +752,21 @@ mod tests {
         let _ = grandchild.wait();
     }
 
+    /// Starts a sleeper in the same process group, writes its pid, and exits
+    /// immediately without waiting so the descendant outlives its leader.
+    #[test]
+    #[allow(clippy::zombie_processes)]
+    fn helper_exiting_parent() {
+        if !role("helper_exiting_parent") {
+            return;
+        }
+        let grandchild = helper("helper_sleeper").spawn().unwrap();
+        let path = std::env::var_os("MARKITAI_PROCESS_GROUP_PID_FILE").unwrap();
+        let staging = PathBuf::from(&path).with_extension("partial");
+        std::fs::write(&staging, grandchild.id().to_string()).unwrap();
+        std::fs::rename(staging, path).unwrap();
+    }
+
     fn alive(pid: u32) -> bool {
         #[cfg(unix)]
         {
@@ -798,6 +831,53 @@ mod tests {
         drop(slot);
         drop(child);
         wait_gone(pid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_reap_kills_leftover_descendants_and_retired_kill_tree_is_noop() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("grandchild.pid");
+        let slot = Slot::reserve().unwrap();
+        let mut child = slot
+            .spawn(
+                helper("helper_exiting_parent").env("MARKITAI_PROCESS_GROUP_PID_FILE", &pid_file),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let grandchild: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                break text.trim().parse().unwrap();
+            }
+            assert!(Instant::now() < deadline, "grandchild pid never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let status = reap(&slot, &mut child);
+        assert!(status.success());
+        assert_eq!(TREES[slot.0].load(Ordering::Acquire), RESERVED);
+        assert!(!slot.is_live(&child));
+        // try_reap cleaned up the leftover descendant before retiring & reaping.
+        wait_gone(grandchild);
+
+        // Once retired, kill_tree must NOT signal a live process group even if
+        // passed a Child whose PID belongs to another group.
+        let other_slot = Slot::reserve().unwrap();
+        let mut other = other_slot.spawn(&mut helper("helper_sleeper")).unwrap();
+        let other_pid = other.id();
+        // Retire other_slot first, then call kill_tree: other must stay alive!
+        other_slot.retire();
+        assert!(!other_slot.is_live(&other));
+        other_slot.kill_tree(&other);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            alive(other_pid),
+            "retired slot must not signal a live process group"
+        );
+        // Clean up other properly via publish + kill_tree + reap.
+        other_slot.publish(&other);
+        other_slot.kill_tree(&other);
+        reap(&other_slot, &mut other);
+        wait_gone(other_pid);
     }
 
     #[test]

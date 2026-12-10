@@ -219,18 +219,24 @@ impl Options {
                 "Native browser requires an HTTP(S) URL without embedded credentials".into(),
             ));
         }
+        let restrict_public = crate::public_net::level();
+        let public_only = restrict_public == crate::public_net::Level::PublicOnly;
         let mut settings = cfg
             .pointer("/fetch/playwright")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let persistent = match settings.get("session_mode") {
-            None => false,
-            Some(Value::String(mode)) if mode == "isolated" => false,
-            Some(Value::String(mode)) if mode == "domain_persistent" => true,
-            _ => {
-                return Err(Error::Config(
-                    "Browser session_mode must be isolated or domain_persistent".into(),
-                ));
+        let persistent = if public_only {
+            false
+        } else {
+            match settings.get("session_mode") {
+                None => false,
+                Some(Value::String(mode)) if mode == "isolated" => false,
+                Some(Value::String(mode)) if mode == "domain_persistent" => true,
+                _ => {
+                    return Err(Error::Config(
+                        "Browser session_mode must be isolated or domain_persistent".into(),
+                    ));
+                }
             }
         };
         let session_ttl = match settings.get("session_ttl_seconds") {
@@ -242,7 +248,11 @@ impl Options {
                     Error::Config("Browser session_ttl_seconds must be between 60 and 7200".into())
                 })?,
         };
-        let credentials = super::auth::parse(settings.get("http_credentials"), url)?;
+        let credentials = if public_only {
+            None
+        } else {
+            super::auth::parse(settings.get("http_credentials"), url)?
+        };
         let authority = match url.port() {
             Some(port) => format!("{}:{port}", url.host_str().unwrap()),
             None => url.host_str().unwrap().to_owned(),
@@ -276,9 +286,10 @@ impl Options {
             return Err(Error::Config("Unknown browser wait_for state".into()));
         }
         let mut headers = Map::new();
-        if let Some(values) = settings
-            .get("extra_http_headers")
-            .and_then(Value::as_object)
+        if !public_only
+            && let Some(values) = settings
+                .get("extra_http_headers")
+                .and_then(Value::as_object)
         {
             for (key, value) in values {
                 let value = value
@@ -304,7 +315,16 @@ impl Options {
             ));
         }
         let screenshot = cfg.get("screenshot").cloned().unwrap_or_else(|| json!({}));
-        let (proxy, bypass) = proxy(&config::environment())?;
+        let (proxy, bypass) = if public_only {
+            (None, String::new())
+        } else {
+            proxy(&config::environment())?
+        };
+        let cookies = if public_only {
+            Vec::new()
+        } else {
+            cookies(settings.get("cookies").unwrap_or(&Value::Null), url)?
+        };
         Ok(Self {
             persistent,
             session_ttl: std::time::Duration::from_secs(session_ttl),
@@ -322,10 +342,10 @@ impl Options {
                 .get("skip_auto_scroll")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            cookies: cookies(settings.get("cookies").unwrap_or(&Value::Null), url)?,
+            cookies,
             headers,
             origin: url.origin().ascii_serialization(),
-            restrict_public: crate::public_net::level(),
+            restrict_public,
             user_agent: settings
                 .get("user_agent")
                 .and_then(Value::as_str)
@@ -425,5 +445,29 @@ mod tests {
         let (server, bypass) = proxy(&env).unwrap();
         assert_eq!(server.as_deref(), Some("http://proxy.test:8080"));
         assert!(bypass.contains("example.test") && bypass.contains("[::1]"));
+    }
+
+    #[test]
+    fn public_only_blocks_proxy_and_strips_browser_identity() {
+        let _restriction = crate::public_net::restrict(crate::public_net::Level::PublicOnly);
+        let cfg = json!({
+            "fetch": {
+                "playwright": {
+                    "session_mode": "domain_persistent",
+                    "cookies": [{"name": "session", "value": "admin-secret"}],
+                    "http_credentials": {"username": "admin", "password": "pw"},
+                    "extra_http_headers": {"Authorization": "Bearer admin-token"}
+                }
+            }
+        });
+        let url = Url::parse("https://example.test/page").unwrap();
+        let opts = Options::from_config(&cfg, &url, false).unwrap();
+        assert_eq!(opts.restrict_public, crate::public_net::Level::PublicOnly);
+        assert!(opts.proxy.is_none());
+        assert!(opts.bypass.is_empty());
+        assert!(!opts.persistent);
+        assert!(opts.cookies.is_empty());
+        assert!(opts.credentials.is_none());
+        assert!(opts.headers.is_empty());
     }
 }
