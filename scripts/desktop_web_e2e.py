@@ -61,10 +61,11 @@ Scenarios (all by default):
                meanwhile shows that the server stopped; once serve has
                finished and released the home, Try Again brings the workbench
                on the same origin, the conversion done
-  home-busy    another `markitai serve` holds the home: the Failed page shows
-               why, with Try Again and Show Log; once it stops, Try Again
-               brings the workbench, its serve's output after the failed one's
-               in the launch's serve.log
+  home-busy    CLI `markitai serve` coexists with the desktop app on the same
+               home; another `--supervised` server holding the desktop lock
+               brings the Failed page with Try Again and Show Log, and once it
+               stops, Try Again brings the workbench, its serve's output after
+               the failed one's in the launch's serve.log
   history      the history's Back from the workbench to the Starting page it
                replaced: the app shows the workbench again, not a stale page
   look         the workbench's language and theme reach the app: web.json keeps
@@ -1545,21 +1546,55 @@ def logout(s):
 
 def home_busy(s):
     program = s.run.app / BUILD.program
-    other = subprocess.Popen(
+    # 1. Standalone CLI `markitai serve` and the supervised desktop app coexist
+    #    on the same MARKITAI_HOME without refusing or interrupting each other.
+    cli_other = subprocess.Popen(
         [str(program), "serve", "--host", "127.0.0.1", "--port", str(free_port()), "--no-open"],
-        cwd=s.markitai_home, stdin=subprocess.DEVNULL, stdout=open(s.dir / "other-serve.log", "wb"),
+        cwd=s.markitai_home, stdin=subprocess.DEVNULL, stdout=open(s.dir / "other-cli-serve.log", "wb"),
         stderr=subprocess.STDOUT, start_new_session=True, env=s.environment(MARKITAI_NO_UPDATE_CHECK="1"))
+    s.others.append(cli_other)
+    wait_for("the CLI serve's control file", lambda: (pid := s.control()) is not None and alive(pid), 30)
+    coexist = s.launch()
+    s.require("desktop app starts cleanly alongside CLI serve on the same MARKITAI_HOME", coexist.ready())
+    coexist.capture("ready-alongside-cli")
+    s.check("CLI serve still runs while desktop app is active", cli_other.poll() is None)
+    coexist.quit()
+    cli_other.terminate()
+    cli_other.wait(15)
+
+    # 2. A second `--supervised` desktop server on the same MARKITAI_HOME is
+    #    still refused with Try Again / Show Log, and recovers once it stops.
+    sup_log = s.dir / "other-supervised.log"
+    other = subprocess.Popen(
+        [str(program), "serve", "--supervised", "--host", "127.0.0.1", "--port", str(free_port()), "--no-open"],
+        cwd=s.markitai_home, stdin=subprocess.PIPE, stdout=open(sup_log, "wb"),
+        stderr=subprocess.STDOUT, start_new_session=True,
+        env=s.environment(MARKITAI_NO_UPDATE_CHECK="1", MARKITAI_SERVE_TOKEN="desktop-e2e-other-supervised-token"))
     s.others.append(other)
-    wait_for("the other serve's control file", lambda: (pid := s.control()) is not None and alive(pid), 30)
+    wait_for(
+        "the other supervised serve to listen",
+        lambda: sup_log.exists() and LISTENING in sup_log.read_text(encoding="utf-8", errors="replace"),
+        30,
+    )
     app = s.launch()
     page = app.phase("failed", READY_TIMEOUT)
     app.capture("failed")
     refusal = page["tail"].strip().splitlines()[-1] if page["tail"].strip() else None
     s.check("the Failed page says serve exited, with its log", page["cause"] == "exited" and refusal, refusal)
     s.check("it offers Try Again and Show Log", page["actions"] == [RETRY, SHOW_LOG], page["actions"])
-    s.check("the other serve still runs", other.poll() is None)
-    other.terminate()
-    other.wait(15)
+    s.check("the other supervised serve still runs", other.poll() is None)
+    if other.stdin is not None:
+        try:
+            other.stdin.write(b"drain\n")
+            other.stdin.flush()
+            other.stdin.close()
+        except OSError:
+            pass
+    try:
+        other.wait(15)
+    except subprocess.TimeoutExpired:
+        other.terminate()
+        other.wait(15)
     s.require("Try Again is on the Failed page", press(app, RETRY))
     wait_for("the Failed page to go", lambda: app.page()["phase"] != "failed", 10)
     s.require("Try Again brought the workbench", app.ready())
