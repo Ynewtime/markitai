@@ -105,111 +105,316 @@ pub(super) async fn retry(
             "server is shutting down",
         ));
     }
-    let _admission = super::update::admit(&state)?;
+    let admission = super::update::admit(&state)?;
     let trusted = request.extensions().get::<Trusted>().is_some_and(|v| v.0);
     // Cloudflare processing bills the server's account: the admin's alone.
     let admin = request.extensions().get::<super::security::Principal>()
         == Some(&super::security::Principal::Admin);
-    let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
-        .await
-        .map_err(|_| ApiError::new(413, "request_too_large", "retry body exceeds limit"))?;
+    let mut shutdown = state.shutdown.subscribe();
+    let bytes = http::read_body_bounded(
+        request.into_body(),
+        1024 * 1024,
+        &mut shutdown,
+        "request_too_large",
+        "retry body exceeds limit",
+    )
+    .await?;
     let body = RetryBody::parse(&bytes)?;
     let job = http::registered(&state, &id).await?;
-    let admission_state = state.clone();
-    let admission_job = job.clone();
-    let (created,drain)=crate::task::blocking(move|| {
-        let job=admission_job;let state=admission_state;
-        let _access=job.access.lock().unwrap();
-        if state.closing.load(Ordering::SeqCst){return Err(ApiError::new(503,"shutting_down","server is shutting down"));}
-        if !state.jobs.lock().unwrap().get(&id).is_some_and(|known|Arc::ptr_eq(known,&job)){return Err(ApiError::new(404,"job_not_found","job not found"));}
-        let mut data=job.data.lock().unwrap();
-        if data.persistence_error.is_some(){return Err(ApiError::new(409,"persistence_failed","job persistence failed; restart to recover before retrying"));}
-        let index=data.items.iter().position(|i|i.item_id==item_id).ok_or_else(||ApiError::new(404,"item_not_found","item not found"))?;
-        let prior=data.items[index].clone();
-        // Restoring a prior successful result must restore its repeat selections too.
-        let mut prior_options=data.item_options.get(&item_id).unwrap_or(&data.options).clone();
-        if let Some(fields)=prior_options.as_object_mut(){fields.remove("remote_processing");}
-        if prior.skip_reason.as_deref()==Some("pending_batch"){return Err(ApiError::new(409,"batch_pending","provider batch enhancement is pending; collect that batch before retrying or enhancing this item"));}
-        if !["done","error"].contains(&prior.status.as_str())||job.retry_pending.lock().unwrap().contains(&item_id){return Err(ApiError::new(409,"item_busy","item has not reached a terminal state yet; retry when done"));}
-        if !prior.retryable{return Err(ApiError::new(409,"not_retryable","file items recorded from a CLI run cannot be retried or enhanced here; run the markitai CLI on the file again"));}
-        if prior.kind=="file" {store::safe_file(&job.folder.join("uploads"),&prior.name).map_err(|_|ApiError::new(404,"upload_missing","original upload is no longer on disk"))?;}
-        else if prior.kind=="url" {
-            if !trusted{return Err(ApiError::new(403,"remote_url_forbidden","URL conversion requires loopback or token authentication; safe remote URL fetching is not yet available"));}
-            if prior.address.is_none()&&prior.address_withheld{return Err(ApiError::new(409,"no_source","the URL carried credentials, which are not kept after the server restarts; submit the URL again"));}
-            let parsed=url::Url::parse(prior.source_address()).map_err(|_|ApiError::new(422,"invalid_url","invalid URL"))?;
-            if !["http","https"].contains(&parsed.scheme())||parsed.host_str().is_none(){return Err(ApiError::new(422,"unsupported_url_scheme","URLs must use http or https"));}
-        } else {return Err(ApiError::new(409,"no_source","item has no supported original source"));}
-        let explicit_options=body.options.is_some();
-        let mut opts=match body.options {Some(opts)=>opts,None=>{
-            let saved=data.item_options.get(&item_id).unwrap_or(&data.options);
-            let mut known=serde_json::to_value(JobOptions::default()).unwrap();
-            if let Some(fields)=saved.as_object(){for (key,value) in fields{if let Some(target)=known.get_mut(key){*target=value.clone();}}}
-            serde_json::from_value(known).map_err(|_|ApiError::new(422,"invalid_options","saved item options are invalid"))?
-        }};
-        // Older histories may contain a previous confirmation; never reuse it.
-        if !explicit_options { opts.remote_processing=None; }
-        // "enhance" asks for the model: an item converted without one (preset minimal,
-        // "llm": false) is exactly the one to enhance, unless this request turns it off.
-        if body.operation==Operation::Enhance{
-            if explicit_options&&opts.llm==Some(false){return Err(ApiError::new(409,"llm_unavailable","LLM enhancement needs the LLM, which these options turn off (\"llm\": false)"));}
-            opts.llm=Some(true);
-        }
-        let configuration=state.conversion_config(job.owner.as_deref());
-        // Checked by the job's owner: an admin's retry of a user's job keeps its rules.
-        let mut cfg=opts.config_for_request(&configuration,trusted&&admin,job.owner.is_some())?;
-        // Options inherited from the item are the caller's earlier choice and keep the
-        // core's failure policy; a request that names model processing now needs a model now.
-        if explicit_options&&body.operation==Operation::Retry{opts.require_model(&configuration,&cfg)?;}
-        if body.operation==Operation::Enhance&& (cfg["llm"]["enabled"]!=true||!super::settings::llm_capabilities(&cfg).routable){return Err(ApiError::new(409,"llm_unavailable","LLM enhancement is unavailable; enable a routable LLM first"));}
-        let base=files::exclusive_item_base(&data,&prior)?;
-        let runtime=job.runtime.get_or_init(||Arc::new(markitai_core::LlmRuntime::new(cfg["llm"]["concurrency"].as_u64().unwrap_or(10).max(1) as usize).expect("validated LLM concurrency"))).clone();
-        cfg["output"]["on_conflict"]=json!("overwrite");
-        cfg["output"]["filename"]=json!(format!("{base}.md"));
-        if body.operation==Operation::Retry{
-            let inherited=data.options.clone();let ids=data.items.iter().map(|i|i.item_id.clone()).collect::<Vec<_>>();
-            for id in ids{data.item_options.entry(id).or_insert_with(||inherited.clone());}
-            // The retry is this item's: the job keeps telling what the submission asked for.
-            let mut options=opts.saved();options["settings"]=json!(crate::job_settings::of(&cfg));
-            data.item_options.insert(item_id.clone(),options);
-        } else {
-            // Enhance keeps the item's repeat selections; what it ran with is told apart.
-            let mut options=data.item_options.get(&item_id).unwrap_or(&data.options).clone();
-            if let Some(fields)=options.as_object_mut(){fields.insert("settings".into(),json!(crate::job_settings::of(&cfg)));}
-            data.item_options.insert(item_id.clone(),options);
-        }
-        data.bases.insert(item_id.clone(),base.clone());
-        let job_id=data.id.clone();
-        let item=&mut data.items[index];item.status="queued".into();item.error=None;item.error_code=None;item.output=None;item.duration_ms=None;item.finished_at=None;item.cost_usd=None;item.pricing=None;item.diagnostics=None;item.rerun_failure=None;item.llm_enhanced=false;item.operation=body.operation.name().into();item.skipped=false;item.skip_reason=None;item.set_warnings(Vec::new());item.models.clear();item.page_sources.clear();
-        item.remote_processing=opts.remote_disclosure().or_else(||prior.remote_processing.clone());
-        let created=json!({"job_id":job_id,"items":[item.created()]});
-        let payload=json!(item);
-        data.status="running".into();data.finished_at=None;data.persistence_error=None;
-        job.active.fetch_add(1,Ordering::SeqCst);job.retry_pending.lock().unwrap().insert(item_id);
-        let _=job.events.send(("item",payload));let _=job.events.send(("job",data.progress()));
-        let mut queue=job.retry_queue.lock().unwrap();
-        queue.push_back(Work{index,prior,prior_options,cfg,base,operation:body.operation,runtime,explicit:opts.strategy});
-        let drain=!job.retry_draining.swap(true,Ordering::SeqCst);
-        Ok((created,drain))
-    }).await.map_err(ApiError::internal)??;
-    if drain {
-        let task_state = state.clone();
-        let task = crate::task::spawn(async move {
+    // Run retry admission and drainer execution atomically inside a tracked
+    // server task so dropping the HTTP request future can never leave
+    // `retry_draining == true` or `job.active >= 1` without a drainer.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task_state = state.clone();
+    let task_job = job.clone();
+    let task = crate::task::spawn(async move {
+        let admission_state = task_state.clone();
+        let admission_job = task_job.clone();
+        let admitted = crate::task::blocking(move || {
+            let job = admission_job;
+            let state = admission_state;
+            let _access = job.access.lock().unwrap();
+            if state.closing.load(Ordering::SeqCst) {
+                return Err(ApiError::new(
+                    503,
+                    "shutting_down",
+                    "server is shutting down",
+                ));
+            }
+            if !state
+                .jobs
+                .lock()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|known| Arc::ptr_eq(known, &job))
+            {
+                return Err(ApiError::new(404, "job_not_found", "job not found"));
+            }
+            let mut data = job.data.lock().unwrap();
+            if data.persistence_error.is_some() {
+                return Err(ApiError::new(
+                    409,
+                    "persistence_failed",
+                    "job persistence failed; restart to recover before retrying",
+                ));
+            }
+            let index = data
+                .items
+                .iter()
+                .position(|i| i.item_id == item_id)
+                .ok_or_else(|| ApiError::new(404, "item_not_found", "item not found"))?;
+            let prior = data.items[index].clone();
+            // Restoring a prior successful result must restore its repeat selections too.
+            let mut prior_options = data
+                .item_options
+                .get(&item_id)
+                .unwrap_or(&data.options)
+                .clone();
+            if let Some(fields) = prior_options.as_object_mut() {
+                fields.remove("remote_processing");
+            }
+            if prior.skip_reason.as_deref() == Some("pending_batch") {
+                return Err(ApiError::new(
+                    409,
+                    "batch_pending",
+                    "provider batch enhancement is pending; collect that batch before retrying or enhancing this item",
+                ));
+            }
+            if !["done", "error"].contains(&prior.status.as_str())
+                || job.retry_pending.lock().unwrap().contains(&item_id)
+            {
+                return Err(ApiError::new(
+                    409,
+                    "item_busy",
+                    "item has not reached a terminal state yet; retry when done",
+                ));
+            }
+            if !prior.retryable {
+                return Err(ApiError::new(
+                    409,
+                    "not_retryable",
+                    "file items recorded from a CLI run cannot be retried or enhanced here; run the markitai CLI on the file again",
+                ));
+            }
+            if prior.kind == "file" {
+                store::safe_file(&job.folder.join("uploads"), &prior.name).map_err(|_| {
+                    ApiError::new(
+                        404,
+                        "upload_missing",
+                        "original upload is no longer on disk",
+                    )
+                })?;
+            } else if prior.kind == "url" {
+                if !trusted {
+                    return Err(ApiError::new(
+                        403,
+                        "remote_url_forbidden",
+                        "URL conversion requires loopback or token authentication; safe remote URL fetching is not yet available",
+                    ));
+                }
+                if prior.address.is_none() && prior.address_withheld {
+                    return Err(ApiError::new(
+                        409,
+                        "no_source",
+                        "the URL carried credentials, which are not kept after the server restarts; submit the URL again",
+                    ));
+                }
+                let parsed = url::Url::parse(prior.source_address())
+                    .map_err(|_| ApiError::new(422, "invalid_url", "invalid URL"))?;
+                if !["http", "https"].contains(&parsed.scheme()) || parsed.host_str().is_none() {
+                    return Err(ApiError::new(
+                        422,
+                        "unsupported_url_scheme",
+                        "URLs must use http or https",
+                    ));
+                }
+            } else {
+                return Err(ApiError::new(
+                    409,
+                    "no_source",
+                    "item has no supported original source",
+                ));
+            }
+            let explicit_options = body.options.is_some();
+            let mut opts = match body.options {
+                Some(opts) => opts,
+                None => {
+                    let saved = data.item_options.get(&item_id).unwrap_or(&data.options);
+                    let mut known = serde_json::to_value(JobOptions::default()).unwrap();
+                    if let Some(fields) = saved.as_object() {
+                        for (key, value) in fields {
+                            if let Some(target) = known.get_mut(key) {
+                                *target = value.clone();
+                            }
+                        }
+                    }
+                    serde_json::from_value(known).map_err(|_| {
+                        ApiError::new(422, "invalid_options", "saved item options are invalid")
+                    })?
+                }
+            };
+            // Older histories may contain a previous confirmation; never reuse it.
+            if !explicit_options {
+                opts.remote_processing = None;
+            }
+            // "enhance" asks for the model: an item converted without one (preset minimal,
+            // "llm": false) is exactly the one to enhance, unless this request turns it off.
+            if body.operation == Operation::Enhance {
+                if explicit_options && opts.llm == Some(false) {
+                    return Err(ApiError::new(
+                        409,
+                        "llm_unavailable",
+                        "LLM enhancement needs the LLM, which these options turn off (\"llm\": false)",
+                    ));
+                }
+                opts.llm = Some(true);
+            }
+            let configuration = state.conversion_config(job.owner.as_deref());
+            // Checked by the job's owner: an admin's retry of a user's job keeps its rules.
+            let mut cfg =
+                opts.config_for_request(&configuration, trusted && admin, job.owner.is_some())?;
+            // Options inherited from the item are the caller's earlier choice and keep the
+            // core's failure policy; a request that names model processing now needs a model now.
+            if explicit_options && body.operation == Operation::Retry {
+                opts.require_model(&configuration, &cfg)?;
+            }
+            if body.operation == Operation::Enhance
+                && (cfg["llm"]["enabled"] != true
+                    || !super::settings::llm_capabilities(&cfg).routable)
+            {
+                return Err(ApiError::new(
+                    409,
+                    "llm_unavailable",
+                    "LLM enhancement is unavailable; enable a routable LLM first",
+                ));
+            }
+            let base = files::exclusive_item_base(&data, &prior)?;
+            let runtime = job
+                .runtime
+                .get_or_init(|| {
+                    Arc::new(
+                        markitai_core::LlmRuntime::new(
+                            cfg["llm"]["concurrency"].as_u64().unwrap_or(10).max(1) as usize,
+                        )
+                        .expect("validated LLM concurrency"),
+                    )
+                })
+                .clone();
+            cfg["output"]["on_conflict"] = json!("overwrite");
+            cfg["output"]["filename"] = json!(format!("{base}.md"));
+            if body.operation == Operation::Retry {
+                let inherited = data.options.clone();
+                let ids = data
+                    .items
+                    .iter()
+                    .map(|i| i.item_id.clone())
+                    .collect::<Vec<_>>();
+                for id in ids {
+                    data.item_options
+                        .entry(id)
+                        .or_insert_with(|| inherited.clone());
+                }
+                // The retry is this item's: the job keeps telling what the submission asked for.
+                let mut options = opts.saved();
+                options["settings"] = json!(crate::job_settings::of(&cfg));
+                data.item_options.insert(item_id.clone(), options);
+            } else {
+                // Enhance keeps the item's repeat selections; what it ran with is told apart.
+                let mut options = data
+                    .item_options
+                    .get(&item_id)
+                    .unwrap_or(&data.options)
+                    .clone();
+                if let Some(fields) = options.as_object_mut() {
+                    fields.insert("settings".into(), json!(crate::job_settings::of(&cfg)));
+                }
+                data.item_options.insert(item_id.clone(), options);
+            }
+            data.bases.insert(item_id.clone(), base.clone());
+            let job_id = data.id.clone();
+            let item = &mut data.items[index];
+            item.status = "queued".into();
+            item.error = None;
+            item.error_code = None;
+            item.output = None;
+            item.duration_ms = None;
+            item.finished_at = None;
+            item.cost_usd = None;
+            item.pricing = None;
+            item.diagnostics = None;
+            item.rerun_failure = None;
+            item.llm_enhanced = false;
+            item.operation = body.operation.name().into();
+            item.skipped = false;
+            item.skip_reason = None;
+            item.set_warnings(Vec::new());
+            item.models.clear();
+            item.page_sources.clear();
+            item.remote_processing = opts
+                .remote_disclosure()
+                .or_else(|| prior.remote_processing.clone());
+            let created = json!({"job_id":job_id,"items":[item.created()]});
+            let payload = json!(item);
+            data.status = "running".into();
+            data.finished_at = None;
+            data.persistence_error = None;
+            job.active.fetch_add(1, Ordering::SeqCst);
+            job.retry_pending.lock().unwrap().insert(item_id);
+            let _ = job.events.send(("item", payload));
+            let _ = job.events.send(("job", data.progress()));
+            let mut queue = job.retry_queue.lock().unwrap();
+            queue.push_back(Work {
+                index,
+                prior,
+                prior_options,
+                cfg,
+                base,
+                operation: body.operation,
+                runtime,
+                explicit: opts.strategy,
+            });
+            let drain = !job.retry_draining.swap(true, Ordering::SeqCst);
+            Ok((created, drain))
+        })
+        .await
+        .map_err(ApiError::internal);
+        let drain = match admitted {
+            Ok(Ok((created, drain))) => {
+                let _ = tx.send(Ok(created));
+                drop(admission);
+                drain
+            }
+            Ok(Err(error)) => {
+                let _ = tx.send(Err(error));
+                drop(admission);
+                return;
+            }
+            Err(error) => {
+                let _ = tx.send(Err(error));
+                drop(admission);
+                return;
+            }
+        };
+        if drain {
             loop {
                 let work = {
-                    let mut queue = job.retry_queue.lock().unwrap();
+                    let mut queue = task_job.retry_queue.lock().unwrap();
                     let work = queue.pop_front();
                     if work.is_none() {
-                        job.retry_draining.store(false, Ordering::SeqCst);
+                        task_job.retry_draining.store(false, Ordering::SeqCst);
                     }
                     work
                 };
                 let Some(work) = work else { break };
-                run(task_state.clone(), job.clone(), work).await;
-                jobs::complete(&task_state, job.clone()).await;
+                run(task_state.clone(), task_job.clone(), work).await;
+                jobs::complete(&task_state, task_job.clone()).await;
             }
-        });
-        state.tasks.lock().unwrap().push(task);
-    }
+        }
+    });
+    state.tasks.lock().unwrap().push(task);
+    let created = rx
+        .await
+        .map_err(|_| ApiError::internal("retry admission task ended unexpectedly"))??;
     Ok((StatusCode::ACCEPTED, Json(created)))
 }
 

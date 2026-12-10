@@ -15,10 +15,14 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::Mutex as AsyncMutex,
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::{Mutex as AsyncMutex, Semaphore, watch},
     task::JoinHandle,
 };
+
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+const MAX_CONCURRENT_CONVERSIONS: usize = 16;
 
 const SUPPORTED_VERSIONS: &[&str] = &[
     "2026-07-28",
@@ -44,6 +48,9 @@ struct State {
     background: Mutex<Vec<JoinHandle<()>>>,
     work: Mutex<Work>,
     closing: AtomicBool,
+    shutdown: watch::Sender<bool>,
+    request_slots: Arc<Semaphore>,
+    conversion_slots: Arc<Semaphore>,
 }
 
 impl State {
@@ -59,6 +66,19 @@ impl State {
         options: tools::Options,
         runtime: Option<Arc<markitai_core::LlmRuntime>>,
     ) -> Result<Value, Failure> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err("MCP server is shutting down".into());
+        }
+        let mut shutdown = self.shutdown.subscribe();
+        let permit = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|closing| *closing) => {
+                return Err("MCP server is shutting down".into());
+            }
+            permit = self.conversion_slots.clone().acquire_owned() => {
+                permit.map_err(|_| Failure::from("MCP server is shutting down"))?
+            }
+        };
         let (send, receive) = tokio::sync::oneshot::channel();
         {
             let mut work = self.work.lock().unwrap();
@@ -68,6 +88,7 @@ impl State {
             work.handles.retain(|handle| !handle.is_finished());
             let state = self.clone();
             work.handles.push(crate::task::blocking(move || {
+                let _permit = permit;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     tools::convert(&state, &source, directory, options, runtime.as_deref())
                 }))
@@ -85,6 +106,7 @@ impl State {
     fn close_dispatch(&self) {
         self.closing.store(true, Ordering::SeqCst);
         self.work.lock().unwrap().closing = true;
+        self.shutdown.send_replace(true);
     }
 
     async fn shutdown(&self) {
@@ -283,6 +305,69 @@ async fn write_message<W: AsyncWrite + Unpin>(
     out.flush().await
 }
 
+enum Frame {
+    Eof,
+    Line,
+    TooLarge,
+}
+
+/// Read one `\n`-delimited raw-byte frame up to `max_bytes`. Overlong lines
+/// are drained up to the next `\n` (or EOF) without allocating beyond
+/// `max_bytes`, keeping the session alive.
+async fn read_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Frame> {
+    buf.clear();
+    let mut too_large = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if too_large {
+                return Ok(Frame::TooLarge);
+            }
+            return Ok(if buf.is_empty() {
+                Frame::Eof
+            } else {
+                Frame::Line
+            });
+        }
+        let (take, found_newline) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !too_large {
+            if buf.len().saturating_add(take) > max_bytes {
+                buf.clear();
+                too_large = true;
+            } else {
+                buf.extend_from_slice(&available[..take]);
+            }
+        }
+        reader.consume(take);
+        if found_newline {
+            return Ok(if too_large {
+                Frame::TooLarge
+            } else {
+                Frame::Line
+            });
+        }
+    }
+}
+
+fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes[start..]
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |pos| start + pos + 1);
+    &bytes[start..end]
+}
+
 async fn serve_stdio<R, W>(state: Arc<State>, input: R, output: W) -> Result<(), String>
 where
     R: AsyncRead + Unpin,
@@ -292,32 +377,70 @@ where
     let writer = Arc::new(AsyncMutex::new(output));
     let mut negotiated_version: Option<String> = None;
     let mut in_flight: Vec<JoinHandle<()>> = Vec::new();
-    let mut line = String::new();
+    let mut raw = Vec::new();
 
     loop {
-        line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) => break,
-            Ok(_) => {}
+        match read_frame(&mut reader, &mut raw, MAX_FRAME_BYTES).await {
+            Ok(Frame::Eof) => break,
+            Ok(Frame::TooLarge) => {
+                let response = jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: frame exceeds maximum size",
+                );
+                let _ = write_message(&writer, &response).await;
+                continue;
+            }
+            Ok(Frame::Line) => {}
             Err(_) => return Err("MCP session failed".to_owned()),
         }
-        let trimmed = line.trim();
+        let trimmed = trim_ascii_whitespace(&raw);
         if trimmed.is_empty() {
             continue;
         }
-        // Unparsable JSON lines are ignored so the stdio session stays usable.
-        let Ok(Value::Object(mut message)) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(text) = std::str::from_utf8(trimmed) else {
+            let response = jsonrpc_error(Value::Null, -32700, "Parse error: invalid UTF-8");
+            let _ = write_message(&writer, &response).await;
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(text) else {
+            let response = jsonrpc_error(Value::Null, -32700, "Parse error: invalid JSON");
+            let _ = write_message(&writer, &response).await;
+            continue;
+        };
+        let Value::Object(mut message) = parsed else {
+            let response =
+                jsonrpc_error(Value::Null, -32600, "Invalid Request: expected JSON object");
+            let _ = write_message(&writer, &response).await;
             continue;
         };
         let id = message.remove("id");
+        if let Some(ref value) = id
+            && !matches!(value, Value::String(_) | Value::Number(_) | Value::Null)
+        {
+            let response = jsonrpc_error(Value::Null, -32600, "Invalid Request: invalid id");
+            let _ = write_message(&writer, &response).await;
+            continue;
+        }
+        if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            let response = jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request: jsonrpc must be \"2.0\"",
+            );
+            let _ = write_message(&writer, &response).await;
+            continue;
+        }
         let Some(method) = message.remove("method").and_then(|v| match v {
-            Value::String(s) => Some(s),
+            Value::String(s) if !s.is_empty() => Some(s),
             _ => None,
         }) else {
-            if let Some(id) = id {
-                let response = jsonrpc_error(id, -32600, "Invalid Request: missing method");
-                let _ = write_message(&writer, &response).await;
-            }
+            let response = jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request: missing method",
+            );
+            let _ = write_message(&writer, &response).await;
             continue;
         };
         let params = message.remove("params");
@@ -366,10 +489,14 @@ where
 
         let protocol_version =
             effective_protocol_version(params.as_ref(), negotiated_version.as_deref());
+        let Ok(permit) = state.request_slots.clone().acquire_owned().await else {
+            break;
+        };
         in_flight.retain(|handle| !handle.is_finished());
         let state = state.clone();
         let writer = writer.clone();
         in_flight.push(tokio::spawn(async move {
+            let _permit = permit;
             let response =
                 handle_request(&state, &method, params, id, protocol_version.as_deref()).await;
             let _ = write_message(&writer, &response).await;
@@ -399,6 +526,9 @@ pub fn run(config_path: Option<PathBuf>, overrides: Option<Value>) -> Result<(),
             handles: Vec::new(),
         }),
         closing: AtomicBool::new(false),
+        shutdown: watch::channel(false).0,
+        request_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+        conversion_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CONVERSIONS)),
     });
     let result = runtime.block_on(async {
         let input = ClosingInput::new(tokio::io::stdin(), {
@@ -442,5 +572,107 @@ mod closing_input_tests {
         // Reading past the end again does not report it twice.
         assert_eq!(input.read(&mut line).await.unwrap(), 0);
         assert_eq!(ends.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn read_frame_discards_oversized_lines_and_keeps_reading() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&[b'a'; 100]);
+        data.push(b'\n');
+        data.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+        let mut reader = tokio::io::BufReader::new(&data[..]);
+        let mut buf = Vec::new();
+        assert!(matches!(
+            super::read_frame(&mut reader, &mut buf, 64).await.unwrap(),
+            super::Frame::TooLarge
+        ));
+        assert!(matches!(
+            super::read_frame(&mut reader, &mut buf, 64).await.unwrap(),
+            super::Frame::Line
+        ));
+        assert_eq!(
+            std::str::from_utf8(&buf).unwrap().trim(),
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_stdio_handles_non_utf8_malformed_json_and_invalid_envelopes_without_exiting() {
+        let state = std::sync::Arc::new(super::State {
+            browser_runtime: markitai_core::BrowserRuntime::new(1).unwrap(),
+            config_path: None,
+            overrides: None,
+            jobs: std::sync::Mutex::new(super::jobs::Table::default()),
+            background: std::sync::Mutex::new(Vec::new()),
+            work: std::sync::Mutex::new(super::Work {
+                closing: false,
+                handles: Vec::new(),
+            }),
+            closing: std::sync::atomic::AtomicBool::new(false),
+            shutdown: tokio::sync::watch::channel(false).0,
+            request_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            conversion_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        });
+        let mut input = Vec::new();
+        // 1. Invalid UTF-8 -> -32700
+        input.extend_from_slice(b"\xff\xfe\n");
+        // 2. Invalid JSON -> -32700
+        input.extend_from_slice(b"{broken\n");
+        // 3. Non-object JSON -> -32600
+        input.extend_from_slice(b"[1,2,3]\n");
+        // 4. Wrong jsonrpc version -> -32600 with id preserved
+        input.extend_from_slice(b"{\"jsonrpc\":\"1.0\",\"id\":4,\"method\":\"ping\"}\n");
+        // 5. Invalid id type -> -32600
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}\n");
+        // 6. Valid notification -> silent
+        input
+            .extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+        // 7. Valid ping -> result {}
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+
+        let (writer, mut reader) = tokio::io::duplex(64 * 1024);
+        super::serve_stdio(state.clone(), &input[..], writer)
+            .await
+            .unwrap();
+        let mut out = String::new();
+        reader.read_to_string(&mut out).await.unwrap();
+        let replies: Vec<serde_json::Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 6, "{replies:?}");
+        assert_eq!(replies[0]["error"]["code"], -32700);
+        assert_eq!(replies[1]["error"]["code"], -32700);
+        assert_eq!(replies[2]["error"]["code"], -32600);
+        assert_eq!(replies[3]["error"]["code"], -32600);
+        assert_eq!(replies[3]["id"], 4);
+        assert_eq!(replies[4]["error"]["code"], -32600);
+        assert_eq!(replies[5]["id"], 7);
+        assert_eq!(replies[5]["result"], serde_json::json!({}));
+        state.shutdown().await;
+    }
+
+    #[test]
+    fn temporary_workdir_is_removed_unless_kept() {
+        let dir = super::tools::WorkDir::Temporary(
+            tempfile::Builder::new()
+                .prefix("markitai-mcp-")
+                .tempdir()
+                .unwrap(),
+        );
+        let path = dir.path().to_path_buf();
+        assert!(path.is_dir());
+        drop(dir);
+        assert!(!path.exists());
+
+        let kept = super::tools::WorkDir::Temporary(
+            tempfile::Builder::new()
+                .prefix("markitai-mcp-")
+                .tempdir()
+                .unwrap(),
+        );
+        let kept_path = kept.keep();
+        assert!(kept_path.is_dir());
+        std::fs::remove_dir_all(&kept_path).unwrap();
     }
 }

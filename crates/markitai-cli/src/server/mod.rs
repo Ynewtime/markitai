@@ -776,11 +776,16 @@ async fn serve(
     .await;
     state.closing.store(true, Ordering::SeqCst);
     state.shutdown.send_replace(true);
-    let tasks = std::mem::take(&mut *state.tasks.lock().unwrap());
-    for task in tasks {
-        if let Err(error) = task.await {
-            eprintln!("Error: Serve task failed: {error}");
-            state.persistence_failed.store(true, Ordering::SeqCst);
+    loop {
+        let tasks = std::mem::take(&mut *state.tasks.lock().unwrap());
+        if tasks.is_empty() {
+            break;
+        }
+        for task in tasks {
+            if let Err(error) = task.await {
+                eprintln!("Error: Serve task failed: {error}");
+                state.persistence_failed.store(true, Ordering::SeqCst);
+            }
         }
     }
     let restart = state.update.restart.borrow().clone();

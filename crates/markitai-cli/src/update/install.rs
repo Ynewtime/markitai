@@ -562,6 +562,7 @@ fn unpack_tar<R: Read>(
         let target = destination.join(&name);
         match entry.header().entry_type() {
             tar::EntryType::Directory => {
+                account(0)?;
                 std::fs::create_dir_all(&target).map_err(written_error)?;
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
@@ -589,7 +590,10 @@ fn unpack_tar<R: Read>(
                         .link_name()
                         .ok()
                         .flatten()
-                        .is_some_and(|link| link.as_os_str() == "markitai") => {}
+                        .is_some_and(|link| link.as_os_str() == "markitai") =>
+            {
+                account(0)?;
+            }
             other => {
                 return Err(Error::Archive(format!(
                     "member {} of type {other:?}",
@@ -719,6 +723,7 @@ pub(crate) fn unpack(work: &Work, downloaded: &Downloaded) -> Result<PathBuf, Er
             }
             let target = destination.join(&name);
             if entry.is_dir() {
+                account(0)?;
                 std::fs::create_dir_all(&target).map_err(written_error)?;
                 continue;
             }
@@ -882,26 +887,50 @@ fn remove_any(path: &Path) -> io::Result<()> {
     }
 }
 
+fn same_entry_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    left.parent() == right.parent()
+        && left
+            .file_name()
+            .zip(right.file_name())
+            .is_some_and(|(a, b)| {
+                a.to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy())
+            })
+}
+
+fn rename_file_aside(path: &Path, error: io::Error) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let aside = path.with_file_name(format!("{}.old-{}", name.unwrap_or_default(), new_id()));
+    markitai_core::platform::rename(path, &aside).map_err(|_| error)
+}
+
 impl Swapped {
     /// Put every moved file back: new ones removed, old ones renamed back.
+    /// Idempotent across retries after a partial rollback failure: if an entry
+    /// in `aside` has already been restored (its backup copy is gone), the
+    /// matching installed path is preserved instead of deleted.
     pub(crate) fn rollback(&self) -> io::Result<()> {
         let mut first = None;
         for path in self.placed.iter().rev() {
+            if let Some((_, backup)) = self
+                .aside
+                .iter()
+                .find(|(installed, _)| same_entry_path(installed, path))
+                && std::fs::symlink_metadata(backup).is_err()
+            {
+                // Backup was already restored to `path` on an earlier pass.
+                continue;
+            }
             // A running Windows EXE (the new server undoing its own update)
             // cannot be deleted, only renamed: aside, as a leftover.
             let removed = fault("remove")
                 .and_then(|()| remove_any(path))
-                .or_else(|error| {
-                    let name = path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned());
-                    let aside = path.with_file_name(format!(
-                        "{}.old-{}",
-                        name.unwrap_or_default(),
-                        new_id()
-                    ));
-                    markitai_core::platform::rename(path, &aside).map_err(|_| error)
-                });
+                .or_else(|error| rename_file_aside(path, error));
             if let Err(error) = removed {
                 first.get_or_insert(error);
             }
@@ -982,8 +1011,12 @@ fn swap_split(
             });
         }
     }
+    let current = install.receipt_dir.clone();
+    let share = current.parent().map(Path::to_owned);
+    let current_existed = current.exists();
     let mut swapped = Swapped::default();
-    if program.exists() {
+    let program_existed = program.exists();
+    if program_existed {
         let linked = fault("keep").and_then(|()| std::fs::hard_link(&program, &kept));
         if linked.is_err() {
             std::fs::copy(&program, &kept)
@@ -992,8 +1025,22 @@ fn swap_split(
         swapped.aside.push((program.clone(), kept.clone()));
         swapped.old_program = Some(kept.clone());
     }
-    let undo = |swapped: &Swapped, error: Error| {
-        let _ = swapped.rollback();
+    let journal = write_split_journal(
+        &install.dir,
+        id,
+        program_existed.then_some(&format!(".markitai.old-{id}")),
+        share.as_ref().map(|_| current.as_path()),
+        current_existed,
+    )
+    .map_err(|error| {
+        let _ = remove_any(&kept);
+        io_error("Can't record the update".into(), error, false)
+    })?;
+    let undo = |swapped: &Swapped, journal: &Path, error: Error| {
+        // Keep the journal when rollback fails so the next start finishes it.
+        if swapped.rollback().is_ok() {
+            let _ = std::fs::remove_file(journal);
+        }
         error
     };
     if let Err(error) = rename(&unpacked.join("markitai"), &program, "program") {
@@ -1001,6 +1048,7 @@ fn swap_split(
             io_error(format!("Can't replace {}", program.display()), error, false)
         });
         let _ = remove_any(&kept);
+        let _ = std::fs::remove_file(&journal);
         return Err(error);
     }
     // The link setup made stays; a missing one comes back.
@@ -1011,8 +1059,16 @@ fn swap_split(
             let _ = std::os::unix::fs::symlink("markitai", &link);
         }
     }
-    let current = install.receipt_dir.clone();
-    let Some(share) = current.parent().map(Path::to_owned) else {
+    // Test hook for a kill between replacing `markitai` and replacing `current`.
+    fault("split_killed").map_err(|error| io_error("Killed".into(), error, false))?;
+    let Some(share) = share else {
+        if let Err(error) = std::fs::remove_file(&journal) {
+            return Err(undo(
+                &swapped,
+                &journal,
+                io_error("Can't finish the update".into(), error, true),
+            ));
+        }
         return Ok(swapped);
     };
     let fresh = share.join("current.new");
@@ -1041,7 +1097,16 @@ fn swap_split(
         let _ = remove_any(&fresh);
         return Err(undo(
             &swapped,
+            &journal,
             io_error(format!("Can't replace {}", current.display()), error, true),
+        ));
+    }
+    // A journal left behind would undo this install later: undo it now if unremovable.
+    if let Err(error) = std::fs::remove_file(&journal) {
+        return Err(undo(
+            &swapped,
+            &journal,
+            io_error("Can't finish the update".into(), error, true),
         ));
     }
     Ok(swapped)
@@ -1227,7 +1292,71 @@ fn write_journal(dir: &Path, id: &str, aside: &[&str], place: &[&str]) -> io::Re
     Ok(path)
 }
 
-/// Undo the folder swaps a killed run left half done: the names it placed
+/// Record a split (`setup.sh`) swap before replacing `bin_dir/markitai`:
+/// the backup binary name and the paired `current` directory so a kill between
+/// replacing the binary and replacing `current`/receipt recovers both together.
+fn write_split_journal(
+    dir: &Path,
+    id: &str,
+    program_backup: Option<&str>,
+    current: Option<&Path>,
+    current_existed: bool,
+) -> io::Result<PathBuf> {
+    let path = dir.join(format!("{JOURNAL}{id}"));
+    let mut text = String::from("format=1\nmode=split\n");
+    if let Some(backup) = program_backup {
+        text.push_str(&format!("program_backup={backup}\n"));
+    }
+    if let Some(current) = current {
+        text.push_str(&format!("current={}\n", current.display()));
+        text.push_str(&format!(
+            "current_existed={}\n",
+            if current_existed { "1" } else { "0" }
+        ));
+    }
+    let mut file = std::fs::File::create(&path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    Ok(path)
+}
+
+/// Undo any interrupted swap journal in the running executable's directory
+/// (and, on Unix, the `setup.sh` share directory / receipt `bin_dir`) BEFORE
+/// receipt-based `method::detect` runs.
+pub(crate) fn recover_startup(facts: &super::method::Facts, home: &Path) {
+    let Ok(_exclusive) = exclusive(home) else {
+        return;
+    };
+    let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dirs.iter().any(|existing: &PathBuf| existing == &dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(exe) = facts.exe.as_deref() {
+        if let Some(parent) = exe.parent() {
+            push_unique(parent.to_owned());
+        }
+        if let Ok(canon) = std::fs::canonicalize(exe)
+            && let Some(parent) = canon.parent()
+        {
+            push_unique(parent.to_owned());
+        }
+    }
+    if !facts.windows
+        && let Some(share) = facts.share_dir()
+    {
+        push_unique(share.clone());
+        if let Some(bin_dir) = super::method::receipt_bin_dir(&share.join("current")) {
+            push_unique(bin_dir);
+        }
+    }
+    for dir in dirs {
+        recover(&dir);
+    }
+}
+
+/// Undo the swaps a killed run left half done: the names it placed
 /// go, the copies it set aside come back. Run under the update lock (or by
 /// setup.ps1). Returns the ids of journals that could not be undone whole;
 /// their copies are not leftovers.
@@ -1252,9 +1381,19 @@ pub(crate) fn recover(dir: &Path) -> Vec<String> {
 }
 
 fn undo_journal(dir: &Path, id: &str, text: &str) -> io::Result<()> {
+    if text
+        .lines()
+        .any(|line| line.trim_end_matches('\r') == "mode=split")
+    {
+        return undo_split_journal(dir, id, text);
+    }
     let list = |key: &str| -> Vec<&str> {
         text.lines()
-            .filter_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            .filter_map(|line| {
+                line.trim_end_matches('\r')
+                    .strip_prefix(key)?
+                    .strip_prefix('=')
+            })
             .filter(|name| {
                 safe_relative(Path::new(name)).is_some_and(|path| path.components().count() == 1)
             })
@@ -1267,7 +1406,15 @@ fn undo_journal(dir: &Path, id: &str, text: &str) -> io::Result<()> {
         .iter()
         .filter(|name| !aside.iter().any(|old| old.eq_ignore_ascii_case(name)))
     {
-        if let Err(error) = remove_any(&dir.join(name)) {
+        let path = dir.join(name);
+        let removed = remove_any(&path).or_else(|error| {
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+                rename_file_aside(&path, error)
+            } else {
+                Err(error)
+            }
+        });
+        if let Err(error) = removed {
             first.get_or_insert(error);
         }
     }
@@ -1278,9 +1425,55 @@ fn undo_journal(dir: &Path, id: &str, text: &str) -> io::Result<()> {
             continue;
         }
         let path = dir.join(name);
-        let _ = remove_any(&path);
+        // On Windows, a currently running `markitai.exe` cannot be deleted, only
+        // renamed aside so the old copy can move back into its place.
+        if let Err(error) = remove_any(&path)
+            && std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir())
+        {
+            let _ = rename_file_aside(&path, error);
+        }
         if let Err(error) = markitai_core::platform::rename(&kept, &path) {
             first.get_or_insert(error);
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+fn undo_split_journal(dir: &Path, id: &str, text: &str) -> io::Result<()> {
+    let field = |key: &str| -> Option<&str> {
+        text.lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+    };
+    let mut first = None;
+    let expected_backup = format!(".markitai.old-{id}");
+    if field("program_backup") == Some(expected_backup.as_str()) {
+        let kept = dir.join(&expected_backup);
+        if std::fs::symlink_metadata(&kept).is_ok()
+            && let Err(error) = markitai_core::platform::rename(&kept, &dir.join("markitai"))
+        {
+            first.get_or_insert(error);
+        }
+    }
+    if let Some(current_raw) = field("current") {
+        let current = PathBuf::from(current_raw);
+        if current.file_name().and_then(|name| name.to_str()) == Some("current")
+            && let Some(share) = current.parent()
+        {
+            let fresh = share.join("current.new");
+            let old = share.join("current.old");
+            let current_existed = field("current_existed") != Some("0");
+            if let Err(error) = remove_any(&fresh) {
+                first.get_or_insert(error);
+            }
+            if std::fs::symlink_metadata(&old).is_ok() {
+                let _ = remove_any(&current);
+                if let Err(error) = markitai_core::platform::rename(&old, &current) {
+                    first.get_or_insert(error);
+                }
+            } else if !current_existed && let Err(error) = remove_any(&current) {
+                first.get_or_insert(error);
+            }
         }
     }
     first.map_or(Ok(()), Err)
@@ -2088,5 +2281,183 @@ pub(crate) mod tests {
             "3f9a…c2"
         );
         assert!(space_needed(30_000_000) >= 120_000_000);
+    }
+
+    #[test]
+    fn split_swap_killed_between_binary_and_receipt_recovers_on_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("markitai-home");
+        let install = shell_install(root.path());
+        let work = prepare(&install).unwrap();
+        let unpacked = work.path.join("unpacked");
+        std::fs::create_dir_all(&unpacked).unwrap();
+        std::fs::write(unpacked.join("markitai"), "new binary").unwrap();
+        std::fs::write(unpacked.join("LICENSE"), "new license").unwrap();
+        // Simulate a kill after replacing `bin_dir/markitai` and before replacing `current`.
+        fail_at(Some("split_killed"));
+        let err = swap(&install, &release("2.2.0", "a.tar.gz", ""), &unpacked).unwrap_err();
+        fail_at(None);
+        assert!(!err.rolled_back());
+        assert_eq!(read(&install.dir.join("markitai")), "new binary");
+        assert_eq!(
+            Receipt::parse(&read(&install.receipt_dir.join("receipt"))).get("version"),
+            Some("2.1.0")
+        );
+        // Receipt version is 2.1.0 while the running binary reports 2.2.0, so
+        // receipt-gated detection alone would return Unknown.
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "XDG_DATA_HOME".into(),
+            root.path().join("share").display().to_string(),
+        );
+        let mut facts = crate::update::method::Facts {
+            version: "2.2.0".into(),
+            dirty: false,
+            exe: Some(install.dir.join("markitai")),
+            python: None,
+            home: Some(root.path().join("home")),
+            env,
+            packaged_by: None,
+            windows: false,
+        };
+        assert!(matches!(
+            crate::update::method::detect(&facts),
+            crate::update::method::Method::Unknown { .. }
+        ));
+        // Unconditional startup recovery restores the old binary + receipt pair.
+        recover_startup(&facts, &home);
+        assert_eq!(read(&install.dir.join("markitai")), "old program");
+        assert_eq!(
+            Receipt::parse(&read(&install.receipt_dir.join("receipt"))).get("version"),
+            Some("2.1.0")
+        );
+        facts.version = "2.1.0".into();
+        assert!(matches!(
+            crate::update::method::detect(&facts),
+            crate::update::method::Method::Setup(_)
+        ));
+    }
+
+    #[test]
+    fn windows_swap_killed_before_receipt_recovers_before_method_detect() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("markitai-home");
+        let install = folder_install(root.path());
+        let work = prepare(&install).unwrap();
+        let unpacked = new_folder_release(&work.path);
+        fail_at(Some("killed"));
+        let _ = swap(&install, &release("2.2.0", "a.zip", ""), &unpacked).unwrap_err();
+        fail_at(None);
+        // Place only the new executable (not the receipt), as if killed mid-place.
+        std::fs::rename(
+            unpacked.join("markitai.exe"),
+            install.dir.join("markitai.exe"),
+        )
+        .unwrap();
+        std::mem::forget(work);
+        let mut facts = crate::update::method::Facts {
+            version: "2.2.0".into(),
+            dirty: false,
+            exe: Some(install.dir.join("markitai.exe")),
+            python: None,
+            home: Some(root.path().join("home")),
+            env: std::collections::HashMap::new(),
+            packaged_by: None,
+            windows: true,
+        };
+        // Without recovery first, `detect` fails because `receipt` is absent.
+        assert!(matches!(
+            crate::update::method::detect(&facts),
+            crate::update::method::Method::Unknown { .. }
+        ));
+        recover_startup(&facts, &home);
+        assert_eq!(read(&install.dir.join("markitai.exe")), "old markitai.exe");
+        assert_eq!(
+            Receipt::parse(&read(&install.dir.join("receipt"))).get("version"),
+            Some("2.1.0")
+        );
+        facts.version = "2.1.0".into();
+        assert!(matches!(
+            crate::update::method::detect(&facts),
+            crate::update::method::Method::Setup(_)
+        ));
+    }
+
+    #[test]
+    fn swapped_rollback_is_idempotent_after_partial_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let install = folder_install(root.path());
+        let work = prepare(&install).unwrap();
+        let unpacked = new_folder_release(&work.path);
+        let swapped = swap(&install, &release("2.2.0", "a.zip", ""), &unpacked).unwrap();
+        // First pass restores everything cleanly.
+        swapped.rollback().unwrap();
+        assert_eq!(read(&install.dir.join("markitai.exe")), "old markitai.exe");
+        assert_eq!(
+            Receipt::parse(&read(&install.dir.join("receipt"))).get("version"),
+            Some("2.1.0")
+        );
+        // Second pass must NOT delete the already-restored old files.
+        swapped.rollback().unwrap();
+        assert_eq!(read(&install.dir.join("markitai.exe")), "old markitai.exe");
+        assert_eq!(
+            Receipt::parse(&read(&install.dir.join("receipt"))).get("version"),
+            Some("2.1.0")
+        );
+        assert!(!install.dir.join("NOTICE").exists());
+    }
+
+    #[test]
+    fn directory_entries_count_toward_archive_entry_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let install = shell_install(root.path());
+        // Tar with ENTRY_LIMIT + 1 directory entries is rejected.
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for index in 0..=ENTRY_LIMIT {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_entry_type(tar::EntryType::Directory);
+            let name = format!("d{index}/");
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            builder.append(&header, std::io::empty()).unwrap();
+        }
+        let tar_bytes = builder.into_inner().unwrap().finish().unwrap();
+        let work = prepare(&install).unwrap();
+        let tar_path = work.path.join("dirs.tar.gz");
+        std::fs::write(&tar_path, &tar_bytes).unwrap();
+        let err = unpack(
+            &work,
+            &Downloaded {
+                archive: tar_path,
+                size: tar_bytes.len() as u64,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Archive(_)), "{err:?}");
+
+        // ZIP with ENTRY_LIMIT + 1 directory entries is rejected.
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        for index in 0..=ENTRY_LIMIT {
+            writer.add_directory(format!("d{index}/"), opts).unwrap();
+        }
+        let zip_bytes = writer.finish().unwrap().into_inner();
+        let work = prepare(&install).unwrap();
+        let zip_path = work.path.join("dirs.zip");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+        let err = unpack(
+            &work,
+            &Downloaded {
+                archive: zip_path,
+                size: zip_bytes.len() as u64,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Archive(_)), "{err:?}");
     }
 }

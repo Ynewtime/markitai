@@ -330,10 +330,14 @@ impl Pending {
         let _ = std::fs::remove_file(home.join(FAILED));
     }
 
-    /// Put the old version back and record why.
+    /// Put the old version back and record why. Keeps the pending marker when
+    /// file restoration fails so the next start can finish the idempotent
+    /// rollback instead of losing the backup mapping.
     pub(crate) fn roll_back(&self, home: &Path, reason: &str) -> io::Result<()> {
         let restored = self.swapped.rollback();
-        Self::clear(home);
+        if restored.is_ok() {
+            Self::clear(home);
+        }
         let failed = Failed {
             format: FORMAT,
             from: self.from.clone(),
@@ -603,5 +607,32 @@ mod tests {
         assert!(!supports_handover(&v("2.0.1")));
         assert!(supports_handover(&v("2.1.1")));
         assert!(supports_handover(&v("2.2.0")));
+    }
+
+    #[test]
+    fn failed_rollback_keeps_pending_marker_until_restoration_succeeds() {
+        let home = tempfile::tempdir().unwrap();
+        let missing_parent = home.path().join("missing-dir");
+        let target = missing_parent.join("markitai");
+        let backup = home.path().join(".markitai.old-x");
+        std::fs::write(&backup, "old").unwrap();
+        let pending = Pending::new(
+            "2.1.0",
+            "2.2.0",
+            target.clone(),
+            Swapped {
+                aside: vec![(target.clone(), backup.clone())],
+                placed: vec![target.clone()],
+                old_program: Some(backup.clone()),
+            },
+            std::process::id(),
+        );
+        pending.save(home.path()).unwrap();
+        assert!(pending.roll_back(home.path(), "crashed").is_err());
+        assert_eq!(Pending::load(home.path()), Some(pending.clone()));
+        std::fs::create_dir_all(&missing_parent).unwrap();
+        pending.roll_back(home.path(), "crashed").unwrap();
+        assert!(Pending::load(home.path()).is_none());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
     }
 }

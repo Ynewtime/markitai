@@ -333,8 +333,14 @@ fn both_protocol_eras_list_the_four_typed_tools_and_continue_after_errors() {
                 .get("error")
                 .is_some()
         );
-        // The maintained SDK ignores unparsable JSON and stays usable.
+        // Malformed JSON elicits a JSON-RPC -32700 parse error and keeps the session usable.
         writeln!(client.input.as_mut().unwrap(), "{{broken").unwrap();
+        let parse_err = client
+            .messages
+            .recv_timeout(Duration::from_secs(5))
+            .expect("parse error response");
+        assert_eq!(parse_err["id"], Value::Null, "{parse_err}");
+        assert_eq!(parse_err["error"]["code"], -32700, "{parse_err}");
         let missing = client.tool("job_status", json!({"job_id":"not-created"}));
         assert_eq!(missing["isError"], true);
         assert!(

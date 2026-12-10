@@ -15,6 +15,11 @@ use std::{
 #[derive(Clone, Copy)]
 pub(super) struct Trusted(pub bool);
 
+/// Snapshot of `State::token_generation` subscribed BEFORE authentication so
+/// long-lived SSE streams observe any revocation/rotation that raced with auth.
+#[derive(Clone)]
+pub(super) struct TokenGeneration(pub tokio::sync::watch::Receiver<u64>);
+
 /// Who an API request acts for, resolved once by [`guard`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Principal {
@@ -301,6 +306,9 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
         })
     };
     let query = parameter("token");
+    // Subscribe BEFORE checking credentials so a concurrent token rotation or
+    // user-token revocation is guaranteed to trigger `has_changed()` in handlers.
+    let token_generation = state.token_generation.subscribe();
     let token = state.token();
     let presented: Vec<&str> = [header.as_deref(), query.as_deref()]
         .into_iter()
@@ -429,6 +437,9 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
     }
     request.extensions_mut().insert(Trusted(trusted));
     request.extensions_mut().insert(principal);
+    request
+        .extensions_mut()
+        .insert(TokenGeneration(token_generation));
     next.run(request).await
 }
 

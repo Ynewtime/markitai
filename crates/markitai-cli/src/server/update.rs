@@ -212,13 +212,12 @@ impl Update {
     /// it is a release.
     pub(super) fn new(cfg: &Value, web: bool, secret: String) -> Self {
         let current = updates::current_release();
-        let detected = method::detect(&method::Facts::current());
-        // A folder swap a killed update left half done is undone first.
-        if let Method::Setup(install) = &detected
-            && let Ok(_exclusive) = install::exclusive(&markitai_core::config::home())
-        {
-            install::recover(&install.dir);
-        }
+        let home = markitai_core::config::home();
+        let facts = method::Facts::current();
+        // Undo any interrupted swap journal BEFORE receipt-gated detection runs,
+        // so a binary/receipt mismatch cannot bypass recovery.
+        install::recover_startup(&facts, &home);
+        let detected = method::detect(&facts);
         let exe = match &detected {
             Method::Setup(install) => install.exe.clone(),
             _ => std::env::current_exe().unwrap_or_default(),
@@ -230,7 +229,7 @@ impl Update {
             current,
             method: detected,
             base,
-            home: markitai_core::config::home(),
+            home,
             exe,
             secret,
             ..Self::default()
@@ -342,33 +341,39 @@ impl Update {
 /// reports: conversions running or queued, item by item, and requests
 /// admitted that may still start some (an upload still being received).
 fn waiting(state: &State) -> u64 {
-    let active: u64 = state
+    // Load `admitting` FIRST: an already-admitted handler registers its job and
+    // increments `job.active` before dropping its `Admission` guard (`admitting -> 0`).
+    // Observing `admitting == 0` before scanning `state.jobs` ensures a drain
+    // while `phase.holding()` is active can never miss a newly started conversion.
+    let admitting = state.update.admitting.load(Ordering::SeqCst) as u64;
+    if admitting > 0 {
+        return admitting;
+    }
+    state
         .jobs
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .values()
         .map(|job| job.active.load(Ordering::SeqCst) as u64)
-        .sum();
-    active + state.update.admitting.load(Ordering::SeqCst) as u64
+        .sum()
 }
 
 /// A request that may start conversions, counted while it runs so a drain
 /// cannot miss one that was admitted just before holding began.
-pub(super) struct Admission<'a>(&'a AtomicUsize);
+pub(super) struct Admission(Arc<State>);
 
-impl Drop for Admission<'_> {
+impl Drop for Admission {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.0.update.admitting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// Admit a request that starts conversions, or refuse it (503 `updating`,
 /// `Retry-After`) while an update holds them. Counted first, checked second;
 /// the drain sets holding first and counts second, so neither misses the other.
-pub(super) fn admit(state: &State) -> ApiResult<Admission<'_>> {
-    let admitting = &state.update.admitting;
-    admitting.fetch_add(1, Ordering::SeqCst);
-    let admission = Admission(admitting);
+pub(super) fn admit(state: &Arc<State>) -> ApiResult<Admission> {
+    state.update.admitting.fetch_add(1, Ordering::SeqCst);
+    let admission = Admission(state.clone());
     if state.update.phase().holding() {
         return Err(ApiError::new(
             503,
@@ -2030,5 +2035,20 @@ pub(super) mod tests {
         let latest = Update::for_test(home.path(), Some("2.1.0"));
         assert_eq!(latest.view(0)["newer"], false);
         assert_eq!(latest.view(0)["can_apply"], false);
+    }
+
+    #[test]
+    fn waiting_observes_admitting_before_job_counters() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state(
+            root.path(),
+            Some(ADMIN),
+            Update::for_test(root.path(), Some("2.2.0")),
+        );
+        assert_eq!(waiting(&state), 0);
+        let admission = admit(&state).unwrap();
+        assert!(waiting(&state) > 0);
+        drop(admission);
+        assert_eq!(waiting(&state), 0);
     }
 }

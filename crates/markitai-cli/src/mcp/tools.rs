@@ -85,9 +85,33 @@ fn absolute(path: &str, field: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn workdir(path: Option<&str>) -> Result<PathBuf, String> {
+/// Output directory for an MCP tool call. Server-created temporary directories
+/// stay guarded by `TempDir` and are only persisted via [`WorkDir::keep`] once
+/// a batch job is admitted or a single conversion produces outputs.
+pub(super) enum WorkDir {
+    Explicit(PathBuf),
+    Temporary(tempfile::TempDir),
+}
+
+impl WorkDir {
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Explicit(path) => path,
+            Self::Temporary(dir) => dir.path(),
+        }
+    }
+
+    pub(super) fn keep(self) -> PathBuf {
+        match self {
+            Self::Explicit(path) => path,
+            Self::Temporary(dir) => dir.keep(),
+        }
+    }
+}
+
+fn workdir(path: Option<&str>) -> Result<WorkDir, String> {
     match path.filter(|path| !path.is_empty()) {
-        Some(path) => absolute(path, "output_dir"),
+        Some(path) => absolute(path, "output_dir").map(WorkDir::Explicit),
         None => {
             let mut builder = tempfile::Builder::new();
             builder.prefix("markitai-mcp-");
@@ -98,7 +122,7 @@ fn workdir(path: Option<&str>) -> Result<PathBuf, String> {
             }
             builder
                 .tempdir()
-                .map(tempfile::TempDir::keep)
+                .map(WorkDir::Temporary)
                 .map_err(|error| error.to_string())
         }
     }
@@ -124,7 +148,13 @@ pub(super) async fn dispatch(
             validate_options(&args.options)?;
             let source = absolute(&args.path, "path")?.to_string_lossy().into_owned();
             let directory = workdir(args.output_dir.as_deref())?;
-            state.convert(source, directory, args.options, None).await
+            let result = state
+                .convert(source, directory.path().to_path_buf(), args.options, None)
+                .await;
+            if result.is_ok() {
+                let _ = directory.keep();
+            }
+            result
         }
         "convert_url" => {
             let args: Url = arguments(value)?;
@@ -133,7 +163,13 @@ pub(super) async fn dispatch(
                 return Err("url must start with http:// or https:// — for local files use convert_document.".into());
             }
             let directory = workdir(args.output_dir.as_deref())?;
-            state.convert(args.url, directory, args.options, None).await
+            let result = state
+                .convert(args.url, directory.path().to_path_buf(), args.options, None)
+                .await;
+            if result.is_ok() {
+                let _ = directory.keep();
+            }
+            result
         }
         "batch_convert" => {
             let args: Batch = arguments(value)?;

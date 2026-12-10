@@ -1,4 +1,7 @@
-use super::{State, tools::Options};
+use super::{
+    State,
+    tools::{Options, WorkDir},
+};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -94,7 +97,7 @@ impl Table {
 pub(super) fn start(
     state: &Arc<State>,
     sources: Vec<String>,
-    directory: PathBuf,
+    directory: WorkDir,
     options: Options,
     concurrency: usize,
 ) -> Result<Value, String> {
@@ -122,11 +125,13 @@ pub(super) fn start(
         let candidate = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
         if !table.jobs.contains_key(&candidate)
             && !table.forgotten.contains(&candidate)
-            && !directory.join(format!("batch-{candidate}")).exists()
+            && !directory.path().join(format!("batch-{candidate}")).exists()
         {
             break candidate;
         }
     };
+    // Admission succeeded: persist any temporary workdir now that the job owns it.
+    let directory = directory.keep();
     let total = sources.len();
     table.jobs.insert(
         id.clone(),

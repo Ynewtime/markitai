@@ -15,7 +15,11 @@ use axum::{
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
-use std::{path::Path as FsPath, path::PathBuf, sync::Arc};
+use std::{io::Read, path::Path as FsPath, path::PathBuf, sync::Arc};
+
+/// Same ceiling as `/result` (`files.rs`): larger documents must be downloaded
+/// via the streaming file endpoint instead of buffered into memory.
+const MAX_RESULT: u64 = 64 * 1024 * 1024;
 
 fn path(folder: &FsPath, item_id: &str) -> Option<PathBuf> {
     // Item IDs are generated, but the name is checked before it names a file.
@@ -112,21 +116,43 @@ pub(super) async fn document(
 ) -> ApiResult<Response> {
     let job = jobs::get(&state, &id)?;
     crate::task::blocking(move || {
-        let _guard = job.access.lock().unwrap();
-        let done = {
-            let data = job.data.lock().unwrap();
-            let item = data
-                .items
-                .iter()
-                .find(|item| item.item_id == item_id)
-                .ok_or_else(|| ApiError::new(404, "item_not_found", "item not found"))?;
-            item.status == "done"
-        };
         let unavailable = || ApiError::new(404, "result_unavailable", "item result not available");
-        let target = path(&job.folder, &item_id)
-            .filter(|_| done)
-            .ok_or_else(unavailable)?;
-        let bytes = std::fs::read(target).map_err(|_| unavailable())?;
+        let target = {
+            let _guard = job.access.lock().unwrap();
+            let done = {
+                let data = job.data.lock().unwrap();
+                let item = data
+                    .items
+                    .iter()
+                    .find(|item| item.item_id == item_id)
+                    .ok_or_else(|| ApiError::new(404, "item_not_found", "item not found"))?;
+                item.status == "done"
+            };
+            path(&job.folder, &item_id)
+                .filter(|_| done)
+                .ok_or_else(unavailable)?
+        };
+        // Open and read after releasing `job.access` so disk I/O never holds
+        // the per-job lock, and enforce `MAX_RESULT` identically to `/result`.
+        let file = std::fs::File::open(&target).map_err(|_| unavailable())?;
+        let size = file.metadata().map_err(|_| unavailable())?.len();
+        let too_large = || {
+            ApiError::new(
+                413,
+                "result_too_large",
+                "result is too large for JSON; use the file download endpoint",
+            )
+        };
+        if size > MAX_RESULT {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::with_capacity(size.min(MAX_RESULT) as usize);
+        file.take(MAX_RESULT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| unavailable())?;
+        if bytes.len() as u64 > MAX_RESULT {
+            return Err(too_large());
+        }
         let mut response = bytes.into_response();
         response.headers_mut().insert(
             header::CONTENT_TYPE,

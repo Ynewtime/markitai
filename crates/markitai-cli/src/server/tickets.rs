@@ -27,6 +27,12 @@ use std::{
 pub(super) const LIFETIME: Duration = Duration::from_secs(60);
 /// Outstanding tickets at most; expired ones are dropped before counting.
 const CAPACITY: usize = 64;
+/// Outstanding tickets at most for any single user token, so one user cannot
+/// starve the admin or other users.
+const USER_CAPACITY: usize = 16;
+/// Outstanding tickets at most across all non-admin users combined, keeping
+/// headroom reserved for the admin.
+const USER_POOL_CAPACITY: usize = CAPACITY - USER_CAPACITY;
 const MAX_PATH: usize = 4096;
 /// A request body at most: one path of `MAX_PATH` bytes, with room for JSON.
 const MAX_BODY: usize = 2 * MAX_PATH;
@@ -92,6 +98,23 @@ impl Tickets {
     pub(super) fn issue(&self, path: &str, issuer: Principal, now: Instant) -> ApiResult<String> {
         let mut tickets = self.0.lock().unwrap();
         tickets.retain(|_, (_, expires, _)| *expires > now);
+        if let Some(id) = issuer.user() {
+            let own = tickets
+                .values()
+                .filter(|(_, _, holder)| holder.user() == Some(id))
+                .count();
+            let all_users = tickets
+                .values()
+                .filter(|(_, _, holder)| holder.user().is_some())
+                .count();
+            if own >= USER_CAPACITY || all_users >= USER_POOL_CAPACITY {
+                return Err(ApiError::new(
+                    429,
+                    "too_many_tickets",
+                    "too many download tickets are outstanding; use or let them expire first",
+                ));
+            }
+        }
         if tickets.len() >= CAPACITY {
             return Err(ApiError::new(
                 429,
@@ -339,5 +362,41 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn per_user_cap_prevents_one_user_or_all_users_from_starving_admin() {
+        let tickets = Tickets::default();
+        let now = Instant::now();
+        let path = "/api/jobs/0123456789ab/archive";
+        let user = |id: &str| Principal::User {
+            id: id.into(),
+            label: "Client".into(),
+        };
+        for _ in 0..USER_CAPACITY {
+            tickets.issue(path, user("u_1"), now).unwrap();
+        }
+        // User 1 hits per-user cap.
+        let err = tickets.issue(path, user("u_1"), now).unwrap_err();
+        assert_eq!(err.status.as_u16(), 429);
+        // Another user and admin still succeed.
+        for _ in 0..USER_CAPACITY {
+            tickets.issue(path, user("u_2"), now).unwrap();
+        }
+        for _ in 0..USER_CAPACITY {
+            tickets.issue(path, user("u_3"), now).unwrap();
+        }
+        // Combined user pool (48) is now full; user 4 is capped, but admin keeps headroom.
+        assert_eq!(
+            tickets
+                .issue(path, user("u_4"), now)
+                .unwrap_err()
+                .status
+                .as_u16(),
+            429
+        );
+        for _ in 0..(CAPACITY - USER_POOL_CAPACITY) {
+            tickets.issue(path, Principal::Admin, now).unwrap();
+        }
     }
 }

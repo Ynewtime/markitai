@@ -1,7 +1,7 @@
 use super::{
     State,
     jobs::{self, Job, JobData},
-    security::{Principal, Trusted},
+    security::{Principal, TokenGeneration, Trusted},
     store,
     types::{
         ApiError, ApiResult, Item, JobOptions, MAX_ITEMS, MAX_LABEL, MAX_UPLOAD, instant, now,
@@ -23,12 +23,132 @@ use futures_util::stream;
 use markitai_core::output::create_private_dir;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     convert::Infallible,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::watch};
+
+/// Per-chunk idle timeout for upload/retry body reads so a stalled TCP client
+/// cannot hold an `Admission` guard or block graceful shutdown forever.
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum total multipart fields accepted on `POST /api/jobs`.
+const MAX_MULTIPART_FIELDS: usize = MAX_ITEMS + 32;
+
+pub(super) async fn read_body_bounded(
+    body: axum::body::Body,
+    limit: usize,
+    shutdown: &mut watch::Receiver<bool>,
+    too_large_code: &'static str,
+    too_large_detail: &'static str,
+) -> ApiResult<axum::body::Bytes> {
+    read_body_with_timeout(
+        body,
+        limit,
+        shutdown,
+        UPLOAD_IDLE_TIMEOUT,
+        too_large_code,
+        too_large_detail,
+    )
+    .await
+}
+
+async fn read_body_with_timeout(
+    body: axum::body::Body,
+    limit: usize,
+    shutdown: &mut watch::Receiver<bool>,
+    idle: Duration,
+    too_large_code: &'static str,
+    too_large_detail: &'static str,
+) -> ApiResult<axum::body::Bytes> {
+    if *shutdown.borrow() {
+        return Err(ApiError::new(
+            503,
+            "shutting_down",
+            "server is shutting down",
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|closing| *closing) => {
+            Err(ApiError::new(503, "shutting_down", "server is shutting down"))
+        }
+        result = tokio::time::timeout(idle, axum::body::to_bytes(body, limit)) => {
+            match result {
+                Ok(Ok(bytes)) => Ok(bytes),
+                Ok(Err(_)) => Err(ApiError::new(413, too_large_code, too_large_detail)),
+                Err(_) => Err(ApiError::new(
+                    408,
+                    "invalid_multipart",
+                    "request timed out while waiting for body data",
+                )),
+            }
+        }
+    }
+}
+
+async fn next_field_bounded<'a>(
+    multipart: &'a mut Multipart,
+    shutdown: &mut watch::Receiver<bool>,
+    idle: Duration,
+) -> ApiResult<Option<axum::extract::multipart::Field<'a>>> {
+    if *shutdown.borrow() {
+        return Err(ApiError::new(
+            503,
+            "shutting_down",
+            "server is shutting down",
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|closing| *closing) => {
+            Err(ApiError::new(503, "shutting_down", "server is shutting down"))
+        }
+        result = tokio::time::timeout(idle, multipart.next_field()) => {
+            match result {
+                Ok(Ok(field)) => Ok(field),
+                Ok(Err(e)) => Err(ApiError::multipart(e.status())),
+                Err(_) => Err(ApiError::new(
+                    408,
+                    "invalid_multipart",
+                    "upload timed out while waiting for multipart data",
+                )),
+            }
+        }
+    }
+}
+
+async fn next_chunk_bounded(
+    field: &mut axum::extract::multipart::Field<'_>,
+    shutdown: &mut watch::Receiver<bool>,
+    idle: Duration,
+) -> ApiResult<Option<axum::body::Bytes>> {
+    if *shutdown.borrow() {
+        return Err(ApiError::new(
+            503,
+            "shutting_down",
+            "server is shutting down",
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|closing| *closing) => {
+            Err(ApiError::new(503, "shutting_down", "server is shutting down"))
+        }
+        result = tokio::time::timeout(idle, field.chunk()) => {
+            match result {
+                Ok(Ok(chunk)) => Ok(chunk),
+                Ok(Err(e)) => Err(ApiError::multipart(e.status())),
+                Err(_) => Err(ApiError::new(
+                    408,
+                    "invalid_multipart",
+                    "upload timed out while waiting for multipart data",
+                )),
+            }
+        }
+    }
+}
 
 pub(super) async fn missing(
     method: axum::http::Method,
@@ -145,14 +265,12 @@ fn invalid_label() -> ApiError {
 async fn read_url_list(
     field: &mut axum::extract::multipart::Field<'_>,
     filename: &str,
+    shutdown: &mut watch::Receiver<bool>,
+    idle: Duration,
 ) -> ApiResult<Vec<(String, Option<String>)>> {
     const MAX_URL_LIST: usize = 1024 * 1024;
     let mut bytes = Vec::new();
-    while let Some(chunk) = field
-        .chunk()
-        .await
-        .map_err(|e| ApiError::multipart(e.status()))?
-    {
+    while let Some(chunk) = next_chunk_bounded(field, shutdown, idle).await? {
         if bytes.len() + chunk.len() > MAX_URL_LIST {
             return Err(ApiError::new(
                 413,
@@ -225,7 +343,7 @@ pub(super) async fn create(
             "server is shutting down",
         ));
     }
-    let _admission = super::update::admit(&state)?;
+    let admission = super::update::admit(&state)?;
     let trusted = request.extensions().get::<Trusted>().is_some_and(|v| v.0);
     // Cloudflare processing bills the server's account: the admin's alone.
     let admin = request.extensions().get::<Principal>() == Some(&Principal::Admin);
@@ -243,12 +361,13 @@ pub(super) async fn create(
     create_private_dir(&stage.path().join("uploads")).map_err(ApiError::internal)?;
     create_private_dir(&stage.path().join("out")).map_err(ApiError::internal)?;
     let mut items = Vec::new();
-    let mut names = HashSet::new();
+    let mut names = jobs::UniqueNames::default();
     // URL entries from either the `urls` field or an uploaded `.urls` list.
     let mut urls: Vec<(String, Option<String>)> = Vec::new();
     let mut url_field = None;
     let mut options = None;
     let mut label = None;
+    let mut shutdown = state.shutdown.subscribe();
     if request
         .headers()
         .get("content-type")
@@ -260,9 +379,14 @@ pub(super) async fn create(
             })
         })
     {
-        let body = axum::body::to_bytes(request.into_body(), 1024 * 1024)
-            .await
-            .map_err(|_| ApiError::new(413, "form_field_too_large", "form field exceeds limit"))?;
+        let body = read_body_bounded(
+            request.into_body(),
+            1024 * 1024,
+            &mut shutdown,
+            "form_field_too_large",
+            "form field exceeds limit",
+        )
+        .await?;
         for (name, value) in url::form_urlencoded::parse(&body) {
             if name == "urls" {
                 url_field = Some(value.as_bytes().to_vec());
@@ -291,36 +415,69 @@ pub(super) async fn create(
         let mut multipart = Multipart::from_request(request, &state)
             .await
             .map_err(|e| ApiError::multipart(e.status()))?;
-        while let Some(mut field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::multipart(e.status()))?
+        let mut fields = 0usize;
+        while let Some(mut field) =
+            next_field_bounded(&mut multipart, &mut shutdown, UPLOAD_IDLE_TIMEOUT).await?
         {
+            fields += 1;
+            if fields > MAX_MULTIPART_FIELDS {
+                return Err(ApiError::new(422, "too_many_items", "too many job items"));
+            }
             let name = field.name().unwrap_or("").to_owned();
             if name == "files"
                 && let Some(filename) = field.file_name()
             {
-                if items.len() >= MAX_ITEMS {
-                    return Err(ApiError::new(422, "too_many_items", "too many job items"));
-                }
-                let filename = jobs::unique_name(&jobs::sanitize_name(filename), &mut names);
-                if filename.to_ascii_lowercase().ends_with(".urls") {
-                    for entry in read_url_list(&mut field, &filename).await? {
+                let sanitized = jobs::sanitize_name(filename);
+                if sanitized.to_ascii_lowercase().ends_with(".urls") {
+                    if !trusted {
+                        return Err(ApiError::new(
+                            403,
+                            "remote_url_forbidden",
+                            "URL conversion requires loopback or token authentication; safe remote URL fetching is not yet available",
+                        ));
+                    }
+                    if items.len() + urls.len() >= MAX_ITEMS {
+                        return Err(ApiError::new(422, "too_many_items", "too many job items"));
+                    }
+                    for entry in
+                        read_url_list(&mut field, &sanitized, &mut shutdown, UPLOAD_IDLE_TIMEOUT)
+                            .await?
+                    {
                         urls.push(entry);
+                        if items.len() + urls.len() > MAX_ITEMS {
+                            return Err(ApiError::new(422, "too_many_items", "too many job items"));
+                        }
                     }
                     continue;
                 }
-                let path = stage.path().join("uploads").join(&filename);
-                let mut options = tokio::fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                options.mode(0o600);
-                let mut file = options.open(path).await.map_err(ApiError::internal)?;
+                if items.len() + urls.len() >= MAX_ITEMS {
+                    return Err(ApiError::new(422, "too_many_items", "too many job items"));
+                }
+                let mut filename = names.unique_name(&sanitized);
+                let mut file = {
+                    let mut attempts = 0usize;
+                    loop {
+                        let path = stage.path().join("uploads").join(&filename);
+                        let mut open = tokio::fs::OpenOptions::new();
+                        open.write(true).create_new(true);
+                        #[cfg(unix)]
+                        open.mode(0o600);
+                        match open.open(&path).await {
+                            Ok(file) => break file,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::AlreadyExists
+                                    && attempts < MAX_MULTIPART_FIELDS =>
+                            {
+                                attempts += 1;
+                                filename = names.unique_name(&sanitized);
+                            }
+                            Err(error) => return Err(ApiError::internal(error)),
+                        }
+                    }
+                };
                 let mut size = 0usize;
-                while let Some(bytes) = field
-                    .chunk()
-                    .await
-                    .map_err(|e| ApiError::multipart(e.status()))?
+                while let Some(bytes) =
+                    next_chunk_bounded(&mut field, &mut shutdown, UPLOAD_IDLE_TIMEOUT).await?
                 {
                     size = size.checked_add(bytes.len()).ok_or_else(|| {
                         ApiError::new(413, "file_too_large", "file exceeds upload limit")
@@ -341,10 +498,8 @@ pub(super) async fn create(
                 items.push(item);
             } else {
                 let mut bytes = Vec::new();
-                while let Some(chunk) = field
-                    .chunk()
-                    .await
-                    .map_err(|e| ApiError::multipart(e.status()))?
+                while let Some(chunk) =
+                    next_chunk_bounded(&mut field, &mut shutdown, UPLOAD_IDLE_TIMEOUT).await?
                 {
                     if bytes.len() + chunk.len() > 1024 * 1024 {
                         return Err(ApiError::new(
@@ -463,98 +618,136 @@ pub(super) async fn create(
         label,
         owner,
     };
-    let publication_state = state.clone();
-    let job = crate::task::blocking(move || {
-        let uploaded: Vec<&str> = data
-            .items
-            .iter()
-            .filter(|item| item.kind == "file")
-            .map(|item| item.name.as_str())
-            .collect();
-        store::sync_uploads(&stage.path().join("uploads"), &uploaded)
-            .map_err(ApiError::internal)?;
-        store::persist(stage.path(), &data).map_err(ApiError::internal)?;
-        // The stable OS lock is shared with CLI history writers. Waiting for it
-        // must not occupy a runtime worker or hold the in-memory registry lock.
-        let mut lock_options = std::fs::OpenOptions::new();
-        lock_options
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            lock_options.mode(0o600);
-        }
-        let lockpath = publication_state.root.join(".publish.lock");
-        markitai_core::output::check_path(&lockpath, false).map_err(ApiError::internal)?;
-        let lock = lock_options.open(lockpath).map_err(ApiError::internal)?;
-        lock.lock().map_err(ApiError::internal)?;
-        let _publication = PublicationLock(lock);
-        let job = {
-            let mut registry = publication_state.jobs.lock().unwrap();
-            if publication_state.closing.load(Ordering::SeqCst) {
-                return Err(ApiError::new(
-                    503,
-                    "shutting_down",
-                    "server is shutting down",
-                ));
+    // Run publication and job startup atomically inside a tracked server task
+    // so dropping the HTTP request future can never strand a published job in
+    // `"running"` without a worker task.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task_state = state.clone();
+    let task = crate::task::spawn(async move {
+        let publication_state = task_state.clone();
+        let published = crate::task::blocking(move || {
+            let uploaded: Vec<&str> = data
+                .items
+                .iter()
+                .filter(|item| item.kind == "file")
+                .map(|item| item.name.as_str())
+                .collect();
+            store::sync_uploads(&stage.path().join("uploads"), &uploaded)
+                .map_err(ApiError::internal)?;
+            store::persist(stage.path(), &data).map_err(ApiError::internal)?;
+            // The stable OS lock is shared with CLI history writers. Waiting for it
+            // must not occupy a runtime worker or hold the in-memory registry lock.
+            let mut lock_options = std::fs::OpenOptions::new();
+            lock_options
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                lock_options.mode(0o600);
             }
-            if folder.exists() {
-                return Err(ApiError::new(
-                    409,
-                    "job_id_collision",
-                    "job identifier collision; retry the request",
-                ));
+            let lockpath = publication_state.root.join(".publish.lock");
+            markitai_core::output::check_path(&lockpath, false).map_err(ApiError::internal)?;
+            let lock = lock_options.open(lockpath).map_err(ApiError::internal)?;
+            lock.lock().map_err(ApiError::internal)?;
+            let _publication = PublicationLock(lock);
+            let job = {
+                let mut registry = publication_state.jobs.lock().unwrap();
+                if publication_state.closing.load(Ordering::SeqCst) {
+                    return Err(ApiError::new(
+                        503,
+                        "shutting_down",
+                        "server is shutting down",
+                    ));
+                }
+                if folder.exists() {
+                    return Err(ApiError::new(
+                        409,
+                        "job_id_collision",
+                        "job identifier collision; retry the request",
+                    ));
+                }
+                markitai_core::platform::rename(stage.path(), &folder)
+                    .map_err(ApiError::internal)?;
+                // Registered with the rename, so a concurrent rescan never reads
+                // this running job as interrupted. The flushes below run without
+                // the registry lock, which every job route takes.
+                let job = Arc::new(Job::new(folder.clone(), data));
+                registry.insert(job.data.lock().unwrap().id.clone(), job.clone());
+                job
+            };
+            // Windows cannot flush the jobs directory; flushing the renamed job's
+            // metadata commits the rename instead.
+            if let Err(error) = store::unmark_upload(&folder)
+                .and_then(|()| {
+                    markitai_core::platform::sync_renamed_path(&folder.join("meta.json"))
+                })
+                .and_then(|()| markitai_core::platform::sync_directory(&publication_state.root))
+            {
+                // Nobody has been given this job's id yet.
+                publication_state
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .retain(|_, known| !Arc::ptr_eq(known, &job));
+                // Only this transaction's newly created UUID directory is removed.
+                // Existing jobs were excluded before rename while holding the lock.
+                if let Err(cleanup) = std::fs::remove_dir_all(&folder) {
+                    eprintln!("Warning: Serve: rejected upload cleanup failed: {cleanup}");
+                }
+                let _ = markitai_core::platform::sync_directory(&publication_state.root);
+                return Err(ApiError::internal(error));
             }
-            markitai_core::platform::rename(stage.path(), &folder).map_err(ApiError::internal)?;
-            // Registered with the rename, so a concurrent rescan never reads
-            // this running job as interrupted. The flushes below run without
-            // the registry lock, which every job route takes.
-            let job = Arc::new(Job::new(folder.clone(), data));
-            registry.insert(job.data.lock().unwrap().id.clone(), job.clone());
-            job
+            Ok(job)
+        })
+        .await
+        .map_err(ApiError::internal);
+        let job = match published {
+            Ok(Ok(job)) => job,
+            Ok(Err(error)) => {
+                let _ = tx.send(Err(error));
+                drop(admission);
+                return;
+            }
+            Err(error) => {
+                let _ = tx.send(Err(error));
+                drop(admission);
+                return;
+            }
         };
-        // Windows cannot flush the jobs directory; flushing the renamed job's
-        // metadata commits the rename instead.
-        if let Err(error) = store::unmark_upload(&folder)
-            .and_then(|()| markitai_core::platform::sync_renamed_path(&folder.join("meta.json")))
-            .and_then(|()| markitai_core::platform::sync_directory(&publication_state.root))
-        {
-            // Nobody has been given this job's id yet.
-            publication_state
-                .jobs
-                .lock()
-                .unwrap()
-                .retain(|_, known| !Arc::ptr_eq(known, &job));
-            // Only this transaction's newly created UUID directory is removed.
-            // Existing jobs were excluded before rename while holding the lock.
-            if let Err(cleanup) = std::fs::remove_dir_all(&folder) {
-                eprintln!("Warning: Serve: rejected upload cleanup failed: {cleanup}");
+        let created = json!({
+            "job_id": id,
+            "items": job.data.lock().unwrap().items.iter().map(Item::created).collect::<Vec<_>>()
+        });
+        let prepared = match jobs::prepare_start(&job, &cfg) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                task_state.jobs.lock().unwrap().remove(&id);
+                let folder = job.folder.clone();
+                match crate::task::blocking(move || std::fs::remove_dir_all(folder)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(cleanup)) => {
+                        eprintln!("Warning: Serve: rejected job cleanup failed: {cleanup}")
+                    }
+                    Err(cleanup) => {
+                        eprintln!("Warning: Serve: rejected job cleanup task failed: {cleanup}")
+                    }
+                }
+                let _ = tx.send(Err(error));
+                drop(admission);
+                return;
             }
-            let _ = markitai_core::platform::sync_directory(&publication_state.root);
-            return Err(ApiError::internal(error));
-        }
-        Ok(job)
-    })
-    .await
-    .map_err(ApiError::internal)??;
-    let created = json!({"job_id":id,"items":job.data.lock().unwrap().items.iter().map(Item::created).collect::<Vec<_>>()});
-    // Start on the async runtime. Graceful shutdown awaits this HTTP handler
-    // before taking task handles, including any final queued cancellation work.
-    if let Err(error) = jobs::start(state.clone(), job.clone(), cfg) {
-        state.jobs.lock().unwrap().remove(&id);
-        let folder = job.folder.clone();
-        match crate::task::blocking(move || std::fs::remove_dir_all(folder)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(cleanup)) => eprintln!("Warning: Serve: rejected job cleanup failed: {cleanup}"),
-            Err(cleanup) => {
-                eprintln!("Warning: Serve: rejected job cleanup task failed: {cleanup}")
-            }
-        }
-        return Err(error);
-    }
+        };
+        let _ = tx.send(Ok(created));
+        drop(admission);
+        jobs::run_prepared(task_state, job, cfg, prepared).await;
+    });
+    state.tasks.lock().unwrap().push(task);
+    let created = rx
+        .await
+        .map_err(|_| ApiError::internal("upload publication task ended unexpectedly"))??;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -577,19 +770,23 @@ pub(super) async fn stop(
         if data.status != "running" {
             return Err(ApiError::new(409, "job_not_running", "job is not running"));
         }
-        data.items
+        let waiting = data
+            .items
             .iter()
             .filter(|item| item.status == "queued" && item.operation == "convert")
-            .count()
+            .count();
+        if waiting == 0 {
+            return Err(ApiError::new(
+                409,
+                "nothing_to_stop",
+                "no queued items to stop",
+            ));
+        }
+        // Set stop while holding `job.data` so no worker can transition any of
+        // the counted queued items to `"running"` after this snapshot.
+        job.stop.send_replace(true);
+        waiting
     };
-    if waiting == 0 {
-        return Err(ApiError::new(
-            409,
-            "nothing_to_stop",
-            "no queued items to stop",
-        ));
-    }
-    job.stop.send_replace(true);
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({"job_id":id,"stopping":waiting})),
@@ -608,16 +805,29 @@ pub(super) async fn snapshot(
 pub(super) async fn events(
     ExtractState(state): ExtractState<Arc<State>>,
     Path(id): Path<String>,
+    mut request: Request,
 ) -> ApiResult<Response> {
+    // Use the generation watch subscribed BEFORE auth in `security::guard` so a
+    // token rotation or revocation between auth and here ends the stream
+    // immediately before any snapshot is emitted.
+    let generation = request
+        .extensions_mut()
+        .remove::<TokenGeneration>()
+        .map(|g| g.0)
+        .unwrap_or_else(|| state.token_generation.subscribe());
+    if generation.has_changed().unwrap_or(true) {
+        return Err(ApiError::new(
+            401,
+            "token_required",
+            "authentication required: send the startup token in Authorization: Bearer or ?token=",
+        ));
+    }
     let job = jobs::get(&state, &id)?;
     let (snapshot, receiver) = {
         let data = job.data.lock().unwrap();
         (data.snapshot(), job.events.subscribe())
     };
     let terminal = snapshot["status"] != "running";
-    // A new access token ends the stream: its reader reconnects with the
-    // token it holds, which the service then refuses if it is the old one.
-    let generation = state.token_generation.subscribe();
     let stream = stream::unfold(
         (
             job,
@@ -629,6 +839,9 @@ pub(super) async fn events(
         ),
         |(job, mut receiver, (mut shutdown, mut generation), initial, terminal, ended)| async move {
             if ended {
+                return None;
+            }
+            if *shutdown.borrow() || generation.has_changed().unwrap_or(true) {
                 return None;
             }
             if let Some(snapshot) = initial {
@@ -648,9 +861,6 @@ pub(super) async fn events(
                     Ok(Event::default().event("job").json_data(progress).unwrap()),
                     (job, receiver, (shutdown, generation), None, true, true),
                 ));
-            }
-            if *shutdown.borrow() || generation.has_changed().unwrap_or(false) {
-                return None;
             }
             tokio::select! {
                 _=shutdown.changed()=>None,
@@ -975,6 +1185,7 @@ mod error_code_tests {
         http::Request as HttpRequest,
         routing::{get, post},
     };
+    use std::collections::HashSet;
     use std::sync::{Mutex, atomic::AtomicBool};
     use tokio::sync::{Semaphore, watch};
     use tower::ServiceExt;
@@ -1520,5 +1731,200 @@ mod error_code_tests {
         assert_eq!(snapshot["items"].as_array().unwrap().len(), 1);
         assert!(!folder.join("out/a.md").exists());
         assert!(folder.join("out/b.md").exists());
+    }
+
+    #[tokio::test]
+    async fn untrusted_urls_part_rejected_immediately_and_url_lists_capped() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, _router) = service(temp.path());
+        // Build a router WITHOUT Trusted(true) to simulate an untrusted caller.
+        let untrusted = Router::new()
+            .route("/api/jobs", post(create))
+            .with_state(state.clone());
+        let boundary = "b-urls-test";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"list.urls\"\r\n\r\nhttps://example.test/a\n\r\n--{boundary}--\r\n"
+        );
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/jobs")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let response = untrusted.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let payload: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(payload["reason"], "remote_url_forbidden");
+
+        // Trusted caller uploading a `.urls` list with > MAX_ITEMS entries is rejected with 422.
+        let trusted = Router::new()
+            .route("/api/jobs", post(create))
+            .layer(axum::middleware::from_fn(
+                |mut req: Request, next: axum::middleware::Next| async move {
+                    req.extensions_mut().insert(Trusted(true));
+                    next.run(req).await
+                },
+            ))
+            .with_state(state);
+        let mut urls_body = String::new();
+        for i in 0..=MAX_ITEMS {
+            urls_body.push_str(&format!("https://example.test/{i}\n"));
+        }
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"big.urls\"\r\n\r\n{urls_body}\r\n--{boundary}--\r\n"
+        );
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/jobs")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let response = trusted.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let payload: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(payload["reason"], "too_many_items");
+    }
+
+    #[tokio::test]
+    async fn stalled_body_times_out_and_cancels_on_shutdown() {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        // Never-ending body hits idle timeout.
+        let stalled = Body::from_stream(stream::pending::<Result<axum::body::Bytes, Infallible>>());
+        let err = read_body_with_timeout(
+            stalled,
+            1024,
+            &mut shutdown_rx,
+            Duration::from_millis(30),
+            "too_large",
+            "too large",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(err.reason, "invalid_multipart");
+
+        // Shutdown interrupts a stalled body immediately.
+        let stalled = Body::from_stream(stream::pending::<Result<axum::body::Bytes, Infallible>>());
+        let waiter = tokio::spawn(async move {
+            read_body_with_timeout(
+                stalled,
+                1024,
+                &mut shutdown_rx,
+                Duration::from_secs(60),
+                "too_large",
+                "too large",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        shutdown_tx.send_replace(true);
+        let err = waiter.await.unwrap().unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.reason, "shutting_down");
+    }
+
+    #[tokio::test]
+    async fn sse_events_rejects_stream_when_token_rotated_between_auth_and_handler() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, _router) = service(temp.path());
+        let id = "0123456789cd";
+        let job = Arc::new(Job::new(
+            temp.path().join(id),
+            JobData {
+                id: id.into(),
+                created_at: now(),
+                finished_at: None,
+                status: "running".into(),
+                persistence_error: None,
+                options: json!({}),
+                items: vec![Item::new(1, "a.txt".into(), "file", None)],
+                size: 0,
+                bases: HashMap::new(),
+                assets: HashMap::new(),
+                item_options: HashMap::new(),
+                transactions: Vec::new(),
+                label: None,
+                owner: None,
+            },
+        ));
+        state.jobs.lock().unwrap().insert(id.into(), job);
+        // Simulate auth middleware subscribing BEFORE token rotation.
+        let pre_auth_gen = state.token_generation.subscribe();
+        // Token is rotated/revoked before `events()` runs.
+        state.token_generation.send_replace(1);
+        let router = Router::new()
+            .route("/api/jobs/{job_id}/events", get(events))
+            .with_state(state);
+        let mut request = HttpRequest::builder()
+            .uri(format!("/api/jobs/{id}/events"))
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(TokenGeneration(pre_auth_gen));
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn document_endpoint_rejects_oversized_document_with_413() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, _router) = service(temp.path());
+        let id = "0123456789ef";
+        let folder = temp.path().join(id);
+        let docs_dir = folder.join("documents");
+        create_private_dir(&docs_dir).unwrap();
+        let mut item = Item::new(1, "big.txt".into(), "file", None);
+        item.status = "done".into();
+        let doc_path = docs_dir.join(format!("{}.json", item.item_id));
+        let file = std::fs::File::create(&doc_path).unwrap();
+        file.set_len(64 * 1024 * 1024 + 1).unwrap();
+        let job = Arc::new(Job::new(
+            folder,
+            JobData {
+                id: id.into(),
+                created_at: now(),
+                finished_at: Some(now()),
+                status: "done".into(),
+                persistence_error: None,
+                options: json!({}),
+                items: vec![item.clone()],
+                size: 0,
+                bases: HashMap::new(),
+                assets: HashMap::new(),
+                item_options: HashMap::new(),
+                transactions: Vec::new(),
+                label: None,
+                owner: None,
+            },
+        ));
+        state.jobs.lock().unwrap().insert(id.into(), job);
+        let router = Router::new()
+            .route(
+                "/api/jobs/{job_id}/items/{item_id}/document",
+                get(super::super::documents::document),
+            )
+            .with_state(state);
+        let response = router
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/jobs/{id}/items/{}/document", item.item_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let payload: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(payload["reason"], "result_too_large");
     }
 }

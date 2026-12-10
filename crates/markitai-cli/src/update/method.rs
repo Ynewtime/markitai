@@ -299,6 +299,16 @@ impl Facts {
             .map(String::as_str)
             .filter(|value| !value.is_empty())
     }
+
+    /// `setup.sh`'s share folder (`$XDG_DATA_HOME/markitai` or
+    /// `$HOME/.local/share/markitai`).
+    pub(crate) fn share_dir(&self) -> Option<PathBuf> {
+        let data = self
+            .var("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| self.home.as_ref().map(|home| home.join(".local/share")))?;
+        Some(data.join("markitai"))
+    }
 }
 
 static PYTHON: std::sync::OnceLock<PythonInstall> = std::sync::OnceLock::new();
@@ -395,6 +405,15 @@ fn read_receipt(dir: &Path) -> Option<Receipt> {
     receipt.valid().then_some(receipt)
 }
 
+/// The `bin_dir` recorded in a `setup.sh` receipt, regardless of version match,
+/// so startup journal recovery can locate an interrupted split swap even when
+/// the binary and receipt versions diverged.
+pub(crate) fn receipt_bin_dir(dir: &Path) -> Option<PathBuf> {
+    let receipt = read_receipt(dir)?;
+    let bin_dir = receipt.get("bin_dir").filter(|dir| !dir.is_empty())?;
+    Some(PathBuf::from(bin_dir))
+}
+
 /// The receipt records the running version: a copy of another version at
 /// the install's path (copied by hand, `cargo install --root`) is not it.
 fn records(receipt: &Receipt, facts: &Facts) -> bool {
@@ -439,11 +458,7 @@ fn setup_install(facts: &Facts, exe: &Path) -> Option<SetupInstall> {
     }
     // setup.sh: ~/.local/share/markitai/current/receipt, whose bin_dir holds
     // this very program.
-    let data = facts
-        .var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| facts.home.as_ref().map(|home| home.join(".local/share")))?;
-    let receipt_dir = data.join("markitai").join("current");
+    let receipt_dir = facts.share_dir()?.join("current");
     let receipt = read_receipt(&receipt_dir).filter(|receipt| records(receipt, facts))?;
     let dir = PathBuf::from(receipt.get("bin_dir").filter(|dir| !dir.is_empty())?);
     let installed = dir.join("markitai");

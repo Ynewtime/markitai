@@ -7,7 +7,7 @@ use super::model::masked_key;
 use markitai_core::config::{api_base_key, header_map_key, secret_key};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range, rc::Rc};
 
 const MASK: char = '\u{2026}';
 
@@ -22,50 +22,40 @@ enum Kind {
     Address,
 }
 
-/// One step of a JSON path.
+/// One step of a JSON path; keys are ref-counted so any retained path never
+/// copies ancestor key strings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Step {
-    Key(String),
+    Key(Rc<str>),
     Index(usize),
+}
+
+fn pointer(path: &[Step]) -> String {
+    let mut out = String::new();
+    for step in path {
+        out.push('/');
+        match step {
+            Step::Key(key) => out.push_str(&key.replace('~', "~0").replace('/', "~1")),
+            Step::Index(index) => out.push_str(&index.to_string()),
+        }
+    }
+    out
 }
 
 /// A string value of a JSON text: where it is and its literal's byte span
 /// (quotes included).
+#[cfg(test)]
 #[derive(Debug)]
 struct Literal {
     path: Vec<Step>,
     span: Range<usize>,
 }
 
+#[cfg(test)]
 impl Literal {
     /// Its JSON pointer (RFC 6901).
     fn pointer(&self) -> String {
-        let mut pointer = String::new();
-        for step in &self.path {
-            pointer.push('/');
-            match step {
-                Step::Key(key) => pointer.push_str(&key.replace('~', "~0").replace('/', "~1")),
-                Step::Index(index) => pointer.push_str(&index.to_string()),
-            }
-        }
-        pointer
-    }
-    /// What the value is: a secret anywhere beneath a key the redaction rule
-    /// names or an `extra_http_headers` object; an address under `api_base`.
-    fn kind(&self) -> Kind {
-        let keys = || {
-            self.path.iter().filter_map(|step| match step {
-                Step::Key(key) => Some(key.as_str()),
-                Step::Index(_) => None,
-            })
-        };
-        if keys().any(|key| secret_key(key) || header_map_key(key)) {
-            Kind::Secret
-        } else if matches!(self.path.last(), Some(Step::Key(key)) if api_base_key(key)) {
-            Kind::Address
-        } else {
-            Kind::Plain
-        }
+        pointer(&self.path)
     }
 }
 
@@ -73,8 +63,10 @@ impl Literal {
 struct Scanner<'a> {
     text: &'a str,
     at: usize,
+    track_path: bool,
     path: Vec<Step>,
-    found: Vec<Literal>,
+    /// Number of enclosing object keys matching `secret_key` or `header_map_key`.
+    secret_depth: usize,
     /// The first key written twice in one object: where its second literal
     /// starts, and the key.
     duplicate: Option<(usize, String)>,
@@ -112,71 +104,122 @@ impl Scanner<'_> {
             }
         }
     }
-    fn value(&mut self) -> Option<()> {
+    fn current_kind(&self) -> Kind {
+        if self.secret_depth > 0 {
+            Kind::Secret
+        } else if matches!(self.path.last(), Some(Step::Key(key)) if api_base_key(key)) {
+            Kind::Address
+        } else {
+            Kind::Plain
+        }
+    }
+    fn value<E, F>(&mut self, visit: &mut F) -> Result<Option<()>, E>
+    where
+        F: FnMut(&[Step], Range<usize>, Kind) -> Result<(), E>,
+    {
         self.space();
-        match self.peek()? {
+        let Some(byte) = self.peek() else {
+            return Ok(None);
+        };
+        match byte {
             b'{' => {
                 self.at += 1;
                 self.space();
-                if self.peek()? == b'}' {
+                let Some(next) = self.peek() else {
+                    return Ok(None);
+                };
+                if next == b'}' {
                     self.at += 1;
-                    return Some(());
+                    return Ok(Some(()));
                 }
-                let mut keys = std::collections::HashSet::new();
+                let mut keys: std::collections::HashSet<Rc<str>> = std::collections::HashSet::new();
                 loop {
                     self.space();
-                    let span = self.string()?;
+                    let Some(span) = self.string() else {
+                        return Ok(None);
+                    };
                     let start = span.start;
-                    let key: String = serde_json::from_str(&self.text[span]).ok()?;
-                    if !keys.insert(key.clone()) && self.duplicate.is_none() {
-                        self.duplicate = Some((start, key.clone()));
+                    let Ok(key_str) = serde_json::from_str::<String>(&self.text[span]) else {
+                        return Ok(None);
+                    };
+                    let key: Rc<str> = Rc::from(key_str);
+                    if !keys.insert(Rc::clone(&key)) && self.duplicate.is_none() {
+                        self.duplicate = Some((start, key.to_string()));
                     }
-                    self.expect(b':')?;
-                    self.path.push(Step::Key(key));
-                    self.value()?;
-                    self.path.pop();
-                    self.space();
-                    match self.peek()? {
-                        b',' => self.at += 1,
-                        b'}' => {
-                            self.at += 1;
-                            return Some(());
+                    if self.expect(b':').is_none() {
+                        return Ok(None);
+                    }
+                    let is_secret = self.track_path && (secret_key(&key) || header_map_key(&key));
+                    if self.track_path {
+                        if is_secret {
+                            self.secret_depth += 1;
                         }
-                        _ => return None,
+                        self.path.push(Step::Key(key));
+                    }
+                    let ok = self.value(visit)?;
+                    if self.track_path {
+                        self.path.pop();
+                        if is_secret {
+                            self.secret_depth -= 1;
+                        }
+                    }
+                    if ok.is_none() {
+                        return Ok(None);
+                    }
+                    self.space();
+                    match self.peek() {
+                        Some(b',') => self.at += 1,
+                        Some(b'}') => {
+                            self.at += 1;
+                            return Ok(Some(()));
+                        }
+                        _ => return Ok(None),
                     }
                 }
             }
             b'[' => {
                 self.at += 1;
                 self.space();
-                if self.peek()? == b']' {
+                let Some(next) = self.peek() else {
+                    return Ok(None);
+                };
+                if next == b']' {
                     self.at += 1;
-                    return Some(());
+                    return Ok(Some(()));
                 }
                 let mut index = 0;
                 loop {
-                    self.path.push(Step::Index(index));
-                    self.value()?;
-                    self.path.pop();
+                    if self.track_path {
+                        self.path.push(Step::Index(index));
+                    }
+                    let ok = self.value(visit)?;
+                    if self.track_path {
+                        self.path.pop();
+                    }
+                    if ok.is_none() {
+                        return Ok(None);
+                    }
                     index += 1;
                     self.space();
-                    match self.peek()? {
-                        b',' => self.at += 1,
-                        b']' => {
+                    match self.peek() {
+                        Some(b',') => self.at += 1,
+                        Some(b']') => {
                             self.at += 1;
-                            return Some(());
+                            return Ok(Some(()));
                         }
-                        _ => return None,
+                        _ => return Ok(None),
                     }
                 }
             }
             b'"' => {
-                let span = self.string()?;
-                self.found.push(Literal {
-                    path: self.path.clone(),
-                    span,
-                });
-                Some(())
+                let Some(span) = self.string() else {
+                    return Ok(None);
+                };
+                if self.track_path {
+                    let kind = self.current_kind();
+                    visit(&self.path, span, kind)?;
+                }
+                Ok(Some(()))
             }
             // A number, true, false or null.
             _ => {
@@ -186,29 +229,46 @@ impl Scanner<'_> {
                 }) {
                     self.at += 1;
                 }
-                (self.at > start).then_some(())
+                Ok((self.at > start).then_some(()))
             }
         }
     }
 }
 
-/// Every string value of `text` (not object keys) in text order; `None` for a
-/// text that is not one JSON value.
-fn literals(text: &str) -> Option<Vec<Literal>> {
-    scan(text).map(|scanner| scanner.found)
-}
-
-fn scan(text: &str) -> Option<Scanner<'_>> {
+fn scan_with<E, F>(text: &str, track_path: bool, mut visit: F) -> Result<Option<Scanner<'_>>, E>
+where
+    F: FnMut(&[Step], Range<usize>, Kind) -> Result<(), E>,
+{
     let mut scanner = Scanner {
         text,
         at: 0,
+        track_path,
         path: Vec::new(),
-        found: Vec::new(),
+        secret_depth: 0,
         duplicate: None,
     };
-    scanner.value()?;
+    if scanner.value(&mut visit)?.is_none() {
+        return Ok(None);
+    }
     scanner.space();
-    (scanner.at == text.len()).then_some(scanner)
+    Ok((scanner.at == text.len()).then_some(scanner))
+}
+
+/// Every string value of `text` (not object keys) in text order; `None` for a
+/// text that is not one JSON value.
+#[cfg(test)]
+fn literals(text: &str) -> Option<Vec<Literal>> {
+    let mut found = Vec::new();
+    let Ok(Some(_)) = scan_with::<std::convert::Infallible, _>(text, true, |path, span, _| {
+        found.push(Literal {
+            path: path.to_vec(),
+            span,
+        });
+        Ok(())
+    }) else {
+        return None;
+    };
+    Some(found)
 }
 
 /// `text` parsed as the Edit config page's JSON, or why not, as
@@ -217,7 +277,11 @@ fn scan(text: &str) -> Option<Scanner<'_>> {
 /// written first would be neither used nor masked.
 pub(super) fn parse(text: &str) -> Result<Value, String> {
     let value = serde_json::from_str::<Value>(text).map_err(|error| position(&error))?;
-    if let Some((at, key)) = scan(text).and_then(|scanner| scanner.duplicate) {
+    let duplicate = scan_with::<std::convert::Infallible, _>(text, false, |_, _, _| Ok(()))
+        .ok()
+        .flatten()
+        .and_then(|scanner| scanner.duplicate);
+    if let Some((at, key)) = duplicate {
         let before = &text[..at];
         let line = before.matches('\n').count() + 1;
         let column = before
@@ -276,19 +340,17 @@ fn decoded(text: &str, span: &Range<usize>) -> Option<String> {
 /// occurrence is listed, a repeated key's too.
 fn secrets(text: &str) -> Vec<(String, Range<usize>, String, String)> {
     let mut found = Vec::new();
-    for literal in literals(text).unwrap_or_default() {
-        let Some(value) = decoded(text, &literal.span) else {
-            continue;
-        };
-        if let Some(shown) = masked(&value, literal.kind()) {
-            found.push((
-                literal.pointer(),
-                literal.span.clone(),
-                text[literal.span].to_owned(),
-                shown,
-            ));
+    let _ = scan_with::<std::convert::Infallible, _>(text, true, |path, span, kind| {
+        if kind == Kind::Plain {
+            return Ok(());
         }
-    }
+        if let Some(value) = decoded(text, &span)
+            && let Some(shown) = masked(&value, kind)
+        {
+            found.push((pointer(path), span.clone(), text[span].to_owned(), shown));
+        }
+        Ok(())
+    });
     found
 }
 
@@ -308,10 +370,18 @@ fn replaced(text: &str, mut replacements: Vec<(Range<usize>, String)>) -> String
 
 /// The file's text with each secret literal masked, and how many.
 pub(super) fn mask(text: &str) -> (String, usize) {
-    let replacements: Vec<_> = secrets(text)
-        .into_iter()
-        .map(|(_, span, _, shown)| (span, Value::String(shown).to_string()))
-        .collect();
+    let mut replacements = Vec::new();
+    let _ = scan_with::<std::convert::Infallible, _>(text, true, |_, span, kind| {
+        if kind == Kind::Plain {
+            return Ok(());
+        }
+        if let Some(value) = decoded(text, &span)
+            && let Some(shown) = masked(&value, kind)
+        {
+            replacements.push((span, Value::String(shown).to_string()));
+        }
+        Ok(())
+    });
     let count = replacements.len();
     (replaced(text, replacements), count)
 }
@@ -354,23 +424,33 @@ pub(super) fn unmask(text: &str, current: Option<&str>) -> Result<String, String
     for (pointer, span, original, shown) in current.map(secrets).unwrap_or_default() {
         stored.entry(pointer).or_insert((span, original, shown));
     }
-    let found = literals(text).ok_or("the configuration text could not be read")?;
     let mut replacements = Vec::new();
-    for literal in found {
-        let value =
-            decoded(text, &literal.span).ok_or("the configuration text could not be read")?;
-        let pointer = literal.pointer();
-        if let Some((_, original, shown)) = stored.get(&pointer)
+    let scanned = scan_with(text, true, |path, span, kind| -> Result<(), String> {
+        // Plain literals are never stored in `stored` and never refused for
+        // containing `MASK`; skipping them avoids decoding or formatting paths.
+        if kind == Kind::Plain {
+            return Ok(());
+        }
+        let value = decoded(text, &span)
+            .ok_or_else(|| "the configuration text could not be read".to_owned())?;
+        // Every masked representation contains `MASK`, so a literal without it
+        // cannot match a stored mask and does not need a JSON pointer built.
+        if !value.contains(MASK) {
+            return Ok(());
+        }
+        let ptr = pointer(path);
+        if let Some((_, original, shown)) = stored.get(&ptr)
             && *shown == value
         {
-            replacements.push((literal.span, original.clone()));
-            continue;
+            replacements.push((span, original.clone()));
+            return Ok(());
         }
-        if literal.kind() != Kind::Plain && value.contains(MASK) {
-            return Err(format!(
-                "{pointer}: a masked value can only be kept where it was; type the full value or an env: reference"
-            ));
-        }
+        Err(format!(
+            "{ptr}: a masked value can only be kept where it was; type the full value or an env: reference"
+        ))
+    })?;
+    if scanned.is_none() {
+        return Err("the configuration text could not be read".into());
     }
     Ok(replaced(text, replacements))
 }
@@ -568,5 +648,25 @@ mod tests {
         let other = json!({"llm":{"enabled":true,"model_list":[]},"batch":{"concurrency":3}});
         assert!(restart_required(Some(&old), &other));
         assert!(restart_required(None, &old));
+    }
+
+    #[test]
+    fn long_key_above_many_strings_scans_in_linear_memory() {
+        let big_key = "k".repeat(65_536);
+        let items: Vec<&str> = vec!["\"x\""; 5_000];
+        let payload = format!(
+            "{{\"{big_key}\": {{\"plain\": [{}], \"password\": [{}]}} }}",
+            items.join(","),
+            items.join(",")
+        );
+        // Previously cloning owned String keys per literal allocated > 650 MB here.
+        assert!(parse(&payload).is_ok());
+        let (masked_text, count) = mask(&payload);
+        assert_eq!(count, 5_000);
+        let password_part = masked_text.split("\"password\":").nth(1).unwrap();
+        assert!(!password_part.contains("\"x\""));
+        assert!(password_part.contains("\"\u{2026}\""));
+        // Unmasking plain / unmasked secret strings builds zero JSON pointers.
+        assert_eq!(unmask(&payload, None).unwrap(), payload);
     }
 }

@@ -1155,6 +1155,24 @@ impl Store {
     }
     fn write_blob(&self, path: &Path, reader: &mut impl Read, limit: usize) -> Result<Blob> {
         self.validate()?;
+        relative_path(path)?;
+        let destination = self.path.join(path);
+        // Check and hash-verify an already-persisted blob BEFORE charging
+        // remaining quota or staging a temp file so crash replay after writing
+        // the blob and before replacing state.json succeeds even near quota.
+        if destination.try_exists()? {
+            parent(&destination)?;
+            let (disk_bytes, disk_hash) = hash_file(&destination, limit)?;
+            let (input_bytes, input_hash) = hash_reader(reader, limit)?;
+            if disk_bytes != input_bytes || disk_hash != input_hash {
+                return Err(Error::Conflict);
+            }
+            return Ok(Blob {
+                path: path.into(),
+                bytes: disk_bytes,
+                sha256: disk_hash,
+            });
+        }
         let remaining = self
             .limits
             .total_bytes
@@ -1513,6 +1531,25 @@ fn write_json_blob(directory: &Path, relative: &Path, value: &Value, limit: usiz
     let bytes = encode(value, limit)?;
     write_blob(directory, relative, &mut bytes.as_slice(), limit)
 }
+fn hash_reader(reader: &mut impl Read, limit: usize) -> Result<(u64, String)> {
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = [0; 65536];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        bytes = bytes
+            .checked_add(count as u64)
+            .ok_or(Error::Invalid("Provider batch blob exceeds its byte limit"))?;
+        if bytes > limit as u64 {
+            return Err(Error::Invalid("Provider batch blob exceeds its byte limit"));
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok((bytes, markitai_core::hex(hash.finalize())))
+}
 fn write_blob(
     directory: &Path,
     relative: &Path,
@@ -1522,6 +1559,18 @@ fn write_blob(
     relative_path(relative)?;
     let destination = directory.join(relative);
     let parent = parent(&destination)?;
+    if destination.try_exists()? {
+        let (disk_bytes, disk_hash) = hash_file(&destination, limit)?;
+        let (input_bytes, input_hash) = hash_reader(reader, limit)?;
+        if disk_bytes != input_bytes || disk_hash != input_hash {
+            return Err(Error::Conflict);
+        }
+        return Ok(Blob {
+            path: relative.into(),
+            bytes: disk_bytes,
+            sha256: disk_hash,
+        });
+    }
     let temporary = private_temp(parent)?;
     let mut output = Bounded {
         writer: temporary,
@@ -2008,6 +2057,112 @@ fn merge_usage(total: &mut ConversionUsage, value: &ConversionUsage) -> Result<(
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod crash_replay_quota_tests {
+    use super::*;
+    use markitai_core::provider_batch::BatchStatus;
+    use serde_json::json;
+
+    #[test]
+    fn crash_replay_reuses_persisted_result_blob_near_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = platform::canonicalize(dir.path()).unwrap();
+        let input = root.join("input");
+        let output = root.join("output");
+        fs::create_dir(&input).unwrap();
+        fs::create_dir(&output).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let job = NewJob {
+            id: id.clone(),
+            input_root: input.clone(),
+            endpoint: Endpoint {
+                provider: "openai".into(),
+                api_base: "http://127.0.0.1:1234/v1".into(),
+                model: "fixture-model".into(),
+            },
+            items: vec![NewItem {
+                custom_id: "item_0".into(),
+                source: input.join("a.txt").to_string_lossy().into_owned(),
+                key: "a.txt".into(),
+                base: "a.md".into(),
+                enhanced: "a.llm.md".into(),
+                base_sha256: sha256_hex(b"base body"),
+                owner: Owner {
+                    generation: id.clone(),
+                    mode: "directory".into(),
+                    input: input.clone(),
+                    output: output.clone(),
+                    kind: "file".into(),
+                    key: "a.txt".into(),
+                },
+                plan: json!({"frozen_content":"original a","model":"fixture-model"}),
+            }],
+        };
+        let mut store = Store::create(&output, job, false, Limits::default()).unwrap();
+        let req_blob = store.save_requests(&mut b"req\n".as_slice()).unwrap();
+        store
+            .save_uploaded(UploadedInput {
+                file_id: "file_input".into(),
+                model: "fixture-model".into(),
+                custom_ids: vec!["item_0".into()],
+                bytes: req_blob.bytes,
+                sha256: req_blob.sha256,
+            })
+            .unwrap();
+        store.mark_creating().unwrap();
+        store
+            .bind_batch(Batch {
+                id: "batch_fixture".into(),
+                input_file_id: "file_input".into(),
+                status: BatchStatus::Completed,
+                output_file_id: Some("file_output".into()),
+                error_file_id: None,
+                total: Some(1),
+                completed: Some(1),
+                failed: Some(0),
+            })
+            .unwrap();
+
+        // Build a large result payload (~16 KiB) and crash after writing the
+        // blob and before replacing state.json.
+        let payload = format!(
+            r#"{{"custom_id":"item_0","body":"{}"}}"#,
+            "x".repeat(16 * 1024)
+        );
+        store.fault = Some(Fault::BeforeStateReplace);
+        assert!(
+            store
+                .record_result("item_0", payload.as_bytes(), ConversionUsage::default())
+                .is_err()
+        );
+        // Set total_bytes so the existing blob + updated state.json fit, but
+        // staging a second copy of the 16 KiB blob would exceed total_bytes.
+        let used_with_blob = store.used_bytes().unwrap();
+        let tight = Limits {
+            total_bytes: used_with_blob + 4 * 1024,
+            ..Limits::default()
+        };
+        drop(store);
+
+        let mut replayed = Store::open_by_id(&output, &id, false, tight).unwrap();
+        // A conflicting payload at the same path still fails with Conflict.
+        assert!(matches!(
+            replayed.record_result(
+                "item_0",
+                br#"{"custom_id":"item_0","body":"different"}"#,
+                ConversionUsage::default()
+            ),
+            Err(Error::Conflict)
+        ));
+        // Replaying the identical persisted blob succeeds without re-charging quota.
+        let recorded = replayed
+            .record_result("item_0", payload.as_bytes(), ConversionUsage::default())
+            .unwrap();
+        assert!(recorded.inserted);
+        assert!(replayed.state().items[0].result.is_some());
+    }
+}
 
 #[cfg(all(test, target_os = "linux"))]
 use crate::file_lock_test as fork_lock_test;

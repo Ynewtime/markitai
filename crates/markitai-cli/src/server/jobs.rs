@@ -225,25 +225,155 @@ pub(super) fn sanitize_name(name: &str) -> String {
     let leaf = name.rsplit(['/', '\\']).next().unwrap_or("");
     markitai_core::output_name::sanitize(leaf, "upload")
 }
-pub(super) fn unique_name(name: &str, taken: &mut HashSet<String>) -> String {
-    let stem = std::path::Path::new(name)
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy();
-    let suffix = std::path::Path::new(name)
-        .extension()
-        .map(|s| format!(".{}", s.to_string_lossy()))
-        .unwrap_or_default();
-    let mut candidate = name.to_owned();
-    let mut count = 2;
-    while !taken.insert(caseless::default_case_fold_str(&candidate)) {
-        candidate = format!("{stem} ({count}){suffix}");
-        count += 1;
-    }
-    candidate
+
+/// Case- and canonical-normalization-insensitive filename deduplicator with
+/// amortized O(1) suffix allocation.
+///
+/// Pure ASCII names use O(1) lowercased hash lookups; non-ASCII names are
+/// bucketed by their ASCII digit sequence (which is invariant under Unicode
+/// canonical decomposition and case folding) and compared via
+/// `caseless::canonical_caseless_match_str` so macOS APFS NFC/NFD equivalents
+/// (e.g. `caf\u{e9}.pdf` vs `cafe\u{301}.pdf`) always collide deterministically.
+#[derive(Default)]
+pub(super) struct UniqueNames {
+    ascii: HashSet<String>,
+    non_ascii: HashMap<String, Vec<String>>,
+    ascii_next: HashMap<(String, String), usize>,
+    non_ascii_next: HashMap<String, Vec<(String, String, usize)>>,
 }
+
+impl UniqueNames {
+    fn digit_bucket(text: &str) -> String {
+        text.chars().filter(char::is_ascii_digit).collect()
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        if name.is_ascii() {
+            return self.ascii.contains(&name.to_ascii_lowercase());
+        }
+        let bucket = Self::digit_bucket(name);
+        self.non_ascii.get(&bucket).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|existing| caseless::canonical_caseless_match_str(existing, name))
+        })
+    }
+
+    fn insert(&mut self, name: &str) -> bool {
+        if self.contains(name) {
+            return false;
+        }
+        if name.is_ascii() {
+            self.ascii.insert(name.to_ascii_lowercase())
+        } else {
+            let bucket = Self::digit_bucket(name);
+            self.non_ascii
+                .entry(bucket)
+                .or_default()
+                .push(name.to_owned());
+            true
+        }
+    }
+
+    fn next_counter(&self, stem: &str, suffix: &str) -> usize {
+        if stem.is_ascii() && suffix.is_ascii() {
+            self.ascii_next
+                .get(&(stem.to_ascii_lowercase(), suffix.to_ascii_lowercase()))
+                .copied()
+                .unwrap_or(2)
+        } else {
+            let bucket = format!(
+                "{}\0{}",
+                Self::digit_bucket(stem),
+                Self::digit_bucket(suffix)
+            );
+            self.non_ascii_next
+                .get(&bucket)
+                .and_then(|entries| {
+                    entries.iter().find_map(|(s, ext, next)| {
+                        (caseless::canonical_caseless_match_str(s, stem)
+                            && caseless::canonical_caseless_match_str(ext, suffix))
+                        .then_some(*next)
+                    })
+                })
+                .unwrap_or(2)
+        }
+    }
+
+    fn set_counter(&mut self, stem: &str, suffix: &str, next: usize) {
+        if stem.is_ascii() && suffix.is_ascii() {
+            self.ascii_next.insert(
+                (stem.to_ascii_lowercase(), suffix.to_ascii_lowercase()),
+                next,
+            );
+        } else {
+            let bucket = format!(
+                "{}\0{}",
+                Self::digit_bucket(stem),
+                Self::digit_bucket(suffix)
+            );
+            let entries = self.non_ascii_next.entry(bucket).or_default();
+            if let Some((_, _, slot)) = entries.iter_mut().find(|(s, ext, _)| {
+                caseless::canonical_caseless_match_str(s, stem)
+                    && caseless::canonical_caseless_match_str(ext, suffix)
+            }) {
+                *slot = next;
+            } else {
+                entries.push((stem.to_owned(), suffix.to_owned(), next));
+            }
+        }
+    }
+
+    pub(super) fn unique_name(&mut self, name: &str) -> String {
+        if self.insert(name) {
+            return name.to_owned();
+        }
+        let stem = std::path::Path::new(name)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let suffix = std::path::Path::new(name)
+            .extension()
+            .map(|s| format!(".{}", s.to_string_lossy()))
+            .unwrap_or_default();
+        let mut count = self.next_counter(&stem, &suffix);
+        loop {
+            let candidate = format!("{stem} ({count}){suffix}");
+            count += 1;
+            if self.insert(&candidate) {
+                self.set_counter(&stem, &suffix, count);
+                return candidate;
+            }
+        }
+    }
+
+    fn reserve_base(&mut self, name: &str) -> String {
+        let mut base = name.to_owned();
+        let first_md = format!("{base}.md");
+        let first_llm = format!("{base}.llm.md");
+        if !self.contains(&first_md) && !self.contains(&first_llm) {
+            self.insert(&first_md);
+            self.insert(&first_llm);
+            return base;
+        }
+        let mut count = self.next_counter(name, "");
+        loop {
+            base = format!("{name} ({count})");
+            count += 1;
+            let md = format!("{base}.md");
+            let llm = format!("{base}.llm.md");
+            if !self.contains(&md) && !self.contains(&llm) {
+                self.insert(&md);
+                self.insert(&llm);
+                self.set_counter(name, "", count);
+                return base;
+            }
+        }
+    }
+}
+
 pub(super) fn reserve_outputs(items: &[Item]) -> HashMap<String, String> {
-    let mut taken = HashSet::new();
+    let mut taken = UniqueNames::default();
     let mut result = HashMap::new();
     for item in items {
         let raw = if item.kind == "url" {
@@ -256,18 +386,7 @@ pub(super) fn reserve_outputs(items: &[Item]) -> HashMap<String, String> {
             item.name.clone()
         };
         let name = sanitize_name(&raw);
-        let mut base = name.clone();
-        let mut count = 2;
-        loop {
-            let keys = [format!("{base}.md"), format!("{base}.llm.md")]
-                .map(|s| caseless::default_case_fold_str(&s));
-            if keys.iter().all(|key| !taken.contains(key)) {
-                taken.extend(keys);
-                break;
-            }
-            base = format!("{name} ({count})");
-            count += 1;
-        }
+        let base = taken.reserve_base(&name);
         result.insert(item.item_id.clone(), base);
     }
     result
@@ -306,29 +425,30 @@ async fn convert_one(
     } else {
         tokio::select! { biased; _=closing.changed()=>None, _=stopped.wait_for(|stop| *stop)=>None, permit=semaphore.acquire_owned()=>permit.ok() }
     };
-    let shutdown = state.closing.load(Ordering::SeqCst);
-    // A stop that arrives together with the slot still wins: the item has not started.
-    if permit.is_none() || shutdown || *job.stop.borrow() {
+    let base = {
         let mut data = job.data.lock().unwrap();
-        let item = &mut data.items[index];
-        let (code, error) = if !shutdown && *job.stop.borrow() {
-            ("cancelled", "cancelled (stopped by request)")
-        } else {
-            ("shutdown", "cancelled (server shutdown)")
-        };
-        item.status = "error".into();
-        item.error = Some(error.into());
-        item.error_code = Some(code.into());
-        item.finished_at = Some(now());
-        let _ = job.events.send(("item", json!(item)));
-        return;
-    }
-    let base = job.data.lock().unwrap().bases[&item.item_id].clone();
-    {
-        let mut data = job.data.lock().unwrap();
+        let shutdown = state.closing.load(Ordering::SeqCst);
+        let stopped = *job.stop.borrow();
+        // A stop that arrives together with the slot (or while acquiring
+        // `job.data`) still wins: the item has not transitioned to running yet.
+        if permit.is_none() || shutdown || stopped {
+            let item = &mut data.items[index];
+            let (code, error) = if !shutdown && stopped {
+                ("cancelled", "cancelled (stopped by request)")
+            } else {
+                ("shutdown", "cancelled (server shutdown)")
+            };
+            item.status = "error".into();
+            item.error = Some(error.into());
+            item.error_code = Some(code.into());
+            item.finished_at = Some(now());
+            let _ = job.events.send(("item", json!(item)));
+            return;
+        }
         data.items[index].status = "running".into();
         let _ = job.events.send(("item", json!(data.items[index])));
-    }
+        data.bases[&item.item_id].clone()
+    };
     let started = Instant::now();
     let out = job.folder.join("out");
     let upload = job.folder.join("uploads").join(&item.name);
@@ -473,7 +593,16 @@ async fn convert_one(
     let _ = job.events.send(("job", data.progress()));
 }
 
-pub(super) fn start(state: Arc<State>, job: Arc<Job>, cfg: Value) -> ApiResult<()> {
+pub(super) struct PreparedStart {
+    runtime: Arc<markitai_core::LlmRuntime>,
+    browser_runtime: Arc<markitai_core::BrowserRuntime>,
+    count: usize,
+    explicit: Option<String>,
+}
+
+/// Allocate runtimes and register the job's active count before releasing
+/// the HTTP handler's `Admission` guard or returning `201 Created`.
+pub(super) fn prepare_start(job: &Arc<Job>, cfg: &Value) -> ApiResult<PreparedStart> {
     let concurrency = cfg["llm"]["concurrency"].as_u64().unwrap_or(10).max(1) as usize;
     let runtime =
         Arc::new(markitai_core::LlmRuntime::new(concurrency).map_err(ApiError::internal)?);
@@ -484,33 +613,52 @@ pub(super) fn start(state: Arc<State>, job: Arc<Job>, cfg: Value) -> ApiResult<(
             .keeping_compare_screenshots(),
     );
     let _ = job.runtime.set(runtime.clone());
-    let count = job.data.lock().unwrap().items.len();
+    let (count, explicit) = {
+        let data = job.data.lock().unwrap();
+        (
+            data.items.len(),
+            data.options["strategy"].as_str().map(str::to_owned),
+        )
+    };
     job.active.fetch_add(count, Ordering::SeqCst);
-    let explicit = job.data.lock().unwrap().options["strategy"]
-        .as_str()
-        .map(str::to_owned);
-    let task_state = state.clone();
-    let task = crate::task::spawn(async move {
-        let mut pending = FuturesUnordered::new();
-        for index in 0..count {
-            pending.push(convert_one(
-                task_state.clone(),
-                job.clone(),
-                index,
-                cfg.clone(),
-                runtime.clone(),
-                browser_runtime.clone(),
-                explicit.clone(),
-            ));
-        }
-        while pending.next().await.is_some() {
-            complete(&task_state, job.clone()).await;
-        }
-        // History retains no Chromium processes or authenticated sessions.
-        let _ = crate::task::blocking(move || browser_runtime.close()).await;
-    });
-    state.tasks.lock().unwrap().push(task);
-    Ok(())
+    Ok(PreparedStart {
+        runtime,
+        browser_runtime,
+        count,
+        explicit,
+    })
+}
+
+/// Execute all items for a job previously initialized with [`prepare_start`].
+pub(super) async fn run_prepared(
+    state: Arc<State>,
+    job: Arc<Job>,
+    cfg: Value,
+    prepared: PreparedStart,
+) {
+    let PreparedStart {
+        runtime,
+        browser_runtime,
+        count,
+        explicit,
+    } = prepared;
+    let mut pending = FuturesUnordered::new();
+    for index in 0..count {
+        pending.push(convert_one(
+            state.clone(),
+            job.clone(),
+            index,
+            cfg.clone(),
+            runtime.clone(),
+            browser_runtime.clone(),
+            explicit.clone(),
+        ));
+    }
+    while pending.next().await.is_some() {
+        complete(&state, job.clone()).await;
+    }
+    // History retains no Chromium processes or authenticated sessions.
+    let _ = crate::task::blocking(move || browser_runtime.close()).await;
 }
 
 // Admission and finalization take access before data; no network work holds either.
@@ -739,5 +887,36 @@ mod pricing_tests {
         assert_eq!(history["pricing"]["cost_status"], "complete");
         assert_eq!(history["pricing"]["priced_requests"], 1);
         assert_eq!(history["pricing"]["unpriced_requests"], 0);
+    }
+
+    #[test]
+    fn unique_names_deduplicates_nfc_nfd_and_runs_in_amortized_linear_time() {
+        let mut names = UniqueNames::default();
+        let nfc = "caf\u{e9}.pdf";
+        let nfd = "cafe\u{301}.pdf";
+        assert_eq!(names.unique_name(nfc), nfc);
+        // NFD equivalent must collide with NFC so APFS create_new never hits EEXIST.
+        assert_eq!(names.unique_name(nfd), "cafe\u{301} (2).pdf");
+        assert_eq!(names.unique_name("CAF\u{c9}.pdf"), "CAF\u{c9} (3).pdf");
+        // Reserve outputs also deduplicates NFC/NFD names.
+        let items = vec![
+            Item::new(1, nfc.into(), "file", None),
+            Item::new(2, nfd.into(), "file", None),
+        ];
+        let bases = reserve_outputs(&items);
+        assert_ne!(
+            bases[&items[0].item_id], bases[&items[1].item_id],
+            "{bases:?}"
+        );
+        // Many identical names stay O(1) amortized per call.
+        let mut many = UniqueNames::default();
+        for n in 1..=2000 {
+            let assigned = many.unique_name("dup.pdf");
+            if n == 1 {
+                assert_eq!(assigned, "dup.pdf");
+            } else {
+                assert_eq!(assigned, format!("dup ({n}).pdf"));
+            }
+        }
     }
 }
