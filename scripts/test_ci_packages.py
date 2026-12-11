@@ -808,6 +808,36 @@ for line in sys.stdin:
         self.assertEqual(cmd[0], "rustc")
         self.assertIn("/NODEFAULTLIB", " ".join(cmd))
 
+    def test_windows_version_res_encodes_valid_vs_version_info_for_shim(self):
+        import struct
+        from ci_packages import build_windows_version_res, windows_shim_command, write_windows_version_res
+        res = build_windows_version_res(
+            version="2.4.1-rc.1",
+            file_description="Markitai MCP Launcher",
+            original_filename="markitai-mcp.exe",
+        )
+        # 32-byte empty header + 32-byte RT_VERSION header + padded VS_VERSION_INFO payload.
+        self.assertEqual(len(res) % 4, 0)
+        self.assertEqual(struct.unpack_from("<IIHHHH", res, 0), (0, 32, 0xFFFF, 0, 0xFFFF, 0))
+        data_size, hdr_size, type_mark, type_id, name_mark, name_id = struct.unpack_from("<IIHHHH", res, 32)
+        self.assertEqual((hdr_size, type_mark, type_id, name_mark, name_id), (32, 0xFFFF, 16, 0xFFFF, 1))
+        payload = res[64:64 + data_size]
+        self.assertIn(struct.pack("<I", 0xFEEF04BD), payload)
+        # Fixed version uses numeric major.minor.patch.0 even for prereleases.
+        self.assertIn(struct.pack("<II", (2 << 16) | 4, 1 << 16), payload)
+        for text in ("ProductName", "Markitai", "ProductVersion", "2.4.1-rc.1",
+                     "OriginalFilename", "markitai-mcp.exe", "CompanyName", "Ynewtime"):
+            self.assertIn((text + "\0").encode("utf-16-le"), payload)
+        res_path = write_windows_version_res(
+            self.root / "shim.res",
+            version="2.4.1",
+            file_description="Markitai MCP Launcher",
+            original_filename="markitai-mcp.exe",
+        )
+        cmd = windows_shim_command(Path(__file__).resolve().parents[1], "x86_64-pc-windows-msvc",
+                                   self.root / "markitai-shim.exe", version_res=res_path)
+        self.assertIn(f"link-arg={res_path}", cmd)
+
     def test_single_binary_tar_supports_xz_compression(self):
         binary = self.root / "markitai"
         binary.write_bytes(b"\x7fELF" + b"markitai-payload" * 4096)

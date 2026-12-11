@@ -74,6 +74,10 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
     'How markitai prices a conversion, what an unknown price means, how to get a cost for a model, and the per-document spending limit.',
   '/zh/guide/pricing':
     'markitai 如何为转换计费、价格未知意味着什么、怎样让某个模型显示费用，以及每个文档的费用上限。',
+  '/guide/code-signing-policy':
+    'Markitai code signing policy (SignPath Foundation), release team roles, build provenance, and privacy policy.',
+  '/zh/guide/code-signing-policy':
+    'Markitai 代码签名策略（SignPath Foundation）、发布团队角色、构建溯源与隐私策略。',
   '/changelog':
     'Release history for markitai — every added, changed, removed and fixed item, newest first.',
   '/zh/changelog':
@@ -253,6 +257,7 @@ export default defineConfig({
                 },
                 { text: 'CLI 命令', link: '/zh/guide/cli' },
                 { text: '工作台参考', link: '/zh/guide/serve-reference' },
+                { text: '代码签名策略', link: '/zh/guide/code-signing-policy' },
               ],
             },
             {
@@ -288,6 +293,8 @@ export default defineConfig({
           linkText: '返回首页',
         },
         footer: {
+          message:
+            '<a href="/zh/guide/code-signing-policy">代码签名策略（Code signing policy）</a>',
           copyright: 'Copyright © 2026-present',
         },
         editLink: {
@@ -375,6 +382,7 @@ export default defineConfig({
             },
             { text: 'CLI Reference', link: '/guide/cli' },
             { text: 'Workspace Reference', link: '/guide/serve-reference' },
+            { text: 'Code signing policy', link: '/guide/code-signing-policy' },
           ],
         },
         {
@@ -392,6 +400,7 @@ export default defineConfig({
     ],
 
     footer: {
+      message: '<a href="/guide/code-signing-policy">Code signing policy</a>',
       copyright: 'Copyright © 2026-present',
     },
 

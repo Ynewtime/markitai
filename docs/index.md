@@ -37,5 +37,5 @@ Markitai 2.0 converts documents, web pages, and images to Markdown from one nati
 
 ## Maintainers and contributors
 
-- [Architecture](architecture.md) · [Development](development.md) · [Versioning](versioning.md) · [Native CI & releases](ci.md) · [Validation](validation/README.md)
+- [Architecture](architecture.md) · [Development](development.md) · [Versioning](versioning.md) · [Native CI & releases](ci.md) · [Code signing policy](code-signing-policy.md) · [Validation](validation/README.md)
 - **ADRs:** [0001 Native core](decisions/0001-native-core.md) · [0002 LLM cache](decisions/0002-persistent-llm-cache.md) · [0003 Fetch cache](decisions/0003-persistent-fetch-cache.md) · [0004 Run persistence](decisions/0004-run-persistence.md)

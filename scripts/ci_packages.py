@@ -13,9 +13,11 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import queue
 import stat
+import struct
 import subprocess
 import threading
 import sys
@@ -146,12 +148,115 @@ def windows_cli_build(root, target, environment):
     return command, cli_environment, directory / target / "release"
 
 
-def windows_shim_command(root, target, output_path):
+def _workspace_package_version(root):
+    """Read `[workspace.package].version` from the root `Cargo.toml`."""
+    section = None
+    for line in (Path(root) / "Cargo.toml").read_text(encoding="utf-8").splitlines():
+        heading = re.match(r"\s*\[([^\]]+)\]\s*$", line)
+        if heading:
+            section = heading.group(1).strip()
+            continue
+        value = re.match(r'\s*version\s*=\s*"([^"]+)"\s*$', line)
+        if section == "workspace.package" and value:
+            return value.group(1)
+    raise RuntimeError("The root Cargo.toml has no [workspace.package] version")
+
+
+def _utf16_nul(text):
+    return (text + "\0").encode("utf-16-le")
+
+
+def _pad4(buf):
+    rem = len(buf) % 4
+    if rem:
+        buf.extend(b"\0" * (4 - rem))
+
+
+def _encode_version_node(key, text_value, value, value_len, children=()):
+    out = bytearray(6)
+    out.extend(_utf16_nul(key))
+    _pad4(out)
+    out.extend(value)
+    for child in children:
+        _pad4(out)
+        out.extend(child)
+    struct.pack_into("<HHH", out, 0, len(out), value_len, 1 if text_value else 0)
+    return bytes(out)
+
+
+def build_windows_version_res(*, version, file_description, original_filename,
+                              product_name="Markitai", company_name="Ynewtime",
+                              legal_copyright="Copyright (c) 2026 Ynewtime"):
+    """Encode a canonical Microsoft 32-bit `.res` file holding `VS_VERSION_INFO`."""
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    if not match:
+        raise ValueError(f"Unsupported version for Windows VS_VERSION_INFO: {version}")
+    major, minor, patch = (int(group) for group in match.groups())
+    file_ms = (major << 16) | minor
+    file_ls = patch << 16
+    fixed = struct.pack(
+        "<13I",
+        0xFEEF04BD,  # dwSignature
+        0x00010000,  # dwStrucVersion
+        file_ms,     # dwFileVersionMS
+        file_ls,     # dwFileVersionLS
+        file_ms,     # dwProductVersionMS
+        file_ls,     # dwProductVersionLS
+        0x0000003F,  # dwFileFlagsMask
+        0,           # dwFileFlags
+        0x00040004,  # VOS_NT_WINDOWS32
+        0x00000001,  # VFT_APP
+        0,           # dwFileSubtype
+        0,           # dwFileDateMS
+        0,           # dwFileDateLS
+    )
+    entries = (
+        ("CompanyName", company_name),
+        ("FileDescription", file_description),
+        ("FileVersion", version),
+        ("InternalName", original_filename),
+        ("LegalCopyright", legal_copyright),
+        ("OriginalFilename", original_filename),
+        ("ProductName", product_name),
+        ("ProductVersion", version),
+    )
+    string_nodes = []
+    for k, v in entries:
+        encoded = _utf16_nul(v)
+        string_nodes.append(_encode_version_node(k, True, encoded, len(encoded) // 2))
+    string_table = _encode_version_node("040904b0", True, b"", 0, string_nodes)
+    string_file_info = _encode_version_node("StringFileInfo", True, b"", 0, (string_table,))
+    translation = struct.pack("<HH", 0x0409, 0x04B0)
+    var_node = _encode_version_node("Translation", False, translation, len(translation))
+    var_file_info = _encode_version_node("VarFileInfo", True, b"", 0, (var_node,))
+    version_info = _encode_version_node(
+        "VS_VERSION_INFO", False, fixed, len(fixed), (string_file_info, var_file_info)
+    )
+
+    res = bytearray()
+    # Mandatory 32-byte empty 32-bit .res header.
+    res.extend(struct.pack("<IIHHHHIHHII", 0, 32, 0xFFFF, 0, 0xFFFF, 0, 0, 0, 0, 0, 0))
+    # RT_VERSION (16), ID 1, en-US (0x0409), MOVEABLE | PURE (0x0030).
+    res.extend(struct.pack("<IIHHHHIHHII", len(version_info), 32, 0xFFFF, 16, 0xFFFF, 1,
+                           0, 0x0030, 0x0409, 0, 0))
+    res.extend(version_info)
+    _pad4(res)
+    return bytes(res)
+
+
+def write_windows_version_res(path, **kwargs):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(build_windows_version_res(**kwargs))
+    return path
+
+
+def windows_shim_command(root, target, output_path, version_res=None):
     """Compile the zero-CRT Win32 launcher shim (`markitai-mcp.exe`)."""
     if target not in WINDOWS_TARGETS:
         raise ValueError("Windows launcher shim requires a supported Windows MSVC target")
     source = Path(root) / "scripts" / "win_shim" / "markitai_shim.rs"
-    return [
+    command = [
         "rustc",
         "--edition", "2024",
         "--crate-type", "bin",
@@ -165,9 +270,11 @@ def windows_shim_command(root, target, output_path):
         "-C", "link-arg=/OPT:REF",
         "-C", "link-arg=/OPT:ICF",
         "-C", "link-arg=/DEBUG:NONE",
-        "-o", str(output_path),
-        str(source),
     ]
+    if version_res is not None:
+        command.extend(["-C", f"link-arg={version_res}"])
+    command.extend(["-o", str(output_path), str(source)])
+    return command
 
 
 def build_windows_shim(root, target, output_dir, environment):
@@ -175,8 +282,14 @@ def build_windows_shim(root, target, output_dir, environment):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     shim = output_dir / "markitai-shim.exe"
+    version_res = write_windows_version_res(
+        output_dir / "markitai-mcp-version.res",
+        version=_workspace_package_version(root),
+        file_description="Markitai MCP Launcher",
+        original_filename="markitai-mcp.exe",
+    )
     result = subprocess.run(
-        windows_shim_command(root, target, shim),
+        windows_shim_command(root, target, shim, version_res=version_res),
         cwd=root,
         env=environment,
         capture_output=True,

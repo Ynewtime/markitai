@@ -136,7 +136,8 @@ class PrepareVersionTests(unittest.TestCase):
     def copy(self, directory):
         root = Path(directory)
         for name in ["Cargo.toml", "bindings/python/pyproject.toml", "bindings/python/README.md",
-                     "bindings/node/package.json", "desktop/web/mygo.json", "server.json"]:
+                     "bindings/node/package.json", "desktop/web/mygo.json", "desktop/web/installer.nsh",
+                     "server.json"]:
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_bytes((ROOT / name).read_bytes())
         (root / "docs").mkdir()
@@ -164,6 +165,10 @@ class PrepareVersionTests(unittest.TestCase):
             self.assertEqual(package["version"], "9.8.7")
             app = json.loads((root / "desktop/web/mygo.json").read_text(encoding="utf-8"))
             self.assertEqual(app["version"], "9.8.7")
+            self.assertEqual(
+                release_build.nsis_installer_versions((root / "desktop/web/installer.nsh").read_text(encoding="utf-8")),
+                ("9.8.7", "9.8.7.0"),
+            )
             server = json.loads((root / "server.json").read_text(encoding="utf-8"))
             self.assertEqual((server["version"], server["packages"][0]["version"]), ("9.8.7", "9.8.7"))
             self.assertIn({"--from": "markitai==9.8.7"},
@@ -181,6 +186,19 @@ class PrepareVersionTests(unittest.TestCase):
                             encoding="utf-8")
             with self.assertRaisesRegex(SystemExit, f"desktop/web/mygo.json says 0.0.1, Cargo.toml {old}"):
                 check_versions(root)
+
+    def test_windows_installer_nsh_must_carry_the_workspace_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, old = self.copy(directory)
+            nsh = root / "desktop/web/installer.nsh"
+            nsh.write_text(
+                nsh.read_text(encoding="utf-8").replace(f'!define MARKITAI_VERSION "{old}"',
+                                                        '!define MARKITAI_VERSION "0.0.1"'),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(SystemExit, f"desktop/web/installer.nsh says 0.0.1/.*Cargo.toml {old}"):
+                check_versions(root)
+        self.assertEqual(release_build.windows_vi_version("2.5.0-rc.1"), "2.5.0.0")
 
     def test_refuses_development_versions(self):
         with self.assertRaises(SystemExit):

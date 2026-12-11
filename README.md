@@ -38,6 +38,14 @@ Set `MARKITAI_HOME="$PWD/.local/try-home"` to isolate trial state. Local documen
 - **Offline CLI archive guides:** [Quick start](docs/quickstart.md) · [CLI](docs/cli.md) · [MCP](docs/mcp.md) · [Agent index](llms.txt) · [Standalone Agent guide](llms-full.txt)
 - **Full repository reference:** [Documentation index](docs/index.md)
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Committers and reviewers:** [Ynewtime](https://github.com/Ynewtime)
+- **Approvers:** [Ynewtime](https://github.com/Ynewtime)
+- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. See the full [Code signing policy](https://markitai.dev/guide/code-signing-policy) ([repository copy](docs/code-signing-policy.md)) for build provenance, signing scope, and network behavior details.
+
 ## License
 
 MIT — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

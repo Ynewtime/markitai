@@ -22,6 +22,20 @@
 
 !define MARKITAI_WEB_EXE "Markitai.exe"
 !define MARKITAI_WEB_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app"
+!define MARKITAI_VERSION "2.4.1"
+!define MARKITAI_VI_VERSION "2.4.1.0"
+
+; PE version resource for the installer and its uninstaller (kept in sync with
+; Cargo.toml and mygo.json by scripts/release_build.py prepare-version; required
+; by SignPath Foundation file metadata restrictions).
+VIProductVersion "${MARKITAI_VI_VERSION}"
+VIFileVersion "${MARKITAI_VI_VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "Markitai"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${MARKITAI_VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${MARKITAI_VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Markitai Setup"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "Ynewtime"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) 2026 Ynewtime"
 
 LangString MARKITAI_WEB_FOREIGN ${LANG_ENGLISH} "This folder holds other files. Choose an empty folder, or the one Markitai is installed in: uninstalling removes the install folder with everything in it."
 LangString MARKITAI_WEB_INSTALLED ${LANG_ENGLISH} "Markitai is installed in this folder, and Setup updates it here. To install it in another folder, uninstall it first."

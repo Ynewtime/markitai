@@ -154,10 +154,14 @@ Every reader is built in, legacy `.doc`, `.ppt` and `.xls` included. Three thing
 |----------|------|
 | macOS | 11 or later, Apple silicon or Intel. Local OCR can use the system's Vision engine (`MARKITAI_OCR_BACKEND=vision`) |
 | Linux | x86-64 or ARM64 with glibc 2.28 or later (RHEL 8, Debian 10, Ubuntu 18.10 and newer); musl (Alpine) is not supported |
-| Windows | x64 or ARM64, both native builds |
+| Windows | x64 or ARM64, both native builds. Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (see [Code signing policy](/guide/code-signing-policy)) |
 
 ::: details macOS: "Apple cannot verify" a download
-The builds are not code-signed or notarized. The setup script and `curl` downloads are not affected; a file your browser downloaded is. Once you trust it, clear its quarantine mark: `xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz`.
+The macOS builds are not Apple-notarized. The setup script and `curl` downloads are not affected; a file your browser downloaded is. Once you verify `SHA256SUMS`, clear its quarantine mark: `xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz`.
+:::
+
+::: details Windows: SmartScreen prompt on unsigned releases
+For unsigned builds prior to SignPath signing activation, verify `SHA256SUMS`, choose **Keep → Show more → Keep anyway** in Edge's download prompt (under the **Delete** dropdown), and choose **More info → Run anyway** on Windows SmartScreen. See the [Code signing policy](/guide/code-signing-policy) for build provenance and privacy details.
 :::
 
 ## Next Steps

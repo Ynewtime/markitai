@@ -111,6 +111,21 @@ def pyproject_version(text):
     raise RuntimeError("bindings/python/pyproject.toml has no [project] version")
 
 
+def windows_vi_version(cargo):
+    """The 4-part numeric Windows VIProductVersion form of a Cargo version (e.g. 2.4.1-rc.1 -> 2.4.1.0)."""
+    match = re.match(r"(\d+\.\d+\.\d+)", cargo)
+    if not match:
+        raise ValueError(f"Unsupported version for Windows VIProductVersion: {cargo}")
+    return f"{match.group(1)}.0"
+
+
+def nsis_installer_versions(text):
+    """(MARKITAI_VERSION, MARKITAI_VI_VERSION) declared in desktop/web/installer.nsh."""
+    version = re.search(r'^!define\s+MARKITAI_VERSION\s+"([^"]+)"\s*$', text, re.MULTILINE)
+    vi_version = re.search(r'^!define\s+MARKITAI_VI_VERSION\s+"([^"]+)"\s*$', text, re.MULTILINE)
+    return (version.group(1) if version else None, vi_version.group(1) if vi_version else None)
+
+
 def check_versions(root, tag=None):
     """The versions every artifact carries, or an error naming the mismatch.
 
@@ -126,6 +141,13 @@ def check_versions(root, tag=None):
     web = json.loads((root / "desktop/web/mygo.json").read_text(encoding="utf-8")).get("version")
     if web != cargo:
         errors.append(f"desktop/web/mygo.json says {web}, Cargo.toml {cargo}")
+    installer_nsh = root / "desktop/web/installer.nsh"
+    if installer_nsh.exists():
+        nsis_ver, nsis_vi = nsis_installer_versions(installer_nsh.read_text(encoding="utf-8"))
+        expected_vi = windows_vi_version(cargo)
+        if nsis_ver != cargo or nsis_vi != expected_vi:
+            errors.append(f"desktop/web/installer.nsh says {nsis_ver}/{nsis_vi}, "
+                          f"Cargo.toml {cargo} (expected {cargo}/{expected_vi})")
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
     errors.extend(server_errors(server, python_version(cargo) if tag else None))
     if tag is not None and tag != f"v{cargo}":
@@ -249,6 +271,12 @@ def set_versions(root, version):
                   rf"\g<1>{python_version(version)}\g<2>")
     _replace_once(root / "bindings/node/package.json", r'^(  "version": ")[^"]+(")', rf"\g<1>{npm_version(version)}\g<2>")
     _replace_once(root / "desktop/web/mygo.json", r'^(  "version": ")[^"]+(")', rf"\g<1>{version}\g<2>")
+    installer_nsh = root / "desktop/web/installer.nsh"
+    if installer_nsh.exists():
+        _replace_once(installer_nsh, r'^(?:!define\s+MARKITAI_VERSION\s+")[^"]+(")',
+                      rf'!define MARKITAI_VERSION "{version}"')
+        _replace_once(installer_nsh, r'^(?:!define\s+MARKITAI_VI_VERSION\s+")[^"]+(")',
+                      rf'!define MARKITAI_VI_VERSION "{windows_vi_version(version)}"')
     server_path = root / "server.json"
     server = json.loads(server_path.read_text(encoding="utf-8"))
     pinned = python_version(version)

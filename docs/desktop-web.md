@@ -22,14 +22,14 @@ open "desktop/web/build/darwin-arm64/Markitai.app"   # also writes markitai-<ver
 
 ## Unsigned builds
 
-Apps/installers are unsigned. On macOS, clear browser quarantine after verifying checksums:
+See [Code signing policy](code-signing-policy.md) for Windows signing provenance and privacy details. On macOS (not Apple-notarized), clear browser quarantine after verifying `SHA256SUMS`:
 
 ```sh
 xattr -d com.apple.quarantine markitai-<version>-arm64.dmg
 xattr -dr com.apple.quarantine "/Applications/Markitai.app"
 ```
 
-On Windows, choose **More info → Run anyway** on SmartScreen after verification.
+On Windows, for unsigned builds prior to SignPath signing activation, verify `SHA256SUMS`, choose **Keep → Show more → Keep anyway** under Edge's **Delete** dropdown, then choose **More info → Run anyway** on Windows SmartScreen.
 
 ## Linux
 

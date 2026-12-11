@@ -154,10 +154,14 @@ output/
 |----------|------|
 | macOS | 11 或更高版本，Apple 芯片或 Intel。本地 OCR 可以用系统的 Vision 引擎（`MARKITAI_OCR_BACKEND=vision`） |
 | Linux | x86-64 或 ARM64，glibc 2.28 或更高版本（RHEL 8、Debian 10、Ubuntu 18.10 及更新版本）；不支持 musl（Alpine） |
-| Windows | x64 或 ARM64，都是原生构建 |
+| Windows | x64 或 ARM64，都是原生构建。免费代码签名由 [SignPath.io](https://about.signpath.io/) 提供，证书由 [SignPath Foundation](https://signpath.org/) 签发（见[代码签名策略（Code signing policy）](/zh/guide/code-signing-policy)） |
 
 ::: details macOS：下载的文件提示「Apple 无法验证」
-构建没有代码签名，也没有经过公证。安装脚本和 `curl` 下载不受影响；浏览器下载的文件会受影响。确认可信后，清除它的隔离标记：`xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz`。
+macOS 构建未经过 Apple 公证。安装脚本和 `curl` 下载不受影响；浏览器下载的文件会受影响。核对 `SHA256SUMS` 确认可信后，清除它的隔离标记：`xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz`。
+:::
+
+::: details Windows：未签名构建的 SmartScreen 提示
+对于 SignPath 签名启用前的未签名构建，请先核对 `SHA256SUMS`，在 Edge 下载弹窗中点 **删除（Delete）** 右侧下拉箭头选择 **保留（Keep）→ 显示更多（Show more）→ 仍然保留（Keep anyway）**，运行安装程序时若弹出 Windows SmartScreen 再选 **更多信息（More info）→ 仍要运行（Run anyway）**。详见[代码签名策略（Code signing policy）](/zh/guide/code-signing-policy)。
 :::
 
 ## 下一步
