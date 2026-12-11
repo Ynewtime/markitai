@@ -263,3 +263,33 @@ fn page_scoped_odf_layer_does_not_hide_an_unrelated_sheet_figure() {
     let frame = FRAME.replace("<draw:frame>", r#"<draw:frame draw:layer="secret">"#);
     assert_eq!(odf_with_layers(&table_image("", &frame), "", local).assets.len(), 1);
 }
+
+#[test]
+fn visible_and_grouped_sheet_textboxes_are_extracted_while_hidden_stay_out() {
+    let textbox = |hidden: bool, text: &str| {
+        format!(
+            r#"<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="TextBox" hidden="{}"/></xdr:nvSpPr><xdr:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></xdr:txBody></xdr:sp>"#,
+            u8::from(hidden)
+        )
+    };
+    let group = format!(
+        r#"<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="3" name="Group"/></xdr:nvGrpSpPr>{}</xdr:grpSp>"#,
+        textbox(false, "Grouped callout")
+    );
+    let body = format!(
+        "{}{}{}",
+        anchor(&textbox(false, "Visible autoshape")),
+        anchor(&textbox(true, "Hidden note")),
+        anchor(&group),
+    );
+    let (inlines, assets) = xml_figures(&body, IMAGE, "");
+    assert!(assets.assets.is_empty());
+    let texts: Vec<&str> = inlines
+        .iter()
+        .filter_map(|i| match i {
+            Inline::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["Visible autoshape", "Grouped callout"]);
+}

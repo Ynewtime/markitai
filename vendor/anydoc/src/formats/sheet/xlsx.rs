@@ -190,10 +190,6 @@ impl HiddenCells {
 /// item led by the cell's reference (`B3: text`). Hidden rows and columns
 /// are part of the table, as hidden sheets are part of the workbook; the
 /// caller counts them ([`HiddenCells`]).
-pub(super) fn push_sheet(doc: &mut Document, name: &str, multi_sheet: bool, built: Built) {
-    push_sheet_images(doc, name, multi_sheet, built, Vec::new());
-}
-
 pub(super) fn push_sheet_images(
     doc: &mut Document,
     name: &str,

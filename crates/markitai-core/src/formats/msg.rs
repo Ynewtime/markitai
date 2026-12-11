@@ -320,6 +320,112 @@ fn decode_ansi(bytes: &[u8], codepage: Option<u32>, warnings: &mut Vec<String>) 
     Ok(text.trim().to_owned())
 }
 
+/// Exchange internal X.500 Distinguished Names stored in `PR_SENDER_EMAIL_ADDRESS`
+/// (`0x0C1F`) or `PR_EMAIL_ADDRESS` (`0x3003`) when `ADDRTYPE` is `EX`.
+fn is_x500_dn(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.starts_with("/o=") || lower.starts_with("/ou=") || lower.contains("/cn=recipients/")
+}
+
+/// Extract an SMTP address from the `From:` line of `PR_TRANSPORT_MESSAGE_HEADERS`
+/// (`0x007D`), when present.
+fn transport_from_address(headers: &str) -> Option<String> {
+    let mut from_line = String::new();
+    let mut collecting = false;
+    for raw in headers.lines() {
+        let line = raw.trim_end_matches('\r');
+        if collecting {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                from_line.push(' ');
+                from_line.push_str(line.trim());
+                continue;
+            }
+            break;
+        }
+        if let Some((name, rest)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("from")
+        {
+            from_line.push_str(rest.trim());
+            collecting = true;
+        }
+    }
+    if from_line.is_empty() {
+        return None;
+    }
+    if let Some((_, after)) = from_line.split_once('<')
+        && let Some((addr, _)) = after.split_once('>')
+    {
+        let addr = addr.trim();
+        if addr.contains('@') && !is_x500_dn(addr) {
+            return Some(addr.to_owned());
+        }
+    }
+    from_line
+        .split_whitespace()
+        .map(|tok| tok.trim_matches(|c: char| matches!(c, '<' | '>' | ',' | ';' | '"' | '\'')))
+        .find(|tok| tok.contains('@') && !is_x500_dn(tok))
+        .map(str::to_owned)
+}
+
+fn sender_header(
+    reader: &mut Reader<'_>,
+    root: &Path,
+    codepage: Option<u32>,
+    warnings: &mut Vec<String>,
+) -> Result<String> {
+    let raw_addr = reader.string(root, 0x0c1f, codepage, warnings)?;
+    let mut smtp = String::new();
+    for id in [0x5d01, 0x5d02] {
+        if smtp.is_empty() {
+            let candidate = reader.string(root, id, codepage, warnings)?;
+            if !candidate.is_empty() && !is_x500_dn(&candidate) {
+                smtp = candidate;
+            }
+        }
+    }
+    if smtp.is_empty() && !raw_addr.is_empty() && !is_x500_dn(&raw_addr) {
+        smtp = raw_addr.clone();
+    }
+    if smtp.is_empty() {
+        let representing = reader.string(root, 0x0065, codepage, warnings)?;
+        if !representing.is_empty() && !is_x500_dn(&representing) {
+            smtp = representing;
+        }
+    }
+    if smtp.is_empty() {
+        let transport = reader.string(root, 0x007d, codepage, warnings)?;
+        if let Some(addr) = transport_from_address(&transport) {
+            smtp = addr;
+        }
+    }
+    let mut name = String::new();
+    for id in [0x0c1a, 0x0042] {
+        if name.is_empty() {
+            let candidate = reader.string(root, id, codepage, warnings)?;
+            if !candidate.is_empty() && !is_x500_dn(&candidate) {
+                name = candidate;
+            }
+        }
+    }
+    Ok(if !smtp.is_empty() && !name.is_empty() {
+        if name.eq_ignore_ascii_case(&smtp)
+            || name
+                .to_ascii_lowercase()
+                .contains(&smtp.to_ascii_lowercase())
+        {
+            name
+        } else {
+            format!("{name} <{smtp}>")
+        }
+    } else if !smtp.is_empty() {
+        smtp
+    } else if !name.is_empty() {
+        name
+    } else {
+        raw_addr
+    })
+}
+
 fn recipient_headers(
     reader: &mut Reader<'_>,
     codepage: Option<u32>,
@@ -335,7 +441,10 @@ fn recipient_headers(
                 address = reader.string(&path, 0x3003, codepage, warnings)?;
             }
             let name = reader.string(&path, 0x3001, codepage, warnings)?;
-            let display = if address.is_empty() || name == address {
+            if is_x500_dn(&address) && !name.is_empty() {
+                address.clear();
+            }
+            let display = if address.is_empty() || name.eq_ignore_ascii_case(&address) {
                 name
             } else if name.is_empty() {
                 address
@@ -454,15 +563,12 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
     let mut reader = Reader::new(bytes)?;
     let root = Path::new("/");
     let properties = reader.properties(root, 32)?;
-    let codepage = properties.integer(0x3ffd);
+    let codepage = properties
+        .integer(0x3ffd)
+        .or_else(|| properties.integer(0x3fde));
     let mut document = Document::default();
     let subject = reader.string(root, 0x0037, codepage, &mut document.warnings)?;
-    let mut from = reader.string(root, 0x0c1f, codepage, &mut document.warnings)?;
-    for id in [0x5d01, 0x0c1a] {
-        if from.is_empty() {
-            from = reader.string(root, id, codepage, &mut document.warnings)?;
-        }
-    }
+    let from = sender_header(&mut reader, root, codepage, &mut document.warnings)?;
     let recipients = recipient_headers(&mut reader, codepage, &mut document.warnings)?;
     let mut display = Vec::new();
     for (id, kind, key) in [(0x0e04, 1, "to"), (0x0e03, 2, "cc"), (0x0e02, 3, "bcc")] {
@@ -922,6 +1028,74 @@ mod tests {
                 .contains("\n\n[\\[x\\] \\<y\\> z (1)](.markitai/assets/msg-2-"),
             "{}",
             document.markdown
+        );
+    }
+
+    #[test]
+    fn exchange_x500_dn_prefers_smtp_or_display_name_and_falls_back_to_internet_codepage() {
+        // 1. Exchange X.500 DN in 0x0C1F yields to 0x5D01 SMTP + 0x0C1A display name.
+        let bytes = message(vec![
+            ("/__properties_version1.0", property_stream(32, &[])),
+            (
+                "/__substg1.0_0C1F001F",
+                utf16("/O=EXCHANGELABS/OU=ADMIN/CN=RECIPIENTS/CN=ALICE"),
+            ),
+            ("/__substg1.0_5D01001F", utf16("alice@example.org")),
+            ("/__substg1.0_0C1A001F", utf16("Alice Smith")),
+            ("/__substg1.0_1000001F", utf16("Hello")),
+            (
+                "/__recip_version1.0_#00000000/__properties_version1.0",
+                property_stream(8, &[(0x0c150003, 1)]),
+            ),
+            (
+                "/__recip_version1.0_#00000000/__substg1.0_3001001F",
+                utf16("Bob Jones"),
+            ),
+            (
+                "/__recip_version1.0_#00000000/__substg1.0_3003001F",
+                utf16("/O=EXCHANGELABS/OU=ADMIN/CN=RECIPIENTS/CN=BOB"),
+            ),
+        ]);
+        let doc = extract(&bytes).unwrap();
+        assert!(
+            doc.markdown
+                .contains("**From:** Alice Smith \\<alice@example.org\\>"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("**To:** Bob Jones\n")
+                || doc.markdown.contains("**To:** Bob Jones"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("/O=EXCHANGELABS"),
+            "{}",
+            doc.markdown
+        );
+
+        // 2. When 0x3FFD is absent, 0x3FDE (PR_INTERNET_CPID, Big5 = 950) decodes ANSI properties.
+        let (big5_name, _, _) = encoding_rs::BIG5.encode("張範彥");
+        let mut big5_bytes = big5_name.into_owned();
+        big5_bytes.push(0);
+        let cjk = message(vec![
+            (
+                "/__properties_version1.0",
+                property_stream(32, &[(0x3fde0003, 950)]),
+            ),
+            (
+                "/__substg1.0_0C1F001E",
+                b"/O=CORP/OU=ORG/CN=RECIPIENTS/CN=TEST\0".to_vec(),
+            ),
+            ("/__substg1.0_0C1A001E", big5_bytes),
+            ("/__substg1.0_1000001F", utf16("Body")),
+        ]);
+        let cjk_doc = extract(&cjk).unwrap();
+        assert!(
+            cjk_doc.markdown.contains("**From:** 張範彥"),
+            "{}",
+            cjk_doc.markdown
         );
     }
 }

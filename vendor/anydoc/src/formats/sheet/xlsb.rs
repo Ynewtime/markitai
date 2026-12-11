@@ -7,7 +7,7 @@
 use super::controls::read_vml_checkboxes;
 use super::xlsx::{
     CellFormat, MAX_COLS, MAX_ROWS, SHARED_STRINGS_REL, SheetContent, build_table, format_as_text,
-    push_sheet, render_number, resolve_format, sibling_part_name,
+    push_sheet_images, render_number, resolve_format, sibling_part_name,
 };
 use super::{error_literal, rk_number};
 use crate::error::ConvertError;
@@ -15,6 +15,7 @@ use crate::model::Document;
 use crate::package::limits;
 use crate::package::relationships::{read_rels, rel_type, rels_part_for};
 use crate::package::{Package, path};
+use crate::shared::assets::AssetSink;
 use crate::shared::binary::utf16le_units;
 use crate::shared::text::{clean_cell_text, clean_text};
 use std::collections::HashMap;
@@ -74,6 +75,7 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
 
     let multi_sheet = sheets.len() > 1;
     let mut doc = Document::default();
+    let mut assets = AssetSink::new();
     let mut failed = 0usize;
     // One budget for the workbook, so sheets cannot multiply the cap.
     let mut slots = 0u64;
@@ -96,12 +98,22 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
             }
         };
         content.checkboxes = read_vml_checkboxes(pkg, part)?;
-        push_sheet(&mut doc, name, multi_sheet, hidden.count(build_table(content, &mut slots)?));
+        let sheet_rels = read_rels(pkg, &rels_part_for(part))?;
+        let figures = super::drawings::xml_from_rels(
+            pkg,
+            part,
+            &sheet_rels,
+            &mut assets,
+            &mut doc.warnings,
+        )?;
+        let built = hidden.count(build_table(content, &mut slots)?);
+        push_sheet_images(&mut doc, name, multi_sheet, built, figures);
     }
     hidden.warn(&mut doc);
     if !sheets.is_empty() && failed == sheets.len() {
         return Err(ConvertError::malformed("no sheet in the workbook could be read"));
     }
+    doc.assets = assets.assets;
     Ok(doc)
 }
 
