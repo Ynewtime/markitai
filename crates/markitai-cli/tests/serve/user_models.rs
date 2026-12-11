@@ -122,10 +122,38 @@ fn received(endpoint: &Endpoint) -> Vec<String> {
 }
 /// An address of this machine that is not loopback, where a user's own
 /// model server can listen; `None` without one. Not the route to the outside:
-/// behind a TUN proxy that is the proxy's address, whose connections never
-/// reach a server here.
+/// behind a TUN or transparent proxy that is the proxy's address or intercepts
+/// local connections to the LAN address, so verify a quick local round-trip.
 fn lan_address() -> Option<std::net::IpAddr> {
-    markitai_core::platform::network_address()
+    static REACHABLE: std::sync::OnceLock<Option<std::net::IpAddr>> = std::sync::OnceLock::new();
+    *REACHABLE.get_or_init(|| {
+        let ip = markitai_core::platform::network_address()?;
+        let listener = TcpListener::bind((ip, 0)).ok()?;
+        let addr = listener.local_addr().ok()?;
+        listener.set_nonblocking(true).ok()?;
+        let mut client =
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+        client
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .ok()?;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut server = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        };
+        server.write_all(b"k").ok()?;
+        let mut byte = [0u8; 1];
+        client.read_exact(&mut byte).ok()?;
+        (byte[0] == b'k').then_some(ip)
+    })
 }
 
 #[test]

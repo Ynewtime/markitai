@@ -656,14 +656,14 @@ TEST(port_and_single_instance) {
 }
 
 TEST(update_sums_and_version_validation) {
-    assert(mw_safe_version_str("2.4.1"));
-    assert(mw_safe_version_str("2.4.1-rc.1"));
+    assert(mw_safe_version_str("9.8.7"));
+    assert(mw_safe_version_str("9.8.7-rc.1"));
     assert(!mw_safe_version_str(""));
-    assert(!mw_safe_version_str("v2.4.1"));
-    assert(!mw_safe_version_str("2.4..1"));
-    assert(!mw_safe_version_str("2.4.1/evil"));
-    assert(!mw_safe_version_str("2.4.1 evil"));
-    assert(!mw_safe_version_str("240"));
+    assert(!mw_safe_version_str("v9.8.7"));
+    assert(!mw_safe_version_str("9.8..7"));
+    assert(!mw_safe_version_str("9.8.7/evil"));
+    assert(!mw_safe_version_str("9.8.7 evil"));
+    assert(!mw_safe_version_str("987"));
 
     const char *good_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const char *good_A = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
@@ -675,20 +675,20 @@ TEST(update_sums_and_version_validation) {
     assert(!mw_sha256_hex_equal(good_a, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
 
     const char *sums =
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  markitai-cli-v2.4.1-aarch64-apple-darwin.tar.gz\n"
-        "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF  markitai-2.4.1-arm64.dmg\r\n"
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *markitai-2.4.1-amd64.dmg\n"
-        "not-a-valid-hash  markitai-2.4.1-bad.dmg\n"
-        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  markitai-2.4.1-arm64.dmg.sig\n";
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  markitai-cli-v9.8.7-aarch64-apple-darwin.tar.gz\n"
+        "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF  markitai-9.8.7-arm64.dmg\r\n"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *markitai-9.8.7-amd64.dmg\n"
+        "not-a-valid-hash  markitai-9.8.7-bad.dmg\n"
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  markitai-9.8.7-arm64.dmg.sig\n";
     char hex[65];
-    assert(mw_sha256sums_find(sums, "markitai-2.4.1-arm64.dmg", hex));
+    assert(mw_sha256sums_find(sums, "markitai-9.8.7-arm64.dmg", hex));
     assert(strcmp(hex, good_a) == 0);
-    assert(mw_sha256sums_find(sums, "markitai-2.4.1-amd64.dmg", hex));
+    assert(mw_sha256sums_find(sums, "markitai-9.8.7-amd64.dmg", hex));
     assert(strcmp(hex, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") == 0);
-    assert(!mw_sha256sums_find(sums, "markitai-2.4.1-bad.dmg", hex));
+    assert(!mw_sha256sums_find(sums, "markitai-9.8.7-bad.dmg", hex));
     assert(hex[0] == '\0');
-    assert(!mw_sha256sums_find(sums, "markitai-2.4.1-missing.dmg", hex));
-    assert(!mw_sha256sums_find(sums, "../markitai-2.4.1-arm64.dmg", hex));
+    assert(!mw_sha256sums_find(sums, "markitai-9.8.7-missing.dmg", hex));
+    assert(!mw_sha256sums_find(sums, "../markitai-9.8.7-arm64.dmg", hex));
 
     /* All update text fields must be populated for EN, ZH, and JA. */
     mw_lang_t langs[3] = { MW_LANG_EN, MW_LANG_ZH, MW_LANG_JA };

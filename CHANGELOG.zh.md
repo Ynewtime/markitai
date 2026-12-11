@@ -8,6 +8,28 @@
 1.x 版本是 Python 实现，其说明见
 [1.2.0 更新日志](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.zh.md)。
 
+## [2.5.0] - 2026-12-11
+
+Windows 原生桌面端统一与核心文档转换质量、对照视图体验全面升级版本：以纯 C11/Win32/WebView2 原生外壳和多语言 WiX v5 MSI 安装包（`markitai-<ver>-amd64.msi`）取代 Go/NSIS 桌面壳，在对照视图中支持 PDF URL 直接交互预览、PDF 表格单元格级联动及书签大纲联动 Markdown，并合入五轮真实语料库转换质量打磨，全面提升 PDF（Form XObject 表格、CFF/Type1C 编码、TeX 数学字形、稀疏 `ToUnicode`、窄分栏排版、全文断词还原）、`.msg`（Exchange 发件人头、CJK 代码页、压缩 RTF/HTML）、`.xlsx`/`.xlsb` 文本框、`.ppt` Symbol/Wingdings、`.ods`/`.odt`/`.doc` 批注与内嵌对象、RTF 组内 `\*` 及 PPTX 演讲者备注转换效果。获取 2.5.0 请运行 `markitai update`（2.2.0 及以后）、在 macOS 桌面端点击「检查更新…」，或按原来的安装方式更新：重新运行安装命令，或执行 `uv tool upgrade markitai` / `pip install -U markitai`。
+
+### 变更
+
+- **Windows 原生 C11/Win32 桌面壳与 WiX v5 MSI 安装包**：将基于 Go/`mygo` + NSIS 的 Windows 桌面壳（`desktop/web/`、`markitai-setup-<ver>-amd64.exe`）迁移为统一在 `desktop/native/` 下的纯 C11/Win32/WebView2 原生实现（桌面端构建与 CI 彻底移除 Go 工具链依赖），并改用用户级多语言（`en-US`/`zh-CN`/`ja-JP`）WiX v5 MSI 安装包（`markitai-<ver>-amd64.msi`），内嵌 PE 版本信息/图标/清单资源，支持运行中升级平滑退出（`--quit-now`）、同步清理旧版 NSIS 安装，并原生适配 SignPath 单次审批深签名（SignPath 签名激活前发布的安装包仍为未签名状态，请通过 `SHA256SUMS` 与构建溯源证明校验）。
+
+### 修复
+
+- **PDF URL 对照视图直接预览与按需抓取**：当 URL 返回 `application/pdf`（如 `https://arxiv.org/pdf/...`）时，在首次转换及按需 `POST /api/jobs/{job_id}/items/{item_id}/original/capture` 时保留原始 PDF（`snapshots/<item>.pdf`），对照视图直接以交互式 PDF 查看器展示（含文字层联动、书签目录、缩放、下载，以及“文件”标签页中正确的 `.pdf` 命名与标签），不再误报无法预览网页；并在 `useOriginal` 中保留切换标签页后的抓取错误详情。
+- **PDF Form XObject / 横线分隔表格、标题完整性与跨页长行续表**：从非图表 Form XObject 中提取带线与横线分隔表格（结合竖线与 X 轴聚类推断列边界、容忍单元格右缘轻微溢出、识别无表头数据行）；按字号动态缩放 `pdf-inspector` 的 `identify_spanning_lines` 栏距阈值，避免两端对齐大标题被多栏/表格区域切碎；合并因下一页首行过高无法落入上一页底部 `20%` 区域而断开的跨页表格。
+- **PDF 表格管道符、斜体下标碰撞与全文词汇连字符还原**：在 `pdf-inspector` 表格格式化中转义单元格内的字面 `|` 并统一列数；在 `pipe_cells` 中忽略括号/方括号/花括号/反引号内的 `|`，避免条件概率公式（`p(output | input)`）被误判为管道表格；合并相邻同强调层级的基体与上下标（输出 `*W<sub>0</sub>*` 而非损坏的 `*W**<sub>0</sub>*`）；启用基于全文词汇证据的行内与跨栏断词还原，同时保留悬空连字符、空格破折号及无词汇佐证的断行。
+- **Outlook `.msg` Exchange 发件人头与 CJK 代码页回退**：在 `From:` 与收件人字段中优先使用 SMTP 地址（`0x5D01`/`0x5D02`）、显示名（`0x0C1A`/`0x0042`）及传输头 `From:`（`0x007D`），避免输出原始 Exchange X.500 DN（`/o=ExchangeLabs/...`）；当缺少 `PR_MESSAGE_CODEPAGE`（`0x3FFD`）时回退至 `PR_INTERNET_CPID`（`0x3FDE`），修复 ANSI CJK `.msg` 乱码。
+- **Excel `.xlsx` 与 `.xlsb` 绘图文本框提取**：在 `.xlsx` 和 `.xlsb` 工作簿的 `xl/drawings/drawing*.xml` 中提取可见及组合 `<xdr:sp>` 文本框/自选图形段落，同时遵循隐藏图形/分组标记。
+- **PDF 数学字体字形解码、稀疏 `ToUnicode` 保护、展示型公式误判表过滤与受控后缀断词还原**：新增 TeX Computer Modern / AMS Type1 数学字形名映射（`epsilon1`、`lessmuch`、`greatermuch`、`latticetop`、`lscript`、`star` 等），消除数学论文中的 `U+FFFD`；当字体程序回退表会把有效非 PUA `ToUnicode` 退化为 PUA（如 `U+F001` 覆盖 `α`）时保留稀疏子集 `ToUnicode` CMap；在 `pdf-inspector` 无边框启发式表检测中过滤 2–6 行展示型数学公式（如 PPO/DPO/GRPO）并完整保留真实数据表；对明确的英语粘着后缀行尾/跨栏断词（`computa- tional`、`segmenta-\n\ntion`）执行受控合并，同时保留空格破折号、悬空连字符与复合词前缀。
+- **旧版 `.ppt` Symbol/Wingdings 映射、`.msg` 压缩 RTF 解码、`.ods` 单元格批注、`.odt`/`.doc` 浮动图片与内嵌表格以及 Word/PowerPoint 95 明确错误提示**：解析二进制 `.ppt` 的 `FontCollection` 与 `symbolFontRef`/`fontRef` 样式段，将 Symbol 与 Wingdings（含方向箭头）PUA 字形映射为标准 Unicode；在 `.msg` 中实现 `PidTagRtfCompressed`（`0x10090102`、`MELA`/`LZFu`）解压，支持 `\fromhtml1` 内嵌 HTML（含 `cid:` 附件绑定）及原生 RTF 正文转换；在 `.ods` 中提取 `<office:annotation>` 单元格批注并输出至 `### Notes`；在 `.odt` 中解析内嵌 `<office:spreadsheet>`/`<office:text>` 对象替代 `.bin` 替换图，并将 `.odt`/`.doc` 浮动锚定图片与正文分离不再贴字或劈断单词；对 Word 6.0/95（`0xA5DC`）与 PowerPoint 95 给出明确的不支持格式提示而非误报文件损坏或静默空输出。
+- **PDF CFF/Type1C 内置编码、窄分栏与 `wrapfigure` 排版、次级正文字号标题保护及词干/单换行断词还原**：为省略 `/BaseEncoding` 的 Type 1 字体解析嵌入 `/FontFile3`（`Type1C`）的 CFF Top DICT `Encoding` 表，还原丢失的 `ff`/`fi`/`fl`/`ffi`/`ffl` 连字；优化 `pdf-inspector` 的 `identify_spanning_lines` 栏距阈值、窄栏距纵向佐证及双栏下方残行归并，修复 LaTeX `wrapfigure` 与紧凑双栏穿插，同时完整保留两端对齐大标题与单栏 `\paragraph` 1em 行内标题；排除占比较高的次级正文字号与多句长段误判为标题；支持单换行（`evalu-\n ated`、`bet-\n ter`）、文档词干屈折佐证及扩展粘着后缀的 PDF 断词合并。
+- **RTF 组内 `\*` 正文保留与 PPTX 演讲者备注表格/嵌入对象提取**：按 RTF 1.9 规范仅在分组起始（`{\*\dest ...}`）触发 `\*` 忽略目标抑制，修复组内 `\cs7` 前出现 `\*` 导致整段正文丢失的问题；从 PPTX 演讲者备注中提取 `<p:graphicFrame>` 表格、图表、SmartArt 与嵌入 OLE 对象（如 Excel 工作表），并省略空白的 `### Notes:` 标题（避免空备注标题劫持 frontmatter `title`）。
+- **对照视图 URL 快照处理与 PDF 表格单元格/书签联动**：将不可预览的文档链接（`.docx`/`.pptx`/`.xlsx`/二进制响应）直接标记为 `unsupported_format` 避免重复抓取，静态抓取未返回 HTML/PDF（如 `text/markdown`、`text/plain`）时回退至浏览器快照，并避免生成重复的 `.html.html` 文件名；将按需 `POST /original/capture` 状态提升至模块级以去重并发请求并在切换标签页时保留加载态与本地化错误详情；新增无表头横线表与跨页 PDF 表格的单元格级联动、双向滚动防回环、PDF 书签大纲联动 Markdown、桌面端点击重新聚焦及跨 `content-visibility` 分块的双 rAF 定位校准。
+- **发版前全仓双模型审计加固（Windows 原生壳、WiX MSI、核心解析器与对照抓取）**：为 Windows 单实例命名管道增加会话隔离、属主限定 DACL（`PIPE_REJECT_REMOTE_CLIENTS`）与取消重叠 I/O 排空，修复 COM 同步失败双重释放、退出期线程汇合、`CREATE_NEW` 独占 PDF 临时文件、下载不预先删除目标与动态可执行路径解析；统一 WiX 多语言 `ProductCode` 并启用 `IgnoreLanguage="yes"`，移除会误杀独立 CLI 进程的 `CloseApplication`，并将 Windows 版本资源编译收敛至 `CARGO_CFG_TARGET_ENV == "msvc"`；为 ODF 嵌入对象补齐环路/数量/字节预算防护、相对路径解析与合并单元格精确批注坐标；为 PDF Form XObject 增加解码缓存与预算上限、将松弛溢出单元格钳位至表边界并将 `identify_spanning_lines` 纵向佐证优化为 `O(log N + k)`；收紧 `.msg` LZFu 长度校验并支持 HTML 封装中的 UTF-16 代理对解码；在抓取路径保留浏览器错误与超限 PDF 显式提示，按 `features.original_capture` 门控重试按钮，修复 `useOriginal` 迟到 GET 覆写与切换令牌缓存失效，改进重名书签跳转，并剪枝对照表格二次扫描路径。
+
 ## [2.4.1] - 2026-12-11
 
 2.4.0 后的实测质量修复、桌面版正式分发与工作台体验打磨版本：在 GitHub Release 中随 CLI 归档一并发布 macOS、Windows、Linux 桌面版安装包并补齐 macOS 原生应用内更新，实现 CLI（`markitai serve`）与桌面版（`--supervised`）共用 `MARKITAI_HOME` 无冲突共存，新增对照页 URL 按需快照预览与工作台模型批量编辑，拆分 `agy/` 与 `cursor-agent/` 思考等级变体并动态返回分 Provider/分模型 `reasoning_efforts`（含 Codex `ultra`），修复学术 PDF 竖排页边标识误升标题与 Form XObject 矢量/SMask 遮罩图表成图，恢复 2026 年底 X 静态多图提取，并收紧远程图片隐私提示。获取 2.4.1 请运行 `markitai update`（2.2.0 及以后）、在 macOS 桌面端点击「检查更新…」，或按原来的安装方式更新：重新运行安装命令，或执行 `uv tool upgrade markitai` / `pip install -U markitai`。
