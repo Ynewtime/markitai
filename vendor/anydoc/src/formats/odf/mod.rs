@@ -1210,4 +1210,83 @@ mod tests {
             Err(ConvertError::ResourceLimit { .. })
         ));
     }
+
+    #[test]
+    fn ods_cell_annotations_emit_notes_section() {
+        let content = r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+            xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <office:body><office:spreadsheet>
+              <table:table table:name="Sheet1">
+                <table:table-row>
+                  <table:table-cell office:value-type="string">
+                    <office:annotation>
+                      <dc:creator>Alice</dc:creator>
+                      <text:p>Check figure</text:p>
+                    </office:annotation>
+                    <text:p>42</text:p>
+                  </table:table-cell>
+                  <table:table-cell office:value-type="string">
+                    <office:annotation>
+                      <text:p>No author note</text:p>
+                    </office:annotation>
+                    <text:p>Total</text:p>
+                  </table:table-cell>
+                </table:table-row>
+              </table:table>
+            </office:spreadsheet></office:body></office:document-content>"#;
+        let doc = parse(&odt_with_content(content)).unwrap();
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("### Notes"), "{md}");
+        assert!(md.contains("- A1: Alice: Check figure"), "{md}");
+        assert!(md.contains("- B1: No author note"), "{md}");
+    }
+
+    #[test]
+    fn odt_embedded_spreadsheet_object_replaces_metafile_and_floating_image_separates() {
+        use std::io::Write as _;
+        let main_xml = r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+            xmlns:xlink="http://www.w3.org/1999/xlink">
+            <office:body><office:text>
+              <text:p><draw:frame text:anchor-type="paragraph"><draw:object xlink:href="./Object 1"/><draw:image xlink:href="./ObjectReplacements/Object 1"/></draw:frame>Reference to the title</text:p>
+            </office:text></office:body></office:document-content>"#;
+        let obj_xml = r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+            <office:body><office:spreadsheet>
+              <table:table table:name="Sheet1">
+                <table:table-row>
+                  <table:table-cell office:value-type="string"><text:p>Item</text:p></table:table-cell>
+                  <table:table-cell office:value-type="string"><text:p>Value</text:p></table:table-cell>
+                </table:table-row>
+                <table:table-row>
+                  <table:table-cell office:value-type="string"><text:p>Alpha</text:p></table:table-cell>
+                  <table:table-cell office:value-type="float" office:value="7"><text:p>7</text:p></table:table-cell>
+                </table:table-row>
+              </table:table>
+            </office:spreadsheet></office:body></office:document-content>"#;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        for (path, bytes) in [
+            ("content.xml", main_xml.as_bytes()),
+            ("Object 1/content.xml", obj_xml.as_bytes()),
+            ("ObjectReplacements/Object 1", b"VCLMTF\x00\x01".as_slice()),
+        ] {
+            zip.start_file(path, opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let doc = parse(&bytes).unwrap();
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("Reference to the title"), "{md}");
+        assert!(md.contains("| Item | Value |"), "{md}");
+        assert!(md.contains("| Alpha | 7 |"), "{md}");
+        assert!(doc.assets.is_empty(), "replacement metafile should not be extracted");
+    }
 }

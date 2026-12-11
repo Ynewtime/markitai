@@ -944,22 +944,43 @@ pub(super) fn walk_frame(
         boxes.extend(chart);
         return Ok(());
     }
+    if let Some(object) = frame.find(ns::DRAW, "object")
+        && let Some(embedded) = embedded_object_blocks(ctx, object)?
+    {
+        boxes.extend(embedded);
+        return Ok(());
+    }
     let alt = frame
         .first_descendant(ns::SVG_COMPAT, "title")
         .map(|t| t.text())
         .or_else(|| frame.first_descendant(ns::SVG_COMPAT, "desc").map(|d| d.text()))
         .unwrap_or_default();
     let alt = clean_text(alt.trim());
+    let floating = matches!(
+        frame.attr(ns::TEXT, "anchor-type"),
+        Some("paragraph" | "page" | "frame" | "char")
+    );
     if let Some(image) = frame.first_descendant(ns::DRAW, "image") {
         let href = image.attr(ns::XLINK, "href").unwrap_or("");
         let source = load_image(ctx, href)?;
         if source.is_some() || !alt.is_empty() {
-            out.push(Inline::Image { alt, source: source.unwrap_or(ImageSource::Unavailable) });
+            let inline =
+                Inline::Image { alt, source: source.unwrap_or(ImageSource::Unavailable) };
+            if floating {
+                boxes.push(Block::Paragraph(vec![inline]));
+            } else {
+                out.push(inline);
+            }
         }
         return Ok(());
     }
     if !alt.is_empty() {
-        out.push(Inline::Image { alt, source: ImageSource::Unavailable });
+        let inline = Inline::Image { alt, source: ImageSource::Unavailable };
+        if floating {
+            boxes.push(Block::Paragraph(vec![inline]));
+        } else {
+            out.push(inline);
+        }
     }
     Ok(())
 }
@@ -1039,6 +1060,57 @@ pub(super) fn chart_blocks(
                 other => blocks.push(other),
             }
         }
+    }
+    Ok(Some(blocks))
+}
+
+/// markitai: read an embedded OpenDocument spreadsheet or text sub-document
+/// inside a `draw:object` (e.g. an embedded Calc sheet in `Object 1/content.xml`
+/// inside an `.odt`), instead of falling back to its opaque StarView `.bin`
+/// replacement image. Bounded in recursion depth by `ctx.note_depth`.
+fn embedded_object_blocks(
+    ctx: &Ctx,
+    object: &Element,
+) -> Result<Option<Vec<Block>>, ConvertError> {
+    if ctx.note_depth.get() >= 4 {
+        return Ok(None);
+    }
+    let href = object.attr(ns::XLINK, "href").unwrap_or("");
+    if href.is_empty() || crate::shared::uri::is_absolute_uri(href) {
+        return Ok(None);
+    }
+    let Ok(target) = crate::package::path::resolve("content.xml", &format!("{href}/content.xml"))
+    else {
+        return Ok(None);
+    };
+    let Some(content_tree) = ctx.pkg.borrow_mut().optional_xml_part(&target.path)? else {
+        return Ok(None);
+    };
+    let Some(body) = content_tree
+        .find(ns::OFFICE, "document-content")
+        .and_then(|d| d.find(ns::OFFICE, "body"))
+    else {
+        return Ok(None);
+    };
+    let styles_tree = crate::package::path::resolve("content.xml", &format!("{href}/styles.xml"))
+        .ok()
+        .and_then(|p| ctx.pkg.borrow_mut().optional_xml_part(&p.path).ok().flatten());
+    let mut sub_styles = OdfStyles::default();
+    if let Some(tree) = &styles_tree {
+        sub_styles.collect(tree);
+    }
+    sub_styles.collect(&content_tree);
+    let sub_ctx = Ctx::new(&sub_styles, ctx.pkg, ctx.assets);
+    sub_ctx.note_depth.set(ctx.note_depth.get() + 1);
+    let blocks = if let Some(sheet) = body.find(ns::OFFICE, "spreadsheet") {
+        super::table::parse_spreadsheet(sheet, &sub_ctx)?
+    } else if let Some(text) = body.find(ns::OFFICE, "text") {
+        parse_container(text, &sub_ctx)?
+    } else {
+        return Ok(None);
+    };
+    if blocks.is_empty() {
+        return Ok(None);
     }
     Ok(Some(blocks))
 }

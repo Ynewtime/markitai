@@ -610,18 +610,24 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
     } else {
         String::new()
     };
+    let compressed_rtf = if plain.is_empty() && html.is_empty() {
+        reader.binary(root, 0x1009, MAX_TEXT)?
+    } else {
+        None
+    };
     let attachments = attachments(&mut reader, codepage, &mut document.warnings)?;
     let mut shown = HashSet::new();
-    let body = if !plain.is_empty() {
-        plain
-    } else if !html.is_empty() {
+    let render_html = |html_source: &str,
+                       shown: &mut HashSet<String>,
+                       warnings: &mut Vec<String>|
+     -> Result<String> {
         let mut ids = mail::ContentIds::default();
         for (index, attachment) in attachments.iter().enumerate() {
             ids.insert(&attachment.cid, index);
         }
         let mut bound = HashSet::new();
         let body = mail::html_with_content_ids(
-            &html,
+            html_source,
             |target| {
                 let index = ids.lookup(target)?;
                 bound.insert(index);
@@ -632,7 +638,7 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
                     "MSG HTML image reference {target:?} has no unambiguous attachment Content-ID; the reference was retained."
                 )
             },
-            &mut document.warnings,
+            warnings,
         )?;
         let images: HashSet<_> = crate::output_profiles::image_references(&body)
             .iter()
@@ -644,14 +650,48 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
                 shown.insert(name.clone());
             }
         }
-        body
+        Ok(body)
+    };
+    let body = if !plain.is_empty() {
+        plain
+    } else if !html.is_empty() {
+        render_html(&html, &mut shown, &mut document.warnings)?
+    } else if let Some(rtf_compressed) = compressed_rtf {
+        match decompress_rtf(&rtf_compressed) {
+            Some(rtf_bytes) => {
+                if let Some(encapsulated_html) =
+                    extract_encapsulated_html(&rtf_bytes, properties.integer(0x3fde).or(codepage))
+                {
+                    render_html(&encapsulated_html, &mut shown, &mut document.warnings)?
+                } else {
+                    match super::native::extract(&rtf_bytes, "rtf") {
+                        Ok(rtf_doc) => {
+                            document.warnings.extend(rtf_doc.warnings);
+                            document.assets.extend(rtf_doc.assets);
+                            rtf_doc.markdown
+                        }
+                        Err(err) => {
+                            document.warnings.push(format!(
+                                "MSG has no readable body: its RTF body could not be converted ({err}); only headers and supported attachments were converted."
+                            ));
+                            String::new()
+                        }
+                    }
+                }
+            }
+            None => {
+                document.warnings.push(
+                    "MSG has no readable body: its compressed RTF body could not be decoded; only headers and supported attachments were converted."
+                        .into(),
+                );
+                String::new()
+            }
+        }
     } else {
-        let reason = if reader.compound.is_stream(root.join("__substg1.0_10090102")) {
-            "its body is only stored as RTF, which this MSG reader does not yet decode"
-        } else {
-            "it has no plain-text or HTML body"
-        };
-        document.warnings.push(format!("MSG has no readable body: {reason}; only headers and supported attachments were converted."));
+        document.warnings.push(
+            "MSG has no readable body: it has no plain-text, HTML, or RTF body; only headers and supported attachments were converted."
+                .into(),
+        );
         String::new()
     };
     let headers = [("From", &from), ("To", &display[0]), ("Subject", &subject)]
@@ -684,6 +724,341 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
         .metadata
         .insert("converter".into(), "native-msg".into());
     Ok((document, originals))
+}
+
+/// Decompress an MS-OXRTFCP `PidTagRtfCompressed` (`0x10090102`) payload.
+///
+/// Supports both `MELA` (uncompressed) and `LZFu` (LZ77 with the standard
+/// 207-byte preloaded RTF dictionary in a 4096-byte ring buffer), capping the
+/// expanded output at [`MAX_TEXT`] bytes.
+fn decompress_rtf(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 16 {
+        return None;
+    }
+    let comp_size = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
+    let raw_size = u32::from_le_bytes(data[4..8].try_into().ok()?) as usize;
+    let magic = &data[8..12];
+    let max_out = MAX_TEXT as usize;
+    if raw_size == 0 || raw_size > max_out {
+        return None;
+    }
+    match magic {
+        b"MELA" => {
+            let avail = data.len().saturating_sub(16);
+            if avail < raw_size {
+                return None;
+            }
+            Some(data[16..16 + raw_size].to_vec())
+        }
+        b"LZFu" => {
+            const INIT_DICT: &[u8] = b"{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}\
+{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \
+\\fdecor MS Sans SerifSymbolArialTimes New RomanCourier\
+{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx";
+            let mut ring = [0u8; 4096];
+            ring[..INIT_DICT.len()].copy_from_slice(INIT_DICT);
+            let mut write_pos = INIT_DICT.len();
+            let mut out = Vec::with_capacity(raw_size.min(65536));
+            let end = data.len().min(comp_size.saturating_add(4));
+            let mut pos = 16usize;
+            while pos < end && out.len() < raw_size {
+                let flags = data[pos];
+                pos += 1;
+                for bit in 0..8 {
+                    if pos >= end || out.len() >= raw_size {
+                        break;
+                    }
+                    if (flags >> bit) & 1 != 0 {
+                        if pos + 2 > end {
+                            return None;
+                        }
+                        let reference = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+                        pos += 2;
+                        let mut offset = (reference >> 4) & 0x0FFF;
+                        let length = (reference & 0x0F) + 2;
+                        if offset == write_pos {
+                            return (!out.is_empty()).then_some(out);
+                        }
+                        for _ in 0..length {
+                            let byte = ring[offset];
+                            out.push(byte);
+                            ring[write_pos] = byte;
+                            write_pos = (write_pos + 1) & 0x0FFF;
+                            offset = (offset + 1) & 0x0FFF;
+                            if out.len() >= max_out {
+                                return Some(out);
+                            }
+                        }
+                    } else {
+                        let byte = data[pos];
+                        pos += 1;
+                        out.push(byte);
+                        ring[write_pos] = byte;
+                        write_pos = (write_pos + 1) & 0x0FFF;
+                    }
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Extract encapsulated HTML from an MS-OXRTFEX `\fromhtml1` RTF body.
+///
+/// Returns `None` when the RTF stream is native RTF rather than HTML
+/// encapsulated in RTF. Preserves `{\*\htmltag... <markup>}` payloads,
+/// ignores `\htmlrtf ... \htmlrtf0` shadow formatting spans and non-HTML
+/// destination groups (`\fonttbl`, `\colortbl`, etc.), and decodes `\'XX`
+/// codepage bytes and `\uN` Unicode escapes into UTF-8.
+fn extract_encapsulated_html(rtf: &[u8], fallback_cp: Option<u32>) -> Option<String> {
+    let header_len = rtf.len().min(2048);
+    let header = String::from_utf8_lossy(&rtf[..header_len]);
+    if !header.contains("\\fromhtml") {
+        return None;
+    }
+    let cp = parse_rtf_ansicpg(&header).or(fallback_cp);
+    let encoding = cp
+        .and_then(codepage_encoding)
+        .unwrap_or(encoding_rs::WINDOWS_1252);
+
+    #[derive(Clone, Copy)]
+    struct GroupState {
+        uc: usize,
+        in_htmltag: bool,
+        ignored: bool,
+    }
+
+    let mut stack = vec![GroupState {
+        uc: 1,
+        in_htmltag: false,
+        ignored: false,
+    }];
+    let mut html_rtf_suppress = false;
+    let mut out = String::new();
+    let mut ansi_buf: Vec<u8> = Vec::new();
+    let flush_ansi = |ansi_buf: &mut Vec<u8>, out: &mut String| {
+        if !ansi_buf.is_empty() {
+            let (decoded, _, _) = encoding.decode(ansi_buf);
+            out.push_str(&decoded);
+            ansi_buf.clear();
+        }
+    };
+
+    let mut i = 0usize;
+    let mut skip_chars = 0usize;
+    while i < rtf.len() {
+        let state = *stack.last().unwrap();
+        let b = rtf[i];
+        match b {
+            b'{' => {
+                flush_ansi(&mut ansi_buf, &mut out);
+                let mut child = state;
+                child.in_htmltag = false;
+                i += 1;
+                // Peek for `\*` ignorable destination or known non-body groups.
+                if rtf.get(i..i + 2) == Some(b"\\*") {
+                    let after_star = i + 2;
+                    let mut j = after_star;
+                    while j < rtf.len() && rtf[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if rtf.get(j..j + 8) == Some(b"\\htmltag") {
+                        // `{\*\htmltag<digits>[ ]<raw html>}`: advance past tag word + optional single space.
+                        j += 8;
+                        while j < rtf.len() && (rtf[j].is_ascii_digit() || rtf[j] == b'-') {
+                            j += 1;
+                        }
+                        if j < rtf.len() && rtf[j] == b' ' {
+                            j += 1;
+                        }
+                        child.in_htmltag = true;
+                        child.ignored = false;
+                        i = j;
+                    } else {
+                        child.ignored = true;
+                        i = after_star;
+                    }
+                } else if rtf.get(i) == Some(&b'\\') {
+                    let mut j = i + 1;
+                    while j < rtf.len() && rtf[j].is_ascii_alphabetic() {
+                        j += 1;
+                    }
+                    let word = &rtf[i + 1..j];
+                    if matches!(
+                        word,
+                        b"fonttbl"
+                            | b"colortbl"
+                            | b"stylesheet"
+                            | b"info"
+                            | b"listtable"
+                            | b"listoverridetable"
+                            | b"pict"
+                            | b"object"
+                            | b"header"
+                            | b"footer"
+                    ) {
+                        child.ignored = true;
+                    }
+                }
+                stack.push(child);
+            }
+            b'}' => {
+                flush_ansi(&mut ansi_buf, &mut out);
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                i += 1;
+            }
+            b'\r' | b'\n' => {
+                i += 1;
+            }
+            b'\\' => {
+                i += 1;
+                if i >= rtf.len() {
+                    break;
+                }
+                let next = rtf[i];
+                if next == b'\'' {
+                    // Hex escape `\'XX`.
+                    if i + 2 < rtf.len()
+                        && let Ok(hex) = std::str::from_utf8(&rtf[i + 1..i + 3])
+                        && let Ok(byte) = u8::from_str_radix(hex, 16)
+                    {
+                        i += 3;
+                        if skip_chars > 0 {
+                            skip_chars -= 1;
+                        } else if !state.ignored && (!html_rtf_suppress || state.in_htmltag) {
+                            ansi_buf.push(byte);
+                        }
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if !next.is_ascii_alphabetic() {
+                    i += 1;
+                    if skip_chars > 0 {
+                        skip_chars -= 1;
+                        continue;
+                    }
+                    if !state.ignored && (!html_rtf_suppress || state.in_htmltag) {
+                        match next {
+                            b'\\' | b'{' | b'}' => {
+                                flush_ansi(&mut ansi_buf, &mut out);
+                                out.push(next as char);
+                            }
+                            b'~' => {
+                                flush_ansi(&mut ansi_buf, &mut out);
+                                out.push('\u{00A0}');
+                            }
+                            b'_' => {
+                                flush_ansi(&mut ansi_buf, &mut out);
+                                out.push('-');
+                            }
+                            b'\r' | b'\n' => {
+                                flush_ansi(&mut ansi_buf, &mut out);
+                                out.push('\n');
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                // Control word: ASCII letters + optional signed decimal param + optional delimiting space.
+                let wstart = i;
+                while i < rtf.len() && rtf[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let word = &rtf[wstart..i];
+                let pstart = i;
+                if i < rtf.len() && (rtf[i] == b'-' || rtf[i].is_ascii_digit()) {
+                    i += 1;
+                    while i < rtf.len() && rtf[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                let param: Option<i32> = std::str::from_utf8(&rtf[pstart..i])
+                    .ok()
+                    .and_then(|s| s.parse().ok());
+                if i < rtf.len() && rtf[i] == b' ' {
+                    i += 1;
+                }
+                match word {
+                    b"htmlrtf" => {
+                        html_rtf_suppress = param != Some(0);
+                    }
+                    b"uc" => {
+                        if let Some(n) = param
+                            && n >= 0
+                            && let Some(top) = stack.last_mut()
+                        {
+                            top.uc = n as usize;
+                        }
+                    }
+                    b"u" => {
+                        if let Some(n) = param {
+                            let code = if n < 0 { (n + 65536) as u32 } else { n as u32 };
+                            if !state.ignored
+                                && (!html_rtf_suppress || state.in_htmltag)
+                                && let Some(ch) = char::from_u32(code)
+                            {
+                                flush_ansi(&mut ansi_buf, &mut out);
+                                out.push(ch);
+                            }
+                            skip_chars = state.uc;
+                        }
+                    }
+                    b"par" | b"line"
+                        if !state.ignored && (!html_rtf_suppress || state.in_htmltag) =>
+                    {
+                        flush_ansi(&mut ansi_buf, &mut out);
+                        out.push('\n');
+                    }
+                    b"tab" if !state.ignored && (!html_rtf_suppress || state.in_htmltag) => {
+                        flush_ansi(&mut ansi_buf, &mut out);
+                        out.push('\t');
+                    }
+                    b"lquote" | b"rquote" | b"ldblquote" | b"rdblquote" | b"endash" | b"emdash"
+                    | b"bullet"
+                        if !state.ignored && (!html_rtf_suppress || state.in_htmltag) =>
+                    {
+                        flush_ansi(&mut ansi_buf, &mut out);
+                        let ch = match word {
+                            b"lquote" => '\u{2018}',
+                            b"rquote" => '\u{2019}',
+                            b"ldblquote" => '\u{201C}',
+                            b"rdblquote" => '\u{201D}',
+                            b"endash" => '\u{2013}',
+                            b"emdash" => '\u{2014}',
+                            _ => '\u{2022}',
+                        };
+                        out.push(ch);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                i += 1;
+                if skip_chars > 0 {
+                    skip_chars -= 1;
+                } else if !state.ignored && (!html_rtf_suppress || state.in_htmltag) {
+                    ansi_buf.push(b);
+                }
+            }
+        }
+    }
+    flush_ansi(&mut ansi_buf, &mut out);
+    Some(out)
+}
+
+fn parse_rtf_ansicpg(header: &str) -> Option<u32> {
+    let idx = header.find("\\ansicpg")?;
+    let digits: String = header[idx + 8..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
 }
 
 #[cfg(test)]
@@ -1097,5 +1472,64 @@ mod tests {
             "{}",
             cjk_doc.markdown
         );
+    }
+
+    #[test]
+    fn compressed_rtf_only_msg_decodes_mela_and_lzfu_html_and_native_rtf() {
+        let pack_mela = |raw: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&((raw.len() + 12) as u32).to_le_bytes());
+            buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            buf.extend_from_slice(b"MELA");
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(raw);
+            buf
+        };
+        let pack_lzfu_literals = |raw: &[u8]| -> Vec<u8> {
+            let mut payload = Vec::new();
+            for chunk in raw.chunks(8) {
+                payload.push(0u8); // all 8 tokens are literal bytes
+                payload.extend_from_slice(chunk);
+            }
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&((payload.len() + 12) as u32).to_le_bytes());
+            buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            buf.extend_from_slice(b"LZFu");
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&payload);
+            buf
+        };
+
+        // 1. Native RTF stored uncompressed (MELA) when plain & HTML are absent.
+        let native_rtf =
+            br"{\rtf1\ansi\deff0{\fonttbl{\f0 Arial;}}\pard Hello from {\b compressed RTF}!\par}";
+        let mela_msg = message(vec![
+            ("/__properties_version1.0", property_stream(32, &[])),
+            ("/__substg1.0_0037001F", utf16("RTF MELA Test")),
+            ("/__substg1.0_10090102", pack_mela(native_rtf)),
+        ]);
+        let doc1 = extract(&mela_msg).unwrap();
+        assert!(doc1.warnings.is_empty(), "warnings: {:?}", doc1.warnings);
+        assert!(
+            doc1.markdown.contains("Hello from **compressed RTF**!"),
+            "{}",
+            doc1.markdown
+        );
+
+        // 2. Encapsulated HTML (\fromhtml1) stored in LZFu compressed RTF.
+        let encap_rtf = br"{\rtf1\ansi\ansicpg1252\fromhtml1{\fonttbl{\f0 Arial;}}{\*\htmltag19 <html><body>}{\*\htmltag64 <p>}Quarterly {\*\htmltag148 <b>}Summary{\*\htmltag156 </b>}\htmlrtf shadow\htmlrtf0 {\*\htmltag72 </p>}{\*\htmltag27 </body></html>}}";
+        let lzfu_msg = message(vec![
+            ("/__properties_version1.0", property_stream(32, &[])),
+            ("/__substg1.0_0037001F", utf16("RTF HTML Test")),
+            ("/__substg1.0_10090102", pack_lzfu_literals(encap_rtf)),
+        ]);
+        let doc2 = extract(&lzfu_msg).unwrap();
+        assert!(doc2.warnings.is_empty(), "warnings: {:?}", doc2.warnings);
+        assert!(
+            doc2.markdown.contains("Quarterly **Summary**"),
+            "{}",
+            doc2.markdown
+        );
+        assert!(!doc2.markdown.contains("shadow"), "{}", doc2.markdown);
     }
 }

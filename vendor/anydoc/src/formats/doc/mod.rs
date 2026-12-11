@@ -43,7 +43,14 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         .map_err(|e| ConvertError::malformed(format!("not an OLE2 compound file: {e}")))?;
 
     let word_doc = read_ole_stream(&mut ole, "WordDocument")?;
-    if get_u16(&word_doc, 0) != Some(0xA5EC) {
+    let fib_magic = get_u16(&word_doc, 0);
+    if fib_magic == Some(0xA5DC) {
+        return Err(ConvertError::Unsupported(
+            "Word 6.0/95 binary (.doc) is not supported; save as Word 97-2003 (.doc) or .docx"
+                .to_string(),
+        ));
+    }
+    if fib_magic != Some(0xA5EC) {
         return Err(ConvertError::malformed_part("WordDocument", "invalid FIB magic".to_string()));
     }
     let flags = get_u16(&word_doc, 0x0A).unwrap_or(0);
@@ -974,7 +981,15 @@ impl Assembler<'_> {
                         if !self.fields.exposes(i) || !self.object_props(fc, i).is_special() {
                             self.object_warning(i, "picture anchor is hidden by its field or lacks CFSpec; data not read");
                         } else if let Some(image) = self.pictures.image_at(i, &self.assets)? {
-                            para.push_inline(image);
+                            // markitai: a floating picture's `\u{8}` anchor can sit mid-word
+                            // or at a paragraph edge; emitting it as a trailing paragraph
+                            // block (like floating textboxes) keeps prose intact unless it
+                            // is inside an active field result (e.g. a hyperlinked picture).
+                            if para.fields.is_empty() {
+                                para.objects.push(Block::Paragraph(vec![image]));
+                            } else {
+                                para.push_inline(image);
+                            }
                         } else {
                             self.object_warning(
                                 i,
@@ -1667,5 +1682,19 @@ mod tests {
                 "p:Indented after the body.",
             ]
         );
+    }
+
+    #[test]
+    fn word_95_fib_reports_unsupported_instead_of_malformed() {
+        use std::io::Write as _;
+        let mut ole = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        let mut wd = vec![0u8; 64];
+        wd[0..2].copy_from_slice(&0xA5DCu16.to_le_bytes());
+        wd[2..4].copy_from_slice(&0x0065u16.to_le_bytes());
+        ole.create_stream("/WordDocument").unwrap().write_all(&wd).unwrap();
+        let bytes = ole.into_inner().into_inner();
+        let err = parse(&bytes).unwrap_err();
+        assert!(matches!(err, ConvertError::Unsupported(_)), "{err:?}");
+        assert!(err.to_string().contains("Word 6.0/95"), "{err}");
     }
 }

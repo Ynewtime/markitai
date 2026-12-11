@@ -10,14 +10,26 @@
 
 use crate::error::ConvertError;
 use crate::formats::odf::text::{Ctx, parse_container, sheet_drawing};
-use crate::model::{Block, Cell, GridBuilder, Inline, TableKind};
+use crate::model::{Block, Cell, GridBuilder, Inline, List, ListItem, TableKind};
 use crate::package::limits;
 use crate::package::xml::{Element, ns};
 use crate::shared::header::resolve_header_rows;
-use crate::shared::text::clean_text;
+use crate::shared::list::MarkerKind;
+use crate::shared::text::{clean_text, collapse_ws};
 use std::collections::HashMap;
 
+const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
+const MAX_SHEET_NOTES: usize = 10_000;
+
 pub fn parse_table(elem: &Element, ctx: &Ctx) -> Result<Vec<Block>, ConvertError> {
+    parse_table_inner(elem, ctx, false)
+}
+
+fn parse_table_inner(
+    elem: &Element,
+    ctx: &Ctx,
+    collect_notes: bool,
+) -> Result<Vec<Block>, ConvertError> {
     let mut state = TableState {
         builder: GridBuilder::new(),
         expansion: 0,
@@ -26,6 +38,8 @@ pub fn parse_table(elem: &Element, ctx: &Ctx) -> Result<Vec<Block>, ConvertError
         header_rows: 0,
         rows_emitted: 0,
         checkboxes: read_checkboxes(elem),
+        collect_notes,
+        notes: Vec::new(),
     };
     walk_rows(elem, ctx, &mut state, true)?;
     let mut table = state.builder.finish(TableKind::Data);
@@ -41,7 +55,35 @@ pub fn parse_table(elem: &Element, ctx: &Ctx) -> Result<Vec<Block>, ConvertError
             blocks.extend(drawing_blocks(shapes, ctx)?);
         }
     }
+    if !state.notes.is_empty() {
+        blocks.push(Block::heading(3, vec![Inline::plain("Notes")]));
+        let items = state
+            .notes
+            .into_iter()
+            .map(|(row, col, text)| ListItem {
+                blocks: vec![Block::Paragraph(vec![Inline::plain(format!(
+                    "{}: {text}",
+                    cell_reference(row, col)
+                ))])],
+                marker_label: None,
+            })
+            .collect();
+        blocks.push(Block::List(List { marker: MarkerKind::Bullet, start: 1, items }));
+    }
     Ok(blocks)
+}
+
+fn cell_reference(row: u32, col: u32) -> String {
+    let mut letters = Vec::new();
+    let mut n = col + 1;
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        letters.push(char::from(b'A' + rem as u8));
+        n = (n - 1) / 26;
+    }
+    letters.reverse();
+    let col_name: String = letters.into_iter().collect();
+    format!("{col_name}{}", row + 1)
 }
 
 struct TableState {
@@ -56,6 +98,10 @@ struct TableState {
     /// The sheet's form checkboxes by control id, as the inlines a
     /// `draw:control` in a cell expands to.
     checkboxes: HashMap<String, Vec<Inline>>,
+    /// markitai: extract `<office:annotation>` cell notes when reading an ODS
+    /// spreadsheet table (not an ODT prose table).
+    collect_notes: bool,
+    notes: Vec<(u32, u32, String)>,
 }
 
 /// Checkbox controls declared in the table's `office:forms`. The mixed
@@ -135,7 +181,14 @@ impl TableState {
 /// One parsed cell of a row template, reused across row repeats.
 enum RowCell {
     Covered { repeat: u64 },
-    Cell { repeat: u64, col_span: u32, row_span: u32, blocks: Vec<Block>, bytes: u64 },
+    Cell {
+        repeat: u64,
+        col_span: u32,
+        row_span: u32,
+        blocks: Vec<Block>,
+        bytes: u64,
+        notes: Vec<String>,
+    },
 }
 
 /// Approximate retained text bytes of parsed cell content.
@@ -243,7 +296,7 @@ fn emit_row(
     // Parse the row template exactly once: repeated rows clone the parsed
     // cells instead of reparsing, so per-parse side effects (notes, assets)
     // happen once and the duplicated text bytes are charged up front.
-    let cells = parse_row_cells(row, ctx, &state.checkboxes)?;
+    let cells = parse_row_cells(row, ctx, &state.checkboxes, state.collect_notes)?;
     state.charge(repeat.saturating_sub(1))?;
     for cell in &cells {
         if let RowCell::Cell { repeat: cell_repeat, bytes, .. } = cell {
@@ -252,9 +305,10 @@ fn emit_row(
         }
     }
     for _ in 0..repeat {
+        let row_idx = state.rows_emitted as u32;
         state.builder.next_row();
         state.rows_emitted += 1;
-        emit_parsed_cells(&cells, state)?;
+        emit_parsed_cells(&cells, row_idx, state)?;
     }
     Ok(())
 }
@@ -264,6 +318,7 @@ fn parse_row_cells(
     row: &Element,
     ctx: &Ctx,
     checkboxes: &HashMap<String, Vec<Inline>>,
+    collect_notes: bool,
 ) -> Result<Vec<RowCell>, ConvertError> {
     let mut out = Vec::new();
     for cell in row.child_elems() {
@@ -292,13 +347,46 @@ fn parse_row_cells(
         let mut blocks = cell_blocks(cell, ctx)?;
         append_cell_checkboxes(cell, checkboxes, &mut blocks);
         let bytes = block_bytes(&blocks);
-        out.push(RowCell::Cell { repeat, col_span, row_span, blocks, bytes });
+        let notes = if collect_notes { cell_annotations(cell) } else { Vec::new() };
+        out.push(RowCell::Cell { repeat, col_span, row_span, blocks, bytes, notes });
     }
     Ok(out)
 }
 
-fn emit_parsed_cells(cells: &[RowCell], state: &mut TableState) -> Result<(), ConvertError> {
+/// markitai: extract `<office:annotation>` notes attached to a spreadsheet cell,
+/// formatting `<dc:creator>` and `<text:p>` body text on one line like Excel notes.
+fn cell_annotations(cell: &Element) -> Vec<String> {
+    let mut out = Vec::new();
+    for annot in cell.find_all(ns::OFFICE, "annotation") {
+        let creator = annot
+            .find(DC_NS, "creator")
+            .map(|e| collapse_ws(&clean_text(&e.text())).trim().to_string())
+            .filter(|s| !s.is_empty());
+        let body = annot
+            .find_all(ns::TEXT, "p")
+            .map(|p| collapse_ws(&clean_text(&p.text())).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if body.is_empty() {
+            continue;
+        }
+        let formatted = match creator {
+            Some(author) if !body.starts_with(&author) => format!("{author}: {body}"),
+            _ => body,
+        };
+        out.push(formatted);
+    }
+    out
+}
+
+fn emit_parsed_cells(
+    cells: &[RowCell],
+    row_idx: u32,
+    state: &mut TableState,
+) -> Result<(), ConvertError> {
     let mut pending_cells: u64 = 0;
+    let mut col_idx: u64 = 0;
     for cell in cells {
         match cell {
             RowCell::Covered { repeat } => {
@@ -312,10 +400,21 @@ fn emit_parsed_cells(cells: &[RowCell], state: &mut TableState) -> Result<(), Co
                         log::debug!("covered table cell without a spanning origin");
                     }
                 }
+                col_idx = col_idx.saturating_add(*repeat);
             }
-            RowCell::Cell { repeat, col_span, row_span, blocks, .. } => {
+            RowCell::Cell { repeat, col_span, row_span, blocks, notes, .. } => {
+                if !notes.is_empty() && state.notes.len() < MAX_SHEET_NOTES {
+                    let note_col = col_idx.min(u32::MAX as u64) as u32;
+                    for note in notes {
+                        if state.notes.len() >= MAX_SHEET_NOTES {
+                            break;
+                        }
+                        state.notes.push((row_idx, note_col, note.clone()));
+                    }
+                }
                 if blocks.is_empty() && *col_span == 1 && *row_span == 1 {
                     pending_cells = pending_cells.saturating_add(*repeat);
+                    col_idx = col_idx.saturating_add(*repeat);
                     continue;
                 }
                 flush_gap(state, &mut pending_cells)?;
@@ -323,6 +422,7 @@ fn emit_parsed_cells(cells: &[RowCell], state: &mut TableState) -> Result<(), Co
                 for _ in 0..*repeat {
                     state.builder.place(Cell::spanning(blocks.clone(), *col_span, *row_span))?;
                 }
+                col_idx = col_idx.saturating_add(repeat.saturating_mul(*col_span as u64));
             }
         }
     }
@@ -478,7 +578,7 @@ pub fn parse_spreadsheet(sheet: &Element, ctx: &Ctx) -> Result<Vec<Block>, Conve
     for child in sheet.child_elems() {
         if child.is(ns::TABLE, "table") {
             let name = child.attr(ns::TABLE, "name").unwrap_or("");
-            let content = parse_table(child, ctx)?;
+            let content = parse_table_inner(child, ctx, true)?;
             if content.is_empty() {
                 continue;
             }

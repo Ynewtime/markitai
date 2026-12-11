@@ -13,6 +13,7 @@ pub(crate) mod pictures;
 mod styletext;
 
 use crate::error::ConvertError;
+use crate::formats::docx::symbols::{symbol_char, symbol_face};
 use crate::model::{
     Block, Cell, Document, GridBuilder, Inline, Style, Table, TableKind, inlines_are_empty,
 };
@@ -39,6 +40,18 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     let current_user = read_ole_stream(&mut ole, "Current User").unwrap_or_default();
     if get_u32(&current_user, 12) == Some(0xF3D1_C4DF) {
         return Err(ConvertError::Encrypted);
+    }
+    // markitai: PowerPoint 95 (4.0/7.0) stores a `PersistentStorage Directory`
+    // and 4-byte-header `PowerPoint Document` stream rather than the 97-2003
+    // OfficeArt record stream (`CurrentUserAtom` 0x0FF6). Report it explicitly
+    // instead of returning an empty 0-character document.
+    if ole.is_stream("/PersistentStorage Directory")
+        || (ole.is_stream("/Header") && record_at(&current_user, 0).is_none_or(|(_, t, _)| t != 0x0FF6))
+    {
+        return Err(ConvertError::Unsupported(
+            "PowerPoint 95 binary (.ppt) is not supported; save as PowerPoint 97-2003 (.ppt) or .pptx"
+                .to_string(),
+        ));
     }
 
     let delay = match read_ole_stream(&mut ole, "Pictures") {
@@ -117,6 +130,9 @@ struct Extractor<'a> {
     /// markitai: the embedded objects shapes may show.
     objects: ole::Objects<'a>,
     pictures: pictures::Bank<'a>,
+    /// markitai: font family names from `FontCollection` (`FontEntityAtom`s in
+    /// index order), used to map Symbol / Wingdings PUA code points to Unicode.
+    fonts: Vec<String>,
 }
 
 /// The persist-resolved layout of the presentation: slide/notes lists from
@@ -130,6 +146,8 @@ struct DocLayout<'a> {
     objects: Option<&'a [u8]>,
     drawings: Option<&'a [u8]>,
     drawings_conflict: bool,
+    /// markitai: typeface names from `DocumentContainer -> Environment -> FontCollection`.
+    fonts: Vec<String>,
 }
 
 /// Resolve the UserEditAtom chain into the persist directory and find the
@@ -189,6 +207,7 @@ fn locate_document<'a>(data: &'a [u8], current_user: &[u8]) -> Option<DocLayout<
     let drawings = drawing_groups.next().map(|(.., body)| body);
     let drawings_conflict = drawing_groups.next().is_some();
     let drawings = if drawings_conflict { None } else { drawings };
+    let fonts = collect_fonts(doc);
     Some(DocLayout {
         persist,
         slide_list,
@@ -197,7 +216,34 @@ fn locate_document<'a>(data: &'a [u8], current_user: &[u8]) -> Option<DocLayout<
         objects,
         drawings,
         drawings_conflict,
+        fonts,
     })
+}
+
+/// markitai: extract typeface names in index order from a `DocumentContainer`'s
+/// `Environment` (`0x03F2`) -> `FontCollection` (`0x07D5`) -> `FontEntityAtom`
+/// (`0x0FB7`) sequence. Each `FontEntityAtom` begins with a 64-byte
+/// NUL-terminated UTF-16LE `lfFaceName`.
+fn collect_fonts(doc: &[u8]) -> Vec<String> {
+    let Some((.., env)) = children(doc).find(|&(_, rec_type, _)| rec_type == 0x03F2) else {
+        return Vec::new();
+    };
+    let Some((.., collection)) = children(env).find(|&(_, rec_type, _)| rec_type == 0x07D5) else {
+        return Vec::new();
+    };
+    let mut fonts = Vec::new();
+    for (_, rec_type, body) in children(collection) {
+        if rec_type == 0x0FB7 {
+            fonts.push(parse_font_entity_name(body));
+        }
+    }
+    fonts
+}
+
+fn parse_font_entity_name(body: &[u8]) -> String {
+    let raw = &body[..body.len().min(64)];
+    let units: Vec<u16> = utf16le_units(raw).take_while(|&u| u != 0).collect();
+    char::decode_utf16(units).map(|r| r.unwrap_or('\u{fffd}')).collect()
 }
 
 /// One master's TxMasterStyleAtoms, keyed by text-type instance.
@@ -267,6 +313,7 @@ impl<'a> Extractor<'a> {
             self.pictures.warn("Conflicting drawing groups in the current presentation document prevent picture-bank resolution; its figures are omitted.".into());
         }
         self.masters = collect_masters(layout.master_list, &layout.persist, data);
+        self.fonts = layout.fonts;
         self.objects = ole::Objects::new(layout.objects, &layout.persist, data);
         self.walk_slide_list(layout.slide_list, &layout.persist, data, false, 0x03EE)?;
         if let Some(notes_list) = layout.notes_list {
@@ -552,6 +599,10 @@ impl<'a> Extractor<'a> {
                     pending.styles = Some(styletext::parse_style_text(body, len));
                 }
             }
+            // FontEntityAtom: record typeface names during raw-stream recovery.
+            0x0FB7 if self.recovering => {
+                self.fonts.push(parse_font_entity_name(body));
+            }
             // ExHyperlinkAtom: explicit degradation — hyperlink targets in
             // the legacy record stream are not resolved to link inlines.
             0x0FD3 => {
@@ -725,7 +776,13 @@ impl<'a> Extractor<'a> {
                     }
                 }
                 run_style = style;
-                run_text.push(c);
+                let mapped = map_symbol_char(
+                    c,
+                    char_run.and_then(|r| r.symbol_font_ref).or(d.symbol_font_ref),
+                    char_run.and_then(|r| r.font_ref).or(d.font_ref),
+                    &self.fonts,
+                );
+                run_text.push(mapped);
             }
             // Advance run cursors by the character's UTF-16 width.
             let width = c.len_utf16();
@@ -896,6 +953,34 @@ fn table_grid(cells: &mut [([i32; 4], Vec<Block>)]) -> Option<Result<Table, Conv
     // PowerPoint styles a table's first row as its header by default.
     table.header_rows = resolve_header_rows(&table, 1);
     Some(Ok(table))
+}
+
+/// markitai: translate a character set in a legacy Symbol or Wingdings font to
+/// its Unicode scalar value. PowerPoint stores symbol glyphs either in the
+/// private-use block `U+F020..=U+F0FF` (pointing `symbolFontRef` or `fontRef`
+/// at the symbol face) or as raw `U+0020..=U+00FF` code points when the whole
+/// run uses a symbol `fontRef`.
+fn map_symbol_char(
+    c: char,
+    symbol_font_ref: Option<u16>,
+    font_ref: Option<u16>,
+    fonts: &[String],
+) -> char {
+    let code = c as u32;
+    let face_of = |idx: Option<u16>| -> Option<&'static str> {
+        let name = fonts.get(idx? as usize)?;
+        symbol_face(name)
+    };
+    if (0xF020..=0xF0FF).contains(&code) {
+        if let Some(face) = face_of(symbol_font_ref).or_else(|| face_of(font_ref)) {
+            return symbol_char(face, &format!("F0{:02X}", code & 0xFF)).unwrap_or(c);
+        }
+    } else if (0x20..=0xFF).contains(&code)
+        && let Some(face) = face_of(font_ref)
+    {
+        return symbol_char(face, &format!("F0{:02X}", code & 0xFF)).unwrap_or(c);
+    }
+    c
 }
 
 // markitai: tests for the slide boundaries recorded in `Document::slide_starts`.
@@ -1192,5 +1277,34 @@ mod tests {
         let doc = parse(&deck(false)).unwrap();
         assert!(!doc.blocks.is_empty());
         assert!(doc.slide_starts.is_empty(), "{:?}", doc.slide_starts);
+    }
+
+    #[test]
+    fn symbol_and_wingdings_pua_runs_decode_to_unicode() {
+        let fonts = vec!["Arial".to_string(), "Wingdings".to_string(), "Symbol".to_string()];
+        // Symbol F0AE -> rightwards arrow (→), Wingdings F0CA -> south east arrow (↘),
+        // Wingdings F04A -> smiling face (☺).
+        assert_eq!(map_symbol_char('\u{F0AE}', Some(2), Some(0), &fonts), '→');
+        assert_eq!(map_symbol_char('\u{F0CA}', Some(1), Some(0), &fonts), '↘');
+        assert_eq!(map_symbol_char('\u{F04A}', Some(1), Some(0), &fonts), '☺');
+        // Regular ASCII characters in an Arial run with a symbolFontRef stay untouched.
+        assert_eq!(map_symbol_char('A', Some(2), Some(0), &fonts), 'A');
+        // Direct Symbol fontRef decodes ASCII byte values as Greek letters.
+        assert_eq!(map_symbol_char('a', None, Some(2), &fonts), 'α');
+    }
+
+    #[test]
+    fn powerpoint_95_reports_unsupported_instead_of_empty() {
+        let mut ole = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        ole.create_stream("PowerPoint Document")
+            .unwrap()
+            .write_all(&[0x03, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00])
+            .unwrap();
+        ole.create_stream("PersistentStorage Directory").unwrap().write_all(&[0; 16]).unwrap();
+        ole.create_stream("Current User").unwrap().write_all(b"\x04\x00\x00\x00User").unwrap();
+        let bytes = ole.into_inner().into_inner();
+        let err = parse(&bytes).unwrap_err();
+        assert!(matches!(err, ConvertError::Unsupported(_)), "{err:?}");
+        assert!(err.to_string().contains("PowerPoint 95"), "{err}");
     }
 }

@@ -85,6 +85,9 @@ fn conversion_error(error: anydoc::ConvertError) -> Error {
 }
 
 fn conversion_error_for_format(error: anydoc::ConvertError, format: anydoc::Format) -> Error {
+    if let anydoc::ConvertError::Unsupported(detail) = error {
+        return Error::Unsupported(detail);
+    }
     let hint = if format == anydoc::Format::Excel
         && matches!(
             &error,

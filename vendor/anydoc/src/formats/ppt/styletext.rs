@@ -20,6 +20,11 @@ pub struct CharProps {
     pub count: usize,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
+    /// markitai: index into the document's `FontCollection` (`fontRef`).
+    pub font_ref: Option<u16>,
+    /// markitai: symbol font index into `FontCollection` (`symbolFontRef`),
+    /// used by PowerPoint for PUA `U+F020..=U+F0FF` symbol glyphs.
+    pub symbol_font_ref: Option<u16>,
 }
 
 /// One indent level's defaults from a `TxMasterStyleAtom`, tri-state.
@@ -28,6 +33,8 @@ pub struct MasterLevel {
     pub bullet: Option<bool>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
+    pub font_ref: Option<u16>,
+    pub symbol_font_ref: Option<u16>,
 }
 
 #[derive(Debug, Default)]
@@ -72,7 +79,13 @@ pub fn parse_style_text(body: &[u8], text_len: usize) -> StyleRuns {
             break;
         };
         pos = next;
-        runs.chars.push(CharProps { count, bold: cf.bold, italic: cf.italic });
+        runs.chars.push(CharProps {
+            count,
+            bold: cf.bold,
+            italic: cf.italic,
+            font_ref: cf.font_ref,
+            symbol_font_ref: cf.symbol_font_ref,
+        });
         covered += count;
         if count == 0 {
             break;
@@ -156,6 +169,8 @@ fn parse_pf_exception(body: &[u8], mut pos: usize) -> Option<(Option<bool>, usiz
 struct CfStyle {
     bold: Option<bool>,
     italic: Option<bool>,
+    font_ref: Option<u16>,
+    symbol_font_ref: Option<u16>,
 }
 
 /// TextCFException: mask (+ optional style bitfield) + sized fields. Each
@@ -166,6 +181,8 @@ fn parse_cf_exception(body: &[u8], mut pos: usize) -> Option<(CfStyle, usize)> {
     pos += 4;
     let mut bold = None;
     let mut italic = None;
+    let mut font_ref = None;
+    let mut symbol_font_ref = None;
     if mask & 0xFFFF != 0 {
         let style = get_u16(body, pos)?;
         if mask & 0x0001 != 0 {
@@ -177,6 +194,7 @@ fn parse_cf_exception(body: &[u8], mut pos: usize) -> Option<(CfStyle, usize)> {
         pos += 2;
     }
     if mask & 0x0001_0000 != 0 {
+        font_ref = get_u16(body, pos);
         pos += 2; // fontRef
     }
     if mask & 0x0020_0000 != 0 {
@@ -186,6 +204,7 @@ fn parse_cf_exception(body: &[u8], mut pos: usize) -> Option<(CfStyle, usize)> {
         pos += 2; // ansiFontRef
     }
     if mask & 0x0080_0000 != 0 {
+        symbol_font_ref = get_u16(body, pos);
         pos += 2; // symbolFontRef
     }
     if mask & 0x0002_0000 != 0 {
@@ -200,7 +219,7 @@ fn parse_cf_exception(body: &[u8], mut pos: usize) -> Option<(CfStyle, usize)> {
     if pos > body.len() {
         return None;
     }
-    Some((CfStyle { bold, italic }, pos))
+    Some((CfStyle { bold, italic, font_ref, symbol_font_ref }, pos))
 }
 
 /// A `TxMasterStyleAtom`: per-indent-level tri-state defaults
@@ -225,7 +244,13 @@ pub fn parse_master_style(body: &[u8], instance: u16) -> Vec<MasterLevel> {
             break;
         };
         pos = next;
-        out.push(MasterLevel { bullet, bold: cf.bold, italic: cf.italic });
+        out.push(MasterLevel {
+            bullet,
+            bold: cf.bold,
+            italic: cf.italic,
+            font_ref: cf.font_ref,
+            symbol_font_ref: cf.symbol_font_ref,
+        });
     }
     out
 }

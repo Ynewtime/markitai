@@ -234,8 +234,24 @@ fn wingdings(byte: u8) -> Option<char> {
         0x76 => 0x2756, // black diamond minus white x
         0xA7 => 0x25AA, // black small square
         0xA8 => 0x25FB, // white medium square
+        // Directional arrows (verified against Wingdings.ttf post glyph names).
+        0xC3 => 0x2199, // south west arrow (arrowdwnleft1)
+        0xC4 => 0x2198, // south east arrow (arrowdwnrt1)
+        0xC5 => 0x2196, // north west arrow (arrowupleft1)
+        0xC6 => 0x2197, // north east arrow (arrowuprt1)
+        0xC7 => 0x2196, // north west arrow (arrowleftup1)
+        0xC8 => 0x2197, // north east arrow (arrowrtup1)
+        0xC9 => 0x2199, // south west arrow (arrowleftdwn1)
+        0xCA => 0x2198, // south east arrow (arrowrtdwn1)
         0xD8 => 0x27A2, // three-d top-lighted rightwards arrowhead
-        0xE0 => 0x2192, // rightwards arrow
+        0xDF | 0xE7 => 0x2190, // leftwards arrow (barb2left / barb4left)
+        0xE0 | 0xE8 => 0x2192, // rightwards arrow (barb2right / barb4right)
+        0xE1 | 0xE9 => 0x2191, // upwards arrow (barb2up / barb4up)
+        0xE2 | 0xEA => 0x2193, // downwards arrow (barb2down / barb4down)
+        0xE3 | 0xEB => 0x2196, // north west arrow (barb2nw / barb4nw)
+        0xE4 | 0xEC => 0x2197, // north east arrow (barb2ne / barb4ne)
+        0xE5 | 0xED => 0x2199, // south west arrow (barb2sw / barb4sw)
+        0xE6 | 0xEE => 0x2198, // south east arrow (barb2se / barb4se)
         0xFB => 0x2717, // ballot x
         0xFC => 0x2713, // check mark
         0xFD => 0x2612, // ballot box with x
@@ -270,6 +286,8 @@ mod tests {
         assert_eq!(symbol_char("Wingdings", "F0FC"), Some('✓'));
         assert_eq!(symbol_char("Wingdings", "F0A7"), Some('▪'));
         assert_eq!(symbol_char("Wingdings", "F0E0"), Some('→'));
+        assert_eq!(symbol_char("Wingdings", "F0CA"), Some('↘'));
+        assert_eq!(symbol_char("Wingdings", "F04A"), Some('☺'));
         // A pictograph, and a font this table does not cover.
         assert_eq!(symbol_char("Wingdings", "F021"), None);
         assert_eq!(symbol_char("Webdings", "F0FC"), None);
