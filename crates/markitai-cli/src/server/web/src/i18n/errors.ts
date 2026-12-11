@@ -82,6 +82,7 @@ const en = {
   errInvalidLabel: "The submission name is not valid. Use up to 120 characters on one line.",
   errOriginalUnavailable: "The server no longer keeps the original of this item.",
   errOriginalPageMissing: "This page of the original does not exist.",
+  errOriginalUnsupported: "This link does not serve a previewable web page or PDF.",
   errRenderFailed: "This page of the original could not be drawn.",
   errRenderBusy: "The server is drawing other pages. Try again in a moment.",
   errSettingsMissing: "This saved setting no longer exists. Refresh and try again.",
@@ -278,6 +279,7 @@ const API_REASONS: Record<string, MessageKey> = {
   invalid_label: "errInvalidLabel",
   invalid_max_bytes: "errInvalidRequest",
   original_unavailable: "errOriginalUnavailable",
+  unsupported_format: "errOriginalUnsupported",
   page_not_found: "errOriginalPageMissing",
   render_failed: "errRenderFailed",
   invalid_page_request: "errInvalidRequest",
@@ -588,6 +590,31 @@ export function serviceNote(locale: Locale, text: unknown): Described {
 export function persistenceText(locale: Locale, text: string): Described {
   const key = PERSISTENCE[text];
   return key ? { text: message(locale, key), detail: text } : { text, detail: "" };
+}
+
+/** Localized cause for an on-demand URL preview capture failure (`POST …/original/capture`).
+ * Avoids mapping capture `render_failed` to the PDF page-drawing error message; instead parses
+ * the underlying fetch/HTTP/timeout/content-type detail when present. */
+export function captureErrorText(
+  locale: Locale,
+  error: unknown,
+  fallback: (err: unknown) => Described,
+): { text: string | null; unsupported: boolean } {
+  if (!error || typeof error !== "object") return { text: null, unsupported: false };
+  const body = (error as { body?: unknown }).body;
+  const value = (body && typeof body === "object" ? body : null) as { reason?: unknown; detail?: unknown } | null;
+  const reason = typeof value?.reason === "string" ? value.reason : "";
+  const rawDetail = typeof value?.detail === "string" ? value.detail.trim() : "";
+  if (reason === "unsupported_format" || /^Unsupported URL content type:/i.test(rawDetail) || rawDetail === "no web page snapshot could be captured for this URL") {
+    return { text: message(locale, "errOriginalUnsupported"), unsupported: true };
+  }
+  if (reason === "render_failed") {
+    if (!rawDetail) return { text: null, unsupported: false };
+    const parsed = itemErrorText(locale, { error: rawDetail, kind: "url" });
+    return { text: parsed.text || rawDetail, unsupported: false };
+  }
+  const described = fallback(error);
+  return { text: described.text || null, unsupported: false };
 }
 
 /** The service could not read in the language this conversion asked for. */

@@ -3236,7 +3236,14 @@ kbd {
   box-sizing: content-box;
   transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease;
 }
+.omark.is-table {
+  z-index: 1;
+}
+.omark.is-cell {
+  z-index: 2;
+}
 .omark.is-on {
+  z-index: 3;
   border-color: var(--mark);
   background: var(--mark-wash);
 }
@@ -3260,6 +3267,10 @@ kbd {
   outline: 2px solid var(--mark);
   outline-offset: 4px;
   background: var(--mark-wash);
+}
+.doc-body td.is-linked,
+.doc-body th.is-linked {
+  outline-offset: -1px;
 }
 .compare-doc {
   display: flex;
@@ -3322,10 +3333,24 @@ kbd {
   margin-left: 4px;
 }
 .orig-frame-wrap {
+  position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;
   min-height: 0;
+}
+.orig-frame-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: var(--strip);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  pointer-events: none;
 }
 .orig-frame {
   flex: 1;

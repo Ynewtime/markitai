@@ -72,6 +72,10 @@ export interface Linked {
   kind: Target["kind"];
   /** 1-based ordinal among targets of its kind, for the label ("Table 2"). */
   ordinal: number;
+  /** Which pane initiated the link, so the opposite pane scrolls without fighting the pointer. */
+  source?: "markdown" | "original";
+  /** Monotonic click/focus counter so clicking an already-hovered block still scrolls into view. */
+  focus?: number;
 }
 
 export const NO_IDS: ReadonlySet<string> = new Set();
@@ -109,7 +113,7 @@ export function PageMarks({
     width: `${((box[2] - box[0]) / size.width) * 100}%`,
     height: `${((box[3] - box[1]) / size.height) * 100}%`,
   });
-  const counters = { heading: 0, table: 0, block: 0, image: 0 };
+  const counters = { heading: 0, table: 0, block: 0, image: 0, cell: 0 };
   return (
     <span class="page-marks">
       {targets.map(({ target }) => {
@@ -124,6 +128,10 @@ export function PageMarks({
             style={pct(spot.box)}
             onMouseEnter={() => onHover(target.id)}
             onMouseLeave={() => onHover(null)}
+            onClick={(event) => {
+              event.stopPropagation();
+              onHover(target.id);
+            }}
           >
             {on && (target.kind === "heading" || target.kind === "table") && <span class="omark-label">{target.kind === "table" ? t.tableN(ordinal) : t.headingMark}</span>}
           </span>
@@ -181,6 +189,7 @@ export function PdfViewer({
   targets,
   hover,
   onHover,
+  onOutlinePick,
   onPaired,
   header,
   phone,
@@ -194,6 +203,7 @@ export function PdfViewer({
   targets: { element: HTMLElement; target: Target }[];
   hover: Linked | null;
   onHover: (id: string | null) => void;
+  onOutlinePick?: (entry: { page: number; title?: string }) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
   /** The original's header, holding the viewer's tools. */
   header: (tools: ComponentChildren) => VNode;
@@ -486,21 +496,42 @@ export function PdfViewer({
   }, [item.key, descriptor, targets]);
   usePaired(onPaired, located.keys(), located);
 
-  // The block hovered in the Markdown comes into view on its page, at any zoom.
+  // The block hovered or clicked in the Markdown comes into view on its page, at any zoom.
   useEffect(() => {
-    const spot = hover ? located.get(hover.id) : undefined;
+    if (!hover || hover.source === "original") return;
+    const spot = located.get(hover.id);
     const node = scroller.current;
     const size = spot ? sizes[spot.page - 1] : undefined;
     if (!spot || !node || !size) return;
     const index = spot.page - 1;
-    const top = (layout.tops[index] ?? 0) + (spot.box[1] / size.height) * (layout.heights[index] ?? 0);
-    const bottom = (layout.tops[index] ?? 0) + (spot.box[3] / size.height) * (layout.heights[index] ?? 0);
+    const pageTop = layout.tops[index] ?? 0;
+    const pageHeight = layout.heights[index] ?? 0;
+    const top = pageTop + (spot.box[1] / size.height) * pageHeight;
+    const bottom = pageTop + (spot.box[3] / size.height) * pageHeight;
     const left = (layout.lefts[index] ?? 0) + (spot.box[0] / size.width) * (layout.widths[index] ?? 0);
     const right = (layout.lefts[index] ?? 0) + (spot.box[2] / size.width) * (layout.widths[index] ?? 0);
-    const target: ScrollToOptions = { behavior: "smooth" };
-    if (top < node.scrollTop + 40 || bottom > node.scrollTop + node.clientHeight - 40) target.top = Math.max(0, top - node.clientHeight / 3);
+    const target: ScrollToOptions = {};
+    if (top < node.scrollTop + 40 || bottom > node.scrollTop + node.clientHeight - 40) {
+      let desiredTop = Math.max(0, top - node.clientHeight / 3);
+      // When the target sits near the top of its page, avoid showing the previous page above it
+      // so the page indicator and outline stay aligned with the target page.
+      if (spot.box[1] / size.height < 0.35) {
+        desiredTop = Math.max(desiredTop, Math.max(0, pageTop - PAGE_PAD / 2));
+      }
+      target.top = desiredTop;
+    }
     if (left < node.scrollLeft || right > node.scrollLeft + node.clientWidth) target.left = Math.max(0, left - 24);
-    if (target.top !== undefined || target.left !== undefined) node.scrollTo(target);
+    if (target.top !== undefined || target.left !== undefined) {
+      const far = target.top !== undefined && Math.abs(target.top - node.scrollTop) > node.clientHeight * 2;
+      if (far) {
+        if (target.top !== undefined) node.scrollTop = target.top;
+        if (target.left !== undefined) node.scrollLeft = target.left;
+        setScroll({ top: node.scrollTop, left: node.scrollLeft });
+      } else {
+        target.behavior = "smooth";
+        node.scrollTo(target);
+      }
+    }
   }, [hover, located]);
 
   // The outline panel: beside the pages, over them in a narrow pane, a sheet on a phone (neither opens by itself).
@@ -549,8 +580,9 @@ export function PdfViewer({
     );
   }, [doc.markdown, targets, located, descriptor.page_count]);
 
-  const pick = (page: number) => {
+  const pick = (page: number, title?: string) => {
     goTo(page);
+    onOutlinePick?.({ page, title });
     if (overlay) {
       setOverOpen(false);
       scroller.current?.focus();
@@ -862,7 +894,7 @@ function OutlinePanel({
   current: number;
   sizes: Size[];
   thumbs: Record<number, string>;
-  onPick: (page: number) => void;
+  onPick: (page: number, title?: string) => void;
   onThumbs: (pages: number[]) => void;
   onClose: () => void;
 }) {
@@ -976,7 +1008,7 @@ function follow(list: HTMLElement | null, row: HTMLElement | null | undefined) {
   else if (bottom > list.scrollTop + list.clientHeight - 8) list.scrollTop = bottom - list.clientHeight + 24;
 }
 
-function OutlineList({ t, items, current, onPick }: { t: Dict; items: OutlineItem[]; current: number; onPick: (page: number) => void }) {
+function OutlineList({ t, items, current, onPick }: { t: Dict; items: OutlineItem[]; current: number; onPick: (page: number, title?: string) => void }) {
   const list = useRef<HTMLUListElement>(null);
   const [folded, setFolded] = useState<Set<number>>(() => firstFolded(items));
   useEffect(() => setFolded(firstFolded(items)), [items]);
@@ -1009,7 +1041,7 @@ function OutlineList({ t, items, current, onPick }: { t: Dict; items: OutlineIte
             ) : (
               <span class="pdfv-fold-gap" aria-hidden="true" />
             )}
-            <button type="button" class={index === marked ? "pdfv-entry is-on" : "pdfv-entry"} aria-current={index === marked ? "location" : undefined} title={title} onClick={() => onPick(entry.page)}>
+            <button type="button" class={index === marked ? "pdfv-entry is-on" : "pdfv-entry"} aria-current={index === marked ? "location" : undefined} title={title} onClick={() => onPick(entry.page, entry.title)}>
               <span class="pdfv-entry-title">{title}</span>
               <span class="pdfv-entry-page">
                 <span class="sr-only">, {t.pdfEntryPage(entry.page)}</span>
@@ -1036,7 +1068,7 @@ function Thumbs({
   sizes: Size[];
   thumbs: Record<number, string>;
   current: number;
-  onPick: (page: number) => void;
+  onPick: (page: number, title?: string) => void;
   onWant: (pages: number[]) => void;
 }) {
   const list = useRef<HTMLOListElement>(null);

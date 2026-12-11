@@ -286,10 +286,32 @@ fn stored_original(job: &Job, data: &jobs::JobData, item: &Item) -> Option<Store
             };
             return stored(path, "document.pdf", filename);
         }
-        store::safe_file(&dir, &names.html)
-            .ok()
-            .and_then(|path| stored(path, "page.html", format!("{base}.html")))
+        store::safe_file(&dir, &names.html).ok().and_then(|path| {
+            let lower = base.to_ascii_lowercase();
+            let filename = if lower.ends_with(".html") || lower.ends_with(".htm") {
+                base
+            } else {
+                format!("{base}.html")
+            };
+            stored(path, "page.html", filename)
+        })
     }
+}
+
+/// Whether a URL's path names a known non-previewable document format (such as
+/// `.docx`, `.pptx`, `.xlsx`, `.epub`, `.zip`) that the browser cannot show
+/// inline. Unknown extensions (`application/octet-stream`, e.g. `/v1.2`) return
+/// `false` so on-demand capture can still inspect them.
+fn url_unsupported_format(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let leaf = parsed.path().rsplit('/').next().unwrap_or("");
+    if !leaf.contains('.') {
+        return false;
+    }
+    let (kind, media) = format(leaf);
+    kind == Format::Other && media != "application/octet-stream"
 }
 
 /// The kept original of an item, as `…/original/file` sends it: its path
@@ -357,6 +379,9 @@ fn resolve_locked(job: &Job, item_id: &str) -> ApiResult<Original> {
         Some(Format::Text) => (Kind::Text, None),
         _ if !screenshots.is_empty() => (Kind::Screenshots, None),
         Some(Format::Other) => (Kind::None, Some("unsupported_format")),
+        None if url && url_unsupported_format(&item.name) => {
+            (Kind::None, Some("unsupported_format"))
+        }
         None => (Kind::None, Some("not_kept")),
     };
     Ok(Original {
@@ -635,7 +660,10 @@ fn plan_capture(job: &Job, item_id: &str) -> ApiResult<CapturePlan> {
         ));
     }
     let original = resolve_locked(job, item_id)?;
-    if original.stored.is_some() || !original.screenshots.is_empty() {
+    if original.stored.is_some()
+        || !original.screenshots.is_empty()
+        || original.reason == Some("unsupported_format")
+    {
         return Ok(CapturePlan::Existing(Box::new(original)));
     }
     if item.address.is_none() && item.address_withheld {
@@ -732,11 +760,14 @@ pub(super) async fn capture_url(
             .await
             .map_err(ApiError::internal)?
             .map_err(|error| {
+                let unsupported = matches!(&error, markitai_core::Error::Unsupported(_));
                 let detail: String = error.to_string().chars().take(512).collect();
                 if detail.contains("public addresses only")
                     || detail.contains("private or local address")
                 {
                     ApiError::new(403, "remote_url_forbidden", detail)
+                } else if unsupported {
+                    ApiError::new(422, "unsupported_format", detail)
                 } else {
                     ApiError::new(422, "render_failed", detail)
                 }
@@ -1373,6 +1404,34 @@ mod tests {
         assert_eq!(snapshot_name("i12").as_deref(), Some("i12.html"));
         for unsafe_id in ["", "..", "../meta", "a/b", "a\\b", ".hidden", "i1.html"] {
             assert_eq!(snapshot_name(unsafe_id), None, "{unsafe_id}");
+        }
+    }
+
+    #[test]
+    fn url_unsupported_format_distinguishes_known_documents_from_web_and_version_paths() {
+        for unsupported in [
+            "https://example.com/files/report.docx",
+            "https://example.com/files/deck.PPTX?download=1#slide-2",
+            "https://example.com/files/sheet.xlsx",
+            "https://example.com/book.epub",
+            "https://example.com/archive.zip",
+            "https://example.com/notebook.ipynb",
+        ] {
+            assert!(url_unsupported_format(unsupported), "{unsupported}");
+        }
+        for previewable_or_unknown in [
+            "https://arxiv.org/pdf/1705.08807",
+            "https://example.com/paper.pdf",
+            "https://www.rfc-editor.org/rfc/rfc9110.html",
+            "https://www.rfc-editor.org/rfc/rfc8259.txt",
+            "https://example.com/docs/v1.2",
+            "https://example.com/download-blob",
+            "not-a-url",
+        ] {
+            assert!(
+                !url_unsupported_format(previewable_or_unknown),
+                "{previewable_or_unknown}"
+            );
         }
     }
 

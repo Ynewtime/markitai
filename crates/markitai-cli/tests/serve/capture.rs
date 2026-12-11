@@ -1088,3 +1088,161 @@ fn url_pdf_is_kept_and_on_demand_captured_as_pdf_original() {
     stop.store(true, Ordering::SeqCst);
     let _ = server_thread.join();
 }
+
+#[test]
+fn url_html_filename_does_not_duplicate_and_non_previewable_urls_report_unsupported_format() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    listener.set_nonblocking(true).unwrap();
+    let hits_bg = hits.clone();
+    let stop_bg = stop.clone();
+    let server_thread = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut start = String::new();
+                    if reader.read_line(&mut start).is_err() {
+                        continue;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty()
+                        {
+                            break;
+                        }
+                    }
+                    let path = start.split_whitespace().nth(1).unwrap_or("/");
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    if path == "/rfc/rfc9110.html" {
+                        let body = "<!doctype html><html><head><title>RFC 9110</title></head><body><h1>HTTP Semantics</h1><p>Specification body text.</p></body></html>";
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    } else {
+                        let body: &[u8] = &[0x00, 0x01, 0x02, 0x03, 0xff, 0xfe];
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let html_url = format!("http://127.0.0.1:{port}/rfc/rfc9110.html");
+    let docx_url = format!("http://127.0.0.1:{port}/files/demo.docx");
+    let blob_url = format!("http://127.0.0.1:{port}/download-blob");
+
+    let temp = tempfile::tempdir().unwrap();
+    configure(temp.path());
+    let server = Server::start(temp.path());
+
+    // 1. HTML URL whose base already ends in .html downloads as rfc9110.html (never .html.html).
+    let id = server.submit(&[], json!([html_url]), json!({"strategy": "static"}))["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let job = server.done(&id);
+    assert_eq!(job["items"][0]["status"], "done", "{job}");
+    let file = server.request(
+        "GET",
+        &format!("/api/jobs/{id}/items/i1/original/file"),
+        &[],
+        &[],
+    );
+    assert_eq!(file.status, 200, "{}", file.text());
+    let disposition = &file.headers["content-disposition"];
+    assert!(
+        disposition.contains("rfc9110.html") && !disposition.contains(".html.html"),
+        "{disposition}"
+    );
+
+    // 2. Plant a job with a .docx URL and an extensionless binary URL (no snapshots kept).
+    let cli_id = "cafe01234567";
+    let cli_folder = server.jobdir(cli_id);
+    std::fs::create_dir_all(cli_folder.join("out")).unwrap();
+    std::fs::write(cli_folder.join("out/demo.docx.md"), "# Demo\n").unwrap();
+    std::fs::write(cli_folder.join("out/download-blob.md"), "# Blob\n").unwrap();
+    std::fs::write(
+        cli_folder.join("meta.json"),
+        json!({
+            "job_id": cli_id,
+            "created_at": hours_ago(1),
+            "finished_at": hours_ago(1),
+            "status": "done",
+            "options": {"origin": "cli"},
+            "items": [
+                {
+                    "item_id": "i1",
+                    "name": docx_url,
+                    "kind": "url",
+                    "status": "done",
+                    "output": "demo.docx.md",
+                    "output_name": "demo.docx.md"
+                },
+                {
+                    "item_id": "i2",
+                    "name": blob_url,
+                    "kind": "url",
+                    "status": "done",
+                    "output": "download-blob.md",
+                    "output_name": "download-blob.md"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = server.json("/api/history");
+
+    // Known non-previewable .docx URL reports unsupported_format without hitting the origin.
+    let hits_before_docx = hits.load(Ordering::SeqCst);
+    let docx_desc = server.json(&format!("/api/jobs/{cli_id}/items/i1/original"));
+    assert_eq!(docx_desc["kind"], "none", "{docx_desc}");
+    assert_eq!(docx_desc["reason"], "unsupported_format", "{docx_desc}");
+    let docx_cap = server.request(
+        "POST",
+        &format!("/api/jobs/{cli_id}/items/i1/original/capture"),
+        &[],
+        &[],
+    );
+    assert_eq!(docx_cap.status, 200, "{}", docx_cap.text());
+    assert_eq!(docx_cap.json()["reason"], "unsupported_format");
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_docx);
+
+    // Extensionless binary URL initially reports not_kept, then capture returns 422 unsupported_format.
+    let blob_desc = server.json(&format!("/api/jobs/{cli_id}/items/i2/original"));
+    assert_eq!(blob_desc["kind"], "none", "{blob_desc}");
+    assert_eq!(blob_desc["reason"], "not_kept", "{blob_desc}");
+    let blob_cap = server.request(
+        "POST",
+        &format!("/api/jobs/{cli_id}/items/i2/original/capture"),
+        &[],
+        &[],
+    );
+    assert_eq!(
+        (blob_cap.status, blob_cap.json()["reason"].clone()),
+        (422, json!("unsupported_format")),
+        "{}",
+        blob_cap.text()
+    );
+    assert!(hits.load(Ordering::SeqCst) > hits_before_docx);
+
+    server.stop();
+    stop.store(true, Ordering::SeqCst);
+    let _ = server_thread.join();
+}
