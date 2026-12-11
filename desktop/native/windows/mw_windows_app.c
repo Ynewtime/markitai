@@ -314,6 +314,10 @@ struct mw_win_app {
     mw_atomic_int_t asking;
     mw_atomic_int_t ending;
 
+    HANDLE save_ev;
+    HANDLE save_thread;
+    mw_atomic_int_t save_stop;
+
 #ifdef MARKITAI_E2E
     mw_win_e2e_t *e2e_srv;
 #endif
@@ -375,22 +379,52 @@ static void load_saved_locale(mw_win_app_t *app) {
     }
 }
 
-static void save_locale(mw_win_app_t *app, bool has_lang, mw_lang_t lang) {
+static void save_locale(mw_win_app_t *app, mw_lang_t lang) {
     wchar_t *wpath = mw_utf8_to_wide(app->locale_path);
     if (!wpath) return;
-    if (!has_lang) {
-        DeleteFileW(wpath);
-        free(wpath);
-        return;
-    }
     (void)mw_mkdir_p(app->cfg.user_data_dir, 0700);
-    FILE *f = _wfopen(wpath, L"wb");
-    if (f) {
-        const char *code = mw_texts_for(lang)->lang_code;
-        fwrite(code, 1, strlen(code), f);
-        fclose(f);
+    const char *code = mw_texts_for(lang)->lang_code;
+    DWORD len = (DWORD)strlen(code);
+    for (int attempt = 0; attempt < 10; attempt++) {
+        HANDLE h = CreateFileW(wpath, GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            (void)WriteFile(h, code, len, &written, NULL);
+            CloseHandle(h);
+            break;
+        }
+        DWORD err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+        Sleep((DWORD)(20 * (attempt + 1)));
     }
     free(wpath);
+}
+
+static unsigned __stdcall memory_save_thread(void *arg) {
+    mw_win_app_t *app = (mw_win_app_t *)arg;
+    for (;;) {
+        WaitForSingleObject(app->save_ev, INFINITE);
+        if (mw_memory_save(&app->memory) != 0) {
+            fprintf(stderr, "markitai: failed to save web.json\n");
+        }
+        if (mw_atomic_load(&app->save_stop)) {
+            if (mw_memory_save(&app->memory) != 0) {
+                fprintf(stderr, "markitai: failed to save web.json\n");
+            }
+            break;
+        }
+    }
+    return 0;
+}
+
+static void trigger_memory_save(mw_win_app_t *app) {
+    if (app->save_thread && app->save_ev) {
+        SetEvent(app->save_ev);
+    } else if (mw_memory_save(&app->memory) != 0) {
+        fprintf(stderr, "markitai: failed to save web.json\n");
+    }
 }
 
 static void show_warning_win(mw_win_app_t *app, const char *title, const char *detail) {
@@ -758,8 +792,16 @@ static void on_pdf_cdp_done(bool ok, const char *result_json, const char *err, v
                     off += (size_t)chunk;
                 }
                 if (!CloseHandle(hf)) wrote = false;
-                if (wrote && !MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING)) {
-                    wrote = false;
+                if (wrote) {
+                    BOOL moved = FALSE;
+                    for (int attempt = 0; attempt < 10; attempt++) {
+                        moved = MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING);
+                        if (moved) break;
+                        DWORD move_err = GetLastError();
+                        if (move_err != ERROR_SHARING_VIOLATION && move_err != ERROR_ACCESS_DENIED) break;
+                        Sleep((DWORD)(25 * (attempt + 1)));
+                    }
+                    if (!moved) wrote = false;
                 }
                 if (!wrote) DeleteFileW(wtmp);
             }
@@ -947,19 +989,16 @@ static void handle_web_message(mw_win_app_t *app, const char *json) {
         if (!mw_reports_newer(&app->looks, doc_s, n)) return;
         mw_look_t lk = mw_look_of(lang_s, theme_s);
         if (lk.has_lang) {
-            app->lang = lk.lang;
-            app->has_explicit_lang = true;
-            save_locale(app, true, lk.lang);
-            localize_win_dialogs(app->lang);
-        } else {
-            app->has_explicit_lang = false;
-            app->lang = win_system_lang();
-            save_locale(app, false, app->lang);
-            localize_win_dialogs(app->lang);
+            if (!app->has_explicit_lang || app->lang != lk.lang) {
+                app->lang = lk.lang;
+                app->has_explicit_lang = true;
+                save_locale(app, lk.lang);
+                localize_win_dialogs(app->lang);
+            }
         }
         app->theme = lk.theme;
         mw_memory_set_theme(&app->memory, lk.theme);
-        (void)mw_memory_save(&app->memory);
+        trigger_memory_save(app);
         apply_window_theme(app);
     } else if (strcmp(method, "Key") == 0) {
         const char *p = args;
@@ -2111,6 +2150,7 @@ int mw_win_run(const mw_win_config_t *cfg, mw_instance_t *inst) {
     app->zoom = 1.0;
     mw_atomic_init(&app->asking, 0);
     mw_atomic_init(&app->ending, 0);
+    mw_atomic_init(&app->save_stop, 0);
     mw_reports_init(&app->looks);
 
     char print_tok[MW_TOKEN_HEX_LEN + 1];
@@ -2188,6 +2228,15 @@ int mw_win_run(const mw_win_config_t *cfg, mw_instance_t *inst) {
     ShowWindow(app->hwnd, SW_SHOW);
     UpdateWindow(app->hwnd);
 
+    /* Start async web.json save worker (keeps Windows MoveFileExW retries off the UI thread). */
+    app->save_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (app->save_ev) {
+        uintptr_t sth = _beginthreadex(NULL, 0, memory_save_thread, app, 0, NULL);
+        if (sth != 0) {
+            app->save_thread = (HANDLE)sth;
+        }
+    }
+
     /* Start single-instance listener & sidecar */
     mw_instance_listen(inst, on_instance_cmd, app);
 
@@ -2250,6 +2299,17 @@ int mw_win_run(const mw_win_config_t *cfg, mw_instance_t *inst) {
     if (app->sc) {
         mw_sidecar_destroy(app->sc);
         app->sc = NULL;
+    }
+    if (app->save_thread) {
+        mw_atomic_store(&app->save_stop, 1);
+        if (app->save_ev) SetEvent(app->save_ev);
+        WaitForSingleObject(app->save_thread, 10000);
+        CloseHandle(app->save_thread);
+        app->save_thread = NULL;
+    }
+    if (app->save_ev) {
+        CloseHandle(app->save_ev);
+        app->save_ev = NULL;
     }
     mw_memory_destroy(&app->memory);
     mw_instance_release(inst);

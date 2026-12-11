@@ -262,9 +262,12 @@ int mw_memory_save(mw_memory_t *m) {
     }
     mw_buf_append_char(&b, '}');
 
-    char tmp[1040];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", m->path);
 #ifdef _WIN32
+    static volatile LONG tmp_seq = 0;
+    LONG seq = InterlockedIncrement(&tmp_seq);
+    char tmp[1100];
+    snprintf(tmp, sizeof(tmp), "%s.%lu.%ld.tmp", m->path,
+             (unsigned long)GetCurrentProcessId(), (long)seq);
     wchar_t *wtmp = mw_utf8_to_wide(tmp);
     wchar_t *wdst = mw_utf8_to_wide(m->path);
     if (!wtmp || !wdst) {
@@ -274,7 +277,8 @@ int mw_memory_save(mw_memory_t *m) {
         mw_mutex_unlock(&m->saving);
         return -1;
     }
-    HANDLE hf = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE hf = CreateFileW(wtmp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) {
         free(wtmp);
         free(wdst);
@@ -293,25 +297,72 @@ int mw_memory_save(mw_memory_t *m) {
         written += (size_t)chunk;
     }
     BOOL closed = CloseHandle(hf);
-    mw_buf_free(&b);
     if (!write_ok || !closed) {
         DeleteFileW(wtmp);
         free(wtmp);
         free(wdst);
+        mw_buf_free(&b);
         mw_mutex_unlock(&m->saving);
         return -1;
     }
-    BOOL moved = MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+
+    /* Windows refuses to replace a file another process has open (antivirus
+     * scan, backup, or a reader without FILE_SHARE_DELETE). Retry MoveFileExW
+     * with progressive backoff (~5.3 s total), then fall back to a shared
+     * in-place write if the destination is still held open. */
+    static const DWORD delays_ms[] = {
+        10, 20, 40, 60, 100, 150, 200, 250, 300, 350,
+        400, 450, 500, 500, 500, 500, 500, 500
+    };
+    const size_t max_retries = sizeof(delays_ms) / sizeof(delays_ms[0]);
+    BOOL moved = FALSE;
+    DWORD last_err = 0;
+    for (size_t attempt = 0; ; attempt++) {
+        moved = MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (moved) break;
+        last_err = GetLastError();
+        if (attempt >= max_retries ||
+            (last_err != ERROR_SHARING_VIOLATION && last_err != ERROR_ACCESS_DENIED)) {
+            break;
+        }
+        Sleep(delays_ms[attempt]);
+    }
+
+    bool saved_ok = (moved != FALSE);
+    if (!saved_ok && (last_err == ERROR_SHARING_VIOLATION || last_err == ERROR_ACCESS_DENIED)) {
+        HANDLE dh = CreateFileW(wdst, GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (dh != INVALID_HANDLE_VALUE) {
+            size_t dw = 0;
+            bool dok = true;
+            while (dw < b.len) {
+                DWORD chunk = 0;
+                if (!WriteFile(dh, b.data + dw, (DWORD)(b.len - dw), &chunk, NULL) || chunk == 0) {
+                    dok = false;
+                    break;
+                }
+                dw += (size_t)chunk;
+            }
+            BOOL dclosed = CloseHandle(dh);
+            if (dok && dclosed) {
+                saved_ok = true;
+            }
+        }
+    }
     if (!moved) {
         DeleteFileW(wtmp);
     }
+    mw_buf_free(&b);
     free(wtmp);
     free(wdst);
-    if (!moved) {
+    if (!saved_ok) {
         mw_mutex_unlock(&m->saving);
         return -1;
     }
 #else
+    char tmp[1040];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", m->path);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
         mw_buf_free(&b);

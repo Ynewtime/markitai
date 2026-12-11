@@ -298,6 +298,26 @@ TEST(look_reports_and_zoom) {
     assert(strcmp(mw_toolkit_language("en_US"), "en") == 0);
 }
 
+#ifdef _WIN32
+typedef struct {
+    wchar_t *wpath;
+    HANDLE ready_ev;
+} win_hold_ctx_t;
+
+static unsigned __stdcall win_hold_reader_thread(void *arg) {
+    win_hold_ctx_t *ctx = (win_hold_ctx_t *)arg;
+    /* Open without FILE_SHARE_DELETE, matching MSVCRT/Python open("r"). */
+    HANDLE h = CreateFileW(ctx->wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    SetEvent(ctx->ready_ev);
+    if (h != INVALID_HANDLE_VALUE) {
+        Sleep(80);
+        CloseHandle(h);
+    }
+    return 0;
+}
+#endif
+
 TEST(json_and_memory) {
     const char *sample = "{\"format\":1,\"nested\":{\"port\":9999},\"port\":23601,\"supervised\":true,\"secret\":\"a\\\"b\\\\c\",\"env\":[\"A=1\",\"B=2\"]}";
     int fmt = 0, port = 0;
@@ -335,6 +355,29 @@ TEST(json_and_memory) {
 
     mw_memory_open(&m, path);
     assert(mw_memory_get(&m).port == 23611 && mw_memory_get(&m).theme == MW_THEME_SYSTEM);
+#ifdef _WIN32
+    /* Replacing web.json while another reader briefly holds it without FILE_SHARE_DELETE must succeed. */
+    {
+        wchar_t *wpath = mw_utf8_to_wide(path);
+        assert(wpath != NULL);
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        assert(ev != NULL);
+        win_hold_ctx_t hctx = { .wpath = wpath, .ready_ev = ev };
+        HANDLE th = (HANDLE)_beginthreadex(NULL, 0, win_hold_reader_thread, &hctx, 0, NULL);
+        assert(th != NULL);
+        WaitForSingleObject(ev, 2000);
+        mw_memory_set_theme(&m, MW_THEME_LIGHT);
+        assert(mw_memory_save(&m) == 0);
+        WaitForSingleObject(th, 2000);
+        CloseHandle(th);
+        CloseHandle(ev);
+        free(wpath);
+    }
+    mw_memory_destroy(&m);
+
+    mw_memory_open(&m, path);
+    assert(mw_memory_get(&m).port == 23611 && mw_memory_get(&m).theme == MW_THEME_LIGHT);
+#endif
     mw_memory_destroy(&m);
 
     test_rm_file(path);
@@ -553,7 +596,7 @@ TEST(port_and_single_instance) {
 
 #ifndef _WIN32
     /* Partial/unrecognized command must not dispatch MW_INST_FOCUS */
-    char sock_path[256];
+    char sock_path[600];
     snprintf(sock_path, sizeof(sock_path), "%s/instance.sock", dir);
     {
         int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -561,6 +604,7 @@ TEST(port_and_single_instance) {
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
+        assert(strlen(sock_path) < sizeof(addr.sun_path));
         memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
         assert(connect(sfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
         if (write(sfd, "quit", 4) < 0) {}
@@ -604,7 +648,7 @@ TEST(port_and_single_instance) {
     int64_t elapsed_ms = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
     assert(elapsed_ms < 1000);
 
-    char lockf[256];
+    char lockf[600];
     snprintf(lockf, sizeof(lockf), "%s/instance.lock", dir);
     test_rm_file(lockf);
     test_rm_dir(dir);
