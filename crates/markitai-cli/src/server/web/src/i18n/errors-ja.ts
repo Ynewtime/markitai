@@ -73,6 +73,7 @@ export const ja: Record<MessageKey, string> = {
   errInvalidLabel: "送信の名前が無効です。120 文字以内の 1 行で入力してください。",
   errOriginalUnavailable: "この項目の原本はサーバーに保存されていません。",
   errOriginalPageMissing: "原本にこのページはありません。",
+  errOriginalUnsupported: "このリンクはプレビュー可能なウェブページまたは PDF ではありません。",
   errRenderFailed: "原本のこのページを描画できませんでした。",
   errRenderBusy: "サーバーがほかのページを描画中です。しばらくしてからもう一度お試しください。",
   errSettingsInvalid: "サービスがこの設定の変更を受け付けませんでした。",

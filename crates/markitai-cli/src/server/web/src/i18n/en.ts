@@ -905,11 +905,15 @@ export const en = {
     (
       ({
         not_kept: "This server did not keep the original, so it cannot be shown beside the Markdown.",
-        unsupported_format: `The browser cannot show ${name.split(".").pop()?.toUpperCase() ?? "this"} files. Download the original to compare.`,
+        unsupported_format: `The browser cannot show ${name.split(/[?#]/)[0]?.split(".").pop()?.toUpperCase() ?? "this"} files. Download the original to compare.`,
         too_large: "The original is too large to show here. Download it instead.",
         render_unavailable: "This server cannot draw this original.",
       }) as Record<string, string>
     )[reason] ?? "The original cannot be shown here.",
+  urlUnsupportedFormat: (ext: string) =>
+    ext
+      ? `The browser cannot preview ${ext.toUpperCase()} files inline. Open the original link to view or download it.`
+      : "This link does not serve a previewable web page or PDF. Open the original link to view or download it.",
   urlPreviewLoading: "Loading web page preview…",
   urlPreviewUnavailable: "Couldn't load a preview of this web page here. The site may block snapshots, or you can open it directly.",
   retryPreview: "Retry preview",

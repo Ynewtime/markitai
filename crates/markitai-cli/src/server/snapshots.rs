@@ -360,6 +360,8 @@ pub(super) fn capture_url(
         return Ok(capture);
     }
     let strategy = cfg["fetch"]["strategy"].as_str().unwrap_or("auto");
+    let empty_capture =
+        capture.pdf.is_none() && capture.html.is_none() && capture.compare_shots.is_empty();
     let blank_or_challenge = capture
         .page
         .as_ref()
@@ -367,7 +369,7 @@ pub(super) fn capture_url(
     if strategy == "auto"
         && markitai_core::browser_available()
         && capture.compare_shots.is_empty()
-        && blank_or_challenge
+        && (blank_or_challenge || empty_capture)
     {
         let mut browser_cfg = cfg;
         browser_cfg["fetch"]["strategy"] = json!("playwright");
@@ -396,7 +398,7 @@ pub(super) fn capture_url(
     if capture.pdf.is_some() || capture.html.is_some() || !capture.compare_shots.is_empty() {
         return Ok(capture);
     }
-    Err(markitai_core::Error::Conversion(
+    Err(markitai_core::Error::Unsupported(
         "no web page snapshot could be captured for this URL".into(),
     ))
 }

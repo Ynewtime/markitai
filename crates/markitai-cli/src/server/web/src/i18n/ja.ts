@@ -875,11 +875,15 @@ export const ja: Dict = {
     (
       ({
         not_kept: "このサーバーは原本を保持していないため、Markdown と並べて表示できません。",
-        unsupported_format: `ブラウザーでは ${name.split(".").pop()?.toUpperCase() ?? "この"} 形式のファイルを表示できません。比較するには原本をダウンロードしてください。`,
+        unsupported_format: `ブラウザーでは ${name.split(/[?#]/)[0]?.split(".").pop()?.toUpperCase() ?? "この"} 形式のファイルを表示できません。比較するには原本をダウンロードしてください。`,
         too_large: "原本が大きすぎるため、ここには表示できません。ダウンロードして確認してください。",
         render_unavailable: "このサーバーでは、この原本を描画できません。",
       }) as Record<string, string>
     )[reason] ?? "ここには原本を表示できません。",
+  urlUnsupportedFormat: (ext: string) =>
+    ext
+      ? `ブラウザーでは ${ext.toUpperCase()} ファイルを直接プレビューできません。元のリンクを開いて表示またはダウンロードしてください。`
+      : "このリンクはプレビュー可能なウェブページまたは PDF ではありません。元のリンクを開いて表示またはダウンロードしてください。",
   urlPreviewLoading: "ウェブページのプレビューを読み込み中…",
   urlPreviewUnavailable: "このウェブページのプレビューをここで読み込めませんでした。サイトがスナップショットを制限している可能性があります。再試行するか、直接ページを開いてください。",
   retryPreview: "プレビューを再試行",

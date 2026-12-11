@@ -633,7 +633,9 @@ export function MarkdownView({
         ? docName.toLowerCase().endsWith(".pdf")
           ? docName
           : `${docName}.pdf`
-        : `${docName}.html`
+        : /\.html?$/i.test(docName)
+          ? docName
+          : `${docName}.html`
       : basename(kept?.name || item.name);
   const onDocumentLink = (event: MouseEvent) => {
     const link = (event.target as Element | null)?.closest?.("a[data-artifact]");

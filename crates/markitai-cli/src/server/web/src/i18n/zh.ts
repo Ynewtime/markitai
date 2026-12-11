@@ -856,11 +856,15 @@ export const zh: Dict = {
     (
       ({
         not_kept: "此服务器没有保留原件，无法与 Markdown 对照。",
-        unsupported_format: `浏览器无法显示 ${name.split(".").pop()?.toUpperCase() ?? "此类"} 文件。下载原件后再对照。`,
+        unsupported_format: `浏览器无法显示 ${name.split(/[?#]/)[0]?.split(".").pop()?.toUpperCase() ?? "此类"} 文件。下载原件后再对照。`,
         too_large: "原件太大，无法在此显示。请下载查看。",
         render_unavailable: "此服务器无法绘制此原件。",
       }) as Record<string, string>
     )[reason] ?? "无法在此显示原件。",
+  urlUnsupportedFormat: (ext: string) =>
+    ext
+      ? `浏览器无法直接预览 ${ext.toUpperCase()} 文件。请打开原链接查看或下载。`
+      : "该链接返回的不是可预览的网页或 PDF 内容。请打开原链接查看或下载。",
   urlPreviewLoading: "正在加载网页预览…",
   urlPreviewUnavailable: "无法在此加载该网页的预览，可能是网站限制了快照抓取。你可以重试，或直接打开网页查看。",
   retryPreview: "重试预览",

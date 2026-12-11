@@ -5,9 +5,16 @@ import { captureOriginal } from "../api/client.ts";
 import { setToken } from "../api/token.ts";
 import type { OriginalDescriptor } from "../api/types.ts";
 import { en } from "../i18n/en.ts";
+import { apiErrorText, captureErrorText, registerMessages } from "../i18n/errors.ts";
+import { ja as jaErrors } from "../i18n/errors-ja.ts";
+import { zh as zhErrors } from "../i18n/errors-zh.ts";
 import { ja } from "../i18n/ja.ts";
 import { zh } from "../i18n/zh.ts";
+import { getOriginalSnapshot, resetOriginalStoreForTest, startOriginalCapture } from "../hooks/use-original.ts";
 import { shouldAutoCaptureOriginal } from "./compare.ts";
+
+registerMessages("zh", zhErrors);
+registerMessages("ja", jaErrors);
 
 test("shouldAutoCaptureOriginal triggers only once for URL items whose original was not_kept when supported", () => {
   const notKept = { kind: "none" as const, reason: "not_kept" };
@@ -91,5 +98,125 @@ test("CompareView wires web preview loading, honest fallback with Retry + Open p
   const mdView = readFileSync(new URL("../components/markdown-view.tsx", import.meta.url), "utf8");
   assert.match(mdView, /kept\?\.kind === "pdf"/);
   assert.match(mdView, /original\.kind !== "pdf"/);
+  assert.match(mdView, /\/\\\.html\?\$\/i\.test\(docName\)/);
+  assert.match(view, /<UrlUnsupportedFormat/);
+  assert.match(view, /orig-frame-loading/);
   assert.match(hook, /captureErrors/);
+});
+
+test("startOriginalCapture deduplicates concurrent requests and persists errors until retried or rerun", async () => {
+  resetOriginalStoreForTest();
+  const key = "j1/i1|2026-01-01T00:00:00Z";
+  let calls = 0;
+  let rejectFirst!: (reason: unknown) => void;
+  const firstRun = () => {
+    calls += 1;
+    return new Promise<OriginalDescriptor>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+  };
+
+  // Two concurrent calls share a single in-flight request (no duplicate POST).
+  const p1 = startOriginalCapture(key, "j1", "i1", firstRun);
+  const p2 = startOriginalCapture(key, "j1", "i1", firstRun);
+  assert.equal(p1, p2);
+  assert.equal(calls, 1);
+  assert.equal(getOriginalSnapshot(key).capturing, true);
+  assert.equal(getOriginalSnapshot(key).attempted, true);
+  assert.equal(getOriginalSnapshot(key).captureError, null);
+
+  // Failure clears in-flight state and persists captureError across remounts/tab switches.
+  const err403 = { status: 422, body: { reason: "render_failed", detail: "HTTP 403 Forbidden" } };
+  rejectFirst(err403);
+  await assert.rejects(p1);
+  const afterFail = getOriginalSnapshot(key);
+  assert.equal(afterFail.capturing, false);
+  assert.equal(afterFail.attempted, true);
+  assert.equal(afterFail.captureError, err403);
+  assert.equal(afterFail.descriptor, null);
+
+  // A rerun gets a fresh finishedAt key with clean state.
+  const rerunKey = "j1/i1|2026-01-01T00:05:00Z";
+  assert.equal(getOriginalSnapshot(rerunKey).captureError, null);
+  assert.equal(getOriginalSnapshot(rerunKey).attempted, false);
+
+  // Retrying the original key clears the persisted error and stores the fresh descriptor.
+  const okDescriptor: OriginalDescriptor = {
+    kind: "pdf",
+    name: "https://example.com/paper.pdf",
+    media_type: "application/pdf",
+    size: 4096,
+    download: "/api/jobs/j1/items/i1/original/file",
+    view: null,
+    pages: [{ width: 612, height: 792 }],
+    page_count: 1,
+    text_layer: true,
+    reason: null,
+  };
+  const retried = await startOriginalCapture(key, "j1", "i1", async () => {
+    calls += 1;
+    return okDescriptor;
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(retried, okDescriptor);
+  const afterOk = getOriginalSnapshot(key);
+  assert.equal(afterOk.capturing, false);
+  assert.equal(afterOk.captureError, null);
+  assert.deepEqual(afterOk.descriptor, okDescriptor);
+  resetOriginalStoreForTest();
+});
+
+test("captureErrorText and urlUnsupportedFormat localize URL capture failures accurately across locales", () => {
+  const describe = (locale: "en" | "zh" | "ja") => (e: unknown) => apiErrorText(locale, e) ?? { text: "", detail: "" };
+  // HTTP 403 wrapped in render_failed surfaces the access-denied cause, never "cannot draw page".
+  const err403 = { status: 422, body: { reason: "render_failed", detail: "HTTP 403 Forbidden" } };
+  const zh403 = captureErrorText("zh", err403, describe("zh"));
+  assert.equal(zh403.unsupported, false);
+  assert.match(zh403.text ?? "", /403/);
+  assert.ok(!(zh403.text ?? "").includes("绘制原件的这一页"));
+  const en403 = captureErrorText("en", err403, describe("en"));
+  assert.equal(en403.unsupported, false);
+  assert.match(en403.text ?? "", /403/);
+  assert.ok(!(en403.text ?? "").includes("could not be drawn"));
+  const ja403 = captureErrorText("ja", err403, describe("ja"));
+  assert.equal(ja403.unsupported, false);
+  assert.match(ja403.text ?? "", /403/);
+
+  // 422 unsupported_format surfaces the localized unsupported-original message with unsupported=true.
+  const errUnsupported = {
+    status: 422,
+    body: { reason: "unsupported_format", detail: "Unsupported URL content type: application/octet-stream" },
+  };
+  assert.deepEqual(captureErrorText("en", errUnsupported, describe("en")), {
+    text: "This link does not serve a previewable web page or PDF.",
+    unsupported: true,
+  });
+  assert.deepEqual(captureErrorText("zh", errUnsupported, describe("zh")), {
+    text: "该链接返回的不是可预览的网页或 PDF 内容。",
+    unsupported: true,
+  });
+  assert.deepEqual(captureErrorText("ja", errUnsupported, describe("ja")), {
+    text: "このリンクはプレビュー可能なウェブページまたは PDF ではありません。",
+    unsupported: true,
+  });
+
+  // Unknown render_failed detail preserves raw detail instead of PDF page-draw wording; empty detail returns null.
+  const errGeneric = { status: 422, body: { reason: "render_failed", detail: "unexpected custom upstream fault" } };
+  assert.deepEqual(captureErrorText("zh", errGeneric, describe("zh")), {
+    text: "unexpected custom upstream fault",
+    unsupported: false,
+  });
+  const errEmpty = { status: 422, body: { reason: "render_failed", detail: "" } };
+  assert.deepEqual(captureErrorText("zh", errEmpty, describe("zh")), {
+    text: null,
+    unsupported: false,
+  });
+
+  // urlUnsupportedFormat strips query/fragment when displaying non-previewable document types.
+  for (const dict of [en, zh, ja]) {
+    assert.match(dict.urlUnsupportedFormat("DOCX"), /DOCX/);
+    assert.ok(dict.urlUnsupportedFormat("").length > 0);
+  }
+  assert.equal(zh.urlUnsupportedFormat("DOCX"), "浏览器无法直接预览 DOCX 文件。请打开原链接查看或下载。");
+  assert.match(en.originalUnavailable("unsupported_format", "https://example.com/demo.docx?download=1#top"), /DOCX/);
 });

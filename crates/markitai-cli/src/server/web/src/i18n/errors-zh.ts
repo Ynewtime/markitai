@@ -72,6 +72,7 @@ export const zh: Record<MessageKey, string> = {
   errInvalidLabel: "提交名称无效。请使用不超过 120 个字符的单行文字。",
   errOriginalUnavailable: "服务器已不再保留此项的原件。",
   errOriginalPageMissing: "原件中没有这一页。",
+  errOriginalUnsupported: "该链接返回的不是可预览的网页或 PDF 内容。",
   errRenderFailed: "无法绘制原件的这一页。",
   errRenderBusy: "服务器正在绘制其他页面，请稍后再试。",
   errSettingsInvalid: "服务不接受这项设置修改。",

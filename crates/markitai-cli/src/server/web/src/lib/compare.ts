@@ -21,8 +21,8 @@ export interface PageLines {
 
 export interface Target {
   id: string;
-  kind: "heading" | "table" | "block" | "image";
-  /** Heading text, or a table's header cells. */
+  kind: "heading" | "table" | "block" | "image" | "cell";
+  /** Heading text, a table's header/first-row cells, or a block/cell's text. */
   text: string[];
   /** A picture's page. */
   page?: number;
@@ -30,6 +30,10 @@ export interface Target {
   last?: string[];
   /** A picture's address as the Markdown wrote it. */
   src?: string;
+  /** For `kind === "cell"`: enclosing table target id and 0-based grid coordinates. */
+  tableId?: string;
+  row?: number;
+  col?: number;
 }
 
 export interface Located {
@@ -113,9 +117,192 @@ function findHeading(pages: PageLines[], wanted: string, from: Cursor): { at: Cu
   return null;
 }
 
-const holds = (line: string, cell: string) => cell.length > 0 && (line === cell || line.includes(cell));
+const holds = (line: string, cell: string) =>
+  cell.length > 0 &&
+  (line === cell ||
+    (cell.length >= 4 && (line.includes(cell) || (line.length >= 6 && cell.startsWith(line)))));
 
-function findTable(pages: PageLines[], header: string[], last: string[], from: Cursor): { at: Cursor; box: Box } | null {
+interface CellLineMatch {
+  box: Box;
+  minLine: number;
+  maxLine: number;
+  segments: { line: number; start: number; end: number }[];
+}
+
+function intervalOverlaps(used: readonly [number, number][] | undefined, start: number, end: number): boolean {
+  if (!used) return false;
+  return used.some(([a, b]) => start < b && end > a);
+}
+
+/** Raw whitespace-separated token boundaries mapped to normalized character offsets in `line.text`. */
+function normTokenBounds(raw: string): { starts: number[]; ends: number[] } {
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let offset = 0;
+  for (const part of raw.split(/\s+/)) {
+    const piece = norm(part);
+    if (!piece) continue;
+    starts.push(offset);
+    offset += piece.length;
+    ends.push(offset);
+  }
+  return { starts, ends };
+}
+
+function matchCellInRange(
+  lines: readonly { text: string; bbox: Box }[],
+  wanted: string,
+  startIdx: number,
+  endIdx: number,
+  options: {
+    minX?: number;
+    preferredY?: number;
+    claimed?: Map<number, [number, number][]>;
+    maxLineGap?: number;
+  } = {},
+): CellLineMatch | null {
+  if (!wanted) return null;
+  const { minX, preferredY, claimed, maxLineGap = 45 } = options;
+  let best: { match: CellLineMatch; score: number } | null = null;
+  const consider = (match: CellLineMatch, exactQuality: number) => {
+    const midY = (match.box[1] + match.box[3]) / 2;
+    const distY = preferredY !== undefined ? Math.abs(midY - preferredY) : match.minLine * 10;
+    const score = exactQuality * 10_000 - distY * 4 - match.box[0] * 0.05;
+    if (!best || score > best.score) best = { match, score };
+  };
+
+  for (let i = startIdx; i <= endIdx; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    const text = normOf(line);
+    if (!text) continue;
+    const used = claimed?.get(i);
+
+    // Case 1: entire cell sits on a single line (exact line or token-bounded substring).
+    if (text === wanted && !intervalOverlaps(used, 0, text.length)) {
+      if (minX === undefined || line.bbox[0] >= minX) {
+        consider({ box: line.bbox, minLine: i, maxLine: i, segments: [{ line: i, start: 0, end: text.length }] }, 4);
+      }
+      continue;
+    }
+    if (text.length > wanted.length) {
+      const bounds = wanted.length <= 4 ? normTokenBounds(line.text) : null;
+      for (let pos = text.indexOf(wanted); pos >= 0; pos = text.indexOf(wanted, pos + 1)) {
+        const end = pos + wanted.length;
+        if (intervalOverlaps(used, pos, end)) continue;
+        if (bounds && (!bounds.starts.includes(pos) || !bounds.ends.includes(end))) continue;
+        const box = part(line.bbox, pos, end, text.length);
+        if (minX !== undefined && box[0] < minX) continue;
+        consider({ box, minLine: i, maxLine: i, segments: [{ line: i, start: pos, end }] }, 3);
+      }
+    }
+
+    // Case 2: cell wraps across multiple lines inside the same column x-band.
+    if (wanted.length < 4) continue;
+    const starts: { pos: number; segEnd: number }[] = [];
+    if (wanted.startsWith(text) && !intervalOverlaps(used, 0, text.length)) {
+      starts.push({ pos: 0, segEnd: text.length });
+    } else if (wanted.length >= 6) {
+      // A line that merges two adjacent columns (e.g. "Much less valuable Less valuable"):
+      // try token-aligned prefixes or suffixes of the line that begin `wanted`.
+      const bounds = normTokenBounds(line.text);
+      for (const s of bounds.starts) {
+        for (let eIdx = bounds.ends.length - 1; eIdx >= 0; eIdx--) {
+          const e = bounds.ends[eIdx] as number;
+          if (e - s < 4) continue;
+          if (intervalOverlaps(used, s, e)) continue;
+          const slice = text.slice(s, e);
+          if (wanted.startsWith(slice)) {
+            starts.push({ pos: s, segEnd: e });
+            break;
+          }
+        }
+      }
+    }
+
+    for (const { pos, segEnd } of starts) {
+      const b0 = part(line.bbox, pos, segEnd, text.length);
+      if (minX !== undefined && b0[0] < minX) continue;
+      const boxes: Box[] = [b0];
+      const segments: { line: number; start: number; end: number }[] = [{ line: i, start: pos, end: segEnd }];
+      let read = segEnd - pos;
+      let colX0 = b0[0];
+      let colX1 = b0[2];
+      let lastBox = b0;
+      let maxLine = i;
+
+      for (let j = i + 1; j <= endIdx && read < wanted.length; j++) {
+        const nextLine = lines[j];
+        if (!nextLine) continue;
+        if (nextLine.bbox[1] - lastBox[3] > maxLineGap) break;
+        const more = normOf(nextLine);
+        if (!more) continue;
+        const lineHeight = Math.max(4, lastBox[3] - lastBox[1]);
+        const sameBaseline = Math.abs(nextLine.bbox[1] - lastBox[1]) < 3;
+        const coherent = sameBaseline
+          ? nextLine.bbox[0] >= lastBox[2] - 2 && nextLine.bbox[0] <= lastBox[2] + Math.max(14, lineHeight * 1.6)
+          : Math.min(colX1, nextLine.bbox[2]) > Math.max(colX0, nextLine.bbox[0]) - 2;
+        if (!coherent) continue;
+
+        const nextUsed = claimed?.get(j);
+        const remaining = wanted.slice(read);
+        let matched: { s: number; e: number; advance: number } | null = null;
+        if (remaining.startsWith(more) && !intervalOverlaps(nextUsed, 0, more.length)) {
+          matched = { s: 0, e: more.length, advance: more.length };
+        } else if (more.startsWith(remaining) && !intervalOverlaps(nextUsed, 0, remaining.length)) {
+          const okTail = remaining.length > 3 || normTokenBounds(nextLine.text).ends.includes(remaining.length);
+          if (okTail) matched = { s: 0, e: remaining.length, advance: remaining.length };
+        } else if (more.length >= 6 && !intervalOverlaps(nextUsed, 0, more.length)) {
+          // Tolerate a small mid-cell extraction mismatch (e.g. a dropped symbol) within the same column.
+          const skip = remaining.indexOf(more);
+          if (skip > 0 && skip <= 36) matched = { s: 0, e: more.length, advance: skip + more.length };
+        }
+        if (!matched && more.length > remaining.length && remaining.length >= 2) {
+          const bounds = normTokenBounds(nextLine.text);
+          for (const s of bounds.starts) {
+            const e = s + remaining.length;
+            if (e <= more.length && bounds.ends.includes(e) && more.slice(s, e) === remaining && !intervalOverlaps(nextUsed, s, e)) {
+              const subBox = part(nextLine.bbox, s, e, more.length);
+              if (Math.min(colX1, subBox[2]) > Math.max(colX0, subBox[0]) - 2) {
+                matched = { s, e, advance: remaining.length };
+                break;
+              }
+            }
+          }
+        }
+        if (!matched) continue;
+        const subBox = part(nextLine.bbox, matched.s, matched.e, more.length);
+        boxes.push(subBox);
+        segments.push({ line: j, start: matched.s, end: matched.e });
+        read += matched.advance;
+        colX0 = Math.min(colX0, subBox[0]);
+        colX1 = Math.max(colX1, subBox[2]);
+        lastBox = subBox;
+        maxLine = j;
+      }
+
+      const fullEnough =
+        read >= wanted.length * 0.8 ||
+        (maxLine >= endIdx && read >= Math.min(wanted.length, 12)) ||
+        (boxes.length >= 2 && read >= Math.min(wanted.length, 18) && read >= wanted.length * 0.65);
+      if (fullEnough) {
+        const quality = read >= wanted.length ? 3 : 2;
+        consider({ box: union(boxes), minLine: i, maxLine, segments }, quality);
+      }
+    }
+  }
+  return best ? (best as { match: CellLineMatch; score: number }).match : null;
+}
+
+function claimSegments(claimed: Map<number, [number, number][]>, segments: readonly { line: number; start: number; end: number }[]): void {
+  for (const { line, start, end } of segments) {
+    const list = claimed.get(line);
+    if (list) list.push([start, end]);
+    else claimed.set(line, [[start, end]]);
+  }
+}
+
+function findTable(pages: PageLines[], header: string[], last: string[], from: Cursor): { at: Cursor; end: Cursor; box: Box } | null {
   const cells = header.map(norm).filter((cell) => cell.length > 0);
   const tail = last.map(norm).filter((cell) => cell.length > 0);
   if (!cells.length) return null;
@@ -124,27 +311,225 @@ function findTable(pages: PageLines[], header: string[], last: string[], from: C
     if (!start) continue;
     const text = normOf(start);
     if (!holds(text, cells[0] as string)) continue;
-    // The header must show at least half its cells within the next few lines.
+    // The header (or first non-empty row) must show at least half its cells nearby.
     const page = pages[at.pageIndex] as PageLines;
-    const window = page.lines.slice(at.line, at.line + cells.length + 2).map(normOf).join("|");
-    if (cells.filter((cell) => window.includes(cell)).length < Math.ceil(cells.length / 2)) continue;
-    // The table ends at the line that holds its last row's first cell (or the page end).
-    let end = page.lines.length - 1;
-    if (tail.length) {
-      const first = tail[0] as string;
-      for (let index = at.line + 1; index < page.lines.length; index++) {
-        if (holds(normOf(page.lines[index]), first)) {
-          end = index;
-          // A row set as several lines: take the lines on the same baseline.
-          const baseline = page.lines[index]?.bbox[3] ?? 0;
-          while (end + 1 < page.lines.length && Math.abs((page.lines[end + 1]?.bbox[3] ?? 0) - baseline) < 2) end++;
+    const winStart = Math.max(0, at.line - 12);
+    const winEnd = Math.min(page.lines.length, at.line + cells.length * 3 + 6);
+    const windowLines = page.lines.slice(winStart, winEnd);
+    const windowText = windowLines.map(normOf).join("|");
+    const hitCount = cells.filter(
+      (cell) =>
+        windowText.includes(cell) ||
+        (cell.length >= 6 && windowLines.some((l) => { const lt = normOf(l); return lt.length >= 6 && cell.startsWith(lt); })),
+    ).length;
+    if (hitCount < Math.ceil(cells.length / 2)) continue;
+    let firstLine = at.line;
+    // Headerless tables may have column labels sitting just above col 0 (e.g. Table S4).
+    if (winStart < at.line) {
+      for (let i = winStart; i < at.line; i++) {
+        const lt = normOf(page.lines[i]);
+        if (lt.length >= 4 && cells.slice(1).some((cell) => cell.startsWith(lt))) {
+          firstLine = i;
           break;
         }
       }
-    } else end = Math.min(page.lines.length - 1, at.line + cells.length);
-    return { at, box: union(page.lines.slice(at.line, end + 1).map((line) => line.bbox)) };
+    }
+    // The table ends at the line that holds its last row's first cell (or the last non-footer line on the page).
+    let end = page.lines.length - 1;
+    // Exclude an isolated trailing page number line when the table reaches the bottom of the page.
+    if (end > at.line && /^\d{1,4}$/.test(normOf(page.lines[end]))) end -= 1;
+    if (tail.length) {
+      const first = tail[0] as string;
+      const tailMatch = matchCellInRange(page.lines, first, at.line + 1, end);
+      if (tailMatch) {
+        end = tailMatch.maxLine;
+        const baseline = page.lines[end]?.bbox[3] ?? 0;
+        while (end + 1 < page.lines.length && Math.abs((page.lines[end + 1]?.bbox[3] ?? 0) - baseline) < 2) end++;
+      } else {
+        for (let index = at.line + 1; index <= end; index++) {
+          if (holds(normOf(page.lines[index]), first)) {
+            end = index;
+            const baseline = page.lines[index]?.bbox[3] ?? 0;
+            while (end + 1 < page.lines.length && Math.abs((page.lines[end + 1]?.bbox[3] ?? 0) - baseline) < 2) end++;
+            break;
+          }
+        }
+      }
+    } else end = Math.min(end, at.line + cells.length);
+    return {
+      at: { pageIndex: at.pageIndex, line: firstLine },
+      end: { pageIndex: at.pageIndex, line: end },
+      box: union(page.lines.slice(firstLine, end + 1).map((line) => line.bbox)),
+    };
   }
   return null;
+}
+
+/** Locate a table together with every one of its cells across one or more pages. */
+function locateTableCells(
+  pages: PageLines[],
+  table: Target,
+  cells: Target[],
+  from: Cursor,
+  found: Map<string, Located>,
+): Cursor | null {
+  const byRow = new Map<number, { target: Target; col: number; wanted: string }[]>();
+  for (const cell of cells) {
+    const wanted = norm(cell.text.join(" "));
+    if (!wanted) continue;
+    const row = cell.row ?? 0;
+    const list = byRow.get(row) ?? [];
+    list.push({ target: cell, col: cell.col ?? list.length, wanted });
+    byRow.set(row, list);
+  }
+  const rows = [...byRow.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, list]) => list.sort((a, b) => a.col - b.col));
+  if (!rows.length) return null;
+
+  const pickAnchor = (row: { target: Target; col: number; wanted: string }[]) => {
+    const substantial = row.find((cell) => cell.wanted.length >= 8);
+    if (substantial) return substantial;
+    return row.reduce((best, cell) => (cell.wanted.length > best.wanted.length ? cell : best), row[0] as { target: Target; col: number; wanted: string });
+  };
+
+  interface AnchoredRow {
+    row: { target: Target; col: number; wanted: string }[];
+    anchor: { target: Target; col: number; wanted: string };
+    pageIndex: number;
+    match: CellLineMatch;
+  }
+
+  const anchored: AnchoredRow[] = [];
+  let rowCursor = from;
+
+  // Pass 1: anchor each row sequentially across pages.
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r] as { target: Target; col: number; wanted: string }[];
+    const anchor = pickAnchor(row);
+    let picked: { pageIndex: number; match: CellLineMatch } | null = null;
+    const maxPage = anchored.length === 0 ? pages.length - 1 : Math.min(pages.length - 1, rowCursor.pageIndex + 2);
+    for (let pageIndex = rowCursor.pageIndex; pageIndex <= maxPage; pageIndex++) {
+      const pageLines = pages[pageIndex]?.lines ?? [];
+      if (!pageLines.length) continue;
+      const startLine = pageIndex === rowCursor.pageIndex ? rowCursor.line : 0;
+      if (startLine >= pageLines.length) continue;
+      // For the table's first anchored row, verify sibling cells or the next row also appear nearby
+      // so a prose sentence mentioning a header label doesn't falsely anchor the table early.
+      let probeStart = startLine;
+      while (probeStart < pageLines.length) {
+        const candidate = matchCellInRange(pageLines, anchor.wanted, probeStart, pageLines.length - 1);
+        if (!candidate) break;
+        if (anchored.length === 0 && (row.length > 1 || rows.length > 1)) {
+          const checkStart = Math.max(startLine, candidate.minLine - 16);
+          const checkEnd = Math.min(pageLines.length - 1, candidate.maxLine + 24);
+          const siblings = row.filter((c) => c !== anchor);
+          const hasSibling = siblings.some((c) => matchCellInRange(pageLines, c.wanted, checkStart, checkEnd) !== null);
+          const nextRowAnchor = rows[r + 1] ? pickAnchor(rows[r + 1] as { target: Target; col: number; wanted: string }[]) : null;
+          const hasNext =
+            nextRowAnchor !== null &&
+            matchCellInRange(pageLines, nextRowAnchor.wanted, candidate.maxLine + 1, Math.min(pageLines.length - 1, candidate.maxLine + 80)) !== null;
+          if (!hasSibling && !hasNext) {
+            probeStart = candidate.minLine + 1;
+            continue;
+          }
+        }
+        picked = { pageIndex, match: candidate };
+        break;
+      }
+      if (picked) break;
+    }
+    if (!picked) continue;
+    anchored.push({ row, anchor, pageIndex: picked.pageIndex, match: picked.match });
+    rowCursor = { pageIndex: picked.pageIndex, line: picked.match.maxLine + 1 };
+  }
+
+  if (!anchored.length) return null;
+
+  // Pass 2: for each anchored row, determine its vertical band on its page and locate every cell left-to-right.
+  const firstPageIndex = anchored[0]!.pageIndex;
+  const firstPageBoxes: Box[] = [];
+  let lastCursor: Cursor = { pageIndex: anchored[0]!.pageIndex, line: anchored[0]!.match.maxLine + 1 };
+  let prevPageIndex = -1;
+  let prevRowMaxY = 0;
+
+  for (let i = 0; i < anchored.length; i++) {
+    const entry = anchored[i]!;
+    const page = pages[entry.pageIndex]!;
+    const pageLines = page.lines;
+    const prevSamePage = prevPageIndex === entry.pageIndex;
+    const nextOnSamePage = anchored[i + 1]?.pageIndex === entry.pageIndex ? anchored[i + 1]! : null;
+
+    // Lower y-bound: previous row's bottom on the same page, or strictly below the preceding cursor line.
+    let bandTop: number;
+    if (prevSamePage) {
+      bandTop = prevRowMaxY - 2;
+    } else {
+      const priorLineY =
+        entry.pageIndex === from.pageIndex && from.line > 0 && from.line - 1 < pageLines.length
+          ? (pageLines[from.line - 1]?.bbox[3] ?? 0)
+          : 0;
+      bandTop = Math.max(priorLineY, entry.match.box[1] - 75);
+    }
+    // Upper y-bound: next row's anchor top on the same page, or end of page.
+    const bandBottom = nextOnSamePage ? nextOnSamePage.match.box[1] + 2 : Number.POSITIVE_INFINITY;
+
+    let startIdx = entry.pageIndex === from.pageIndex && !prevSamePage ? from.line : 0;
+    while (startIdx < pageLines.length && (pageLines[startIdx]?.bbox[3] ?? 0) < bandTop) startIdx++;
+    let endIdx = pageLines.length - 1;
+    // Exclude an isolated trailing page number footer when this is the last row on the page.
+    if (!nextOnSamePage && endIdx > entry.match.maxLine && /^\d{1,4}$/.test(normOf(pageLines[endIdx]))) endIdx--;
+    while (endIdx > startIdx && (pageLines[endIdx]?.bbox[1] ?? 0) > bandBottom) endIdx--;
+    if (startIdx > entry.match.minLine) startIdx = entry.match.minLine;
+    if (endIdx < entry.match.maxLine) endIdx = entry.match.maxLine;
+
+    const claimed = new Map<number, [number, number][]>();
+    const preferredY = (entry.match.box[1] + entry.match.box[3]) / 2;
+    let minX: number | undefined;
+    let rowMaxY = entry.match.box[3];
+
+    for (const cell of entry.row) {
+      let cellMatch: CellLineMatch | null;
+      if (cell === entry.anchor) {
+        cellMatch = entry.match;
+      } else {
+        cellMatch = matchCellInRange(pageLines, cell.wanted, startIdx, endIdx, {
+          minX,
+          preferredY,
+          claimed,
+          maxLineGap: 45,
+        });
+        // Retry without minX constraint if an unusually wide/indented column slightly overlapped.
+        if (!cellMatch && minX !== undefined) {
+          cellMatch = matchCellInRange(pageLines, cell.wanted, startIdx, endIdx, {
+            preferredY,
+            claimed,
+            maxLineGap: 45,
+          });
+        }
+      }
+      if (!cellMatch) continue;
+      claimSegments(claimed, cellMatch.segments);
+      found.set(cell.target.id, { page: page.page, box: cellMatch.box });
+      if (entry.pageIndex === firstPageIndex) firstPageBoxes.push(cellMatch.box);
+      minX = cellMatch.box[0] + 1;
+      if (cellMatch.box[3] > rowMaxY) rowMaxY = cellMatch.box[3];
+      if (
+        entry.pageIndex > lastCursor.pageIndex ||
+        (entry.pageIndex === lastCursor.pageIndex && cellMatch.maxLine + 1 > lastCursor.line)
+      ) {
+        lastCursor = { pageIndex: entry.pageIndex, line: cellMatch.maxLine + 1 };
+      }
+    }
+
+    prevPageIndex = entry.pageIndex;
+    prevRowMaxY = rowMaxY;
+  }
+
+  if (firstPageBoxes.length) {
+    found.set(table.id, { page: pages[firstPageIndex]!.page, box: union(firstPageBoxes) });
+  }
+  return lastCursor;
 }
 
 /** Lines a block is looked for ahead of the previous match (blocks do not wrap around). */
@@ -220,8 +605,16 @@ export function locate(pages: PageLines[], targets: Target[]): Map<string, Locat
     for (const [index, target] of wanted.entries()) found.set(target.id, { page, box: boxes[index] as Box });
   }
   let cursor: Cursor = { pageIndex: 0, line: 0 };
+  const cellsByTable = new Map<string, Target[]>();
   for (const target of targets) {
-    if (target.kind === "image") continue;
+    if (target.kind === "cell" && target.tableId) {
+      const list = cellsByTable.get(target.tableId);
+      if (list) list.push(target);
+      else cellsByTable.set(target.tableId, [target]);
+    }
+  }
+  for (const target of targets) {
+    if (target.kind === "image" || target.kind === "cell") continue;
     if (target.kind === "block") {
       const match = findBlock(pages, norm(target.text.join(" ")), cursor);
       if (!match) continue;
@@ -230,10 +623,22 @@ export function locate(pages: PageLines[], targets: Target[]): Map<string, Locat
       cursor = match.end.line > match.at.line ? match.end : match.at;
       continue;
     }
-    const match =
-      target.kind === "heading"
-        ? findHeading(pages, norm(target.text.join(" ")), cursor)
-        : findTable(pages, target.text, target.last ?? [], cursor);
+    if (target.kind === "table") {
+      const tableCells = cellsByTable.get(target.id);
+      if (tableCells && tableCells.length) {
+        const nextCursor = locateTableCells(pages, target, tableCells, cursor, found);
+        if (nextCursor) {
+          cursor = nextCursor;
+          continue;
+        }
+      }
+      const match = findTable(pages, target.text, target.last ?? [], cursor);
+      if (!match) continue;
+      found.set(target.id, { page: pages[match.at.pageIndex]?.page ?? 1, box: match.box });
+      cursor = { pageIndex: match.end.pageIndex, line: match.end.line + 1 };
+      continue;
+    }
+    const match = findHeading(pages, norm(target.text.join(" ")), cursor);
     if (!match) continue;
     found.set(target.id, { page: pages[match.at.pageIndex]?.page ?? 1, box: match.box });
     cursor = { pageIndex: match.at.pageIndex, line: match.at.line + 1 };
@@ -267,7 +672,7 @@ export function assetName(path: string): string {
   }
 }
 
-const PAGE_MARK = /<!--\s*page:\s*(\d{1,5})\s*-->/;
+const PAGE_MARK = /<!--\s*(?:page|Page number):\s*(\d{1,5})\s*-->/;
 const PAGE_SHOT = /!\[Page (\d{1,5})\]\([^)]*\)/;
 const PICTURE = /!\[([^\]]*)\]\(\s*(<[^>]*>|[^)\s]+)[^)]*\)/g;
 
@@ -321,18 +726,41 @@ export function targetsOf(root: ParentNode): { element: HTMLElement; target: Tar
   for (const element of root.querySelectorAll<HTMLElement>(TARGET_SELECTOR)) {
     if (element.tagName === "TABLE") {
       const table = element as HTMLTableElement;
-      const head = table.tHead?.rows[0] ?? table.rows[0];
+      const headRows = table.tHead ? [...table.tHead.rows] : [];
       const bodyRows = [...table.tBodies].flatMap((body) => [...body.rows]);
-      const lastRow = bodyRows[bodyRows.length - 1];
+      const allRows = headRows.length || bodyRows.length ? [...headRows, ...bodyRows] : [...table.rows];
+      const rowTexts = (row: HTMLTableRowElement | undefined) => (row ? [...row.cells].map((cell) => cell.textContent ?? "") : []);
+      const hasContent = (cells: string[]) => cells.some((cell) => norm(cell).length > 0);
+      const nonEmptyRows = allRows.filter((row) => hasContent(rowTexts(row)));
+      const firstRow = nonEmptyRows[0] ?? allRows[0];
+      const lastRow = nonEmptyRows[nonEmptyRows.length - 1] ?? bodyRows[bodyRows.length - 1];
+      const tableId = `t${index++}`;
       result.push({
         element,
         target: {
-          id: `t${index++}`,
+          id: tableId,
           kind: "table",
-          text: head ? [...head.cells].map((cell) => cell.textContent ?? "") : [],
-          last: lastRow ? [...lastRow.cells].map((cell) => cell.textContent ?? "") : [],
+          text: rowTexts(firstRow),
+          last: rowTexts(lastRow),
         },
       });
+      for (const [rowIndex, row] of nonEmptyRows.entries()) {
+        for (const [colIndex, cell] of [...row.cells].entries()) {
+          const text = cell.textContent ?? "";
+          if (!norm(text)) continue;
+          result.push({
+            element: cell,
+            target: {
+              id: `t${index++}`,
+              kind: "cell",
+              text: [text],
+              tableId,
+              row: rowIndex,
+              col: colIndex,
+            },
+          });
+        }
+      }
     } else if (/^H[1-6]$/.test(element.tagName)) result.push({ element, target: { id: `t${index++}`, kind: "heading", text: [element.textContent ?? ""] } });
     else if (element.tagName === "IMG") {
       const page = Number(element.dataset.page);
@@ -358,7 +786,7 @@ export function pairElements(markdown: { element: HTMLElement; target: Target }[
   let headingFrom = 0;
   let tableIndex = 0;
   for (const { target } of markdown) {
-    if (target.kind === "block" || target.kind === "image") continue;
+    if (target.kind === "block" || target.kind === "image" || target.kind === "cell") continue;
     if (target.kind === "table") {
       const table = tables[tableIndex++];
       if (table) pairs.set(target.id, table);
@@ -484,6 +912,7 @@ export function pairBlocks(targets: Target[], blocks: PageBlock[]): Map<string, 
     return -1;
   };
   for (const target of targets) {
+    if (target.kind === "cell") continue;
     let found = -1;
     if (target.kind === "table") {
       const index = tables[tableIndex++];

@@ -19,6 +19,7 @@ import type { CaptureQuality, OriginalDescriptor } from "../api/types.ts";
 import { useOriginal } from "../hooks/use-original.ts";
 import type { ResultDocument } from "../hooks/use-result-document.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
+import { captureErrorText } from "../i18n/errors.ts";
 import { imagePages, norm, onShots, pageBlocks, pairBlocks, pairElements, placePictures, shotBlocks, TARGET_SELECTOR, targetsOf, unplacedPictures, webViews, type Located, type Target } from "../lib/compare.ts";
 import { download } from "../lib/download.ts";
 import { fmtBytes, readable } from "../lib/format.ts";
@@ -107,24 +108,33 @@ export function CompareView({
   }, [rendered, shownPages, basePages]);
 
   const ordinals = useMemo(() => {
-    const counters = { heading: 0, table: 0, block: 0, image: 0 };
+    const counters = { heading: 0, table: 0, block: 0, image: 0, cell: 0 };
     return new Map(targets.map(({ target }) => [target.id, ++counters[target.kind]]));
   }, [targets]);
   // A document has many blocks: look them up by id and by element.
   const byId = useMemo(() => new Map(targets.map((entry) => [entry.target.id, entry])), [targets]);
   const byElement = useMemo(() => new Map(targets.map((entry) => [entry.element as Element, entry])), [targets]);
-  const linkOf = (id: string): Linked | null => {
+  const focusSeq = useRef(0);
+  const linkOf = (id: string, source: "markdown" | "original", force = false): Linked | null => {
     const entry = byId.get(id);
-    return entry ? { id, kind: entry.target.kind, ordinal: ordinals.get(id) ?? 1 } : null;
+    if (!entry) return null;
+    return {
+      id,
+      kind: entry.target.kind,
+      ordinal: ordinals.get(id) ?? 1,
+      source,
+      ...(force ? { focus: ++focusSeq.current } : {}),
+    };
   };
 
-  // Markdown side: the hovered block (a table's scrolling frame, so the outline is not clipped).
+  // Markdown side: the hovered block (a table's scrolling frame, so the outline is not clipped;
+  // an individual matched table cell highlights itself directly).
   useEffect(() => {
     const entry = hover ? byId.get(hover.id) : undefined;
     if (!entry) return;
     // A picture that could not load is outlined as the placeholder shown in its place.
     const shown = shownAs(entry.element);
-    const element = shown.closest(".table-scroll") ?? shown;
+    const element = entry.target.kind === "table" ? (shown.closest(".table-scroll") ?? shown) : shown;
     element.classList.add("is-linked");
     return () => element.classList.remove("is-linked");
   }, [hover, byId]);
@@ -134,18 +144,29 @@ export function CompareView({
   const touched = useRef(false);
   const onMarkdownTap = (event: MouseEvent) => {
     if (touched.current) pickMarkdown(event);
+    else if (!(event.target as Element | null)?.closest?.("a, button") && !window.getSelection()?.toString()) pickMarkdown(event, true);
   };
   const onMarkdownOver = (event: MouseEvent) => {
     if (!touched.current) pickMarkdown(event);
   };
-  const pickMarkdown = (event: MouseEvent) => {
-    // The innermost block under the pointer: a paragraph inside a list item is its own.
-    const element = (event.target as Element | null)?.closest?.(`${TARGET_SELECTOR}, .img-blocked`);
-    const entry = element ? byElement.get(shownFor(element)) : undefined;
-    // A block the original cannot show is not outlined: there is nothing to compare it with.
-    setHover(entry && paired.has(entry.target.id) ? linkOf(entry.target.id) : null);
+  const pickMarkdown = (event: MouseEvent, force = false) => {
+    const raw = event.target as Element | null;
+    // Prefer a paired table cell (`td`/`th`) when present; fall back to the innermost block or enclosing table.
+    const cell = raw?.closest?.("td, th");
+    const cellEntry = cell ? byElement.get(cell) : undefined;
+    let entry = cellEntry && paired.has(cellEntry.target.id) ? cellEntry : undefined;
+    if (!entry) {
+      const element = raw?.closest?.(`${TARGET_SELECTOR}, .img-blocked`);
+      entry = element ? byElement.get(shownFor(element)) : undefined;
+    }
+    const nextId = entry && paired.has(entry.target.id) ? entry.target.id : null;
+    setHover((previous) => {
+      if (!force && nextId === (previous?.id ?? null) && previous?.source === "markdown") return previous;
+      return nextId ? linkOf(nextId, "markdown", force) : null;
+    });
   };
-  const reveal = (id: string) => {
+  const revealSeq = useRef(0);
+  const reveal = (id: string, align: "center" | "top" = "center") => {
     const entry = byId.get(id);
     const element = entry ? shownAs(entry.element) : null;
     if (!element) return;
@@ -153,12 +174,50 @@ export function CompareView({
     if (!pane) return;
     const box = element.getBoundingClientRect();
     const frame = pane.getBoundingClientRect();
-    if (box.top < frame.top || box.bottom > frame.bottom) element.scrollIntoView({ block: "center", behavior: "smooth" });
+    const scroller = element.closest(".table-scroll");
+    const outX = scroller
+      ? (() => {
+          const sb = scroller.getBoundingClientRect();
+          return box.left < sb.left || box.right > sb.right;
+        })()
+      : false;
+    const far = Math.abs(box.top - frame.top) > frame.height * 2;
+    const place = () => {
+      if (align === "top") {
+        pane.scrollTop += element.getBoundingClientRect().top - pane.getBoundingClientRect().top - 12;
+      } else {
+        element.scrollIntoView({ block: "center", inline: "nearest", behavior: "auto" });
+      }
+    };
+    if (align === "top" || far) {
+      const seq = ++revealSeq.current;
+      place();
+      // Chunks above use content-visibility: auto; once laid out they can shift the target by thousands of px.
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          if (revealSeq.current === seq && element.isConnected) place();
+        }),
+      );
+    } else if (box.top < frame.top || box.bottom > frame.bottom || outX) {
+      ++revealSeq.current;
+      element.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+    }
   };
   const onOriginalHover = (id: string | null) => {
     if (id === null && touched.current) return;
-    setHover(id ? linkOf(id) : null);
+    setHover((previous) => {
+      if (id === null) return null;
+      if (previous?.id === id && previous.source === "original") return previous;
+      return linkOf(id, "original");
+    });
     if (id) reveal(id);
+  };
+  const onOutlinePick = ({ title }: { page: number; title?: string }) => {
+    if (!title) return;
+    const wanted = norm(title);
+    if (!wanted) return;
+    const match = targets.find(({ target }) => target.kind === "heading" && norm(target.text.join(" ")) === wanted);
+    if (match) reveal(match.target.id, "top");
   };
 
   const header = (tools?: ComponentChildren) => (
@@ -174,11 +233,13 @@ export function CompareView({
       {tools}
     </OriginalHeader>
   );
+  const captureInfo = useMemo(() => (captureError ? captureErrorText(locale, captureError, describe) : null), [locale, captureError, describe]);
+  const urlUnsupported = url !== null && descriptor?.kind === "none" && (descriptor.reason === "unsupported_format" || captureInfo?.unsupported === true);
   // A PDF: the viewer holds its tools in the header.
   const pdf = !error && descriptor?.kind === "pdf" && !(webPage && url);
   const original = pdf ? (
     <div class="orig">
-      <PdfViewer t={t} item={item} descriptor={descriptor} doc={doc} targets={targets} hover={hover} onHover={onOriginalHover} onPaired={setPaired} header={header} phone={phone} />
+      <PdfViewer t={t} item={item} descriptor={descriptor} doc={doc} targets={targets} hover={hover} onHover={onOriginalHover} onOutlinePick={onOutlinePick} onPaired={setPaired} header={header} phone={phone} />
     </div>
   ) : (
     <div class="orig">
@@ -210,8 +271,10 @@ export function CompareView({
         ) : (
           <PageNotKept t={t} url={url} failed={web?.failed ?? null} />
         )
-      ) : url && descriptor.kind === "none" ? (
-        <UrlPreviewUnavailable t={t} url={url} detail={captureError ? describe(captureError).text : null} onRetry={capture} />
+      ) : urlUnsupported ? (
+        <UrlUnsupportedFormat t={t} url={url} />
+      ) : url && descriptor.kind === "none" && descriptor.reason === "not_kept" ? (
+        <UrlPreviewUnavailable t={t} url={url} detail={captureInfo?.text ?? null} busy={capturing} onRetry={capture} />
       ) : (
         <OriginalBody t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onOriginalHover} onPaired={setPaired} />
       )}
@@ -248,15 +311,44 @@ function PageNotKept({ t, url, failed }: { t: Dict; url: string; failed: Capture
   );
 }
 
+/** Extract a clean short file extension from a URL's path (ignoring query/fragment), or empty string. */
+function urlExtension(address: string): string {
+  try {
+    const leaf = new URL(address).pathname.split("/").pop() ?? "";
+    const match = /\.([a-z0-9]{1,8})$/i.exec(leaf);
+    return match ? (match[1] ?? "") : "";
+  } catch {
+    return "";
+  }
+}
+
+/** A direct document/binary URL whose format cannot be previewed inline in Compare. */
+function UrlUnsupportedFormat({ t, url }: { t: Dict; url: string }) {
+  const ext = urlExtension(url);
+  return (
+    <div class="orig-none">
+      <Icon name="FileText" size={28} />
+      <p>{t.urlUnsupportedFormat(ext)}</p>
+      <div class="orig-none-actions">
+        <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer">
+          <Icon name="ArrowSquareOut" size={14} />
+          {t.openPage}
+          <span class="sr-only"> {t.opensNewTab}</span>
+        </a>
+      </div>
+    </div>
+  );
+}
+
 /** A web page whose preview snapshot couldn't be loaded here (site refused snapshot or server lacks capture). */
-function UrlPreviewUnavailable({ t, url, detail, onRetry }: { t: Dict; url: string; detail: string | null; onRetry: () => void }) {
+function UrlPreviewUnavailable({ t, url, detail, busy = false, onRetry }: { t: Dict; url: string; detail: string | null; busy?: boolean; onRetry: () => void }) {
   return (
     <div class="orig-none">
       <Icon name="Globe" size={28} />
       <p>{t.urlPreviewUnavailable}</p>
       {detail && <p class="orig-none-detail">{detail}</p>}
       <div class="orig-none-actions">
-        <button type="button" class="btn btn-sm" onClick={onRetry}>
+        <button type="button" class="btn btn-sm" disabled={busy} aria-busy={busy || undefined} onClick={onRetry}>
           <Icon name="ArrowCounterClockwise" size={14} />
           {t.retryPreview}
         </button>
@@ -369,12 +461,17 @@ function PageFrame({
 }) {
   const [src, setSrc] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
+  const [loaded, setLoaded] = useState(false);
   const frame = useRef<HTMLIFrameElement>(null);
+  const loadedTimer = useRef(0);
   const [page, setPage] = useState<Document | null>(null);
   useEffect(() => {
     let stale = false;
+    clearTimeout(loadedTimer.current);
+    loadedTimer.current = 0;
     setSrc(null);
     setError(null);
+    setLoaded(false);
     setPage(null);
     (hasToken() ? downloadTicket(view) : Promise.resolve(view)).then(
       (value) => !stale && setSrc(value),
@@ -386,6 +483,8 @@ function PageFrame({
     );
     return () => {
       stale = true;
+      clearTimeout(loadedTimer.current);
+      loadedTimer.current = 0;
     };
   }, [item.key, view]);
   // The page's blocks paired with the Markdown's; an empty map when the frame cannot be read.
@@ -440,10 +539,12 @@ function PageFrame({
     const element = hover ? pairs.get(hover.id) : undefined;
     if (!page || !element) return;
     element.setAttribute(LINKED, "");
-    const view = page.defaultView;
-    const box = element.getBoundingClientRect();
-    if (view && (box.top < 0 || box.bottom > view.innerHeight)) {
-      view.scrollTo({ top: view.scrollY + box.top - Math.max(16, (view.innerHeight - box.height) / 2), behavior: "smooth" });
+    if (hover?.source !== "original") {
+      const view = page.defaultView;
+      const box = element.getBoundingClientRect();
+      if (view && (box.top < 0 || box.bottom > view.innerHeight)) {
+        view.scrollTo({ top: view.scrollY + box.top - Math.max(16, (view.innerHeight - box.height) / 2), behavior: "smooth" });
+      }
     }
     return () => element.removeAttribute(LINKED);
   }, [hover, pairs, page]);
@@ -466,6 +567,13 @@ function PageFrame({
       doc.head.append(style);
     }
     setPage((current) => (current === doc ? current : doc));
+    if (doc.readyState === "complete") {
+      clearTimeout(loadedTimer.current);
+      setLoaded(true);
+    } else if (!loadedTimer.current) {
+      // Wait briefly for stylesheets/fonts (e.g. WebKit first paint) without stalling on blocked images.
+      loadedTimer.current = window.setTimeout(() => setLoaded(true), 1500);
+    }
     return true;
   }, []);
   useEffect(() => {
@@ -480,14 +588,21 @@ function PageFrame({
     return () => clearTimeout(timer);
   }, [src, attach]);
   const onLoad = () => {
+    clearTimeout(loadedTimer.current);
+    setLoaded(true);
     if (!attach()) setPage(null);
   };
   if (error) return <p class="pane-note line-error">{describe(error).text}</p>;
+  const pending = src === null || !loaded;
   return (
     <div class="orig-frame-wrap">
-      {src === null ? (
-        <p class="pane-note">{t.loading}</p>
-      ) : (
+      {pending && (
+        <div class="orig-frame-loading" role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true" />
+          <span>{t.loading}</span>
+        </div>
+      )}
+      {src !== null && (
         <iframe
           ref={frame}
           class="orig-frame"
@@ -678,7 +793,7 @@ function Pages({
 
   // The hovered element's page comes into view.
   useEffect(() => {
-    if (!hover) return;
+    if (!hover || hover.source === "original") return;
     const spot = located.get(hover.id);
     const root = scroller.current;
     if (!spot || !root) return;
@@ -787,7 +902,7 @@ function HtmlOriginal({
   }, [state, targets]);
   useEffect(() => {
     for (const [id, element] of pairs) element.classList.toggle("is-linked", hover?.id === id);
-    const element = hover ? pairs.get(hover.id) : undefined;
+    const element = hover && hover.source !== "original" ? pairs.get(hover.id) : undefined;
     const pane = root.current?.parentElement;
     if (element && pane) {
       const box = element.getBoundingClientRect();
@@ -867,9 +982,9 @@ function TextOriginal({
   const byLine = useMemo(() => new Map([...lineOf].map(([id, line]) => [line, id])), [lineOf]);
   const hot = hover ? lineOf.get(hover.id) : undefined;
   useEffect(() => {
-    if (hot === undefined) return;
+    if (hot === undefined || hover?.source === "original") return;
     document.querySelector(`.orig-text [data-line="${hot}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
-  }, [hot]);
+  }, [hot, hover]);
   if (error) return <p class="pane-note line-error">{error instanceof RangeError ? t.originalTooLarge : describe(error).text}</p>;
   if (text === null) return <p class="pane-note">{t.loading}</p>;
   return (
