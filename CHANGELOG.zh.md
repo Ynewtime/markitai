@@ -8,6 +8,29 @@
 1.x 版本是 Python 实现，其说明见
 [1.2.0 更新日志](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.zh.md)。
 
+## [2.4.1] - 2026-12-11
+
+2.4.0 后的实测质量修复、桌面版正式分发与工作台体验打磨版本：在 GitHub Release 中随 CLI 归档一并发布 macOS、Windows、Linux 桌面版安装包并补齐 macOS 原生应用内更新，实现 CLI（`markitai serve`）与桌面版（`--supervised`）共用 `MARKITAI_HOME` 无冲突共存，新增对照页 URL 按需快照预览与工作台模型批量编辑，拆分 `agy/` 与 `cursor-agent/` 思考等级变体并动态返回分 Provider/分模型 `reasoning_efforts`（含 Codex `ultra`），修复学术 PDF 竖排页边标识误升标题与 Form XObject 矢量/SMask 遮罩图表成图，恢复 2026 年底 X 静态多图提取，并收紧远程图片隐私提示。获取 2.4.1 请运行 `markitai update`（2.2.0 及以后）、在 macOS 桌面端点击「检查更新…」，或按原来的安装方式更新：重新运行安装命令，或执行 `uv tool upgrade markitai` / `pip install -U markitai`。
+
+### 新增
+
+- **GitHub Release 桌面版安装包与 macOS 原生应用内更新**：正式发版流水线同步构建并随 CLI 归档与 `SHA256SUMS` 一并发布 macOS（`markitai-<ver>-arm64.dmg`）、Windows（`markitai-setup-<ver>-amd64.exe`）和 Linux（`markitai_<ver>_amd64.deb`、`markitai-<ver>-linux-amd64.tar.gz`）桌面安装包；为 macOS 桌面端补齐「立即更新」完整链路（下载 DMG、校验 `SHA256SUMS` 与应用包完整性、原子替换并重启 `/Applications/Markitai.app`，只读目录则保存并打开镜像），并联动工作台实时进度提示。
+- **对照页 URL 按需网页快照预览（`POST /api/jobs/{job_id}/items/{item_id}/original/capture`，OpenAPI `v1.31`）**：通过 `features.original_capture` 声明能力，在对照页打开未保留原件的 URL 记录（如 CLI 写入的历史任务）时自动按需抓取沙箱 HTML 快照或浏览器对照截图，严格执行可信客户端、任务隔离与仅公网 URL 校验。
+- **工作台「模型」页批量编辑模式**：在「添加模型」旁新增「批量编辑」入口，支持按行/按 Provider 快捷勾选、批量修改路由组/权重/私有共享/动态推理强度，以及带二次确认的原子批量删除。
+- **分 Provider / 分模型动态 `reasoning_efforts` 与 Codex `ultra` 支持**：在 `ProviderCard`、`DiscoveryResult` 与 `DiscoveryResult.models[]` 中动态返回真实支持的 `reasoning_efforts`（OpenAPI `v1.31`），读取 Codex `supported_reasoning_levels`（新增 `ultra` / 极限档位）、Claude `supportedEffortLevels` 与 Copilot `supportedReasoningEfforts`，前端按模型动态筛选或隐藏思考强度下拉框。
+
+### 变更
+
+- **CLI（`markitai serve`）与桌面版（`--supervised`）共用 `MARKITAI_HOME` 互不冲突**：按作用域拆分实例锁（`.serve.lock` 与 `.serve-desktop.lock`）、临时上传标记与启动孤儿任务恢复逻辑，使桌面版与 CLI 服务可同时运行在同一 `MARKITAI_HOME` 下共享配置、缓存与历史记录，且互不中断运行中任务或覆盖 `serve/control`。
+- **订阅模型思考等级拆分（`agy/` 与 `cursor-agent/`）**：将目录中拼接了思考等级后缀的模型变体折叠为干净的基础模型并独立暴露 `reasoning_efforts`，调用时自动按 `(基础模型, effort)` 映射执行，同时保持已保存旧版带后缀 ID 兼容。
+- **工作台导航与「转换选项」交互优化**：将侧边栏「访问令牌」精简为「访问」（页面标题保持「访问令牌」）；「转换选项」弹窗改为本地草稿确认模式，底部左侧为「恢复默认 / 设为默认」、右侧为「取消 / 确定」。
+
+### 修复
+
+- **学术 PDF 竖排页边标识与 Form XObject 矢量/遮罩图表解析**：按几何位置自动过滤左右外页边距的 90°/270° 竖排标识（如 arXiv 预印本标识），避免插入正文或误升为标题；在 PDF 可见性检查中支持解析 `ICCBased`/`CalRGB`/`CalGray` 色彩空间；新增 Form XObject 矢量图表裁剪（支持并排子图合并与自动剥离超出 `/BBox` 的裁切标题）及 `/SMask`/`/Mask`/`ImageMask` 遮罩栅格图合成裁剪，并在版面校验中对齐已被剥离的页脚页码。
+- **X / Twitter 静态 SSR 多图提取与 Windows ARM 测试稳定性**：更新 `html/social.rs` 以识别 2026 年底 X SSR `data-slot="xds-context-menu-trigger"` / `pbs.twimg.com/media/` 图片节点（同时覆盖主推文与引用推文多图），并使 `fake_runtime` 测试 JSONL 写入原子化以消除 Windows ARM `deadline_stops_hang_init` 偶发截断失败。
+- **收紧远程图片隐私提示（`RemoteNotice::Images`）**：公网 `http(s)://` URL 与网页截图不再触发本地文档隐私提醒，过滤掉 `supports_vision: false` 以及纯文本订阅路由（`agy/`、`cursor-agent/`），仅报告实际接收本次请求的远程视觉模型并对长列表做精简省略。
+
 ## [2.4.0] - 2026-12-10
 
 面向性能、启动速度与包体积的大版本升级：以纯 Rust `qppocr` 替代 `tract-onnx`，在 macOS/Linux 上用原生 C11/ObjC/GTK 外壳替代 Go 桌面外壳，新增本地转换缓存与 SQLite WAL 批处理账本，接入 Cursor CLI（`cursor-agent/`）与 Antigravity CLI（`agy/`）订阅并引入动态主力/本机默认模型与 `reasoning_effort`，补齐 SOCKS5/SOCKS5H 代理与订阅代理透传，将桌面端更名为 `Markitai`、CLI 归档更名为 `markitai-cli` 并移除 `mkai` 别名，重设计工作台 Toast 与详情页分区指标栏，并完成全仓双模型审计涉及的安全、隔离、更新器与稳定性加固。获取 2.4.0 请运行 `markitai update`（2.2.0 及以后），或按原来的安装方式更新：重新运行安装命令，或执行 `uv tool upgrade markitai` / `pip install -U markitai`。
