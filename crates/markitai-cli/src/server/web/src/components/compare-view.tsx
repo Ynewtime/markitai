@@ -294,6 +294,11 @@ function OriginalHeader({
 }) {
   const [failed, setFailed] = useState(false);
   const fetchable = framed ? null : descriptor?.download;
+  const fallbackName = (() => {
+    const raw = readable(descriptor?.name.split("/").pop() || item.name);
+    if (descriptor?.kind === "pdf" && url && !raw.toLowerCase().endsWith(".pdf")) return `${raw}.pdf`;
+    return raw;
+  })();
   return (
     <div class={children ? "orig-head has-tools" : "orig-head"}>
       <span class="orig-label">{t.original}</span>
@@ -316,7 +321,7 @@ function OriginalHeader({
           aria-label={t.downloadOriginal}
           title={failed ? t.downloadFailed : t.downloadOriginal}
           onClick={() =>
-            void download(fetchable, readable(descriptor?.name.split("/").pop() || item.name)).then(
+            void download(fetchable, fallbackName).then(
               () => setFailed(false),
               () => setFailed(true),
             )

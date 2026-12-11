@@ -647,6 +647,9 @@ pub(crate) struct FetchOutcome {
     pub html: Option<String>,
     /// The address `html` was read from.
     pub html_url: Option<String>,
+    /// The raw PDF bytes when a static fetch converted a PDF inline without
+    /// deferring it (at most [`crate::page_capture::MAX_CAPTURED_PDF_BYTES`]).
+    pub pdf: Option<Vec<u8>>,
     /// What the browser showed when it took the page's screenshots.
     pub view: Option<browser::ShotView>,
 }
@@ -704,6 +707,31 @@ pub(crate) fn fetch_with_runtime(
         cfg,
         explicit_strategy,
         output_available,
+        runtime,
+        public_only,
+        &services,
+    )
+}
+
+/// Like [`fetch_with_runtime`] for on-demand Compare capture: always defers
+/// PDF responses as raw bytes (`FetchContent::Pdf`) so Compare captures a PDF
+/// URL without running full PDF text extraction.
+pub(crate) fn fetch_for_capture(
+    source: &str,
+    cfg: &Value,
+    explicit_strategy: Option<&str>,
+    runtime: Option<&crate::BrowserRuntime>,
+    public_only: bool,
+    remote_services_refused: bool,
+) -> Result<FetchOutcome> {
+    let mut services = Services::production();
+    services.refused = remote_services_refused;
+    services.defer_pdf = true;
+    fetch_with_services(
+        source,
+        cfg,
+        explicit_strategy,
+        false,
         runtime,
         public_only,
         &services,
@@ -974,13 +1002,14 @@ fn fetch_strategies(
         "static" if capture => {
             // Explicit static keeps its chosen text representation, even when
             // Chromium is additionally needed for a rendered screenshot.
-            let mut outcome = match fetch_static(source, &url, cfg, explicit_strategy) {
-                Err(error) if visual_only(cfg) && browser_quality_failure(&error) => {
-                    require_capture_output(cfg, output_available)?;
-                    return fetch_browser(source, cfg, true, output_available, runtime);
-                }
-                result => result.map_err(static_javascript_error)?,
-            };
+            let mut outcome =
+                match fetch_static(source, &url, cfg, explicit_strategy, services.defer_pdf) {
+                    Err(error) if visual_only(cfg) && browser_quality_failure(&error) => {
+                        require_capture_output(cfg, output_available)?;
+                        return fetch_browser(source, cfg, true, output_available, runtime);
+                    }
+                    result => result.map_err(static_javascript_error)?,
+                };
             if matches!(&outcome.content, FetchContent::Document(_)) {
                 require_capture_output(cfg, output_available)?;
                 attach_screenshot(source, cfg, &mut outcome, runtime)?;
@@ -999,9 +1028,8 @@ fn fetch_strategies(
             learned_route,
             services,
         ),
-        "static" => {
-            fetch_static(source, &url, cfg, explicit_strategy).map_err(static_javascript_error)
-        }
+        "static" => fetch_static(source, &url, cfg, explicit_strategy, services.defer_pdf)
+            .map_err(static_javascript_error),
         // serve refuses the option for a user token; this guards any other
         // way a remote strategy could reach its fetch.
         "defuddle" | "jina" | "cloudflare" if services.refused => {
@@ -1300,7 +1328,13 @@ fn chain_after_with_vxtwitter(
     let result = chain::run(
         &steps,
         chain::Attempts {
-            static_fetch: &mut || match fetch_static(source, url, cfg, explicit_strategy) {
+            static_fetch: &mut || match fetch_static(
+                source,
+                url,
+                cfg,
+                explicit_strategy,
+                services.defer_pdf,
+            ) {
                 Err(error)
                     if !x_tombstone_tried.get()
                         && matches!(&error, Error::Fetch(message) if sites::is_x_login_refusal(message)) =>
@@ -1577,6 +1611,7 @@ fn browser_response_outcome(
             screenshots: Vec::new(),
             html: None,
             html_url: None,
+            pdf: None,
             view: None,
         }),
     }
@@ -1641,6 +1676,7 @@ fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutco
         screenshots: page.screenshots,
         html: kept(page.html),
         html_url: Some(page.final_url),
+        pdf: None,
         view: page.view,
     })
 }
@@ -2199,6 +2235,8 @@ struct StaticPage {
     refresh: Option<Url>,
     /// The HTML `content` was converted from (see `FetchOutcome::html`).
     html: Option<String>,
+    /// The raw PDF bytes when a PDF was converted inline (see `FetchOutcome::pdf`).
+    pdf: Option<Vec<u8>>,
 }
 
 /// Meta refreshes followed after one request.
@@ -2262,7 +2300,9 @@ fn fetch_static(
     url: &Url,
     cfg: &Value,
     explicit_strategy: Option<&str>,
+    always_defer_pdf: bool,
 ) -> Result<FetchOutcome> {
+    let defer = always_defer_pdf || defer_pdf(cfg);
     let cache = fetch_cache::Cache::from_config(cfg);
     let mut cache_unavailable = false;
     let entry = match cache
@@ -2290,6 +2330,7 @@ fn fetch_static(
                 screenshots: Vec::new(),
                 html: None,
                 html_url: None,
+                pdf: None,
                 view: None,
             });
         }
@@ -2321,19 +2362,20 @@ fn fetch_static(
                     screenshots: Vec::new(),
                     html: None,
                     html_url: None,
+                    pdf: None,
                     view: None,
                 });
             }
             // A failed status, unreadable body or unusable extracted page takes
             // the same unconditional path as a failed conditional request.
-            fresh = decode_static(response, defer_pdf(cfg)).ok();
+            fresh = decode_static(response, defer).ok();
         }
     }
     let mut page = match fresh {
         Some(page) => page,
-        None => decode_static(get_page(&client, url)?, defer_pdf(cfg))?,
+        None => decode_static(get_page(&client, url)?, defer)?,
     };
-    follow_meta_refresh(&client, &mut page, defer_pdf(cfg))?;
+    follow_meta_refresh(&client, &mut page, defer)?;
     // An X page is stored with its shortlinks' destinations.
     if let FetchContent::Document(document) = &mut page.content
         && Url::parse(&page.final_url).is_ok_and(|url| shortlinks::is_x_page(&url))
@@ -2376,6 +2418,7 @@ fn fetch_static(
         screenshots: Vec::new(),
         html: page.html,
         html_url,
+        pdf: page.pdf,
         view: None,
     })
 }
@@ -2690,6 +2733,7 @@ fn probe_pdf(
             screenshots: Vec::new(),
             html: None,
             html_url: None,
+            pdf: None,
             view: None,
         }),
         false,
@@ -2708,11 +2752,13 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
             last_modified: None,
             refresh: None,
             html: None,
+            pdf: None,
         });
     }
     let kind = response.kind();
     let cache_eligible = kind != StaticKind::Other;
     let mut converted_html = None;
+    let mut converted_pdf = None;
     let mut doc = match kind {
         StaticKind::Html => {
             let (html, decode_warning) = decode_text(&response.bytes, &response.content_type, true);
@@ -2743,6 +2789,7 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                     last_modified: None,
                     refresh: Some(target),
                     html: None,
+                    pdf: None,
                 });
             }
             let mut document = match extracted {
@@ -2768,7 +2815,8 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
             ..Default::default()
         },
         StaticKind::Other => {
-            let extension = if response.mime.contains("pdf") {
+            let is_pdf = response.is_pdf();
+            let extension = if is_pdf || response.mime.contains("pdf") {
                 "pdf"
             } else {
                 std::path::Path::new(response.effective_url.path())
@@ -2787,7 +2835,11 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                 .suffix(&format!(".{extension}"))
                 .tempfile()?;
             file.write_all(&response.bytes)?;
-            formats::extract(file.path())?
+            let doc = formats::extract(file.path())?;
+            if is_pdf && response.bytes.len() <= crate::page_capture::MAX_CAPTURED_PDF_BYTES {
+                converted_pdf = Some(response.bytes);
+            }
+            doc
         }
     };
     if doc.markdown.trim().is_empty() {
@@ -2803,6 +2855,7 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
         last_modified: response.last_modified,
         refresh: None,
         html: converted_html,
+        pdf: converted_pdf,
     })
 }
 

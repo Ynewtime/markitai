@@ -287,6 +287,7 @@ mod tests {
             screenshots: Vec::new(),
             html: None,
             html_url: None,
+            pdf: None,
             view: None,
         }
     }

@@ -38,6 +38,7 @@ fn stub(markdown: &str) -> FetchOutcome {
         screenshots: Vec::new(),
         html: None,
         html_url: None,
+        pdf: None,
         view: None,
     }
 }

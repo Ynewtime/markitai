@@ -927,3 +927,164 @@ fn on_demand_url_capture_enforces_public_only_and_job_isolation_for_user_tokens(
 
     server.stop();
 }
+
+#[test]
+fn url_pdf_is_kept_and_on_demand_captured_as_pdf_original() {
+    const SAMPLE_PDF: &[u8] = include_bytes!(
+        "../../../markitai-core/src/pdf_raster/fixtures/mixed-native-scanned-blank.pdf"
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    listener.set_nonblocking(true).unwrap();
+    let hits_bg = hits.clone();
+    let stop_bg = stop.clone();
+    let server_thread = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    stream.set_nonblocking(false).unwrap();
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        SAMPLE_PDF.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(SAMPLE_PDF);
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let pdf_url = format!("http://127.0.0.1:{port}/pdf/1705.08807");
+
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path());
+
+    // 1. Fresh URL job converting a PDF URL keeps snapshots/i1.pdf automatically.
+    let id = server.submit(&[], json!([pdf_url]), json!({"strategy": "static"}))["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let job = server.done(&id);
+    assert_eq!(
+        job["items"][0]["status"],
+        "done",
+        "job={job} hits={}",
+        hits.load(Ordering::SeqCst)
+    );
+    let folder = server.jobdir(&id);
+    assert_eq!(snapshot_files(&folder), ["i1.pdf"], "job={job}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(folder.join("snapshots/i1.pdf"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    let descriptor = server.json(&format!("/api/jobs/{id}/items/i1/original"));
+    assert_eq!(descriptor["kind"], "pdf", "{descriptor}");
+    assert_eq!(descriptor["media_type"], "application/pdf");
+    assert_eq!(descriptor["text_layer"], true);
+    assert_eq!(descriptor["capture"], Value::Null);
+    assert_eq!(descriptor["view"], Value::Null);
+    assert_eq!(descriptor["page_count"], 3);
+    assert_eq!(
+        descriptor["download"],
+        format!("/api/jobs/{id}/items/i1/original/file")
+    );
+
+    let file = server.request(
+        "GET",
+        &format!("/api/jobs/{id}/items/i1/original/file"),
+        &[],
+        &[],
+    );
+    assert_eq!(file.status, 200);
+    assert_eq!(file.headers["content-type"], "application/pdf");
+    assert!(
+        file.headers["content-disposition"].contains(".pdf"),
+        "{}",
+        file.headers["content-disposition"]
+    );
+    assert_eq!(file.body, SAMPLE_PDF);
+
+    let page1 = server.request(
+        "GET",
+        &format!("/api/jobs/{id}/items/i1/original/pages/1?width=400"),
+        &[],
+        &[],
+    );
+    assert_eq!(page1.status, 200, "{}", page1.text());
+    assert_eq!(page1.headers["content-type"], "image/png");
+    assert!(page1.body.starts_with(b"\x89PNG"));
+
+    // 2. Existing/older URL job without kept PDF recovers via POST .../original/capture.
+    let cli_id = "fedcba987654";
+    let cli_folder = server.jobdir(cli_id);
+    std::fs::create_dir_all(cli_folder.join("out")).unwrap();
+    std::fs::write(cli_folder.join("out/1705.08807.md"), "# Paper\n").unwrap();
+    std::fs::write(
+        cli_folder.join("meta.json"),
+        json!({
+            "job_id": cli_id,
+            "created_at": hours_ago(1),
+            "finished_at": hours_ago(1),
+            "status": "done",
+            "options": {"origin": "cli"},
+            "items": [{
+                "item_id": "i1",
+                "name": pdf_url,
+                "kind": "url",
+                "status": "done",
+                "output": "1705.08807.md",
+                "output_name": "1705.08807.md"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = server.json("/api/history");
+    let before = server.json(&format!("/api/jobs/{cli_id}/items/i1/original"));
+    assert_eq!(before["kind"], "none");
+    assert_eq!(before["reason"], "not_kept");
+
+    let hits_before = hits.load(Ordering::SeqCst);
+    let captured = server.request(
+        "POST",
+        &format!("/api/jobs/{cli_id}/items/i1/original/capture"),
+        &[],
+        &[],
+    );
+    assert_eq!(captured.status, 200, "{}", captured.text());
+    let cap_json = captured.json();
+    assert_eq!(cap_json["kind"], "pdf", "{cap_json}");
+    assert_eq!(cap_json["media_type"], "application/pdf");
+    assert_eq!(cap_json["page_count"], 3);
+    assert_eq!(cap_json["capture"], Value::Null);
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before + 1);
+
+    // Idempotent second call makes no extra fetch.
+    let again = server.request(
+        "POST",
+        &format!("/api/jobs/{cli_id}/items/i1/original/capture"),
+        &[],
+        &[],
+    );
+    assert_eq!(again.status, 200);
+    assert_eq!(again.json()["kind"], "pdf");
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before + 1);
+
+    server.stop();
+    stop.store(true, Ordering::SeqCst);
+    let _ = server_thread.join();
+}

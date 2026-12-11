@@ -9,6 +9,7 @@ import type { SessionItem } from "../lib/session.ts";
 
 const descriptors = new Map<string, OriginalDescriptor>();
 const captureAttempted = new Set<string>();
+const captureErrors = new Map<string, unknown>();
 
 export interface OriginalState {
   descriptor: OriginalDescriptor | null;
@@ -33,26 +34,33 @@ export function useOriginal(item: SessionItem, enabled = true, autoCapture = fal
     descriptor: descriptors.get(key) ?? null,
     error: null,
     capturing: false,
-    captureError: null,
+    captureError: captureErrors.get(key) ?? null,
   }));
   const activeKey = useRef(key);
   activeKey.current = key;
   const captureSeq = useRef(0);
+  const capturingRef = useRef(false);
 
   const runCapture = useCallback(
     (targetKey: string, jobId: string, itemId: string) => {
       captureAttempted.add(targetKey);
+      captureErrors.delete(targetKey);
+      capturingRef.current = true;
       const seq = ++captureSeq.current;
       setState((previous) => ({ ...previous, capturing: true, captureError: null }));
       captureOriginal(jobId, itemId).then(
         (fresh) => {
           descriptors.set(targetKey, fresh);
+          captureErrors.delete(targetKey);
           if (activeKey.current === targetKey && captureSeq.current === seq) {
+            capturingRef.current = false;
             setState({ descriptor: fresh, error: null, capturing: false, captureError: null });
           }
         },
         (captureError: unknown) => {
+          captureErrors.set(targetKey, captureError);
           if (activeKey.current === targetKey && captureSeq.current === seq) {
+            capturingRef.current = false;
             setState((previous) => ({ ...previous, capturing: false, captureError }));
           }
         },
@@ -64,7 +72,8 @@ export function useOriginal(item: SessionItem, enabled = true, autoCapture = fal
   useEffect(() => {
     const known = descriptors.get(key) ?? null;
     captureSeq.current += 1;
-    setState({ descriptor: known, error: null, capturing: false, captureError: null });
+    capturingRef.current = false;
+    setState({ descriptor: known, error: null, capturing: false, captureError: captureErrors.get(key) ?? null });
     if (known) {
       if (shouldAutoCaptureOriginal(url, known, autoCapture, captureAttempted.has(key))) {
         runCapture(key, item.jobId, item.itemId);
@@ -81,7 +90,7 @@ export function useOriginal(item: SessionItem, enabled = true, autoCapture = fal
           setState({ descriptor: value, error: null, capturing: true, captureError: null });
           runCapture(key, item.jobId, item.itemId);
         } else {
-          setState({ descriptor: value, error: null, capturing: false, captureError: null });
+          setState({ descriptor: value, error: null, capturing: false, captureError: captureErrors.get(key) ?? null });
         }
       },
       (error: unknown) => !stale && setState({ descriptor: null, error, capturing: false, captureError: null }),
@@ -92,7 +101,7 @@ export function useOriginal(item: SessionItem, enabled = true, autoCapture = fal
   }, [key, enabled, autoCapture, url, item.jobId, item.itemId, runCapture]);
 
   const capture = useCallback(() => {
-    if (url === null) return;
+    if (url === null || capturingRef.current) return;
     runCapture(key, item.jobId, item.itemId);
   }, [url, key, item.jobId, item.itemId, runCapture]);
 

@@ -368,7 +368,7 @@
         "tags": ["jobs"],
         "operationId": "describeOriginal",
         "summary": "What the Compare view can show of the item's source",
-        "description": "Chooses, in order: a kept upload of a PDF (`pdf`), of a raster image (`image`: png, jpeg, gif, webp, avif, bmp, tiff, heic/heif), of HTML (`html`) or of a text format (`text`: md, markdown, txt, csv, tsv, json, xml, yaml, yml, log); a URL item's kept page snapshot (`html`); the item's page screenshots, else a URL item's compare screenshots (`screenshots`); otherwise `none` with a `reason`. Page boxes come from the PDF's pages or the image headers (HEIF and AVIF are decoded); no page is drawn. Every original response carries `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.",
+        "description": "Chooses, in order: a kept upload of a PDF (`pdf`), of a raster image (`image`: png, jpeg, gif, webp, avif, bmp, tiff, heic/heif), of HTML (`html`) or of a text format (`text`: md, markdown, txt, csv, tsv, json, xml, yaml, yml, log); a URL item's kept PDF (`pdf`) or page snapshot (`html`); the item's page screenshots, else a URL item's compare screenshots (`screenshots`); otherwise `none` with a `reason`. Page boxes come from the PDF's pages or the image headers (HEIF and AVIF are decoded); no page is drawn. Every original response carries `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.",
         "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/ItemId" }],
         "responses": {
           "200": { "description": "Descriptor", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OriginalDescriptor" } } } },
@@ -381,8 +381,8 @@
       "post": {
         "tags": ["jobs"],
         "operationId": "captureOriginal",
-        "summary": "Capture and keep a URL item's page snapshot on demand for Compare",
-        "description": "For a URL item whose source snapshot was not kept (for example a CLI-recorded history item). Idempotent: when a snapshot or compare screenshot is already kept, returns the current `OriginalDescriptor` without fetching. Enforces trusted client access (`403 remote_url_forbidden`), job ownership, and public-only URL validation for user tokens and user-owned jobs (`403 remote_url_forbidden`). Rejects non-URL or invalid URLs (`400 invalid_url`, `400 unsupported_url_scheme`, `400 original_unavailable`), credential-stripped URLs (`409 no_source`), fetch/render failures (`422 render_failed`), and shutdown/update draining (`503 shutting_down`, `503 updating`). Responses carry `Cache-Control: no-store` and the sandboxed original headers.",
+        "summary": "Capture and keep a URL item's original PDF or page snapshot on demand for Compare",
+        "description": "For a URL item whose source PDF or page snapshot was not kept (for example a CLI-recorded history item). Idempotent: when a PDF, snapshot or compare screenshot is already kept, returns the current `OriginalDescriptor` without fetching. Enforces trusted client access (`403 remote_url_forbidden`), job ownership, and public-only URL validation for user tokens and user-owned jobs (`403 remote_url_forbidden`). Rejects non-URL or invalid URLs (`400 invalid_url`, `400 unsupported_url_scheme`, `400 original_unavailable`), credential-stripped URLs (`409 no_source`), fetch/render failures (`422 render_failed`), and shutdown/update draining (`503 shutting_down`, `503 updating`). Responses carry `Cache-Control: no-store` and the sandboxed original headers.",
         "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/ItemId" }],
         "responses": {
           "200": { "description": "Descriptor", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OriginalDescriptor" } } } },
@@ -400,7 +400,7 @@
       "get": {
         "tags": ["jobs"],
         "operationId": "downloadOriginal",
-        "summary": "The stored original bytes: the kept upload, or a URL item's page snapshot",
+        "summary": "The stored original bytes: the kept upload, or a URL item's kept PDF or page snapshot",
         "description": "Sent as an attachment with the original's media type, except that HTML and SVG are sent as `text/plain; charset=utf-8`, so a direct visit never renders them; also `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`. 404 `original_unavailable` when nothing is kept. Its path may be named by a download ticket.",
         "security": [{}, { "bearerAuth": [] }, { "tokenQuery": [] }, { "ticketQuery": [] }],
         "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/ItemId" }],

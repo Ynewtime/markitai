@@ -377,6 +377,50 @@ pub fn convert_with_page_capture(
     convert_scoped(source, options, None, context, None, Some(capture))
 }
 
+/// Fetch a URL's original snapshot for the workbench's Compare view (its HTML
+/// page, browser compare screenshots + block boxes, or raw PDF bytes when the
+/// URL serves a PDF) without running PDF text extraction, OCR, LLM or writing
+/// any conversion outputs.
+#[doc(hidden)]
+pub fn capture_url_original(
+    url: &str,
+    normalized_config: &Value,
+    context: ConvertContext<'_>,
+) -> Result<page_capture::PageCapture> {
+    let fetched = fetch::fetch_for_capture(
+        url,
+        normalized_config,
+        context.explicit_fetch_strategy,
+        context.browser_runtime,
+        context.public_only,
+        context.remote_services_refused,
+    )?;
+    let mut capture = page_capture::PageCapture::default();
+    match fetched.content {
+        fetch::FetchContent::Document(_) => {
+            if let Some(pdf) = fetched.pdf {
+                capture.pdf = Some(pdf);
+            }
+            if let Some(html) = fetched.html {
+                let page_url = fetched.html_url.as_deref().unwrap_or(url);
+                capture.page = Some(page_capture::page_quality(page_url, &html));
+                capture.html = Some(html);
+            }
+            if let Some(view) = fetched.view {
+                capture.screenshot = Some(view.quality);
+                capture.blocks = view.blocks;
+                capture.compare_shots = view.compare;
+            }
+        }
+        fetch::FetchContent::Pdf(downloaded) => {
+            if downloaded.bytes.len() <= page_capture::MAX_CAPTURED_PDF_BYTES {
+                capture.pdf = Some(downloaded.bytes);
+            }
+        }
+    }
+    Ok(capture)
+}
+
 fn convert_scoped(
     source: &str,
     options: ConvertOptions,
@@ -713,6 +757,9 @@ fn convert_inner(
         match fetched.content {
             fetch::FetchContent::Document(document) => {
                 if let Some(capture) = capture {
+                    if let Some(pdf) = fetched.pdf {
+                        capture.pdf = Some(pdf);
+                    }
                     if let Some(html) = fetched.html {
                         let url = fetched.html_url.as_deref().unwrap_or(source);
                         capture.page = Some(page_capture::page_quality(url, &html));
@@ -727,6 +774,11 @@ fn convert_inner(
                 document
             }
             fetch::FetchContent::Pdf(downloaded) => {
+                if let Some(capture) = capture
+                    && downloaded.bytes.len() <= page_capture::MAX_CAPTURED_PDF_BYTES
+                {
+                    capture.pdf = Some(downloaded.bytes.clone());
+                }
                 pdf_input = true;
                 pdf_media_requested = config::enabled(&cfg, "/ocr/enabled")
                     || config::enabled(&cfg, "/screenshot/enabled");

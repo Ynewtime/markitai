@@ -267,8 +267,8 @@ fn item_missing() -> ApiError {
     ApiError::new(404, "item_not_found", "item not found")
 }
 
-/// The stored original of `item`: its kept upload, or a URL item's page
-/// snapshot. The caller holds the job's access lock.
+/// The stored original of `item`: its kept upload, or a URL item's kept PDF
+/// or page snapshot. The caller holds the job's access lock.
 fn stored_original(job: &Job, data: &jobs::JobData, item: &Item) -> Option<Stored> {
     if item.kind == "file" {
         store::safe_file(&job.folder.join("uploads"), &item.name)
@@ -276,8 +276,18 @@ fn stored_original(job: &Job, data: &jobs::JobData, item: &Item) -> Option<Store
             .and_then(|path| stored(path, &item.name, item.name.clone()))
     } else {
         let base = files::item_base(data, item).unwrap_or_else(|_| "page".into());
-        snapshot_name(&item.item_id)
-            .and_then(|name| store::safe_file(&job.folder.join("snapshots"), &name).ok())
+        let names = snapshots::names(&item.item_id)?;
+        let dir = job.folder.join("snapshots");
+        if let Ok(path) = store::safe_file(&dir, &names.pdf) {
+            let filename = if base.to_ascii_lowercase().ends_with(".pdf") {
+                base
+            } else {
+                format!("{base}.pdf")
+            };
+            return stored(path, "document.pdf", filename);
+        }
+        store::safe_file(&dir, &names.html)
+            .ok()
             .and_then(|path| stored(path, "page.html", format!("{base}.html")))
     }
 }
@@ -366,6 +376,7 @@ fn resolve_locked(job: &Job, item_id: &str) -> ApiResult<Original> {
 
 /// A URL item's page snapshot inside the job's `snapshots/`; none for an
 /// item ID (from an older record) that is not a plain file name.
+#[cfg(test)]
 pub(super) fn snapshot_name(item_id: &str) -> Option<String> {
     snapshots::names(item_id).map(|names| names.html)
 }
@@ -469,15 +480,19 @@ const MAX_JUDGED: u64 = 10 * 1024 * 1024;
 
 /// How a URL item's views read when they were captured: the job's record,
 /// else (an older job) its kept page judged now, without a screenshot.
+/// Returns null for non-URL items and for URLs whose original is a PDF.
 fn capture(original: &Original, previews: &Previews) -> Value {
     let Some(url) = &original.url else {
         return Value::Null;
     };
+    if original.kind == Kind::Pdf {
+        return Value::Null;
+    }
     if let Some((page, screenshot)) = original.capture.as_deref().and_then(snapshots::recorded) {
         return json!({"page": page, "screenshot": screenshot});
     }
     let page = match &original.stored {
-        Some(stored) if stored.size <= MAX_JUDGED => {
+        Some(stored) if stored.format == Format::Html && stored.size <= MAX_JUDGED => {
             let key = format!(
                 "{}\u{0}{}\u{0}{}",
                 original.job_id, original.item_id, stored.version

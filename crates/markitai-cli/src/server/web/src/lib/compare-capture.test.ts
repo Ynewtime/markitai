@@ -86,4 +86,10 @@ test("CompareView wires web preview loading, honest fallback with Retry + Open p
 
   const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
   assert.match(app, /originalCapture=\{features\?\.original_capture === true\}/);
+
+  // URL PDF originals keep .pdf naming and document tag instead of HTML web snapshot wording.
+  const mdView = readFileSync(new URL("../components/markdown-view.tsx", import.meta.url), "utf8");
+  assert.match(mdView, /kept\?\.kind === "pdf"/);
+  assert.match(mdView, /original\.kind !== "pdf"/);
+  assert.match(hook, /captureErrors/);
 });

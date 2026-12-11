@@ -626,8 +626,15 @@ export function MarkdownView({
   const note = (error: unknown, kind: "doc" | "source" | "list" = "doc") =>
     error ? <p class="pane-note line-error">{describe(error).text}</p> : <Skeleton label={loadingLabel} kind={kind} />;
   const docName = readable(basename(path || item.name)).replace(/\.llm\.md$/i, "").replace(/\.md$/i, "");
-  // An upload keeps its name; a web page's snapshot is saved as the result's name in HTML.
-  const originalName = item.kind === "url" ? `${docName}.html` : basename(kept?.name || item.name);
+  // An upload keeps its name; a URL's kept original is a PDF when served as one, else its HTML snapshot.
+  const originalName =
+    item.kind === "url"
+      ? kept?.kind === "pdf"
+        ? docName.toLowerCase().endsWith(".pdf")
+          ? docName
+          : `${docName}.pdf`
+        : `${docName}.html`
+      : basename(kept?.name || item.name);
   const onDocumentLink = (event: MouseEvent) => {
     const link = (event.target as Element | null)?.closest?.("a[data-artifact]");
     const relpath = link?.getAttribute("data-artifact");
@@ -874,15 +881,28 @@ export function MarkdownView({
 }
 
 /** Files' first row: what was converted, as the server kept it. */
-function OriginalRow({ t, item, original, name, onError }: { t: Dict; item: SessionItem; original: { download: string | null; size: number | null }; name: string; onError: (error: unknown) => void }) {
+function OriginalRow({
+  t,
+  item,
+  original,
+  name,
+  onError,
+}: {
+  t: Dict;
+  item: SessionItem;
+  original: { kind?: string; download: string | null; size: number | null };
+  name: string;
+  onError: (error: unknown) => void;
+}) {
   const path = original.download ?? "";
+  const webSnapshot = item.kind === "url" && original.kind !== "pdf";
   return (
     <li class="is-original">
-      <Icon name={item.kind === "url" ? "Globe" : "FileText"} size={14} />
+      <Icon name={webSnapshot ? "Globe" : "FileText"} size={14} />
       <span class="file-path" title={readable(item.kind === "url" ? item.name : name)}>
         {readable(name)}
       </span>
-      <span class="file-tag">{item.kind === "url" ? t.filesOriginalPage : t.original}</span>
+      <span class="file-tag">{webSnapshot ? t.filesOriginalPage : t.original}</span>
       <span class="file-size">{original.size != null ? fmtBytes(original.size) : ""}</span>
       <button
         type="button"

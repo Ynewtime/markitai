@@ -83,6 +83,9 @@ pub(crate) struct Services<'a> {
     /// to the local fetch. Off in [`Fixture`]: its pages name real hosts,
     /// which a local fetch would reach.
     pub local_fallback: bool,
+    /// Always return PDF responses as deferred raw bytes (`FetchContent::Pdf`)
+    /// without running native PDF extraction (used by on-demand Compare capture).
+    pub defer_pdf: bool,
 }
 
 static LIMITS: LazyLock<Limits> = LazyLock::new(|| Limits::new(Duration::from_secs(60)));
@@ -107,6 +110,7 @@ impl Services<'static> {
             refused: false,
             local_only: false,
             local_fallback: true,
+            defer_pdf: false,
         }
     }
 }
@@ -148,6 +152,7 @@ impl Fixture {
             refused: false,
             local_only: false,
             local_fallback: false,
+            defer_pdf: false,
         }
     }
 }
@@ -385,6 +390,7 @@ pub(crate) fn outcome(document: Document) -> FetchOutcome {
         screenshots: Vec::new(),
         html: None,
         html_url: None,
+        pdf: None,
         view: None,
     }
 }

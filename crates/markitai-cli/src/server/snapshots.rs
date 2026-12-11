@@ -26,6 +26,7 @@ const MAX_CAPTURE: u64 = 64 * 1024;
 /// ID (from an older record) that is not a plain file name.
 pub(super) struct Names {
     pub html: String,
+    pub pdf: String,
     pub capture: String,
     pub blocks: String,
     pub shots: String,
@@ -41,6 +42,7 @@ pub(super) fn names(item_id: &str) -> Option<Names> {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
     plain.then(|| Names {
         html: format!("{item_id}.html"),
+        pdf: format!("{item_id}.pdf"),
         capture: format!("{item_id}.capture.json"),
         blocks: format!("{item_id}.blocks.json"),
         shots: format!("{item_id}.shots"),
@@ -71,6 +73,9 @@ pub(super) fn keep(folder: &Path, item_id: &str, capture: &PageCapture, screensh
     let Some(names) = names(item_id) else {
         return;
     };
+    if let Some(pdf) = &capture.pdf {
+        write(&folder.join(&names.pdf), pdf);
+    }
     if let Some(html) = &capture.html {
         write(&folder.join(&names.html), html.as_bytes());
     }
@@ -144,6 +149,7 @@ pub(super) fn files(job: &Path, item_id: &str) -> Vec<String> {
     let snapshots = job.join("snapshots");
     let mut found: Vec<String> = [
         &names.html,
+        &names.pdf,
         &names.capture,
         &names.blocks,
         &names.ocr,
@@ -338,14 +344,9 @@ pub(super) fn capture_url(
     let cfg = markitai_core::config::normalize(&cfg)?;
     let browser =
         BrowserGuard(markitai_core::BrowserRuntime::new(1)?.keeping_compare_screenshots());
-    let mut capture = PageCapture::default();
-    let first = markitai_core::convert_with_page_capture(
+    let mut capture = markitai_core::capture_url_original(
         url,
-        markitai_core::ConvertOptions {
-            output_dir: None,
-            config: Some(cfg.clone()),
-            ..Default::default()
-        },
+        &cfg,
         markitai_core::ConvertContext {
             explicit_fetch_strategy: None,
             llm_runtime: None,
@@ -354,8 +355,10 @@ pub(super) fn capture_url(
             public_only,
             remote_services_refused: true,
         },
-        &mut capture,
-    );
+    )?;
+    if capture.pdf.is_some() {
+        return Ok(capture);
+    }
     let strategy = cfg["fetch"]["strategy"].as_str().unwrap_or("auto");
     let blank_or_challenge = capture
         .page
@@ -368,14 +371,9 @@ pub(super) fn capture_url(
     {
         let mut browser_cfg = cfg;
         browser_cfg["fetch"]["strategy"] = json!("playwright");
-        let mut rendered = PageCapture::default();
-        let _ = markitai_core::convert_with_page_capture(
+        if let Ok(mut rendered) = markitai_core::capture_url_original(
             url,
-            markitai_core::ConvertOptions {
-                output_dir: None,
-                config: Some(browser_cfg),
-                ..Default::default()
-            },
+            &browser_cfg,
             markitai_core::ConvertContext {
                 explicit_fetch_strategy: Some("playwright"),
                 llm_runtime: None,
@@ -384,25 +382,23 @@ pub(super) fn capture_url(
                 public_only,
                 remote_services_refused: true,
             },
-            &mut rendered,
-        );
-        if !rendered.compare_shots.is_empty() || rendered.html.is_some() {
-            if rendered.html.is_none() {
+        ) && (!rendered.compare_shots.is_empty()
+            || rendered.html.is_some()
+            || rendered.pdf.is_some())
+        {
+            if rendered.html.is_none() && rendered.pdf.is_none() {
                 rendered.html = capture.html;
                 rendered.page = capture.page;
             }
             capture = rendered;
         }
     }
-    if capture.html.is_some() || !capture.compare_shots.is_empty() {
+    if capture.pdf.is_some() || capture.html.is_some() || !capture.compare_shots.is_empty() {
         return Ok(capture);
     }
-    match first {
-        Err(failure) => Err(failure.error),
-        Ok(_) => Err(markitai_core::Error::Conversion(
-            "no web page snapshot could be captured for this URL".into(),
-        )),
-    }
+    Err(markitai_core::Error::Conversion(
+        "no web page snapshot could be captured for this URL".into(),
+    ))
 }
 
 /// The recorded qualities of an item's views: `capture.json`'s `page` and
@@ -498,6 +494,7 @@ mod tests {
         markitai_core::output::create_private_dir(&folder).unwrap();
         let capture = PageCapture {
             html: Some("<p>page</p>".into()),
+            pdf: None,
             page: Some(quality(CaptureState::Ok)),
             screenshot: Some(quality(CaptureState::Challenge)),
             compare_shots: vec![b"one".to_vec(), b"two".to_vec()],

@@ -14,6 +14,9 @@ const MAX_TITLE: usize = 200;
 const BLANK_BELOW: u64 = 80;
 /// Bytes of block boxes kept at most.
 pub const MAX_BLOCKS_BYTES: usize = 4 * 1024 * 1024;
+/// Bytes of a fetched PDF kept as an original snapshot at most (matches the
+/// workbench upload limit).
+pub const MAX_CAPTURED_PDF_BYTES: usize = 100 * 1024 * 1024;
 
 /// What a view of the page showed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,14 +45,18 @@ pub struct CaptureQuality {
 }
 
 /// What a URL conversion's page load left, filled by
-/// [`crate::convert_with_page_capture`]. Everything is empty for a file, a
-/// PDF, a remote service's Markdown or a page-cache hit.
+/// [`crate::convert_with_page_capture`] or [`crate::capture_url_original`].
+/// Everything is empty for a file, a remote service's Markdown or a
+/// page-cache hit; a URL that served a PDF keeps its PDF bytes in [`Self::pdf`].
 #[derive(Debug, Default)]
 pub struct PageCapture {
     /// The HTML the page content was converted from, or the DOM of the
     /// browser that took the page's screenshots when no other HTML was kept
     /// (at most 10 MiB).
     pub html: Option<String>,
+    /// The raw PDF bytes when the URL resolved to a PDF document (at most
+    /// [`MAX_CAPTURED_PDF_BYTES`]), so Compare opens it in the PDF viewer.
+    pub pdf: Option<Vec<u8>>,
     /// How [`Self::html`] reads, as a frame without scripts shows it.
     pub page: Option<CaptureQuality>,
     /// How the page read in the browser when its screenshots were taken;
