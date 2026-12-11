@@ -983,3 +983,27 @@ Cargo workspace (a worktree under `.claude/worktrees`) fails.
 
   Run in the isolated copy (`--lib`), before and after both give 1,745 passed
   and the exact same 21 failed by name.
+
+## TeX math glyphs, sparse ToUnicode preservation, and display-math table filtering (r4)
+
+- `src/glyph_names.rs` (`tex_math_glyph`): decode TeX Computer Modern / AMS
+  Type1 math glyph names absent from the Adobe Glyph List (`epsilon1`,
+  `lessmuch`, `greatermuch`, `latticetop`, `lscript`, `star`, `similarequal`,
+  `mapsto`, `circledot`, etc.) after AGL and `uni`/`u` lookups, eliminating
+  `U+FFFD` replacement characters in LaTeX/arXiv PDFs without altering AGL
+  table entries.
+- `src/tounicode.rs` (`cmap_entry`): do not let a font-program fallback
+  overwrite a sparse (`< 10` entries) `ToUnicode` CMap when the fallback
+  degrades any valid non-PUA `ToUnicode` mapping into Private Use Area code
+  points (e.g. a 1-glyph subset font mapping `<0001> -> α` whose TrueType
+  Windows-Symbol cmap maps GID 1 to `U+F001`).
+- `src/tables/detect_heuristic.rs` (`is_display_math_equation`, Validation 10):
+  reject 2–6 row borderless heuristic tables that lack a plain-prose header row
+  and are dominated by mathematical operators/alphanumeric symbols or math
+  fonts with equation operators or unbalanced brackets across columns, keeping
+  display equations (e.g. PPO/DPO/GRPO) as text while retaining real benchmark
+  and comparison tables.
+
+  Run in the isolated copy (`--no-fail-fast`), before gives 1,747 passed and
+  after gives 1,750 passed (+3 new tests), with the exact same 21 failed by
+  name.

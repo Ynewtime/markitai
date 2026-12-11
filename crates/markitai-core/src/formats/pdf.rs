@@ -1278,7 +1278,10 @@ fn rejoin_hyphenated_paragraphs(
                     );
                     let joined_word = format!("{prefix_lc}{suffix_lc}");
                     let compound = format!("{prefix_lc}-{suffix_lc}");
-                    if !suspended && words.contains(&joined_word) && !hyphenated.contains(&compound)
+                    let bound_join = is_bound_dehyphen_pair(&prefix_lc, &suffix_lc);
+                    if !suspended
+                        && !hyphenated.contains(&compound)
+                        && (words.contains(&joined_word) || bound_join)
                     {
                         let keep_len = before.len();
                         prev.truncate(keep_len);
@@ -1543,9 +1546,10 @@ fn dehyphenate_line(line: &str, words: &HashSet<String>, hyphenated: &HashSet<St
                         let joined = format!("{prefix_lc}{suffix_lc}");
                         let compound = format!("{prefix_lc}-{suffix_lc}");
                         let suffix_lower = chars[s_start].is_lowercase();
+                        let bound_join = is_bound_dehyphen_pair(&prefix_lc, &suffix_lc);
                         if suffix_lower
-                            && words.contains(&joined)
                             && !hyphenated.contains(&compound)
+                            && (words.contains(&joined) || bound_join)
                         {
                             for &c in &chars[p_start..p_end] {
                                 out.push(c);
@@ -1581,6 +1585,188 @@ fn dehyphenate_line(line: &str, words: &HashSet<String>, hyphenated: &HashSet<St
         }
     }
     out
+}
+
+/// Whether `prefix_lc` + `suffix_lc` is an unambiguous English word split at
+/// a bound derivational or inflectional suffix (e.g. `computa- tional`,
+/// `segmenta- tion`, `autoencod- ing`, `reason- able`) even when the joined
+/// word occurs only once in the document.
+///
+/// Requires `prefix_lc` to have at least 3 ASCII letters (preventing 2-letter
+/// column-collision fragments like `ad- tion`), excludes productive compound
+/// prefixes (`non-`, `multi-`, `co-`, `self-`, …), and matches only pure bound
+/// suffixes that do not stand alone as independent prose words after a hyphen.
+pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
+    if prefix_lc.len() < 3
+        || !prefix_lc.bytes().all(|b| b.is_ascii_lowercase())
+        || !suffix_lc.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        return false;
+    }
+    let is_compound_prefix = matches!(
+        prefix_lc,
+        "anti"
+            | "auto"
+            | "cross"
+            | "extra"
+            | "inter"
+            | "intra"
+            | "macro"
+            | "meta"
+            | "micro"
+            | "mid"
+            | "mini"
+            | "multi"
+            | "neo"
+            | "non"
+            | "over"
+            | "post"
+            | "pre"
+            | "proto"
+            | "pseudo"
+            | "self"
+            | "semi"
+            | "sub"
+            | "super"
+            | "trans"
+            | "ultra"
+            | "under"
+            | "well"
+            | "high"
+            | "low"
+            | "fine"
+            | "zero"
+            | "few"
+            | "long"
+            | "short"
+            | "real"
+            | "open"
+            | "end"
+            | "top"
+            | "left"
+            | "right"
+            | "gold"
+            | "stack"
+            | "deeply"
+            | "similarly"
+            | "randomly"
+            | "attention"
+    );
+    if is_compound_prefix {
+        return false;
+    }
+    matches!(
+        suffix_lc,
+        "tion"
+            | "tions"
+            | "sion"
+            | "sions"
+            | "ation"
+            | "ations"
+            | "ition"
+            | "itions"
+            | "ution"
+            | "utions"
+            | "tional"
+            | "tionally"
+            | "sional"
+            | "ment"
+            | "ments"
+            | "mental"
+            | "ness"
+            | "nesses"
+            | "ity"
+            | "ities"
+            | "ality"
+            | "alities"
+            | "ility"
+            | "ilities"
+            | "ability"
+            | "abilities"
+            | "ibility"
+            | "ibilities"
+            | "ivity"
+            | "ivities"
+            | "ency"
+            | "encies"
+            | "ancy"
+            | "ancies"
+            | "ence"
+            | "ences"
+            | "ance"
+            | "ances"
+            | "ical"
+            | "ically"
+            | "cally"
+            | "ally"
+            | "ingly"
+            | "edly"
+            | "ively"
+            | "ously"
+            | "ably"
+            | "ibly"
+            | "fully"
+            | "lessly"
+            | "ative"
+            | "itive"
+            | "tive"
+            | "sive"
+            | "izing"
+            | "ising"
+            | "ized"
+            | "ised"
+            | "ization"
+            | "isation"
+            | "izations"
+            | "isations"
+            | "izer"
+            | "izers"
+            | "iser"
+            | "isers"
+            | "ifying"
+            | "ified"
+            | "ifies"
+            | "ating"
+            | "ated"
+            | "ates"
+            | "eous"
+            | "ious"
+            | "uous"
+            | "tious"
+            | "cious"
+            | "able"
+            | "ible"
+            | "ular"
+            | "ularly"
+            | "uary"
+            | "ory"
+            | "logy"
+            | "logical"
+            | "nology"
+            | "nologies"
+            | "graphy"
+            | "graphic"
+            | "metry"
+            | "metric"
+            | "ture"
+            | "tures"
+            | "tural"
+            | "istic"
+            | "istics"
+            | "istical"
+            | "lity"
+            | "lities"
+            | "fier"
+            | "fiers"
+            | "sponding"
+            | "tiveness"
+            | "fective"
+            | "fectiveness"
+            | "ing"
+            | "ings"
+            | "ered"
+            | "ering"
+    )
 }
 
 pub(crate) fn screenshot_reference(page: usize, name: &str) -> String {

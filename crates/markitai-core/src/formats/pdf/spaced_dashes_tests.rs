@@ -19,8 +19,9 @@ fn spaced_hyphens_and_dashes_stay_as_printed() {
         "fit lower-energy lamps and a well-known pump",
         "the nineteen-sixties.",
         "Fit a lower-cost lamp and a long-life bulb.",
-        // No other use of `conversion` on the page: the break is kept.
-        "check the conver- sion of the old net shed",
+        // Line-end break on a bound English suffix (`conver-` / `sion`) rejoins
+        // cleanly without affecting spaced hyphens or in-word compounds.
+        "check the conversion of the old net shed",
     ] {
         assert!(markdown.contains(text), "{text}: {markdown}");
     }

@@ -315,12 +315,33 @@ fn cmap_entry(
 ) -> CMapEntry {
     if primary_entries < 10 {
         if let Some(fb) = fallback.take() {
-            debug!(
-                "ToUnicode CMap obj={} too sparse ({} entries); using fallback",
-                obj_num, primary_entries
-            );
-            remapped = Some(primary);
-            primary = fb;
+            // markitai: do not replace a sparse ToUnicode CMap with a
+            // font-program fallback that degrades any of the CMap's valid
+            // non-PUA mappings into Private Use Area code points (e.g. a
+            // 1-glyph subset font whose ToUnicode maps `<0001> -> α` while its
+            // TrueType Windows-Symbol cmap maps GID 1 -> U+F001).
+            let is_pua = |c: char| matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF);
+            let fb_degrades_to_pua = primary.char_map.iter().any(|(&code, prim_text)| {
+                !prim_text.is_empty()
+                    && !prim_text
+                        .chars()
+                        .any(|c| is_pua(c) || c == '\u{FFFD}' || c.is_control())
+                    && fb.lookup(code).is_some_and(|t| t.chars().any(is_pua))
+            });
+            if fb_degrades_to_pua {
+                debug!(
+                    "ToUnicode CMap obj={} ({} entries): keeping primary because fallback degrades valid code to PUA",
+                    obj_num, primary_entries
+                );
+                fallback = Some(fb);
+            } else {
+                debug!(
+                    "ToUnicode CMap obj={} too sparse ({} entries); using fallback",
+                    obj_num, primary_entries
+                );
+                remapped = Some(primary);
+                primary = fb;
+            }
         }
     }
 
@@ -5105,6 +5126,37 @@ endbfrange
         assert_eq!(entry.primary.char_map.len(), 12);
         assert_eq!(entry.remapped.as_ref().map(|c| c.char_map.len()), Some(20));
         assert_eq!(entry.fallback.as_ref().map(|c| c.char_map.len()), Some(12));
+    }
+
+    #[test]
+    fn sparse_tounicode_subset_is_not_overridden_by_equal_size_pua_fallback() {
+        let mut primary = ToUnicodeCMap::new();
+        primary.code_byte_length = 2;
+        primary.char_map.insert(0x0001, "\u{03B1}".to_string()); // α
+
+        let mut fb = ToUnicodeCMap::new();
+        fb.code_byte_length = 2;
+        fb.char_map.insert(0x0001, "\u{F001}".to_string()); // PUA
+
+        let entry = cmap_entry(primary, None, Some(fb), 1, 236, false);
+        assert_eq!(entry.primary.lookup(0x0001).as_deref(), Some("\u{03B1}"));
+        assert!(entry.fallback.is_some());
+
+        // A genuinely incomplete sparse ToUnicode (1 entry) still yields to a
+        // larger valid fallback (20 entries) that does not degrade to PUA.
+        let mut sparse = ToUnicodeCMap::new();
+        sparse.code_byte_length = 2;
+        sparse.char_map.insert(0x0001, "A".to_string());
+        let mut rich_fb = ToUnicodeCMap::new();
+        rich_fb.code_byte_length = 2;
+        for c in 1..=20u16 {
+            rich_fb
+                .char_map
+                .insert(c, char::from(b'A' + ((c - 1) % 26) as u8).to_string());
+        }
+        let entry2 = cmap_entry(sparse, None, Some(rich_fb), 1, 99, false);
+        assert_eq!(entry2.primary.char_map.len(), 20);
+        assert_eq!(entry2.remapped.as_ref().map(|c| c.char_map.len()), Some(1));
     }
 
     /// The program is decompressed and read for a control destination only

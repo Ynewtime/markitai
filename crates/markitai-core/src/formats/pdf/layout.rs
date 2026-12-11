@@ -2729,8 +2729,8 @@ fn append_wrapped_with_vocab(
     let hyphened = format!("{prefix_lc}-{suffix_lc}");
     let drop_hyphen = alpha_pair
         && suffix.starts_with(char::is_lowercase)
-        && vocab.words.contains(&joined)
-        && !vocab.hyphenated.contains(&hyphened);
+        && !vocab.hyphenated.contains(&hyphened)
+        && (vocab.words.contains(&joined) || super::is_bound_dehyphen_pair(&prefix_lc, &suffix_lc));
     let keep_hyphen = !drop_hyphen
         && (join_unknown
             || !suffix.starts_with(char::is_lowercase)
@@ -6058,8 +6058,8 @@ mod tests {
 
     #[test]
     fn document_wide_dehyphenation_rejoins_attested_inline_and_column_breaks_only() {
-        let p1 = "Neural translation models use pre-training extensively.\n\nWe eval- uate compro-\n\nmises and pre-\n\ntraining.";
-        let p2 = "Such compromises improve evaluate metrics. Keep conver- sion, short- and long-term, and com-\n\nuse untouched.";
+        let p1 = "Neural translation models use pre-training extensively.\n\nWe eval- uate compro-\n\nmises, computa- tional segmenta-\n\ntion, and pre-\n\ntraining.";
+        let p2 = "Such compromises improve evaluate metrics. Keep blor- plex, ad- tion, short- and long-term, and com-\n\nuse untouched.";
         let mut words = HashSet::new();
         let mut hyphenated = HashSet::new();
         super::super::collect_page_vocab(p1, &mut words, &mut hyphenated);
@@ -6076,9 +6076,10 @@ mod tests {
         );
         assert_eq!(
             fixed1,
-            "Neural translation models use pre-training extensively.\n\nWe evaluate compromises and pre-training."
+            "Neural translation models use pre-training extensively.\n\nWe evaluate compromises, computational segmentation, and pre-training."
         );
-        assert!(fixed2.contains("conver- sion"), "{fixed2}");
+        assert!(fixed2.contains("blor- plex"), "{fixed2}");
+        assert!(fixed2.contains("ad- tion"), "{fixed2}");
         assert!(fixed2.contains("short- and long-term"), "{fixed2}");
         assert!(fixed2.contains("com-\n\nuse"), "{fixed2}");
     }

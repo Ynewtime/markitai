@@ -4613,7 +4613,69 @@ pub fn glyph_to_char(name: &str) -> Option<char> {
         }
     }
 
+    // markitai: TeX Computer Modern / AMS math Type1 glyph names absent from
+    // the Adobe Glyph List (e.g. CMMI `epsilon1`, CMSY `lessmuch`/`latticetop`).
+    let base = name.split('.').next().unwrap_or(name);
+    if let Some(ch) = tex_math_glyph(base) {
+        return Some(ch);
+    }
+
     None
+}
+
+/// markitai: TeX / Computer Modern / AMS Type1 math glyph names not present in
+/// the Adobe Glyph List (following TeX Live `texglyphlist.txt`). Checked only
+/// after the AGL table and `uni`/`u` hex names so AGL entries never change.
+fn tex_math_glyph(base: &str) -> Option<char> {
+    Some(match base {
+        // Greek variant letters (CMMI)
+        "epsilon1" => '\u{03F5}', // ϵ GREEK LUNATE EPSILON SYMBOL
+        "kappa1" => '\u{03F0}',   // ϰ GREEK KAPPA SYMBOL
+        "pi1" => '\u{03D6}',      // ϖ GREEK PI SYMBOL
+        "rho1" => '\u{03F1}',     // ϱ GREEK RHO SYMBOL
+        // Relations & comparisons (CMSY / MSAM)
+        "lessmuch" => '\u{226A}',         // ≪ MUCH LESS-THAN
+        "greatermuch" => '\u{226B}',      // ≫ MUCH GREATER-THAN
+        "lessorsimilar" => '\u{2272}',    // ≲ LESS-THAN OR EQUIVALENT TO
+        "greaterorsimilar" => '\u{2273}', // ≳ GREATER-THAN OR EQUIVALENT TO
+        "similarequal" => '\u{2243}',     // ≃ ASYMPTOTICALLY EQUAL TO
+        "follows" => '\u{227B}',          // ≻ SUCCEEDS
+        "precedesequal" => '\u{227C}',    // ≼ PRECEDES OR EQUAL TO
+        "followsequal" => '\u{227D}',     // ≽ SUCCEEDS OR EQUAL TO
+        "owner" => '\u{220B}',            // ∋ CONTAINS AS MEMBER
+        // Operators & arrows (CMMI / CMSY)
+        "circledot" => '\u{2299}',      // ⊙ CIRCLED DOT OPERATOR
+        "circleminus" => '\u{2296}',    // ⊖ CIRCLED MINUS
+        "circledivide" => '\u{2298}',   // ⊘ CIRCLED DIVISION SLASH
+        "star" => '\u{22C6}',           // ⋆ STAR OPERATOR
+        "diamondmath" => '\u{22C4}',    // ⋄ DIAMOND OPERATOR
+        "setminus" => '\u{2216}',       // ∖ SET MINUS
+        "wreathproduct" => '\u{2240}',  // ≀ WREATH PRODUCT
+        "mapsto" => '\u{21A6}',         // ↦ RIGHTWARDS ARROW FROM BAR
+        "harpoonupleft" => '\u{21BC}',  // ↼ LEFTWARDS HARPOON WITH BARB UPWARDS
+        "harpoonupright" => '\u{21C0}', // ⇀ RIGHTWARDS HARPOON WITH BARB UPWARDS
+        "harpoondownleft" => '\u{21BD}',  // ↽ LEFTWARDS HARPOON WITH BARB DOWNWARDS
+        "harpoondownright" => '\u{21C1}', // ⇁ RIGHTWARDS HARPOON WITH BARB DOWNWARDS
+        // Logic, lattice, brackets & symbols (CMMI / CMSY / CMR)
+        "latticetop" => '\u{22A4}',     // ⊤ DOWN TACK (transpose / top)
+        "latticebot" | "perp" => '\u{22A5}', // ⊥ UP TACK (perpendicular / bottom)
+        "turnstileleft" => '\u{22A2}',  // ⊢ RIGHT TACK
+        "turnstileright" => '\u{22A3}', // ⊣ LEFT TACK
+        "lscript" => '\u{2113}',        // ℓ SCRIPT SMALL L
+        "triangleleft" => '\u{25C1}',   // ◁ WHITE LEFT-POINTING TRIANGLE
+        "triangleright" => '\u{25B7}',  // ▷ WHITE RIGHT-POINTING TRIANGLE
+        "ceilingleft" => '\u{2308}',    // ⌈ LEFT CEILING
+        "ceilingright" => '\u{2309}',   // ⌉ RIGHT CEILING
+        "floorleft" => '\u{230A}',      // ⌊ LEFT FLOOR
+        "floorright" => '\u{230B}',     // ⌋ RIGHT FLOOR
+        "smile" => '\u{2323}',          // ⌣ SMILE
+        "frown" => '\u{2322}',          // ⌢ FROWN
+        "flat" => '\u{266D}',           // ♭ MUSIC FLAT SIGN
+        "natural" => '\u{266E}',        // ♮ MUSIC NATURAL SIGN
+        "sharp" => '\u{266F}',          // ♯ MUSIC SHARP SIGN
+        "check" => '\u{02C7}',          // ˇ CARON
+        _ => return None,
+    })
 }
 
 /// The text a glyph name stands for, by the Adobe Glyph List Specification:
@@ -4666,6 +4728,9 @@ pub fn glyph_name_to_string(name: &str) -> Option<String> {
             .ok()
             .and_then(char::from_u32)
             .map(|ch| ch.to_string());
+    }
+    if let Some(ch) = tex_math_glyph(base) {
+        return Some(ch.to_string());
     }
     match base {
         "ft" | "st" | "ct" | "tt" | "ti" | "tz" | "fj" | "fb" | "fh" | "fk" => {
@@ -4751,5 +4816,19 @@ mod tests {
         // Assorted non-ASCII bytes right after the "uni" prefix.
         assert_eq!(glyph_to_char("uni\u{FFFD}bc"), None);
         assert_eq!(glyph_to_char("uni\u{00e9}00"), None);
+    }
+
+    #[test]
+    fn tex_math_glyph_names_decode_to_unicode() {
+        assert_eq!(glyph_name_to_string("epsilon1").as_deref(), Some("\u{03F5}"));
+        assert_eq!(glyph_name_to_string("lessmuch").as_deref(), Some("\u{226A}"));
+        assert_eq!(glyph_name_to_string("greatermuch").as_deref(), Some("\u{226B}"));
+        assert_eq!(glyph_name_to_string("latticetop").as_deref(), Some("\u{22A4}"));
+        assert_eq!(glyph_name_to_string("lscript").as_deref(), Some("\u{2113}"));
+        assert_eq!(glyph_name_to_string("star").as_deref(), Some("\u{22C6}"));
+        assert_eq!(glyph_name_to_string("similarequal").as_deref(), Some("\u{2243}"));
+        assert_eq!(glyph_name_to_string("mapsto").as_deref(), Some("\u{21A6}"));
+        assert_eq!(glyph_name_to_string("circledot").as_deref(), Some("\u{2299}"));
+        assert_eq!(glyph_to_char("epsilon1.alt"), Some('\u{03F5}'));
     }
 }

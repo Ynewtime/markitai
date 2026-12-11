@@ -1644,6 +1644,14 @@ fn detect_table_in_region(
         return None;
     }
 
+    // Validation 10 (markitai): Reject display-math equations whose fraction
+    // bars, summation limits, or stacked subscripts/superscripts align into
+    // 2-4 pseudo-rows with multiple X clusters (e.g. PPO/DPO/GRPO objectives).
+    if is_display_math_equation(&cells, &cell_items) {
+        log::debug!("  validation 10 fail: display-math equation");
+        return None;
+    }
+
     debug!(
         "table detected: {} rows x {} cols, {} items",
         rows.len(),
@@ -1652,6 +1660,183 @@ fn detect_table_in_region(
     );
 
     Some(Table::new(columns, rows, cells, item_indices))
+}
+
+/// markitai: Reject 2-6 row borderless heuristic tables that are actually
+/// display-math equations (fractions, summation/product limits, or aligned
+/// equation fragments) whose numerator/denominator baselines line up as
+/// pseudo-rows and whose terms split into fake columns.
+fn is_display_math_equation(cells: &[Vec<String>], cell_items: &[Vec<Vec<&TextItem>>]) -> bool {
+    if cells.is_empty() || cells.len() > 6 {
+        return false;
+    }
+
+    let is_strong_math_char = |c: char| -> bool {
+        let cp = c as u32;
+        // Mathematical Alphanumeric Symbols (italic/bold math letters & digits),
+        // Mathematical Operators (∑, ∫, ∏, ∼, ∇, ∈, ≡, ≤, ≥, ≪, ≫, …),
+        // Supplemental Math Operators, Greek letters (α..ω, Α..Ω, ϵ, ϑ, ϕ, …),
+        // and double-struck / script letters (𝔼, ℙ, ℓ, …).
+        // Excludes ± (U+00B1), × (U+00D7), ↑/↓/→ which appear routinely in
+        // benchmark/ablation result tables.
+        matches!(
+            cp,
+            0x1D400..=0x1D7FF
+                | 0x2200..=0x22FF
+                | 0x2A00..=0x2AFF
+                | 0x0391..=0x03C9
+                | 0x03D1..=0x03F5
+                | 0x2102
+                | 0x210D
+                | 0x2113
+                | 0x2115
+                | 0x2119
+                | 0x211A
+                | 0x211D
+                | 0x2124
+        )
+    };
+
+    let has_unbalanced_delims = |text: &str| -> bool {
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut brace = 0i32;
+        for c in text.chars() {
+            match c {
+                '(' => paren += 1,
+                ')' => paren -= 1,
+                '[' => bracket += 1,
+                ']' => bracket -= 1,
+                '{' => brace += 1,
+                '}' => brace -= 1,
+                _ => {}
+            }
+        }
+        paren != 0 || bracket != 0 || brace != 0
+    };
+
+    let is_math_font = |font: &str| -> bool {
+        let base = font.split_once('+').map_or(font, |(_, rest)| rest);
+        let lower = base.to_ascii_lowercase();
+        lower.starts_with("cmmi")
+            || lower.starts_with("cmsy")
+            || lower.starts_with("cmex")
+            || lower.starts_with("msam")
+            || lower.starts_with("msbm")
+            || lower.starts_with("mtmi")
+            || lower.starts_with("mtsy")
+            || lower.starts_with("txmi")
+            || lower.starts_with("txsy")
+            || lower.starts_with("txex")
+            || lower.starts_with("pxmi")
+            || lower.starts_with("pxsy")
+            || lower.starts_with("newtxmi")
+            || lower.starts_with("newtxsy")
+            || lower.starts_with("rtxmi")
+            || lower.starts_with("rtxsy")
+            || lower.starts_with("zplmi")
+            || lower.starts_with("zplsy")
+            || lower.starts_with("eusm")
+            || lower.starts_with("eufm")
+            || lower.starts_with("rsfs")
+            || lower.contains("math")
+    };
+
+    // If row 0 looks like a clean plain-prose header (e.g. "Method | Objective | Notes"),
+    // never reject the table as a display equation.
+    let row0 = &cells[0];
+    let row0_nonempty: Vec<&str> = row0
+        .iter()
+        .map(String::as_str)
+        .filter(|c| !c.trim().is_empty())
+        .collect();
+    let row0_plain_header = row0_nonempty.len() >= 2
+        && row0_nonempty
+            .iter()
+            .all(|c| !c.chars().any(is_strong_math_char) && !has_unbalanced_delims(c))
+        && row0_nonempty
+            .iter()
+            .filter(|c| {
+                c.split(|ch: char| !ch.is_ascii_alphabetic())
+                    .any(|w| w.len() >= 3)
+            })
+            .count()
+            >= 2;
+    if row0_plain_header {
+        return false;
+    }
+
+    let mut non_ws_chars = 0usize;
+    let mut strong_math_chars = 0usize;
+    let mut unbalanced_cells = 0usize;
+    let mut has_equation_op = false;
+
+    for row in cells {
+        for cell in row {
+            if cell.trim().is_empty() {
+                continue;
+            }
+            if has_unbalanced_delims(cell) {
+                unbalanced_cells += 1;
+            }
+            // Strip inline `<sub>`/`</sub>`/`<sup>`/`</sup>` markup inserted
+            // by `join_cell_items` so subscript tags do not dilute math density.
+            let mut rest = cell.as_str();
+            while let Some(ch) = rest.chars().next() {
+                if ch == '<' {
+                    if let Some(after) = rest
+                        .strip_prefix("<sub>")
+                        .or_else(|| rest.strip_prefix("</sub>"))
+                        .or_else(|| rest.strip_prefix("<sup>"))
+                        .or_else(|| rest.strip_prefix("</sup>"))
+                    {
+                        rest = after;
+                        continue;
+                    }
+                }
+                rest = &rest[ch.len_utf8()..];
+                if ch.is_whitespace() {
+                    continue;
+                }
+                non_ws_chars += 1;
+                if is_strong_math_char(ch) {
+                    strong_math_chars += 1;
+                }
+                if matches!(
+                    ch,
+                    '∑' | '∫' | '∏' | '∇' | '∂' | '∼' | '≡' | '≈' | '≤' | '≥' | '≪' | '≫' | '='
+                ) {
+                    has_equation_op = true;
+                }
+            }
+        }
+    }
+
+    let mut total_items = 0usize;
+    let mut math_font_items = 0usize;
+    for row in cell_items {
+        for col in row {
+            for item in col {
+                if item.text.trim().is_empty() {
+                    continue;
+                }
+                total_items += 1;
+                if is_math_font(&item.font) {
+                    math_font_items += 1;
+                }
+            }
+        }
+    }
+
+    let has_math_structure = has_equation_op || unbalanced_cells >= 2;
+    if !has_math_structure {
+        return false;
+    }
+
+    let high_math_chars = strong_math_chars >= 6 && strong_math_chars * 5 >= non_ws_chars;
+    let high_math_fonts = math_font_items >= 6 && math_font_items * 2 >= total_items;
+
+    high_math_chars || high_math_fonts
 }
 
 /// Check if this looks like a key-value pair layout rather than a table
@@ -4179,5 +4364,50 @@ mod tests {
             (0..items.len()).collect(),
         );
         assert!(!is_word_grid_table(&table, &items, 10.5));
+    }
+
+    #[test]
+    fn display_math_equation_is_rejected_while_math_data_table_is_kept() {
+        // Simulated 2-row PPO-style display equation split across fake columns
+        // (numerator/summation row + denominator/limit row).
+        let eq_cells = vec![
+            vec![
+                String::new(),
+                "1 ∑ |𝑜|".to_string(),
+                "[𝜋𝜃 (𝑜𝑡 |𝑞, 𝑜<𝑡 )".to_string(),
+                "(𝜋𝜃 (𝑜𝑡 |𝑞, 𝑜<𝑡 )".to_string(),
+                ")]".to_string(),
+            ],
+            vec![
+                "J(𝜃) = E[𝑞 ∼ 𝑃(𝑄), 𝑜 ∼ 𝜋".to_string(),
+                "|𝑜| 𝑡=1 min".to_string(),
+                "𝜋𝜃 (𝑜𝑡 |𝑞, 𝑜<𝑡 )".to_string(),
+                "𝜋𝜃 (𝑜𝑡 |𝑞, 𝑜<𝑡 )".to_string(),
+                "(1)".to_string(),
+            ],
+        ];
+        let empty_items: Vec<Vec<Vec<&TextItem>>> = vec![vec![Vec::new(); 5]; 2];
+        assert!(is_display_math_equation(&eq_cells, &empty_items));
+
+        // A real 3-row table with a plain prose header and math cells stays a table.
+        let real_table_cells = vec![
+            vec![
+                "Method".to_string(),
+                "Objective".to_string(),
+                "Score".to_string(),
+            ],
+            vec![
+                "PPO".to_string(),
+                "J(𝜃) = E[𝑞 ∼ 𝑃(𝑄)]".to_string(),
+                "51.7 ± 0.4".to_string(),
+            ],
+            vec![
+                "GRPO".to_string(),
+                "J(𝜃) = E[𝑞 ∼ 𝑃(𝑄)]".to_string(),
+                "54.2 ± 0.3".to_string(),
+            ],
+        ];
+        let empty_items_3: Vec<Vec<Vec<&TextItem>>> = vec![vec![Vec::new(); 3]; 3];
+        assert!(!is_display_math_equation(&real_table_cells, &empty_items_3));
     }
 }
