@@ -1207,7 +1207,13 @@ fn identify_spanning_lines(items: &[TextItem], columns: &[ColumnRegion]) -> Vec<
         // true spanning line (like a title or section header).
         // Scale the minimum gutter gap by font size so normal justified
         // inter-word spacing in large headings (e.g. 6.5pt gaps in 12pt bold
-        // titles) is never mistaken for a column gutter.
+        // titles) is never mistaken for a column gutter, while narrow ~8.3pt
+        // LaTeX wrapfigure gutters beside 10pt body prose still split columns.
+        // Narrow/moderate gaps (< 1.5 em or < 16pt) also require vertical
+        // corroboration from a nearby right-column item so a single-column
+        // run-in `\paragraph` heading (`1em` skip) far below a multi-column
+        // figure is not split across the figure's gutter.
+        let line_y = items[sorted_by_x[0]].y;
         let has_gutter_gap = sorted_by_x.windows(2).any(|pair| {
             let left_item = &items[pair[0]];
             let right_item = &items[pair[1]];
@@ -1215,15 +1221,29 @@ fn identify_spanning_lines(items: &[TextItem], columns: &[ColumnRegion]) -> Vec<
             let right_start = right_item.x;
             let gap = right_start - left_end;
             let font_size = left_item.font_size.max(right_item.font_size);
-            let min_gutter_gap = (font_size * 1.1).max(8.0);
+            let min_gutter_gap = (font_size * 0.75).max(8.0);
             if gap < min_gutter_gap {
                 return false;
             }
             let local_tol = (font_size * 0.6).clamp(5.0, gutter_tol);
+            let needs_corroboration = gap < (font_size * 1.5).max(16.0);
+            let nearby_y = (font_size * 5.0).max(50.0);
             // Check if any gutter falls within the gap interval (with tolerance)
-            gutters
-                .iter()
-                .any(|&g| g > left_end - local_tol && g < right_start + local_tol)
+            gutters.iter().any(|&g| {
+                if !(g > left_end - local_tol && g < right_start + local_tol) {
+                    return false;
+                }
+                if !needs_corroboration {
+                    return true;
+                }
+                items.iter().any(|other| {
+                    let dy = (other.y - line_y).abs();
+                    dy >= y_tol
+                        && dy <= nearby_y
+                        && other.x >= g - local_tol
+                        && !spans_multiple_columns(other, columns)
+                })
+            })
         });
 
         if !has_gutter_gap {
@@ -2837,7 +2857,16 @@ fn order_columns_with_policy(
 
                 // Column stragglers above col_top go to "above";
                 // below col_top they stay with their column to avoid
-                // re-interleaving when sorted by Y.
+                // re-interleaving when sorted by Y — except when only one
+                // column has stragglers strictly below the multi-column band
+                // alongside full-width `below_spanning` prose (e.g. short last
+                // lines or section headings below a wrapfigure), where merging
+                // them into `below_spanning` preserves single-column Y order.
+                let col_bottom = core_columns
+                    .iter()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| c.iter().map(|l| l.y).fold(f32::INFINITY, f32::min))
+                    .fold(f32::INFINITY, f32::min);
                 let mut col_below: Vec<Vec<TextLine>> = vec![Vec::new(); core_columns.len()];
                 for (ci, stragglers) in col_stragglers.into_iter().enumerate() {
                     for line in stragglers {
@@ -2846,6 +2875,21 @@ fn order_columns_with_policy(
                         } else {
                             col_below[ci].push(line);
                         }
+                    }
+                }
+                if !below_spanning.is_empty()
+                    && col_below.iter().filter(|cb| !cb.is_empty()).count() == 1
+                {
+                    if let Some(only) = col_below.iter_mut().find(|cb| !cb.is_empty()) {
+                        let mut keep = Vec::new();
+                        for line in std::mem::take(only) {
+                            if line.y < col_bottom - margin {
+                                below_spanning.push(line);
+                            } else {
+                                keep.push(line);
+                            }
+                        }
+                        *only = keep;
                     }
                 }
 
@@ -4701,5 +4745,62 @@ mod tests {
             mask.iter().all(|&m| m),
             "every word of the justified heading must be pre-masked as spanning: {mask:?}"
         );
+    }
+
+    #[test]
+    fn identify_spanning_lines_splits_narrow_wrapfigure_gutter_in_body_text() {
+        // Models two stacked 10pt body lines beside a wrapfigure caption
+        // separated by an 8.3pt gutter (as produced by LaTeX wrapfigure).
+        let make = |x: f32, y: f32, w: f32, fs: f32, text: &str| {
+            let mut item = make_item(1, x, y, text);
+            item.width = w;
+            item.font_size = fs;
+            item.height = fs;
+            item
+        };
+        let items = vec![
+            make(108.0, 514.4, 229.3, 10.0, "Generating intermediate"),
+            make(345.6, 514.3, 160.1, 9.0, "Figure 2: Chain-of-thought"),
+            make(108.0, 503.5, 228.3, 10.0, "steps by training from scratch"),
+            make(345.6, 503.4, 160.1, 9.0, "prompting to achieve new SOTA"),
+        ];
+        let columns = vec![
+            ColumnRegion { x_min: 108.0, x_max: 337.3 },
+            ColumnRegion { x_min: 345.6, x_max: 505.7 },
+        ];
+        let mask = identify_spanning_lines(&items, &columns);
+        assert!(
+            mask.iter().all(|&m| !m),
+            "narrow 8.3pt wrapfigure gutter must not be masked as spanning: {mask:?}"
+        );
+    }
+
+    #[test]
+    fn identify_spanning_lines_keeps_single_column_runin_paragraph_below_columns() {
+        // Models a LaTeX `\paragraph` 1em (10pt) run-in skip in single-column
+        // prose far below a 2-column figure box whose gutter sits near x=279.
+        let make = |x: f32, y: f32, w: f32, fs: f32, text: &str| {
+            let mut item = make_item(1, x, y, text);
+            item.width = w;
+            item.font_size = fs;
+            item.height = fs;
+            item
+        };
+        let items = vec![
+            make(114.0, 494.1, 158.4, 9.0, "Left box column line 1"),
+            make(284.3, 494.1, 237.6, 9.0, "Right box column line 1"),
+            make(114.0, 484.2, 159.9, 9.0, "Left box column line 2"),
+            make(284.3, 484.2, 237.6, 9.0, "Right box column line 2"),
+            make(108.0, 189.4, 174.4, 9.96, "InstructGPT still makes simple mistakes."),
+            make(292.4, 189.4, 211.6, 9.96, "In interacting with our 175B PPO-ptx model,"),
+            make(108.0, 178.5, 396.0, 9.96, "noticed it can still make simple mistakes."),
+        ];
+        let columns = vec![
+            ColumnRegion { x_min: 114.0, x_max: 279.0 },
+            ColumnRegion { x_min: 284.3, x_max: 523.0 },
+        ];
+        let mask = identify_spanning_lines(&items, &columns);
+        assert!(!mask[0] && !mask[1] && !mask[2] && !mask[3], "figure stays 2-col: {mask:?}");
+        assert!(mask[4] && mask[5], "single-column run-in paragraph must stay spanning: {mask:?}");
     }
 }

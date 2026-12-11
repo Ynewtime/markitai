@@ -1168,14 +1168,19 @@ fn dehyphenate_pages(pages: &mut [PdfPage]) {
     if words.is_empty() && hyphenated.is_empty() {
         return;
     }
+    let stems = collect_doc_stems(&words);
     for page in pages.iter_mut() {
-        let has_inline = page.markdown.contains("- ") || page.markdown.contains("\u{2010} ");
+        let has_inline = page.markdown.contains("- ")
+            || page.markdown.contains("\u{2010} ")
+            || page.markdown.contains("-\n")
+            || page.markdown.contains("\u{2010}\n");
         let has_para = page.markdown.contains("-\n\n") || page.markdown.contains("\u{2010}\n\n");
         if has_inline {
-            page.markdown = dehyphenate_markdown(&page.markdown, &words, &hyphenated);
+            page.markdown = dehyphenate_markdown(&page.markdown, &words, &stems, &hyphenated);
         }
         if has_para {
-            page.markdown = rejoin_hyphenated_paragraphs(&page.markdown, &words, &hyphenated);
+            page.markdown =
+                rejoin_hyphenated_paragraphs(&page.markdown, &words, &stems, &hyphenated);
         }
     }
 }
@@ -1187,6 +1192,7 @@ fn dehyphenate_pages(pages: &mut [PdfPage]) {
 fn rejoin_hyphenated_paragraphs(
     md: &str,
     words: &HashSet<String>,
+    stems: &HashSet<String>,
     hyphenated: &HashSet<String>,
 ) -> String {
     let raw_blocks: Vec<&str> = md.split("\n\n").collect();
@@ -1279,9 +1285,11 @@ fn rejoin_hyphenated_paragraphs(
                     let joined_word = format!("{prefix_lc}{suffix_lc}");
                     let compound = format!("{prefix_lc}-{suffix_lc}");
                     let bound_join = is_bound_dehyphen_pair(&prefix_lc, &suffix_lc);
+                    let stem_join =
+                        is_stem_attested_dehyphen(&prefix_lc, &suffix_lc, &joined_word, stems);
                     if !suspended
                         && !hyphenated.contains(&compound)
-                        && (words.contains(&joined_word) || bound_join)
+                        && (words.contains(&joined_word) || bound_join || stem_join)
                     {
                         let keep_len = before.len();
                         prev.truncate(keep_len);
@@ -1383,8 +1391,9 @@ fn collect_page_vocab(md: &str, words: &mut HashSet<String>, hyphenated: &mut Ha
                 continue;
             }
             let first_len = i - start;
-            let broken_prefix =
-                i + 1 < chars.len() && matches!(chars[i], '-' | '\u{2010}') && chars[i + 1] == ' ';
+            let broken_prefix = i < chars.len()
+                && matches!(chars[i], '-' | '\u{2010}')
+                && (i + 1 == chars.len() || chars[i + 1] == ' ');
             // Don't treat the suffix of `<prefix>- <suffix>` as a standalone
             // word so an unattested break never self-attests.
             let broken_suffix = start >= 2
@@ -1428,11 +1437,42 @@ fn collect_page_vocab(md: &str, words: &mut HashSet<String>, hyphenated: &mut Ha
     }
 }
 
-fn dehyphenate_markdown(md: &str, words: &HashSet<String>, hyphenated: &HashSet<String>) -> String {
+fn dehyphenate_markdown(
+    md: &str,
+    words: &HashSet<String>,
+    stems: &HashSet<String>,
+    hyphenated: &HashSet<String>,
+) -> String {
+    let lines: Vec<&str> = md.split('\n').collect();
     let mut out = String::with_capacity(md.len());
     let mut fence: Option<(char, usize)> = None;
     let mut first_line = true;
-    for line in md.split('\n') {
+    let prev_structural = |line: &str| {
+        let t = line.trim_start();
+        t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with('|')
+            || t.starts_with("<!--")
+            || t.starts_with("![")
+            || t.starts_with("```")
+            || t.starts_with("~~~")
+    };
+    let next_structural = |line: &str| {
+        let t = line.trim_start();
+        t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with('|')
+            || t.starts_with("<!--")
+            || t.starts_with("![")
+            || t.starts_with("```")
+            || t.starts_with("~~~")
+            || t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("> ")
+    };
+    let mut idx = 0;
+    while idx < lines.len() {
+        let line = lines[idx];
         if !first_line {
             out.push('\n');
         }
@@ -1446,23 +1486,95 @@ fn dehyphenate_markdown(md: &str, words: &HashSet<String>, hyphenated: &HashSet<
             {
                 fence = None;
             }
+            idx += 1;
             continue;
         }
         if let Some(delim) = fence_delimiter(line) {
             fence = Some(delim);
             out.push_str(line);
+            idx += 1;
             continue;
         }
-        if !line.contains("- ") && !line.contains("\u{2010} ") {
-            out.push_str(line);
-            continue;
+        // Rejoin single-newline hyphen wraps (`evalu-\n ated`, `bet-\n ter`)
+        // without touching blank-line paragraph breaks (`\n\n`).
+        let mut cur = line.to_owned();
+        while idx + 1 < lines.len() {
+            let next = lines[idx + 1];
+            if prev_structural(&cur) || next_structural(next) {
+                break;
+            }
+            let cur_trimmed = cur.trim_end();
+            let Some(hyphen) = cur_trimmed
+                .chars()
+                .last()
+                .filter(|&c| matches!(c, '-' | '\u{2010}'))
+            else {
+                break;
+            };
+            let before = &cur_trimmed[..cur_trimmed.len() - hyphen.len_utf8()];
+            let prefix: &str = before
+                .rsplit(|c: char| !c.is_alphabetic())
+                .next()
+                .unwrap_or("");
+            let next_trimmed = next.trim_start();
+            let suffix: &str = next_trimmed
+                .split(|c: char| !c.is_alphabetic())
+                .next()
+                .unwrap_or("");
+            let p_len = prefix.chars().count();
+            let s_len = suffix.chars().count();
+            if !(p_len >= 2
+                && s_len >= 2
+                && p_len + s_len <= 40
+                && suffix.starts_with(char::is_lowercase))
+            {
+                break;
+            }
+            let prefix_lc = prefix.to_lowercase();
+            let suffix_lc = suffix.to_lowercase();
+            let suspended = matches!(
+                suffix_lc.as_str(),
+                "and" | "or" | "to" | "nor" | "und" | "oder" | "et" | "ou" | "y" | "o" | "e"
+            );
+            if suspended {
+                break;
+            }
+            let joined_word = format!("{prefix_lc}{suffix_lc}");
+            let compound = format!("{prefix_lc}-{suffix_lc}");
+            if !hyphenated.contains(&compound)
+                && (words.contains(&joined_word)
+                    || is_bound_dehyphen_pair(&prefix_lc, &suffix_lc)
+                    || is_stem_attested_dehyphen(&prefix_lc, &suffix_lc, &joined_word, stems))
+            {
+                let keep_len = before.len();
+                cur.truncate(keep_len);
+                cur.push_str(next_trimmed);
+                idx += 1;
+            } else if hyphenated.contains(&compound) {
+                let keep_len = cur_trimmed.len();
+                cur.truncate(keep_len);
+                cur.push_str(next_trimmed);
+                idx += 1;
+            } else {
+                break;
+            }
         }
-        out.push_str(&dehyphenate_line(line, words, hyphenated));
+        if !cur.contains("- ") && !cur.contains("\u{2010} ") {
+            out.push_str(&cur);
+        } else {
+            out.push_str(&dehyphenate_line(&cur, words, stems, hyphenated));
+        }
+        idx += 1;
     }
     out
 }
 
-fn dehyphenate_line(line: &str, words: &HashSet<String>, hyphenated: &HashSet<String>) -> String {
+fn dehyphenate_line(
+    line: &str,
+    words: &HashSet<String>,
+    stems: &HashSet<String>,
+    hyphenated: &HashSet<String>,
+) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
@@ -1547,9 +1659,11 @@ fn dehyphenate_line(line: &str, words: &HashSet<String>, hyphenated: &HashSet<St
                         let compound = format!("{prefix_lc}-{suffix_lc}");
                         let suffix_lower = chars[s_start].is_lowercase();
                         let bound_join = is_bound_dehyphen_pair(&prefix_lc, &suffix_lc);
+                        let stem_join =
+                            is_stem_attested_dehyphen(&prefix_lc, &suffix_lc, &joined, stems);
                         if suffix_lower
                             && !hyphenated.contains(&compound)
-                            && (words.contains(&joined) || bound_join)
+                            && (words.contains(&joined) || bound_join || stem_join)
                         {
                             for &c in &chars[p_start..p_end] {
                                 out.push(c);
@@ -1587,23 +1701,8 @@ fn dehyphenate_line(line: &str, words: &HashSet<String>, hyphenated: &HashSet<St
     out
 }
 
-/// Whether `prefix_lc` + `suffix_lc` is an unambiguous English word split at
-/// a bound derivational or inflectional suffix (e.g. `computa- tional`,
-/// `segmenta- tion`, `autoencod- ing`, `reason- able`) even when the joined
-/// word occurs only once in the document.
-///
-/// Requires `prefix_lc` to have at least 3 ASCII letters (preventing 2-letter
-/// column-collision fragments like `ad- tion`), excludes productive compound
-/// prefixes (`non-`, `multi-`, `co-`, `self-`, …), and matches only pure bound
-/// suffixes that do not stand alone as independent prose words after a hyphen.
-pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
-    if prefix_lc.len() < 3
-        || !prefix_lc.bytes().all(|b| b.is_ascii_lowercase())
-        || !suffix_lc.bytes().all(|b| b.is_ascii_lowercase())
-    {
-        return false;
-    }
-    let is_compound_prefix = matches!(
+fn is_compound_prefix(prefix_lc: &str) -> bool {
+    matches!(
         prefix_lc,
         "anti"
             | "auto"
@@ -1651,8 +1750,153 @@ pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
             | "similarly"
             | "randomly"
             | "attention"
-    );
-    if is_compound_prefix {
+    )
+}
+
+/// Conservative inflectional stem variants for an ASCII lowercase word (`>= 4` chars),
+/// used to let inflected forms in the same document attest each other across a
+/// line-wrap hyphen (e.g. `results` attests `re- sult`, `detail` attests `de- tailed`).
+fn inflectional_stems(word: &str) -> Vec<String> {
+    if word.len() < 4 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(4);
+    out.push(word.to_owned());
+    let mut push_if_long = |s: String| {
+        if s.len() >= 4 && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if let Some(stem) = word.strip_suffix("ies")
+        && word.len() >= 5
+    {
+        push_if_long(format!("{stem}y"));
+    } else if word.len() >= 6
+        && (word.ends_with("ses")
+            || word.ends_with("xes")
+            || word.ends_with("zes")
+            || word.ends_with("ches")
+            || word.ends_with("shes"))
+    {
+        push_if_long(word[..word.len() - 2].to_owned());
+    } else if let Some(stem) = word.strip_suffix('s')
+        && !word.ends_with("ss")
+        && word.len() >= 5
+    {
+        push_if_long(stem.to_owned());
+    }
+
+    if let Some(stem) = word.strip_suffix("ied")
+        && word.len() >= 5
+    {
+        push_if_long(format!("{stem}y"));
+    } else if let Some(base) = word.strip_suffix("ed")
+        && word.len() >= 6
+    {
+        push_if_long(base.to_owned());
+        push_if_long(format!("{base}e"));
+        let b = base.as_bytes();
+        if b.len() >= 4
+            && b[b.len() - 1] == b[b.len() - 2]
+            && !matches!(b[b.len() - 1], b'a' | b'e' | b'i' | b'o' | b'u')
+        {
+            push_if_long(base[..base.len() - 1].to_owned());
+        }
+    }
+
+    if let Some(base) = word.strip_suffix("ing")
+        && word.len() >= 7
+    {
+        push_if_long(base.to_owned());
+        push_if_long(format!("{base}e"));
+        let b = base.as_bytes();
+        if b.len() >= 4
+            && b[b.len() - 1] == b[b.len() - 2]
+            && !matches!(b[b.len() - 1], b'a' | b'e' | b'i' | b'o' | b'u')
+        {
+            push_if_long(base[..base.len() - 1].to_owned());
+        }
+    }
+
+    if let Some(stem) = word.strip_suffix("ily")
+        && word.len() >= 6
+    {
+        push_if_long(format!("{stem}y"));
+    } else if let Some(stem) = word.strip_suffix("ly")
+        && word.len() >= 6
+    {
+        push_if_long(stem.to_owned());
+    }
+
+    if let Some(stem) = word.strip_suffix("ments")
+        && word.len() >= 9
+    {
+        push_if_long(stem.to_owned());
+    } else if let Some(stem) = word.strip_suffix("ment")
+        && word.len() >= 8
+    {
+        push_if_long(stem.to_owned());
+    }
+
+    if let Some(base) = word.strip_suffix("ers")
+        && word.len() >= 7
+    {
+        push_if_long(base.to_owned());
+        push_if_long(format!("{base}e"));
+    } else if let Some(base) = word.strip_suffix("er")
+        && word.len() >= 6
+    {
+        push_if_long(base.to_owned());
+        push_if_long(format!("{base}e"));
+    }
+
+    out
+}
+
+pub(super) fn collect_doc_stems(words: &HashSet<String>) -> HashSet<String> {
+    let mut stems = HashSet::with_capacity(words.len());
+    for word in words {
+        for stem in inflectional_stems(word) {
+            stems.insert(stem);
+        }
+    }
+    stems
+}
+
+pub(super) fn is_stem_attested_dehyphen(
+    prefix_lc: &str,
+    suffix_lc: &str,
+    joined: &str,
+    stems: &HashSet<String>,
+) -> bool {
+    if stems.is_empty()
+        || joined.len() < 5
+        || prefix_lc.len() < 2
+        || suffix_lc.len() < 2
+        || is_compound_prefix(prefix_lc)
+    {
+        return false;
+    }
+    inflectional_stems(joined)
+        .iter()
+        .any(|stem| stems.contains(stem))
+}
+
+/// Whether `prefix_lc` + `suffix_lc` is an unambiguous English word split at
+/// a bound derivational or inflectional suffix (e.g. `computa- tional`,
+/// `segmenta- tion`, `autoencod- ing`, `reason- able`) even when the joined
+/// word occurs only once in the document.
+///
+/// Requires `prefix_lc` to have at least 3 ASCII letters (preventing 2-letter
+/// column-collision fragments like `ad- tion`), excludes productive compound
+/// prefixes (`non-`, `multi-`, `co-`, `self-`, …), and matches only pure bound
+/// suffixes that do not stand alone as independent prose words after a hyphen.
+pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
+    if prefix_lc.len() < 3
+        || !prefix_lc.bytes().all(|b| b.is_ascii_lowercase())
+        || !suffix_lc.bytes().all(|b| b.is_ascii_lowercase())
+        || is_compound_prefix(prefix_lc)
+    {
         return false;
     }
     matches!(
@@ -1685,6 +1929,8 @@ pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
             | "abilities"
             | "ibility"
             | "ibilities"
+            | "bility"
+            | "bilities"
             | "ivity"
             | "ivities"
             | "ency"
@@ -1698,13 +1944,24 @@ pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
             | "ical"
             | "ically"
             | "cally"
+            | "sically"
+            | "tically"
             | "ally"
+            | "nally"
+            | "mally"
+            | "rally"
             | "ingly"
             | "edly"
             | "ively"
+            | "sively"
+            | "tively"
             | "ously"
+            | "iously"
+            | "eously"
+            | "uously"
             | "ably"
             | "ibly"
+            | "sibly"
             | "fully"
             | "lessly"
             | "ative"
@@ -1715,6 +1972,8 @@ pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
             | "ising"
             | "ized"
             | "ised"
+            | "izes"
+            | "ises"
             | "ization"
             | "isation"
             | "izations"
@@ -1736,6 +1995,7 @@ pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
             | "cious"
             | "able"
             | "ible"
+            | "sible"
             | "ular"
             | "ularly"
             | "uary"
@@ -1744,6 +2004,7 @@ pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
             | "logical"
             | "nology"
             | "nologies"
+            | "nomics"
             | "graphy"
             | "graphic"
             | "metry"
@@ -1751,13 +2012,23 @@ pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
             | "ture"
             | "tures"
             | "tural"
+            | "tude"
+            | "tudes"
             | "istic"
             | "istics"
             | "istical"
+            | "ists"
+            | "isms"
             | "lity"
             | "lities"
             | "fier"
             | "fiers"
+            | "ship"
+            | "ships"
+            | "hood"
+            | "ward"
+            | "wards"
+            | "wise"
             | "sponding"
             | "tiveness"
             | "fective"

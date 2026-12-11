@@ -31,10 +31,14 @@ pub(super) struct Layout {
 #[derive(Default)]
 pub(super) struct Vocab {
     words: HashSet<String>,
+    stems: HashSet<String>,
     hyphenated: HashSet<String>,
 }
 
 impl Vocab {
+    fn finalize_stems(&mut self) {
+        self.stems = super::collect_doc_stems(&self.words);
+    }
     fn observe(&mut self, text: &str) {
         let chars: Vec<char> = text.chars().collect();
         let mut i = 0;
@@ -231,13 +235,23 @@ impl Layout {
             }
             pages.entry(item.page).or_default().push(item);
         }
+        vocab.finalize_stems();
+        let total_size_chars: usize = sizes.values().sum();
         let body = sizes
             .iter()
             .max_by_key(|(_, count)| **count)
             .map_or(12., |(size, _)| *size as f32 / 10.);
         let mut headings = Vec::<f32>::new();
-        for (&size, _) in sizes.iter().rev() {
-            let size = size as f32 / 10.;
+        let mut secondary_body_keys = HashSet::<i32>::new();
+        for (&size_key, &count) in sizes.iter().rev() {
+            let size = size_key as f32 / 10.;
+            // A larger size carrying >= 38% of a multi-paragraph document's
+            // non-table text (e.g. 12pt body prose on a 1-page paper whose 9pt
+            // abstract slightly outnumbers it) is secondary prose, not a heading tier.
+            if size > body * 1.15 && count >= 500 && count * 100 >= total_size_chars * 38 {
+                secondary_body_keys.insert(size_key);
+                continue;
+            }
             if size > body * 1.15
                 && headings
                     .last()
@@ -254,7 +268,9 @@ impl Layout {
             .map(|((_, font), _)| font.clone());
         let mut heading_fonts: HashSet<String> = fonts
             .keys()
-            .filter(|(key, _)| *key as f32 / 10. > body * 1.15)
+            .filter(|(key, _)| {
+                *key as f32 / 10. > body * 1.15 && !secondary_body_keys.contains(key)
+            })
             .map(|(_, font)| font.clone())
             .collect();
         heading_fonts.extend(bold_fonts);
@@ -1908,10 +1924,26 @@ fn flow(
     let mut code = Code::default();
     let flush = |blocks: &mut Vec<(String, bool)>,
                  paragraph: &mut Vec<Run>,
-                 level: usize,
+                 mut level: usize,
                  item: Option<&str>| {
         if paragraph.is_empty() {
             return;
+        }
+        // Guard against turning long multi-sentence prose paragraphs into
+        // headings when a smaller abstract/footnote size dominates character counts.
+        if level > 0 {
+            let plain: String = paragraph.iter().map(|r| r.text.as_str()).collect();
+            let trimmed = plain.trim();
+            let char_count = trimmed.chars().count();
+            let ends_sentence = trimmed.ends_with(['.', '!', '?', '。', '！', '？']);
+            let has_internal_sentence = trimmed.contains(". ")
+                && trimmed
+                    .split(". ")
+                    .skip(1)
+                    .any(|rest| rest.trim_start().starts_with(char::is_uppercase));
+            if char_count > 240 || (char_count > 140 && ends_sentence && has_internal_sentence) {
+                level = 0;
+            }
         }
         // A heading keeps its links' text without their targets: a link
         // there is navigation (a site's name, a post's permalink), and the
@@ -2730,7 +2762,9 @@ fn append_wrapped_with_vocab(
     let drop_hyphen = alpha_pair
         && suffix.starts_with(char::is_lowercase)
         && !vocab.hyphenated.contains(&hyphened)
-        && (vocab.words.contains(&joined) || super::is_bound_dehyphen_pair(&prefix_lc, &suffix_lc));
+        && (vocab.words.contains(&joined)
+            || super::is_bound_dehyphen_pair(&prefix_lc, &suffix_lc)
+            || super::is_stem_attested_dehyphen(&prefix_lc, &suffix_lc, &joined, &vocab.stems));
     let keep_hyphen = !drop_hyphen
         && (join_unknown
             || !suffix.starts_with(char::is_lowercase)
@@ -6058,29 +6092,68 @@ mod tests {
 
     #[test]
     fn document_wide_dehyphenation_rejoins_attested_inline_and_column_breaks_only() {
-        let p1 = "Neural translation models use pre-training extensively.\n\nWe eval- uate compro-\n\nmises, computa- tional segmenta-\n\ntion, and pre-\n\ntraining.";
-        let p2 = "Such compromises improve evaluate metrics. Keep blor- plex, ad- tion, short- and long-term, and com-\n\nuse untouched.";
+        let p1 = "Neural translation models use pre-training extensively.\n\nWe eval- uate compro-\n\nmises, computa- tional segmenta-\n\ntion, and pre-\n\ntraining. Models are evalu-\n ated for relia- bility and produce better re- sult details.";
+        let p2 = "Such compromises improve evaluate results and bet-\n ter detail metrics. Keep blor- plex, ad- tion, short- and long-term, and com-\n\nuse untouched.";
         let mut words = HashSet::new();
         let mut hyphenated = HashSet::new();
         super::super::collect_page_vocab(p1, &mut words, &mut hyphenated);
         super::super::collect_page_vocab(p2, &mut words, &mut hyphenated);
+        let stems = super::super::collect_doc_stems(&words);
         let fixed1 = super::super::rejoin_hyphenated_paragraphs(
-            &super::super::dehyphenate_markdown(p1, &words, &hyphenated),
+            &super::super::dehyphenate_markdown(p1, &words, &stems, &hyphenated),
             &words,
+            &stems,
             &hyphenated,
         );
         let fixed2 = super::super::rejoin_hyphenated_paragraphs(
-            &super::super::dehyphenate_markdown(p2, &words, &hyphenated),
+            &super::super::dehyphenate_markdown(p2, &words, &stems, &hyphenated),
             &words,
+            &stems,
             &hyphenated,
         );
         assert_eq!(
             fixed1,
-            "Neural translation models use pre-training extensively.\n\nWe evaluate compromises, computational segmentation, and pre-training."
+            "Neural translation models use pre-training extensively.\n\nWe evaluate compromises, computational segmentation, and pre-training. Models are evaluated for reliability and produce better result details."
         );
+        assert!(fixed2.contains("better detail metrics"), "{fixed2}");
         assert!(fixed2.contains("blor- plex"), "{fixed2}");
         assert!(fixed2.contains("ad- tion"), "{fixed2}");
         assert!(fixed2.contains("short- and long-term"), "{fixed2}");
         assert!(fixed2.contains("com-\n\nuse"), "{fixed2}");
+    }
+
+    #[test]
+    fn secondary_body_size_is_not_promoted_to_heading_tier() {
+        let mut ops = Vec::new();
+        ops.extend(text("F2", 18, 72, 740, "Paper Title on Cryptography"));
+        ops.extend(text("F2", 15, 72, 700, "1 Introduction"));
+        // 9pt abstract slightly outnumbers 12pt body prose on a 1-page excerpt.
+        for i in 0..15 {
+            ops.extend(text(
+                "F1",
+                9,
+                72,
+                660 - i * 12,
+                "This abstract describes fast arithmetic over optimal extension fields in detail.",
+            ));
+        }
+        for i in 0..12 {
+            ops.extend(text(
+                "F1",
+                12,
+                72,
+                440 - i * 16,
+                "Elliptic curve cryptosystems rely on finite field arithmetic in modern software.",
+            ));
+        }
+        let bytes = pdf(vec![ops], None);
+        let md = super::super::extract(&bytes).unwrap().markdown;
+        assert!(md.contains("# **Paper Title on Cryptography**"), "{md}");
+        assert!(md.contains("## **1 Introduction**"), "{md}");
+        assert!(
+            !md.contains("### Elliptic curve"),
+            "12pt secondary prose must not render as a heading: {md}"
+        );
+        assert!(md.contains("Elliptic curve cryptosystems"), "{md}");
     }
 }

@@ -1007,3 +1007,30 @@ Cargo workspace (a worktree under `.claude/worktrees`) fails.
   Run in the isolated copy (`--no-fail-fast`), before gives 1,747 passed and
   after gives 1,750 passed (+3 new tests), with the exact same 21 failed by
   name.
+
+## CFF/Type1C built-in encodings and narrow multi-column gutter layout (r5)
+
+- `src/extractor/type1.rs` (`cff_builtin_encoding`) and `src/extractor/fonts.rs`
+  (`type1_builtin_encoding`, `type1_program_under_no_named_base`): when a Type 1
+  font whose `/Encoding` names no `/BaseEncoding` embeds a bare CFF/Type1C
+  program in `/FontFile3` rather than PFB `/FontFile` (e.g. TeX `cmbx12`/`cmr9`
+  subsets in `pdf.js_issue6132.pdf`), read the CFF Top DICT `Encoding` table
+  (StandardEncoding, Format 0, Format 1, and supplemental entries, rejecting
+  CID-keyed `ROS` fonts and ExpertEncoding) and resolve each GID via
+  `ttf_parser::cff::Table::glyph_name` so unmentioned ligature codes (`ff`, `fi`,
+  `fl`, `ffi`, `ffl`) decode cleanly beneath `/Differences`.
+- `src/extractor/layout.rs` (`identify_spanning_lines`,
+  `order_columns_with_policy`): lower `min_gutter_gap` from
+  `(font_size * 1.1).max(8.0)` to `(font_size * 0.75).max(8.0)` so narrow
+  8–10 pt LaTeX `wrapfigure` and tight two-column gutters split cleanly while
+  keeping 12 pt justified headings (`~6.5 pt` gaps) intact; require vertical
+  corroboration from a nearby right-column item for narrow/moderate gaps
+  (`< (font_size * 1.5).max(16.0)`) so a single-column `\paragraph` `1em` run-in
+  skip far below a multi-column figure stays spanning; when only one column has
+  stragglers strictly below `col_bottom` alongside full-width `below_spanning`
+  prose, merge them into `below_spanning` in descending Y order so short
+  trailing lines and headings stay in reading order.
+
+  Run in the isolated copy (`--no-fail-fast`), before gives 1,750 passed and
+  after gives 1,754 passed (+4 new tests), with the exact same 21 failed by
+  name.

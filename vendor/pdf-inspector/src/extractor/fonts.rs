@@ -1368,7 +1368,10 @@ fn type1_builtin_encoding(
         .builtin_encodings_by_font_file
         .entry(ff_ref)
         .or_insert_with(|| {
-            font_file_data(doc, ff_ref).and_then(|data| super::type1::builtin_encoding(&data))
+            font_file_data(doc, ff_ref).and_then(|data| {
+                super::type1::builtin_encoding(&data)
+                    .or_else(|| super::type1::cff_builtin_encoding(&data))
+            })
         });
     match builtin {
         None => ProgramEncoding::default(),
@@ -1429,8 +1432,9 @@ struct ProgramEncoding {
     absent: Vec<u8>,
 }
 
-/// The embedded program (`/FontFile`) of a Type 1 font whose `/Encoding`
-/// names no base encoding: absent, or a dictionary without `/BaseEncoding`.
+/// The embedded program (`/FontFile` or CFF `/FontFile3`) of a Type 1 font
+/// whose `/Encoding` names no base encoding: absent, or a dictionary without
+/// `/BaseEncoding`.
 fn type1_program_under_no_named_base(
     doc: &Document,
     font_dict: &lopdf::Dictionary,
@@ -1449,7 +1453,11 @@ fn type1_program_under_no_named_base(
         }
     }
     let descriptor = resolve_dict(doc, font_dict.get(b"FontDescriptor").ok()?)?;
-    descriptor.get(b"FontFile").ok()?.as_reference().ok()
+    descriptor
+        .get(b"FontFile")
+        .ok()
+        .and_then(|o| o.as_reference().ok())
+        .or_else(|| descriptor.get(b"FontFile3").ok()?.as_reference().ok())
 }
 
 /// The characters of the glyphs that `/Differences` names by number, read

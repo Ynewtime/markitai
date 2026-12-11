@@ -788,6 +788,10 @@ struct Parser<'a> {
     /// markitai: a picture attachment (`\NeXTGraphic`) just ended; the
     /// attachment character TextEdit writes after it is no text.
     attachment: bool,
+    /// markitai: true only for the token immediately following `{` so `\*`
+    /// marks an ignorable destination group only at group start (per RTF 1.9),
+    /// not when emitted mid-group before a formatting control word like `\cs7`.
+    at_group_start: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -823,11 +827,14 @@ impl<'a> Parser<'a> {
             tab_rows: TabRows::default(),
             typed_lists: TypedLists::default(),
             attachment: false,
+            at_group_start: false,
         }
     }
 
     fn run(&mut self) -> Result<(), ConvertError> {
         while let Some(token) = self.lexer.next_token() {
+            let at_group_start = self.at_group_start;
+            self.at_group_start = matches!(token, Token::Open);
             match token {
                 Token::Open => {
                     self.flush_pending();
@@ -870,7 +877,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Token::Word { name, param } => self.control_word(name, param)?,
-                Token::Symbol(b) => self.control_symbol(b),
+                Token::Symbol(b) => self.control_symbol(b, at_group_start),
                 Token::Hex(b) | Token::Byte(b) => {
                     if self.state.capture == Capture::Pict {
                         if let Some(pict) = &mut self.dest.pict
@@ -909,12 +916,16 @@ impl<'a> Parser<'a> {
         !self.state.excluded && (self.state.capture != Capture::None || !self.state.suppress)
     }
 
-    fn control_symbol(&mut self, b: u8) {
+    fn control_symbol(&mut self, b: u8, at_group_start: bool) {
         match b {
             b'~' => self.push_char('\u{a0}'),
             b'-' => {}
             b'_' => self.push_char('-'),
-            b'*' => self.state.suppress = true,
+            b'*' => {
+                if at_group_start {
+                    self.state.suppress = true;
+                }
+            }
             b'\\' | b'{' | b'}' => self.push_char(b as char),
             _ => {}
         }
@@ -2706,5 +2717,19 @@ int main();\par
                 "end.",
             ]
         );
+    }
+
+    // markitai: `\*` suppresses only when it opens an ignorable destination
+    // group (`{\*\dest ...}`), not when a writer emits it mid-group before a
+    // character-style word such as `\cs7`.
+    #[test]
+    fn mid_group_ignorable_symbol_does_not_suppress_enclosing_text() {
+        let src = concat!(
+            r"{\rtf1\ansi",
+            r"{\*\unknown Ignored destination}",
+            r"{\loch\f2\fs24\lang1033\i0\b0\*\cs7\cf0 The quick brown fox.}",
+            r"\par}",
+        );
+        assert_eq!(markdown(src), "The quick brown fox.\n");
     }
 }

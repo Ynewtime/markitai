@@ -1211,50 +1211,7 @@ impl Reader<'_> {
                     }
                 },
                 "graphicFrame" => {
-                    if let Some(table) = shape.descendant(Ns::Drawing, "tbl") {
-                        output.push_str(&self.table(table, rels, slide));
-                    } else if shape.descendant(Ns::Chart, "chart").is_some() {
-                        match self.chart(shape, part, rels, slide) {
-                            Ok(chart) => output.push_str(&chart),
-                            Err(e) => {
-                                self.warn(slide, e);
-                                output.push_str("\n\n[unsupported chart]\n\n");
-                            }
-                        }
-                    } else if let Some(object) = shape.descendant(Ns::Presentation, "oleObj") {
-                        match self.embedded_object(object, part, rels) {
-                            Ok(Some(markdown)) => {
-                                output.push_str("\n\n");
-                                output.push_str(markdown.trim());
-                                output.push_str("\n\n");
-                            }
-                            read => {
-                                let program = object.attr("progId").unwrap_or("unnamed");
-                                match read {
-                                    Err(e) => self.warn(slide, format!("embedded object ({program}) not read: {e}; available DrawingML text retained")),
-                                    _ => self.warn(slide, format!("embedded object ({program}) holds no data this reader reads; available DrawingML text retained")),
-                                }
-                                let mut text = String::new();
-                                paragraph(shape, &mut text);
-                                output.push_str(&text);
-                                output.push('\n');
-                            }
-                        }
-                    } else if let Some(Some(list)) = shape
-                        .descendant(Ns::Diagram, "relIds")
-                        .map(|ids| self.diagram(ids, part, rels, slide))
-                    {
-                        // A SmartArt diagram's text points, as a list.
-                        output.push_str("\n\n");
-                        output.push_str(list.trim());
-                        output.push_str("\n\n");
-                    } else {
-                        let mut text = String::new();
-                        paragraph(shape, &mut text);
-                        self.warn(slide, "unsupported graphic frame; available DrawingML text retained without layout");
-                        output.push_str(&text);
-                        output.push('\n');
-                    }
+                    output.push_str(&self.graphic_frame(shape, part, rels, slide));
                 }
                 "nvGrpSpPr" | "grpSpPr" | "extLst" => {}
                 _ => {
@@ -1267,6 +1224,114 @@ impl Reader<'_> {
                     output.push_str(&text);
                     output.push('\n');
                 }
+            }
+        }
+        output
+    }
+
+    fn graphic_frame(
+        &mut self,
+        shape: &Node,
+        part: &str,
+        rels: &BTreeMap<String, Relationship>,
+        slide: usize,
+    ) -> String {
+        let mut output = String::new();
+        if let Some(table) = shape.descendant(Ns::Drawing, "tbl") {
+            output.push_str(&self.table(table, rels, slide));
+        } else if shape.descendant(Ns::Chart, "chart").is_some() {
+            match self.chart(shape, part, rels, slide) {
+                Ok(chart) => output.push_str(&chart),
+                Err(e) => {
+                    self.warn(slide, e);
+                    output.push_str("\n\n[unsupported chart]\n\n");
+                }
+            }
+        } else if let Some(object) = shape.descendant(Ns::Presentation, "oleObj") {
+            match self.embedded_object(object, part, rels) {
+                Ok(Some(markdown)) => {
+                    output.push_str("\n\n");
+                    output.push_str(markdown.trim());
+                    output.push_str("\n\n");
+                }
+                read => {
+                    let program = object.attr("progId").unwrap_or("unnamed");
+                    match read {
+                        Err(e) => self.warn(
+                            slide,
+                            format!("embedded object ({program}) not read: {e}; available DrawingML text retained"),
+                        ),
+                        _ => self.warn(
+                            slide,
+                            format!("embedded object ({program}) holds no data this reader reads; available DrawingML text retained"),
+                        ),
+                    }
+                    let mut text = String::new();
+                    paragraph(shape, &mut text);
+                    output.push_str(&text);
+                    output.push('\n');
+                }
+            }
+        } else if let Some(Some(list)) = shape
+            .descendant(Ns::Diagram, "relIds")
+            .map(|ids| self.diagram(ids, part, rels, slide))
+        {
+            // A SmartArt diagram's text points, as a list.
+            output.push_str("\n\n");
+            output.push_str(list.trim());
+            output.push_str("\n\n");
+        } else {
+            let mut text = String::new();
+            paragraph(shape, &mut text);
+            self.warn(
+                slide,
+                "unsupported graphic frame; available DrawingML text retained without layout",
+            );
+            output.push_str(&text);
+            output.push('\n');
+        }
+        output
+    }
+
+    fn notes_shapes(
+        &mut self,
+        parent: &Node,
+        part: &str,
+        rels: &BTreeMap<String, Relationship>,
+        slide: usize,
+    ) -> String {
+        let mut output = String::new();
+        for shape in &parent.children {
+            if shape.is(Ns::Compatibility, "AlternateContent") {
+                if let Some(branch) = shape
+                    .child(Ns::Compatibility, "Fallback")
+                    .or_else(|| shape.child(Ns::Compatibility, "Choice"))
+                {
+                    output.push_str(&self.notes_shapes(branch, part, rels, slide));
+                }
+                continue;
+            }
+            if shape.ns != Ns::Presentation {
+                continue;
+            }
+            match shape.name.as_str() {
+                "sp" | "cxnSp" => {
+                    if (placeholder(shape).is_none()
+                        || placeholder(shape).is_some_and(|ph| ph.attr("type") == Some("body")))
+                        && let Some(body) = shape.child(Ns::Presentation, "txBody")
+                    {
+                        let text = linked_text_body(body, rels);
+                        if !text.trim().is_empty() {
+                            output.push_str(&text);
+                            output.push('\n');
+                        }
+                    }
+                }
+                "grpSp" => output.push_str(&self.notes_shapes(shape, part, rels, slide)),
+                "graphicFrame" => {
+                    output.push_str(&self.graphic_frame(shape, part, rels, slide));
+                }
+                _ => {}
             }
         }
         output
@@ -1464,29 +1529,32 @@ pub(super) fn extract_presentation(bytes: &[u8]) -> Result<Document> {
                 }
             };
             if let Some(notes_path) = notes_path {
-                content.push_str("\n\n### Notes:\n");
                 match reader.package.tree(&notes_path) {
                     Ok(notes) => {
-                        let mut shapes = Vec::new();
-                        notes.collect(Ns::Presentation, "sp", &mut shapes);
-                        let bodies = shapes
+                        let notes_rels = reader
+                            .package
+                            .relationships(&notes_path)
+                            .unwrap_or_default();
+                        let mut sp_shapes = Vec::new();
+                        notes.collect(Ns::Presentation, "sp", &mut sp_shapes);
+                        let bodies = sp_shapes
                             .iter()
                             .filter(|shape| {
                                 placeholder(shape).is_some_and(|ph| ph.attr("type") == Some("body"))
                             })
                             .collect::<Vec<_>>();
-                        if bodies.is_empty() && !shapes.is_empty() {
+                        if bodies.is_empty() && !sp_shapes.is_empty() {
                             reader.warn(number, "notes have no body placeholder; only ordinary text boxes were retained");
                         }
-                        for shape in shapes {
-                            if (placeholder(shape).is_none()
-                                || placeholder(shape)
-                                    .is_some_and(|ph| ph.attr("type") == Some("body")))
-                                && let Some(body) = shape.child(Ns::Presentation, "txBody")
-                            {
-                                content.push_str(&text_body(body));
-                                content.push('\n');
-                            }
+                        let notes_tree = notes
+                            .child(Ns::Presentation, "cSld")
+                            .and_then(|c| c.child(Ns::Presentation, "spTree"))
+                            .unwrap_or(&notes);
+                        let notes_text =
+                            reader.notes_shapes(notes_tree, &notes_path, &notes_rels, number);
+                        if !notes_text.trim().is_empty() {
+                            content.push_str("\n\n### Notes:\n");
+                            content.push_str(notes_text.trim_start_matches('\n'));
                         }
                     }
                     Err(e) => reader.warn(number, format!("notes unavailable: {e}")),
@@ -1855,6 +1923,52 @@ mod tests {
         assert!(!document.markdown.contains("Unwanted note date"));
         assert_eq!(document.assets.len(), 1);
         assert_eq!(document.assets[0].bytes, [0, 1, 255]);
+    }
+
+    #[test]
+    fn notes_extract_tables_and_omit_empty_notes_heading() {
+        let notes_table = r#"<p:graphicFrame><p:xfrm><a:off x="1" y="10"/></p:xfrm><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>NotesTableSlide1</a:t></a:r></a:p></a:txBody></a:tc></a:tr><a:tr><a:tc><a:txBody><a:p><a:r><a:t>CellValue</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#;
+        let notes_with_table = format!(
+            r#"<p:notes xmlns:p="{P}" xmlns:a="{A}"><p:cSld><p:spTree>{}{notes_table}</p:spTree></p:cSld></p:notes>"#,
+            shape("Speaker notes", "body", 1)
+        );
+        let empty_notes = format!(
+            r#"<p:notes xmlns:p="{P}" xmlns:a="{A}"><p:cSld><p:spTree>{}{}</p:spTree></p:cSld></p:notes>"#,
+            shape("", "body", 1),
+            shape("NotesMasterFooter", "ftr", 2)
+        );
+        let bytes = package(
+            &[("r1", "slides/one.xml"), ("r2", "slides/two.xml")],
+            vec![
+                (
+                    "ppt/slides/one.xml",
+                    slide(&shape("Slide 1", "title", 1)).into_bytes(),
+                ),
+                (
+                    "ppt/slides/_rels/one.xml.rels",
+                    relationships(&[("rN", "notesSlide", "../notesSlides/one.xml")]).into_bytes(),
+                ),
+                ("ppt/notesSlides/one.xml", notes_with_table.into_bytes()),
+                (
+                    "ppt/slides/two.xml",
+                    slide(&shape("Slide 2", "title", 1)).into_bytes(),
+                ),
+                (
+                    "ppt/slides/_rels/two.xml.rels",
+                    relationships(&[("rN", "notesSlide", "../notesSlides/two.xml")]).into_bytes(),
+                ),
+                ("ppt/notesSlides/two.xml", empty_notes.into_bytes()),
+            ],
+        );
+        let document = extract_presentation(&bytes).unwrap();
+        assert!(document.markdown.contains("### Notes:\nSpeaker notes"));
+        assert!(
+            document
+                .markdown
+                .contains("| NotesTableSlide1 |\n| --- |\n| CellValue |")
+        );
+        assert_eq!(document.markdown.matches("### Notes:").count(), 1);
+        assert!(!document.markdown.contains("NotesMasterFooter"));
     }
 
     #[test]
