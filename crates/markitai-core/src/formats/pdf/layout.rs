@@ -1,5 +1,5 @@
 //! Layout improvements only for pages with a reliable, upright text layer.
-use super::geometry::{Frame, Grid, Mark};
+use super::geometry::{Frame, Grid, HorizontalBand, Mark, PageGeometry};
 use pdf_inspector::{TextItem, types::ItemType};
 use std::collections::{BTreeMap, HashSet};
 
@@ -18,8 +18,75 @@ const MAX_PAGE_ITEMS: usize = 20_000;
 pub(super) struct Layout {
     pages: BTreeMap<u32, Vec<TextItem>>,
     faces: Faces,
+    vocab: Vocab,
     carry: Carry,
     figures: Vec<super::figures::Figure>,
+}
+
+/// Document-wide vocabulary collected across all non-code text items so
+/// line-wrap hyphenation (`transla-` `tion`, `us-` `ing`, `docu-` `ment`)
+/// rejoins cleanly when backed by whole-word evidence in the same document,
+/// while genuine compounds (`high-` `level`, `extra-` `ordinary`) stay
+/// hyphenated without stray spaces.
+#[derive(Default)]
+pub(super) struct Vocab {
+    words: HashSet<String>,
+    hyphenated: HashSet<String>,
+}
+
+impl Vocab {
+    fn observe(&mut self, text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if !chars[i].is_alphabetic() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < chars.len() && chars[i].is_alphabetic() {
+                i += 1;
+            }
+            let first_len = i - start;
+            let trailing_hyphen = i < chars.len()
+                && matches!(chars[i], '-' | '\u{2010}')
+                && chars[i + 1..].iter().all(|c| c.is_whitespace());
+            if (3..=40).contains(&first_len) && !trailing_hyphen {
+                let word: String = chars[start..i]
+                    .iter()
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                self.words.insert(word);
+            }
+            // Record inline hyphenated compounds (e.g. "pre-training", "high-level")
+            // where both halves sit on the same run without a line break.
+            if i + 1 < chars.len()
+                && matches!(chars[i], '-' | '\u{2010}')
+                && chars[i + 1].is_alphabetic()
+            {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_alphabetic() {
+                    j += 1;
+                }
+                let second_len = j - (i + 1);
+                if first_len >= 2 && second_len >= 2 && first_len + second_len <= 40 {
+                    let mut compound = String::with_capacity(first_len + second_len + 1);
+                    for c in &chars[start..i] {
+                        for lc in c.to_lowercase() {
+                            compound.push(lc);
+                        }
+                    }
+                    compound.push('-');
+                    for c in &chars[i + 1..j] {
+                        for lc in c.to_lowercase() {
+                            compound.push(lc);
+                        }
+                    }
+                    self.hyphenated.insert(compound);
+                }
+            }
+        }
+    }
 }
 
 /// The document's type: its heading sizes, and the faces of its text, the
@@ -52,8 +119,13 @@ struct Carry {
 
 /// A table that ends a page, low enough on it to continue on the next.
 enum Ending {
-    /// A ruled table's column borders and header cells.
-    Ruled { xs: Vec<f32>, header: Vec<String> },
+    /// A ruled table's column borders, header cells, bottom Y and page height.
+    Ruled {
+        xs: Vec<f32>,
+        header: Vec<String>,
+        bottom: f32,
+        frame_height: f32,
+    },
     /// A borderless table's columns and line pitch.
     Unruled(unruled::Shape),
 }
@@ -77,6 +149,7 @@ struct Tables<'a> {
     /// reads those tables from the tags, and geometry defers to them.
     tagged: &'a dyn Fn() -> bool,
     figures: &'a [super::figures::Figure],
+    vocab: &'a Vocab,
 }
 
 impl Layout {
@@ -86,7 +159,7 @@ impl Layout {
     pub(super) fn read(
         pdf: Option<&pdf_inspector::LoadedPdf>,
         selected: &HashSet<u32>,
-        geometry: &BTreeMap<u32, (Frame, Vec<Grid>, Vec<Mark>)>,
+        geometry: &BTreeMap<u32, PageGeometry>,
     ) -> std::result::Result<Self, &'static str> {
         let Some(Ok((items, rotations))) = pdf.map(|pdf| {
             pdf.text_with_positions_and_rotations(
@@ -105,7 +178,7 @@ impl Layout {
     pub(super) fn from_items(
         items: Vec<TextItem>,
         rotations: &std::collections::HashMap<u32, pdf_inspector::PageRotation>,
-        geometry: &BTreeMap<u32, (Frame, Vec<Grid>, Vec<Mark>)>,
+        geometry: &BTreeMap<u32, PageGeometry>,
     ) -> std::result::Result<Self, &'static str> {
         if items.len() > MAX_ITEMS || items.iter().map(|i| i.text.len()).sum::<usize>() > MAX_TEXT {
             return Err("positioned text exceeds the layout budget");
@@ -115,23 +188,34 @@ impl Layout {
         // Characters per size and face, and the bold faces.
         let mut fonts = BTreeMap::<(i32, String), usize>::new();
         let mut bold_fonts = HashSet::new();
+        let mut vocab = Vocab::default();
         for item in items {
             if rotations.contains_key(&item.page) {
                 continue;
             }
             // Table cells often use a smaller size than prose; counting them
             // would make ordinary paragraphs look like headings.
-            let in_table = geometry.get(&item.page).is_some_and(|(_, grids, _)| {
-                let (x, y) = (item.x + item.width / 2., item.y + item.height / 2.);
-                grids.iter().any(|grid| {
-                    x >= grid.xs[0]
-                        && x <= grid.xs[grid.xs.len() - 1]
-                        && y >= grid.ys[0]
-                        && y <= grid.ys[grid.ys.len() - 1]
-                })
-            });
+            let in_table = geometry
+                .get(&item.page)
+                .is_some_and(|(_, grids, bands, _)| {
+                    let (x, y) = (item.x + item.width / 2., item.y + item.height / 2.);
+                    grids.iter().any(|grid| {
+                        x >= grid.xs[0]
+                            && x <= grid.xs[grid.xs.len() - 1]
+                            && y >= grid.ys[0]
+                            && y <= grid.ys[grid.ys.len() - 1]
+                    }) || bands.iter().any(|band| {
+                        x >= band.left
+                            && x <= band.right
+                            && y >= band.ys[0]
+                            && y <= band.ys[band.ys.len() - 1]
+                    })
+                });
             // Fixed-pitch code blocks do not define the body size either.
             let code = item.fixed_pitch == Some(true);
+            if matches!(item.item_type, ItemType::Text) && valid(&item) && !code {
+                vocab.observe(&item.text);
+            }
             if matches!(item.item_type, ItemType::Text) && valid(&item) && !in_table && !code {
                 let key = (item.font_size * 10.).round() as i32;
                 // Letters and digits: a large icon (a dingbat before a
@@ -185,6 +269,7 @@ impl Layout {
                 body_font,
                 heading_fonts,
             },
+            vocab,
             carry: Carry::default(),
             figures: Vec::new(),
         })
@@ -214,11 +299,13 @@ impl Layout {
     /// structure tree holds table cells; it is asked only when a borderless
     /// table is found. Also whether the page's Markdown starts with a table
     /// that continues the table ending the previous page's Markdown.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn page(
         &mut self,
         number: u32,
         frame: Frame,
         grids: Vec<Grid>,
+        bands: Vec<HorizontalBand>,
         marks: &[Mark],
         baseline: &str,
         tagged: &dyn Fn() -> bool,
@@ -236,20 +323,38 @@ impl Layout {
             pitch: &mut self.carry.pitch,
             tagged,
             figures: &figures,
+            vocab: &self.vocab,
         };
         let page = render(
             items,
             &self.faces,
             frame,
             grids,
+            bands,
             marks,
             baseline,
             &mut tables,
         )?;
-        self.carry.table = page
-            .ending
-            .filter(|(bottom, _)| *bottom <= frame.height * CONTINUED_BAND)
-            .map(|(_, ending)| (number, ending));
+        self.carry.table = page.ending.and_then(|(bottom, ending)| match ending {
+            Ending::Ruled {
+                xs,
+                header,
+                bottom: b,
+                ..
+            } => Some((
+                number,
+                Ending::Ruled {
+                    xs,
+                    header,
+                    bottom: b,
+                    frame_height: frame.height,
+                },
+            )),
+            Ending::Unruled(shape) if bottom <= frame.height * CONTINUED_BAND => {
+                Some((number, Ending::Unruled(shape)))
+            }
+            Ending::Unruled(_) => None,
+        });
         Some((page.markdown, page.continues))
     }
 }
@@ -1035,11 +1140,10 @@ fn markdown(runs: &[Run]) -> String {
             output.push(' ');
         }
     };
-    for run in runs {
-        let text = run.text.trim();
-        if text.is_empty() {
-            continue;
-        }
+    let non_empty: Vec<&Run> = runs.iter().filter(|r| !r.text.trim().is_empty()).collect();
+    let mut i = 0;
+    while i < non_empty.len() {
+        let run = non_empty[i];
         if open
             .as_ref()
             .is_some_and(|(target, _, _)| run.link.as_ref() != Some(*target))
@@ -1050,71 +1154,125 @@ fn markdown(runs: &[Run]) -> String {
         {
             output.push(' ');
         }
-        match (&mut open, &run.link) {
-            (Some((_, _, shown)), _) => {
-                if run.text.starts_with(char::is_whitespace) && !shown.is_empty() {
-                    shown.push(' ');
-                }
-                shown.push_str(text);
-            }
-            (None, Some(target)) => open = Some((target, output.len(), text.to_owned())),
-            (None, None) => {}
-        }
-        let style = run.style;
         // Code is verbatim and exclusive: no emphasis or escaping inside.
-        if style.code {
+        if run.style.code {
+            let text = run.text.trim();
+            match (&mut open, &run.link) {
+                (Some((_, _, shown)), _) => {
+                    if run.text.starts_with(char::is_whitespace) && !shown.is_empty() {
+                        shown.push(' ');
+                    }
+                    shown.push_str(text);
+                }
+                (None, Some(target)) => open = Some((target, output.len(), text.to_owned())),
+                (None, None) => {}
+            }
             output.push('`');
             output.push_str(text);
             output.push('`');
             if run.text.ends_with(char::is_whitespace) {
                 output.push(' ');
+                if let Some((_, _, shown)) = &mut open {
+                    shown.push(' ');
+                }
             }
+            i += 1;
             continue;
         }
-        // A link's underline is how the page shows it is a link.
-        let underline = style.underline && run.link.is_none();
-        if style.bold {
+        // Group consecutive non-code runs sharing the same link and outer
+        // bold/italic emphasis so adjacent italic base + italic subscript runs
+        // emit `*W<sub>0</sub>*` instead of broken `*W**<sub>0</sub>*`.
+        let bold = run.style.bold;
+        let italic = run.style.italic;
+        let mut end = i + 1;
+        while end < non_empty.len() {
+            let next = non_empty[end];
+            if next.style.code
+                || next.style.bold != bold
+                || next.style.italic != italic
+                || next.link != run.link
+            {
+                break;
+            }
+            end += 1;
+        }
+        if open.is_none()
+            && let Some(target) = &run.link
+        {
+            open = Some((target, output.len(), String::new()));
+        }
+        if bold {
             output.push_str("**");
         }
-        if style.italic {
+        if italic {
             output.push('*');
         }
-        if underline {
-            output.push_str("<u>");
+        for (offset, member) in non_empty[i..end].iter().enumerate() {
+            let text = member.text.trim();
+            let need_space = offset > 0
+                && (non_empty[i + offset - 1]
+                    .text
+                    .ends_with(char::is_whitespace)
+                    || member.text.starts_with(char::is_whitespace));
+            if need_space {
+                output.push(' ');
+                if let Some((_, _, shown)) = &mut open
+                    && !shown.ends_with(' ')
+                {
+                    shown.push(' ');
+                }
+            } else if offset == 0
+                && member.text.starts_with(char::is_whitespace)
+                && let Some((_, _, shown)) = &mut open
+                && !shown.is_empty()
+                && !shown.ends_with(' ')
+            {
+                shown.push(' ');
+            }
+            if let Some((_, _, shown)) = &mut open {
+                shown.push_str(text);
+            }
+            let style = member.style;
+            // A link's underline is how the page shows it is a link.
+            let underline = style.underline && member.link.is_none();
+            if underline {
+                output.push_str("<u>");
+            }
+            if style.strike {
+                output.push_str("<s>");
+            }
+            let tag = match style.script {
+                1 => Some("sup"),
+                -1 => Some("sub"),
+                _ => None,
+            };
+            if let Some(tag) = tag {
+                output.push_str(&format!("<{tag}>"));
+            }
+            output.push_str(&super::super::escape(text));
+            if let Some(tag) = tag {
+                output.push_str(&format!("</{tag}>"));
+            }
+            if style.strike {
+                output.push_str("</s>");
+            }
+            if underline {
+                output.push_str("</u>");
+            }
         }
-        if style.strike {
-            output.push_str("<s>");
-        }
-        let tag = match style.script {
-            1 => Some("sup"),
-            -1 => Some("sub"),
-            _ => None,
-        };
-        if let Some(tag) = tag {
-            output.push_str(&format!("<{tag}>"));
-        }
-        output.push_str(&super::super::escape(text));
-        if let Some(tag) = tag {
-            output.push_str(&format!("</{tag}>"));
-        }
-        if style.strike {
-            output.push_str("</s>");
-        }
-        if underline {
-            output.push_str("</u>");
-        }
-        if style.italic {
+        if italic {
             output.push('*');
         }
-        if style.bold {
+        if bold {
             output.push_str("**");
         }
-        if run.text.ends_with(char::is_whitespace) {
+        if non_empty[end - 1].text.ends_with(char::is_whitespace) {
             output.push(' ');
             if let Some((_, _, shown)) = &mut open {
                 shown.push(' ');
             }
         }
+        i = end;
     }
     if let Some(link) = open.take() {
         close(&mut output, link);
@@ -1705,7 +1863,13 @@ fn number_prefix(text: &str) -> Option<(&str, &str)> {
         .then(|| (&text[..digits + delimiter.len_utf8()], after.trim_start()))
 }
 
-fn flow(lines: &[Line], headings: &[f32], faces: &Faces, bullets: &Bullets) -> Option<String> {
+fn flow(
+    lines: &[Line],
+    headings: &[f32],
+    faces: &Faces,
+    bullets: &Bullets,
+    vocab: &Vocab,
+) -> Option<String> {
     // Blocks with whether each is a list item: consecutive items are one
     // tight list.
     let mut blocks: Vec<(String, bool)> = Vec::new();
@@ -1930,6 +2094,16 @@ fn flow(lines: &[Line], headings: &[f32], faces: &Faces, bullets: &Bullets) -> O
         }
         let level = if is_list { 0 } else { heading };
         let in_list = item.is_some();
+        let hyphen_wrap = previous.is_some_and(|prev| {
+            prev.items.last().is_some_and(|last| {
+                let mut rev = last.text.trim_end().chars().rev();
+                matches!(rev.next(), Some('-' | '\u{2010}'))
+                    && rev.next().is_some_and(char::is_alphabetic)
+            }) && line
+                .items
+                .first()
+                .is_some_and(|first| first.text.trim_start().starts_with(char::is_lowercase))
+        });
         let new_block = previous.is_some_and(|prev| {
             let gap = prev.y - line.y;
             let wrapped = cjk_wrap(prev, line, flow_right);
@@ -1941,6 +2115,7 @@ fn flow(lines: &[Line], headings: &[f32], faces: &Faces, bullets: &Bullets) -> O
                 || (level == 0
                     && !in_list
                     && !wrapped
+                    && !hyphen_wrap
                     && (line.items[0].x - prev.items[0].x).abs() > line.size * 2.5)
         });
         if new_block {
@@ -1967,7 +2142,11 @@ fn flow(lines: &[Line], headings: &[f32], faces: &Faces, bullets: &Bullets) -> O
                 None => format!("{indent}- "),
             });
         }
-        append_runs(&mut paragraph, current);
+        if paragraph.is_empty() {
+            append_runs(&mut paragraph, current);
+        } else {
+            append_wrapped_with_vocab(&mut paragraph, current, vocab, false);
+        }
         previous = Some(line);
         previous_index = index;
         previous_level = level;
@@ -1989,17 +2168,50 @@ fn flow(lines: &[Line], headings: &[f32], faces: &Faces, bullets: &Bullets) -> O
 }
 
 /// The cells of a line of text divided by `|`: two cells or more, none of
-/// them a bare symbol run, else `None`.
+/// them a bare symbol run, else `None`. Ignores `|` inside parentheses,
+/// brackets, braces or inline backtick spans (such as mathematical conditional
+/// probability `p(y | x)` or set comprehensions `{x | x > 0}`).
 fn pipe_cells(line: &Line) -> Option<Vec<String>> {
     let text = markdown(&runs(line));
     if !text.contains('|') {
         return None;
     }
-    let cells: Vec<String> = text.split('|').map(|cell| cell.trim().to_owned()).collect();
-    let cells = if cells.first().is_some_and(String::is_empty) {
-        cells[1..].to_vec()
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren: i32 = 0;
+    let mut bracket: i32 = 0;
+    let mut brace: i32 = 0;
+    let mut in_code = false;
+    let mut prev_backslash = false;
+    for (idx, ch) in text.char_indices() {
+        if prev_backslash {
+            prev_backslash = false;
+            continue;
+        }
+        match ch {
+            '\\' => prev_backslash = true,
+            '`' => in_code = !in_code,
+            '(' if !in_code => paren += 1,
+            ')' if !in_code => paren -= 1,
+            '[' if !in_code => bracket += 1,
+            ']' if !in_code => bracket -= 1,
+            '{' if !in_code => brace += 1,
+            '}' if !in_code => brace -= 1,
+            '|' if !in_code && paren == 0 && bracket == 0 && brace == 0 => {
+                parts.push(text[start..idx].trim().to_owned());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() || paren != 0 || bracket != 0 || brace != 0 || in_code {
+        return None;
+    }
+    parts.push(text[start..].trim().to_owned());
+    let cells = if parts.first().is_some_and(String::is_empty) {
+        parts[1..].to_vec()
     } else {
-        cells
+        parts
     };
     let cells = if cells.last().is_some_and(String::is_empty) {
         cells[..cells.len().saturating_sub(1)].to_vec()
@@ -2041,17 +2253,30 @@ struct Table {
     /// Whether that row is set apart as a header: bold throughout, above a
     /// row that is not.
     header_styled: bool,
+    /// Height of the table's top row, in points, so a previous page whose
+    /// bottom table could not fit this tall row still continues seamlessly.
+    first_row_height: f32,
 }
 
 impl Table {
     /// Whether this table, at the top of its page, continues `ending`: the
-    /// same column borders, and a first row that repeats the header there
-    /// or is no header of its own.
+    /// same column borders, a previous table low enough that this page's first
+    /// row could not have fit below it, and a first row that repeats the
+    /// header there or is no header of its own.
     fn continues(&self, ending: &Ending) -> bool {
-        let Ending::Ruled { xs, header } = ending else {
+        let Ending::Ruled {
+            xs,
+            header,
+            bottom,
+            frame_height,
+        } = ending
+        else {
             return false;
         };
-        xs.len() == self.xs.len()
+        let low_enough = *bottom <= frame_height * CONTINUED_BAND
+            || (*bottom - frame_height * 0.08 < self.first_row_height);
+        low_enough
+            && xs.len() == self.xs.len()
             && xs
                 .iter()
                 .zip(&self.xs)
@@ -2060,7 +2285,113 @@ impl Table {
     }
 }
 
-fn table(grid: &Grid, items: &mut Vec<TextItem>) -> Option<Table> {
+/// Infer column borders for a horizontal-ruled table band (`ys` given by
+/// matching horizontal rules, optional internal `verticals`) by projecting
+/// text items in each horizontal span between known vertical dividers onto
+/// the X axis and splitting on clean vertical whitespace gutters.
+fn resolve_horizontal_band(band: &HorizontalBand, items: &[TextItem]) -> Option<Grid> {
+    let rows = band.ys.len().checked_sub(1)?;
+    if rows < 2 {
+        return None;
+    }
+    let bottom = band.ys[0];
+    let top = band.ys[rows];
+    let mut inside = Vec::new();
+    let mut row_hits = HashSet::new();
+    let mut font_sizes = Vec::new();
+    for item in items {
+        let cx = item.x + item.width / 2.;
+        let cy = item.y + item.height / 2.;
+        if cx < band.left - 2. || cx > band.right + 2. || cy < bottom - 2. || cy > top + 2. {
+            // Outside text sharing Y and overlapping horizontally makes the band ambiguous.
+            if item.y >= bottom
+                && item.y <= top
+                && item.x < band.right
+                && item.x + item.width > band.left
+            {
+                return None;
+            }
+            continue;
+        }
+        let row = band.ys.windows(2).position(|w| cy >= w[0] && cy <= w[1])?;
+        if item.y < band.ys[row] - 2.0 || item.y + item.height > band.ys[row + 1] + 2.5 {
+            return None;
+        }
+        row_hits.insert(row);
+        font_sizes.push(item.font_size);
+        inside.push(item);
+    }
+    if inside.len() < 4 || row_hits.len() < 2 {
+        return None;
+    }
+    font_sizes.sort_by(f32::total_cmp);
+    let median_fs = font_sizes[font_sizes.len() / 2];
+    let min_gap = (median_fs * 0.45).clamp(2.5, 6.0);
+
+    let mut known = Vec::with_capacity(band.verticals.len() + 2);
+    known.push(band.left);
+    known.extend_from_slice(&band.verticals);
+    known.push(band.right);
+
+    let mut xs = vec![band.left];
+    for span in known.windows(2) {
+        let (lo, hi) = (span[0], span[1]);
+        let mut intervals: Vec<(f32, f32)> = inside
+            .iter()
+            .filter(|item| {
+                let cx = item.x + item.width / 2.;
+                cx >= lo && cx <= hi
+            })
+            .map(|item| {
+                // Trim trailing whitespace width estimate so a trailing space
+                // doesn't bridge a clean column gutter.
+                let trimmed = item.text.trim_end();
+                let ratio = if !item.text.is_empty() && trimmed.len() < item.text.len() {
+                    trimmed.chars().count() as f32 / item.text.chars().count().max(1) as f32
+                } else {
+                    1.0
+                };
+                let right = (item.x + item.width * ratio).min(hi);
+                (item.x.max(lo), right.max(item.x.max(lo)))
+            })
+            .collect();
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut clusters: Vec<(f32, f32, usize)> = Vec::new();
+        for (x0, x1) in intervals {
+            if let Some(last) = clusters.last_mut()
+                && x0 <= last.1 + min_gap
+            {
+                last.1 = last.1.max(x1);
+                last.2 += 1;
+            } else {
+                clusters.push((x0, x1, 1));
+            }
+        }
+        if clusters.len() >= 2 && clusters.iter().filter(|c| c.2 >= 2).count() >= 2 {
+            for pair in clusters.windows(2) {
+                xs.push((pair[0].1 + pair[1].0) / 2.0);
+            }
+        }
+        xs.push(hi);
+    }
+    if !(3..=33).contains(&xs.len())
+        || (xs.len() - 1) * rows > 4096
+        || xs.windows(2).any(|w| w[1] - w[0] < 4.0)
+    {
+        return None;
+    }
+    Some(Grid {
+        xs,
+        ys: band.ys.clone(),
+    })
+}
+
+fn table(
+    grid: &Grid,
+    items: &mut Vec<TextItem>,
+    vocab: &Vocab,
+    relaxed_overhang: bool,
+) -> Option<Table> {
     let rows = grid.ys.len() - 1;
     let columns = grid.xs.len() - 1;
     let left = grid.xs[0];
@@ -2068,10 +2399,21 @@ fn table(grid: &Grid, items: &mut Vec<TextItem>) -> Option<Table> {
     let bottom = grid.ys[0];
     let top = grid.ys[rows];
     let inside = |item: &TextItem| {
-        item.y >= bottom
-            && item.y + item.height <= top + 2.
-            && item.x >= left - 1.
-            && item.x + item.width <= right + 1.
+        let cx = item.x + item.width / 2.;
+        let cy = item.y + item.height / 2.;
+        if relaxed_overhang {
+            cy >= bottom - 1.5
+                && cy <= top + 2.
+                && item.x >= left - 2.
+                && cx >= left - 1.
+                && cx <= right + 1.
+                && item.x + item.width <= right + item.font_size * 1.1
+        } else {
+            item.y >= bottom
+                && item.y + item.height <= top + 2.
+                && item.x >= left - 1.
+                && item.x + item.width <= right + 1.
+        }
     };
     let mut cells: Vec<Vec<TextItem>> = (0..rows * columns).map(|_| Vec::new()).collect();
     let mut selected = Vec::new();
@@ -2083,11 +2425,19 @@ fn table(grid: &Grid, items: &mut Vec<TextItem>) -> Option<Table> {
         let y = item.y + item.height / 2.;
         let column = grid.xs.windows(2).position(|w| x >= w[0] && x <= w[1])?;
         let row = grid.ys.windows(2).position(|w| y >= w[0] && y <= w[1])?;
-        // A spanning run is evidence against a rectangular cell partition.
-        if item.x < grid.xs[column] - 1.
-            || item.x + item.width > grid.xs[column + 1] + 1.
-            || item.y < grid.ys[row] - 1.
-            || item.y + item.height > grid.ys[row + 1] + 2.
+        // A spanning run is evidence against a rectangular cell partition;
+        // horizontal-ruled tables allow slight cell right-edge overhang (e.g.
+        // Google Sheets/Excel trailing overflow) when it doesn't cross into
+        // the next column's content.
+        let right_tol = if relaxed_overhang {
+            (item.font_size * 1.1).max(2.0)
+        } else {
+            1.0
+        };
+        if item.x < grid.xs[column] - 1.5
+            || item.x + item.width > grid.xs[column + 1] + right_tol
+            || item.y < grid.ys[row] - 2.0
+            || item.y + item.height > grid.ys[row + 1] + 2.5
         {
             return None;
         }
@@ -2106,6 +2456,33 @@ fn table(grid: &Grid, items: &mut Vec<TextItem>) -> Option<Table> {
     {
         return None;
     }
+    if relaxed_overhang {
+        // Ensure no slightly-overhanging item actually overlaps text in the
+        // next column of the same row.
+        for row in 0..rows {
+            for col in 0..columns.saturating_sub(1) {
+                let left_max = cells[row * columns + col]
+                    .iter()
+                    .map(|i| {
+                        let trimmed = i.text.trim_end();
+                        let ratio = if !i.text.is_empty() && trimmed.len() < i.text.len() {
+                            trimmed.chars().count() as f32 / i.text.chars().count().max(1) as f32
+                        } else {
+                            1.0
+                        };
+                        i.x + i.width * ratio
+                    })
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let right_min = cells[row * columns + col + 1]
+                    .iter()
+                    .map(|i| i.x)
+                    .fold(f32::INFINITY, f32::min);
+                if left_max > right_min + 1.0 {
+                    return None;
+                }
+            }
+        }
+    }
     // Text straddling a border must not silently remain outside the table.
     if items
         .iter()
@@ -2122,7 +2499,7 @@ fn table(grid: &Grid, items: &mut Vec<TextItem>) -> Option<Table> {
         for column in 0..columns {
             let cell = lines(std::mem::take(&mut cells[row * columns + column]));
             let measure = grid.xs[column + 1] - grid.xs[column] - 2. * padding;
-            let (value, cell_bold) = ruled_cell(&cell, measure);
+            let (value, cell_bold) = ruled_cell(&cell, measure, vocab);
             bold &= cell_bold;
             values.push(value);
         }
@@ -2134,21 +2511,53 @@ fn table(grid: &Grid, items: &mut Vec<TextItem>) -> Option<Table> {
         .iter()
         .position(|(values, _)| values.iter().any(|v| !v.is_empty()))?;
     let rendered = &rendered[first..];
+    // For horizontal-ruled tables whose first row already carries paired
+    // label+value data (like survey response grids where every row has its
+    // own option labels and percentages), emit an empty header row so the
+    // first data row isn't falsely styled as column headers for the rest.
+    let headerless = relaxed_overhang
+        && !rendered[0].1
+        && rendered.len() >= 2
+        && rendered[0]
+            .0
+            .iter()
+            .filter(|v| v.contains("<br>") && v.chars().any(|c| c.is_ascii_digit()))
+            .count()
+            >= 2;
     let mut markdown = String::new();
-    for (index, (values, _)) in rendered.iter().enumerate() {
+    if headerless {
         markdown.push('|');
-        for value in values {
-            markdown.push_str(value);
-            markdown.push('|');
-        }
+        markdown.push_str(&"|".repeat(columns));
         markdown.push('\n');
-        if index == 0 {
+        markdown.push('|');
+        markdown.push_str(&"---|".repeat(columns));
+        markdown.push('\n');
+        for (values, _) in rendered {
             markdown.push('|');
-            markdown.push_str(&"---|".repeat(columns));
+            for value in values {
+                markdown.push_str(value);
+                markdown.push('|');
+            }
             markdown.push('\n');
         }
+    } else {
+        for (index, (values, _)) in rendered.iter().enumerate() {
+            markdown.push('|');
+            for value in values {
+                markdown.push_str(value);
+                markdown.push('|');
+            }
+            markdown.push('\n');
+            if index == 0 {
+                markdown.push('|');
+                markdown.push_str(&"---|".repeat(columns));
+                markdown.push('\n');
+            }
+        }
     }
-    let header_styled = rendered[0].1 && rendered.get(1).is_some_and(|(_, bold)| !bold);
+    let header_styled =
+        !headerless && rendered[0].1 && rendered.get(1).is_some_and(|(_, bold)| !bold);
+    let first_row_height = grid.ys[rows - first] - grid.ys[rows - first - 1];
     let mut index = 0;
     let selected = selected.into_iter().collect::<HashSet<_>>();
     items.retain(|_| {
@@ -2163,6 +2572,7 @@ fn table(grid: &Grid, items: &mut Vec<TextItem>) -> Option<Table> {
         xs: grid.xs.clone(),
         header: rendered[0].0.clone(),
         header_styled,
+        first_row_height,
     })
 }
 
@@ -2192,7 +2602,7 @@ fn cell_padding(xs: &[f32], cells: &[Vec<TextItem>]) -> f32 {
 /// A ruled cell's Markdown, and whether its text is bold throughout: lines
 /// the cell's width wrapped (see [`wraps_in_cell`]) rejoined as one, each
 /// other line break a `<br>`.
-fn ruled_cell(lines: &[Line], measure: f32) -> (String, bool) {
+fn ruled_cell(lines: &[Line], measure: f32, vocab: &Vocab) -> (String, bool) {
     let mut bold = true;
     let mut parts: Vec<Vec<Run>> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
@@ -2200,7 +2610,7 @@ fn ruled_cell(lines: &[Line], measure: f32) -> (String, bool) {
         bold &= line_runs.iter().all(|run| run.style.bold);
         match parts.last_mut() {
             Some(part) if wraps_in_cell(&lines[index - 1], line, measure) => {
-                append_wrapped(part, line_runs);
+                append_wrapped_with_vocab(part, line_runs, vocab, true);
             }
             _ => parts.push(line_runs),
         }
@@ -2253,30 +2663,100 @@ fn wraps_in_cell(above: &Line, below: &Line, measure: f32) -> bool {
     end - start.x + space + word_width > measure
 }
 
-/// Appends the runs of a line to the text of the line it wrapped from, as
-/// [`append_runs`] joins a paragraph's lines, but for a word or number range
-/// the wrap split after its hyphen (`long-` `term`, `extra-` `ordinary`,
-/// `10-` `12`), which joins without a space and keeps the hyphen (only the
-/// page's dictionary could tell a compound from a word broken to fit). A
-/// suspended hyphen before a lower-case word of three letters or fewer
-/// (`short-` `and long-term`) keeps the space.
+/// Short lowercase conjunctions/prepositions that follow a suspended hyphen
+/// (`short- and long-term`, `mid- to long-term`, `klein- und mittelgroßen`).
+fn is_suspended_conjunction(word: &str) -> bool {
+    matches!(
+        word,
+        "and" | "or" | "to" | "nor" | "und" | "oder" | "et" | "ou" | "y" | "o" | "e"
+    )
+}
+
+#[cfg(test)]
 fn append_wrapped(output: &mut Vec<Run>, source: Vec<Run>) {
-    let split = output.last().is_some_and(|last| {
-        let mut tail = last.text.chars().rev();
-        matches!(tail.next(), Some('-' | '\u{2010}'))
-            && tail.next().is_some_and(char::is_alphanumeric)
-    }) && source.first().is_some_and(|first| {
-        let word = first.text.split_whitespace().next().unwrap_or_default();
-        word.starts_with(char::is_alphanumeric)
-            && (word.chars().filter(|c| c.is_alphabetic()).count() > 3
-                || !word.starts_with(char::is_lowercase))
-    });
-    if !split {
+    append_wrapped_with_vocab(output, source, &Vocab::default(), true);
+}
+
+/// Appends the runs of a wrapped continuation line to `output`, using the
+/// document's vocabulary (`vocab`) to rejoin words broken across lines at a
+/// soft hyphen (`transla-` `tion` -> `translation`, `us-` `ing` -> `using`),
+/// joining attested or cell-wrapped compounds (`high-` `level` -> `high-level`,
+/// `extra-` `ordinary` -> `extra-ordinary`, `10-` `12` -> `10-12`) without a
+/// stray space, and keeping the space after suspended hyphens (`short- and`),
+/// spaced dashes (`Monday - Friday`), or unattested prose breaks when
+/// `join_unknown` is false.
+fn append_wrapped_with_vocab(
+    output: &mut Vec<Run>,
+    source: Vec<Run>,
+    vocab: &Vocab,
+    join_unknown: bool,
+) {
+    let (Some(last), Some(first)) = (output.last(), source.first()) else {
+        append_runs(output, source);
+        return;
+    };
+    let last_trimmed = last.text.trim_end();
+    let Some(hyphen) = last_trimmed
+        .chars()
+        .last()
+        .filter(|&c| matches!(c, '-' | '\u{2010}'))
+    else {
+        append_runs(output, source);
+        return;
+    };
+    let before_hyphen = &last_trimmed[..last_trimmed.len() - hyphen.len_utf8()];
+    let prefix: &str = before_hyphen
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("");
+    let next_trimmed = first.text.trim_start();
+    let suffix: &str = next_trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("");
+    if prefix.is_empty() || suffix.is_empty() || is_suspended_conjunction(suffix) {
         append_runs(output, source);
         return;
     }
-    // A line's runs carry the spaces between them (see [`runs`]).
-    for run in source {
+    let alpha_pair = prefix.chars().all(char::is_alphabetic)
+        && suffix.chars().all(char::is_alphabetic)
+        && prefix.chars().count() >= 2
+        && suffix.chars().count() >= 2
+        && prefix.chars().count() + suffix.chars().count() <= 40;
+    let prefix_lc = prefix.to_lowercase();
+    let suffix_lc = suffix.to_lowercase();
+    let joined = format!("{prefix_lc}{suffix_lc}");
+    let hyphened = format!("{prefix_lc}-{suffix_lc}");
+    let drop_hyphen = alpha_pair
+        && suffix.starts_with(char::is_lowercase)
+        && vocab.words.contains(&joined)
+        && !vocab.hyphenated.contains(&hyphened);
+    let keep_hyphen = !drop_hyphen
+        && (join_unknown
+            || !suffix.starts_with(char::is_lowercase)
+            || (alpha_pair
+                && (vocab.hyphenated.contains(&hyphened)
+                    || (suffix.chars().count() >= 4
+                        && vocab.words.contains(&prefix_lc)
+                        && vocab.words.contains(&suffix_lc)))));
+    if !drop_hyphen && !keep_hyphen {
+        append_runs(output, source);
+        return;
+    }
+    if let Some(last_mut) = output.last_mut() {
+        let trimmed_len = last_mut.text.trim_end().len();
+        last_mut.text.truncate(trimmed_len);
+        if drop_hyphen {
+            last_mut.text.pop();
+        }
+    }
+    for (idx, mut run) in source.into_iter().enumerate() {
+        if idx == 0 {
+            let trimmed = run.text.trim_start();
+            if trimmed.len() != run.text.len() {
+                run.text = trimmed.to_owned();
+            }
+        }
         match output.last_mut() {
             Some(last) if last.joins(run.style, run.link.as_ref()) => last.text.push_str(&run.text),
             _ => output.push(run),
@@ -2303,7 +2783,7 @@ fn segment(
     context: &Tables,
     continued: Option<&unruled::Shape>,
 ) -> Option<Segment> {
-    let mut found = unruled::find(lines, *context.pitch, headings, continued);
+    let mut found = unruled::find(lines, *context.pitch, headings, continued, context.vocab);
     if !found.is_empty() && (context.tagged)() {
         found.clear();
     }
@@ -2318,6 +2798,7 @@ fn segment(
                 headings,
                 faces,
                 bullets,
+                context.vocab,
             )?);
         }
         continues |= table.continued && blocks.is_empty();
@@ -2326,7 +2807,13 @@ fn segment(
         ending = Some((table.bottom, table.shape));
     }
     if start < lines.len() {
-        blocks.push(flow(&lines[start..], headings, faces, bullets)?);
+        blocks.push(flow(
+            &lines[start..],
+            headings,
+            faces,
+            bullets,
+            context.vocab,
+        )?);
         ending = None;
     }
     Some(Segment {
@@ -2345,11 +2832,13 @@ struct Rendered {
     ending: Option<(f32, Ending)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(
     mut items: Vec<TextItem>,
     faces: &Faces,
     frame: Frame,
     grids: Vec<Grid>,
+    bands: Vec<HorizontalBand>,
     marks: &[Mark],
     baseline: &str,
     context: &mut Tables,
@@ -2480,14 +2969,21 @@ fn render(
     }
     if !context.figures.is_empty() {
         items.extend(annotations);
-        return render_figures(items, faces, frame, grids, marks, context);
+        return render_figures(items, faces, frame, grids, bands, marks, context);
     }
     let bullets = Bullets::new(&items, marks);
     // After the bullets, which are read from text items only.
     links::apply(&mut items, &links);
     let mut tables = Vec::new();
     for grid in grids {
-        if let Some(table) = table(&grid, &mut items) {
+        if let Some(table) = table(&grid, &mut items, context.vocab, false) {
+            tables.push(table);
+        }
+    }
+    for band in bands {
+        if let Some(grid) = resolve_horizontal_band(&band, &items)
+            && let Some(table) = table(&grid, &mut items, context.vocab, true)
+        {
             tables.push(table);
         }
     }
@@ -2497,7 +2993,13 @@ fn render(
     }
     let all_lines = lines(items);
     let own_pitch = unruled::prose_pitch(&all_lines);
-    let parts = page_regions(&all_lines, &tables, own_pitch.or(*context.pitch), headings);
+    let parts = page_regions(
+        &all_lines,
+        &tables,
+        own_pitch.or(*context.pitch),
+        headings,
+        context.vocab,
+    );
     if parts.len() <= 1 {
         if let Some(own) = own_pitch {
             *context.pitch = Some(own);
@@ -2571,6 +3073,7 @@ fn render_figures(
     faces: &Faces,
     frame: Frame,
     mut grids: Vec<Grid>,
+    mut hbands: Vec<HorizontalBand>,
     marks: &[Mark],
     context: &mut Tables,
 ) -> Option<Rendered> {
@@ -2638,6 +3141,27 @@ fn render_figures(
             }
         }
         grids = remaining_grids;
+        let mut band_hbands = Vec::new();
+        let mut remaining_hbands = Vec::new();
+        for hband in hbands {
+            let low = *hband.ys.first()?;
+            let high = *hband.ys.last()?;
+            if low > top {
+                band_hbands.push(hband);
+            } else if high < bottom {
+                remaining_hbands.push(hband);
+            } else if figure.is_some_and(|f| {
+                low >= f.bounds.y0
+                    && high <= f.bounds.y1
+                    && hband.left >= f.bounds.x0
+                    && hband.right <= f.bounds.x1
+            }) {
+                // Chart rules are part of the figure, never a Markdown table.
+            } else {
+                return None;
+            }
+        }
+        hbands = remaining_hbands;
         if band.iter().any(|i| matches!(i.item_type, ItemType::Text)) {
             let baseline = band
                 .iter()
@@ -2653,13 +3177,15 @@ fn render_figures(
                 pitch: context.pitch,
                 tagged: context.tagged,
                 figures: &[],
+                vocab: context.vocab,
             };
-            let ruled = !band_grids.is_empty();
+            let ruled = !band_grids.is_empty() || !band_hbands.is_empty();
             match render(
                 band.clone(),
                 faces,
                 frame,
                 band_grids,
+                band_hbands,
                 marks,
                 &baseline,
                 &mut child,
@@ -2778,6 +3304,8 @@ fn body(
             Ending::Ruled {
                 xs: table.xs,
                 header: table.header,
+                bottom: table.bottom,
+                frame_height: 0.,
             },
         ));
     }
@@ -2871,6 +3399,7 @@ fn page_regions(
     tables: &[Table],
     pitch: Option<f32>,
     headings: &[f32],
+    vocab: &Vocab,
 ) -> Vec<Vec<usize>> {
     let mut elements: Vec<Element> = lines
         .iter()
@@ -2899,7 +3428,7 @@ fn page_regions(
     }
     // A borderless table keeps its columns together: its box is an obstacle
     // no gutter crosses. Looked for only on a page that divides.
-    let found = unruled::find(lines, pitch, headings, None);
+    let found = unruled::find(lines, pitch, headings, None, vocab);
     if found.is_empty() {
         return sorted(parts);
     }
@@ -3622,6 +4151,7 @@ mod tests {
                 1,
                 frame,
                 grids,
+                Vec::new(),
                 &marks,
                 &baseline.pages[0].markdown,
                 &|| false,
@@ -4195,17 +4725,19 @@ mod tests {
     }
 
     /// Detection context for a page without a previous table or tags.
-    fn untagged(pitch: &mut Option<f32>) -> Tables<'_> {
+    fn untagged<'a>(pitch: &'a mut Option<f32>, vocab: &'a Vocab) -> Tables<'a> {
         Tables {
             continued: None,
             pitch,
             tagged: &|| false,
             figures: &[],
+            vocab,
         }
     }
 
     #[test]
     fn malformed_geometry_and_disagreeing_text_decline_refinement() {
+        let vocab = Vocab::default();
         let bytes = pdf(
             vec![text(
                 "F1",
@@ -4234,9 +4766,10 @@ mod tests {
                 &Faces::default(),
                 frame,
                 vec![],
+                vec![],
                 &[],
                 "Different text from another decoder.",
-                &mut untagged(&mut None)
+                &mut untagged(&mut None, &vocab)
             )
             .is_none()
         );
@@ -4249,9 +4782,10 @@ mod tests {
                 &Faces::default(),
                 frame,
                 vec![],
+                vec![],
                 &[],
                 &hebrew_baseline,
-                &mut untagged(&mut None)
+                &mut untagged(&mut None, &vocab)
             )
             .is_none()
         );
@@ -4265,9 +4799,10 @@ mod tests {
                     &Faces::default(),
                     frame,
                     vec![],
+                    vec![],
                     &[],
                     &baseline,
-                    &mut untagged(&mut None)
+                    &mut untagged(&mut None, &vocab)
                 )
                 .is_none()
             );
@@ -4297,7 +4832,15 @@ mod tests {
         let baseline = pdf_inspector::extract_pages_markdown_mem(&bytes, None).unwrap();
         assert!(
             layout
-                .page(1, frame, grids, &[], &baseline.pages[0].markdown, &|| false)
+                .page(
+                    1,
+                    frame,
+                    grids,
+                    Vec::new(),
+                    &[],
+                    &baseline.pages[0].markdown,
+                    &|| false
+                )
                 .is_none()
         );
     }
@@ -4715,10 +5258,16 @@ mod tests {
             .filter(|i| matches!(i.item_type, ItemType::Text) && !i.text.trim().is_empty())
             .collect();
         let lines = lines(items);
-        unruled::find(&lines, unruled::prose_pitch(&lines), &[], None)
-            .into_iter()
-            .map(|table| table.markdown)
-            .collect()
+        unruled::find(
+            &lines,
+            unruled::prose_pitch(&lines),
+            &[],
+            None,
+            &Vocab::default(),
+        )
+        .into_iter()
+        .map(|table| table.markdown)
+        .collect()
     }
 
     #[test]
@@ -5437,5 +5986,100 @@ mod tests {
         let mut page = column(40, 730, 8, &LEFT);
         page.extend(text("F1", 9, 400, 704, "Figure 1: a lantern"));
         assert_eq!(layout_page(page), None);
+    }
+
+    #[test]
+    fn adjacent_italic_base_and_script_runs_share_one_emphasis_span() {
+        let italic = Style {
+            bold: false,
+            italic: true,
+            underline: false,
+            strike: false,
+            code: false,
+            script: 0,
+        };
+        let italic_sub = Style {
+            script: -1,
+            ..italic
+        };
+        let italic_sup = Style {
+            script: 1,
+            ..italic
+        };
+        let italic_ul = Style {
+            underline: true,
+            ..italic
+        };
+        let runs = vec![
+            Run {
+                text: "W".into(),
+                style: italic,
+                link: None,
+            },
+            Run {
+                text: "0".into(),
+                style: italic_sub,
+                link: None,
+            },
+        ];
+        assert_eq!(markdown(&runs), "*W<sub>0</sub>*");
+        let runs = vec![
+            Run {
+                text: "p".into(),
+                style: italic,
+                link: None,
+            },
+            Run {
+                text: "IO".into(),
+                style: italic_sup,
+                link: None,
+            },
+            Run {
+                text: "θ".into(),
+                style: italic_sub,
+                link: None,
+            },
+        ];
+        assert_eq!(markdown(&runs), "*p<sup>IO</sup><sub>θ</sub>*");
+        let runs = vec![
+            Run {
+                text: "e".into(),
+                style: italic_ul,
+                link: None,
+            },
+            Run {
+                text: "2".into(),
+                style: italic_sup,
+                link: None,
+            },
+        ];
+        assert_eq!(markdown(&runs), "*<u>e</u><sup>2</sup>*");
+    }
+
+    #[test]
+    fn document_wide_dehyphenation_rejoins_attested_inline_and_column_breaks_only() {
+        let p1 = "Neural translation models use pre-training extensively.\n\nWe eval- uate compro-\n\nmises and pre-\n\ntraining.";
+        let p2 = "Such compromises improve evaluate metrics. Keep conver- sion, short- and long-term, and com-\n\nuse untouched.";
+        let mut words = HashSet::new();
+        let mut hyphenated = HashSet::new();
+        super::super::collect_page_vocab(p1, &mut words, &mut hyphenated);
+        super::super::collect_page_vocab(p2, &mut words, &mut hyphenated);
+        let fixed1 = super::super::rejoin_hyphenated_paragraphs(
+            &super::super::dehyphenate_markdown(p1, &words, &hyphenated),
+            &words,
+            &hyphenated,
+        );
+        let fixed2 = super::super::rejoin_hyphenated_paragraphs(
+            &super::super::dehyphenate_markdown(p2, &words, &hyphenated),
+            &words,
+            &hyphenated,
+        );
+        assert_eq!(
+            fixed1,
+            "Neural translation models use pre-training extensively.\n\nWe evaluate compromises and pre-training."
+        );
+        assert!(fixed2.contains("conver- sion"), "{fixed2}");
+        assert!(fixed2.contains("short- and long-term"), "{fixed2}");
+        assert!(fixed2.contains("com-\n\nuse"), "{fixed2}");
     }
 }

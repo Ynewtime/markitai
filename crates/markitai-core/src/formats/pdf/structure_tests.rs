@@ -54,7 +54,14 @@ fn faces() -> Faces {
 
 /// The flow of `items` laid out in lines, with 18pt headings known.
 fn flowed(items: Vec<TextItem>) -> String {
-    flow(&lines(items), &[18.], &faces(), &Bullets(Vec::new())).unwrap()
+    flow(
+        &lines(items),
+        &[18.],
+        &faces(),
+        &Bullets(Vec::new()),
+        &Vocab::default(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -380,12 +387,14 @@ fn chart_pixels_replace_only_the_validated_band_and_preserve_repeated_prose() {
         clipped_text: Vec::new(),
     };
     let figures = [figure];
+    let vocab = Vocab::default();
     let mut pitch = None;
     let mut context = Tables {
         continued: None,
         pitch: &mut pitch,
         tagged: &|| false,
         figures: &figures,
+        vocab: &vocab,
     };
     let frame = Frame {
         x: 0.,
@@ -397,6 +406,7 @@ fn chart_pixels_replace_only_the_validated_band_and_preserve_repeated_prose() {
         items.clone(),
         &faces(),
         frame,
+        Vec::new(),
         Vec::new(),
         &[],
         &original,
@@ -424,6 +434,7 @@ fn chart_pixels_replace_only_the_validated_band_and_preserve_repeated_prose() {
             crossing,
             &faces(),
             frame,
+            Vec::new(),
             Vec::new(),
             &[],
             "Unrelated page",

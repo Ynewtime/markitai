@@ -7,7 +7,9 @@
 //! padding sets rows further apart. Only a table with that evidence is
 //! reconstructed; anything else stays with the caller's paragraph flow, which
 //! declines side-by-side text and leaves the page to the page reader.
-use super::{Line, Run, append_wrapped, heading_level, line_y, lines, markdown_cell, runs};
+use super::{
+    Line, Run, Vocab, append_wrapped_with_vocab, heading_level, line_y, lines, markdown_cell, runs,
+};
 use pdf_inspector::TextItem;
 use std::ops::Range;
 
@@ -97,11 +99,12 @@ pub(super) fn find(
     prose: Option<f32>,
     headings: &[f32],
     continued: Option<&Shape>,
+    vocab: &Vocab,
 ) -> Vec<Found> {
     let mut found = Vec::new();
     let mut floor = 0;
     if let Some(shape) = continued
-        && let Some(table) = continuation(lines, shape, headings)
+        && let Some(table) = continuation(lines, shape, headings, vocab)
     {
         floor = table.lines.end;
         found.push(table);
@@ -165,7 +168,7 @@ pub(super) fn find(
         while bottom < lines.len() && attached(&lines[bottom - 1], &lines[bottom]) {
             bottom += 1;
         }
-        if let Some(table) = build(lines, top..bottom, &columns, Pitch::Measure(prose)) {
+        if let Some(table) = build(lines, top..bottom, &columns, Pitch::Measure(prose), vocab) {
             floor = table.lines.end;
             found.push(table);
             // Seed rows already taken by this table start no other one.
@@ -423,7 +426,13 @@ fn measure(by_column: &[Vec<CellLine>], prose: Option<f32>) -> Option<f32> {
 }
 
 /// The table in `range`, if its rows and cells hold the evidence.
-fn build(lines: &[Line], range: Range<usize>, columns: &[f32], pitch: Pitch) -> Option<Found> {
+fn build(
+    lines: &[Line],
+    range: Range<usize>,
+    columns: &[f32],
+    pitch: Pitch,
+    vocab: &Vocab,
+) -> Option<Found> {
     let mut by_column: Vec<Vec<(usize, Vec<TextItem>)>> =
         (0..columns.len()).map(|_| Vec::new()).collect();
     for index in range {
@@ -561,7 +570,7 @@ fn build(lines: &[Line], range: Range<usize>, columns: &[f32], pitch: Pitch) -> 
         markdown.push('|');
         for cell in row {
             if let Some(cell) = cell {
-                markdown.push_str(&cell_markdown(cell));
+                markdown.push_str(&cell_markdown(cell, vocab));
             }
             markdown.push('|');
         }
@@ -586,7 +595,7 @@ fn build(lines: &[Line], range: Range<usize>, columns: &[f32], pitch: Pitch) -> 
 
 /// Rows at the top of a page that keep to the shape of the table ending the
 /// previous page, with no header of their own.
-fn continuation(lines: &[Line], shape: &Shape, headings: &[f32]) -> Option<Found> {
+fn continuation(lines: &[Line], shape: &Shape, headings: &[f32], vocab: &Vocab) -> Option<Found> {
     let mut end = 0;
     while end < lines.len()
         && heading_level(&lines[end], headings) == 0
@@ -598,16 +607,22 @@ fn continuation(lines: &[Line], shape: &Shape, headings: &[f32]) -> Option<Found
         end += 1;
     }
     // Its rows are not trimmed at the top: one of a single cell fails it.
-    build(lines, 0..end, &shape.columns, Pitch::Continue(shape.pitch))
+    build(
+        lines,
+        0..end,
+        &shape.columns,
+        Pitch::Continue(shape.pitch),
+        vocab,
+    )
 }
 
 /// A cell's text: its lines rejoined, as the column width wrapped them (see
-/// [`append_wrapped`]).
-fn cell_markdown(cell: Cell) -> String {
+/// [`append_wrapped_with_vocab`]).
+fn cell_markdown(cell: Cell, vocab: &Vocab) -> String {
     let items: Vec<TextItem> = cell.lines.into_iter().flat_map(|l| l.items).collect();
     let mut output: Vec<Run> = Vec::new();
     for line in lines(items) {
-        append_wrapped(&mut output, runs(&line));
+        append_wrapped_with_vocab(&mut output, runs(&line), vocab, true);
     }
     markdown_cell(&output)
 }

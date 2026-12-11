@@ -24,15 +24,24 @@ pub fn table_to_markdown(table: &Table) -> String {
         return String::new();
     }
 
-    let num_cols = cleaned_cells[0].len();
+    let num_cols = cleaned_cells
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0);
+    if num_cols == 0 {
+        return String::new();
+    }
     let mut output = String::new();
 
     // Compact format: no padding, minimal separators. Optimized for token
     // efficiency — AI agents are the primary consumer, not human eyes.
     for (row_idx, row) in cleaned_cells.iter().enumerate() {
         output.push('|');
-        for cell in row.iter() {
-            output.push_str(cell);
+        for col_idx in 0..num_cols {
+            if let Some(cell) = row.get(col_idx) {
+                push_escaped_cell(&mut output, cell);
+            }
             output.push('|');
         }
         output.push('\n');
@@ -57,6 +66,35 @@ pub fn table_to_markdown(table: &Table) -> String {
     }
 
     output
+}
+
+/// Write a Markdown table cell with unescaped `|` escaped as `\|` and raw
+/// newlines collapsed so every row keeps its exact column count.
+fn push_escaped_cell(output: &mut String, cell: &str) {
+    let mut prev_backslash = false;
+    for ch in cell.chars() {
+        match ch {
+            '|' if !prev_backslash => {
+                output.push_str("\\|");
+                prev_backslash = false;
+            }
+            '\r' => {
+                prev_backslash = false;
+            }
+            '\n' => {
+                output.push(' ');
+                prev_backslash = false;
+            }
+            '\\' => {
+                output.push('\\');
+                prev_backslash = !prev_backslash;
+            }
+            other => {
+                output.push(other);
+                prev_backslash = false;
+            }
+        }
+    }
 }
 
 /// True when a detected data table survives formatting cleanup with a header,
@@ -1075,5 +1113,24 @@ mod tests {
         assert!(is_page_number_cell("12<sup>a</sup>"));
         assert!(is_page_number_cell("xi<sup>1)</sup>"));
         assert!(is_page_number_cell("xi"));
+    }
+
+    #[test]
+    fn table_to_markdown_escapes_pipes_and_normalizes_columns() {
+        let table = Table::new(
+            vec![50.0, 200.0],
+            vec![500.0, 480.0],
+            vec![
+                vec!["Metric".into(), "Formula".into()],
+                vec!["Conditional".into(), "p(y | x) and |S| = b".into()],
+            ],
+            vec![],
+        );
+        let md = table_to_markdown(&table);
+        assert!(md.contains("|Conditional|p(y \\| x) and \\|S\\| = b|"), "{md}");
+        // Already-escaped pipes stay singly escaped.
+        let mut out = String::new();
+        push_escaped_cell(&mut out, "a \\| b | c");
+        assert_eq!(out, "a \\| b \\| c");
     }
 }

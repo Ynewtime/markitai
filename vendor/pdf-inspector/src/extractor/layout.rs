@@ -1205,17 +1205,25 @@ fn identify_spanning_lines(items: &[TextItem], columns: &[ColumnRegion]) -> Vec<
         // Check if any inter-item gap falls at a detected gutter boundary.
         // If so, this is items from different columns at the same Y, not a
         // true spanning line (like a title or section header).
+        // Scale the minimum gutter gap by font size so normal justified
+        // inter-word spacing in large headings (e.g. 6.5pt gaps in 12pt bold
+        // titles) is never mistaken for a column gutter.
         let has_gutter_gap = sorted_by_x.windows(2).any(|pair| {
-            let left_end = items[pair[0]].x + effective_width(&items[pair[0]]);
-            let right_start = items[pair[1]].x;
+            let left_item = &items[pair[0]];
+            let right_item = &items[pair[1]];
+            let left_end = left_item.x + effective_width(left_item);
+            let right_start = right_item.x;
             let gap = right_start - left_end;
-            if gap < 5.0 {
+            let font_size = left_item.font_size.max(right_item.font_size);
+            let min_gutter_gap = (font_size * 1.1).max(8.0);
+            if gap < min_gutter_gap {
                 return false;
             }
+            let local_tol = (font_size * 0.6).clamp(5.0, gutter_tol);
             // Check if any gutter falls within the gap interval (with tolerance)
             gutters
                 .iter()
-                .any(|&g| g > left_end - gutter_tol && g < right_start + gutter_tol)
+                .any(|&g| g > left_end - local_tol && g < right_start + local_tol)
         });
 
         if !has_gutter_gap {
@@ -4655,5 +4663,43 @@ mod tests {
         assert_eq!(sparse_columns(&items, 1).map(|c| c.len()), None);
         let lines: Vec<String> = group_into_lines(items).iter().map(|l| l.text()).collect();
         assert_eq!(lines[0], "Name Jane Doe");
+    }
+
+    #[test]
+    fn identify_spanning_lines_keeps_justified_heading_above_columns() {
+        let words = [
+            (85.0, 17.9, "S4:"),
+            (113.1, 40.3, "Survey"),
+            (160.0, 55.7, "responses"),
+            (222.2, 14.2, "on"),
+            (242.9, 15.1, "AI"),
+            (264.6, 52.3, "progress,"),
+            (324.0, 65.8, "intelligence"),
+            (396.3, 63.4, "explosions,"),
+            (466.7, 21.4, "and"),
+            (494.7, 15.1, "AI"),
+        ];
+        let items: Vec<TextItem> = words
+            .iter()
+            .map(|&(x, w, text)| {
+                let mut item = make_item(1, x, 746.9, text);
+                item.width = w;
+                item.font_size = 12.0;
+                item.height = 12.0;
+                item
+            })
+            .collect();
+        let columns = vec![
+            ColumnRegion { x_min: 115.0, x_max: 240.0 },
+            ColumnRegion { x_min: 247.0, x_max: 296.0 },
+            ColumnRegion { x_min: 302.0, x_max: 342.0 },
+            ColumnRegion { x_min: 345.0, x_max: 392.0 },
+            ColumnRegion { x_min: 395.0, x_max: 485.0 },
+        ];
+        let mask = identify_spanning_lines(&items, &columns);
+        assert!(
+            mask.iter().all(|&m| m),
+            "every word of the justified heading must be pre-masked as spanning: {mask:?}"
+        );
     }
 }

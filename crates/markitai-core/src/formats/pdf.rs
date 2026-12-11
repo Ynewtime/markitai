@@ -895,6 +895,7 @@ impl PdfPages {
             })
             .collect();
         continued::join_tables(&mut pages);
+        dehyphenate_pages(&mut pages);
         let mut sections = Vec::with_capacity(pages.len());
         let mut readable_pages = 0;
         let mut deferred = Vec::new();
@@ -1143,6 +1144,443 @@ impl PdfPages {
         }
         Ok(document)
     }
+}
+
+/// Document-wide vocabulary-backed dehyphenation across all extracted PDF
+/// pages: joins `<prefix>- <suffix>` line-wrap breaks that survived single-page
+/// extraction (including `pdf-inspector` fallback pages) when the full
+/// document's vocabulary attests either the unhyphenated word (`ab`) or the
+/// hyphenated compound (`a-b`). Code blocks, inline code, URLs, suspended
+/// hyphens (`short- and`), spaced dashes (`Monday - Friday`) and unattested
+/// breaks (`conver- sion`) are left untouched.
+fn dehyphenate_pages(pages: &mut [PdfPage]) {
+    if pages.is_empty() {
+        return;
+    }
+    let mut words = HashSet::<String>::new();
+    let mut hyphenated = HashSet::<String>::new();
+    for page in pages.iter() {
+        if page.markdown.trim().is_empty() {
+            continue;
+        }
+        collect_page_vocab(&page.markdown, &mut words, &mut hyphenated);
+    }
+    if words.is_empty() && hyphenated.is_empty() {
+        return;
+    }
+    for page in pages.iter_mut() {
+        let has_inline = page.markdown.contains("- ") || page.markdown.contains("\u{2010} ");
+        let has_para = page.markdown.contains("-\n\n") || page.markdown.contains("\u{2010}\n\n");
+        if has_inline {
+            page.markdown = dehyphenate_markdown(&page.markdown, &words, &hyphenated);
+        }
+        if has_para {
+            page.markdown = rejoin_hyphenated_paragraphs(&page.markdown, &words, &hyphenated);
+        }
+    }
+}
+
+/// Rejoin adjacent prose blocks within a page when block A ends with
+/// `<prefix>-` and block B starts with lowercase `<suffix>` (common across
+/// two-column breaks or hanging-indent wraps) AND the full document's
+/// vocabulary strictly attests either `<prefix><suffix>` or `<prefix>-<suffix>`.
+fn rejoin_hyphenated_paragraphs(
+    md: &str,
+    words: &HashSet<String>,
+    hyphenated: &HashSet<String>,
+) -> String {
+    let raw_blocks: Vec<&str> = md.split("\n\n").collect();
+    if raw_blocks.len() < 2 {
+        return md.to_owned();
+    }
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_fence_flags = Vec::with_capacity(raw_blocks.len());
+    for block in &raw_blocks {
+        let started_in_fence = fence.is_some();
+        for line in block.lines() {
+            if let Some((fch, flen)) = fence {
+                if let Some((ch, len)) = fence_delimiter(line)
+                    && ch == fch
+                    && len >= flen
+                    && line.trim().chars().all(|c| c == fch)
+                {
+                    fence = None;
+                }
+            } else if let Some(delim) = fence_delimiter(line) {
+                fence = Some(delim);
+            }
+        }
+        in_fence_flags.push(started_in_fence || fence.is_some());
+    }
+    let structural = |line: &str| {
+        let t = line.trim_start();
+        t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with('|')
+            || t.starts_with("<!--")
+            || t.starts_with("![")
+            || t.starts_with("```")
+            || t.starts_with("~~~")
+            || t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("> ")
+    };
+    let mut merged: Vec<String> = Vec::with_capacity(raw_blocks.len());
+    let mut merged_in_fence: Vec<bool> = Vec::with_capacity(raw_blocks.len());
+    for (idx, &block) in raw_blocks.iter().enumerate() {
+        let fenced = in_fence_flags[idx];
+        let joined = if !fenced
+            && let (Some(prev), Some(&prev_fenced)) = (merged.last_mut(), merged_in_fence.last())
+            && !prev_fenced
+        {
+            let prev_trimmed = prev.trim_end();
+            let next_trimmed = block.trim_start();
+            let prev_last_line = prev_trimmed.lines().last().unwrap_or("");
+            let next_first_line = next_trimmed.lines().next().unwrap_or("");
+            if !structural(prev_last_line)
+                && !structural(next_first_line)
+                && let Some(hyphen) = prev_trimmed
+                    .chars()
+                    .last()
+                    .filter(|&c| matches!(c, '-' | '\u{2010}'))
+            {
+                let before = &prev_trimmed[..prev_trimmed.len() - hyphen.len_utf8()];
+                let prefix: &str = before
+                    .rsplit(|c: char| !c.is_alphabetic())
+                    .next()
+                    .unwrap_or("");
+                let suffix: &str = next_trimmed
+                    .split(|c: char| !c.is_alphabetic())
+                    .next()
+                    .unwrap_or("");
+                let p_len = prefix.chars().count();
+                let s_len = suffix.chars().count();
+                if p_len >= 2
+                    && s_len >= 2
+                    && p_len + s_len <= 40
+                    && suffix.starts_with(char::is_lowercase)
+                {
+                    let prefix_lc = prefix.to_lowercase();
+                    let suffix_lc = suffix.to_lowercase();
+                    let suspended = matches!(
+                        suffix_lc.as_str(),
+                        "and"
+                            | "or"
+                            | "to"
+                            | "nor"
+                            | "und"
+                            | "oder"
+                            | "et"
+                            | "ou"
+                            | "y"
+                            | "o"
+                            | "e"
+                    );
+                    let joined_word = format!("{prefix_lc}{suffix_lc}");
+                    let compound = format!("{prefix_lc}-{suffix_lc}");
+                    if !suspended && words.contains(&joined_word) && !hyphenated.contains(&compound)
+                    {
+                        let keep_len = before.len();
+                        prev.truncate(keep_len);
+                        prev.push_str(next_trimmed);
+                        true
+                    } else if !suspended && hyphenated.contains(&compound) {
+                        let keep_len = prev_trimmed.len();
+                        prev.truncate(keep_len);
+                        prev.push_str(next_trimmed);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !joined {
+            merged.push(block.to_owned());
+            merged_in_fence.push(fenced);
+        }
+    }
+    merged.join("\n\n")
+}
+
+fn fence_delimiter(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    (count >= 3).then_some((ch, count))
+}
+
+fn collect_page_vocab(md: &str, words: &mut HashSet<String>, hyphenated: &mut HashSet<String>) {
+    let mut fence: Option<(char, usize)> = None;
+    for line in md.lines() {
+        if let Some((fch, flen)) = fence {
+            if let Some((ch, len)) = fence_delimiter(line)
+                && ch == fch
+                && len >= flen
+                && line.trim().chars().all(|c| c == fch)
+            {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(delim) = fence_delimiter(line) {
+            fence = Some(delim);
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        let mut in_code = false;
+        while i < chars.len() {
+            if chars[i] == '`' {
+                in_code = !in_code;
+                i += 1;
+                continue;
+            }
+            if in_code {
+                i += 1;
+                continue;
+            }
+            // Skip link/image destinations `](...)`.
+            if chars[i] == ']' && i + 1 < chars.len() && chars[i + 1] == '(' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < chars.len() && depth > 0 {
+                    match chars[i] {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if !chars[i].is_alphabetic() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < chars.len() && chars[i].is_alphabetic() {
+                i += 1;
+            }
+            // Skip bare URLs (`http://...`, `https://...`).
+            if i + 2 < chars.len() && chars[i] == ':' && chars[i + 1] == '/' && chars[i + 2] == '/'
+            {
+                while i < chars.len() && !chars[i].is_whitespace() {
+                    i += 1;
+                }
+                continue;
+            }
+            let first_len = i - start;
+            let broken_prefix =
+                i + 1 < chars.len() && matches!(chars[i], '-' | '\u{2010}') && chars[i + 1] == ' ';
+            // Don't treat the suffix of `<prefix>- <suffix>` as a standalone
+            // word so an unattested break never self-attests.
+            let broken_suffix = start >= 2
+                && chars[start - 1] == ' '
+                && matches!(chars[start - 2], '-' | '\u{2010}')
+                && start >= 3
+                && chars[start - 3].is_alphabetic();
+            if (3..=40).contains(&first_len) && !broken_prefix && !broken_suffix {
+                let word: String = chars[start..i]
+                    .iter()
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                words.insert(word);
+            }
+            if i + 1 < chars.len()
+                && matches!(chars[i], '-' | '\u{2010}')
+                && chars[i + 1].is_alphabetic()
+            {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_alphabetic() {
+                    j += 1;
+                }
+                let second_len = j - (i + 1);
+                if first_len >= 2 && second_len >= 2 && first_len + second_len <= 40 {
+                    let mut compound = String::with_capacity(first_len + second_len + 1);
+                    for c in &chars[start..i] {
+                        for lc in c.to_lowercase() {
+                            compound.push(lc);
+                        }
+                    }
+                    compound.push('-');
+                    for c in &chars[i + 1..j] {
+                        for lc in c.to_lowercase() {
+                            compound.push(lc);
+                        }
+                    }
+                    hyphenated.insert(compound);
+                }
+            }
+        }
+    }
+}
+
+fn dehyphenate_markdown(md: &str, words: &HashSet<String>, hyphenated: &HashSet<String>) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut fence: Option<(char, usize)> = None;
+    let mut first_line = true;
+    for line in md.split('\n') {
+        if !first_line {
+            out.push('\n');
+        }
+        first_line = false;
+        if let Some((fch, flen)) = fence {
+            out.push_str(line);
+            if let Some((ch, len)) = fence_delimiter(line)
+                && ch == fch
+                && len >= flen
+                && line.trim().chars().all(|c| c == fch)
+            {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(delim) = fence_delimiter(line) {
+            fence = Some(delim);
+            out.push_str(line);
+            continue;
+        }
+        if !line.contains("- ") && !line.contains("\u{2010} ") {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&dehyphenate_line(line, words, hyphenated));
+    }
+    out
+}
+
+fn dehyphenate_line(line: &str, words: &HashSet<String>, hyphenated: &HashSet<String>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut in_code = false;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            in_code = !in_code;
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if in_code {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        // Preserve Markdown link/image destinations verbatim.
+        if chars[i] == ']' && i + 1 < chars.len() && chars[i + 1] == '(' {
+            out.push(']');
+            out.push('(');
+            i += 2;
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                match chars[i] {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if !chars[i].is_alphabetic() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let p_start = i;
+        while i < chars.len() && chars[i].is_alphabetic() {
+            i += 1;
+        }
+        let p_end = i;
+        let p_len = p_end - p_start;
+        if p_len >= 2 && p_end < chars.len() && matches!(chars[p_end], '-' | '\u{2010}') {
+            let mut sp = p_end + 1;
+            while sp < chars.len() && chars[sp] == ' ' {
+                sp += 1;
+            }
+            if sp > p_end + 1 && sp < chars.len() && chars[sp].is_alphabetic() {
+                let s_start = sp;
+                let mut s_end = sp;
+                while s_end < chars.len() && chars[s_end].is_alphabetic() {
+                    s_end += 1;
+                }
+                let s_len = s_end - s_start;
+                if s_len >= 2 && p_len + s_len <= 40 {
+                    let prefix_lc: String = chars[p_start..p_end]
+                        .iter()
+                        .flat_map(|c| c.to_lowercase())
+                        .collect();
+                    let suffix_lc: String = chars[s_start..s_end]
+                        .iter()
+                        .flat_map(|c| c.to_lowercase())
+                        .collect();
+                    let suspended = matches!(
+                        suffix_lc.as_str(),
+                        "and"
+                            | "or"
+                            | "to"
+                            | "nor"
+                            | "und"
+                            | "oder"
+                            | "et"
+                            | "ou"
+                            | "y"
+                            | "o"
+                            | "e"
+                    );
+                    if !suspended {
+                        let joined = format!("{prefix_lc}{suffix_lc}");
+                        let compound = format!("{prefix_lc}-{suffix_lc}");
+                        let suffix_lower = chars[s_start].is_lowercase();
+                        if suffix_lower
+                            && words.contains(&joined)
+                            && !hyphenated.contains(&compound)
+                        {
+                            for &c in &chars[p_start..p_end] {
+                                out.push(c);
+                            }
+                            for &c in &chars[s_start..s_end] {
+                                out.push(c);
+                            }
+                            i = s_end;
+                            continue;
+                        }
+                        if hyphenated.contains(&compound)
+                            || !suffix_lower
+                            || (s_len >= 4
+                                && words.contains(&prefix_lc)
+                                && words.contains(&suffix_lc))
+                        {
+                            for &c in &chars[p_start..p_end] {
+                                out.push(c);
+                            }
+                            out.push(chars[p_end]);
+                            for &c in &chars[s_start..s_end] {
+                                out.push(c);
+                            }
+                            i = s_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        for &c in &chars[p_start..p_end] {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub(crate) fn screenshot_reference(page: usize, name: &str) -> String {
@@ -1713,7 +2151,7 @@ fn extract_pages_inner(
         id: ObjectId,
         inspection: PageInspection,
         content: Option<PageContent>,
-        shapes: Option<(geometry::Frame, Vec<geometry::Grid>, Vec<geometry::Mark>)>,
+        shapes: Option<geometry::PageGeometry>,
         charts: Vec<figures::Candidate>,
     }
     let inspect_one = |number: u32, id: ObjectId| {
@@ -1726,8 +2164,9 @@ fn extract_pages_inner(
             && let Some(content) = content.as_ref()
         {
             let resources = geometry::rule_resources(pdf, id);
-            let (grids, marks, charts) =
-                geometry::page_shapes_with_charts(&content.operations, frame, &resources);
+            let (mut grids, mut bands, marks, charts) =
+                geometry::page_shapes_and_bands(&content.operations, frame, &resources);
+            let mut chart_rects = charts.clone();
             if preserve_charts && !inspection.incomplete && inspection.visibility_unknown.is_empty()
             {
                 let mut combined: Vec<figures::Candidate> = charts
@@ -1742,6 +2181,7 @@ fn extract_pages_inner(
                             && form_fig.chart.y1 > existing.chart.y0
                     });
                     if !overlaps {
+                        chart_rects.push(form_fig.chart);
                         combined.push(figures::Candidate {
                             chart: form_fig.chart,
                             masked_images: form_fig.masked_images,
@@ -1751,7 +2191,13 @@ fn extract_pages_inner(
                 }
                 page_charts = combined;
             }
-            page_shapes = Some((frame, grids, marks));
+            if !inspection.incomplete && inspection.visibility_unknown.is_empty() {
+                let (form_grids, form_bands) =
+                    geometry::form_tables(pdf, id, &content.operations, frame, &chart_rects);
+                grids.extend(form_grids);
+                bands.extend(form_bands);
+            }
+            page_shapes = Some((frame, grids, bands, marks));
         }
         InspectedPage {
             number,
@@ -1827,7 +2273,7 @@ fn extract_pages_inner(
     let painted = |page: u32| {
         shapes
             .get(&page)
-            .map(|(frame, grids, marks)| reader_marks(*frame, grids, marks))
+            .map(|(frame, grids, _, marks)| reader_marks(*frame, grids, marks))
             .unwrap_or_default()
     };
     // A file the reader cannot load fails each reading with the load's error.
@@ -2109,7 +2555,7 @@ fn extract_pages_inner(
         };
         let mut continues_table = false;
         let mut covered_masked_images: HashSet<ObjectId> = HashSet::new();
-        if let Some((frame, grids, marks)) = page_geometry.remove(&number)
+        if let Some((frame, grids, bands, marks)) = page_geometry.remove(&number)
             && let Some(layout) = layout.as_mut()
         {
             let mut chart_assets = Vec::new();
@@ -2147,7 +2593,7 @@ fn extract_pages_inner(
                 }
             }
             if let Some((refined, continues)) =
-                layout.page(number, frame, grids, &marks, &page.markdown, &tagged)
+                layout.page(number, frame, grids, bands, &marks, &page.markdown, &tagged)
             {
                 page.markdown = refined;
                 continues_table = continues;

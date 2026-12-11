@@ -93,3 +93,25 @@ fn one_line_with_pipes_is_a_paragraph_of_its_own() {
     assert!(!markdown.contains("| ---"), "{markdown}");
     assert!(markdown.contains("Left | Right"), "{markdown}");
 }
+
+#[test]
+fn conditional_probability_bars_inside_parentheses_are_not_a_pipe_table() {
+    let lines = [
+        (
+            72,
+            770,
+            12,
+            "For simplicity, let us denote p(output | input) =",
+        ),
+        (
+            72,
+            754,
+            12,
+            "p(output | prompt(input)), formulated as y ~ p(y | x).",
+        ),
+    ];
+    let markdown = extract(&pdf(&lines)).unwrap().markdown;
+    assert!(!markdown.contains("| ---"), "{markdown}");
+    assert!(markdown.contains("p(output | input)"), "{markdown}");
+    assert!(markdown.contains("p(y | x)"), "{markdown}");
+}

@@ -1450,3 +1450,106 @@ fn side_by_side_form_charts_merge_into_one_horizontal_band() {
     assert!(!md.contains("Aggregate Forecast Curve"), "{md}");
     assert!(md.contains("Figure S1: Side by side comparison"), "{md}");
 }
+
+#[test]
+fn form_xobject_horizontal_ruled_survey_table_reconstructs_cleanly_under_heading() {
+    let mut pdf = lopdf::Document::with_version("1.7");
+    let tree = pdf.new_object_id();
+    let regular = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+    });
+    let bold = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold"
+    });
+    // Form XObject holding a survey table with 4 horizontal rules (3 rows)
+    // and 1 internal vertical divider between Question and 3 response columns.
+    let form_ops = [
+        "0 0 0 RG 1 w",
+        "10 10 m 400 10 l 10 70 m 400 70 l 10 130 m 400 130 l 10 190 m 400 190 l",
+        "160 10 m 160 190 l S",
+        "0 0 0 rg",
+        // Row 1 (y in 130..190)
+        "BT /F2 8 Tf 1 0 0 1 16 155 Tm (Long run impact on humanity) Tj ET",
+        "BT /F2 7 Tf 1 0 0 1 175 168 Tm (Positive) Tj ET",
+        "BT /F1 7 Tf 1 0 0 1 180 144 Tm (20%) Tj ET",
+        "BT /F2 7 Tf 1 0 0 1 255 168 Tm (Neutral) Tj ET",
+        "BT /F1 7 Tf 1 0 0 1 260 144 Tm (50%) Tj ET",
+        "BT /F2 7 Tf 1 0 0 1 335 168 Tm (Negative) Tj ET",
+        "BT /F1 7 Tf 1 0 0 1 340 144 Tm (30%) Tj ET",
+        // Row 2 (y in 70..130)
+        "BT /F2 8 Tf 1 0 0 1 16 95 Tm (Full automation timeline) Tj ET",
+        "BT /F2 7 Tf 1 0 0 1 175 108 Tm (10% chance) Tj ET",
+        "BT /F1 7 Tf 1 0 0 1 180 84 Tm (50 years) Tj ET",
+        "BT /F2 7 Tf 1 0 0 1 255 108 Tm (50% chance) Tj ET",
+        "BT /F1 7 Tf 1 0 0 1 260 84 Tm (100 years) Tj ET",
+        // Row 3 (y in 10..70)
+        "BT /F2 8 Tf 1 0 0 1 16 35 Tm (Priority of safety research) Tj ET",
+        "BT /F2 7 Tf 1 0 0 1 175 48 Tm (Less) Tj ET",
+        "BT /F1 7 Tf 1 0 0 1 180 24 Tm (10%) Tj ET",
+        "BT /F2 7 Tf 1 0 0 1 255 48 Tm (Same) Tj ET",
+        "BT /F1 7 Tf 1 0 0 1 260 24 Tm (40%) Tj ET",
+        "BT /F2 7 Tf 1 0 0 1 335 48 Tm (More) Tj ET",
+        "BT /F1 7 Tf 1 0 0 1 340 24 Tm (50%) Tj ET",
+    ]
+    .join("\n");
+    let form_id = pdf.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "FormType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 410.into(), 200.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => regular, "F2" => bold } }
+        },
+        form_ops.into_bytes(),
+    ));
+    let page_ops = [
+        "BT /F2 14 Tf 1 0 0 1 72 740 Tm (S4: Survey responses on AI progress and AI Safety) Tj ET",
+        "BT /F1 10 Tf 1 0 0 1 72 710 Tm (The table below summarizes median survey responses across respondents.) Tj ET",
+        "q 1 0 0 1 72 460 cm /Tbl Do Q",
+        "BT /F1 10 Tf 1 0 0 1 72 420 Tm (Table S4: Median survey responses.) Tj ET",
+    ]
+    .join("\n");
+    let contents = pdf.add_object(Stream::new(dictionary! {}, page_ops.into_bytes()));
+    let page = pdf.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => tree,
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => regular, "F2" => bold },
+            "XObject" => dictionary! { "Tbl" => form_id },
+        },
+        "Contents" => contents,
+    });
+    pdf.objects.insert(
+        tree,
+        dictionary! {
+            "Type" => "Pages",
+            "Count" => 1,
+            "Kids" => vec![page.into()],
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        }
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+
+    let md = extract(&bytes).unwrap().markdown;
+    assert!(
+        md.contains("# **S4: Survey responses on AI progress and AI Safety**")
+            || md.contains("S4: Survey responses on AI progress and AI Safety"),
+        "{md}"
+    );
+    assert!(md.contains("|---|---|---|---|"), "{md}");
+    assert!(
+        md.contains("|**Long run impact on humanity**|**Positive**<br>20%|**Neutral**<br>50%|**Negative**<br>30%|"),
+        "{md}"
+    );
+    assert!(
+        md.contains(
+            "|**Full automation timeline**|**10% chance**<br>50 years|**50% chance**<br>100 years||"
+        ),
+        "{md}"
+    );
+    assert!(md.contains("Table S4: Median survey responses."), "{md}");
+}

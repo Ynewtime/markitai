@@ -680,24 +680,53 @@ pub(super) struct Grid {
     pub ys: Vec<f32>,
 }
 
+/// A table whose rows are bounded by matching horizontal rules (`ys`,
+/// ascending) across `[left, right]`, with optional internal full-height
+/// vertical dividers (`verticals`, ascending inside `(left, right)`).
+#[derive(Debug)]
+pub(super) struct HorizontalBand {
+    pub left: f32,
+    pub right: f32,
+    pub ys: Vec<f32>,
+    pub verticals: Vec<f32>,
+}
+
+/// Geometry collected for one page: its visible frame, ruled table grids,
+/// horizontal-ruled table bands, and painted list marks.
+pub(super) type PageGeometry = (Frame, Vec<Grid>, Vec<HorizontalBand>, Vec<Mark>);
+
 #[cfg(test)]
 pub(super) fn grids(content: &Content, frame: Frame, resources: &RuleResources) -> Vec<Grid> {
     page_shapes(content, frame, resources).0
 }
 
+/// One bounded geometry walk supplies ruled grids, horizontal-ruled table
+/// bands, bullet marks and chart candidates.
+pub(super) fn page_shapes_and_bands(
+    content: &Content,
+    frame: Frame,
+    resources: &RuleResources,
+) -> (Vec<Grid>, Vec<HorizontalBand>, Vec<Mark>, Vec<Chart>) {
+    let Some((edges, marks, bars, traces, boxes)) = shapes(content, frame, resources) else {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    };
+    let edges = merge(edges);
+    let mut charts = charts::detect(&edges, &bars, frame);
+    charts::plots(&edges, &bars, &traces, &boxes, frame, &mut charts);
+    let grids = detect_grids(&edges);
+    let bands = detect_horizontal_bands(&edges, &grids, &charts);
+    (grids, bands, marks, charts)
+}
+
 /// One bounded geometry walk supplies tables, bullet marks and chart candidates.
+#[cfg(test)]
 pub(super) fn page_shapes_with_charts(
     content: &Content,
     frame: Frame,
     resources: &RuleResources,
 ) -> (Vec<Grid>, Vec<Mark>, Vec<Chart>) {
-    let Some((edges, marks, bars, traces, boxes)) = shapes(content, frame, resources) else {
-        return (Vec::new(), Vec::new(), Vec::new());
-    };
-    let edges = merge(edges);
-    let mut charts = charts::detect(&edges, &bars, frame);
-    charts::plots(&edges, &bars, &traces, &boxes, frame, &mut charts);
-    (detect_grids(&edges), marks, charts)
+    let (grids, _, marks, charts) = page_shapes_and_bands(content, frame, resources);
+    (grids, marks, charts)
 }
 
 #[cfg(test)]
@@ -1725,6 +1754,578 @@ fn detect_grids(edges: &[Edge]) -> Vec<Grid> {
         }
     }
     grids
+}
+
+/// Horizontal-ruled tables (such as booktabs or survey tables with 0, 1, or
+/// partial vertical dividers): at least 3 matching horizontal rules spanning
+/// the same `[left, right]` that do not overlap an existing full `Grid` or
+/// `Chart`.
+fn detect_horizontal_bands(
+    edges: &[Edge],
+    grids: &[Grid],
+    charts: &[Chart],
+) -> Vec<HorizontalBand> {
+    let mut groups: Vec<Vec<Edge>> = Vec::new();
+    for &e in edges
+        .iter()
+        .filter(|e| e.horizontal && e.end - e.start >= 40.0)
+    {
+        if let Some(group) = groups.iter_mut().find(|group| {
+            (group[0].start - e.start).abs() <= TOLERANCE
+                && (group[0].end - e.end).abs() <= TOLERANCE
+        }) {
+            group.push(e);
+        } else {
+            groups.push(vec![e]);
+        }
+        if groups.len() > 128 {
+            return Vec::new();
+        }
+    }
+    let mut bands = Vec::new();
+    for group in groups {
+        if group.len() < 3 {
+            continue;
+        }
+        let left = group.iter().map(|e| e.start).fold(f32::INFINITY, f32::min);
+        let right = group
+            .iter()
+            .map(|e| e.end)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut ys: Vec<f32> = group.iter().map(|e| e.position).collect();
+        ys.sort_by(f32::total_cmp);
+        ys.dedup_by(|a, b| (*a - *b).abs() <= TOLERANCE);
+        if !(3..=513).contains(&ys.len())
+            || ys.windows(2).any(|w| w[1] - w[0] < 4.0)
+            || (ys[ys.len() - 1] - ys[0]) / (ys.len() - 1) as f32 > 250.0
+        {
+            continue;
+        }
+        let bottom = ys[0];
+        let top = ys[ys.len() - 1];
+        let overlaps_grid = grids.iter().any(|g| {
+            left < g.xs[g.xs.len() - 1] - TOLERANCE
+                && right > g.xs[0] + TOLERANCE
+                && bottom < g.ys[g.ys.len() - 1] - TOLERANCE
+                && top > g.ys[0] + TOLERANCE
+        });
+        let overlaps_chart = charts.iter().any(|c| {
+            left < c.x1 - TOLERANCE
+                && right > c.x0 + TOLERANCE
+                && bottom < c.y1 - TOLERANCE
+                && top > c.y0 + TOLERANCE
+        });
+        if overlaps_grid || overlaps_chart {
+            continue;
+        }
+        let mut verticals: Vec<f32> = edges
+            .iter()
+            .filter(|e| {
+                !e.horizontal
+                    && e.position > left + TOLERANCE
+                    && e.position < right - TOLERANCE
+                    && e.start <= bottom + TOLERANCE
+                    && e.end >= top - TOLERANCE
+            })
+            .map(|e| e.position)
+            .collect();
+        verticals.sort_by(f32::total_cmp);
+        verticals.dedup_by(|a, b| (*a - *b).abs() <= TOLERANCE);
+        bands.push(HorizontalBand {
+            left,
+            right,
+            ys,
+            verticals,
+        });
+        if bands.len() > 32 {
+            return Vec::new();
+        }
+    }
+    bands
+}
+
+/// Detect ruled tables and horizontal-ruled table bands drawn inside non-chart
+/// Form XObjects on a page (for example LaTeX `\includegraphics{table.pdf}`
+/// exported from Google Sheets, Excel or Illustrator).
+pub(super) fn form_tables(
+    pdf: &lopdf::Document,
+    page_id: ObjectId,
+    content: &Content,
+    frame: Frame,
+    charts: &[Chart],
+) -> (Vec<Grid>, Vec<HorizontalBand>) {
+    if content.operations.len() > 200_000 {
+        return (Vec::new(), Vec::new());
+    }
+    let resources = collect_page_resources(pdf, page_id);
+    if resources.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    #[derive(Clone, Copy)]
+    struct Walk {
+        matrix: [f32; 6],
+        clip: [f32; 4],
+    }
+    let mut state = Walk {
+        matrix: [1., 0., 0., 1., -frame.x, -frame.y],
+        clip: [0., 0., frame.width, frame.height],
+    };
+    let mut stack = Vec::new();
+    let mut path_bounds: Option<[f32; 4]> = None;
+    let mut pending_clip = false;
+    let mut grids = Vec::new();
+    let mut bands = Vec::new();
+
+    let extend = |bounds: &mut Option<[f32; 4]>, p: [f32; 2]| {
+        *bounds = Some(match *bounds {
+            Some([x0, y0, x1, y1]) => [x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])],
+            None => [p[0], p[1], p[0], p[1]],
+        });
+    };
+
+    for op in &content.operations {
+        let numbers = || {
+            op.operands
+                .iter()
+                .map(Object::as_float)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+        };
+        match op.operator.as_str() {
+            "q" => {
+                if stack.len() >= 64 {
+                    break;
+                }
+                stack.push(state);
+            }
+            "Q" => {
+                let Some(saved) = stack.pop() else {
+                    break;
+                };
+                state = saved;
+            }
+            "cm" => {
+                if let Some(n) = numbers()
+                    && let [a, b, c, d, e, f] = n.as_slice()
+                {
+                    state.matrix = concat_matrix(state.matrix, [*a, *b, *c, *d, *e, *f]);
+                }
+            }
+            "m" | "l" => {
+                if let Some(n) = numbers()
+                    && let [x, y] = n.as_slice()
+                    && let Some(p) = transform_point(state.matrix, *x, *y)
+                {
+                    extend(&mut path_bounds, p);
+                }
+            }
+            "re" => {
+                if let Some(n) = numbers()
+                    && let [x, y, w, h] = n.as_slice()
+                {
+                    for (px, py) in [(*x, *y), (*x + *w, *y), (*x + *w, *y + *h), (*x, *y + *h)] {
+                        if let Some(p) = transform_point(state.matrix, px, py) {
+                            extend(&mut path_bounds, p);
+                        }
+                    }
+                }
+            }
+            "c" | "v" | "y" => {
+                if let Some(n) = numbers()
+                    && let [.., x, y] = n.as_slice()
+                    && let Some(p) = transform_point(state.matrix, *x, *y)
+                {
+                    extend(&mut path_bounds, p);
+                }
+            }
+            "W" | "W*" => {
+                pending_clip = true;
+            }
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
+                if pending_clip {
+                    if let Some(b) = path_bounds {
+                        state.clip = [
+                            state.clip[0].max(b[0]),
+                            state.clip[1].max(b[1]),
+                            state.clip[2].min(b[2]),
+                            state.clip[3].min(b[3]),
+                        ];
+                    }
+                    pending_clip = false;
+                }
+                path_bounds = None;
+            }
+            "Do" => {
+                if grids.len() + bands.len() >= 16 {
+                    break;
+                }
+                let Some(name) = op.operands.first().and_then(|v| v.as_name().ok()) else {
+                    continue;
+                };
+                let Some(obj) = super::named_resource(pdf, &resources, b"XObject", name) else {
+                    continue;
+                };
+                let Ok(id) = obj.as_reference() else {
+                    continue;
+                };
+                let Ok(stream) = pdf.get_object(id).and_then(Object::as_stream) else {
+                    continue;
+                };
+                if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
+                    continue;
+                }
+                let Some(bbox) = stream
+                    .dict
+                    .get(b"BBox")
+                    .ok()
+                    .and_then(|v| resolved(pdf, v))
+                    .and_then(rectangle)
+                else {
+                    continue;
+                };
+                let form_matrix = match stream
+                    .dict
+                    .get(b"Matrix")
+                    .ok()
+                    .and_then(|v| resolved(pdf, v))
+                {
+                    Some(obj) => {
+                        let Some(m) = matrix_array(obj) else {
+                            continue;
+                        };
+                        concat_matrix(state.matrix, m)
+                    }
+                    None => state.matrix,
+                };
+                let corners = [
+                    transform_point(form_matrix, bbox[0], bbox[1]),
+                    transform_point(form_matrix, bbox[2], bbox[1]),
+                    transform_point(form_matrix, bbox[2], bbox[3]),
+                    transform_point(form_matrix, bbox[0], bbox[3]),
+                ];
+                let (Some(c0), Some(c1), Some(c2), Some(c3)) =
+                    (corners[0], corners[1], corners[2], corners[3])
+                else {
+                    continue;
+                };
+                let x0 = c0[0]
+                    .min(c1[0])
+                    .min(c2[0])
+                    .min(c3[0])
+                    .max(state.clip[0])
+                    .max(0.);
+                let y0 = c0[1]
+                    .min(c1[1])
+                    .min(c2[1])
+                    .min(c3[1])
+                    .max(state.clip[1])
+                    .max(0.);
+                let x1 = c0[0]
+                    .max(c1[0])
+                    .max(c2[0])
+                    .max(c3[0])
+                    .min(state.clip[2])
+                    .min(frame.width);
+                let y1 = c0[1]
+                    .max(c1[1])
+                    .max(c2[1])
+                    .max(c3[1])
+                    .min(state.clip[3])
+                    .min(frame.height);
+                if x1 - x0 < 40. || y1 - y0 < 20. {
+                    continue;
+                }
+                if charts.iter().any(|c| {
+                    x0 < c.x1 - TOLERANCE
+                        && x1 > c.x0 + TOLERANCE
+                        && y0 < c.y1 - TOLERANCE
+                        && y1 > c.y0 + TOLERANCE
+                }) {
+                    continue;
+                }
+                let Some(raw_edges) =
+                    form_rule_edges(pdf, stream, &resources, form_matrix, [x0, y0, x1, y1])
+                else {
+                    continue;
+                };
+                let merged = merge(raw_edges);
+                let form_grids = detect_grids(&merged);
+                let form_bands = detect_horizontal_bands(&merged, &form_grids, charts);
+                grids.extend(form_grids);
+                bands.extend(form_bands);
+            }
+            _ => {}
+        }
+    }
+    (grids, bands)
+}
+
+/// Extract axis-aligned non-white stroked/thin-filled rule edges from a Form
+/// XObject, transformed directly into page `Frame` coordinates. Returns `None`
+/// if the Form draws curves or slanted lines (indicating a vector diagram/chart
+/// rather than a table).
+fn form_rule_edges(
+    pdf: &lopdf::Document,
+    stream: &lopdf::Stream,
+    parent_resources: &[&lopdf::Dictionary],
+    form_matrix: [f32; 6],
+    form_clip: [f32; 4],
+) -> Option<Vec<Edge>> {
+    let bytes = super::decoded(stream).ok()?;
+    let form_content = Content::decode(&bytes).ok()?;
+    if form_content.operations.len() > 200_000 {
+        return None;
+    }
+    let form_resources = form_local_resources(pdf, stream, parent_resources)?;
+    #[derive(Clone, Copy)]
+    struct RuleState {
+        matrix: [f32; 6],
+        clip: [f32; 4],
+        white_fill: bool,
+        white_stroke: bool,
+        fill_space: super::sanitize::ColorSpace,
+        stroke_space: super::sanitize::ColorSpace,
+    }
+    let mut state = RuleState {
+        matrix: form_matrix,
+        clip: form_clip,
+        white_fill: false,
+        white_stroke: false,
+        fill_space: super::sanitize::ColorSpace::Gray,
+        stroke_space: super::sanitize::ColorSpace::Gray,
+    };
+    let mut stack = Vec::new();
+    let mut segments: Vec<([f32; 2], [f32; 2])> = Vec::new();
+    let mut path_bounds: Option<[f32; 4]> = None;
+    let mut current: Option<[f32; 2]> = None;
+    let mut start: Option<[f32; 2]> = None;
+    let mut pending_clip = false;
+    let mut subpaths = 0usize;
+    let mut rectangular = false;
+    let mut output = Vec::new();
+
+    let extend = |bounds: &mut Option<[f32; 4]>, p: [f32; 2]| {
+        *bounds = Some(match *bounds {
+            Some([x0, y0, x1, y1]) => [x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])],
+            None => [p[0], p[1], p[0], p[1]],
+        });
+    };
+    let clip_edge = |e: Edge, clip: [f32; 4]| -> Option<Edge> {
+        if e.horizontal {
+            if e.position < clip[1] - TOLERANCE || e.position > clip[3] + TOLERANCE {
+                return None;
+            }
+            let s = e.start.max(clip[0]);
+            let t = e.end.min(clip[2]);
+            (t - s > 3.0).then_some(Edge {
+                horizontal: true,
+                position: e.position,
+                start: s,
+                end: t,
+            })
+        } else {
+            if e.position < clip[0] - TOLERANCE || e.position > clip[2] + TOLERANCE {
+                return None;
+            }
+            let s = e.start.max(clip[1]);
+            let t = e.end.min(clip[3]);
+            (t - s > 3.0).then_some(Edge {
+                horizontal: false,
+                position: e.position,
+                start: s,
+                end: t,
+            })
+        }
+    };
+
+    for op in &form_content.operations {
+        let numbers = || {
+            op.operands
+                .iter()
+                .map(Object::as_float)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+        };
+        match op.operator.as_str() {
+            "q" => {
+                if stack.len() >= 64 {
+                    return None;
+                }
+                stack.push(state);
+            }
+            "Q" => {
+                state = stack.pop()?;
+            }
+            "cm" => {
+                let n = numbers()?;
+                let [a, b, c, d, e, f] = n.as_slice() else {
+                    return None;
+                };
+                state.matrix = concat_matrix(state.matrix, [*a, *b, *c, *d, *e, *f]);
+            }
+            "g" | "rg" | "k" => {
+                let space = match op.operator.as_str() {
+                    "g" => super::sanitize::ColorSpace::Gray,
+                    "rg" => super::sanitize::ColorSpace::Rgb,
+                    _ => super::sanitize::ColorSpace::Cmyk,
+                };
+                state.fill_space = space;
+                state.white_fill = space.white(&op.operands);
+            }
+            "G" | "RG" | "K" => {
+                let space = match op.operator.as_str() {
+                    "G" => super::sanitize::ColorSpace::Gray,
+                    "RG" => super::sanitize::ColorSpace::Rgb,
+                    _ => super::sanitize::ColorSpace::Cmyk,
+                };
+                state.stroke_space = space;
+                state.white_stroke = space.white(&op.operands);
+            }
+            "cs" | "CS" => {
+                let space = op
+                    .operands
+                    .last()
+                    .and_then(|v| v.as_name().ok())
+                    .map(|name| super::sanitize::ColorSpace::named(pdf, &form_resources, name))
+                    .unwrap_or(super::sanitize::ColorSpace::Unknown);
+                if op.operator == "cs" {
+                    state.fill_space = space;
+                    state.white_fill = false;
+                } else {
+                    state.stroke_space = space;
+                    state.white_stroke = false;
+                }
+            }
+            "sc" | "scn" => state.white_fill = state.fill_space.white(&op.operands),
+            "SC" | "SCN" => state.white_stroke = state.stroke_space.white(&op.operands),
+            "m" | "l" => {
+                let n = numbers()?;
+                let [x, y] = n.as_slice() else {
+                    return None;
+                };
+                let p = transform_point(state.matrix, *x, *y)?;
+                if op.operator == "m" {
+                    subpaths += 1;
+                    start = Some(p);
+                } else if let Some(prev) = current {
+                    if (prev[0] - p[0]).abs() > 0.3 && (prev[1] - p[1]).abs() > 0.3 {
+                        return None;
+                    }
+                    segments.push((prev, p));
+                }
+                current = Some(p);
+                extend(&mut path_bounds, p);
+                rectangular = false;
+            }
+            "re" => {
+                let n = numbers()?;
+                let [x, y, w, h] = n.as_slice() else {
+                    return None;
+                };
+                let p = [
+                    transform_point(state.matrix, *x, *y)?,
+                    transform_point(state.matrix, x + w, *y)?,
+                    transform_point(state.matrix, x + w, y + h)?,
+                    transform_point(state.matrix, *x, y + h)?,
+                ];
+                subpaths += 1;
+                rectangular = segments.is_empty();
+                for i in 0..4 {
+                    segments.push((p[i], p[(i + 1) % 4]));
+                    extend(&mut path_bounds, p[i]);
+                }
+                current = Some(p[0]);
+                start = current;
+            }
+            "h" => {
+                if let (Some(a), Some(b)) = (current, start) {
+                    if (a[0] - b[0]).abs() > 0.3 && (a[1] - b[1]).abs() > 0.3 {
+                        return None;
+                    }
+                    segments.push((a, b));
+                    current = Some(b);
+                }
+            }
+            "c" | "v" | "y" => return None,
+            "W" | "W*" => pending_clip = true,
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
+                if pending_clip {
+                    if let Some(b) = path_bounds {
+                        state.clip = [
+                            state.clip[0].max(b[0]),
+                            state.clip[1].max(b[1]),
+                            state.clip[2].min(b[2]),
+                            state.clip[3].min(b[3]),
+                        ];
+                    }
+                    pending_clip = false;
+                }
+                if matches!(op.operator.as_str(), "s" | "b" | "b*")
+                    && let (Some(a), Some(b)) = (current, start)
+                {
+                    segments.push((a, b));
+                }
+                let strokes = matches!(op.operator.as_str(), "S" | "s" | "B" | "B*" | "b" | "b*");
+                let fills = matches!(
+                    op.operator.as_str(),
+                    "f" | "F" | "f*" | "B" | "B*" | "b" | "b*"
+                );
+                if strokes && !state.white_stroke {
+                    for &(a, b) in &segments {
+                        if let Some(e) = edge(a, b).and_then(|e| clip_edge(e, state.clip)) {
+                            output.push(e);
+                        }
+                    }
+                }
+                if fills
+                    && !state.white_fill
+                    && subpaths == 1
+                    && (rectangular || segments.len() == 4)
+                    && let Some([x0, y0, x1, y1]) = path_bounds
+                {
+                    let (w, h) = (x1 - x0, y1 - y0);
+                    if h <= 3.0 && w > 3.0 {
+                        if let Some(e) = clip_edge(
+                            Edge {
+                                horizontal: true,
+                                position: (y0 + y1) / 2.0,
+                                start: x0,
+                                end: x1,
+                            },
+                            state.clip,
+                        ) {
+                            output.push(e);
+                        }
+                    } else if w <= 3.0
+                        && h > 3.0
+                        && let Some(e) = clip_edge(
+                            Edge {
+                                horizontal: false,
+                                position: (x0 + x1) / 2.0,
+                                start: y0,
+                                end: y1,
+                            },
+                            state.clip,
+                        )
+                    {
+                        output.push(e);
+                    }
+                }
+                segments.clear();
+                path_bounds = None;
+                current = None;
+                start = None;
+                subpaths = 0;
+                rectangular = false;
+            }
+            "Do" | "sh" | "BI" => return None,
+            _ => {}
+        }
+        if segments.len() > MAX_EDGES || output.len() > MAX_EDGES {
+            return None;
+        }
+    }
+    (!output.is_empty()).then_some(output)
 }
 
 #[cfg(test)]
