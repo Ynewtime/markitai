@@ -20,7 +20,7 @@ on:
     # Branches alone: a pushed tag skips path filters and would run this on every release.
     branches: ['**']
     paths:
-      - 'desktop/web/**'
+      - 'desktop/native/**'
       - 'desktop/icon.png'
       # The workbench the app shows, which its e2e round drives.
       - 'crates/markitai-cli/src/server/web/dist/**'
@@ -69,7 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each is a mygo platform with "-" for "/", as desktop_web_build.py names its build folder.
+        # Each is a platform with "-" for "/", as desktop_web_build.py names its build folder.
         platform: ${{ fromJSON(inputs.platforms || '["darwin-arm64", "linux-amd64", "windows-amd64"]') }}
     runs-on: >-
       ${{ fromJSON('{"darwin-arm64": "macos-15", "linux-amd64": "ubuntu-24.04", "windows-amd64": "windows-2025"}')[matrix.platform] }}
@@ -89,10 +89,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
-        with:
-          go-version: '1.27.3'
-          cache-dependency-path: desktop/web/go.sum
+      - name: Install WiX Toolset v5
+        if: matrix.platform == 'windows-amd64'
+        shell: powershell
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          $wix = Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe'
+          & $wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+          Join-Path $env:USERPROFILE '.dotnet\tools' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Version, and the key of the archive's sources
         id: cli
         run: |
@@ -158,10 +162,10 @@ jobs:
         if: ${{ !cancelled() && steps.app.outcome == 'success' && matrix.platform == 'darwin-arm64' }}
         run: |
           mkdir -p .local/desktop-web-install
-          built=(dist/markitai-cli-v*.tar.gz "desktop/web/build/$BUILD/Markitai.app/Contents/MacOS/Markitai"
-                 "desktop/web/build/$BUILD/Markitai.app/Contents/Resources/bin/markitai" desktop/web/build/"$BUILD"/markitai-*.dmg)
+          built=(dist/markitai-cli-v*.tar.gz "desktop/native/build/$BUILD/Markitai.app/Contents/MacOS/Markitai"
+                 "desktop/native/build/$BUILD/Markitai.app/Contents/Resources/bin/markitai" desktop/native/build/"$BUILD"/markitai-*.dmg)
           # The e2e build, where this run made one.
-          e2e="desktop/web/build/e2e/$BUILD/Markitai.app/Contents/MacOS/Markitai"
+          e2e="desktop/native/build/e2e/$BUILD/Markitai.app/Contents/MacOS/Markitai"
           if [ -f "$e2e" ]; then built+=("$e2e"); fi
           sha256sum "${built[@]}" | tee .local/desktop-web-install/sha256.txt
           git rev-parse HEAD | tee .local/desktop-web-install/commit.txt
@@ -170,11 +174,11 @@ jobs:
         if: ${{ !cancelled() && steps.app.outcome == 'success' && matrix.platform == 'linux-amd64' }}
         run: |
           mkdir -p .local/desktop-web-install
-          out=desktop/web/build/$BUILD
+          out=desktop/native/build/$BUILD
           built=(dist/markitai-cli-v*.tar.gz "$out"/markitai-desktop "$out"/bin/markitai "$out"/markitai_*.deb
                  "$out"/markitai-*-linux-amd64.tar.gz "$out"/install.sh "$out"/PKGBUILD)
           # The e2e build, where this run made one.
-          e2e=desktop/web/build/e2e/$BUILD/markitai-desktop
+          e2e=desktop/native/build/e2e/$BUILD/markitai-desktop
           if [ -f "$e2e" ]; then built+=("$e2e"); fi
           sha256sum "${built[@]}" | tee .local/desktop-web-install/sha256.txt
           git rev-parse HEAD | tee .local/desktop-web-install/commit.txt
@@ -183,10 +187,10 @@ jobs:
         if: ${{ !cancelled() && steps.e2e.outcome != 'failure' && steps.app.outcome == 'success' && matrix.platform == 'windows-amd64' }}
         run: |
           mkdir -p .local/desktop-web-install
-          built=(dist/markitai-cli-v*.zip "desktop/web/build/windows-amd64/Markitai.exe" desktop/web/build/windows-amd64/bin/markitai.exe
-                 desktop/web/build/windows-amd64/markitai-setup-*.exe)
+          built=(dist/markitai-cli-v*.zip "desktop/native/build/windows-amd64/Markitai.exe" desktop/native/build/windows-amd64/bin/markitai.exe
+                 desktop/native/build/windows-amd64/markitai-*.msi)
           # The e2e build, where this run made one.
-          e2e="desktop/web/build/e2e/windows-amd64/Markitai.exe"
+          e2e="desktop/native/build/e2e/windows-amd64/Markitai.exe"
           if [ -f "$e2e" ]; then built+=("$e2e"); fi
           sha256sum "${built[@]}" | tee .local/desktop-web-install/sha256.txt
           git rev-parse HEAD | tee .local/desktop-web-install/commit.txt
@@ -201,7 +205,7 @@ jobs:
       - name: Install the app, run it and remove it (macOS)
         if: ${{ !cancelled() && steps.app.outcome == 'success' && matrix.platform == 'darwin-arm64' }}
         timeout-minutes: 10
-        run: python scripts/desktop_web_install.py run --package desktop/web/build/"$BUILD"/markitai-*.dmg --evidence .local/desktop-web-install
+        run: python scripts/desktop_web_install.py run --package desktop/native/build/"$BUILD"/markitai-*.dmg --evidence .local/desktop-web-install
       # The Debian package, installed by apt-get with what it depends on alone, and then the archive,
       # installed by install.sh for a HOME of the check's own: each app runs on Xvfb's display, where
       # its window is found and closed. The package brings the libraries the archive's app needs too.
@@ -211,7 +215,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb
-          out=desktop/web/build/$BUILD
+          out=desktop/native/build/$BUILD
           status=0
           xvfb-run -a -s '-screen 0 1920x1080x24' python scripts/desktop_web_install.py run \
             --package "$out"/markitai_*.deb --evidence .local/desktop-web-install/deb || status=1
@@ -260,13 +264,14 @@ jobs:
           Log ("firewall: " + ((Get-NetFirewallProfile | ForEach-Object { "$($_.Name)=$($_.Enabled)/notify=$($_.NotifyOnListen)" }) -join ' '))
           $since = Get-Date
 
-          $setup = Get-Item desktop\web\build\windows-amd64\markitai-setup-*.exe
-          $installer = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
-          Check ($installer.ExitCode -eq 0) "the installer exits 0 ($($installer.ExitCode))"
+          $msi = Get-Item desktop\native\build\windows-amd64\markitai-*.msi
+          $msiInstallLog = Join-Path $out 'msi-install.log'
+          $installer = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiInstallLog`"") -Wait -PassThru
+          Check ($installer.ExitCode -eq 0) "the MSI installer exits 0 ($($installer.ExitCode))"
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\Markitai'
           $exe = Join-Path $dir 'Markitai.exe'
           $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Markitai.lnk'
-          Check ((Test-Path $exe) -and (Test-Path "$dir\bin\markitai.exe") -and (Test-Path "$dir\licenses") -and (Test-Path "$dir\Uninstall.exe")) "the app is installed in $dir"
+          Check ((Test-Path $exe) -and (Test-Path "$dir\bin\markitai.exe") -and (Test-Path "$dir\licenses") -and (-not (Test-Path "$dir\Uninstall.exe"))) "the app is installed in $dir without Uninstall.exe"
           Check (Test-Path $shortcut) 'a Start menu shortcut'
           Log ("installed: " + ((Get-ChildItem $dir | ForEach-Object Name) -join ', '))
 
@@ -328,7 +333,9 @@ jobs:
           Check ($listens.Count -gt 0) 'the listens are audited'
           Check (@($listens | Where-Object { $_.Address -notin '127.0.0.1', '::1' }).Count -eq 0) 'the app and its server listen on loopback alone, so the firewall never asks'
 
-          Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S' -Wait
+          $msiUninstallLog = Join-Path $out 'msi-uninstall.log'
+          $uninstaller = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiUninstallLog`"") -Wait -PassThru
+          Check ($uninstaller.ExitCode -eq 0) "msiexec /x exits 0 ($($uninstaller.ExitCode))"
           for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
           Check (-not (Test-Path $dir)) 'the uninstaller removes the app'
           Check (-not (Test-Path $shortcut)) 'and its Start menu shortcut'
@@ -347,7 +354,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7
-      # The disk image on macOS; the installer on Windows; on Linux the Debian package, the archive
+      # The disk image on macOS; the MSI installer on Windows; on Linux the Debian package, the archive
       # with install.sh, and the PKGBUILD with the icons it packages beside that archive.
       - name: Keep the package
         if: always()
@@ -355,12 +362,12 @@ jobs:
         with:
           name: markitai-desktop-${{ matrix.platform }}
           path: |
-            desktop/web/build/${{ matrix.platform }}/markitai-*.dmg
-            desktop/web/build/${{ matrix.platform }}/markitai-setup-*.exe
-            desktop/web/build/${{ matrix.platform }}/markitai_*.deb
-            desktop/web/build/${{ matrix.platform }}/markitai-*-linux-*.tar.gz
-            desktop/web/build/${{ matrix.platform }}/install.sh
-            desktop/web/build/${{ matrix.platform }}/PKGBUILD
-            desktop/web/build/${{ matrix.platform }}/markitai-*x*.png
+            desktop/native/build/${{ matrix.platform }}/markitai-*.dmg
+            desktop/native/build/${{ matrix.platform }}/markitai-*.msi
+            desktop/native/build/${{ matrix.platform }}/markitai_*.deb
+            desktop/native/build/${{ matrix.platform }}/markitai-*-linux-*.tar.gz
+            desktop/native/build/${{ matrix.platform }}/install.sh
+            desktop/native/build/${{ matrix.platform }}/PKGBUILD
+            desktop/native/build/${{ matrix.platform }}/markitai-*x*.png
           if-no-files-found: warn
           retention-days: 14

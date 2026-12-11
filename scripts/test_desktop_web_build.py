@@ -1,4 +1,4 @@
-"""desktop_web_build.py with synthetic archives, Go modules and mygo builds; no Go, mygo or network."""
+"""desktop_web_build.py with synthetic archives and mocked native builds; no compilers, WiX or network."""
 from pathlib import Path
 from unittest import mock
 import contextlib
@@ -8,20 +8,24 @@ import io
 import json
 import lzma
 import os
+import plistlib
 import re
 import shutil
 import stat
+import struct
 import tarfile
 import tempfile
 import types
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 import bounded_run
 import desktop_web_build
-from desktop_web_build import (APP_DIR, DEB_DESCRIPTION, ENTRY_KEYS, PLATFORMS, SHIPPED, STAMP, archive_key,
-                               archive_source, build, check_artifacts, e2e_project, layout, mygo_build_command,
-                               read_ar, sources_key, stage)
+from desktop_web_build import (APP_CONFIG, APP_DIR, DEB_DESCRIPTION, ENTRY_KEYS, PLATFORMS, SHIPPED, STAMP,
+                               archive_key, archive_source, build, check_artifacts, layout, read_ar,
+                               sources_key, stage)
 from release_build import TARGETS, archive_name
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,32 +60,23 @@ def zip_archive(path):
 
 
 class Checkout:
-    """A synthetic repository root: Cargo.toml, desktop/web/mygo.json, a Go root and one module."""
+    """A synthetic repository root: Cargo.toml and desktop/native/app.json."""
 
     def __init__(self, directory, cargo=VERSION, app=VERSION):
         self.root = Path(directory) / "repo"
         (self.root / APP_DIR).mkdir(parents=True)
         (self.root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{cargo}"\nlicense = "MIT"\n',
                                               encoding="utf-8")
-        mygo = json.loads((ROOT / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
-        mygo["version"] = app
-        (self.root / APP_DIR / "mygo.json").write_text(json.dumps(mygo, indent=2) + "\n", encoding="utf-8")
-        self.goroot = Path(directory) / "goroot"
-        self.goroot.mkdir()
-        (self.goroot / "LICENSE").write_bytes(b"Go BSD")
-        (self.goroot / "PATENTS").write_bytes(b"Go patents")
-        module = Path(directory) / "mod/mygo@v0.7.4"
-        module.mkdir(parents=True)
-        (module / "LICENSE").write_bytes(b"mygo MIT")
-        (module / "go.mod").write_bytes(b"module github.com/egoist/mygo\n")
-        self.modules = [("github.com/egoist/mygo", "v0.7.4", str(module))]
+        (self.root / "LICENSE").write_text("MIT License\n\nCopyright (c) 2026 Ynewtime\n", encoding="utf-8")
+        cfg = json.loads((ROOT / APP_DIR / APP_CONFIG).read_text(encoding="utf-8"))
+        cfg["version"] = app
+        (self.root / APP_DIR / APP_CONFIG).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         self.archives = Path(directory) / "archives"
         self.archives.mkdir()
 
-    def stage(self, archive, sums=None, modules=None, host_system="none/none"):
+    def stage(self, archive, sums=None, host_system="none/none"):
         with contextlib.redirect_stdout(io.StringIO()):
-            return stage(archive, sums, root=self.root, modules=self.modules if modules is None else modules,
-                         goroot=self.goroot, host_system=host_system)
+            return stage(archive, sums, root=self.root, host_system=host_system)
 
     @property
     def resources(self):
@@ -100,7 +95,7 @@ class StageTests(unittest.TestCase):
         return tar_archive(self.repo.archives / archive_name(version, target))
 
     def test_stage_places_the_program_and_every_licence(self):
-        # macOS uses the native C/ObjC shell (no Go runtime or licenses/go/).
+        # All three platforms use the native C11/ObjC shell (no Go runtime or licenses/go/).
         stamp = self.repo.stage(self.archive())
         program = self.repo.resources / "darwin-arm64/bin/markitai"
         if os.name != "nt":  # Windows files have no executable bit
@@ -117,7 +112,6 @@ class StageTests(unittest.TestCase):
         ])
         self.assertEqual((stamp["version"], stamp["platform"]), (VERSION, "darwin/arm64"))
 
-        # Linux also uses the native C11 dlopen shell (no Go runtime or licenses/go/).
         linux_stamp = self.repo.stage(self.archive(target="x86_64-unknown-linux-gnu"))
         linux_files = sorted(path.relative_to(self.repo.resources).as_posix()
                              for path in self.repo.resources.rglob("*") if path.is_file())
@@ -131,22 +125,15 @@ class StageTests(unittest.TestCase):
         ])
         self.assertEqual((linux_stamp["version"], linux_stamp["platform"]), (VERSION, "linux/amd64"))
 
-        # Windows still ships the Go/mygo wrapper and carries licenses/go/.
         win_stamp = self.repo.stage(zip_archive(self.repo.archives / archive_name(VERSION, "x86_64-pc-windows-msvc")))
         win_files = sorted(path.relative_to(self.repo.resources).as_posix()
                            for path in self.repo.resources.rglob("*") if path.is_file())
         self.assertEqual(win_files, [
             ".stage.json",
-            "licenses/go/README.md",
-            "licenses/go/github.com/egoist/mygo/LICENSE",
-            "licenses/go/go/LICENSE",
-            "licenses/go/go/PATENTS",
             "licenses/markitai/LICENSE",
             "licenses/markitai/NOTICE",
             "windows-amd64/bin/markitai.exe",
         ])
-        readme = (self.repo.resources / "licenses/go/README.md").read_text(encoding="utf-8")
-        self.assertIn("github.com/egoist/mygo v0.7.4", readme)
         self.assertEqual((win_stamp["version"], win_stamp["platform"]), (VERSION, "windows/amd64"))
 
     def test_restage_starts_from_nothing(self):
@@ -180,9 +167,9 @@ class StageTests(unittest.TestCase):
             self.repo.stage(renamed)
         self.assertFalse(self.repo.resources.exists())
 
-    def test_mygo_json_must_name_the_workspace_version(self):
+    def test_app_json_must_name_the_workspace_version(self):
         repo = Checkout(self.directory / "drift", cargo=VERSION, app="9.8.6")
-        with self.assertRaisesRegex(SystemExit, "desktop/web/mygo.json says 9.8.6, Cargo.toml 9.8.7"):
+        with self.assertRaisesRegex(SystemExit, "desktop/native/app.json says 9.8.6, Cargo.toml 9.8.7"):
             repo.stage(tar_archive(repo.archives / archive_name(VERSION, TARGET)))
 
     def test_a_program_that_names_another_version_is_refused_where_it_runs(self):
@@ -194,24 +181,12 @@ class StageTests(unittest.TestCase):
                 self.repo.stage(archive, host_system=host)
         self.repo.stage(archive)
 
-    def test_a_module_without_a_licence_fails(self):
-        bare = self.directory / "mod/bare@v1.0.0"
-        bare.mkdir(parents=True)
-        (bare / "README.md").write_bytes(b"no licence")
-        with self.assertRaisesRegex(SystemExit, "example.com/bare v1.0.0: no licence file"):
-            self.repo.stage(zip_archive(self.repo.archives / archive_name(VERSION, "x86_64-pc-windows-msvc")),
-                            modules=[*self.repo.modules, ("example.com/bare", "v1.0.0", str(bare))])
-
-    def test_a_module_without_a_directory_fails(self):
-        with self.assertRaisesRegex(SystemExit, "example.com/vendored v1.0.0: go list gave no module directory"):
-            self.repo.stage(zip_archive(self.repo.archives / archive_name(VERSION, "x86_64-pc-windows-msvc")),
-                            modules=[*self.repo.modules, ("example.com/vendored", "v1.0.0", "")])
-
     def test_a_failed_stage_keeps_the_resources_staged_before(self):
         before = self.repo.stage(self.archive())
+        sums = self.directory / "BADSUMS"
+        sums.write_text(f"{'0' * 64}  {archive_name(VERSION, 'x86_64-pc-windows-msvc')}\n", encoding="utf-8")
         with self.assertRaises(SystemExit):
-            self.repo.stage(zip_archive(self.repo.archives / archive_name(VERSION, "x86_64-pc-windows-msvc")),
-                            modules=[*self.repo.modules, ("example.com/vendored", "v1.0.0", "")])
+            self.repo.stage(zip_archive(self.repo.archives / archive_name(VERSION, "x86_64-pc-windows-msvc")), sums)
         self.assertEqual(json.loads((self.repo.resources / ".stage.json").read_text()), before)
         self.assertTrue((self.repo.resources / "darwin-arm64/bin/markitai").is_file())
 
@@ -224,7 +199,8 @@ class ArchiveKeyTests(unittest.TestCase):
               "scripts/release_build.py", "scripts/release_container.sh", "tests/support/bounded_read.rs",
               "vendor/lopdf/src/lib.rs"]
     OUTSIDE = [".github/workflows/release.yml", "AGENTS.md", "CHANGELOG.md", "Cargo.lock.orig",
-               "bindings/python/pyproject.toml", "desktop/icon.png", "desktop/web/main.go", "docs/ci.md",
+               "bindings/python/pyproject.toml", "desktop/icon.png", "desktop/native/app.json",
+               "desktop/native/core/mw_lifecycle.c", "docs/ci.md",
                "docs/desktop-web.md", "docs/development.md", "docs/schema.md", "scripts/desktop_web_build.py",
                "scripts/desktop_web_install.py", "scripts/install/setup.sh", "scripts/test_release_build.py",
                "website/package.json"]
@@ -282,6 +258,7 @@ class ArchiveKeyTests(unittest.TestCase):
         self.assertIn("sources=$(python scripts/desktop_web_build.py archive-key)\n", workflow)
         self.assertIn('echo "key=desktop-web-cli-$TARGET-$RUSTUP_TOOLCHAIN-$sources" >> "$GITHUB_OUTPUT"', workflow)
         self.assertNotIn("ls-tree", workflow)
+        self.assertNotIn("setup-go", workflow)
         self.assertRegex(archive_key(), "^[0-9a-f]{16}$")
 
 
@@ -295,26 +272,26 @@ class RegistryTests(unittest.TestCase):
             self.assertTrue(target.startswith({"arm64": "aarch64-", "amd64": "x86_64-"}[goarch]))
 
     def test_no_artifact_takes_the_cli_archive_prefix(self):
-        check_artifacts(["Markitai.app", "markitai-2.3.2-arm64.dmg", "SHA256SUMS"])
+        check_artifacts(["Markitai.app", "markitai-2.3.2-arm64.dmg", "markitai-2.3.2-amd64.msi", "SHA256SUMS"])
         with self.assertRaisesRegex(SystemExit, "markitai-cli-v2.3.2-arm64.dmg"):
             check_artifacts(["Markitai.app", "markitai-cli-v2.3.2-arm64.dmg"])
 
-    def test_the_disk_image_is_named_by_the_slug(self):
-        mygo = json.loads((ROOT / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
-        self.assertEqual((mygo["name"], mygo["slug"], mygo["identifier"], mygo["linux"]["command"]),
+    def test_app_json_metadata(self):
+        cfg = json.loads((ROOT / APP_DIR / APP_CONFIG).read_text(encoding="utf-8"))
+        self.assertEqual((cfg["name"], cfg["slug"], cfg["identifier"], cfg["linux"]["command"]),
                          ("Markitai", "markitai", "dev.markitai.app", "markitai-desktop"))
-        self.assertFalse(mygo["slug"].startswith(desktop_web_build.CLI_ASSET_PREFIX))
+        self.assertFalse(cfg["slug"].startswith(desktop_web_build.CLI_ASSET_PREFIX))
 
     def test_macos_native_plist_and_clang_command(self):
-        mygo = json.loads((ROOT / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
-        prod = desktop_web_build.macos_info_plist(mygo, "9.8.7", e2e=False)
+        cfg = json.loads((ROOT / APP_DIR / APP_CONFIG).read_text(encoding="utf-8"))
+        prod = desktop_web_build.macos_info_plist(cfg, "9.8.7", e2e=False)
         self.assertEqual(prod["CFBundleIdentifier"], "dev.markitai.app")
         self.assertEqual(prod["CFBundleName"], "Markitai")
         self.assertEqual(prod["CFBundleDisplayName"], "Markitai")
         self.assertEqual(prod["CFBundleExecutable"], "Markitai")
         self.assertEqual(prod["CFBundleShortVersionString"], "9.8.7")
         self.assertEqual(prod["CFBundleLocalizations"], ["en", "zh-Hans", "ja"])
-        e2e = desktop_web_build.macos_info_plist(mygo, "9.8.7", e2e=True)
+        e2e = desktop_web_build.macos_info_plist(cfg, "9.8.7", e2e=True)
         self.assertEqual(e2e["CFBundleIdentifier"], "dev.markitai.app.e2e")
         rel_cmd = desktop_web_build.macos_clang_command(ROOT, "darwin/arm64", Path("out"), e2e=False)
         self.assertIn("-flto", rel_cmd)
@@ -336,15 +313,55 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn("-flto", e2e_cmd)
         self.assertTrue(any(p.endswith("mw_linux_e2e.c") for p in e2e_cmd))
 
-    def test_repack_ulmo_dmg_coalesces_adjacent_chunks_losslessly(self):
-        import plistlib
-        import struct
-        import zlib
+    def test_windows_native_cl_command_and_resources(self):
+        rel_cmd = desktop_web_build.windows_cl_command(ROOT, Path("out.exe"), Path("obj"), Path("app.res"), e2e=False)
+        self.assertEqual(rel_cmd[0], "cl")
+        self.assertIn("/std:c11", rel_cmd)
+        self.assertIn("/W4", rel_cmd)
+        self.assertIn("/WX", rel_cmd)
+        self.assertIn("/GL", rel_cmd)
+        self.assertIn("/LTCG", rel_cmd)
+        self.assertIn("app.res", rel_cmd)
+        self.assertNotIn("/DMARKITAI_E2E=1", rel_cmd)
+        self.assertFalse(any(p.endswith("mw_windows_e2e.c") for p in rel_cmd))
 
+        e2e_cmd = desktop_web_build.windows_cl_command(ROOT, Path("out.exe"), Path("obj"), Path("app.res"), e2e=True)
+        self.assertIn("/DMARKITAI_E2E=1", e2e_cmd)
+        self.assertNotIn("/LTCG", e2e_cmd)
+        self.assertTrue(any(p.endswith("mw_windows_e2e.c") for p in e2e_cmd))
+
+        self.assertEqual(desktop_web_build.msi_version("2.4.1"), "2.4.1")
+        self.assertEqual(desktop_web_build.msi_version("2.4.1-rc.1"), "2.4.1")
+        with self.assertRaises(SystemExit):
+            desktop_web_build.msi_version("256.0.0")
+
+        frames = desktop_web_build.make_ico_frames(ROOT / "desktop/icon.png")
+        self.assertEqual([sz for sz, _ in frames], [16, 32, 48, 256])
+        ico = desktop_web_build.build_ico_bytes(frames)
+        self.assertEqual(struct.unpack("<HHH", ico[:6]), (0, 1, 4))
+        res = desktop_web_build.build_windows_app_res("2.4.1", frames)
+        self.assertTrue(res.startswith(b"\x00\x00\x00\x00\x20\x00\x00\x00"))
+        self.assertIn(b"PerMonitorV2", res)
+        self.assertIn("Markitai.exe".encode("utf-16-le"), res)
+
+        rtf = desktop_web_build.license_to_rtf("MIT {License}\nLine 2\\end\n")
+        self.assertTrue(rtf.startswith("{\\rtf1\\ansi"))
+        self.assertIn("\\{License\\}\\par", rtf)
+        self.assertIn("Line 2\\\\end\\par", rtf)
+
+    def test_wix_xml_sources_are_well_formed(self):
+        wix_dir = ROOT / APP_DIR / "windows" / "wix"
+        self.assertTrue((wix_dir / "Markitai.wxs").is_file())
+        for culture, _lcid in desktop_web_build.WIX_CULTURES:
+            self.assertTrue((wix_dir / f"{culture}.wxl").is_file())
+        for xml_path in sorted(wix_dir.glob("*.wx[sl]")):
+            if not xml_path.name.startswith("."):
+                ET.parse(xml_path)
+
+    def test_repack_ulmo_dmg_coalesces_adjacent_chunks_losslessly(self):
         block = bytes((i * 131 + (i >> 5)) & 0xFF for i in range(64 * 1024))
         p1, p2, p3 = block, block, block[::-1]
         c1, c2, c3 = (lzma.compress(p, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE, preset=6) for p in (p1, p2, p3))
-        # Non-zero blkx DataOffset (as `hdiutil convert` may write) + 3 adjacent ULMO chunks + terminator.
         base_off = 16
         data_fork = b"\x00" * base_off + c1 + c2 + c3
         header = bytearray(200)
@@ -367,7 +384,6 @@ class RegistryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             src, dst = Path(work) / "in.dmg", Path(work) / "out.dmg"
             src.write_bytes(data_fork + xml + bytes(koly))
-            # max_sectors = 256 (128 KiB): merges p1+p2 into 1 chunk, keeps p3 separate.
             self.assertTrue(desktop_web_build.repack_ulmo_dmg(src, dst, max_sectors=256))
             out = dst.read_bytes()
             out_koly = out[-512:]
@@ -377,7 +393,7 @@ class RegistryTests(unittest.TestCase):
             out_blkx = plistlib.loads(out[x_off:x_off + x_len])["resource-fork"]["blkx"][0]["Data"]
             self.assertEqual(struct.unpack(">Q", out_blkx[24:32])[0], 0)
             out_count = struct.unpack(">I", out_blkx[200:204])[0]
-            self.assertEqual(out_count, 3)  # 2 ULMO chunks + terminator
+            self.assertEqual(out_count, 3)
             rebuilt = b""
             for i in range(out_count - 1):
                 kind, _, _, _, co, cl = struct.unpack(">IIQQQQ", out_blkx[204 + i * 40:204 + (i + 1) * 40])
@@ -385,7 +401,6 @@ class RegistryTests(unittest.TestCase):
                 rebuilt += lzma.decompress(out[co:co + cl])
             self.assertEqual(rebuilt, p1 + p2 + p3)
             self.assertLess(len(out), src.stat().st_size)
-            # Unknown non-empty chunk type must be rejected rather than silently dropped.
             bad_chunks = [(0x80000009, 0, 0, 1, 0, 16), (0xFFFFFFFF, 0, 1, 0, 0, 0)]
             bad_blkx = (bytes(header) + struct.pack(">I", len(bad_chunks))
                         + b"".join(struct.pack(">IIQQQQ", *c) for c in bad_chunks))
@@ -411,111 +426,8 @@ class RegistryTests(unittest.TestCase):
     def test_the_windows_installer_is_named_by_the_slug(self):
         app, program, packages = layout("windows/amd64", "2.3.2")
         self.assertEqual((app, program), ("Markitai.exe", "bin/markitai.exe"))
-        self.assertEqual(packages, {"markitai-setup-2.3.2-amd64.exe"})
+        self.assertEqual(packages, {"markitai-2.3.2-amd64.msi"})
         check_artifacts([app, *packages])
-
-    def test_the_e2e_build_keeps_the_inspector_and_its_own_directory(self):
-        arguments, environment = mygo_build_command("darwin/arm64", e2e=True)
-        self.assertEqual(arguments[-6:], ["-debug", "-skip-dmg", "-skip-installer", "-o", "../e2e",
-                                          desktop_web_build.E2E_PROJECT])
-        app = ROOT / APP_DIR
-        self.assertEqual(os.path.normpath(app / arguments[-1] / arguments[-2]), str(app / "build/e2e"))
-        self.assertEqual(environment, {"GOFLAGS": "-tags=e2e"})
-        _, environment = mygo_build_command("darwin/arm64", e2e=True, goflags="-mod=mod")
-        self.assertEqual(environment, {"GOFLAGS": "-mod=mod -tags=e2e"})
-        arguments, environment = mygo_build_command("darwin/arm64", e2e=False)
-        self.assertNotIn("-debug", arguments)
-        self.assertEqual(environment, {})
-
-
-class E2EProjectTests(unittest.TestCase):
-    def test_the_e2e_build_has_its_own_identifier_and_the_app_s_package_and_resources(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        repo = Checkout(directory.name)
-        app = repo.root / APP_DIR
-        production = (app / "mygo.json").read_bytes()
-        (app / "build/e2e-project").mkdir(parents=True)
-        (app / "build/e2e-project/stale").write_bytes(b"x")
-        (app / "resources").mkdir()  # as stage leaves it
-        project = e2e_project(repo.root)
-        self.assertEqual(project, app / desktop_web_build.E2E_PROJECT)
-        self.assertFalse((project / "stale").exists())
-        config = json.loads((project / "mygo.json").read_text(encoding="utf-8"))
-        expected = json.loads(production)
-        self.assertEqual(config.pop("identifier"), expected.pop("identifier") + ".e2e")
-        self.assertEqual((project / config.pop("main")).resolve(), app.resolve())
-        self.assertEqual((project / config.pop("icon")).resolve(), (app / expected.pop("icon")).resolve())
-        self.assertEqual(config, expected)
-        # The same directory, however the link names it (Windows: a junction, maybe in 8.3 names).
-        self.assertTrue(os.path.samefile(project / "resources", app / "resources"))
-        self.assertEqual((app / "mygo.json").read_bytes(), production)
-
-
-# install.sh as mygo build writes it, with only what --uninstall runs.
-INSTALL_SH = """#!/bin/sh
-set -eu
-
-app_name='Markitai'
-name='markitai'
-
-fail() {
-\techo "install.sh: $*" >&2
-\texit 1
-}
-
-main() {
-\tlinux "$@"
-}
-
-linux() {
-\tapp_dir="$HOME/.local/$name.app"
-\tbin_dir="$HOME/.local/bin"
-\tdata_home="${XDG_DATA_HOME:-$HOME/.local/share}"
-\tdesktop_file="$data_home/applications/$name.desktop"
-\tmime_file="$data_home/mime/packages/$name.xml"
-\tif [ "${1:-}" = --uninstall ]; then
-\t\tuninstall
-\t\treturn
-\tfi
-\tfail "this sample only uninstalls"
-}
-
-uninstall() {
-\t[ -d "$app_dir" ] || fail "$app_name is not installed in $app_dir"
-\tif [ -f "$desktop_file" ] && grep -qF "$app_dir/" "$desktop_file"; then
-\t\trm -f "$desktop_file" "$mime_file"
-\tfi
-\trm -rf "$app_dir"
-\tupdate_databases
-\techo "Uninstalled $app_name. Its settings and data are still in place."
-}
-
-update_databases() {
-\tif command -v update-desktop-database >/dev/null 2>&1; then
-\t\tupdate-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
-\tfi
-}
-
-main "$@"
-"""
-
-
-def tar_gz(members, prefix="", owner=""):
-    """A .tar.gz of (name, mode, bytes, or None for a directory, or a link target str)."""
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w:gz", format=tarfile.USTAR_FORMAT) as bundle:
-        for name, mode, data in members:
-            info = tarfile.TarInfo(prefix + name)
-            info.mode, info.uname, info.gname, info.mtime = mode, owner, owner, 1_790_000_000
-            if data is None:
-                info.type = tarfile.DIRTYPE
-            elif isinstance(data, str):
-                info.type, info.linkname = tarfile.SYMTYPE, data
-            else:
-                info.size = len(data)
-            bundle.addfile(info, io.BytesIO(data) if isinstance(data, bytes) else None)
-    return out.getvalue()
 
 
 def read_tar(data):
@@ -545,89 +457,74 @@ def entry_keys(text):
 LONG_NAME = "licenses/markitai/licenses/upstream/local-evidence/wasm-bindgen-macro-support-0.2.100/src/Cargo.toml.orig"
 
 
-class MygoLinux:
-    """What mygo build writes for linux/amd64, in small: the app and its packages, each with the
-    desktop entry of linuxDesktopEntry for APP_DIR/mygo.json, ending with `tail`."""
+class WindowsPackageTests(unittest.TestCase):
+    def setUp(self):
+        bounded_run.watch(self)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.repo = Checkout(directory.name)
+        shutil.copyfile(ROOT / "desktop/icon.png", self.repo.root / "desktop/icon.png")
+        shutil.copytree(ROOT / APP_DIR / "windows" / "wix", self.repo.root / APP_DIR / "windows" / "wix")
+        self.repo.resources.mkdir()
+        (self.repo.resources / STAMP).write_text(json.dumps({"version": VERSION, "platform": "windows/amd64"}),
+                                                 encoding="utf-8")
+        cli = self.repo.resources / "windows-amd64/bin/markitai.exe"
+        cli.parent.mkdir(parents=True)
+        cli.write_bytes(b"MZ")
+        cli.chmod(0o755)
+        lic = self.repo.resources / "licenses/markitai/LICENSE"
+        lic.parent.mkdir(parents=True)
+        lic.write_bytes(b"MIT")
+        sub = self.repo.resources / "licenses/markitai/vendor/web/preact-LICENSE"
+        sub.parent.mkdir(parents=True)
+        sub.write_bytes(b"preact")
 
-    def __init__(self, root, tail=""):
-        self.root = root
-        self.tail = tail
-        self.made = {}
+    def test_generate_licenses_wxs_has_deterministic_guids_and_valid_xml(self):
+        wxs1 = self.directory / "lic1.wxs"
+        wxs2 = self.directory / "lic2.wxs"
+        desktop_web_build.generate_licenses_wxs(self.repo.resources / "licenses", wxs1)
+        desktop_web_build.generate_licenses_wxs(self.repo.resources / "licenses", wxs2)
+        text = wxs1.read_text(encoding="utf-8")
+        self.assertEqual(text, wxs2.read_text(encoding="utf-8"))
+        ET.fromstring(text)
+        self.assertNotIn('Guid="*"', text)
+        self.assertIn('Id="LicensesGroup"', text)
+        self.assertIn('Id="RmLicensesRoot"', text)
+        self.assertIn('KeyPath="yes"', text)
 
-    def entry(self, run):
-        config = json.loads((self.root / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
-        linux = config["linux"]
-        return (f"[Desktop Entry]\nType=Application\nName={config['name']}\nComment={linux['comment']}\n"
-                f"Exec={run}\nIcon=markitai\nCategories={';'.join(linux['categories'])};\n"
-                f"Terminal=false\n{self.tail}").encode()
+    def test_windows_release_and_e2e_build_layout(self):
+        wix_calls = []
+        transform_calls = []
 
-    def __call__(self, arguments, cwd, environment=None, capture=False):
-        out = self.root / APP_DIR / ("build/e2e" if "-debug" in arguments else "build") / "linux-amd64"
-        out.mkdir(parents=True)
-        config = json.loads((self.root / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
-        parts = LONG_NAME.split("/")
-        app = [("bin", 0o755, None), ("bin/markitai", 0o755, b"#!/bin/sh\n"), ("licenses", 0o755, None),
-               ("licenses/markitai", 0o755, None), ("licenses/markitai/LICENSE", 0o644, b"MIT"),
-               *(("/".join(parts[:count]), 0o755, None) for count in range(3, len(parts))),
-               (LONG_NAME, 0o644, b"[package]"),
-               ("markitai-desktop", 0o755, b"\x7fELF"), ("markitai.desktop", 0o644, self.entry("markitai-desktop")),
-               ("markitai.png", 0o644, b"png")]
-        for name, mode, data in app:
-            if data is None:
-                (out / name).mkdir()
-            else:
-                (out / name).write_bytes(data)
-                (out / name).chmod(mode)
-        archive = tar_gz(app)
-        icons = {"256x256": b"png 256", "512x512": b"png 512"}
-        data = [(name, 0o755, None) for name in ["opt", "opt/markitai", "usr", "usr/share",
-                                                  "usr/share/applications"]]
-        data += [(f"opt/markitai/{name}", mode, body) for name, mode, body in app
-                 if name not in ("markitai.desktop", "markitai.png")]
-        data += [("usr/bin", 0o755, None), ("usr/bin/markitai-desktop", 0o777, "../../opt/markitai/markitai-desktop"),
-                 ("usr/share/applications/markitai.desktop", 0o644, self.entry("/opt/markitai/markitai-desktop"))]
-        data += [(f"usr/share/icons/hicolor/{size}/apps/markitai.png", 0o644, body) for size, body in icons.items()]
-        md5sums = "".join(f"{hashlib.md5(body).hexdigest()}  {name}\n" for name, _, body in data
-                          if isinstance(body, bytes)).encode()
-        control = (f"Package: markitai\nVersion: {VERSION}\nArchitecture: amd64\n"
-                   f"Maintainer: {config['linux']['maintainer']}\nInstalled-Size: 1\n"
-                   "Depends: libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0\nSection: utils\nPriority: optional\n"
-                   f"Description: {config['linux']['comment']}\n Markitai is a desktop application.\n").encode()
-        deb = b"!<arch>\n"
-        for name, body in [("debian-binary", b"2.0\n"),
-                           ("control.tar.gz", tar_gz([("control", 0o644, control), ("md5sums", 0o644, md5sums)],
-                                                     "./", "root")),
-                           ("data.tar.gz", tar_gz(data, "./", "root"))]:
-            deb += f"{name:<16}{1_790_000_000:<12}{0:<6}{0:<6}{'100644':<8}{len(body):<10}`\n".encode() + body
-            deb += b"\n" if len(body) % 2 else b""
-        entry = self.entry("/opt/markitai/markitai-desktop").decode()
-        sources = {f"markitai-{VERSION}-linux-amd64.tar.gz": archive,
-                   **{f"markitai-{size}.png": body for size, body in icons.items()}}
-        pkgbuild = (
-            f"# Maintainer: {config['linux']['maintainer']}\n"
-            "# Written by mygo build next to the app's archive: makepkg -si packages\n"
-            "# the app for Arch Linux and installs it.\n"
-            f"pkgname='markitai'\npkgver='{VERSION}'\npkgrel=1\npkgdesc='{config['linux']['comment']}'\n"
-            "arch=('x86_64')\nlicense=('LicenseRef-custom')\ndepends=('gtk3' 'webkit2gtk-4.1')\n"
-            "options=('!strip' '!debug')\n"
-            f"source=({' '.join(repr(name) for name in sources)})\n"
-            f"sha256sums=({' '.join(repr(hashlib.sha256(body).hexdigest()) for body in sources.values())})\n\n"
-            "package() {\n\tcd \"$srcdir\"\n\tinstall -d \"$pkgdir\"/opt/markitai\n"
-            "\tcp -dR -- bin licenses markitai-desktop \"$pkgdir\"/opt/markitai/\n"
-            "\t# The modes of the Debian package: 755 for directories and programs, 644\n\t# for the other files.\n"
-            "\tfind \"$pkgdir\"/opt/markitai -type d -exec chmod 755 {} +\n"
-            "\tinstall -d \"$pkgdir\"/usr/bin\n"
-            "\tln -s ../../opt/markitai/markitai-desktop \"$pkgdir\"/usr/bin/markitai-desktop\n"
-            f"\tprintf '%s' '{entry}' |\n"
-            "\t\tinstall -Dm644 /dev/stdin \"$pkgdir\"/usr/share/applications/markitai.desktop\n"
-            + "".join(f"\tinstall -Dm644 markitai-{size}.png \"$pkgdir\"/usr/share/icons/hicolor/{size}/apps/"
-                      "markitai.png\n" for size in icons) + "}\n").encode()
-        packages = {**sources, f"markitai_{VERSION}_amd64.deb": deb, "PKGBUILD": pkgbuild,
-                    "install.sh": INSTALL_SH.encode()}
-        for name, body in packages.items():
-            (out / name).write_bytes(body)
-        (out / "install.sh").chmod(0o755)
-        self.made = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
+        def fake_run_cmd(cmd, cwd=None, environment=None):
+            if cmd and str(cmd[0]) == "cl":
+                fe = next(part for part in cmd if str(part).startswith("/Fe:"))
+                exe = Path(fe[4:])
+                exe.write_bytes(b"MZ-APP")
+                exe.chmod(0o755)
+            elif cmd and str(cmd[0]) == "wix":
+                wix_calls.append(cmd)
+                out_msi = Path(cmd[cmd.index("-o") + 1])
+                out_msi.write_bytes(b"MSI-" + cmd[cmd.index("-culture") + 1].encode())
+
+        def fake_embed(base_msi, transforms, arch="x64"):
+            transform_calls.append((base_msi.name, [lcid for lcid, _, _ in transforms], arch))
+
+        with mock.patch.object(desktop_web_build, "msvc_environment", return_value={}), \
+             mock.patch.object(desktop_web_build, "find_wix", return_value="wix"), \
+             mock.patch.object(desktop_web_build, "run_cmd", side_effect=fake_run_cmd), \
+             mock.patch.object(desktop_web_build, "embed_msi_transforms", side_effect=fake_embed), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rel_out = build("windows/amd64", e2e=False, root=self.repo.root)
+            e2e_out = build("windows/amd64", e2e=True, root=self.repo.root)
+
+        self.assertEqual(sorted(p.name for p in rel_out.iterdir()),
+                         ["Markitai.exe", "bin", "licenses", f"markitai-{VERSION}-amd64.msi"])
+        self.assertEqual(len(wix_calls), 3)
+        self.assertEqual([c[c.index("-culture") + 1] for c in wix_calls], ["en-US", "zh-CN", "ja-JP"])
+        self.assertEqual(transform_calls, [(f"markitai-{VERSION}-amd64.msi", ["2052", "1041"], "x64")])
+        self.assertEqual(sorted(p.name for p in e2e_out.iterdir()), ["Markitai.exe", "bin", "licenses"])
 
 
 class LinuxPackageTests(unittest.TestCase):
@@ -726,7 +623,6 @@ class LinuxPackageTests(unittest.TestCase):
         fields = control["./control"][1].decode()
         self.assertIn("Package: markitai\n", fields)
         self.assertIn("Maintainer: Ynewtime <27655771+Ynewtime@users.noreply.github.com>\n", fields)
-        # GTK's own file chooser draws its icons with the loader the package recommends.
         self.assertIn("Depends: libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0\nRecommends: librsvg2-common\n"
                       "Section: utils\n", fields)
         description = fields.split("Description: Convert documents and web pages to Markdown\n")[1]
@@ -740,14 +636,11 @@ class LinuxPackageTests(unittest.TestCase):
         installed = "./opt/markitai/" + LONG_NAME
         self.assertGreater(len(installed), 100)
         for _, body in members[1:]:
-            # Files, links, directories and GNU's long names and link targets: dpkg refuses a pax
-            # archive's extended headers, "x" and "g".
             self.assertLessEqual(set(tar_flags(body)), {"0", "2", "5", "L", "K"})
         self.assertIn("L", tar_flags(members[2][1]))
         self.assertEqual(read_tar(members[2][1])[installed], (0o644, b"[package]"))
         archive = (out / f"markitai-{VERSION}-linux-amd64.tar.gz").read_bytes()
         self.assertEqual(read_tar(archive)[LONG_NAME], (0o644, b"[package]"))
-        # The archive install.sh and makepkg read is the same kind of tar.
         self.assertLessEqual(set(tar_flags(archive)), {"0", "2", "5", "L", "K"})
         self.assertIn("L", tar_flags(archive))
 
@@ -769,7 +662,6 @@ class LinuxPackageTests(unittest.TestCase):
             regular.chmod(0o644)
             script.chmod(0o755)
 
-        # Simulated Windows: only explicit executables get 0o755; regular files get 0o644.
         with mock.patch.object(desktop_web_build, "os", types.SimpleNamespace(name="nt")):
             entries = {
                 name: (mode, body)
@@ -789,7 +681,6 @@ class LinuxPackageTests(unittest.TestCase):
         self.assertEqual(default_entries["markitai-desktop"], 0o644)
         self.assertEqual(default_entries["licenses/LICENSE"], 0o644)
 
-        # On POSIX, real execute bits are preserved alongside explicit executables.
         if os.name != "nt":
             posix_entries = {
                 name: mode
@@ -809,9 +700,9 @@ class LinuxPackageTests(unittest.TestCase):
         self.assertTrue((out / "bin/markitai").is_file())
 
     def test_invalid_maintainer_fails(self):
-        config = json.loads((self.repo.root / APP_DIR / "mygo.json").read_text(encoding="utf-8"))
+        config = json.loads((self.repo.root / APP_DIR / APP_CONFIG).read_text(encoding="utf-8"))
         config["linux"]["maintainer"] = "Markitai"
-        (self.repo.root / APP_DIR / "mygo.json").write_text(json.dumps(config), encoding="utf-8")
+        (self.repo.root / APP_DIR / APP_CONFIG).write_text(json.dumps(config), encoding="utf-8")
         with self.assertRaisesRegex(SystemExit, "Maintainer is not 'Name <email>'|maintainer is not 'Name <email>'"):
             self.build()
 
@@ -851,7 +742,6 @@ class LinuxPackageTests(unittest.TestCase):
         marker = app_dir / "existing-marker"
         marker.write_text("previous-install", encoding="utf-8")
 
-        # Corrupt archive must fail without destroying the working installation.
         archive.write_bytes(b"not a valid gzip archive")
         bad = bounded_run.run(["sh", str(script)], env=environment, text=True)
         self.assertNotEqual(bad.returncode, 0)
@@ -859,7 +749,6 @@ class LinuxPackageTests(unittest.TestCase):
         self.assertEqual(list((home / ".local").glob("markitai.app.new.*")), [])
         self.assertEqual(list((home / ".local").glob("markitai.app.old.*")), [])
 
-        # Archive missing expected binaries must also preserve the working installation.
         with tarfile.open(archive, "w:gz") as tf:
             info = tarfile.TarInfo("README.txt")
             data = b"incomplete\n"

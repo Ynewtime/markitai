@@ -1,0 +1,184 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="Markitai"
+           Manufacturer="Ynewtime"
+           Version="$(var.MsiVersion)"
+           UpgradeCode="C5B2E9A4-7D31-4E8B-9F12-6A8C4B1D3E72"
+           Scope="perUser"
+           InstallerVersion="500"
+           Compressed="yes"
+           Language="!(loc.Language)">
+
+    <SummaryInformation Description="!(loc.PackageDescription)"
+                        Comments="!(loc.PackageComments)"
+                        Manufacturer="Ynewtime" />
+
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="!(loc.DowngradeError)" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="MarkitaiIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="MarkitaiIcon" />
+    <Property Id="ARPHELPLINK" Value="https://markitai.dev/" />
+    <Property Id="ARPURLINFOABOUT" Value="https://markitai.dev/" />
+
+    <!-- Remember previously installed directory across upgrades. -->
+    <Property Id="PREV_INSTALLFOLDER">
+      <RegistrySearch Id="FindPrevInstallFolder"
+                      Root="HKCU"
+                      Key="Software\Ynewtime\Markitai"
+                      Name="InstallFolder"
+                      Type="raw" />
+    </Property>
+
+    <!-- Detect legacy NSIS installation (v2.4.1 and earlier). -->
+    <Property Id="LEGACY_NSIS_DIR">
+      <RegistrySearch Id="FindLegacyNsisDir"
+                      Root="HKCU"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app"
+                      Name="InstallLocation"
+                      Type="raw" />
+    </Property>
+    <Property Id="LEGACY_NSIS_UNINSTALLER">
+      <RegistrySearch Id="FindLegacyNsisUninstaller"
+                      Root="HKCU"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app"
+                      Name="UninstallString"
+                      Type="raw" />
+    </Property>
+
+    <!-- Graceful quit of running Markitai before touching installed files. -->
+    <CustomAction Id="SetExistingExeFromMsi"
+                  Property="EXISTING_EXE"
+                  Value="[PREV_INSTALLFOLDER]Markitai.exe" />
+    <CustomAction Id="SetExistingExeFromNsis"
+                  Property="EXISTING_EXE"
+                  Value="[LEGACY_NSIS_DIR]\Markitai.exe" />
+
+    <CustomAction Id="SetQuitRunningCmd"
+                  Property="WixQuietExec64CmdLine"
+                  Value="&quot;[EXISTING_EXE]&quot; --quit-now" />
+    <CustomAction Id="QuitRunningMarkitai"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec64"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <!-- Synchronously uninstall legacy NSIS build before installing MSI files so Add/Remove Programs has a single entry. -->
+    <CustomAction Id="SetUninstallLegacyNsisCmd"
+                  Property="WixQuietExec64CmdLine"
+                  Value="[LEGACY_NSIS_UNINSTALLER] /S _?=[LEGACY_NSIS_DIR]" />
+    <CustomAction Id="UninstallLegacyNsis"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec64"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <!-- Fallback process close for older builds without quit-now support. -->
+    <util:CloseApplication Id="CloseMarkitaiFallback"
+                           Target="Markitai.exe"
+                           CloseMessage="yes"
+                           TerminateProcess="1"
+                           Timeout="15"
+                           RebootPrompt="no" />
+
+    <InstallExecuteSequence>
+      <Custom Action="SetExistingExeFromMsi" After="AppSearch" Condition="PREV_INSTALLFOLDER AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="SetExistingExeFromNsis" After="SetExistingExeFromMsi" Condition="NOT EXISTING_EXE AND LEGACY_NSIS_DIR AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="SetQuitRunningCmd" Before="QuitRunningMarkitai" Condition="EXISTING_EXE AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="QuitRunningMarkitai" Before="InstallValidate" Condition="EXISTING_EXE AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="SetUninstallLegacyNsisCmd" After="QuitRunningMarkitai" Condition="NOT Installed AND LEGACY_NSIS_UNINSTALLER AND LEGACY_NSIS_DIR" />
+      <Custom Action="UninstallLegacyNsis" After="SetUninstallLegacyNsisCmd" Condition="NOT Installed AND LEGACY_NSIS_UNINSTALLER AND LEGACY_NSIS_DIR" />
+    </InstallExecuteSequence>
+
+    <!-- Preserve previous install directory when upgrading. -->
+    <SetDirectory Id="INSTALLFOLDER" Value="[PREV_INSTALLFOLDER]" Condition="PREV_INSTALLFOLDER AND NOT Installed" />
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="!(loc.LaunchApp)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#MarkitaiExe]" />
+    <CustomAction Id="LaunchMarkitai"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixShellExec"
+                  Impersonate="yes" />
+    <UI>
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchMarkitai"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolderLocal" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Markitai">
+          <Component Id="MainExecutable" Guid="9D3A6B7E-4C12-4F85-A3E1-7B2C5D9E4F10">
+            <File Id="MarkitaiExe" Source="$(var.StageDir)\Markitai.exe" />
+            <RegistryValue Root="HKCU"
+                           Key="Software\Ynewtime\Markitai"
+                           Name="InstallFolder"
+                           Type="string"
+                           Value="[INSTALLFOLDER]"
+                           KeyPath="yes" />
+            <RemoveFile Id="RemoveLegacyNsisUninstaller" Name="Uninstall.exe" On="install" />
+            <RemoveRegistryKey Id="RemoveLegacyNsisKey"
+                               Action="removeOnInstall"
+                               Root="HKCU"
+                               Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app" />
+            <RemoveFolder Id="CleanupInstallFolder" On="uninstall" />
+            <RemoveFolder Id="CleanupProgramsFolderLocal" Directory="ProgramsFolderLocal" On="uninstall" />
+          </Component>
+
+          <Directory Id="BinFolder" Name="bin">
+            <Component Id="BundledCli" Guid="4A7F2C91-8E35-4B6D-91C4-2E8F5A1D7B36">
+              <File Id="CliExe" Source="$(var.StageDir)\bin\markitai.exe" />
+              <RegistryValue Root="HKCU"
+                             Key="Software\Ynewtime\Markitai"
+                             Name="CliInstalled"
+                             Type="integer"
+                             Value="1"
+                             KeyPath="yes" />
+              <RemoveFolder Id="CleanupBinFolder" On="uninstall" />
+            </Component>
+          </Directory>
+
+          <Directory Id="LicensesFolder" Name="licenses" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="7E1C4A89-3B52-4D9E-8F16-5C2A9B4D6E82">
+        <Shortcut Id="MarkitaiStartMenuShortcut"
+                  Name="Markitai"
+                  Description="!(loc.ShortcutDescription)"
+                  Target="[#MarkitaiExe]"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="MarkitaiIcon">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="dev.markitai.app" />
+        </Shortcut>
+        <RegistryValue Root="HKCU"
+                       Key="Software\Ynewtime\Markitai"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="Markitai" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="BundledCli" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentGroupRef Id="LicensesGroup" />
+    </Feature>
+  </Package>
+</Wix>

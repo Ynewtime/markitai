@@ -80,6 +80,9 @@ bool mw_stays(const mw_phase_t *p, const char *raw) {
         mw_child_origin(&p->child, want, sizeof(want));
         return strcmp(got, want) == 0;
     }
+#ifdef _WIN32
+    if (starts_with_ci(raw, "data:text/html")) return true;
+#endif
     return strcmp(raw, "about:blank") == 0;
 }
 

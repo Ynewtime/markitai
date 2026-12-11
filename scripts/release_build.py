@@ -5,8 +5,8 @@
   version   check the tag, Cargo, Python, Markitai Web and server.json
             versions agree
   prepare-version  set a release's version everywhere it is written, for the
-            release commit (Cargo, Cargo.lock, Python, npm, Markitai Web's
-            mygo.json, server.json, the help snapshot), then list what still
+            release commit (Cargo, Cargo.lock, Python, npm, Markitai desktop's
+            app.json, server.json, the help snapshot), then list what still
             names the old version
   notes     the GitHub Release notes: the tag's section of CHANGELOG.md
             (or its lead when long) and a link to the full changelog
@@ -111,21 +111,6 @@ def pyproject_version(text):
     raise RuntimeError("bindings/python/pyproject.toml has no [project] version")
 
 
-def windows_vi_version(cargo):
-    """The 4-part numeric Windows VIProductVersion form of a Cargo version (e.g. 2.4.1-rc.1 -> 2.4.1.0)."""
-    match = re.match(r"(\d+\.\d+\.\d+)", cargo)
-    if not match:
-        raise ValueError(f"Unsupported version for Windows VIProductVersion: {cargo}")
-    return f"{match.group(1)}.0"
-
-
-def nsis_installer_versions(text):
-    """(MARKITAI_VERSION, MARKITAI_VI_VERSION) declared in desktop/web/installer.nsh."""
-    version = re.search(r'^!define\s+MARKITAI_VERSION\s+"([^"]+)"\s*$', text, re.MULTILINE)
-    vi_version = re.search(r'^!define\s+MARKITAI_VI_VERSION\s+"([^"]+)"\s*$', text, re.MULTILINE)
-    return (version.group(1) if version else None, vi_version.group(1) if vi_version else None)
-
-
 def check_versions(root, tag=None):
     """The versions every artifact carries, or an error naming the mismatch.
 
@@ -138,16 +123,9 @@ def check_versions(root, tag=None):
     if python != python_version(cargo):
         errors.append(f"bindings/python/pyproject.toml says {python}, Cargo.toml {cargo} "
                       f"(expected {python_version(cargo)})")
-    web = json.loads((root / "desktop/web/mygo.json").read_text(encoding="utf-8")).get("version")
+    web = json.loads((root / "desktop/native/app.json").read_text(encoding="utf-8")).get("version")
     if web != cargo:
-        errors.append(f"desktop/web/mygo.json says {web}, Cargo.toml {cargo}")
-    installer_nsh = root / "desktop/web/installer.nsh"
-    if installer_nsh.exists():
-        nsis_ver, nsis_vi = nsis_installer_versions(installer_nsh.read_text(encoding="utf-8"))
-        expected_vi = windows_vi_version(cargo)
-        if nsis_ver != cargo or nsis_vi != expected_vi:
-            errors.append(f"desktop/web/installer.nsh says {nsis_ver}/{nsis_vi}, "
-                          f"Cargo.toml {cargo} (expected {cargo}/{expected_vi})")
+        errors.append(f"desktop/native/app.json says {web}, Cargo.toml {cargo}")
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
     errors.extend(server_errors(server, python_version(cargo) if tag else None))
     if tag is not None and tag != f"v{cargo}":
@@ -270,13 +248,7 @@ def set_versions(root, version):
     _replace_once(root / "bindings/python/pyproject.toml", r'(^\[project\][^\[]*?^version\s*=\s*")[^"]+(")',
                   rf"\g<1>{python_version(version)}\g<2>")
     _replace_once(root / "bindings/node/package.json", r'^(  "version": ")[^"]+(")', rf"\g<1>{npm_version(version)}\g<2>")
-    _replace_once(root / "desktop/web/mygo.json", r'^(  "version": ")[^"]+(")', rf"\g<1>{version}\g<2>")
-    installer_nsh = root / "desktop/web/installer.nsh"
-    if installer_nsh.exists():
-        _replace_once(installer_nsh, r'^(?:!define\s+MARKITAI_VERSION\s+")[^"]+(")',
-                      rf'!define MARKITAI_VERSION "{version}"')
-        _replace_once(installer_nsh, r'^(?:!define\s+MARKITAI_VI_VERSION\s+")[^"]+(")',
-                      rf'!define MARKITAI_VI_VERSION "{windows_vi_version(version)}"')
+    _replace_once(root / "desktop/native/app.json", r'^(  "version": ")[^"]+(")', rf"\g<1>{version}\g<2>")
     server_path = root / "server.json"
     server = json.loads(server_path.read_text(encoding="utf-8"))
     pinned = python_version(version)
@@ -523,7 +495,7 @@ def attribution_differences(label, found, expected):
 def check_release_licenses(directory, version=None):
     """Every CLI archive and wheel in `directory` carries the same license set, the checkout's.
 
-    Desktop installer files (`.dmg`, `markitai-setup-*.exe`, `.deb`,
+    Desktop installer files (`.dmg`, `markitai-*.msi`, `.deb`,
     `markitai-<ver>-linux-*.tar.gz`) in `directory` are ignored here.
     """
     version = version or workspace_version((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
@@ -809,7 +781,7 @@ def desktop_assets(version):
     """Desktop installer packages shipped alongside CLI archives and wheels in a GitHub Release."""
     return {
         f"markitai-{version}-arm64.dmg",
-        f"markitai-setup-{version}-amd64.exe",
+        f"markitai-{version}-amd64.msi",
         f"markitai_{deb_version(version)}_amd64.deb",
         f"markitai-{version}-linux-amd64.tar.gz",
     }

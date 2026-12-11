@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="en-US">
+  <String Id="Language" Value="1033" />
+  <String Id="PackageDescription" Value="Markitai Desktop Installer" />
+  <String Id="PackageComments" Value="Convert documents, images, and web pages to Markdown" />
+  <String Id="ShortcutDescription" Value="Convert documents, images, and web pages to Markdown" />
+  <String Id="DowngradeError" Value="A newer version of Markitai is already installed." />
+  <String Id="LaunchApp" Value="Launch Markitai" />
+</WixLocalization>

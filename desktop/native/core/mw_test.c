@@ -1,16 +1,39 @@
 #include "mw_core.h"
 
-#include <arpa/inet.h>
 #include <assert.h>
 #include <math.h>
-#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+static void test_make_temp_dir(const char *tag, char *out, size_t cap) {
+    char base[512];
+    DWORD n = GetTempPathA((DWORD)sizeof(base), base);
+    assert(n > 0 && n < sizeof(base));
+    snprintf(out, cap, "%s%s-%lu-%llu", base, tag, (unsigned long)GetCurrentProcessId(),
+             (unsigned long long)GetTickCount64());
+    assert(mw_mkdir_p(out, 0700) == 0);
+}
+static void test_rm_file(const char *p) { DeleteFileA(p); }
+static void test_rm_dir(const char *p) { RemoveDirectoryA(p); }
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+static void test_make_temp_dir(const char *tag, char *out, size_t cap) {
+    char tmpl[256];
+    snprintf(tmpl, sizeof(tmpl), "/tmp/%s-XXXXXX", tag);
+    char *d = mkdtemp(tmpl);
+    assert(d != NULL);
+    snprintf(out, cap, "%s", d);
+}
+static void test_rm_file(const char *p) { unlink(p); }
+static void test_rm_dir(const char *p) { rmdir(p); }
+#endif
 
 static int tests_run = 0;
 
@@ -253,6 +276,14 @@ TEST(look_reports_and_zoom) {
     assert(strstr(preload_lin, "full-screen") != NULL);
     free(preload_lin);
 
+    char *preload_win = mw_build_preload_script_windows("markitai-web:print?tok3");
+    assert(preload_win != NULL);
+    assert(strstr(preload_win, "markitai-web:print?tok3") != NULL);
+    assert(strstr(preload_win, "window.chrome.webview.postMessage") != NULL);
+    assert(strstr(preload_win, "full-screen") != NULL);
+    assert(strstr(preload_win, "\"q\"") == NULL);
+    free(preload_win);
+
     mw_wheel_t wh = {0};
     assert(mw_wheel_add_linux(&wh, 60.0) == 0);
     assert(mw_wheel_add_linux(&wh, 60.0) == 1);
@@ -283,10 +314,9 @@ TEST(json_and_memory) {
     assert(count == 2 && strcmp(items[0], "A=1") == 0 && strcmp(items[1], "B=2") == 0);
     mw_strv_free(items, count);
 
-    char dir_tmpl[] = "/tmp/mw-test-mem-XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
-    assert(dir != NULL);
-    char path[256];
+    char dir[512];
+    test_make_temp_dir("mw-test-mem", dir, sizeof(dir));
+    char path[600];
     snprintf(path, sizeof(path), "%s/web.json", dir);
 
     mw_memory_t m;
@@ -307,8 +337,8 @@ TEST(json_and_memory) {
     assert(mw_memory_get(&m).port == 23611 && mw_memory_get(&m).theme == MW_THEME_SYSTEM);
     mw_memory_destroy(&m);
 
-    unlink(path);
-    rmdir(dir);
+    test_rm_file(path);
+    test_rm_dir(dir);
 }
 
 TEST(env_and_log_tail) {
@@ -320,8 +350,13 @@ TEST(env_and_log_tail) {
     assert(strcmp(mw_env_get(&env, "FOO"), "bar") == 0);
 
     char mkhome[256];
+#ifdef _WIN32
+    mw_markitai_home(&env, "C:\\Users\\test", mkhome, sizeof(mkhome));
+    assert(strcmp(mkhome, "C:\\Users\\test\\.markitai") == 0);
+#else
     mw_markitai_home(&env, "/Users/test", mkhome, sizeof(mkhome));
     assert(strcmp(mkhome, "/Users/test/.markitai") == 0);
+#endif
 
     mw_env_t child;
     mw_build_child_env(&env, "tok999", "zh", mkhome, &child);
@@ -347,8 +382,12 @@ TEST(env_and_log_tail) {
         }
     }
     assert(path_count == 1);
+#ifndef _WIN32
     assert(first_path != NULL && strstr(first_path, "/opt/homebrew/bin") != NULL);
     assert(strstr(first_path, "/Users/test/.local/bin") != NULL);
+#else
+    assert(first_path != NULL && strcmp(first_path, "/usr/bin:/bin") == 0);
+#endif
     assert(foo_count == 1 && strcmp(mw_env_get(&fb, "FOO"), "new") == 0);
 
     /* mw_build_child_env also deduplicates duplicate keys (last wins) */
@@ -376,10 +415,27 @@ TEST(env_and_log_tail) {
 }
 
 typedef struct {
+#ifdef _WIN32
+    SOCKET srv_fd;
+#else
     int srv_fd;
+#endif
     const char *response;
 } http_srv_t;
 
+#ifdef _WIN32
+static unsigned __stdcall mini_http_server(void *arg) {
+    http_srv_t *s = (http_srv_t *)arg;
+    SOCKET cfd = accept(s->srv_fd, NULL, NULL);
+    if (cfd != INVALID_SOCKET) {
+        char req[1024];
+        (void)recv(cfd, req, (int)sizeof(req), 0);
+        (void)send(cfd, s->response, (int)strlen(s->response), 0);
+        closesocket(cfd);
+    }
+    return 0;
+}
+#else
 static void *mini_http_server(void *arg) {
     http_srv_t *s = (http_srv_t *)arg;
     int cfd = accept(s->srv_fd, NULL, NULL);
@@ -391,29 +447,47 @@ static void *mini_http_server(void *arg) {
     }
     return NULL;
 }
+#endif
 
 TEST(http_loopback_content_length_and_chunked) {
+#ifdef _WIN32
+    mw_winsock_init();
+#endif
     const char *responses[2] = {
         "HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\n{\"supervised\": true }",
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"wai\r\n10\r\nting_jobs\": 42 }\r\n0\r\n\r\n"
     };
     for (int i = 0; i < 2; i++) {
+#ifdef _WIN32
+        SOCKET sfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(sfd != INVALID_SOCKET);
+#else
         int sfd = socket(AF_INET, SOCK_STREAM, 0);
         assert(sfd >= 0);
+#endif
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_port = 0;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        assert(bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(bind(sfd, (struct sockaddr *)&addr, (int)sizeof(addr)) == 0);
         assert(listen(sfd, 1) == 0);
+#ifdef _WIN32
+        int slen = (int)sizeof(addr);
+#else
         socklen_t slen = sizeof(addr);
+#endif
         assert(getsockname(sfd, (struct sockaddr *)&addr, &slen) == 0);
         uint16_t port = ntohs(addr.sin_port);
 
         http_srv_t ctx = { .srv_fd = sfd, .response = responses[i] };
+#ifdef _WIN32
+        HANDLE th = (HANDLE)_beginthreadex(NULL, 0, mini_http_server, &ctx, 0, NULL);
+        assert(th != NULL);
+#else
         pthread_t th;
         assert(pthread_create(&th, NULL, mini_http_server, &ctx) == 0);
+#endif
 
         mw_buf_t body;
         mw_buf_init(&body);
@@ -426,8 +500,14 @@ TEST(http_loopback_content_length_and_chunked) {
             assert(mw_json_get_int(body.data, "waiting_jobs", &w) && w == 42);
         }
         mw_buf_free(&body);
+#ifdef _WIN32
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+        closesocket(sfd);
+#else
         pthread_join(th, NULL);
         close(sfd);
+#endif
     }
 }
 
@@ -450,7 +530,11 @@ TEST(port_and_single_instance) {
     assert(mw_sidecar_new(&scfg) == NULL);
     scfg.program = "";
     assert(mw_sidecar_new(&scfg) == NULL);
+#ifdef _WIN32
+    scfg.program = "C:\\Windows\\System32\\cmd.exe";
+#else
     scfg.program = "/usr/bin/true";
+#endif
     mw_sidecar_t *sc_ok = mw_sidecar_new(&scfg);
     assert(sc_ok != NULL);
     mw_sidecar_destroy(sc_ok);
@@ -458,9 +542,8 @@ TEST(port_and_single_instance) {
     uint16_t port = mw_pick_port(0);
     assert(port >= MW_FIRST_PORT && port < MW_FIRST_PORT + MW_FIRST_PORTS);
 
-    char dir_tmpl[] = "/tmp/mw-test-inst-XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
-    assert(dir != NULL);
+    char dir[512];
+    test_make_temp_dir("mw-test-inst", dir, sizeof(dir));
 
     bool already = false;
     mw_instance_t *inst = mw_instance_acquire(dir, MW_INST_FOCUS, &already);
@@ -468,6 +551,7 @@ TEST(port_and_single_instance) {
     inst_received = -1;
     mw_instance_listen(inst, on_inst_cmd, NULL);
 
+#ifndef _WIN32
     /* Partial/unrecognized command must not dispatch MW_INST_FOCUS */
     char sock_path[256];
     snprintf(sock_path, sizeof(sock_path), "%s/instance.sock", dir);
@@ -484,10 +568,20 @@ TEST(port_and_single_instance) {
         usleep(50000);
         assert(inst_received == -1);
     }
+#endif
 
     mw_instance_t *second = mw_instance_acquire(dir, MW_INST_QUIT_NOW, &already);
     assert(second == NULL && already);
 
+#ifdef _WIN32
+    for (int i = 0; i < 50 && inst_received < 0; i++) Sleep(10);
+    assert(inst_received == (int)MW_INST_QUIT_NOW);
+    int64_t t0 = mw_now_ms();
+    mw_instance_release(inst);
+    int64_t elapsed_ms = mw_now_ms() - t0;
+    assert(elapsed_ms < 1000);
+    test_rm_dir(dir);
+#else
     for (int i = 0; i < 50 && inst_received < 0; i++) usleep(10000);
     assert(inst_received == (int)MW_INST_QUIT_NOW);
 
@@ -512,8 +606,9 @@ TEST(port_and_single_instance) {
 
     char lockf[256];
     snprintf(lockf, sizeof(lockf), "%s/instance.lock", dir);
-    unlink(lockf);
-    rmdir(dir);
+    test_rm_file(lockf);
+    test_rm_dir(dir);
+#endif
 }
 
 TEST(update_sums_and_version_validation) {

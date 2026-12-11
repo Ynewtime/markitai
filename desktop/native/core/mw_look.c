@@ -295,3 +295,72 @@ char *mw_build_preload_script_linux(const char *open_print) {
         "})();\n");
     return mw_buf_detach(&b);
 }
+
+/* Windows preload script: matches desktop/web/pages.go preloadScript("windows") with
+ * subframe Ctrl+wheel guard, keyboard shortcuts (Ctrl+=/-/0, F11), Ctrl+wheel zoom,
+ * and WebView2 window.chrome.webview.postMessage JSON bridge.
+ */
+char *mw_build_preload_script_windows(const char *open_print) {
+    mw_buf_t b;
+    mw_buf_init(&b);
+    mw_buf_append_str(&b,
+        "(() => {\n"
+        "const post = (method, args) => {\n"
+        "  try {\n"
+        "    if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {\n"
+        "      window.chrome.webview.postMessage(JSON.stringify({ method, args }));\n"
+        "    }\n"
+        "  } catch {}\n"
+        "};\n"
+        "const keys = {\"=\": \"zoom-in\", \"+\": \"zoom-in\", \"-\": \"zoom-out\", \"0\": \"zoom-reset\", \"F11\": \"full-screen\"};\n"
+        "if (window.top !== window) {\n"
+        "  addEventListener(\"wheel\", (e) => { if (e.ctrlKey) e.preventDefault(); }, { capture: true, passive: false });\n"
+        "  return;\n"
+        "}\n"
+        "window.print = () => { window.open(");
+    mw_buf_append_json_escaped(&b, open_print ? open_print : "");
+    mw_buf_append_str(&b,
+        "); };\n"
+        "const workbench = location.protocol === \"http:\";\n"
+        "let token = new URLSearchParams(location.hash.slice(1)).get(\"token\");\n"
+        "if (token === null && workbench) { try { token = sessionStorage.getItem(\"markitai.service-token\"); } catch {} }\n"
+        "const doc = Math.random().toString(36).slice(2);\n"
+        "let looks = 0;\n"
+        "const look = () => {\n"
+        "  let lang = \"\", theme = \"\";\n"
+        "  try { lang = localStorage.getItem(\"markitai.lang\") || \"\"; theme = localStorage.getItem(\"markitai.theme\") || \"\"; } catch {}\n"
+        "  post(\"Look\", [lang, theme, doc, ++looks]);\n"
+        "};\n"
+        "if (workbench) {\n"
+        "  for (const name of [\"setItem\", \"removeItem\", \"clear\"]) {\n"
+        "    const original = Storage.prototype[name];\n"
+        "    Storage.prototype[name] = function (...args) {\n"
+        "      const result = original.apply(this, args);\n"
+        "      try { if (this === localStorage && (name === \"clear\" || /^markitai\\.(lang|theme)$/.test(args[0]))) look(); } catch {}\n"
+        "      return result;\n"
+        "    };\n"
+        "  }\n"
+        "}\n"
+        "addEventListener(\"pageshow\", () => {\n"
+        "  post(\"Shown\", [Number(document.body && document.body.dataset.paint) || 0, workbench ? token || \"\" : \"\"]);\n"
+        "  if (workbench) look();\n"
+        "});\n"
+        "for (const type of [\"mousedown\", \"mouseup\", \"auxclick\"]) {\n"
+        "  addEventListener(type, (e) => { if (e.button === 3 || e.button === 4) e.preventDefault(); }, true);\n"
+        "}\n"
+        "addEventListener(\"keydown\", (e) => {\n"
+        "  if (e.isComposing || e.altKey || e.metaKey) return;\n"
+        "  const plain = e.key.length === 1 && !e.shiftKey ? e.key.toLowerCase() : e.key;\n"
+        "  const name = e.key === \"F11\" ? (e.ctrlKey || e.shiftKey ? undefined : keys.F11) : e.ctrlKey ? keys[plain] : undefined;\n"
+        "  if (!name) return;\n"
+        "  e.preventDefault();\n"
+        "  post(\"Key\", [name]);\n"
+        "}, true);\n"
+        "addEventListener(\"wheel\", (e) => {\n"
+        "  if (!e.ctrlKey) return;\n"
+        "  e.preventDefault();\n"
+        "  if (e.wheelDeltaY) post(\"Wheel\", [e.wheelDeltaY]);\n"
+        "}, { capture: true, passive: false });\n"
+        "})();\n");
+    return mw_buf_detach(&b);
+}

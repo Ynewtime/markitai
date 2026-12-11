@@ -63,11 +63,11 @@ import urllib.request
 import uuid
 import zlib
 
-# The app's name (desktop/web/mygo.json): its bundle, and its folders for logs and data.
+# The app's name (desktop/native/app.json): its bundle, and its folders for logs and data.
 APP_NAME = "Markitai"
 # Where a user drags the app from its disk image.
 APPLICATIONS = Path("/Applications")
-# On Linux, desktop/web/mygo.json's slug (which names the package and its folder), linux.command
+# On Linux, desktop/native/app.json's slug (which names the package and its folder), linux.command
 # (the desktop executable & PATH symlink, kept distinct from the CLI `markitai`), and identifier
 # (which names the app's folders in HOME and its entry in the applications menu).
 SLUG = "markitai"
@@ -79,7 +79,7 @@ DRAINING = "Server stopping: draining active conversions"
 # How long the app has to start its server, to show its window and keep its port, and to quit; and
 # how long the window is left to paint the workbench before the screen is kept.
 START_SECONDS, WINDOW_SECONDS, QUIT_SECONDS, PAINT_SECONDS = 90, 30, 30, 5
-# The variable the app gives its server the token in (desktop/web/env.go).
+# The variable the app gives its server the token in (desktop/native/core/mw_sidecar.c).
 TOKEN_VARIABLE = "MARKITAI_SERVE_TOKEN"
 # The file an installed app's server converts, and what its Markdown must hold.
 PAGE_NAME = "installed.html"

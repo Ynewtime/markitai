@@ -136,7 +136,7 @@ class PrepareVersionTests(unittest.TestCase):
     def copy(self, directory):
         root = Path(directory)
         for name in ["Cargo.toml", "bindings/python/pyproject.toml", "bindings/python/README.md",
-                     "bindings/node/package.json", "desktop/web/mygo.json", "desktop/web/installer.nsh",
+                     "bindings/node/package.json", "desktop/native/app.json",
                      "server.json"]:
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_bytes((ROOT / name).read_bytes())
@@ -163,12 +163,8 @@ class PrepareVersionTests(unittest.TestCase):
             self.assertEqual(check_versions(root, "v9.8.7")["python_version"], "9.8.7")
             package = json.loads((root / "bindings/node/package.json").read_text(encoding="utf-8"))
             self.assertEqual(package["version"], "9.8.7")
-            app = json.loads((root / "desktop/web/mygo.json").read_text(encoding="utf-8"))
+            app = json.loads((root / "desktop/native/app.json").read_text(encoding="utf-8"))
             self.assertEqual(app["version"], "9.8.7")
-            self.assertEqual(
-                release_build.nsis_installer_versions((root / "desktop/web/installer.nsh").read_text(encoding="utf-8")),
-                ("9.8.7", "9.8.7.0"),
-            )
             server = json.loads((root / "server.json").read_text(encoding="utf-8"))
             self.assertEqual((server["version"], server["packages"][0]["version"]), ("9.8.7", "9.8.7"))
             self.assertIn({"--from": "markitai==9.8.7"},
@@ -178,27 +174,14 @@ class PrepareVersionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 release_build.prepare_version(root, "9.8.7", run_cargo=False)
 
-    def test_markitai_web_must_carry_the_workspace_version(self):
+    def test_markitai_desktop_must_carry_the_workspace_version(self):
         with tempfile.TemporaryDirectory() as directory:
             root, old = self.copy(directory)
-            mygo = root / "desktop/web/mygo.json"
-            mygo.write_text(mygo.read_text(encoding="utf-8").replace(f'"version": "{old}"', '"version": "0.0.1"'),
-                            encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, f"desktop/web/mygo.json says 0.0.1, Cargo.toml {old}"):
+            app_json = root / "desktop/native/app.json"
+            app_json.write_text(app_json.read_text(encoding="utf-8").replace(f'"version": "{old}"', '"version": "0.0.1"'),
+                                encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, f"desktop/native/app.json says 0.0.1, Cargo.toml {old}"):
                 check_versions(root)
-
-    def test_windows_installer_nsh_must_carry_the_workspace_version(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root, old = self.copy(directory)
-            nsh = root / "desktop/web/installer.nsh"
-            nsh.write_text(
-                nsh.read_text(encoding="utf-8").replace(f'!define MARKITAI_VERSION "{old}"',
-                                                        '!define MARKITAI_VERSION "0.0.1"'),
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(SystemExit, f"desktop/web/installer.nsh says 0.0.1/.*Cargo.toml {old}"):
-                check_versions(root)
-        self.assertEqual(release_build.windows_vi_version("2.5.0-rc.1"), "2.5.0.0")
 
     def test_refuses_development_versions(self):
         with self.assertRaises(SystemExit):
@@ -221,7 +204,7 @@ class AssetTests(unittest.TestCase):
         self.assertIn("RELEASE-NOTES.zh.md", assets)
         self.assertIn("markitai-2.0.0-cp310-abi3-manylinux_2_28_aarch64.whl", assets)
         self.assertIn("markitai-2.0.0.tar.gz", assets)
-        for pkg in ["markitai-2.0.0-arm64.dmg", "markitai-setup-2.0.0-amd64.exe",
+        for pkg in ["markitai-2.0.0-arm64.dmg", "markitai-2.0.0-amd64.msi",
                     "markitai_2.0.0_amd64.deb", "markitai-2.0.0-linux-amd64.tar.gz"]:
             self.assertIn(pkg, assets)
         # Desktop asset names match desktop_web_build.layout for every shipped platform (installers only).
@@ -230,7 +213,7 @@ class AssetTests(unittest.TestCase):
                 name
                 for platform in SHIPPED
                 for name in desktop_layout(platform, version)[2]
-                if name.endswith((".dmg", ".exe", ".deb", ".tar.gz"))
+                if name.endswith((".dmg", ".msi", ".deb", ".tar.gz"))
             }
             self.assertEqual(desktop_assets(version), from_layout)
         dual = expected_assets("2.0.0", include_xz=True)
@@ -367,7 +350,7 @@ class AssetTests(unittest.TestCase):
         gh_job = workflow.split("\n  github-release:", 1)[1].split("\n  pypi:", 1)[0]
         self.assertIn("path: desktop-assets\n", gh_job)
         self.assertIn("pattern: 'markitai-desktop-*'\n", gh_job)
-        for pat in ["markitai-*.dmg", "markitai-setup-*.exe", "markitai_*.deb", "markitai-*-linux-*.tar.gz"]:
+        for pat in ["markitai-*.dmg", "markitai-*.msi", "markitai_*.deb", "markitai-*-linux-*.tar.gz"]:
             self.assertIn(pat, gh_job)
         self.assertLess(gh_job.index("Stage desktop release packages"), gh_job.index("release_build.py licenses"))
         self.assertLess(gh_job.index("Stage desktop release packages"), gh_job.index("release_build.py sums"))

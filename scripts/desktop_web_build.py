@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Build Markitai desktop app (desktop/web/, desktop/native/) around a released markitai CLI.
+"""Build Markitai desktop app (desktop/native/) around a released markitai CLI.
 
   stage --archive PATH [--sums SHA256SUMS]
-        Replace the Git-ignored desktop/web/resources/ with the archive's
-        markitai, at <goos>-<goarch>/bin/, and the app's licences: the
-        archive's attribution under licenses/markitai/, Go's and every linked
-        module's under licenses/go/. With --sums the archive's SHA-256 must
-        be the one SHA256SUMS lists.
+        Replace the Git-ignored desktop/native/resources/ with the archive's
+        markitai, at <goos>-<goarch>/bin/, and the archive's attribution under
+        licenses/markitai/. With --sums the archive's SHA-256 must be the one
+        SHA256SUMS lists.
   build --platform darwin/arm64|linux/amd64|windows/amd64 [--e2e]
-        Build the staged app in desktop/web/build/<goos>-<goarch>/:
+        Build the staged app in desktop/native/build/<goos>-<goarch>/:
         Markitai.app and markitai-<version>-arm64.dmg for macOS; the
         markitai-desktop executable with bin/ and licenses/ beside it,
         markitai_<version>_amd64.deb,
@@ -16,15 +15,15 @@
         PKGBUILD for Linux, each installing the desktop entry as
         dev.markitai.app.desktop and linking markitai-desktop in PATH (so it
         never shadows the CLI markitai binary); Markitai.exe with bin/ and
-        licenses/ beside it and the installer
-        markitai-setup-<version>-amd64.exe for Windows. --e2e makes the
-        debug/e2e build with the automation socket, without the disk image,
-        the installer or the Linux packages, in desktop/web/build/e2e/, for
+        licenses/ beside it and the WiX v5 MSI installer
+        markitai-<version>-amd64.msi for Windows. --e2e makes the automation
+        build with the e2e control socket, without the disk image, the
+        installer or the Linux packages, in desktop/native/build/e2e/, for
         scripts/desktop_web_e2e.py: with its own identifier (".e2e" added),
         so it keeps no web view data where an installed Markitai does.
-  vet   C11/ObjC native tests and compile checks plus gofmt, go vet and go
-        test of desktop/web/ for darwin, linux and windows; tests run on this
-        system and compile for the others.
+  vet   Validate app metadata and WiX XML, compile and run desktop/native/core
+        unit tests, and compile-check both release and e2e native shells on the
+        current host platform (macOS, Linux, or Windows).
   archive-key
         Sixteen hex digits naming what a CLI archive of HEAD is built from
         (ARCHIVE_SOURCES): the workflow's cache keeps an archive under them,
@@ -32,13 +31,14 @@
 
 The input is a release-shaped CLI archive (`release_build.py cli`, or the
 GitHub release's); nothing here downloads. The app's version is the
-workspace's: `release_build.py prepare-version` writes desktop/web/mygo.json,
-and stage refuses an archive when Cargo.toml, mygo.json and the archive name
+workspace's: `release_build.py prepare-version` writes desktop/native/app.json,
+and stage refuses an archive when Cargo.toml, app.json and the archive name
 disagree. No artifact may be named like a CLI archive (markitai-cli-v...),
 which the CLI's updater and setup scripts match.
 """
 from pathlib import Path
 import argparse
+import ctypes
 import hashlib
 import io
 import json
@@ -56,8 +56,11 @@ import tempfile
 import textwrap
 import time
 import tomllib
+import uuid
+import xml.etree.ElementTree as ET
 import zlib
 
+from ci_packages import build_windows_version_res
 from cli_documentation import DOCUMENTATION_PATHS
 from package_cli_target import workspace_version
 from release_build import TARGETS, archive_attribution, archive_name, extract_release_archive
@@ -70,9 +73,9 @@ ARCHIVE_SOURCES = (".gitattributes", "Cargo.lock", "Cargo.toml", "LICENSE", "NOT
                    "licenses/", "scripts/", "tests/", "vendor/", *DOCUMENTATION_PATHS)
 # Scripts no archive is built with: the scripts' tests, the app's own, and the setup scripts the website serves.
 NOT_ARCHIVE_SOURCES = re.compile(r"scripts/(test_[^/]*\.py|desktop_web_[^/]*\.py|install/.*)")
-# The app's Go module and mygo project (Linux & Windows), and native C/ObjC shell (macOS).
-APP_DIR = "desktop/web"
-NATIVE_DIR = "desktop/native"
+# Unified native C11/ObjC desktop shell across macOS, Linux, and Windows.
+APP_DIR = "desktop/native"
+APP_CONFIG = "app.json"
 NATIVE_CORE_SOURCES = (
     "core/mw_lifecycle.c",
     "core/mw_messages.c",
@@ -103,8 +106,31 @@ NATIVE_LINUX_SOURCES = (
 NATIVE_LINUX_E2E_SOURCES = (
     "linux/mw_linux_e2e.c",
 )
-# mygo platform -> release target; the platform, "/" made "-", names mygo's
-# resource directory (resources/darwin-arm64).
+NATIVE_WINDOWS_SOURCES = (
+    "windows/mw_windows_app.c",
+    "windows/main_windows.c",
+)
+NATIVE_WINDOWS_E2E_SOURCES = (
+    "windows/mw_windows_e2e.c",
+)
+NATIVE_WINDOWS_CORE_LIBS = (
+    "advapi32.lib",
+    "ws2_32.lib",
+    "iphlpapi.lib",
+    "bcrypt.lib",
+)
+NATIVE_WINDOWS_APP_LIBS = (
+    "user32.lib",
+    "gdi32.lib",
+    "dwmapi.lib",
+    "ole32.lib",
+    "shell32.lib",
+    "shlwapi.lib",
+    "comctl32.lib",
+    *NATIVE_WINDOWS_CORE_LIBS,
+)
+# Platform -> release target; the platform, "/" made "-", names the staged
+# resource directory (resources/darwin-arm64) and build folder.
 PLATFORMS = {
     "darwin/arm64": "aarch64-apple-darwin",
     "darwin/amd64": "x86_64-apple-darwin",
@@ -113,23 +139,23 @@ PLATFORMS = {
     "windows/amd64": "x86_64-pc-windows-msvc",
     "windows/arm64": "aarch64-pc-windows-msvc",
 }
-# Built and verified this round; the others stage and compile only.
+# Built and verified on CI; the others stage and compile only.
 SHIPPED = {"darwin/arm64", "linux/amd64", "windows/amd64"}
 CLI_ASSET_PREFIX = "markitai-cli-v"
-# Licence files at a Go module's root.
-LICENCE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "PATENTS")
-# What stage records beside the resources; hidden, so mygo does not ship it.
+# What stage records beside the resources.
 STAMP = ".stage.json"
-# The e2e build's mygo project, within APP_DIR, and what it adds to the app's identifier.
-E2E_PROJECT = "build/e2e-project"
+# Suffix added to the app's identifier in --e2e builds.
 E2E_IDENTIFIER = ".e2e"
-# APP_DIR/mygo.json's name, slug (which names the artifacts), Linux command (distinct from CLI
+# APP_DIR/app.json's name, slug (which names the artifacts), Linux command (distinct from CLI
 # `markitai` so PATH symlinks never shadow it), and identifier (window class & desktop entry ID).
 APP_NAME = "Markitai"
 SLUG = "markitai"
 LINUX_COMMAND = "markitai-desktop"
 APP_ID = "dev.markitai.app"
-# The Linux entry's keys mygo build writes none of; Comment and Categories are APP_DIR/mygo.json's.
+# Fixed UUID namespace for deterministic per-user WiX license component GUIDs (matches UpgradeCode).
+WIX_COMPONENT_NAMESPACE = uuid.UUID("c5b2e9a4-7d31-4e8b-9f12-6a8c4b1d3e72")
+WIX_CULTURES = (("en-US", "1033"), ("zh-CN", "2052"), ("ja-JP", "1041"))
+# Localized and desktop-integration keys written to Linux .desktop entries.
 ENTRY_KEYS = {"Comment[zh_CN]": "把文档和网页转换为 Markdown",
               "Keywords": "Markdown;PDF;Word;PowerPoint;Excel;convert;", "StartupNotify": "true"}
 # The Debian package's long description.
@@ -171,17 +197,17 @@ def program_name(platform):
 
 
 def versions(root):
-    """(Cargo workspace version, desktop/web/mygo.json version)."""
+    """(Cargo workspace version, desktop/native/app.json version)."""
     cargo = workspace_version((root / "Cargo.toml").read_text(encoding="utf-8"))
-    app = json.loads((root / APP_DIR / "mygo.json").read_text(encoding="utf-8"))["version"]
+    app = json.loads((root / APP_DIR / APP_CONFIG).read_text(encoding="utf-8"))["version"]
     return cargo, app
 
 
 def app_version(root):
     cargo, app = versions(root)
     if cargo != app:
-        raise SystemExit(f"{APP_DIR}/mygo.json says {app}, Cargo.toml {cargo}; "
-                         f"run release_build.py prepare-version or fix {APP_DIR}/mygo.json")
+        raise SystemExit(f"{APP_DIR}/{APP_CONFIG} says {app}, Cargo.toml {cargo}; "
+                         f"run release_build.py prepare-version or fix {APP_DIR}/{APP_CONFIG}")
     return app
 
 
@@ -228,60 +254,8 @@ def probe_version(program, version):
                          f"not 'markitai {version}'" + (f"\n{stderr}" if stderr else ""))
 
 
-def go(arguments, cwd, environment=None, capture=False):
-    command = ["go", *arguments]
-    print("+ " + " ".join(command), flush=True)
-    result = subprocess.run(command, cwd=cwd, env=environment, check=False, text=True,
-                            stdout=subprocess.PIPE if capture else None)
-    if result.returncode:
-        raise SystemExit(f"{' '.join(command)} exited {result.returncode}")
-    return result.stdout
-
-
-def go_environment(platform, **extra):
-    goos, goarch = platform.split("/")
-    return dict(os.environ, GOOS=goos, GOARCH=goarch, CGO_ENABLED="0", **extra)
-
-
-def go_modules(root, platform):
-    """(path, version, directory) of every module linked into the app for `platform`."""
-    listed = go(["list", "-deps", "-f",
-                 "{{with .Module}}{{if not .Main}}{{.Path}}\t{{.Version}}\t{{.Dir}}{{end}}{{end}}", "."],
-                cwd=root / APP_DIR, environment=go_environment(platform), capture=True)
-    return sorted({tuple(line.split("\t")) for line in listed.splitlines() if line})
-
-
-def go_root():
-    return Path(go(["env", "GOROOT"], cwd=ROOT, capture=True).strip())
-
-
-def licence_files(directory):
-    return sorted(path for path in Path(directory).iterdir()
-                  if path.is_file() and path.name.upper().startswith(LICENCE_PREFIXES))
-
-
-def stage_go_licences(destination, modules, goroot):
-    """Go's licence and each module's, with a README listing them; a module without one fails."""
-    rows = []
-    for owner, version, directory in [("Go", "", goroot), *modules]:
-        if not str(directory):
-            raise SystemExit(f"{owner} {version}: go list gave no module directory; run go mod download")
-        found = licence_files(directory)
-        if not found:
-            raise SystemExit(f"{owner} {version}: no licence file in {directory}")
-        target = destination / ("go" if owner == "Go" else owner)
-        target.mkdir(parents=True, exist_ok=True)
-        for path in found:
-            shutil.copyfile(path, target / path.name)
-        where = target.relative_to(destination).as_posix()
-        rows.append(f"- {owner} {version}".rstrip() + ": " + ", ".join(f"{where}/{path.name}" for path in found))
-    (destination / "README.md").write_text(
-        "# Go licences\n\nThe Markitai desktop app is a Go program. It links the Go standard library and "
-        "these modules:\n\n" + "\n".join(rows) + "\n", encoding="utf-8")
-
-
-def stage(archive, sums=None, *, root=ROOT, modules=None, goroot=None, host_system=None):
-    """Replace desktop/web/resources with the archive's program and the app's licences. The new
+def stage(archive, sums=None, *, root=ROOT, host_system=None):
+    """Replace desktop/native/resources with the archive's program and attribution notices. The new
     resources are made apart and replace the old ones only once complete."""
     version = app_version(root)
     platform = archive_platform(archive, version)
@@ -303,10 +277,6 @@ def stage(archive, sums=None, *, root=ROOT, modules=None, goroot=None, host_syst
             path = staged / "licenses/markitai" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        if not platform.startswith(("darwin/", "linux/")):
-            stage_go_licences(staged / "licenses/go",
-                              go_modules(root, platform) if modules is None else modules,
-                              go_root() if goroot is None else goroot)
         stamp = {"version": version, "platform": platform, "archive": archive.name,
                  "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
         (staged / STAMP).write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
@@ -324,55 +294,27 @@ def check_artifacts(names):
                          + ", ".join(taken))
 
 
-def mygo_build_command(platform, e2e, goflags=""):
-    """`go tool mygo build` arguments, run in APP_DIR, and the extra environment; the e2e build of
-    E2E_PROJECT keeps the inspector the automation plugin needs, makes no disk image or installer
-    (mygo build has no flag to skip the Linux packages, which build deletes), goes to build/e2e and
-    adds its tag to `goflags`: mygo build takes tags from GOFLAGS only."""
-    arguments = ["tool", "mygo", "build", "-platform", platform]
-    if e2e:
-        return (arguments + ["-debug", "-skip-dmg", "-skip-installer", "-o", "../e2e", E2E_PROJECT],
-                {"GOFLAGS": f"{goflags} -tags=e2e".strip()})
-    return arguments, {}
-
-
-def e2e_project(root=ROOT):
-    """Write E2E_PROJECT: APP_DIR's mygo.json under the identifier plus E2E_IDENTIFIER, building the
-    APP_DIR package with its resources. WKWebView keeps website data (localStorage, caches) by the
-    bundle identifier outside HOME, so the e2e build must not share an installed app's."""
-    app = root / APP_DIR
-    project = app / E2E_PROJECT
-    if project.exists():
-        shutil.rmtree(project)
-    project.mkdir(parents=True)
-    config = json.loads((app / "mygo.json").read_text(encoding="utf-8"))
-    back = os.path.relpath(app, project)
-    config.update(identifier=config["identifier"] + E2E_IDENTIFIER, main=back,
-                  icon=os.path.join(back, config["icon"]))
-    (project / "mygo.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    try:
-        (project / "resources").symlink_to(os.path.join(back, "resources"), target_is_directory=True)
-    except OSError as error:
-        # Without Developer Mode or the symlink privilege, a junction, which mygo reads the same.
-        if os.name != "nt" or error.winerror != 1314:
-            raise
-        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(project / "resources"), str(app / "resources")],
-                       check=True, stdout=subprocess.DEVNULL)
-    return project
-
-
 def deb_version(version):
-    """mygo's Debian version of `version`: a pre-release sorts before its release with "~"."""
+    """Debian version of `version`: a pre-release sorts before its release with "~"."""
     release, dash, pre = version.removeprefix("v").partition("-")
     return (release + ("~" + pre.replace("-", ".") if dash else "")).replace("+", "~")
 
 
+def msi_version(version):
+    """3-part numeric Windows Installer ProductVersion for `version` (e.g. 2.4.1-rc.1 -> 2.4.1)."""
+    match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$", version)
+    if not match:
+        raise SystemExit(f"Unsupported version for Windows MSI ProductVersion: {version}")
+    major, minor, build_num = (int(part) for part in match.groups())
+    if major > 255 or minor > 255 or build_num > 65535:
+        raise SystemExit(f"Version {version} exceeds Windows Installer limits (255.255.65535)")
+    return f"{major}.{minor}.{build_num}"
+
+
 def layout(platform, version):
-    """What `mygo build` writes to APP_DIR/build/<goos>-<goarch>/ for `platform`: the app as it runs,
+    """What `build` writes to APP_DIR/build/<goos>-<goarch>/ for `platform`: the app as it runs,
     its markitai relative to that directory, and the packages, with the files they are made from,
-    that only a release build keeps. On Linux mygo build makes them with the e2e build too, and build
-    deletes them there; the app's icon and desktop entry beside it are the app's, as install.sh
-    installs it."""
+    that only a release build keeps."""
     goos, goarch = platform.split("/")
     program = program_name(platform)
     if goos == "darwin":
@@ -383,53 +325,8 @@ def layout(platform, version):
             f"{SLUG}_{deb_version(version)}_{goarch}.deb", f"{SLUG}-{version}-linux-{goarch}.tar.gz",
             "install.sh", "PKGBUILD", f"{SLUG}-256x256.png", f"{SLUG}-512x512.png"}
     if goos == "windows":
-        return f"{APP_NAME}.exe", f"bin/{program}", {f"{SLUG}-setup-{version}-{goarch}.exe"}
+        return f"{APP_NAME}.exe", f"bin/{program}", {f"{SLUG}-{version}-{goarch}.msi"}
     raise SystemExit(f"No app layout for {platform}")
-
-
-def desktop_entry(text):
-    """text, a desktop entry as mygo build writes it, with ENTRY_KEYS and the window's class."""
-    lines = text.rstrip("\n").split("\n")
-    for key in (*ENTRY_KEYS, "StartupWMClass"):
-        if any(line.startswith(key + "=") for line in lines):
-            raise SystemExit(f"mygo build now writes {key} in the desktop entry: drop it from desktop_web_build.py")
-    comments = [index for index, line in enumerate(lines) if line.startswith("Comment=")]
-    if len(comments) != 1:
-        raise SystemExit(f"the desktop entry has {len(comments)} Comment lines, not one: "
-                         f"set linux.comment in {APP_DIR}/mygo.json")
-    lines.insert(comments[0] + 1, "Comment[zh_CN]=" + ENTRY_KEYS["Comment[zh_CN]"])
-    lines += [f"Keywords={ENTRY_KEYS['Keywords']}", f"StartupNotify={ENTRY_KEYS['StartupNotify']}",
-              f"StartupWMClass={APP_ID}"]
-    return "\n".join(lines) + "\n"
-
-
-def replace_once(text, old, new, where):
-    if text.count(old) != 1:
-        raise SystemExit(f"{where}: expected {old!r} once, as mygo build writes it")
-    return text.replace(old, new)
-
-
-def rewrite_tar(data, changes, where, compression="gz"):
-    """data, a .tar.gz, with each regular file `changes` names as its change(body) -> (name, body)
-    makes it, and the other members as they were, written as a GNU tar: dpkg reads a name past 100
-    characters, as the attribution's are, from that format's long-name member, and refuses the
-    extended header a pax archive keeps one in ("unsupported PAX tar header type 'x'"). GNU tar,
-    bsdtar (makepkg) and Go's archive/tar (mygo's updater) read both. Each named file must be
-    there. `compression` is "gz" (level 9) or "xz" (preset 6, used for Debian's data.tar.xz)."""
-    out, seen = io.BytesIO(), set()
-    writer_args = {"compresslevel": 9} if compression == "gz" else {"preset": 6}
-    with (tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as source,
-          tarfile.open(fileobj=out, mode=f"w:{compression}", format=tarfile.GNU_FORMAT, **writer_args) as target):
-        for member in source.getmembers():
-            body = source.extractfile(member).read() if member.isfile() else None
-            if member.isfile() and member.name in changes:
-                seen.add(member.name)
-                member.name, body = changes[member.name](body)
-                member.size = len(body)
-            target.addfile(member, None if body is None else io.BytesIO(body))
-    if seen != changes.keys():
-        raise SystemExit(f"{where}: no {', '.join(sorted(changes.keys() - seen))}, as mygo build writes it")
-    return out.getvalue()
 
 
 def read_ar(data, where):
@@ -454,99 +351,6 @@ def write_ar(members):
     return bytes(out)
 
 
-def finish_linux(out, version, root=ROOT):
-    """mygo build's Linux packages in `out`, finished. The app runs as APP_ID (toolkit_linux.go),
-    but mygo build names the desktop entry after the slug, which cannot hold a dot, and writes no
-    Comment[zh_CN], Keywords, StartupNotify or StartupWMClass (linuxDesktopEntry, cmd/mygo/build.go).
-    Every copy of the entry gets those keys: beside the app and in the .tar.gz, where install.sh and
-    mygo's updater read it by the slug's name, and where install.sh, the Debian package and the
-    PKGBUILD install it, as APP_ID.desktop. Each tar it writes again is a GNU tar (rewrite_tar). The
-    Debian package gets the app's long description, the PKGBUILD the workspace's licence, which mygo build reads from
-    a package.json the app does not have, with the app's licences in /usr/share/licenses/SLUG, and
-    install.sh --uninstall removes the MIME cache it leaves with no type in it. It fails rather than
-    guess when mygo build writes any of them differently, and writes nothing until all of them hold."""
-    with open(root / "Cargo.toml", "rb") as file:
-        licence = tomllib.load(file)["workspace"]["package"]["license"]
-    goarch = out.name.removeprefix("linux-")
-    template = f"{SLUG}.desktop"
-    installed = f"usr/share/applications/{SLUG}.desktop"
-    renamed = f"usr/share/applications/{APP_ID}.desktop"
-
-    def entry(body):
-        return desktop_entry(body.decode("utf-8")).encode("utf-8")
-
-    written = {out / template: entry((out / template).read_bytes())}
-    archive = out / f"{SLUG}-{version}-linux-{goarch}.tar.gz"
-    before = archive.read_bytes()
-    written[archive] = rewrite_tar(before, {template: lambda body: (template, entry(body))}, archive.name)
-
-    script = out / "install.sh"
-    text = replace_once(script.read_bytes().decode("utf-8"), 'desktop_file="$data_home/applications/$name.desktop"',
-                        f'desktop_file="$data_home/applications/{APP_ID}.desktop"', script.name)
-    written[script] = replace_once(text, '\tupdate_databases\n\techo "Uninstalled $app_name.', (
-        '\tupdate_databases\n'
-        "\t# update-desktop-database, as install.sh ran it, made the cache; with no entry left that\n"
-        "\t# lists a type, it holds only its header.\n"
-        '\tcache="$data_home/applications/mimeinfo.cache"\n'
-        "\tif [ -f \"$cache\" ] && [ \"$(cat \"$cache\")\" = '[MIME Cache]' ]; then\n"
-        '\t\trm -f "$cache"\n'
-        "\tfi\n"
-        '\techo "Uninstalled $app_name.'), script.name).encode("utf-8")
-
-    pkgbuild = out / "PKGBUILD"
-    text = replace_once(pkgbuild.read_bytes().decode("utf-8"), "license=('LicenseRef-custom')",
-                        f"license=('{licence}')", pkgbuild.name)
-    copy = f'\tcp -dR -- bin licenses {LINUX_COMMAND} "$pkgdir"/opt/{SLUG}/\n'
-    text = replace_once(text, copy, copy + '\tinstall -d "$pkgdir"/usr/share/licenses\n'
-                        f'\tln -s ../../../opt/{SLUG}/licenses "$pkgdir"/usr/share/licenses/{SLUG}\n', pkgbuild.name)
-    inline = re.search(r"printf '%s' '(\[Desktop Entry\]\n.*?)' \|", text, re.S)
-    if not inline:
-        raise SystemExit(f"{pkgbuild.name}: no desktop entry as mygo build writes it")
-    quoted = desktop_entry(inline.group(1)).replace("'", "'\\''")
-    text = replace_once(text[:inline.start(1)] + quoted + text[inline.end(1):], f'"$pkgdir"/{installed}',
-                        f'"$pkgdir"/{renamed}', pkgbuild.name)
-    written[pkgbuild] = replace_once(text, hashlib.sha256(before).hexdigest(),
-                                     hashlib.sha256(written[archive]).hexdigest(), pkgbuild.name).encode("utf-8")
-
-    deb = out / f"{SLUG}_{deb_version(version)}_{goarch}.deb"
-    members = read_ar(deb.read_bytes(), deb.name)
-    if [header[:16].decode().strip() for header, _ in members] != ["debian-binary", "control.tar.gz", "data.tar.gz"]:
-        raise SystemExit(f"{deb.name}: not the members mygo build writes")
-    # A Debian package's members are GNU tars, as dpkg-deb writes them (rewrite_tar).
-    # Recompress data.tar.gz as data.tar.xz (LZMA2, supported by every dpkg since Debian 6)
-    # to cut the Linux .deb package size by ~30% (~9.5 MiB).
-    data = rewrite_tar(members[2][1], {"./" + installed: lambda body: ("./" + renamed, entry(body))},
-                       deb.name, compression="xz")
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:xz") as files:
-        digest = hashlib.md5(files.extractfile("./" + renamed).read()).hexdigest()
-
-    def in_control(body):
-        text = body.decode("utf-8")
-        if not re.search(r"^Maintainer: [^<>\n]+ <[^<>@\s]+@[^<>\s]+>$", text, re.M):
-            raise SystemExit(f"{deb.name}: its Maintainer is not 'Name <email>': set linux.maintainer of "
-                             f"{APP_DIR}/mygo.json")
-        description = "".join(f" {line}\n" for line in textwrap.wrap(DEB_DESCRIPTION, 76))
-        text = replace_once(text, f" {APP_NAME} is a desktop application.\n", description, f"{deb.name} control")
-        depends = re.findall(r"^Depends: .*\n", text, re.M)
-        if len(depends) != 1 or re.search(r"^Recommends:", text, re.M):
-            raise SystemExit(f"{deb.name}: its control has not one Depends and no Recommends, as mygo build "
-                             "writes it")
-        return "./control", text.replace(depends[0], depends[0] + f"Recommends: {DEB_RECOMMENDS}\n").encode("utf-8")
-
-    def in_md5sums(body):
-        text, found = re.subn(rf"^[0-9a-f]{{32}}  {re.escape(installed)}$", f"{digest}  {renamed}",
-                              body.decode("utf-8"), flags=re.M)
-        if found != 1:
-            raise SystemExit(f"{deb.name}: md5sums names {installed} {found} times")
-        return "./md5sums", text.encode("utf-8")
-
-    control = rewrite_tar(members[1][1], {"./control": in_control, "./md5sums": in_md5sums}, deb.name)
-    data_header = b"data.tar.xz".ljust(16) + members[2][0][16:]
-    written[deb] = write_ar([members[0], (members[1][0], control), (data_header, data)])
-    for path, body in written.items():
-        path.write_bytes(body)
-
-
 def run_cmd(command, cwd=None, environment=None):
     print("+ " + " ".join(str(part) for part in command), flush=True)
     result = subprocess.run([str(part) for part in command], cwd=cwd, env=environment, check=False, text=True)
@@ -555,10 +359,10 @@ def run_cmd(command, cwd=None, environment=None):
 
 
 def macos_clang_command(root, platform, output, e2e=False, min_version="13.0"):
-    """`clang` invocation compiling the native macOS C99/ObjC Markitai binary."""
+    """`clang` invocation compiling the native macOS C11/ObjC Markitai binary."""
     _, goarch = platform.split("/")
     clang_arch = {"arm64": "arm64", "amd64": "x86_64"}[goarch]
-    native = root / NATIVE_DIR
+    native = root / APP_DIR
     sources = [native / rel for rel in NATIVE_CORE_SOURCES + NATIVE_MACOS_SOURCES]
     if e2e:
         sources += [native / rel for rel in NATIVE_MACOS_E2E_SOURCES]
@@ -602,7 +406,7 @@ def make_icns(png_path, icns_path):
 
 
 def macos_info_plist(config, version, e2e=False):
-    """Build Contents/Info.plist dict matching mygo.json metadata."""
+    """Build Contents/Info.plist dict matching app.json metadata."""
     name = config["name"]
     identifier = config["identifier"] + (E2E_IDENTIFIER if e2e else "")
     macos = config.get("macos", {})
@@ -759,7 +563,7 @@ def make_macos_dmg(app_bundle, dmg_path, volume_name):
 def build_macos_native(platform, version, e2e, root, out):
     """Compile and package the native macOS C/ObjC Markitai.app (and ULMO .dmg when not e2e)."""
     app_dir = root / APP_DIR
-    config = json.loads((app_dir / "mygo.json").read_text(encoding="utf-8"))
+    config = json.loads((app_dir / APP_CONFIG).read_text(encoding="utf-8"))
     app_name = config["name"]
     min_ver = config.get("macos", {}).get("minimumSystemVersion", "13.0")
     goarch = platform.split("/")[1]
@@ -811,7 +615,7 @@ def build_macos_native(platform, version, e2e, root, out):
 def linux_cc_command(root, output, e2e=False, cc=None):
     """C11 compiler invocation for the native dlopen GTK3/WebKitGTK Linux Markitai binary."""
     compiler = cc or shutil.which("cc") or shutil.which("gcc") or "clang"
-    native = root / NATIVE_DIR
+    native = root / APP_DIR
     sources = [native / rel for rel in NATIVE_CORE_SOURCES + NATIVE_LINUX_SOURCES]
     if e2e:
         sources += [native / rel for rel in NATIVE_LINUX_E2E_SOURCES]
@@ -1088,11 +892,11 @@ def linux_install_sh(config, version, goarch):
 def build_linux_native(platform, version, e2e, root, out):
     """Compile and package the native C11 dlopen GTK3/WebKitGTK Markitai for Linux."""
     app_dir = root / APP_DIR
-    config = json.loads((app_dir / "mygo.json").read_text(encoding="utf-8"))
+    config = json.loads((app_dir / APP_CONFIG).read_text(encoding="utf-8"))
     linux = config["linux"]
     maintainer = linux.get("maintainer", "")
     if not re.fullmatch(r"[^<>\n]+ <[^<>@\s]+@[^<>\s]+>", maintainer):
-        raise SystemExit(f"linux.maintainer is not 'Name <email>': set linux.maintainer of {APP_DIR}/mygo.json")
+        raise SystemExit(f"linux.maintainer is not 'Name <email>': set linux.maintainer of {APP_DIR}/{APP_CONFIG}")
     with open(root / "Cargo.toml", "rb") as file:
         licence = tomllib.load(file)["workspace"]["package"]["license"]
     goarch = platform.split("/")[1]
@@ -1247,6 +1051,430 @@ def build_linux_native(platform, version, e2e, root, out):
     (out / "PKGBUILD").write_text(pkgbuild, encoding="utf-8")
 
 
+# ---- Windows native shell (C11/Win32/WebView2) + PE resources + WiX v5 MSI ----
+
+def make_ico_frames(png_path, sizes=(16, 32, 48, 256)):
+    """Downscale an RGBA PNG into (size, png_bytes) frames for Windows ICO / RT_ICON resources."""
+    frames = []
+    with tempfile.TemporaryDirectory() as work:
+        for sz in sizes:
+            out = Path(work) / f"icon_{sz}.png"
+            resize_rgba_png(png_path, out, sz)
+            frames.append((sz, out.read_bytes()))
+    return frames
+
+
+def build_ico_bytes(frames):
+    """Assemble a Windows PNG-in-ICO file from (size, png_bytes) frames."""
+    out = bytearray(struct.pack("<HHH", 0, 1, len(frames)))
+    offset = 6 + 16 * len(frames)
+    for sz, png in frames:
+        dim = 0 if sz >= 256 else sz
+        out.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png), offset))
+        offset += len(png)
+    for _, png in frames:
+        out.extend(png)
+    return bytes(out)
+
+
+def _win_res_record(res_type, res_id, payload, lang=0x0409):
+    """Single 32-bit Windows .RES resource record (4-byte aligned)."""
+    rec = bytearray(struct.pack("<IIHHHHIHHII", len(payload), 32, 0xFFFF, res_type, 0xFFFF, res_id,
+                                0, 0x0030, lang, 0, 0))
+    rec.extend(payload)
+    while len(rec) % 4:
+        rec.append(0)
+    return bytes(rec)
+
+
+def windows_manifest_xml(app_id=APP_ID, description=APP_NAME):
+    """Application manifest enabling ComCtl32 v6, asInvoker, Windows 10/11 compat, PerMonitorV2 DPI and long paths."""
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\n'
+        f'  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="{app_id}" type="win32"/>\n'
+        f'  <description>{description}</description>\n'
+        '  <dependency>\n'
+        '    <dependentAssembly>\n'
+        '      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"\n'
+        '                        processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>\n'
+        '    </dependentAssembly>\n'
+        '  </dependency>\n'
+        '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">\n'
+        '    <security>\n'
+        '      <requestedPrivileges>\n'
+        '        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>\n'
+        '      </requestedPrivileges>\n'
+        '    </security>\n'
+        '  </trustInfo>\n'
+        '  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">\n'
+        '    <application>\n'
+        '      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>\n'
+        '    </application>\n'
+        '  </compatibility>\n'
+        '  <application xmlns="urn:schemas-microsoft-com:asm.v3">\n'
+        '    <windowsSettings>\n'
+        '      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>\n'
+        '      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>\n'
+        '      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>\n'
+        '    </windowsSettings>\n'
+        '  </application>\n'
+        '</assembly>\n'
+    )
+
+
+def build_windows_app_res(version, frames, copyright_text="Copyright (c) 2026 Ynewtime", e2e=False):
+    """Build a 32-bit Windows .RES file containing RT_VERSION, RT_ICON, RT_GROUP_ICON, and RT_MANIFEST."""
+    res = bytearray(build_windows_version_res(
+        version=version,
+        file_description=APP_NAME,
+        original_filename=f"{APP_NAME}.exe",
+        product_name=APP_NAME,
+        company_name="Ynewtime",
+        legal_copyright=copyright_text,
+    ))
+    if frames:
+        grp = bytearray(struct.pack("<HHH", 0, 1, len(frames)))
+        for idx, (sz, png) in enumerate(frames, start=1):
+            res.extend(_win_res_record(3, idx, png))
+            dim = 0 if sz >= 256 else sz
+            grp.extend(struct.pack("<BBBBHHIH", dim, dim, 0, 0, 1, 32, len(png), idx))
+        res.extend(_win_res_record(14, 1, bytes(grp)))
+    manifest = windows_manifest_xml(APP_ID + (E2E_IDENTIFIER if e2e else ""), APP_NAME)
+    res.extend(_win_res_record(24, 1, manifest.encode("utf-8")))
+    return bytes(res)
+
+
+def license_to_rtf(text):
+    """Convert plain-text LICENSE to RTF for WiX WixUI_InstallDir license dialog."""
+    escaped = text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    lines = [line.rstrip() + "\\par" for line in escaped.splitlines()]
+    return "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\fs18 " + "\n".join(lines) + "\n}"
+
+
+def generate_licenses_wxs(licenses_dir, out_wxs):
+    """Generate a WiX v4/v5 fragment installing every attribution file under LicensesFolder with
+    deterministic UUIDv5 component GUIDs, HKCU RegistryValue KeyPaths (ICE38) and RemoveFolder (ICE64)."""
+    def safe_id(prefix, rel):
+        return f"{prefix}_{hashlib.sha256(rel.encode('utf-8')).hexdigest()[:12]}"
+
+    def det_guid(key):
+        return str(uuid.uuid5(WIX_COMPONENT_NAMESPACE, key)).upper()
+
+    def xml_escape(value):
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+    comp_ids = []
+
+    def walk_dir(directory, rel_prefix, indent):
+        lines = []
+        dirs = sorted(p for p in directory.iterdir() if p.is_dir())
+        files = sorted(p for p in directory.iterdir() if p.is_file())
+        dir_key = rel_prefix or "root"
+        dir_comp_id = safe_id("LicDirComp", dir_key)
+        comp_ids.append(dir_comp_id)
+        lines.append(f'{indent}<Component Id="{dir_comp_id}" Guid="{det_guid("dir:" + dir_key)}">')
+        lines.append(f'{indent}  <RegistryValue Root="HKCU" Key="Software\\Ynewtime\\Markitai\\Files" '
+                     f'Name="{safe_id("dir", dir_key)}" Type="integer" Value="1" KeyPath="yes" />')
+        rm_id = safe_id("RmDir", rel_prefix) if rel_prefix else "RmLicensesRoot"
+        lines.append(f'{indent}  <RemoveFolder Id="{rm_id}" On="uninstall" />')
+        lines.append(f'{indent}</Component>')
+        for path in files:
+            rel = f"{rel_prefix}/{path.name}" if rel_prefix else path.name
+            comp_id = safe_id("LicComp", rel)
+            comp_ids.append(comp_id)
+            fid = safe_id("LicFile", rel)
+            lines.append(f'{indent}<Component Id="{comp_id}" Guid="{det_guid("file:" + rel)}">')
+            lines.append(f'{indent}  <File Id="{fid}" Source="{xml_escape(str(path))}" />')
+            lines.append(f'{indent}  <RegistryValue Root="HKCU" Key="Software\\Ynewtime\\Markitai\\Files" '
+                         f'Name="{safe_id("lic", rel)}" Type="integer" Value="1" KeyPath="yes" />')
+            lines.append(f'{indent}</Component>')
+        for sub in dirs:
+            sub_rel = f"{rel_prefix}/{sub.name}" if rel_prefix else sub.name
+            did = safe_id("LicDir", sub_rel)
+            lines.append(f'{indent}<Directory Id="{did}" Name="{xml_escape(sub.name)}">')
+            lines.extend(walk_dir(sub, sub_rel, indent + "  "))
+            lines.append(f'{indent}</Directory>')
+        return lines
+
+    body = walk_dir(Path(licenses_dir), "", "      ")
+    xml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">',
+        '  <Fragment>',
+        '    <DirectoryRef Id="LicensesFolder">',
+        *body,
+        '    </DirectoryRef>',
+        '    <ComponentGroup Id="LicensesGroup">',
+        *[f'      <ComponentRef Id="{cid}" />' for cid in comp_ids],
+        '    </ComponentGroup>',
+        '  </Fragment>',
+        '</Wix>',
+    ]
+    Path(out_wxs).write_text("\n".join(xml) + "\n", encoding="utf-8")
+
+
+def find_vcvars64():
+    """Return path to Visual Studio vcvars64.bat, or None when cl.exe is already on PATH."""
+    if shutil.which("cl"):
+        return None
+    vswhere = (Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+               / "Microsoft Visual Studio" / "Installer" / "vswhere.exe")
+    if vswhere.is_file():
+        res = subprocess.run(
+            [str(vswhere), "-latest", "-products", "*",
+             "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+             "-property", "installationPath"],
+            capture_output=True, text=True, check=False,
+        )
+        lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        if lines:
+            cand = Path(lines[0]) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+            if cand.is_file():
+                return cand
+    for base in (
+        Path(r"C:\Program Files\Microsoft Visual Studio"),
+        Path(r"C:\Program Files (x86)\Microsoft Visual Studio"),
+    ):
+        if base.is_dir():
+            for cand in sorted(base.glob("*/*/VC/Auxiliary/Build/vcvars64.bat"), reverse=True):
+                if cand.is_file():
+                    return cand
+    raise SystemExit("MSVC cl.exe not on PATH and vcvars64.bat not found; install Visual Studio C++ Build Tools")
+
+
+def msvc_environment():
+    """Return an environment dict with MSVC x64 tools (cl, link, Windows SDK) on PATH/INCLUDE/LIB."""
+    vcvars = find_vcvars64()
+    if vcvars is None:
+        return dict(os.environ)
+    with tempfile.TemporaryDirectory() as work:
+        bat = Path(work) / "vcvars_dump.bat"
+        bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul || exit /b %ERRORLEVEL%\r\nset\r\n', encoding="utf-8")
+        res = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(bat)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+        )
+    if res.returncode != 0:
+        raise SystemExit(f"vcvars64.bat failed ({res.returncode}): {res.stderr or res.stdout}")
+    env = {}
+    for line in res.stdout.splitlines():
+        name, sep, value = line.partition("=")
+        if sep and name:
+            env[name] = value
+    return env
+
+
+def find_wix():
+    """Locate the WiX v5 CLI executable (WIX_BIN env, PATH, or global dotnet tools)."""
+    explicit = os.environ.get("WIX_BIN")
+    if explicit and Path(explicit).is_file():
+        return explicit
+    found = shutil.which("wix")
+    if found:
+        return found
+    dotnet_wix = Path.home() / ".dotnet" / "tools" / "wix.exe"
+    if dotnet_wix.is_file():
+        return str(dotnet_wix)
+    raise SystemExit("WiX Toolset v5 (`wix`) not found; install via "
+                     "`dotnet tool install --global wix --version 5.0.2` and add "
+                     "`WixToolset.UI.wixext` + `WixToolset.Util.wixext`")
+
+
+def msvc_cl(env):
+    """Resolve cl.exe inside `env`'s PATH (CreateProcess on Windows searches the parent PATH, not env)."""
+    path_val = next((v for k, v in env.items() if k.lower() == "path"), None)
+    return shutil.which("cl", path=path_val) or "cl"
+
+
+def windows_cl_command(root, output, obj_dir, res_path=None, e2e=False, cl="cl"):
+    """MSVC `cl` invocation compiling the native C11/Win32/WebView2 Windows Markitai binary."""
+    native = root / APP_DIR
+    sources = [native / rel for rel in NATIVE_CORE_SOURCES + NATIVE_WINDOWS_SOURCES]
+    if e2e:
+        sources += [native / rel for rel in NATIVE_WINDOWS_E2E_SOURCES]
+    obj_prefix = str(obj_dir).rstrip("\\/") + "\\"
+    cmd = [
+        cl,
+        "/nologo",
+        "/std:c11",
+        "/W4",
+        "/WX",
+        *(["/Od", "/DMARKITAI_E2E=1"] if e2e else ["/O2", "/GL"]),
+        "/DUNICODE",
+        "/D_UNICODE",
+        "/DWIN32_LEAN_AND_MEAN",
+        "/D_CRT_SECURE_NO_WARNINGS",
+        f"/I{native / 'core'}",
+        f"/I{native / 'windows'}",
+        *[str(s) for s in sources],
+        f"/Fe:{output}",
+        f"/Fo:{obj_prefix}",
+        "/link",
+        "/SUBSYSTEM:WINDOWS",
+        *([] if e2e else ["/LTCG", "/OPT:REF", "/OPT:ICF"]),
+    ]
+    if res_path is not None:
+        cmd.append(str(res_path))
+    cmd.extend(NATIVE_WINDOWS_APP_LIBS)
+    return cmd
+
+
+def embed_msi_transforms(base_msi, transforms, arch="x64"):
+    """Generate localized .mst transforms against `base_msi`, embed them in `_Storages`,
+    and update SummaryInformation Template so Windows Installer selects the UI language automatically."""
+    msi = ctypes.WinDLL("msi")
+    msidbopen_readonly = ctypes.c_wchar_p(0)
+    msidbopen_transact = ctypes.c_wchar_p(1)
+
+    h_base = ctypes.c_uint32()
+    rc = msi.MsiOpenDatabaseW(str(base_msi), msidbopen_transact, ctypes.byref(h_base))
+    if rc != 0:
+        raise SystemExit(f"MsiOpenDatabaseW({base_msi}) failed: {rc}")
+    try:
+        lcids = ["1033"]
+        for lcid, loc_msi, mst_path in transforms:
+            h_loc = ctypes.c_uint32()
+            rc = msi.MsiOpenDatabaseW(str(loc_msi), msidbopen_readonly, ctypes.byref(h_loc))
+            if rc != 0:
+                raise SystemExit(f"MsiOpenDatabaseW({lcid}) failed: {rc}")
+            try:
+                rc = msi.MsiDatabaseGenerateTransformW(h_loc, h_base, str(mst_path), 0, 0)
+                if rc != 0:
+                    raise SystemExit(f"MsiDatabaseGenerateTransformW({lcid}) failed: {rc}")
+                rc = msi.MsiCreateTransformSummaryInfoW(h_loc, h_base, str(mst_path), 0, 0)
+                if rc != 0:
+                    raise SystemExit(f"MsiCreateTransformSummaryInfoW({lcid}) failed: {rc}")
+            finally:
+                msi.MsiCloseHandle(h_loc)
+
+            h_view = ctypes.c_uint32()
+            rc = msi.MsiDatabaseOpenViewW(h_base, "INSERT INTO `_Storages` (`Name`, `Data`) VALUES (?, ?)",
+                                          ctypes.byref(h_view))
+            if rc != 0:
+                raise SystemExit(f"MsiDatabaseOpenViewW(_Storages) failed: {rc}")
+            try:
+                h_rec = msi.MsiCreateRecord(2)
+                msi.MsiRecordSetStringW(h_rec, 1, str(lcid))
+                rc = msi.MsiRecordSetStreamW(h_rec, 2, str(mst_path))
+                if rc != 0:
+                    raise SystemExit(f"MsiRecordSetStreamW({lcid}) failed: {rc}")
+                rc = msi.MsiViewExecute(h_view, h_rec)
+                msi.MsiCloseHandle(h_rec)
+                if rc != 0:
+                    raise SystemExit(f"MsiViewExecute({lcid}) failed: {rc}")
+            finally:
+                msi.MsiCloseHandle(h_view)
+            lcids.append(str(lcid))
+
+        h_sum = ctypes.c_uint32()
+        rc = msi.MsiGetSummaryInformationW(h_base, None, 1, ctypes.byref(h_sum))
+        if rc != 0:
+            raise SystemExit(f"MsiGetSummaryInformationW failed: {rc}")
+        try:
+            vt_lpstr = 30
+            tpl = f"{arch};" + ",".join(lcids)
+            rc = msi.MsiSummaryInfoSetPropertyW(h_sum, 7, vt_lpstr, 0, None, tpl)
+            if rc != 0:
+                raise SystemExit(f"MsiSummaryInfoSetPropertyW(Template) failed: {rc}")
+            rc = msi.MsiSummaryInfoPersist(h_sum)
+            if rc != 0:
+                raise SystemExit(f"MsiSummaryInfoPersist failed: {rc}")
+        finally:
+            msi.MsiCloseHandle(h_sum)
+
+        rc = msi.MsiDatabaseCommit(h_base)
+        if rc != 0:
+            raise SystemExit(f"MsiDatabaseCommit failed: {rc}")
+    finally:
+        msi.MsiCloseHandle(h_base)
+
+
+def build_windows_native(platform, version, e2e, root, out):
+    """Compile the native C11/Win32/WebView2 Markitai.exe with PE resources and package the WiX v5 MSI."""
+    app_dir = root / APP_DIR
+    config = json.loads((app_dir / APP_CONFIG).read_text(encoding="utf-8"))
+    goarch = platform.split("/")[1]
+    wix_arch = {"amd64": "x64", "arm64": "arm64"}[goarch]
+    msi_tpl_arch = {"amd64": "x64", "arm64": "Arm64"}[goarch]
+    copyright_text = config.get("copyright", "Copyright (c) 2026 Ynewtime")
+
+    out.mkdir(parents=True, exist_ok=True)
+    staged_res = app_dir / "resources"
+    staged_cli = staged_res / resources_dir(platform) / "bin" / program_name(platform)
+    bin_dir = out / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    bundled_cli = bin_dir / program_name(platform)
+    shutil.copyfile(staged_cli, bundled_cli)
+    bundled_cli.chmod(0o755)
+
+    staged_licenses = staged_res / "licenses" / "markitai"
+    if staged_licenses.is_dir():
+        shutil.copytree(staged_licenses, out / "licenses" / "markitai")
+    else:
+        (out / "licenses" / "markitai").mkdir(parents=True, exist_ok=True)
+
+    icon_src = (app_dir / config["icon"]).resolve()
+    frames = make_ico_frames(icon_src) if icon_src.is_file() else []
+    env = msvc_environment()
+
+    with tempfile.TemporaryDirectory() as work_str:
+        work = Path(work_str)
+        obj_dir = work / "obj"
+        obj_dir.mkdir()
+        ico_path = work / f"{APP_NAME}.ico"
+        if frames:
+            ico_path.write_bytes(build_ico_bytes(frames))
+        res_path = work / f"{APP_NAME}.res"
+        res_path.write_bytes(build_windows_app_res(version, frames, copyright_text=copyright_text, e2e=e2e))
+
+        exe_path = out / f"{APP_NAME}.exe"
+        run_cmd(windows_cl_command(root, exe_path, obj_dir, res_path=res_path, e2e=e2e, cl=msvc_cl(env)),
+                cwd=root, environment=env)
+
+        if e2e:
+            return
+
+        wix = find_wix()
+        wix_dir = app_dir / "windows" / "wix"
+        cab_cache = work / "cabcache"
+        cab_cache.mkdir()
+        license_src = root / "LICENSE"
+        lic_rtf = work / "License.rtf"
+        lic_rtf.write_text(license_to_rtf(license_src.read_text(encoding="utf-8")), encoding="utf-8")
+        lic_wxs = work / "licenses.wxs"
+        generate_licenses_wxs(out / "licenses", lic_wxs)
+
+        product_ver = msi_version(version)
+        msis = {}
+        for culture, _lcid in WIX_CULTURES:
+            loc_msi = work / f"{SLUG}-{culture}.msi"
+            run_cmd([
+                wix, "build", "-arch", wix_arch,
+                "-cc", str(cab_cache),
+                "-ext", "WixToolset.UI.wixext",
+                "-ext", "WixToolset.Util.wixext",
+                "-culture", culture,
+                "-loc", str(wix_dir / f"{culture}.wxl"),
+                "-d", f"MsiVersion={product_ver}",
+                "-d", f"StageDir={out}",
+                "-d", f"IconPath={ico_path}",
+                "-d", f"LicenseRtf={lic_rtf}",
+                str(wix_dir / "Markitai.wxs"),
+                str(lic_wxs),
+                "-o", str(loc_msi),
+            ], cwd=root)
+            msis[culture] = loc_msi
+
+        final_msi = out / f"{SLUG}-{version}-{goarch}.msi"
+        shutil.copyfile(msis["en-US"], final_msi)
+        transforms = [
+            (lcid, msis[culture], work / f"{culture}.mst")
+            for culture, lcid in WIX_CULTURES if culture != "en-US"
+        ]
+        embed_msi_transforms(final_msi, transforms, arch=msi_tpl_arch)
+
+
 def build(platform, e2e=False, *, root=ROOT):
     if platform not in SHIPPED:
         raise SystemExit(f"This round builds {', '.join(sorted(SHIPPED))}, not {platform}")
@@ -1266,10 +1494,7 @@ def build(platform, e2e=False, *, root=ROOT):
     elif platform.startswith("linux/"):
         build_linux_native(platform, version, e2e, root, out)
     else:
-        arguments, extra = mygo_build_command(platform, e2e, os.environ.get("GOFLAGS", ""))
-        if e2e:
-            e2e_project(root)
-        go(arguments, cwd=root / APP_DIR, environment=dict(os.environ, **extra))
+        build_windows_native(platform, version, e2e, root, out)
     app, program, packages = layout(platform, version)
     if e2e:
         for name in packages:
@@ -1287,62 +1512,77 @@ def build(platform, e2e=False, *, root=ROOT):
 
 
 def vet_native(root=ROOT):
-    """Compile and run desktop/native/core unit tests and native host shell compile checks."""
-    native = root / NATIVE_DIR
+    """Validate metadata & WiX XML, run desktop/native/core unit tests, and compile-check host shells."""
+    native = root / APP_DIR
+    version = app_version(root)
+    msi_version(version)
+    wix_dir = native / "windows" / "wix"
+    if wix_dir.is_dir():
+        for xml_path in sorted(wix_dir.glob("*.wx[sl]")):
+            if xml_path.name.startswith("."):
+                continue
+            try:
+                ET.parse(xml_path)
+            except ET.ParseError as error:
+                raise SystemExit(f"{xml_path.relative_to(root)}: invalid XML: {error}") from None
+
     if not (native / "core/mw_test.c").is_file():
         return
     native_host = host_platform()
-    if not (native_host.startswith("darwin/") or native_host.startswith("linux/")):
-        return
-    cc = "clang" if native_host.startswith("darwin/") else (shutil.which("cc") or shutil.which("gcc") or "clang")
     core_sources = [str(native / rel) for rel in NATIVE_CORE_SOURCES]
-    with tempfile.TemporaryDirectory() as work:
-        test_bin = Path(work) / "mw_test"
-        run_cmd([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-                 f"-I{native / 'core'}", *core_sources, str(native / "core/mw_test.c"),
-                 "-lpthread", "-lm", "-o", str(test_bin)], cwd=root)
-        run_cmd([str(test_bin)], cwd=root)
-        if native_host.startswith("darwin/"):
-            run_cmd(macos_clang_command(root, native_host, Path(work) / "mw-release", e2e=False), cwd=root)
-            run_cmd(macos_clang_command(root, native_host, Path(work) / "mw-e2e", e2e=True), cwd=root)
-        elif native_host.startswith("linux/"):
-            run_cmd(linux_cc_command(root, Path(work) / "mw-release", e2e=False, cc=cc), cwd=root)
-            run_cmd(linux_cc_command(root, Path(work) / "mw-e2e", e2e=True, cc=cc), cwd=root)
+    with tempfile.TemporaryDirectory() as work_str:
+        work = Path(work_str)
+        if native_host.startswith(("darwin/", "linux/")):
+            cc = "clang" if native_host.startswith("darwin/") else (shutil.which("cc") or shutil.which("gcc") or "clang")
+            test_bin = work / "mw_test"
+            run_cmd([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                     f"-I{native / 'core'}", *core_sources, str(native / "core/mw_test.c"),
+                     "-lpthread", "-lm", "-o", str(test_bin)], cwd=root)
+            run_cmd([str(test_bin)], cwd=root)
+            if native_host.startswith("darwin/"):
+                run_cmd(macos_clang_command(root, native_host, work / "mw-release", e2e=False), cwd=root)
+                run_cmd(macos_clang_command(root, native_host, work / "mw-e2e", e2e=True), cwd=root)
+            else:
+                run_cmd(linux_cc_command(root, work / "mw-release", e2e=False, cc=cc), cwd=root)
+                run_cmd(linux_cc_command(root, work / "mw-e2e", e2e=True, cc=cc), cwd=root)
+        elif native_host.startswith("windows/"):
+            env = msvc_environment()
+            cl_exe = msvc_cl(env)
+            test_obj = work / "test_obj"
+            test_obj.mkdir()
+            test_exe = work / "mw_test.exe"
+            run_cmd([
+                cl_exe, "/nologo", "/std:c11", "/W4", "/WX", "/O2",
+                "/DUNICODE", "/D_UNICODE", "/DWIN32_LEAN_AND_MEAN", "/D_CRT_SECURE_NO_WARNINGS",
+                f"/I{native / 'core'}", *core_sources, str(native / "core/mw_test.c"),
+                f"/Fe:{test_exe}", f"/Fo:{str(test_obj).rstrip(chr(92))}\\",
+                "/link", "/SUBSYSTEM:CONSOLE", *NATIVE_WINDOWS_CORE_LIBS,
+            ], cwd=root, environment=env)
+            run_cmd([str(test_exe)], cwd=root, environment=env)
+            res_path = work / "vet.res"
+            res_path.write_bytes(build_windows_app_res(version, []))
+            for label, is_e2e in (("rel", False), ("e2e", True)):
+                obj = work / f"obj_{label}"
+                obj.mkdir()
+                run_cmd(windows_cl_command(root, work / f"mw-{label}.exe", obj, res_path=res_path, e2e=is_e2e, cl=cl_exe),
+                        cwd=root, environment=env)
 
 
 def vet(root=ROOT):
     vet_native(root)
-    app = root / APP_DIR
-    gofmt = go_root() / "bin" / ("gofmt.exe" if os.name == "nt" else "gofmt")
-    unformatted = subprocess.run([str(gofmt), "-l", "."], cwd=app, capture_output=True, text=True,
-                                 check=True).stdout.split()
-    if unformatted:
-        raise SystemExit("gofmt would change: " + ", ".join(unformatted))
-    native = host_platform()
-    for system in ["darwin", "linux", "windows"]:
-        platform = native if native.startswith(system + "/") else f"{system}/amd64"
-        environment = go_environment(platform)
-        go(["vet", "./..."], cwd=app, environment=environment)
-        if platform == native:
-            go(["vet", "-tags", "e2e", "./..."], cwd=app, environment=environment)
-            go(["test", "-count=1", "./..."], cwd=app, environment=environment)
-        else:
-            with tempfile.TemporaryDirectory() as work:
-                go(["test", "-c", "-o", str(Path(work) / "web.test"), "."], cwd=app,
-                   environment=environment)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     staging = commands.add_parser("stage",
-                                  help=f"put a release archive's markitai and the licences in {APP_DIR}/resources")
+                                  help=f"put a release archive's markitai and attribution notices in {APP_DIR}/resources")
     staging.add_argument("--archive", type=Path, required=True)
     staging.add_argument("--sums", type=Path, help="the release's SHA256SUMS")
     building = commands.add_parser("build", help="build the app from the staged resources")
     building.add_argument("--platform", required=True, choices=sorted(SHIPPED))
-    building.add_argument("--e2e", action="store_true", help="the -debug build scripts/desktop_web_e2e.py drives")
-    commands.add_parser("vet", help="gofmt, go vet and go test for darwin, linux and windows")
+    building.add_argument("--e2e", action="store_true", help="the automation build scripts/desktop_web_e2e.py drives")
+    commands.add_parser("vet", help="validate metadata/WiX XML, run core C tests and compile-check host shells")
     commands.add_parser("archive-key", help="name what a CLI archive of HEAD is built from")
     args = parser.parse_args(argv)
     if args.command == "stage":

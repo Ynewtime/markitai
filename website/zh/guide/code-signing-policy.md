@@ -6,7 +6,7 @@ Windows 发布产物的免费代码签名由 [SignPath.io](https://about.signpat
 
 ## 签名范围与构建溯源
 
-- 已签名的 Windows 发布产物（`markitai-setup-<version>-amd64.exe` 及 Windows CLI 压缩包 `markitai-cli-v<version>-*-pc-windows-msvc.zip`）全部在 GitHub 官方托管的 Actions runner 上从 [Ynewtime/markitai](https://github.com/Ynewtime/markitai) `main` 分支的发布 tag 自动构建，并包含一致的 PE 版本元数据（`ProductName = Markitai`，`ProductVersion = <version>`）。
+- 已签名的 Windows 发布产物（`markitai-<version>-amd64.msi` 及 Windows CLI 压缩包 `markitai-cli-v<version>-*-pc-windows-msvc.zip`）全部在 GitHub 官方托管的 Actions runner 上从 [Ynewtime/markitai](https://github.com/Ynewtime/markitai) `main` 分支的发布 tag 自动构建，并包含一致的 PE 版本元数据（`ProductName = Markitai`，`ProductVersion = <version>`）。
 - 每次发布同时提供 `SHA256SUMS` 校验文件与 [GitHub 构建溯源证明（Build Provenance Attestations）](https://github.com/Ynewtime/markitai/attestations)。
 - SignPath 签名启用前的历史版本，以及 macOS 与 Linux 安装包/压缩包仍为未签名/未公证构建；运行前请先核对 `SHA256SUMS`（见[快速开始](/zh/guide/getting-started)）。
 

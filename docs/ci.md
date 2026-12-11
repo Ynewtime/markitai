@@ -25,7 +25,7 @@ Workflows under `.github/workflows/` validate source builds, cross-platform CLI 
 | `wheel` | Builds & smoke-tests 6 `cp310-abi3` wheels with full license set |
 | `smoke-intel` | Runs cross-compiled `x86_64-apple-darwin` archive + wheel checks on Intel Mac |
 | `sdist` | Builds sdist (including vendored `[patch.crates-io]` crates & notices) and verifies pip build from it |
-| `desktop` | Builds and install-checks Markitai Desktop packages (`darwin-arm64` `.dmg`, `linux-amd64` `.deb`/`.tar.gz`, `windows-amd64` `-setup-*.exe`) around this run's `cli` archives via `desktop-web.yml` (`archive: artifact`, 14-day artifacts) on both dry runs and publish runs |
+| `desktop` | Builds and install-checks Markitai Desktop packages (`darwin-arm64` `.dmg`, `linux-amd64` `.deb`/`.tar.gz`, `windows-amd64` `.msi`) around this run's `cli` archives via `desktop-web.yml` (`archive: artifact`, 14-day artifacts) on both dry runs and publish runs |
 | `github-release` | Compares archive/wheel licenses, stages CLI/wheel/sdist/desktop packages + `RELEASE-NOTES[.zh].md`, generates `SHA256SUMS` and attestations, and publishes Release |
 | `pypi` / `mcp-registry` / `website` | Publishes 6 wheels (no sdist) via PyPI OIDC + PEP 740, publishes `server.json` to MCP Registry, and triggers `deploy-website.yml` |
 
@@ -33,7 +33,7 @@ On failed tag runs, use **Re-run failed jobs** within 14 days (never start a fre
 
 ### The release commit
 
-1. Run `python3 scripts/release_build.py prepare-version X.Y.Z` (updates `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `bindings/node/package.json`, `server.json`, `desktop/web/mygo.json`, `help_en.txt` and lists stale version strings).
+1. Run `python3 scripts/release_build.py prepare-version X.Y.Z` (updates `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `bindings/node/package.json`, `server.json`, `desktop/native/app.json`, `help_en.txt` and lists stale version strings).
 2. Update any flagged guide lines until `prepare-version` finishes clean.
 3. Move `.local/changelog-unreleased[.zh].md` into `CHANGELOG[.zh].md` under `## [X.Y.Z] - YYYY-MM-DD` and verify with `release_build.py notes --version X.Y.Z --output notes.md`.
 4. Run `release_build.py version --tag vX.Y.Z` and `python3 scripts/check.py`, commit & push `main`, run a dry run (`gh workflow run release.yml --ref main`), then push annotated tag `vX.Y.Z`.

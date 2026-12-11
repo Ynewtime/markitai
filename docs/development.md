@@ -9,7 +9,7 @@ Read [AGENTS.md](../AGENTS.md) and check `git status --short --branch` before wo
 | Rust | `1.92` (`hayro` floor) | Workspace `Cargo.toml` |
 | Python | `3.10` (`3.13` recommended for scripts) | `bindings/python/pyproject.toml` |
 | Node.js / Bun | Node `18` / Bun `1.4` | `bindings/node/package.json` / `website/` |
-| Go | `1.23` (bindings) / `1.27.3` (Markitai desktop app) | `bindings/go/go.mod` / `desktop/web/go.mod` |
+| Go | `1.23` (bindings) | `bindings/go/go.mod` |
 
 ## Source gate (`scripts/check.py`)
 
@@ -45,7 +45,7 @@ With `rustup target add x86_64-apple-darwin`, pass `--target x86_64-apple-darwin
 
 ## Markitai desktop app
 
-`desktop/web/` is the Go + `mygo` desktop app ([Markitai desktop](desktop-web.md)):
+`desktop/native/` is the native C11/ObjC desktop app ([Markitai desktop](desktop-web.md)):
 
 ```sh
 python3.13 scripts/desktop_web_build.py vet
@@ -56,7 +56,7 @@ python3.13 scripts/desktop_web_install.py run --package PACKAGE [--evidence DIR]
 python3.13 scripts/desktop_web_install.py convert --pid PID --origin http://127.0.0.1:PORT
 ```
 
-- `vet` runs `gofmt`, cross-OS `go vet` (darwin/linux/windows), and unit tests (mocking `markitai serve`).
+- `vet` validates `desktop/native/app.json` and WiX XML, compiles and runs `desktop/native/core/mw_test.c`, and compile-checks release and `--e2e` native shells on the current host (macOS `clang`, Linux `cc`, or Windows MSVC `cl`).
 - `--e2e` builds an isolated `dev.markitai.app.e2e` automation binary driven by `desktop_web_e2e.py` (evidence in `.local/desktop-web-e2e/ROUND/`). `desktop_web_install.py run` installs, launches, converts via the bundled server, quits, and uninstalls on macOS/Linux.
 - `.github/workflows/desktop-web.yml` runs builds, install checks, and E2E on `macos-15`, `ubuntu-24.04` (Xvfb), and `windows-2025` (caching CLI archives by `desktop_web_build.py archive-key`).
 

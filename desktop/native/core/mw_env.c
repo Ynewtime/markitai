@@ -1,20 +1,22 @@
 #include "mw_core.h"
 
 #include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 extern char **environ;
+#endif
 
 #define MW_APP_ENV_MAX 32
 typedef struct {
@@ -23,22 +25,72 @@ typedef struct {
     char *orig_val;
 } mw_app_env_entry_t;
 
+#ifdef _WIN32
+static INIT_ONCE g_app_env_once = INIT_ONCE_STATIC_INIT;
+static mw_mutex_t g_app_env_mu;
+static BOOL CALLBACK app_env_mu_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    mw_mutex_init(&g_app_env_mu);
+    return TRUE;
+}
+static inline void app_env_lock(void) {
+    InitOnceExecuteOnce(&g_app_env_once, app_env_mu_init, NULL, NULL);
+    mw_mutex_lock(&g_app_env_mu);
+}
+static inline void app_env_unlock(void) { mw_mutex_unlock(&g_app_env_mu); }
+#else
 static pthread_mutex_t g_app_env_mu = PTHREAD_MUTEX_INITIALIZER;
+static inline void app_env_lock(void) { pthread_mutex_lock(&g_app_env_mu); }
+static inline void app_env_unlock(void) { pthread_mutex_unlock(&g_app_env_mu); }
+#endif
+
 static mw_app_env_entry_t g_app_env[MW_APP_ENV_MAX];
 static size_t g_app_env_count = 0;
 
+static bool env_key_eq_n(const char *a, size_t alen, const char *b, size_t blen) {
+    if (alen != blen) return false;
+#ifdef _WIN32
+    for (size_t i = 0; i < alen; i++) {
+        if (toupper((unsigned char)a[i]) != toupper((unsigned char)b[i])) return false;
+    }
+    return true;
+#else
+    return memcmp(a, b, alen) == 0;
+#endif
+}
+
 void mw_app_env_note(const char *key) {
     if (!key || !key[0]) return;
-    pthread_mutex_lock(&g_app_env_mu);
+    app_env_lock();
+    size_t klen = strlen(key);
     for (size_t i = 0; i < g_app_env_count; i++) {
-        if (strcmp(g_app_env[i].key, key) == 0) {
-            pthread_mutex_unlock(&g_app_env_mu);
+        if (env_key_eq_n(g_app_env[i].key, strlen(g_app_env[i].key), key, klen)) {
+            app_env_unlock();
             return;
         }
     }
     if (g_app_env_count < MW_APP_ENV_MAX) {
         mw_app_env_entry_t *e = &g_app_env[g_app_env_count++];
         snprintf(e->key, sizeof(e->key), "%s", key);
+#ifdef _WIN32
+        wchar_t *wkey = mw_utf8_to_wide(key);
+        DWORD n = wkey ? GetEnvironmentVariableW(wkey, NULL, 0) : 0;
+        if (wkey && n > 0) {
+            wchar_t *wval = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+            if (wval && GetEnvironmentVariableW(wkey, wval, n) > 0) {
+                e->had_orig = true;
+                e->orig_val = mw_wide_to_utf8(wval);
+            } else {
+                e->had_orig = false;
+                e->orig_val = NULL;
+            }
+            free(wval);
+        } else {
+            e->had_orig = false;
+            e->orig_val = NULL;
+        }
+        free(wkey);
+#else
         const char *cur = getenv(key);
         if (cur) {
             e->had_orig = true;
@@ -47,32 +99,43 @@ void mw_app_env_note(const char *key) {
             e->had_orig = false;
             e->orig_val = NULL;
         }
+#endif
     }
-    pthread_mutex_unlock(&g_app_env_mu);
+    app_env_unlock();
 }
 
 void mw_app_env_set(const char *key, const char *value) {
     if (!key || !key[0]) return;
     mw_app_env_note(key);
+#ifdef _WIN32
+    wchar_t *wkey = mw_utf8_to_wide(key);
+    wchar_t *wval = value ? mw_utf8_to_wide(value) : NULL;
+    if (wkey) {
+        SetEnvironmentVariableW(wkey, wval);
+    }
+    free(wkey);
+    free(wval);
+#else
     if (value) {
         setenv(key, value, 1);
     } else {
         unsetenv(key);
     }
+#endif
 }
 
 void mw_app_env_for_each(mw_app_env_cb cb, void *ctx) {
     if (!cb) return;
-    pthread_mutex_lock(&g_app_env_mu);
+    app_env_lock();
     for (size_t i = 0; i < g_app_env_count; i++) {
         cb(g_app_env[i].key, g_app_env[i].orig_val, g_app_env[i].had_orig, ctx);
     }
-    pthread_mutex_unlock(&g_app_env_mu);
+    app_env_unlock();
 }
 
 static bool app_env_is_noted_locked(const char *name, size_t nlen) {
     for (size_t i = 0; i < g_app_env_count; i++) {
-        if (strlen(g_app_env[i].key) == nlen && memcmp(g_app_env[i].key, name, nlen) == 0) {
+        if (env_key_eq_n(g_app_env[i].key, strlen(g_app_env[i].key), name, nlen)) {
             return true;
         }
     }
@@ -92,7 +155,7 @@ static bool env_put(mw_env_t *e, const char *kv) {
         const char *cur = e->items[i];
         const char *ceq = strchr(cur, '=');
         size_t clen = ceq ? (size_t)(ceq - cur) : strlen(cur);
-        if (clen == nlen && memcmp(cur, kv, nlen) == 0) {
+        if (env_key_eq_n(cur, clen, kv, nlen)) {
             free(e->items[i]);
             if (first_match == e->count) {
                 first_match = w;
@@ -121,7 +184,7 @@ static bool env_put(mw_env_t *e, const char *kv) {
 
 static void restore_user_env(const mw_env_t *src, mw_env_t *dst) {
     memset(dst, 0, sizeof(*dst));
-    pthread_mutex_lock(&g_app_env_mu);
+    app_env_lock();
     if (src) {
         for (size_t i = 0; i < src->count; i++) {
             const char *kv = src->items[i];
@@ -145,14 +208,16 @@ static void restore_user_env(const mw_env_t *src, mw_env_t *dst) {
             mw_buf_free(&b);
         }
     }
-    pthread_mutex_unlock(&g_app_env_mu);
+    app_env_unlock();
 }
 
+#ifndef _WIN32
 static int64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+#endif
 
 void mw_env_free(mw_env_t *e) {
     if (!e) return;
@@ -178,8 +243,9 @@ const char *mw_env_get(const mw_env_t *e, const char *key) {
     const char *found = NULL;
     for (size_t i = 0; i < e->count; i++) {
         const char *kv = e->items[i];
-        if (strncmp(kv, key, klen) == 0 && kv[klen] == '=') {
-            found = kv + klen + 1;
+        const char *eq = strchr(kv, '=');
+        if (eq && env_key_eq_n(kv, (size_t)(eq - kv), key, klen)) {
+            found = eq + 1;
         }
     }
     return found;
@@ -187,10 +253,24 @@ const char *mw_env_get(const mw_env_t *e, const char *key) {
 
 void mw_env_snapshot(mw_env_t *out) {
     memset(out, 0, sizeof(*out));
+#ifdef _WIN32
+    LPWCH block = GetEnvironmentStringsW();
+    if (!block) return;
+    for (const wchar_t *p = block; *p; p += wcslen(p) + 1) {
+        if (*p == L'=') continue; /* Skip hidden per-drive CWD entries (=C:=...). */
+        char *u = mw_wide_to_utf8(p);
+        if (u) {
+            (void)env_push(out, u);
+            free(u);
+        }
+    }
+    FreeEnvironmentStringsW(block);
+#else
     if (!environ) return;
     for (char **p = environ; *p; p++) {
         (void)env_push(out, *p);
     }
+#endif
 }
 
 void mw_env_clone(const mw_env_t *src, mw_env_t *out) {
@@ -206,35 +286,62 @@ static void copy_current_env(mw_env_t *out) {
 }
 
 bool mw_has_terminal(void) {
+#ifdef _WIN32
+    return GetConsoleWindow() != NULL;
+#else
     int fd = open("/dev/tty", O_RDWR | O_CLOEXEC);
     if (fd < 0) return false;
     close(fd);
     return true;
+#endif
 }
 
 static void clean_path(const char *in, char *out, size_t cap) {
-    /* Minimal slash normalization for absolute paths. */
     if (!in || !out || cap == 0) return;
     size_t j = 0;
     for (size_t i = 0; in[i] && j + 1 < cap; i++) {
+#ifdef _WIN32
+        char c = in[i];
+        if ((c == '\\' || c == '/') && j > 0 && (out[j - 1] == '\\' || out[j - 1] == '/')) {
+            if (j == 1 && i == 1 && c == '\\' && out[0] == '\\') {
+                /* Keep leading UNC \\ */
+            } else {
+                continue;
+            }
+        }
+        out[j++] = c;
+#else
         if (in[i] == '/' && j > 0 && out[j - 1] == '/') continue;
         out[j++] = in[i];
+#endif
     }
+#ifdef _WIN32
+    while (j > 1 && (out[j - 1] == '/' || out[j - 1] == '\\')) {
+        if (j == 3 && out[1] == ':') break;
+        j--;
+    }
+#else
     while (j > 1 && out[j - 1] == '/') j--;
+#endif
     out[j] = '\0';
 }
 
 void mw_markitai_home(const mw_env_t *env, const char *user_home, char *out, size_t cap) {
     const char *val = mw_env_get(env, "MARKITAI_HOME");
     char raw[1024];
+#ifdef _WIN32
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
     if (!val || !val[0]) {
-        snprintf(raw, sizeof(raw), "%s/.markitai", user_home ? user_home : "");
-    } else if (val[0] == '~' && (val[1] == '\0' || val[1] == '/')) {
+        snprintf(raw, sizeof(raw), "%s%c.markitai", user_home ? user_home : "", sep);
+    } else if (val[0] == '~' && (val[1] == '\0' || val[1] == '/' || val[1] == '\\')) {
         snprintf(raw, sizeof(raw), "%s%s", user_home ? user_home : "", val + 1);
-    } else if (val[0] == '/') {
+    } else if (mw_is_abs_path(val)) {
         snprintf(raw, sizeof(raw), "%s", val);
     } else {
-        snprintf(raw, sizeof(raw), "%s/%s", user_home ? user_home : "", val);
+        snprintf(raw, sizeof(raw), "%s%c%s", user_home ? user_home : "", sep, val);
     }
     clean_path(raw, out, cap);
 }
@@ -299,6 +406,11 @@ void mw_build_child_env(const mw_env_t *login, const char *token, const char *la
     mw_env_free(&restored);
 }
 
+#ifdef _WIN32
+void mw_build_fallback_env_from(const mw_env_t *base_env, mw_env_t *out) {
+    restore_user_env(base_env, out);
+}
+#else
 static void resolve_home_from_env(const mw_env_t *env, char *out, size_t cap) {
     const char *h = mw_env_get(env, "HOME");
     if (h && h[0]) {
@@ -361,6 +473,7 @@ void mw_build_fallback_env_from(const mw_env_t *base_env, mw_env_t *out) {
     }
     mw_buf_free(&p);
 }
+#endif
 
 void mw_build_fallback_env(mw_env_t *out) {
     mw_env_t cur;
@@ -420,6 +533,7 @@ bool mw_parse_login_env(const char *data, size_t len, const char *marker, mw_env
     return false;
 }
 
+#ifndef _WIN32
 static const char *login_shell_path(const mw_env_t *base) {
     const char *sh = mw_env_get(base, "SHELL");
     if (sh && sh[0]) return sh;
@@ -607,7 +721,7 @@ static void write_env_cache(const char *path, const char *shell, const char *hom
     mw_buf_free(&b);
 }
 
-static bool run_shell_env(const mw_env_t *base_env, const char *shell, const _Atomic int *cancel_flag, mw_env_t *out, char *err_buf, size_t err_cap) {
+static bool run_shell_env(const mw_env_t *base_env, const char *shell, const mw_atomic_int_t *cancel_flag, mw_env_t *out, char *err_buf, size_t err_cap) {
     char tok[MW_TOKEN_HEX_LEN + 1];
     if (!mw_new_token(tok)) {
         snprintf(err_buf, err_cap, "failed to generate random marker");
@@ -709,7 +823,7 @@ static bool run_shell_env(const mw_env_t *base_env, const char *shell, const _At
     int64_t drain_end = 0;
 
     while (out_pipe[0] >= 0 || err_pipe[0] >= 0 || !child_done) {
-        if (cancel_flag && atomic_load(cancel_flag)) {
+        if (cancel_flag && mw_atomic_load(cancel_flag)) {
             kill(-pid, SIGKILL);
             timed_out = true;
             break;
@@ -802,7 +916,7 @@ static bool run_shell_env(const mw_env_t *base_env, const char *shell, const _At
 }
 
 bool mw_resolve_cached_login_env(const mw_env_t *base_env, const char *cache_path,
-                                 const _Atomic int *cancel_flag,
+                                 const mw_atomic_int_t *cancel_flag,
                                  mw_env_t *out, char *err_buf, size_t err_cap) {
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
     mw_env_t snap;
@@ -843,3 +957,21 @@ bool mw_resolve_cached_login_env(const mw_env_t *base_env, const char *cache_pat
     if (!base_env) mw_env_free(&snap);
     return false;
 }
+#else
+bool mw_resolve_cached_login_env(const mw_env_t *base_env, const char *cache_path,
+                                 const mw_atomic_int_t *cancel_flag,
+                                 mw_env_t *out, char *err_buf, size_t err_cap) {
+    (void)cache_path;
+    (void)cancel_flag;
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (base_env) {
+        restore_user_env(base_env, out);
+    } else {
+        mw_env_t snap;
+        copy_current_env(&snap);
+        restore_user_env(&snap, out);
+        mw_env_free(&snap);
+    }
+    return true;
+}
+#endif

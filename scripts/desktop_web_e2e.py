@@ -39,7 +39,7 @@ Scenarios (all by default):
   quit-idle    SIGTERM to the app (on Windows, WM_CLOSE to its window): the app
                exits 0, serve drains, its PID is gone, its control file removed
   quit-uncounted
-               a quit (SIGTERM, which mygo takes as Cmd-Q, on macOS; closing
+               a quit (SIGTERM, taken as Cmd-Q, on macOS; closing
                the window on Linux, where SIGTERM asks nothing: Hyprland's
                close, or elsewhere WM_DELETE_WINDOW as a window manager sends
                it; WM_CLOSE on Windows) while serve cannot answer (suspended):
@@ -88,7 +88,7 @@ LOCALAPPDATA and TEMP), MARKITAI_HOME and app data in
 output, screenshots, and the app's data and serve logs. ROUND/run.json names
 the app, the bundled markitai, the staged archive and the commit. Save panels
 and the busy-quit question answer through the e2e build's environment, which
-also records what would open in the browser (desktop/web/e2e.go); the native panel
+also records what would open in the browser (desktop/native/); the native panel
 and dialog are checked by hand.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -142,17 +142,17 @@ class Build(NamedTuple):
 # runner, with no window manager) is sent what a window manager sends a window its user closes.
 LINUX_CLOSE = "hyprctl" if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") else "x11"
 BUILDS = {
-    ("Darwin", "arm64"): Build("darwin/arm64", "desktop/web/build/e2e/darwin-arm64/Markitai.app",
+    ("Darwin", "arm64"): Build("darwin/arm64", "desktop/native/build/e2e/darwin-arm64/Markitai.app",
                                "Contents/MacOS/Markitai", "Contents/Resources/bin/markitai",
                                ("-AppleLanguages", "(en)"), {}, {}, "/bin/zsh", "menu"),
-    # No application menu on Linux; its window's class is the app's name, dev.markitai.app.e2e (e2e.go).
-    ("Linux", "x86_64"): Build("linux/amd64", "desktop/web/build/e2e/linux-amd64", "markitai-desktop", "bin/markitai", (),
+    # No application menu on Linux; its window's class is the app's ID, dev.markitai.app.e2e.
+    ("Linux", "x86_64"): Build("linux/amd64", "desktop/native/build/e2e/linux-amd64", "markitai-desktop", "bin/markitai", (),
                                {"LANGUAGE": "en"},
                                {"XDG_CONFIG_HOME": ".config", "XDG_DATA_HOME": ".local/share",
                                 "XDG_CACHE_HOME": ".cache", "XDG_STATE_HOME": ".local/state"}, "/bin/bash",
                                LINUX_CLOSE),
     # The app takes Explorer's environment, as the process's own.
-    ("Windows", "AMD64"): Build("windows/amd64", "desktop/web/build/e2e/windows-amd64", "Markitai.exe",
+    ("Windows", "AMD64"): Build("windows/amd64", "desktop/native/build/e2e/windows-amd64", "Markitai.exe",
                                 "bin/markitai.exe", (), {},
                                 {"APPDATA": "AppData/Roaming", "LOCALAPPDATA": "AppData/Local",
                                  "TEMP": "AppData/Local/Temp", "TMP": "AppData/Local/Temp"}, "", "close"),
@@ -175,20 +175,20 @@ DROPPED_HTML = ("<!doctype html><html><head><title>Web e2e</title></head>"
 # Proxy settings would send the held page's fetch elsewhere.
 PROXIES = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
 LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-# Where the app looks for a port first (desktop/web/port.go).
+# Where the app looks for a port first (desktop/native/core/mw_port.c).
 APP_PORTS = range(23600, 23700)
 # What serve writes to serve.log (MARKITAI_LANG=en).
 LISTENING = "Markitai server listening on http://127.0.0.1:"
 STOPPED_BY_APP = "The app that started this server stops it through standard input."
 DRAINING = "Server stopping: draining active conversions and saving history."
 STOPPING_NOW = "Server stopping now: running conversions are abandoned"
-# The e2e build's name (desktop/web/e2e.go / main_macos.m), which its application menu shows.
+# The e2e build's name (desktop/native/), which its application menu shows.
 APP_NAME = "Markitai E2E"
-# A4 in PDF points; Export PDF lays out on it (desktop/web/window.go).
+# A4 in PDF points; Export PDF lays out on it.
 A4 = (595.28, 841.89)
 # Words of the workbench's sidebar, which an export of the preview must not print.
 SIDEBAR = ("Conversions", "Settings")
-# The status pages' buttons (desktop/web/window.go).
+# The status pages' buttons.
 RETRY, SHOW_LOG, STOP_NOW = "markitai-web:retry", "markitai-web:show-log", "markitai-web:stop-now"
 
 
@@ -1067,10 +1067,12 @@ def ready(s):
     s.check("a link to another site the user follows opens in the browser; the window stays on the workbench",
             opened == followed + "\n" and at.startswith(origin) and not elsewhere.asked,
             f"browser: {opened!r}, the window at {at}, the site was asked for {elsewhere.asked}")
-    # Past 1 s: WebKit counts a timer set within 1 s of a gesture (the eval) as that gesture.
-    app.ui.eval(f"""setTimeout(() => {{ location.href = {json.dumps(elsewhere.origin + "/y")}; }}, 1500);
+    # Past 1 s on WebKit and 5 s on Chromium (WebView2): both count a timer set within the
+    # engine's transient user-activation window of the eval as that gesture.
+    delay_ms = 5500 if os.name == "nt" else 1500
+    app.ui.eval(f"""setTimeout(() => {{ location.href = {json.dumps(elsewhere.origin + "/y")}; }}, {delay_ms});
         return true;""")
-    time.sleep(4)
+    time.sleep(delay_ms / 1000 + 2.5)
     opened = external.read_text() if external.is_file() else ""
     at = app.page()["url"]
     s.check("a page's own navigation elsewhere goes nowhere, not to the browser either",
@@ -1629,7 +1631,7 @@ def identity(run, guard):
     program = app / BUILD.program
     plist = app / "Contents/Info.plist"
     info = plistlib.loads(plist.read_bytes()) if plist.exists() else {}
-    stamp = ROOT / "desktop/web/resources/.stage.json"
+    stamp = ROOT / "desktop/native/resources/.stage.json"
     git = lambda *arguments: subprocess.run(["git", "--no-optional-locks", *arguments], cwd=ROOT,
                                             capture_output=True, text=True).stdout.strip()
     with_home = run.dir / "version-home"

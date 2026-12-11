@@ -1,6 +1,6 @@
 # Markitai desktop app
 
-Markitai (`dev.markitai.app`) is the native desktop app wrapping the [browser workbench](web-ui.md) and a bundled `markitai serve --supervised` server ([serve](serve.md#running-under-another-app)). Built in Go (`>= 1.27.3`, `mygo`) and published on GitHub Releases alongside CLI archives (`markitai-<version>-arm64.dmg`, `markitai-setup-<version>-amd64.exe`, `markitai_<version>_amd64.deb`, `markitai-<version>-linux-amd64.tar.gz`) with `SHA256SUMS`.
+Markitai (`dev.markitai.app`) is the native desktop app wrapping the [browser workbench](web-ui.md) and a bundled `markitai serve --supervised` server ([serve](serve.md#running-under-another-app)). Built as a native C11/ObjC shell (`desktop/native/`) and published on GitHub Releases alongside CLI archives (`markitai-<version>-arm64.dmg`, `markitai-<version>-amd64.msi`, `markitai_<version>_amd64.deb`, `markitai-<version>-linux-amd64.tar.gz`) with `SHA256SUMS`.
 
 ## Shared CLI state and desktop behavior
 
@@ -17,7 +17,7 @@ Build on the target platform using a matching-version CLI archive (from GitHub R
 # macOS (Apple silicon, macOS 13+)
 python3 scripts/desktop_web_build.py stage --archive markitai-cli-v<version>-aarch64-apple-darwin.tar.gz --sums SHA256SUMS
 python3 scripts/desktop_web_build.py build --platform darwin/arm64
-open "desktop/web/build/darwin-arm64/Markitai.app"   # also writes markitai-<version>-arm64.dmg
+open "desktop/native/build/darwin-arm64/Markitai.app"   # also writes markitai-<version>-arm64.dmg
 ```
 
 ## Unsigned builds
@@ -38,22 +38,22 @@ Requires x86-64, glibc `>= 2.28`, GTK 3, and WebKitGTK 4.1 (`libwebkit2gtk-4.1-0
 ```sh
 python3 scripts/desktop_web_build.py stage --archive markitai-cli-v<version>-x86_64-unknown-linux-gnu.tar.gz --sums SHA256SUMS
 python3 scripts/desktop_web_build.py build --platform linux/amd64
-sh desktop/web/build/linux-amd64/install.sh   # or sudo apt install ./desktop/web/build/linux-amd64/markitai_<version>_amd64.deb
+sh desktop/native/build/linux-amd64/install.sh   # or sudo apt install ./desktop/native/build/linux-amd64/markitai_<version>_amd64.deb
 ```
 
 Produces `markitai-desktop` (PATH-safe launcher that never shadows the `markitai` CLI), `markitai-<version>-linux-amd64.tar.gz`, `markitai_<version>_amd64.deb`, `PKGBUILD`, and `install.sh` (`--uninstall` keeps settings). Menu entry ID is `dev.markitai.app.desktop`. Uses `xdg-desktop-portal` file chooser when available; injects drag-and-drop files via `markitai:drag` / `input[data-drop-input]` on WebKitGTK `>= 2.52`. On session `SIGTERM`, drains immediately without prompting (second `SIGTERM` stops at once).
 
 ## Windows
 
-Requires Windows 10+ x86-64 with Edge WebView2 Runtime (built-in on Windows 11). First build downloads NSIS into `%LOCALAPPDATA%\mygo` if absent:
+Requires Windows 10+ x86-64 with Edge WebView2 Runtime (built-in on Windows 11). Building from source requires Visual Studio C++ Build Tools (MSVC `cl`) and WiX Toolset v5 (`dotnet tool install --global wix --version 5.0.2` plus `WixToolset.UI.wixext/5.0.2` and `WixToolset.Util.wixext/5.0.2`):
 
 ```powershell
 python scripts/desktop_web_build.py stage --archive markitai-cli-v<version>-x86_64-pc-windows-msvc.zip --sums SHA256SUMS
 python scripts/desktop_web_build.py build --platform windows/amd64
-desktop\web\build\windows-amd64\markitai-setup-<version>-amd64.exe
+msiexec /i desktop\native\build\windows-amd64\markitai-<version>-amd64.msi
 ```
 
-User-level installer targets `%LOCALAPPDATA%\Programs\Markitai` with `Markitai.exe` (requires empty folder for fresh install; updates in place; Settings → Apps uninstalls cleanly).
+Per-user multi-language (`en-US` / `zh-CN` / `ja-JP`) MSI installer targets `%LOCALAPPDATA%\Programs\Markitai` with `Markitai.exe` (no UAC prompt required; upgrades in place, cleans up legacy NSIS installs, and uninstalls cleanly through Settings → Apps via Windows Installer).
 
 ## Logs, paths and limits
 

@@ -5,7 +5,6 @@
   "version": "2.4.1",
   "copyright": "Copyright (c) 2026 Ynewtime",
   "icon": "../icon.png",
-  "out": "build",
   "macos": {
     "minimumSystemVersion": "13.0",
     "infoPlist": {
@@ -18,8 +17,5 @@
     "categories": ["Office", "Utility"],
     "command": "markitai-desktop",
     "maintainer": "Ynewtime <27655771+Ynewtime@users.noreply.github.com>"
-  },
-  "windows": {
-    "installerInclude": "installer.nsh"
   }
 }

@@ -1,14 +1,129 @@
 #include "mw_core.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
+#ifdef _WIN32
+wchar_t *mw_utf8_to_wide(const char *s) {
+    if (!s) return NULL;
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+char *mw_wide_to_utf8(const wchar_t *w) {
+    if (!w) return NULL;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (n <= 0) return NULL;
+    char *s = (char *)malloc((size_t)n);
+    if (!s) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL) <= 0) {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+
+static INIT_ONCE g_winsock_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK winsock_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wsa;
+    (void)WSAStartup(MAKEWORD(2, 2), &wsa);
+    return TRUE;
+}
+
+void mw_winsock_init(void) {
+    InitOnceExecuteOnce(&g_winsock_once, winsock_init_cb, NULL, NULL);
+}
+
+static bool win_mkdir_one(const char *utf8) {
+    wchar_t *w = mw_utf8_to_wide(utf8);
+    if (!w) return false;
+    DWORD attrs = GetFileAttributesW(w);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        free(w);
+        return true;
+    }
+    BOOL ok = CreateDirectoryW(w, NULL);
+    DWORD err = ok ? 0 : GetLastError();
+    free(w);
+    if (ok || err == ERROR_ALREADY_EXISTS) return true;
+    return false;
+}
+
+int mw_mkdir_p(const char *path, uint32_t mode) {
+    (void)mode;
+    if (!path || !path[0]) return -1;
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t len = strlen(tmp);
+    while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) {
+        if (len == 3 && tmp[1] == ':') break;
+        tmp[--len] = '\0';
+    }
+    size_t start = 1;
+    if (len >= 3 && tmp[1] == ':' && (tmp[2] == '\\' || tmp[2] == '/')) {
+        start = 3;
+    } else if (len >= 2 && tmp[0] == '\\' && tmp[1] == '\\') {
+        /* UNC path: skip \\server\share\ */
+        int slashes = 0;
+        start = 2;
+        while (start < len && slashes < 2) {
+            if (tmp[start] == '\\' || tmp[start] == '/') slashes++;
+            start++;
+        }
+    }
+    for (size_t i = start; i < len; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+            if (!win_mkdir_one(tmp)) return -1;
+            tmp[i] = saved;
+        }
+    }
+    return win_mkdir_one(tmp) ? 0 : -1;
+}
+
+void mw_user_home(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    wchar_t wbuf[1024];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", wbuf, (DWORD)(sizeof(wbuf) / sizeof(wbuf[0])));
+    if (n > 0 && n < sizeof(wbuf) / sizeof(wbuf[0])) {
+        char *u = mw_wide_to_utf8(wbuf);
+        if (u) {
+            snprintf(out, cap, "%s", u);
+            free(u);
+            return;
+        }
+    }
+    n = GetEnvironmentVariableW(L"HOME", wbuf, (DWORD)(sizeof(wbuf) / sizeof(wbuf[0])));
+    if (n > 0 && n < sizeof(wbuf) / sizeof(wbuf[0])) {
+        char *u = mw_wide_to_utf8(wbuf);
+        if (u) {
+            snprintf(out, cap, "%s", u);
+            free(u);
+            return;
+        }
+    }
+}
+#else
 int mw_mkdir_p(const char *path, uint32_t mode) {
     if (!path || !path[0]) return -1;
     char tmp[1024];
@@ -45,14 +160,24 @@ void mw_user_home(char *out, size_t cap) {
     }
     if (cap > 0) out[0] = '\0';
 }
+#endif
 
 void mw_memory_open(mw_memory_t *m, const char *path) {
     memset(m, 0, sizeof(*m));
     snprintf(m->path, sizeof(m->path), "%s", path ? path : "");
-    pthread_mutex_init(&m->mu, NULL);
-    pthread_mutex_init(&m->saving, NULL);
+    mw_mutex_init(&m->mu);
+    mw_mutex_init(&m->saving);
 
-    FILE *f = fopen(m->path, "rb");
+    FILE *f = NULL;
+#ifdef _WIN32
+    wchar_t *wpath = mw_utf8_to_wide(m->path);
+    if (wpath) {
+        f = _wfopen(wpath, L"rb");
+        free(wpath);
+    }
+#else
+    f = fopen(m->path, "rb");
+#endif
     if (f) {
         char buf[4096];
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
@@ -71,48 +196,52 @@ void mw_memory_open(mw_memory_t *m, const char *path) {
 }
 
 void mw_memory_destroy(mw_memory_t *m) {
-    pthread_mutex_destroy(&m->mu);
-    pthread_mutex_destroy(&m->saving);
+    mw_mutex_destroy(&m->mu);
+    mw_mutex_destroy(&m->saving);
 }
 
 mw_mem_data_t mw_memory_get(mw_memory_t *m) {
-    pthread_mutex_lock(&m->mu);
+    mw_mutex_lock(&m->mu);
     mw_mem_data_t d = m->cur;
-    pthread_mutex_unlock(&m->mu);
+    mw_mutex_unlock(&m->mu);
     return d;
 }
 
 void mw_memory_set_port(mw_memory_t *m, uint16_t port) {
-    pthread_mutex_lock(&m->mu);
+    mw_mutex_lock(&m->mu);
     m->cur.port = port;
-    pthread_mutex_unlock(&m->mu);
+    mw_mutex_unlock(&m->mu);
 }
 
 void mw_memory_set_theme(mw_memory_t *m, mw_theme_t theme) {
-    pthread_mutex_lock(&m->mu);
+    mw_mutex_lock(&m->mu);
     m->cur.theme = theme;
-    pthread_mutex_unlock(&m->mu);
+    mw_mutex_unlock(&m->mu);
 }
 
 int mw_memory_save(mw_memory_t *m) {
-    pthread_mutex_lock(&m->saving);
-    pthread_mutex_lock(&m->mu);
+    mw_mutex_lock(&m->saving);
+    mw_mutex_lock(&m->mu);
     mw_mem_data_t cur = m->cur;
     mw_mem_data_t saved = m->saved;
-    pthread_mutex_unlock(&m->mu);
+    mw_mutex_unlock(&m->mu);
 
     if (cur.port == saved.port && cur.theme == saved.theme) {
-        pthread_mutex_unlock(&m->saving);
+        mw_mutex_unlock(&m->saving);
         return 0;
     }
 
     char dir[1024];
     snprintf(dir, sizeof(dir), "%s", m->path);
     char *slash = strrchr(dir, '/');
+#ifdef _WIN32
+    char *bslash = strrchr(dir, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
     if (slash) {
         *slash = '\0';
         if (mw_mkdir_p(dir, 0700) != 0) {
-            pthread_mutex_unlock(&m->saving);
+            mw_mutex_unlock(&m->saving);
             return -1;
         }
     }
@@ -135,10 +264,58 @@ int mw_memory_save(mw_memory_t *m) {
 
     char tmp[1040];
     snprintf(tmp, sizeof(tmp), "%s.tmp", m->path);
+#ifdef _WIN32
+    wchar_t *wtmp = mw_utf8_to_wide(tmp);
+    wchar_t *wdst = mw_utf8_to_wide(m->path);
+    if (!wtmp || !wdst) {
+        free(wtmp);
+        free(wdst);
+        mw_buf_free(&b);
+        mw_mutex_unlock(&m->saving);
+        return -1;
+    }
+    HANDLE hf = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        free(wtmp);
+        free(wdst);
+        mw_buf_free(&b);
+        mw_mutex_unlock(&m->saving);
+        return -1;
+    }
+    size_t written = 0;
+    bool write_ok = true;
+    while (written < b.len) {
+        DWORD chunk = 0;
+        if (!WriteFile(hf, b.data + written, (DWORD)(b.len - written), &chunk, NULL) || chunk == 0) {
+            write_ok = false;
+            break;
+        }
+        written += (size_t)chunk;
+    }
+    BOOL closed = CloseHandle(hf);
+    mw_buf_free(&b);
+    if (!write_ok || !closed) {
+        DeleteFileW(wtmp);
+        free(wtmp);
+        free(wdst);
+        mw_mutex_unlock(&m->saving);
+        return -1;
+    }
+    BOOL moved = MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!moved) {
+        DeleteFileW(wtmp);
+    }
+    free(wtmp);
+    free(wdst);
+    if (!moved) {
+        mw_mutex_unlock(&m->saving);
+        return -1;
+    }
+#else
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
         mw_buf_free(&b);
-        pthread_mutex_unlock(&m->saving);
+        mw_mutex_unlock(&m->saving);
         return -1;
     }
     size_t written = 0;
@@ -160,18 +337,19 @@ int mw_memory_save(mw_memory_t *m) {
     mw_buf_free(&b);
     if (!write_ok || close_rc != 0) {
         unlink(tmp);
-        pthread_mutex_unlock(&m->saving);
+        mw_mutex_unlock(&m->saving);
         return -1;
     }
     if (rename(tmp, m->path) != 0) {
         unlink(tmp);
-        pthread_mutex_unlock(&m->saving);
+        mw_mutex_unlock(&m->saving);
         return -1;
     }
+#endif
 
-    pthread_mutex_lock(&m->mu);
+    mw_mutex_lock(&m->mu);
     m->saved = cur;
-    pthread_mutex_unlock(&m->mu);
-    pthread_mutex_unlock(&m->saving);
+    mw_mutex_unlock(&m->mu);
+    mw_mutex_unlock(&m->saving);
     return 0;
 }

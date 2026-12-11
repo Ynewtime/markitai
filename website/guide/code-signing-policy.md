@@ -4,7 +4,7 @@ Free code signing provided by [SignPath.io](https://about.signpath.io/), certifi
 
 ## Scope and build provenance
 
-- Signed Windows release binaries (`markitai-setup-<version>-amd64.exe` and Windows CLI archives `markitai-cli-v<version>-*-pc-windows-msvc.zip`) are built exclusively on GitHub-hosted Actions runners from tagged commits on `main` of [Ynewtime/markitai](https://github.com/Ynewtime/markitai), with matching PE version metadata (`ProductName = Markitai`, `ProductVersion = <version>`).
+- Signed Windows release binaries (`markitai-<version>-amd64.msi` and Windows CLI archives `markitai-cli-v<version>-*-pc-windows-msvc.zip`) are built exclusively on GitHub-hosted Actions runners from tagged commits on `main` of [Ynewtime/markitai](https://github.com/Ynewtime/markitai), with matching PE version metadata (`ProductName = Markitai`, `ProductVersion = <version>`).
 - Every release also publishes `SHA256SUMS` and [GitHub build provenance attestations](https://github.com/Ynewtime/markitai/attestations).
 - Releases published before SignPath signing is enabled, as well as macOS and Linux builds, are unsigned / non-notarized. Verify downloads against `SHA256SUMS` before running (see [Getting Started](/guide/getting-started)).
 

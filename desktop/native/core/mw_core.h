@@ -5,15 +5,122 @@
 #define _GNU_SOURCE
 #endif
 
-#include <stdbool.h>
+#ifdef _WIN32
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef _CRT_NONSTDC_NO_DEPRECATE
+#define _CRT_NONSTDC_NO_DEPRECATE
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <process.h>
+#else
+#include <pthread.h>
 #include <stdatomic.h>
+#endif
+
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <pthread.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MW_PRINTF_FMT(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+#else
+#define MW_PRINTF_FMT(fmt_idx, arg_idx)
+#endif
+
+/* ---- Cross-platform synchronization, atomics, threads & paths ---- */
+#ifdef _WIN32
+typedef CRITICAL_SECTION mw_mutex_t;
+typedef CONDITION_VARIABLE mw_cond_t;
+typedef HANDLE mw_thread_t;
+typedef volatile LONG mw_atomic_int_t;
+
+static inline void mw_mutex_init(mw_mutex_t *m) { InitializeCriticalSection(m); }
+static inline void mw_mutex_destroy(mw_mutex_t *m) { DeleteCriticalSection(m); }
+static inline void mw_mutex_lock(mw_mutex_t *m) { EnterCriticalSection(m); }
+static inline void mw_mutex_unlock(mw_mutex_t *m) { LeaveCriticalSection(m); }
+
+static inline void mw_cond_init(mw_cond_t *c) { InitializeConditionVariable(c); }
+static inline void mw_cond_destroy(mw_cond_t *c) { (void)c; }
+static inline void mw_cond_signal(mw_cond_t *c) { WakeConditionVariable(c); }
+static inline void mw_cond_broadcast(mw_cond_t *c) { WakeAllConditionVariable(c); }
+static inline void mw_cond_wait(mw_cond_t *c, mw_mutex_t *m) {
+    (void)SleepConditionVariableCS(c, m, INFINITE);
+}
+static inline bool mw_cond_timedwait_ms(mw_cond_t *c, mw_mutex_t *m, int timeout_ms) {
+    DWORD ms = timeout_ms > 0 ? (DWORD)timeout_ms : 1;
+    return SleepConditionVariableCS(c, m, ms) != 0;
+}
+
+static inline void mw_atomic_init(mw_atomic_int_t *a, int v) { InterlockedExchange(a, (LONG)v); }
+static inline int mw_atomic_load(const mw_atomic_int_t *a) {
+    return (int)InterlockedCompareExchange((volatile LONG *)a, 0, 0);
+}
+static inline void mw_atomic_store(mw_atomic_int_t *a, int v) { InterlockedExchange(a, (LONG)v); }
+static inline int mw_atomic_fetch_add(mw_atomic_int_t *a, int d) {
+    return (int)InterlockedExchangeAdd(a, (LONG)d);
+}
+static inline int mw_atomic_fetch_sub(mw_atomic_int_t *a, int d) {
+    return (int)InterlockedExchangeAdd(a, -(LONG)d);
+}
+
+static inline int64_t mw_now_ms(void) { return (int64_t)GetTickCount64(); }
+static inline void mw_sleep_ms(int ms) { if (ms > 0) Sleep((DWORD)ms); }
+
+/* UTF-8 <-> UTF-16 helpers (implemented in mw_memory.c). */
+wchar_t *mw_utf8_to_wide(const char *s);
+char *mw_wide_to_utf8(const wchar_t *w);
+void mw_winsock_init(void);
+#else
+typedef pthread_mutex_t mw_mutex_t;
+typedef pthread_cond_t mw_cond_t;
+typedef pthread_t mw_thread_t;
+typedef _Atomic int mw_atomic_int_t;
+
+static inline void mw_mutex_init(mw_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static inline void mw_mutex_destroy(mw_mutex_t *m) { pthread_mutex_destroy(m); }
+static inline void mw_mutex_lock(mw_mutex_t *m) { pthread_mutex_lock(m); }
+static inline void mw_mutex_unlock(mw_mutex_t *m) { pthread_mutex_unlock(m); }
+
+static inline void mw_cond_init(mw_cond_t *c) { pthread_cond_init(c, NULL); }
+static inline void mw_cond_destroy(mw_cond_t *c) { pthread_cond_destroy(c); }
+static inline void mw_cond_signal(mw_cond_t *c) { pthread_cond_signal(c); }
+static inline void mw_cond_broadcast(mw_cond_t *c) { pthread_cond_broadcast(c); }
+static inline void mw_cond_wait(mw_cond_t *c, mw_mutex_t *m) { pthread_cond_wait(c, m); }
+
+static inline void mw_atomic_init(mw_atomic_int_t *a, int v) { atomic_init(a, v); }
+static inline int mw_atomic_load(const mw_atomic_int_t *a) { return atomic_load(a); }
+static inline void mw_atomic_store(mw_atomic_int_t *a, int v) { atomic_store(a, v); }
+static inline int mw_atomic_fetch_add(mw_atomic_int_t *a, int d) { return atomic_fetch_add(a, d); }
+static inline int mw_atomic_fetch_sub(mw_atomic_int_t *a, int d) { return atomic_fetch_sub(a, d); }
+#endif
+
+static inline bool mw_is_abs_path(const char *p) {
+    if (!p || !p[0]) return false;
+#ifdef _WIN32
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' &&
+        (p[2] == '\\' || p[2] == '/')) {
+        return true;
+    }
+    if ((p[0] == '\\' && p[1] == '\\') || p[0] == '/') return true;
+    return false;
+#else
+    return p[0] == '/';
+#endif
+}
 
 /* ---- Dynamic string/byte buffer ---- */
 typedef struct {
@@ -28,7 +135,7 @@ bool mw_buf_reserve(mw_buf_t *b, size_t extra);
 bool mw_buf_append(mw_buf_t *b, const char *s, size_t n);
 bool mw_buf_append_str(mw_buf_t *b, const char *s);
 bool mw_buf_append_char(mw_buf_t *b, char c);
-bool mw_buf_append_fmt(mw_buf_t *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+bool mw_buf_append_fmt(mw_buf_t *b, const char *fmt, ...) MW_PRINTF_FMT(2, 3);
 bool mw_buf_append_html_escaped(mw_buf_t *b, const char *s);
 bool mw_buf_append_json_escaped(mw_buf_t *b, const char *s);
 char *mw_buf_detach(mw_buf_t *b);
@@ -326,6 +433,7 @@ int mw_wheel_add_linux(mw_wheel_t *w, double delta);
 const char *mw_toolkit_language(const char *locale_tag);
 char *mw_build_preload_script(const char *open_print);
 char *mw_build_preload_script_linux(const char *open_print);
+char *mw_build_preload_script_windows(const char *open_print);
 
 /* ---- Minimal JSON helpers ---- */
 bool mw_json_get_string(const char *json, const char *key, char *out, size_t cap);
@@ -342,8 +450,8 @@ typedef struct {
 
 typedef struct {
     char path[1024];
-    pthread_mutex_t mu;
-    pthread_mutex_t saving;
+    mw_mutex_t mu;
+    mw_mutex_t saving;
     mw_mem_data_t cur;
     mw_mem_data_t saved;
 } mw_memory_t;
@@ -383,7 +491,7 @@ void mw_app_env_set(const char *key, const char *value);
 void mw_app_env_for_each(mw_app_env_cb cb, void *ctx);
 
 bool mw_resolve_cached_login_env(const mw_env_t *base_env, const char *cache_path,
-                                 const _Atomic int *cancel_flag,
+                                 const mw_atomic_int_t *cancel_flag,
                                  mw_env_t *out, char *err_buf, size_t err_cap);
 
 /* ---- Loopback HTTP/1.1 client ---- */

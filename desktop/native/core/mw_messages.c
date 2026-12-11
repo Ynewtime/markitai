@@ -269,15 +269,25 @@ void mw_fmt_exited_body(const mw_texts_t *t, const mw_cause_t *c, char *out, siz
                 return;
         }
     }
+    char code_buf[32];
+#ifdef _WIN32
+    if ((uint32_t)c->exit_code >= 0x80000000u) {
+        snprintf(code_buf, sizeof(code_buf), "0x%08X", (unsigned int)(uint32_t)c->exit_code);
+    } else {
+        snprintf(code_buf, sizeof(code_buf), "%d", c->exit_code);
+    }
+#else
+    snprintf(code_buf, sizeof(code_buf), "%d", c->exit_code);
+#endif
     switch (t->id) {
         case MW_LANG_ZH:
-            snprintf(out, cap, "\xE6\x9C\x8D\xE5\x8A\xA1\xE4\xBB\xA5\xE4\xBB\xA3\xE7\xA0\x81 %d \xE9\x80\x80\xE5\x87\xBA\xE3\x80\x82", c->exit_code);
+            snprintf(out, cap, "\xE6\x9C\x8D\xE5\x8A\xA1\xE4\xBB\xA5\xE4\xBB\xA3\xE7\xA0\x81 %s \xE9\x80\x80\xE5\x87\xBA\xE3\x80\x82", code_buf);
             return;
         case MW_LANG_JA:
-            snprintf(out, cap, "\xE3\x82\xB3\xE3\x83\xBC\xE3\x83\x89 %d \xE3\x81\xA7\xE7\xB5\x82\xE4\xBA\x86\xE3\x81\x97\xE3\x81\xBE\xE3\x81\x97\xE3\x81\x9F\xE3\x80\x82", c->exit_code);
+            snprintf(out, cap, "\xE3\x82\xB3\xE3\x83\xBC\xE3\x83\x89 %s \xE3\x81\xA7\xE7\xB5\x82\xE4\xBA\x86\xE3\x81\x97\xE3\x81\xBE\xE3\x81\x97\xE3\x81\x9F\xE3\x80\x82", code_buf);
             return;
         default:
-            snprintf(out, cap, "It exited with code %d.", c->exit_code);
+            snprintf(out, cap, "It exited with code %s.", code_buf);
             return;
     }
 }

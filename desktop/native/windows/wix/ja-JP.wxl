@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="ja-JP">
+  <String Id="Language" Value="1041" />
+  <String Id="PackageDescription" Value="Markitai デスクトップ インストーラー" />
+  <String Id="PackageComments" Value="文書・画像・ウェブページを Markdown に変換" />
+  <String Id="ShortcutDescription" Value="文書・画像・ウェブページを Markdown に変換" />
+  <String Id="DowngradeError" Value="新しいバージョンの Markitai が既にインストールされています。" />
+  <String Id="LaunchApp" Value="Markitai を起動" />
+</WixLocalization>
