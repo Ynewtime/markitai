@@ -14,6 +14,7 @@ static const char *cmd_wire(mw_inst_cmd_t cmd) {
 }
 
 #ifdef _WIN32
+#include <sddl.h>
 
 static void win_inst_hash(const char *lock_dir, char hex_out[33]) {
     uint64_t h1 = 14695981039346656037ULL;
@@ -54,10 +55,15 @@ static bool send_to_existing_win(const wchar_t *pipe_name, mw_inst_cmd_t cmd) {
         HANDLE h = CreateFileW(pipe_name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         if (h != INVALID_HANDLE_VALUE) {
             DWORD written = 0;
-            (void)WriteFile(h, msg, msg_len, &written, NULL);
-            FlushFileBuffers(h);
+            BOOL ok = WriteFile(h, msg, msg_len, &written, NULL);
+            if (ok && written == msg_len) {
+                FlushFileBuffers(h);
+                CloseHandle(h);
+                return true;
+            }
             CloseHandle(h);
-            return true;
+            Sleep(50);
+            continue;
         }
         DWORD err = GetLastError();
         if (err == ERROR_PIPE_BUSY) {
@@ -76,10 +82,13 @@ mw_instance_t *mw_instance_acquire(const char *lock_dir, mw_inst_cmd_t cmd_if_he
 
     char hash[33];
     win_inst_hash(lock_dir, hash);
+    DWORD session_id = 0;
+    (void)ProcessIdToSessionId(GetCurrentProcessId(), &session_id);
     char mname_u8[96];
-    char pname_u8[96];
+    char pname_u8[112];
     snprintf(mname_u8, sizeof(mname_u8), "Local\\MarkitaiInst-%s", hash);
-    snprintf(pname_u8, sizeof(pname_u8), "\\\\.\\pipe\\MarkitaiInst-%s", hash);
+    snprintf(pname_u8, sizeof(pname_u8), "\\\\.\\pipe\\MarkitaiInst-s%lu-%s",
+             (unsigned long)session_id, hash);
 
     wchar_t *wmname = mw_utf8_to_wide(mname_u8);
     wchar_t *wpname = mw_utf8_to_wide(pname_u8);
@@ -118,17 +127,33 @@ mw_instance_t *mw_instance_acquire(const char *lock_dir, mw_inst_cmd_t cmd_if_he
     wcsncpy(inst->pipe_name, wpname, sizeof(inst->pipe_name) / sizeof(inst->pipe_name[0]) - 1);
     free(wpname);
 
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;OW)", SDDL_REVISION_1, &sd, NULL)) {
+        sa.lpSecurityDescriptor = sd;
+    }
+
     inst->pipe = CreateNamedPipeW(
         inst->pipe_name,
         PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1,
         0,
         256,
         0,
-        NULL
+        sd ? &sa : NULL
     );
+    if (sd) LocalFree(sd);
     return inst;
+}
+
+static void drain_cancelled_io(HANDLE pipe, OVERLAPPED *ov) {
+    CancelIo(pipe);
+    DWORD dummy = 0;
+    (void)GetOverlappedResult(pipe, ov, &dummy, TRUE);
 }
 
 static unsigned __stdcall instance_thread_win(void *arg) {
@@ -148,11 +173,10 @@ static unsigned __stdcall instance_thread_win(void *arg) {
             if (err == ERROR_IO_PENDING) {
                 HANDLE waits[2] = { inst->wake_event, io_ev };
                 DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-                if (w == WAIT_OBJECT_0) {
-                    CancelIo(inst->pipe);
+                if (w != WAIT_OBJECT_0 + 1) {
+                    drain_cancelled_io(inst->pipe, &ov);
                     break;
                 }
-                if (w != WAIT_OBJECT_0 + 1) break;
                 DWORD dummy = 0;
                 if (!GetOverlappedResult(inst->pipe, &ov, &dummy, FALSE)) {
                     DisconnectNamedPipe(inst->pipe);
@@ -182,12 +206,12 @@ static unsigned __stdcall instance_thread_win(void *arg) {
                     HANDLE waits[2] = { inst->wake_event, io_ev };
                     DWORD w = WaitForMultipleObjects(2, waits, FALSE, (DWORD)rem);
                     if (w == WAIT_OBJECT_0) {
-                        CancelIo(inst->pipe);
+                        drain_cancelled_io(inst->pipe, &ov);
                         waking = true;
                         break;
                     }
                     if (w != WAIT_OBJECT_0 + 1) {
-                        CancelIo(inst->pipe);
+                        drain_cancelled_io(inst->pipe, &ov);
                         break;
                     }
                     if (!GetOverlappedResult(inst->pipe, &ov, &n, FALSE)) {

@@ -330,8 +330,8 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn("/LTCG", e2e_cmd)
         self.assertTrue(any(p.endswith("mw_windows_e2e.c") for p in e2e_cmd))
 
-        self.assertEqual(desktop_web_build.msi_version("2.4.1"), "2.4.1")
-        self.assertEqual(desktop_web_build.msi_version("2.4.1-rc.1"), "2.4.1")
+        self.assertEqual(desktop_web_build.msi_version("9.8.7"), "9.8.7")
+        self.assertEqual(desktop_web_build.msi_version("9.8.7-rc.1"), "9.8.7")
         with self.assertRaises(SystemExit):
             desktop_web_build.msi_version("256.0.0")
 
@@ -339,7 +339,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual([sz for sz, _ in frames], [16, 32, 48, 256])
         ico = desktop_web_build.build_ico_bytes(frames)
         self.assertEqual(struct.unpack("<HHH", ico[:6]), (0, 1, 4))
-        res = desktop_web_build.build_windows_app_res("2.4.1", frames)
+        res = desktop_web_build.build_windows_app_res("9.8.7", frames)
         self.assertTrue(res.startswith(b"\x00\x00\x00\x00\x20\x00\x00\x00"))
         self.assertIn(b"PerMonitorV2", res)
         self.assertIn("Markitai.exe".encode("utf-16-le"), res)
@@ -351,7 +351,15 @@ class RegistryTests(unittest.TestCase):
 
     def test_wix_xml_sources_are_well_formed(self):
         wix_dir = ROOT / APP_DIR / "windows" / "wix"
-        self.assertTrue((wix_dir / "Markitai.wxs").is_file())
+        wxs_path = wix_dir / "Markitai.wxs"
+        self.assertTrue(wxs_path.is_file())
+        wxs_text = wxs_path.read_text(encoding="utf-8")
+        # Multi-language transforms require one shared ProductCode across cultures and IgnoreLanguage="yes".
+        self.assertIn('ProductCode="$(var.ProductCode)"', wxs_text)
+        self.assertIn('IgnoreLanguage="yes"', wxs_text)
+        # Never force-close Markitai.exe (same basename as independent CLI conversions) or delete Uninstall.exe.
+        self.assertNotIn("CloseApplication", wxs_text)
+        self.assertNotIn('Name="Uninstall.exe"', wxs_text)
         for culture, _lcid in desktop_web_build.WIX_CULTURES:
             self.assertTrue((wix_dir / f"{culture}.wxl").is_file())
         for xml_path in sorted(wix_dir.glob("*.wx[sl]")):

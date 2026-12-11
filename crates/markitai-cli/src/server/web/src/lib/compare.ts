@@ -206,10 +206,14 @@ function matchCellInRange(
       // A line that merges two adjacent columns (e.g. "Much less valuable Less valuable"):
       // try token-aligned prefixes or suffixes of the line that begin `wanted`.
       const bounds = normTokenBounds(line.text);
+      const wantedFirst = wanted.charCodeAt(0);
       for (const s of bounds.starts) {
+        if (s + 4 > text.length || text.charCodeAt(s) !== wantedFirst) continue;
         for (let eIdx = bounds.ends.length - 1; eIdx >= 0; eIdx--) {
           const e = bounds.ends[eIdx] as number;
-          if (e - s < 4) continue;
+          const len = e - s;
+          if (len < 4) break;
+          if (len > wanted.length) continue;
           if (intervalOverlaps(used, s, e)) continue;
           const slice = text.slice(s, e);
           if (wanted.startsWith(slice)) {
@@ -417,7 +421,8 @@ function locateTableCells(
       // For the table's first anchored row, verify sibling cells or the next row also appear nearby
       // so a prose sentence mentioning a header label doesn't falsely anchor the table early.
       let probeStart = startLine;
-      while (probeStart < pageLines.length) {
+      let probes = 0;
+      while (probeStart < pageLines.length && probes < 8) {
         const candidate = matchCellInRange(pageLines, anchor.wanted, probeStart, pageLines.length - 1);
         if (!candidate) break;
         if (anchored.length === 0 && (row.length > 1 || rows.length > 1)) {
@@ -430,6 +435,7 @@ function locateTableCells(
             nextRowAnchor !== null &&
             matchCellInRange(pageLines, nextRowAnchor.wanted, candidate.maxLine + 1, Math.min(pageLines.length - 1, candidate.maxLine + 80)) !== null;
           if (!hasSibling && !hasNext) {
+            probes += 1;
             probeStart = candidate.minLine + 1;
             continue;
           }

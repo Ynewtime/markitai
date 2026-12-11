@@ -236,7 +236,7 @@ test("CompareView and PdfViewer prevent reverse-hover scroll loops, enable deskt
   assert.match(compare, /inline: "nearest"/);
   assert.match(pdf, /if \(!hover \|\| hover\.source === "original"\) return;/);
   assert.match(pdf, /onClick=\{\(event\) => \{\s*event\.stopPropagation\(\);\s*onHover\(target\.id\);/);
-  assert.match(pdf, /onOutlinePick\?\.\(\{ page, title \}\)/);
+  assert.match(pdf, /onOutlinePick\?\.\(\{ page, title, targetId \}\)/);
   assert.match(css, /\.omark\.is-table\s*\{\s*z-index:\s*1;/);
   assert.match(css, /\.omark\.is-cell\s*\{\s*z-index:\s*2;/);
 });

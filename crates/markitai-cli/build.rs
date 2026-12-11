@@ -257,7 +257,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
     compress_openapi();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        emit_windows_version_resource();
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            emit_windows_version_resource();
+        }
         return;
     }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {

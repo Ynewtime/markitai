@@ -346,8 +346,9 @@ fn parse_row_cells(
             .max(1);
         let mut blocks = cell_blocks(cell, ctx)?;
         append_cell_checkboxes(cell, checkboxes, &mut blocks);
-        let bytes = block_bytes(&blocks);
         let notes = if collect_notes { cell_annotations(cell) } else { Vec::new() };
+        let note_bytes: u64 = notes.iter().map(|s| s.len() as u64).sum();
+        let bytes = block_bytes(&blocks).saturating_add(note_bytes);
         out.push(RowCell::Cell { repeat, col_span, row_span, blocks, bytes, notes });
     }
     Ok(out)
@@ -386,7 +387,6 @@ fn emit_parsed_cells(
     state: &mut TableState,
 ) -> Result<(), ConvertError> {
     let mut pending_cells: u64 = 0;
-    let mut col_idx: u64 = 0;
     for cell in cells {
         match cell {
             RowCell::Covered { repeat } => {
@@ -400,29 +400,27 @@ fn emit_parsed_cells(
                         log::debug!("covered table cell without a spanning origin");
                     }
                 }
-                col_idx = col_idx.saturating_add(*repeat);
             }
             RowCell::Cell { repeat, col_span, row_span, blocks, notes, .. } => {
-                if !notes.is_empty() && state.notes.len() < MAX_SHEET_NOTES {
-                    let note_col = col_idx.min(u32::MAX as u64) as u32;
-                    for note in notes {
-                        if state.notes.len() >= MAX_SHEET_NOTES {
-                            break;
-                        }
-                        state.notes.push((row_idx, note_col, note.clone()));
-                    }
-                }
-                if blocks.is_empty() && *col_span == 1 && *row_span == 1 {
+                if blocks.is_empty() && notes.is_empty() && *col_span == 1 && *row_span == 1 {
                     pending_cells = pending_cells.saturating_add(*repeat);
-                    col_idx = col_idx.saturating_add(*repeat);
                     continue;
                 }
                 flush_gap(state, &mut pending_cells)?;
                 state.charge(repeat.saturating_mul(*col_span as u64))?;
                 for _ in 0..*repeat {
+                    let col = state.builder.next_col().min(u32::MAX as usize) as u32;
+                    if !notes.is_empty() && state.notes.len() < MAX_SHEET_NOTES {
+                        for note in notes {
+                            if state.notes.len() >= MAX_SHEET_NOTES {
+                                break;
+                            }
+                            state.charge_bytes(note.len() as u64)?;
+                            state.notes.push((row_idx, col, note.clone()));
+                        }
+                    }
                     state.builder.place(Cell::spanning(blocks.clone(), *col_span, *row_span))?;
                 }
-                col_idx = col_idx.saturating_add(repeat.saturating_mul(*col_span as u64));
             }
         }
     }

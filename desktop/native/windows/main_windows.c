@@ -37,21 +37,37 @@ static bool win_known_folder(const KNOWNFOLDERID *rfid, char *out, size_t cap) {
     return out[0] != '\0';
 }
 
-static void resolve_exe_dir(char *out, size_t cap) {
-    wchar_t wexe[1024];
-    DWORD n = GetModuleFileNameW(NULL, wexe, (DWORD)(sizeof(wexe) / sizeof(wexe[0])));
-    if (n > 0 && n < sizeof(wexe) / sizeof(wexe[0])) {
-        wchar_t *slash = wcsrchr(wexe, L'\\');
-        if (!slash) slash = wcsrchr(wexe, L'/');
-        if (slash) *slash = L'\0';
-        char *u = mw_wide_to_utf8(wexe);
-        if (u) {
-            snprintf(out, cap, "%s", u);
-            free(u);
-            return;
+static bool resolve_exe_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    DWORD wcap = 1024;
+    while (wcap <= 32768) {
+        wchar_t *wexe = (wchar_t *)malloc((size_t)wcap * sizeof(wchar_t));
+        if (!wexe) return false;
+        DWORD n = GetModuleFileNameW(NULL, wexe, wcap);
+        if (n == 0) {
+            free(wexe);
+            return false;
         }
+        if (n < wcap) {
+            wchar_t *slash = wcsrchr(wexe, L'\\');
+            if (!slash) slash = wcsrchr(wexe, L'/');
+            if (!slash) {
+                free(wexe);
+                return false;
+            }
+            *slash = L'\0';
+            char *u = mw_wide_to_utf8(wexe);
+            free(wexe);
+            if (!u) return false;
+            int nw = snprintf(out, cap, "%s", u);
+            free(u);
+            return nw > 0 && (size_t)nw < cap;
+        }
+        free(wexe);
+        wcap *= 2;
     }
-    snprintf(out, cap, ".");
+    return false;
 }
 
 static void enable_dpi_awareness(void) {
@@ -148,14 +164,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     }
 
     char exe_dir[1024];
-    resolve_exe_dir(exe_dir, sizeof(exe_dir));
-    snprintf(cfg.program_path, sizeof(cfg.program_path), "%.960s\\bin\\markitai.exe", exe_dir);
+    if (!resolve_exe_dir(exe_dir, sizeof(exe_dir))) {
+        OleUninitialize();
+        return 1;
+    }
+    int prog_n = snprintf(cfg.program_path, sizeof(cfg.program_path), "%s\\bin\\markitai.exe", exe_dir);
+    if (prog_n <= 0 || (size_t)prog_n >= sizeof(cfg.program_path)) {
+        OleUninitialize();
+        return 1;
+    }
 
     mw_inst_cmd_t cmd = arg_quit_now ? MW_INST_QUIT_NOW
                       : (arg_is_running ? MW_INST_IS_RUNNING : MW_INST_FOCUS);
     bool already_running = false;
     mw_instance_t *inst = mw_instance_acquire(cfg.user_data_dir, cmd, &already_running);
     if (!inst) {
+        bool quit_exited = !already_running;
         if (already_running && arg_quit_now) {
             /* Wait up to 10 s for the running instance (and its sidecar) to finish exiting. */
             for (int i = 0; i < 100; i++) {
@@ -164,15 +188,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
                 mw_instance_t *probe = mw_instance_acquire(cfg.user_data_dir, MW_INST_IS_RUNNING, &still_running);
                 if (probe) {
                     mw_instance_release(probe);
+                    quit_exited = true;
                     break;
                 }
                 if (!still_running) {
+                    quit_exited = true;
                     break;
                 }
             }
         }
         OleUninitialize();
         if (already_running && arg_is_running) {
+            return MW_EXIT_RUNNING;
+        }
+        if (already_running && arg_quit_now && !quit_exited) {
             return MW_EXIT_RUNNING;
         }
         return 0;

@@ -10,7 +10,13 @@ import { ja as jaErrors } from "../i18n/errors-ja.ts";
 import { zh as zhErrors } from "../i18n/errors-zh.ts";
 import { ja } from "../i18n/ja.ts";
 import { zh } from "../i18n/zh.ts";
-import { getOriginalSnapshot, resetOriginalStoreForTest, startOriginalCapture } from "../hooks/use-original.ts";
+import {
+  getOriginalSnapshot,
+  invalidateOriginalStore,
+  loadOriginalDescriptor,
+  resetOriginalStoreForTest,
+  startOriginalCapture,
+} from "../hooks/use-original.ts";
 import { shouldAutoCaptureOriginal } from "./compare.ts";
 
 registerMessages("zh", zhErrors);
@@ -85,6 +91,7 @@ test("CompareView wires web preview loading, honest fallback with Retry + Open p
   assert.match(view, /useOriginal\(item, true, originalCapture\)/);
   assert.match(view, /\{t\.urlPreviewLoading\}/);
   assert.match(view, /<UrlPreviewUnavailable/);
+  assert.match(view, /onRetry=\{originalCapture \? capture : null\}/);
   assert.match(view, /\{t\.retryPreview\}[\s\S]*\{t\.openPage\}/);
 
   const hook = readFileSync(new URL("../hooks/use-original.ts", import.meta.url), "utf8");
@@ -93,6 +100,7 @@ test("CompareView wires web preview loading, honest fallback with Retry + Open p
 
   const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
   assert.match(app, /originalCapture=\{features\?\.original_capture === true\}/);
+  assert.match(app, /invalidateOriginalStore\(\)/);
 
   // URL PDF originals keep .pdf naming and document tag instead of HTML web snapshot wording.
   const mdView = readFileSync(new URL("../components/markdown-view.tsx", import.meta.url), "utf8");
@@ -219,4 +227,71 @@ test("captureErrorText and urlUnsupportedFormat localize URL capture failures ac
   }
   assert.equal(zh.urlUnsupportedFormat("DOCX"), "浏览器无法直接预览 DOCX 文件。请打开原链接查看或下载。");
   assert.match(en.originalUnavailable("unsupported_format", "https://example.com/demo.docx?download=1#top"), /DOCX/);
+
+  // A generic render_failed with empty-snapshot detail stays retryable (unsupported: false).
+  const errRetryable = {
+    status: 422,
+    body: { reason: "render_failed", detail: "no web page snapshot could be captured for this URL" },
+  };
+  assert.equal(captureErrorText("en", errRetryable, describe("en")).unsupported, false);
+});
+
+test("loadOriginalDescriptor cannot clobber a newer capture and invalidateOriginalStore drops stale completions", async () => {
+  resetOriginalStoreForTest();
+  const key = "j2/i1|2026-01-01T00:00:00Z";
+  const notKept: OriginalDescriptor = {
+    kind: "none",
+    name: "https://example.com",
+    media_type: null,
+    size: null,
+    download: null,
+    view: null,
+    pages: [],
+    page_count: 0,
+    text_layer: false,
+    reason: "not_kept",
+  };
+  const captured: OriginalDescriptor = {
+    kind: "pdf",
+    name: "https://example.com/paper.pdf",
+    media_type: "application/pdf",
+    size: 2048,
+    download: "/api/jobs/j2/items/i1/original/file",
+    view: null,
+    pages: [{ width: 612, height: 792 }],
+    page_count: 1,
+    text_layer: true,
+    reason: null,
+  };
+
+  // Slow GET starts before capture completes; late GET resolution must not overwrite captured PDF.
+  let resolveGet!: (d: OriginalDescriptor) => void;
+  const getPromise = loadOriginalDescriptor(
+    key,
+    "j2",
+    "i1",
+    () => new Promise<OriginalDescriptor>((resolve) => { resolveGet = resolve; }),
+  );
+  await startOriginalCapture(key, "j2", "i1", async () => captured);
+  resolveGet(notKept);
+  const settled = await getPromise;
+  assert.deepEqual(settled, captured);
+  assert.deepEqual(getOriginalSnapshot(key).descriptor, captured);
+
+  // Token switch invalidates cached descriptors and ignores pre-invalidation in-flight completions.
+  let resolveOldCapture!: (d: OriginalDescriptor) => void;
+  const key2 = "j3/i1|2026-01-01T00:00:00Z";
+  const oldCapture = startOriginalCapture(
+    key2,
+    "j3",
+    "i1",
+    () => new Promise<OriginalDescriptor>((resolve) => { resolveOldCapture = resolve; }),
+  );
+  invalidateOriginalStore();
+  assert.equal(getOriginalSnapshot(key).descriptor, null);
+  assert.equal(getOriginalSnapshot(key2).capturing, false);
+  resolveOldCapture(captured);
+  await oldCapture;
+  assert.equal(getOriginalSnapshot(key2).descriptor, null);
+  resetOriginalStoreForTest();
 });

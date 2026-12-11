@@ -1,6 +1,6 @@
 //! Conservative geometry for ruled tables, list marks and vector charts.
 use lopdf::{Object, ObjectId, content::Content};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const TOLERANCE: f32 = 1.5;
 const MAX_EDGES: usize = 8192;
@@ -846,6 +846,8 @@ pub(super) fn form_figures(
     let mut path_bounds: Option<[f32; 4]> = None;
     let mut pending_clip = false;
     let mut figures = Vec::new();
+    let mut non_figure_forms = HashSet::<ObjectId>::new();
+    let mut form_invocations = 0usize;
 
     let extend = |bounds: &mut Option<[f32; 4]>, p: [f32; 2]| {
         *bounds = Some(match *bounds {
@@ -927,7 +929,7 @@ pub(super) fn form_figures(
                 path_bounds = None;
             }
             "Do" => {
-                if figures.len() >= 16 {
+                if figures.len() >= 16 || form_invocations >= 256 {
                     break;
                 }
                 let Some(name) = op.operands.first().and_then(|v| v.as_name().ok()) else {
@@ -939,6 +941,9 @@ pub(super) fn form_figures(
                 let Ok(id) = obj.as_reference() else {
                     continue;
                 };
+                if non_figure_forms.contains(&id) {
+                    continue;
+                }
                 let Ok(stream) = pdf.get_object(id).and_then(Object::as_stream) else {
                     continue;
                 };
@@ -1007,6 +1012,7 @@ pub(super) fn form_figures(
                 if x1 - x0 < 50. || y1 - y0 < 30. || area > frame.width * frame.height * 0.85 {
                     continue;
                 }
+                form_invocations += 1;
                 if let Some(figure) = analyze_form_figure(
                     pdf,
                     id,
@@ -1017,6 +1023,8 @@ pub(super) fn form_figures(
                     [x0, y0, x1, y1],
                 ) {
                     figures.push(figure);
+                } else {
+                    non_figure_forms.insert(id);
                 }
             }
             _ => {}
@@ -1870,11 +1878,18 @@ pub(super) fn form_tables(
         matrix: [1., 0., 0., 1., -frame.x, -frame.y],
         clip: [0., 0., frame.width, frame.height],
     };
+    const MAX_FORM_DECODES_PER_PAGE: usize = 64;
+    const MAX_FORM_DECODED_BYTES_PER_PAGE: usize = 32 * 1024 * 1024;
+    const MAX_FORM_INVOCATIONS_PER_PAGE: usize = 256;
+
     let mut stack = Vec::new();
     let mut path_bounds: Option<[f32; 4]> = None;
     let mut pending_clip = false;
     let mut grids = Vec::new();
     let mut bands = Vec::new();
+    let mut decoded_forms = HashMap::<ObjectId, Option<Content>>::new();
+    let mut decoded_bytes = 0usize;
+    let mut form_invocations = 0usize;
 
     let extend = |bounds: &mut Option<[f32; 4]>, p: [f32; 2]| {
         *bounds = Some(match *bounds {
@@ -1956,7 +1971,9 @@ pub(super) fn form_tables(
                 path_bounds = None;
             }
             "Do" => {
-                if grids.len() + bands.len() >= 16 {
+                if grids.len() + bands.len() >= 16
+                    || form_invocations >= MAX_FORM_INVOCATIONS_PER_PAGE
+                {
                     break;
                 }
                 let Some(name) = op.operands.first().and_then(|v| v.as_name().ok()) else {
@@ -2043,9 +2060,37 @@ pub(super) fn form_tables(
                 }) {
                     continue;
                 }
-                let Some(raw_edges) =
-                    form_rule_edges(pdf, stream, &resources, form_matrix, [x0, y0, x1, y1])
-                else {
+                form_invocations += 1;
+                if !decoded_forms.contains_key(&id) {
+                    let parsed = if decoded_forms.len() >= MAX_FORM_DECODES_PER_PAGE
+                        || decoded_bytes >= MAX_FORM_DECODED_BYTES_PER_PAGE
+                    {
+                        None
+                    } else if let Ok(bytes) = super::decoded(stream) {
+                        decoded_bytes = decoded_bytes.saturating_add(bytes.len());
+                        if decoded_bytes <= MAX_FORM_DECODED_BYTES_PER_PAGE {
+                            Content::decode(&bytes)
+                                .ok()
+                                .filter(|c| c.operations.len() <= 200_000)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    decoded_forms.insert(id, parsed);
+                }
+                let Some(Some(form_content)) = decoded_forms.get(&id) else {
+                    continue;
+                };
+                let Some(raw_edges) = form_rule_edges(
+                    pdf,
+                    stream,
+                    form_content,
+                    &resources,
+                    form_matrix,
+                    [x0, y0, x1, y1],
+                ) else {
                     continue;
                 };
                 let merged = merge(raw_edges);
@@ -2067,15 +2112,11 @@ pub(super) fn form_tables(
 fn form_rule_edges(
     pdf: &lopdf::Document,
     stream: &lopdf::Stream,
+    form_content: &Content,
     parent_resources: &[&lopdf::Dictionary],
     form_matrix: [f32; 6],
     form_clip: [f32; 4],
 ) -> Option<Vec<Edge>> {
-    let bytes = super::decoded(stream).ok()?;
-    let form_content = Content::decode(&bytes).ok()?;
-    if form_content.operations.len() > 200_000 {
-        return None;
-    }
     let form_resources = form_local_resources(pdf, stream, parent_resources)?;
     #[derive(Clone, Copy)]
     struct RuleState {

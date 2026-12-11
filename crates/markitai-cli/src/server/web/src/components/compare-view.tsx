@@ -212,7 +212,11 @@ export function CompareView({
     });
     if (id) reveal(id);
   };
-  const onOutlinePick = ({ title }: { page: number; title?: string }) => {
+  const onOutlinePick = ({ targetId, title }: { page: number; title?: string; targetId?: string }) => {
+    if (targetId) {
+      reveal(targetId, "top");
+      return;
+    }
     if (!title) return;
     const wanted = norm(title);
     if (!wanted) return;
@@ -274,7 +278,7 @@ export function CompareView({
       ) : urlUnsupported ? (
         <UrlUnsupportedFormat t={t} url={url} />
       ) : url && descriptor.kind === "none" && descriptor.reason === "not_kept" ? (
-        <UrlPreviewUnavailable t={t} url={url} detail={captureInfo?.text ?? null} busy={capturing} onRetry={capture} />
+        <UrlPreviewUnavailable t={t} url={url} detail={captureInfo?.text ?? null} busy={capturing} onRetry={originalCapture ? capture : null} />
       ) : (
         <OriginalBody t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onOriginalHover} onPaired={setPaired} />
       )}
@@ -341,17 +345,19 @@ function UrlUnsupportedFormat({ t, url }: { t: Dict; url: string }) {
 }
 
 /** A web page whose preview snapshot couldn't be loaded here (site refused snapshot or server lacks capture). */
-function UrlPreviewUnavailable({ t, url, detail, busy = false, onRetry }: { t: Dict; url: string; detail: string | null; busy?: boolean; onRetry: () => void }) {
+function UrlPreviewUnavailable({ t, url, detail, busy = false, onRetry }: { t: Dict; url: string; detail: string | null; busy?: boolean; onRetry: (() => void) | null }) {
   return (
     <div class="orig-none">
       <Icon name="Globe" size={28} />
       <p>{t.urlPreviewUnavailable}</p>
       {detail && <p class="orig-none-detail">{detail}</p>}
       <div class="orig-none-actions">
-        <button type="button" class="btn btn-sm" disabled={busy} aria-busy={busy || undefined} onClick={onRetry}>
-          <Icon name="ArrowCounterClockwise" size={14} />
-          {t.retryPreview}
-        </button>
+        {onRetry && (
+          <button type="button" class="btn btn-sm" disabled={busy} aria-busy={busy || undefined} onClick={onRetry}>
+            <Icon name="ArrowCounterClockwise" size={14} />
+            {t.retryPreview}
+          </button>
+        )}
         <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer">
           <Icon name="ArrowSquareOut" size={14} />
           {t.openPage}

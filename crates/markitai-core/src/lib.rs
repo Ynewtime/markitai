@@ -413,9 +413,13 @@ pub fn capture_url_original(
             }
         }
         fetch::FetchContent::Pdf(downloaded) => {
-            if downloaded.bytes.len() <= page_capture::MAX_CAPTURED_PDF_BYTES {
-                capture.pdf = Some(downloaded.bytes);
+            if downloaded.bytes.len() > page_capture::MAX_CAPTURED_PDF_BYTES {
+                return Err(Error::Conversion(format!(
+                    "captured PDF exceeds {} MiB preview limit",
+                    page_capture::MAX_CAPTURED_PDF_BYTES / (1024 * 1024)
+                )));
             }
+            capture.pdf = Some(downloaded.bytes);
         }
     }
     Ok(capture)

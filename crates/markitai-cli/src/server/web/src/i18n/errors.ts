@@ -605,7 +605,7 @@ export function captureErrorText(
   const value = (body && typeof body === "object" ? body : null) as { reason?: unknown; detail?: unknown } | null;
   const reason = typeof value?.reason === "string" ? value.reason : "";
   const rawDetail = typeof value?.detail === "string" ? value.detail.trim() : "";
-  if (reason === "unsupported_format" || /^Unsupported URL content type:/i.test(rawDetail) || rawDetail === "no web page snapshot could be captured for this URL") {
+  if (reason === "unsupported_format" || /^Unsupported URL content type:/i.test(rawDetail)) {
     return { text: message(locale, "errOriginalUnsupported"), unsupported: true };
   }
   if (reason === "render_failed") {

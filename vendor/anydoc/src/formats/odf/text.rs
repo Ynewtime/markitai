@@ -20,7 +20,17 @@ use crate::shared::text::{clean_text, collapse_ws};
 use crate::shared::typed_lists::{self, TypedLists};
 use crate::shared::visual::{Looks, ParaSize, Size};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+const MAX_EMBEDDED_OBJECTS: usize = 64;
+
+#[derive(Default)]
+struct EmbeddedGuard {
+    active: HashSet<String>,
+    expanded: usize,
+    emitted_bytes: u64,
+}
 
 pub struct Ctx<'a, 'b> {
     pub styles: &'b OdfStyles<'b>,
@@ -60,6 +70,13 @@ pub struct Ctx<'a, 'b> {
     /// indents, for the lists typed by hand (see
     /// [`crate::shared::typed_lists`]).
     pub lists: Option<RefCell<TypedLists>>,
+    /// markitai: package path of the XML part currently being read (e.g.
+    /// `"content.xml"` or `"Object 1/content.xml"`), so relative image, style,
+    /// and nested object references resolve against the active sub-document.
+    part_path: String,
+    /// markitai: shared cycle detector and aggregate expansion budget across
+    /// all embedded ODF sub-documents in one package.
+    embedded: Rc<RefCell<EmbeddedGuard>>,
 }
 
 impl<'a, 'b> Ctx<'a, 'b> {
@@ -87,6 +104,8 @@ impl<'a, 'b> Ctx<'a, 'b> {
             list_depth: Default::default(),
             tabs: None,
             lists: None,
+            part_path: "content.xml".to_string(),
+            embedded: Rc::new(RefCell::new(EmbeddedGuard::default())),
         }
     }
 
@@ -996,7 +1015,7 @@ pub(super) fn formula_tex(ctx: &Ctx, object: &Element) -> Result<Option<String>,
     if href.is_empty() || crate::shared::uri::is_absolute_uri(href) {
         return Ok(None);
     }
-    let target = match crate::package::path::resolve("content.xml", &format!("{href}/content.xml"))
+    let target = match crate::package::path::resolve(&ctx.part_path, &format!("{href}/content.xml"))
     {
         Ok(t) => t,
         Err(e) => {
@@ -1028,7 +1047,7 @@ pub(super) fn chart_blocks(
     if href.is_empty() || crate::shared::uri::is_absolute_uri(href) {
         return Ok(None);
     }
-    let Ok(target) = crate::package::path::resolve("content.xml", &format!("{href}/content.xml"))
+    let Ok(target) = crate::package::path::resolve(&ctx.part_path, &format!("{href}/content.xml"))
     else {
         return Ok(None);
     };
@@ -1067,7 +1086,8 @@ pub(super) fn chart_blocks(
 /// markitai: read an embedded OpenDocument spreadsheet or text sub-document
 /// inside a `draw:object` (e.g. an embedded Calc sheet in `Object 1/content.xml`
 /// inside an `.odt`), instead of falling back to its opaque StarView `.bin`
-/// replacement image. Bounded in recursion depth by `ctx.note_depth`.
+/// replacement image. Guarded against cycles, nesting depth, object count, and
+/// aggregate emitted byte expansion across the package.
 fn embedded_object_blocks(
     ctx: &Ctx,
     object: &Element,
@@ -1079,10 +1099,41 @@ fn embedded_object_blocks(
     if href.is_empty() || crate::shared::uri::is_absolute_uri(href) {
         return Ok(None);
     }
-    let Ok(target) = crate::package::path::resolve("content.xml", &format!("{href}/content.xml"))
+    let Ok(target) = crate::package::path::resolve(&ctx.part_path, &format!("{href}/content.xml"))
     else {
         return Ok(None);
     };
+    {
+        let mut guard = ctx.embedded.borrow_mut();
+        if guard.active.contains(&target.path) {
+            log::warn!("skipping cyclic embedded ODF object {}", target.path);
+            return Ok(None);
+        }
+        if guard.expanded >= MAX_EMBEDDED_OBJECTS {
+            return Err(ConvertError::ResourceLimit {
+                limit: "max_embedded_objects",
+                detail: format!(
+                    "document embeds more than {MAX_EMBEDDED_OBJECTS} OpenDocument sub-documents"
+                ),
+            });
+        }
+        guard.expanded += 1;
+        guard.active.insert(target.path.clone());
+    }
+    struct ActiveGuard {
+        embedded: Rc<RefCell<EmbeddedGuard>>,
+        path: String,
+    }
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.embedded.borrow_mut().active.remove(&self.path);
+        }
+    }
+    let _active_guard = ActiveGuard {
+        embedded: Rc::clone(&ctx.embedded),
+        path: target.path.clone(),
+    };
+
     let Some(content_tree) = ctx.pkg.borrow_mut().optional_xml_part(&target.path)? else {
         return Ok(None);
     };
@@ -1092,7 +1143,7 @@ fn embedded_object_blocks(
     else {
         return Ok(None);
     };
-    let styles_tree = crate::package::path::resolve("content.xml", &format!("{href}/styles.xml"))
+    let styles_tree = crate::package::path::resolve(&ctx.part_path, &format!("{href}/styles.xml"))
         .ok()
         .and_then(|p| ctx.pkg.borrow_mut().optional_xml_part(&p.path).ok().flatten());
     let mut sub_styles = OdfStyles::default();
@@ -1100,8 +1151,10 @@ fn embedded_object_blocks(
         sub_styles.collect(tree);
     }
     sub_styles.collect(&content_tree);
-    let sub_ctx = Ctx::new(&sub_styles, ctx.pkg, ctx.assets);
+    let mut sub_ctx = Ctx::new(&sub_styles, ctx.pkg, ctx.assets);
     sub_ctx.note_depth.set(ctx.note_depth.get() + 1);
+    sub_ctx.part_path = target.path.clone();
+    sub_ctx.embedded = Rc::clone(&ctx.embedded);
     let blocks = if let Some(sheet) = body.find(ns::OFFICE, "spreadsheet") {
         super::table::parse_spreadsheet(sheet, &sub_ctx)?
     } else if let Some(text) = body.find(ns::OFFICE, "text") {
@@ -1109,10 +1162,61 @@ fn embedded_object_blocks(
     } else {
         return Ok(None);
     };
+    let sub_notes = sub_ctx.notes.into_inner();
+    if !sub_notes.is_empty() {
+        ctx.notes.borrow_mut().extend(sub_notes);
+    }
+    let emitted = blocks_text_bytes(&blocks);
+    {
+        let mut guard = ctx.embedded.borrow_mut();
+        guard.emitted_bytes = guard.emitted_bytes.saturating_add(emitted);
+        if guard.emitted_bytes > crate::package::limits::MAX_EXPANSION_TEXT_BYTES {
+            return Err(ConvertError::ResourceLimit {
+                limit: "max_expansion_text_bytes",
+                detail: "embedded ODF objects exceed the expanded text budget".into(),
+            });
+        }
+    }
     if blocks.is_empty() {
         return Ok(None);
     }
     Ok(Some(blocks))
+}
+
+fn inlines_text_bytes(inlines: &[Inline]) -> u64 {
+    inlines
+        .iter()
+        .map(|i| match i {
+            Inline::Text { text, .. } | Inline::Math(text) => text.len() as u64,
+            Inline::Link { content, .. } => inlines_text_bytes(content),
+            Inline::Image { alt, .. } => alt.len() as u64,
+            Inline::Anchor(_) | Inline::NoteRef(_) | Inline::LineBreak | Inline::Checkbox(_) => 1,
+        })
+        .sum()
+}
+
+fn blocks_text_bytes(blocks: &[Block]) -> u64 {
+    blocks
+        .iter()
+        .map(|b| match b {
+            Block::Paragraph(content) | Block::Heading { content, .. } => {
+                inlines_text_bytes(content)
+            }
+            Block::List(l) => l.items.iter().map(|it| blocks_text_bytes(&it.blocks)).sum(),
+            Block::BlockQuote(inner) => blocks_text_bytes(inner),
+            Block::Table(t) => t
+                .grid
+                .iter()
+                .flat_map(|r| r.iter())
+                .map(|slot| match slot {
+                    crate::model::CellSlot::Origin(cell) => blocks_text_bytes(&cell.blocks),
+                    crate::model::CellSlot::Covered { .. } => 0,
+                })
+                .sum(),
+            Block::CodeBlock { text, .. } | Block::Math(text) => text.len() as u64,
+            Block::Rule => 1,
+        })
+        .sum()
 }
 
 /// Failures degrade (log + `None`) per the unified policy; resource-limit
@@ -1124,7 +1228,7 @@ fn load_image(ctx: &Ctx, href: &str) -> Result<Option<ImageSource>, ConvertError
     if crate::shared::uri::is_absolute_uri(href) {
         return Ok(Some(ImageSource::External(href.to_string())));
     }
-    let target = match crate::package::path::resolve("content.xml", href) {
+    let target = match crate::package::path::resolve(&ctx.part_path, href) {
         Ok(t) => t,
         Err(e) => {
             log::warn!("skipping unresolvable image reference {href:?}: {e}");

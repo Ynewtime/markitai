@@ -6,6 +6,7 @@
   <Package Name="Markitai"
            Manufacturer="Ynewtime"
            Version="$(var.MsiVersion)"
+           ProductCode="$(var.ProductCode)"
            UpgradeCode="C5B2E9A4-7D31-4E8B-9F12-6A8C4B1D3E72"
            Scope="perUser"
            InstallerVersion="500"
@@ -18,6 +19,7 @@
 
     <MajorUpgrade Schedule="afterInstallInitialize"
                   AllowSameVersionUpgrades="yes"
+                  IgnoreLanguage="yes"
                   DowngradeErrorMessage="!(loc.DowngradeError)" />
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -36,7 +38,7 @@
                       Type="raw" />
     </Property>
 
-    <!-- Detect legacy NSIS installation (v2.4.1 and earlier). -->
+    <!-- Detect legacy NSIS installation (pre-MSI releases). -->
     <Property Id="LEGACY_NSIS_DIR">
       <RegistrySearch Id="FindLegacyNsisDir"
                       Root="HKCU"
@@ -79,14 +81,6 @@
                   Execute="immediate"
                   Return="ignore" />
 
-    <!-- Fallback process close for older builds without quit-now support. -->
-    <util:CloseApplication Id="CloseMarkitaiFallback"
-                           Target="Markitai.exe"
-                           CloseMessage="yes"
-                           TerminateProcess="1"
-                           Timeout="15"
-                           RebootPrompt="no" />
-
     <InstallExecuteSequence>
       <Custom Action="SetExistingExeFromMsi" After="AppSearch" Condition="PREV_INSTALLFOLDER AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="SetExistingExeFromNsis" After="SetExistingExeFromMsi" Condition="NOT EXISTING_EXE AND LEGACY_NSIS_DIR AND NOT UPGRADINGPRODUCTCODE" />
@@ -128,7 +122,6 @@
                            Type="string"
                            Value="[INSTALLFOLDER]"
                            KeyPath="yes" />
-            <RemoveFile Id="RemoveLegacyNsisUninstaller" Name="Uninstall.exe" On="install" />
             <RemoveRegistryKey Id="RemoveLegacyNsisKey"
                                Action="removeOnInstall"
                                Root="HKCU"

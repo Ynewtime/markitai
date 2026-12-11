@@ -314,6 +314,9 @@ struct mw_win_app {
     mw_atomic_int_t asking;
     mw_atomic_int_t ending;
 
+    HANDLE quit_gate_th;
+    HANDLE quit_wait_th;
+
     HANDLE save_ev;
     HANDLE save_thread;
     mw_atomic_int_t save_stop;
@@ -406,13 +409,11 @@ static unsigned __stdcall memory_save_thread(void *arg) {
     mw_win_app_t *app = (mw_win_app_t *)arg;
     for (;;) {
         WaitForSingleObject(app->save_ev, INFINITE);
+        bool stopping = mw_atomic_load(&app->save_stop) != 0;
         if (mw_memory_save(&app->memory) != 0) {
             fprintf(stderr, "markitai: failed to save web.json\n");
         }
-        if (mw_atomic_load(&app->save_stop)) {
-            if (mw_memory_save(&app->memory) != 0) {
-                fprintf(stderr, "markitai: failed to save web.json\n");
-            }
+        if (stopping) {
             break;
         }
     }
@@ -585,13 +586,14 @@ static bool save_as_suggested(mw_win_app_t *app, const char *suggested, char *ou
                 CoTaskMemFree(wres);
                 if (chosen) {
                     const char *chosen_ext = path_extension_win(chosen);
+                    int nw = 0;
                     if (dot_ext[0] != '\0' && !mw_format_ext_matches(dot_ext, chosen_ext)) {
-                        snprintf(out, cap, "%s%s", chosen, dot_ext);
+                        nw = snprintf(out, cap, "%s%s", chosen, dot_ext);
                     } else {
-                        snprintf(out, cap, "%s", chosen);
+                        nw = snprintf(out, cap, "%s", chosen);
                     }
                     free(chosen);
-                    ok = out[0] != '\0';
+                    ok = nw > 0 && (size_t)nw < cap;
                 }
             }
             item->lpVtbl->Release(item);
@@ -708,6 +710,10 @@ bool mw_win_app_devtools(mw_win_app_t *app, const char *method, const char *para
     dc->ctx = ctx;
     typedef HRESULT (STDMETHODCALLTYPE *cdp_fn)(void *, LPCWSTR, LPCWSTR, void *);
     HRESULT hr = ((cdp_fn)mw_vtbl(app->wv2_wv)[WV2_CALL_DEVTOOLS_METHOD])(app->wv2_wv, wmethod, wparams, h);
+    if (FAILED(hr)) {
+        /* Disarm destructor callback so synchronous failure has a single owner (the caller). */
+        dc->done = NULL;
+    }
     mw_com_release(h);
     free(wmethod);
     free(wparams);
@@ -772,14 +778,26 @@ static void on_pdf_cdp_done(bool ok, const char *result_json, const char *err, v
     char suggested[1400], dest[1400];
     snprintf(suggested, sizeof(suggested), "%s\\%s.pdf", app->cfg.downloads_dir, safe_name);
     if (save_as_suggested(app, suggested, dest, sizeof(dest))) {
-        char tmp[1440];
-        snprintf(tmp, sizeof(tmp), "%s.tmp", dest);
-        wchar_t *wtmp = mw_utf8_to_wide(tmp);
         wchar_t *wdst = mw_utf8_to_wide(dest);
+        wchar_t *wtmp = NULL;
+        HANDLE hf = INVALID_HANDLE_VALUE;
         bool wrote = false;
-        if (wtmp && wdst) {
-            HANDLE hf = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hf != INVALID_HANDLE_VALUE) {
+        if (wdst) {
+            DWORD pid = GetCurrentProcessId();
+            for (unsigned int seq = 0; seq < 16; seq++) {
+                char tmp[1464];
+                int n = snprintf(tmp, sizeof(tmp), "%s.%lu.%u.tmp", dest, (unsigned long)pid, seq);
+                if (n <= 0 || (size_t)n >= sizeof(tmp)) break;
+                wtmp = mw_utf8_to_wide(tmp);
+                if (!wtmp) break;
+                hf = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hf != INVALID_HANDLE_VALUE) break;
+                DWORD cerr = GetLastError();
+                free(wtmp);
+                wtmp = NULL;
+                if (cerr != ERROR_FILE_EXISTS) break;
+            }
+            if (hf != INVALID_HANDLE_VALUE && wtmp) {
                 size_t off = 0;
                 wrote = true;
                 while (off < pdf_len) {
@@ -1257,9 +1275,12 @@ static HRESULT on_download_starting(void *ctx, uintptr_t a1, uintptr_t a2) {
         ((put_bool_fn)mw_vtbl(args)[WV2_DL_START_PUT_CANCEL])(args, TRUE);
         return S_OK;
     }
-    DeleteFileW(wdest);
-    ((put_str_fn)mw_vtbl(args)[WV2_DL_START_PUT_RESULT_PATH])(args, wdest);
+    HRESULT hr_path = ((put_str_fn)mw_vtbl(args)[WV2_DL_START_PUT_RESULT_PATH])(args, wdest);
     free(wdest);
+    if (FAILED(hr_path)) {
+        ((put_bool_fn)mw_vtbl(args)[WV2_DL_START_PUT_CANCEL])(args, TRUE);
+        return S_OK;
+    }
 
     void *op = NULL;
     if (SUCCEEDED(((get_ptr_fn)mw_vtbl(args)[WV2_DL_START_GET_OP])(args, &op)) && op) {
@@ -1694,9 +1715,12 @@ static unsigned __stdcall wait_quit_thread(void *arg) {
 }
 
 static void finish_quit_async(mw_win_app_t *app) {
+    if (app->quit_wait_th != NULL) {
+        return;
+    }
     uintptr_t th = _beginthreadex(NULL, 0, wait_quit_thread, app, 0, NULL);
     if (th != 0) {
-        CloseHandle((HANDLE)th);
+        app->quit_wait_th = (HANDLE)th;
     } else if (app->hwnd) {
         PostMessageW(app->hwnd, WM_MW_QUIT_DONE, 0, 0);
     }
@@ -1835,10 +1859,15 @@ static void handle_close_request(mw_win_app_t *app) {
     mw_phase_t p = mw_sidecar_phase(app->sc);
     if (p.kind == MW_PHASE_READY) {
         /* Run mw_quit_gate (which queries serve/control over loopback HTTP) off the UI thread. */
+        if (app->quit_gate_th != NULL) {
+            WaitForSingleObject(app->quit_gate_th, INFINITE);
+            CloseHandle(app->quit_gate_th);
+            app->quit_gate_th = NULL;
+        }
         mw_atomic_store(&app->asking, 1);
         uintptr_t th = _beginthreadex(NULL, 0, quit_gate_thread, app, 0, NULL);
         if (th != 0) {
-            CloseHandle((HANDLE)th);
+            app->quit_gate_th = (HANDLE)th;
         } else {
             mw_atomic_store(&app->asking, 0);
         }
@@ -1969,6 +1998,9 @@ bool mw_win_app_capture_png(mw_win_app_t *app,
     cc->ctx = ctx;
     typedef HRESULT (STDMETHODCALLTYPE *cap_fn)(void *, int, IStream *, void *);
     HRESULT hr = ((cap_fn)mw_vtbl(app->wv2_wv)[WV2_CAPTURE_PREVIEW])(app->wv2_wv, 0 /* PNG */, stream, h);
+    if (FAILED(hr)) {
+        cc->done = NULL;
+    }
     mw_com_release(h);
     return SUCCEEDED(hr);
 }
@@ -2042,9 +2074,11 @@ static LRESULT CALLBACK mw_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (app) {
                 mw_inst_cmd_t cmd = (mw_inst_cmd_t)wParam;
                 if (cmd == MW_INST_QUIT_NOW) {
-                    mw_atomic_store(&app->asking, 1);
-                    mw_sidecar_stop(app->sc, MW_STOP_NOW);
-                    finish_quit_async(app);
+                    if (!app->leaving && app->quit_wait_th == NULL) {
+                        mw_atomic_store(&app->asking, 1);
+                        mw_sidecar_stop(app->sc, MW_STOP_NOW);
+                        finish_quit_async(app);
+                    }
                 } else if (cmd == MW_INST_FOCUS) {
                     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
                     ShowWindow(hwnd, SW_SHOW);
@@ -2296,6 +2330,23 @@ int mw_win_run(const mw_win_config_t *cfg, mw_instance_t *inst) {
         mw_com_release(app->wv2_env);
         app->wv2_env = NULL;
     }
+    /* Stop external instance commands before joining background quit workers. */
+    mw_instance_release(inst);
+    inst = NULL;
+    app->inst = NULL;
+    if (app->quit_gate_th != NULL) {
+        WaitForSingleObject(app->quit_gate_th, INFINITE);
+        CloseHandle(app->quit_gate_th);
+        app->quit_gate_th = NULL;
+    }
+    if (app->quit_wait_th != NULL) {
+        if (app->sc) {
+            mw_sidecar_stop(app->sc, MW_STOP_NOW);
+        }
+        WaitForSingleObject(app->quit_wait_th, INFINITE);
+        CloseHandle(app->quit_wait_th);
+        app->quit_wait_th = NULL;
+    }
     if (app->sc) {
         mw_sidecar_destroy(app->sc);
         app->sc = NULL;
@@ -2303,7 +2354,7 @@ int mw_win_run(const mw_win_config_t *cfg, mw_instance_t *inst) {
     if (app->save_thread) {
         mw_atomic_store(&app->save_stop, 1);
         if (app->save_ev) SetEvent(app->save_ev);
-        WaitForSingleObject(app->save_thread, 10000);
+        WaitForSingleObject(app->save_thread, INFINITE);
         CloseHandle(app->save_thread);
         app->save_thread = NULL;
     }
@@ -2312,7 +2363,6 @@ int mw_win_run(const mw_win_config_t *cfg, mw_instance_t *inst) {
         app->save_ev = NULL;
     }
     mw_memory_destroy(&app->memory);
-    mw_instance_release(inst);
     if (wc.hbrBackground) DeleteObject(wc.hbrBackground);
     free(app);
     return 0;

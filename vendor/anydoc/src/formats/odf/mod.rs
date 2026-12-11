@@ -1289,4 +1289,88 @@ mod tests {
         assert!(md.contains("| Alpha | 7 |"), "{md}");
         assert!(doc.assets.is_empty(), "replacement metafile should not be extracted");
     }
+
+    #[test]
+    fn odt_cyclic_embedded_objects_terminate_cleanly() {
+        let main_xml = r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+            xmlns:xlink="http://www.w3.org/1999/xlink">
+            <office:body><office:text>
+              <text:p>Root<draw:frame><draw:object xlink:href="./Object 1"/></draw:frame></text:p>
+            </office:text></office:body></office:document-content>"#;
+        let obj_xml = r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+            xmlns:xlink="http://www.w3.org/1999/xlink">
+            <office:body><office:text>
+              <text:p>Nested<draw:frame><draw:object xlink:href=".."/></draw:frame></text:p>
+            </office:text></office:body></office:document-content>"#;
+        let doc = parse(&package(&[
+            ("content.xml", main_xml),
+            ("Object 1/content.xml", obj_xml),
+        ]))
+        .unwrap();
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("Root") && md.contains("Nested"), "{md}");
+    }
+
+    #[test]
+    fn ods_repeated_annotations_respect_expansion_byte_budget() {
+        let fat = "a".repeat(100_000);
+        let content = format!(
+            r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+            <office:body><office:spreadsheet>
+              <table:table table:name="Sheet1">
+                <table:table-row table:number-rows-repeated="1000">
+                  <table:table-cell>
+                    <office:annotation><text:p>{fat}</text:p></office:annotation>
+                  </table:table-cell>
+                </table:table-row>
+              </table:table>
+            </office:spreadsheet></office:body></office:document-content>"#
+        );
+        let err = parse(&odt_with_content(&content)).unwrap_err();
+        assert!(
+            matches!(err, ConvertError::ResourceLimit { limit: "max_expansion_text_bytes", .. }),
+            "expected text-byte limit on repeated annotations, got: {err}"
+        );
+    }
+
+    #[test]
+    fn ods_merged_and_empty_annotated_cells_report_exact_coordinates() {
+        let content = r#"<office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+            <office:body><office:spreadsheet>
+              <table:table table:name="Sheet1">
+                <table:table-row>
+                  <table:table-cell table:number-columns-spanned="2" table:number-rows-spanned="2">
+                    <text:p>Merged</text:p>
+                  </table:table-cell>
+                  <table:covered-table-cell/>
+                  <table:table-cell>
+                    <office:annotation><text:p>Empty cell note</text:p></office:annotation>
+                  </table:table-cell>
+                </table:table-row>
+                <table:table-row>
+                  <table:covered-table-cell table:number-columns-repeated="2"/>
+                  <table:table-cell>
+                    <office:annotation><text:p>Row 2 col C</text:p></office:annotation>
+                    <text:p>Val</text:p>
+                  </table:table-cell>
+                </table:table-row>
+              </table:table>
+            </office:spreadsheet></office:body></office:document-content>"#;
+        let doc = parse(&odt_with_content(content)).unwrap();
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("- C1: Empty cell note"), "{md}");
+        assert!(md.contains("- C2: Row 2 col C"), "{md}");
+    }
 }

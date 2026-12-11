@@ -366,6 +366,7 @@ pub(super) fn capture_url(
         .page
         .as_ref()
         .is_some_and(|quality| quality.state != markitai_core::page_capture::CaptureState::Ok);
+    let mut browser_err: Option<markitai_core::Error> = None;
     if strategy == "auto"
         && markitai_core::browser_available()
         && capture.compare_shots.is_empty()
@@ -373,7 +374,7 @@ pub(super) fn capture_url(
     {
         let mut browser_cfg = cfg;
         browser_cfg["fetch"]["strategy"] = json!("playwright");
-        if let Ok(mut rendered) = markitai_core::capture_url_original(
+        match markitai_core::capture_url_original(
             url,
             &browser_cfg,
             markitai_core::ConvertContext {
@@ -384,19 +385,29 @@ pub(super) fn capture_url(
                 public_only,
                 remote_services_refused: true,
             },
-        ) && (!rendered.compare_shots.is_empty()
-            || rendered.html.is_some()
-            || rendered.pdf.is_some())
-        {
-            if rendered.html.is_none() && rendered.pdf.is_none() {
-                rendered.html = capture.html;
-                rendered.page = capture.page;
+        ) {
+            Ok(mut rendered)
+                if !rendered.compare_shots.is_empty()
+                    || rendered.html.is_some()
+                    || rendered.pdf.is_some() =>
+            {
+                if rendered.html.is_none() && rendered.pdf.is_none() {
+                    rendered.html = capture.html;
+                    rendered.page = capture.page;
+                }
+                capture = rendered;
             }
-            capture = rendered;
+            Ok(_) => {}
+            Err(err) => {
+                browser_err = Some(err);
+            }
         }
     }
     if capture.pdf.is_some() || capture.html.is_some() || !capture.compare_shots.is_empty() {
         return Ok(capture);
+    }
+    if let Some(err) = browser_err {
+        return Err(err);
     }
     Err(markitai_core::Error::Unsupported(
         "no web page snapshot could be captured for this URL".into(),

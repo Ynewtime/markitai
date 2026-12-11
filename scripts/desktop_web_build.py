@@ -301,7 +301,7 @@ def deb_version(version):
 
 
 def msi_version(version):
-    """3-part numeric Windows Installer ProductVersion for `version` (e.g. 2.4.1-rc.1 -> 2.4.1)."""
+    """3-part numeric Windows Installer ProductVersion for `version` (e.g. 1.2.3-rc.1 -> 1.2.3)."""
     match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$", version)
     if not match:
         raise SystemExit(f"Unsupported version for Windows MSI ProductVersion: {version}")
@@ -1446,6 +1446,9 @@ def build_windows_native(platform, version, e2e, root, out):
         generate_licenses_wxs(out / "licenses", lic_wxs)
 
         product_ver = msi_version(version)
+        # Share one ProductCode across all localized culture builds so embedded
+        # language transforms only localize UI text and never alter ProductCode.
+        product_code = str(uuid.uuid5(uuid.NAMESPACE_URL, f"https://markitai.dev/msi/product/{version}/{wix_arch}")).upper()
         msis = {}
         for culture, _lcid in WIX_CULTURES:
             loc_msi = work / f"{SLUG}-{culture}.msi"
@@ -1457,6 +1460,7 @@ def build_windows_native(platform, version, e2e, root, out):
                 "-culture", culture,
                 "-loc", str(wix_dir / f"{culture}.wxl"),
                 "-d", f"MsiVersion={product_ver}",
+                "-d", f"ProductCode={product_code}",
                 "-d", f"StageDir={out}",
                 "-d", f"IconPath={ico_path}",
                 "-d", f"LicenseRtf={lic_rtf}",

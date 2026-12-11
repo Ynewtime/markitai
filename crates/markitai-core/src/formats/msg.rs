@@ -739,13 +739,16 @@ fn decompress_rtf(data: &[u8]) -> Option<Vec<u8>> {
     let raw_size = u32::from_le_bytes(data[4..8].try_into().ok()?) as usize;
     let magic = &data[8..12];
     let max_out = MAX_TEXT as usize;
-    if raw_size == 0 || raw_size > max_out {
+    if raw_size == 0 || raw_size > max_out || comp_size < 12 {
+        return None;
+    }
+    let declared_end = comp_size.checked_add(4)?;
+    if declared_end > data.len() {
         return None;
     }
     match magic {
         b"MELA" => {
-            let avail = data.len().saturating_sub(16);
-            if avail < raw_size {
+            if declared_end < 16usize.checked_add(raw_size)? {
                 return None;
             }
             Some(data[16..16 + raw_size].to_vec())
@@ -759,7 +762,7 @@ fn decompress_rtf(data: &[u8]) -> Option<Vec<u8>> {
             ring[..INIT_DICT.len()].copy_from_slice(INIT_DICT);
             let mut write_pos = INIT_DICT.len();
             let mut out = Vec::with_capacity(raw_size.min(65536));
-            let end = data.len().min(comp_size.saturating_add(4));
+            let end = declared_end;
             let mut pos = 16usize;
             while pos < end && out.len() < raw_size {
                 let flags = data[pos];
@@ -777,7 +780,10 @@ fn decompress_rtf(data: &[u8]) -> Option<Vec<u8>> {
                         let mut offset = (reference >> 4) & 0x0FFF;
                         let length = (reference & 0x0F) + 2;
                         if offset == write_pos {
-                            return (!out.is_empty()).then_some(out);
+                            return (out.len() == raw_size).then_some(out);
+                        }
+                        if out.len().saturating_add(length) > raw_size {
+                            return None;
                         }
                         for _ in 0..length {
                             let byte = ring[offset];
@@ -785,9 +791,6 @@ fn decompress_rtf(data: &[u8]) -> Option<Vec<u8>> {
                             ring[write_pos] = byte;
                             write_pos = (write_pos + 1) & 0x0FFF;
                             offset = (offset + 1) & 0x0FFF;
-                            if out.len() >= max_out {
-                                return Some(out);
-                            }
                         }
                     } else {
                         let byte = data[pos];
@@ -798,7 +801,7 @@ fn decompress_rtf(data: &[u8]) -> Option<Vec<u8>> {
                     }
                 }
             }
-            (!out.is_empty()).then_some(out)
+            (out.len() == raw_size).then_some(out)
         }
         _ => None,
     }
@@ -837,6 +840,12 @@ fn extract_encapsulated_html(rtf: &[u8], fallback_cp: Option<u32>) -> Option<Str
     let mut html_rtf_suppress = false;
     let mut out = String::new();
     let mut ansi_buf: Vec<u8> = Vec::new();
+    let mut pending_high_surrogate: Option<u16> = None;
+    let flush_surrogate = |pending: &mut Option<u16>, out: &mut String| {
+        if pending.take().is_some() {
+            out.push('\u{FFFD}');
+        }
+    };
     let flush_ansi = |ansi_buf: &mut Vec<u8>, out: &mut String| {
         if !ansi_buf.is_empty() {
             let (decoded, _, _) = encoding.decode(ansi_buf);
@@ -852,6 +861,7 @@ fn extract_encapsulated_html(rtf: &[u8], fallback_cp: Option<u32>) -> Option<Str
         let b = rtf[i];
         match b {
             b'{' => {
+                flush_surrogate(&mut pending_high_surrogate, &mut out);
                 flush_ansi(&mut ansi_buf, &mut out);
                 let mut child = state;
                 child.in_htmltag = false;
@@ -904,6 +914,7 @@ fn extract_encapsulated_html(rtf: &[u8], fallback_cp: Option<u32>) -> Option<Str
                 stack.push(child);
             }
             b'}' => {
+                flush_surrogate(&mut pending_high_surrogate, &mut out);
                 flush_ansi(&mut ansi_buf, &mut out);
                 if stack.len() > 1 {
                     stack.pop();
@@ -929,6 +940,7 @@ fn extract_encapsulated_html(rtf: &[u8], fallback_cp: Option<u32>) -> Option<Str
                         if skip_chars > 0 {
                             skip_chars -= 1;
                         } else if !state.ignored && (!html_rtf_suppress || state.in_htmltag) {
+                            flush_surrogate(&mut pending_high_surrogate, &mut out);
                             ansi_buf.push(byte);
                         }
                         continue;
@@ -945,18 +957,22 @@ fn extract_encapsulated_html(rtf: &[u8], fallback_cp: Option<u32>) -> Option<Str
                     if !state.ignored && (!html_rtf_suppress || state.in_htmltag) {
                         match next {
                             b'\\' | b'{' | b'}' => {
+                                flush_surrogate(&mut pending_high_surrogate, &mut out);
                                 flush_ansi(&mut ansi_buf, &mut out);
                                 out.push(next as char);
                             }
                             b'~' => {
+                                flush_surrogate(&mut pending_high_surrogate, &mut out);
                                 flush_ansi(&mut ansi_buf, &mut out);
                                 out.push('\u{00A0}');
                             }
                             b'_' => {
+                                flush_surrogate(&mut pending_high_surrogate, &mut out);
                                 flush_ansi(&mut ansi_buf, &mut out);
                                 out.push('-');
                             }
                             b'\r' | b'\n' => {
+                                flush_surrogate(&mut pending_high_surrogate, &mut out);
                                 flush_ansi(&mut ansi_buf, &mut out);
                                 out.push('\n');
                             }
@@ -999,12 +1015,25 @@ fn extract_encapsulated_html(rtf: &[u8], fallback_cp: Option<u32>) -> Option<Str
                     b"u" => {
                         if let Some(n) = param {
                             let code = if n < 0 { (n + 65536) as u32 } else { n as u32 };
-                            if !state.ignored
-                                && (!html_rtf_suppress || state.in_htmltag)
-                                && let Some(ch) = char::from_u32(code)
-                            {
+                            if !state.ignored && (!html_rtf_suppress || state.in_htmltag) {
                                 flush_ansi(&mut ansi_buf, &mut out);
-                                out.push(ch);
+                                if (0xD800..=0xDBFF).contains(&code) {
+                                    flush_surrogate(&mut pending_high_surrogate, &mut out);
+                                    pending_high_surrogate = Some(code as u16);
+                                } else if (0xDC00..=0xDFFF).contains(&code) {
+                                    if let Some(hi) = pending_high_surrogate.take() {
+                                        let scalar = 0x10000
+                                            + ((u32::from(hi - 0xD800) << 10) | (code - 0xDC00));
+                                        out.push(char::from_u32(scalar).unwrap_or('\u{FFFD}'));
+                                    } else {
+                                        out.push('\u{FFFD}');
+                                    }
+                                } else {
+                                    flush_surrogate(&mut pending_high_surrogate, &mut out);
+                                    if let Some(ch) = char::from_u32(code) {
+                                        out.push(ch);
+                                    }
+                                }
                             }
                             skip_chars = state.uc;
                         }
@@ -1012,10 +1041,12 @@ fn extract_encapsulated_html(rtf: &[u8], fallback_cp: Option<u32>) -> Option<Str
                     b"par" | b"line"
                         if !state.ignored && (!html_rtf_suppress || state.in_htmltag) =>
                     {
+                        flush_surrogate(&mut pending_high_surrogate, &mut out);
                         flush_ansi(&mut ansi_buf, &mut out);
                         out.push('\n');
                     }
                     b"tab" if !state.ignored && (!html_rtf_suppress || state.in_htmltag) => {
+                        flush_surrogate(&mut pending_high_surrogate, &mut out);
                         flush_ansi(&mut ansi_buf, &mut out);
                         out.push('\t');
                     }
@@ -1023,6 +1054,7 @@ fn extract_encapsulated_html(rtf: &[u8], fallback_cp: Option<u32>) -> Option<Str
                     | b"bullet"
                         if !state.ignored && (!html_rtf_suppress || state.in_htmltag) =>
                     {
+                        flush_surrogate(&mut pending_high_surrogate, &mut out);
                         flush_ansi(&mut ansi_buf, &mut out);
                         let ch = match word {
                             b"lquote" => '\u{2018}',
@@ -1043,11 +1075,13 @@ fn extract_encapsulated_html(rtf: &[u8], fallback_cp: Option<u32>) -> Option<Str
                 if skip_chars > 0 {
                     skip_chars -= 1;
                 } else if !state.ignored && (!html_rtf_suppress || state.in_htmltag) {
+                    flush_surrogate(&mut pending_high_surrogate, &mut out);
                     ansi_buf.push(b);
                 }
             }
         }
     }
+    flush_surrogate(&mut pending_high_surrogate, &mut out);
     flush_ansi(&mut ansi_buf, &mut out);
     Some(out)
 }
@@ -1516,8 +1550,9 @@ mod tests {
             doc1.markdown
         );
 
-        // 2. Encapsulated HTML (\fromhtml1) stored in LZFu compressed RTF.
-        let encap_rtf = br"{\rtf1\ansi\ansicpg1252\fromhtml1{\fonttbl{\f0 Arial;}}{\*\htmltag19 <html><body>}{\*\htmltag64 <p>}Quarterly {\*\htmltag148 <b>}Summary{\*\htmltag156 </b>}\htmlrtf shadow\htmlrtf0 {\*\htmltag72 </p>}{\*\htmltag27 </body></html>}}";
+        // 2. Encapsulated HTML (\fromhtml1) stored in LZFu compressed RTF,
+        // including UTF-16 surrogate pair (`\u-10179?\u-8704?` -> 😀).
+        let encap_rtf = br"{\rtf1\ansi\ansicpg1252\fromhtml1{\fonttbl{\f0 Arial;}}{\*\htmltag19 <html><body>}{\*\htmltag64 <p>}Quarterly {\*\htmltag148 <b>}Summary{\*\htmltag156 </b>} \u-10179?\u-8704?\htmlrtf shadow\htmlrtf0 {\*\htmltag72 </p>}{\*\htmltag27 </body></html>}}";
         let lzfu_msg = message(vec![
             ("/__properties_version1.0", property_stream(32, &[])),
             ("/__substg1.0_0037001F", utf16("RTF HTML Test")),
@@ -1526,10 +1561,15 @@ mod tests {
         let doc2 = extract(&lzfu_msg).unwrap();
         assert!(doc2.warnings.is_empty(), "warnings: {:?}", doc2.warnings);
         assert!(
-            doc2.markdown.contains("Quarterly **Summary**"),
+            doc2.markdown.contains("Quarterly **Summary** 😀"),
             "{}",
             doc2.markdown
         );
         assert!(!doc2.markdown.contains("shadow"), "{}", doc2.markdown);
+
+        // 3. Truncated LZFu payload whose output stops short of raw_size is rejected.
+        let mut truncated = pack_lzfu_literals(encap_rtf);
+        truncated.truncate(truncated.len() - 10);
+        assert!(decompress_rtf(&truncated).is_none());
     }
 }

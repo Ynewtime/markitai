@@ -2453,8 +2453,14 @@ fn table(
         if !inside(item) {
             continue;
         }
-        let x = item.x + item.width / 2.;
-        let y = item.y + item.height / 2.;
+        let (x, y) = if relaxed_overhang {
+            (
+                (item.x + item.width / 2.).clamp(left, right),
+                (item.y + item.height / 2.).clamp(bottom, top),
+            )
+        } else {
+            (item.x + item.width / 2., item.y + item.height / 2.)
+        };
         let column = grid.xs.windows(2).position(|w| x >= w[0] && x <= w[1])?;
         let row = grid.ys.windows(2).position(|w| y >= w[0] && y <= w[1])?;
         // A spanning run is evidence against a rectangular cell partition;

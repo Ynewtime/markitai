@@ -13,7 +13,7 @@ import { ApiError, fetchBlob, fetchPageText, originalPagePath } from "../api/cli
 import type { OriginalDescriptor } from "../api/types.ts";
 import type { ResultDocument } from "../hooks/use-result-document.ts";
 import type { Dict } from "../i18n/index.ts";
-import { locate, type Box, type Located, type PageLines, type Target } from "../lib/compare.ts";
+import { locate, norm, type Box, type Located, type PageLines, type Target } from "../lib/compare.ts";
 import {
   ancestors,
   entryAt,
@@ -203,7 +203,7 @@ export function PdfViewer({
   targets: { element: HTMLElement; target: Target }[];
   hover: Linked | null;
   onHover: (id: string | null) => void;
-  onOutlinePick?: (entry: { page: number; title?: string }) => void;
+  onOutlinePick?: (entry: { page: number; title?: string; targetId?: string }) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
   /** The original's header, holding the viewer's tools. */
   header: (tools: ComponentChildren) => VNode;
@@ -582,7 +582,11 @@ export function PdfViewer({
 
   const pick = (page: number, title?: string) => {
     goTo(page);
-    onOutlinePick?.({ page, title });
+    const wanted = title ? norm(title) : "";
+    const targetId = wanted
+      ? targets.find(({ target }) => target.kind === "heading" && located.get(target.id)?.page === page && norm(target.text.join(" ")) === wanted)?.target.id
+      : undefined;
+    onOutlinePick?.({ page, title, targetId });
     if (overlay) {
       setOverOpen(false);
       scroller.current?.focus();

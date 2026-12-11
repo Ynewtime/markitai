@@ -23,6 +23,7 @@ import { useCloudflareConsent } from "./hooks/use-cloudflare-consent.ts";
 import { useConnectivity } from "./hooks/use-connectivity.ts";
 import { useConversions } from "./hooks/use-conversions.ts";
 import { useMedia } from "./hooks/use-media.ts";
+import { invalidateOriginalStore } from "./hooks/use-original.ts";
 import { takeUpdated, useUpdate } from "./hooks/use-update.ts";
 import { detectLocale, dicts, loadLocale, storeLocale, type Locale } from "./i18n/index.ts";
 import { apiErrorText } from "./i18n/errors.ts";
@@ -1333,6 +1334,7 @@ export function App() {
           onClose={() => setTokenOpen(false)}
           onSubmit={(value) => {
             setToken(value);
+            invalidateOriginalStore();
             setTokenOpen(false);
             setUnauthorized(false);
             conversions.clearSubmitError();

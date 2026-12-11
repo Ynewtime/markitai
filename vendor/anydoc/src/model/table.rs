@@ -158,6 +158,15 @@ impl GridBuilder {
         }
     }
 
+    /// markitai: zero-based column index where the next [`GridBuilder::place`]
+    /// call will land on the current row, advancing past any pending covered
+    /// slots from earlier row spans.
+    pub fn next_col(&mut self) -> usize {
+        let row = self.row_index();
+        self.skip_pending(row);
+        self.grid[row].len()
+    }
+
     /// Place a cell at the next free position of the current row. The cell's
     /// spans register covered positions as *pending*: an explicitly written
     /// covered cell (ODF) consumes one via [`GridBuilder::covered`], while

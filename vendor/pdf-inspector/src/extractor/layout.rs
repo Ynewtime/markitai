@@ -1153,7 +1153,8 @@ fn identify_spanning_lines(items: &[TextItem], columns: &[ColumnRegion]) -> Vec<
     let gutter_tol = 15.0;
     let y_tol = 5.0;
 
-    // Build (original_index, y) pairs sorted by Y descending for grouping
+    // Build (original_index, y) pairs sorted by Y descending for grouping and
+    // O(log N) vertical window lookups when corroborating narrow gutters.
     let mut indexed: Vec<(usize, f32)> =
         items.iter().enumerate().map(|(i, it)| (i, it.y)).collect();
     crate::sort::total(&mut indexed, &mut |a, b| b.1.total_cmp(&a.1));
@@ -1163,7 +1164,7 @@ fn identify_spanning_lines(items: &[TextItem], columns: &[ColumnRegion]) -> Vec<
     let mut current_group: Vec<usize> = Vec::new();
     let mut current_y = f32::NAN;
 
-    for (idx, y) in indexed {
+    for &(idx, y) in &indexed {
         if current_group.is_empty() || (current_y - y).abs() < y_tol {
             if current_group.is_empty() {
                 current_y = y;
@@ -1236,10 +1237,14 @@ fn identify_spanning_lines(items: &[TextItem], columns: &[ColumnRegion]) -> Vec<
                 if !needs_corroboration {
                     return true;
                 }
-                items.iter().any(|other| {
-                    let dy = (other.y - line_y).abs();
+                let y_hi = line_y + nearby_y;
+                let y_lo = line_y - nearby_y;
+                let start = indexed.partition_point(|&(_, y)| y > y_hi);
+                let end = indexed.partition_point(|&(_, y)| y >= y_lo);
+                indexed[start..end].iter().any(|&(other_idx, other_y)| {
+                    let dy = (other_y - line_y).abs();
+                    let other = &items[other_idx];
                     dy >= y_tol
-                        && dy <= nearby_y
                         && other.x >= g - local_tol
                         && !spans_multiple_columns(other, columns)
                 })

@@ -1034,3 +1034,9 @@ Cargo workspace (a worktree under `.claude/worktrees`) fails.
   Run in the isolated copy (`--no-fail-fast`), before gives 1,750 passed and
   after gives 1,754 passed (+4 new tests), with the exact same 21 failed by
   name.
+- `src/extractor/layout.rs` (`identify_spanning_lines`, r6): keep the
+  descending-Y-sorted `indexed` slice and replace the per-line `O(N)` full-page
+  corroboration scan with an `O(log N + k)` `partition_point` Y-window slice
+  scan so dense pages stay linearithmic without changing corroboration
+  semantics. Run in the isolated copy (`--no-fail-fast`), before and after both
+  give 1,754 passed with the exact same 21 failed by name.
