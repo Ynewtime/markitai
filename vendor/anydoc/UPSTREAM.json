@@ -5,7 +5,7 @@
   "upstream_git_commit": "42bf1c5ecdde9eb0d96d6bd75a9e6698cf93b14c",
   "registry_archive_sha256": "cf0d78e4cfe3654eb3ea04422ec5a94352000ee56e97902125e68e51f7527062",
   "license": "MIT",
-  "copy_scope": "The published package include set (src, examples/convert.rs, README.md, LICENSE) and its package manifest. No Cargo.lock, Cargo.toml.orig or registry markers copied.",
+  "copy_scope": "The published package's library source (`src`), `LICENSE` and package manifest (examples/convert.rs and README.md omitted).",
   "copied_files": [
     {
       "path": "Cargo.toml",
@@ -16,16 +16,6 @@
       "path": "LICENSE",
       "bytes": 1084,
       "upstream_sha256": "03a9e7657aac6536fb6458bd220347c4e7f85bd0a51d8d9e8528530b7a682ade"
-    },
-    {
-      "path": "README.md",
-      "bytes": 15420,
-      "upstream_sha256": "ae3c38bf7fedd6c286e026f3cd3a83d8166d76849a5e2be73753290c9342c96a"
-    },
-    {
-      "path": "examples/convert.rs",
-      "bytes": 3754,
-      "upstream_sha256": "6c5644f0284e1f22ceb6624fdb4754dda6bfc2a47b0e34db7859162bd411f088"
     },
     {
       "path": "src/error.rs",

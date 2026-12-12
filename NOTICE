@@ -71,8 +71,8 @@ in licenses/pricing/. This attribution does not assert universal price coverage
 or complete legal review of the dependency bundle.
 
 Reviewed supplemental upstream dependency notices and full terms are included in
-licenses/upstream/. The unmodified MPL-covered selectors 0.38.0 source is available
-offline at licenses/upstream/source-archives/selectors-0.38.0.crate; its exact
+licenses/upstream/. The unmodified MPL-covered selectors 0.41.0 source is available
+offline at licenses/upstream/source-archives/selectors-0.41.0.crate; its exact
 checksum, upstream download URL and license are recorded in that directory.
 These paths are relative to the archive's attribution root (the Python wheel
 uses its .dist-info/licenses/ directory). Three historical objc2-family MIT

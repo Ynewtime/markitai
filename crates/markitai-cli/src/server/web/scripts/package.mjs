@@ -18,7 +18,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 const web = join(dirname(fileURLToPath(import.meta.url)), "..");
 const root = join(web, "../../../../..");
@@ -50,7 +50,12 @@ const files = new Map();
 files.set("index.html", readFileSync(join(dist, "index.html")));
 for (const name of Object.keys(built.files).sort()) {
   if (name === "index.html") continue;
-  files.set(`ui/${name}`, readFileSync(join(dist, name)));
+  // dist/ keeps built bundles only gzipped; materialize plain twins in the package for other backends.
+  const bytes = readFileSync(join(dist, name));
+  if (name.endsWith(".gz") && name !== "marked.js.gz" && name !== "purify.js.gz") {
+    files.set(`ui/${name.slice(0, -3)}`, gunzipSync(bytes));
+  }
+  files.set(`ui/${name}`, bytes);
 }
 // Plain copies of what dist/ keeps only compressed, and the font the page preloads.
 files.set("ui/marked.js", readFileSync(join(vendor, "marked.js")));

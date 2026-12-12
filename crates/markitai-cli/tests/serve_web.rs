@@ -225,51 +225,61 @@ fn built_assets_are_sent_compressed_or_plain_and_revalidate() {
     let directory = tempfile::tempdir().unwrap();
     let server = Server::start(directory.path());
     let js = "text/javascript; charset=utf-8";
-    let compressed: [(&str, &[u8], &[u8], &str); 7] = [
+    let compressed = [
         (
             "/ui/app.js",
-            include_bytes!("../src/server/web/dist/app.js.gz"),
-            include_bytes!("../src/server/web/dist/app.js"),
+            include_bytes!("../src/server/web/dist/app.js.gz").as_slice(),
+            None,
             js,
         ),
         (
             "/ui/app.css",
-            include_bytes!("../src/server/web/dist/app.css.gz"),
-            include_bytes!("../src/server/web/dist/app.css"),
+            include_bytes!("../src/server/web/dist/app.css.gz").as_slice(),
+            None,
             "text/css; charset=utf-8",
         ),
         (
             "/ui/math.js",
-            include_bytes!("../src/server/web/dist/math.js.gz"),
-            include_bytes!("../src/server/web/dist/math.js"),
+            include_bytes!("../src/server/web/dist/math.js.gz").as_slice(),
+            None,
             js,
         ),
         (
             "/ui/math.css",
-            include_bytes!("../src/server/web/dist/math.css.gz"),
-            include_bytes!("../src/server/web/dist/math.css"),
+            include_bytes!("../src/server/web/dist/math.css.gz").as_slice(),
+            None,
             "text/css; charset=utf-8",
         ),
         (
             "/ui/mermaid.js",
-            include_bytes!("../src/server/web/dist/mermaid.js.gz"),
-            include_bytes!("../src/server/web/dist/mermaid.js"),
+            include_bytes!("../src/server/web/dist/mermaid.js.gz").as_slice(),
+            None,
             js,
         ),
         (
             "/ui/marked.js",
-            include_bytes!("../src/server/web/dist/marked.js.gz"),
-            include_bytes!("../../../vendor/web/marked.js"),
+            include_bytes!("../src/server/web/dist/marked.js.gz").as_slice(),
+            Some(include_bytes!("../../../vendor/web/marked.js").as_slice()),
             js,
         ),
         (
             "/ui/purify.js",
-            include_bytes!("../src/server/web/dist/purify.js.gz"),
-            include_bytes!("../../../vendor/web/purify.js"),
+            include_bytes!("../src/server/web/dist/purify.js.gz").as_slice(),
+            Some(include_bytes!("../../../vendor/web/purify.js").as_slice()),
             js,
         ),
     ];
-    for (path, gz, plain, content_type) in compressed {
+    for (path, gz, expected_plain, content_type) in compressed {
+        let plain = match expected_plain {
+            Some(bytes) => bytes.to_vec(),
+            None => {
+                let mut decoded = Vec::new();
+                flate2::read::GzDecoder::new(gz)
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+                decoded
+            }
+        };
         let (status, headers, body) =
             server.send("GET", path, None, &[("Accept-Encoding", "br, gzip")]);
         assert_eq!(status, 200, "{path}");
@@ -285,7 +295,7 @@ fn built_assets_are_sent_compressed_or_plain_and_revalidate() {
         assert_eq!(headers["etag"], etag, "{path}");
         assert_eq!(body, plain, "{path}");
         let (status, _, body) = server.send("GET", path, None, &[("Accept-Encoding", "gzip;q=0")]);
-        assert_eq!((status, body.as_slice()), (200, plain), "{path}");
+        assert_eq!((status, body.as_slice()), (200, plain.as_slice()), "{path}");
         let (status, headers, body) = server.send("GET", path, None, &[("If-None-Match", &etag)]);
         assert_eq!(status, 304, "{path}");
         assert!(body.is_empty(), "{path}");

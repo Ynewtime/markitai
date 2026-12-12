@@ -1,4 +1,4 @@
-#![doc = include_str!("../README.md")]
+// markitai: README.md omitted from vendored copy.
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 

@@ -3,9 +3,9 @@
 //   node build.mjs            write dist/
 //   node build.mjs --check    rebuild in memory and fail when dist/ differs
 //
-// Outputs: app.js, app.css, highlight.js, brands.js, math.js / math.css, mermaid.js and the
-// i18n-zh.js / i18n-ja.js language packs (minified, with .gz twins served to gzip
-// clients; highlight.js loads only when a preview shows code, brands.js (the
+// Outputs: app.js.gz, app.css.gz, highlight.js.gz, brands.js.gz, math.js.gz / math.css.gz,
+// mermaid.js.gz and the i18n-zh.js.gz / i18n-ja.js.gz language packs (minified and gzipped;
+// highlight.js loads only when a preview shows code, brands.js (the
 // provider marks) only on the models settings, math.js (KaTeX, with math.css
 // and the vendored KaTeX fonts) only when a preview holds a formula, mermaid.js
 // (Pele, the Mermaid renderer) only when a preview holds a diagram, a pack
@@ -14,7 +14,7 @@
 // manifest.json (sizes, SHA-256, tool versions and a digest of the sources,
 // which scripts/test_web_dist.py checks without Node).
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -159,25 +159,26 @@ async function buildAppSplit() {
 }
 
 async function build() {
-  const outputs = new Map();
+  const bundles = new Map();
   const splitFiles = await buildAppSplit();
   const splitNames = [...splitFiles.keys()].sort();
-  for (const name of splitNames) outputs.set(name, splitFiles.get(name));
-  outputs.set("app.css", await bundle("src/styles/app.css", { loader: { ".css": "css" } }));
-  outputs.set("pdf-viewer.css", await bundle("src/styles/pdf-viewer.css", { loader: { ".css": "css" } }));
-  outputs.set("highlight.js", await bundle("src/highlight/main.ts", { format: "esm" }));
-  outputs.set("brands.js", await bundle("src/components/brand-marks.ts", { format: "esm" }));
+  for (const name of splitNames) bundles.set(name, splitFiles.get(name));
+  bundles.set("app.css", await bundle("src/styles/app.css", { loader: { ".css": "css" } }));
+  bundles.set("pdf-viewer.css", await bundle("src/styles/pdf-viewer.css", { loader: { ".css": "css" } }));
+  bundles.set("highlight.js", await bundle("src/highlight/main.ts", { format: "esm" }));
+  bundles.set("brands.js", await bundle("src/components/brand-marks.ts", { format: "esm" }));
   // Mathematics: KaTeX's renderer, and its stylesheet with the fonts read from /ui/ (woff2 only).
-  outputs.set("math.js", await bundle("src/math/main.ts", { format: "esm" }));
-  outputs.set("math.css", await mathStyles());
+  bundles.set("math.js", await bundle("src/math/main.ts", { format: "esm" }));
+  bundles.set("math.css", await mathStyles());
   // Mermaid diagrams: Pele, whose SVG lib/diagram.ts rebuilds from an allowlist.
-  outputs.set("mermaid.js", await bundle("src/mermaid/main.ts", { format: "esm" }));
+  bundles.set("mermaid.js", await bundle("src/mermaid/main.ts", { format: "esm" }));
   // Language packs: data only, loaded for a reader of that language.
-  for (const locale of ["zh", "ja"]) outputs.set(`i18n-${locale}.js`, await bundle(`src/i18n/pack-${locale}.ts`, { format: "esm" }));
+  for (const locale of ["zh", "ja"]) bundles.set(`i18n-${locale}.js`, await bundle(`src/i18n/pack-${locale}.ts`, { format: "esm" }));
+  // Commit only the gzipped bundles (web.rs embeds .gz and decompresses once on
+  // demand for plain clients; package.mjs gunzips them for Python markitai).
+  const outputs = new Map();
+  for (const [name, bytes] of bundles) outputs.set(`${name}.gz`, gzip(bytes));
   for (const name of ["index.html", "boot.js", "logo.svg"]) outputs.set(name, readFileSync(join(here, "public", name)));
-  for (const name of [...splitNames, "app.css", "pdf-viewer.css", "highlight.js", "brands.js", "math.js", "math.css", "mermaid.js", "i18n-zh.js", "i18n-ja.js"]) {
-    outputs.set(`${name}.gz`, gzip(outputs.get(name)));
-  }
   for (const name of ["marked.js", "purify.js"]) outputs.set(`${name}.gz`, gzip(readFileSync(join(vendor, name))));
   const version = (name) => JSON.parse(readFileSync(join(here, "node_modules", name, "package.json"), "utf8")).version;
   const manifest = {
@@ -208,6 +209,11 @@ if (check) {
     const same = name.endsWith(".gz") ? gunzipSync(current).equals(gunzipSync(bytes)) : current.equals(bytes);
     if (!same && name !== "manifest.json") stale.push(name);
   }
+  if (existsSync(dist)) {
+    for (const name of readdirSync(dist).sort()) {
+      if (!outputs.has(name)) stale.push(`${name} (extra)`);
+    }
+  }
   const manifest = JSON.parse(readFileSync(join(dist, "manifest.json"), "utf8"));
   if (manifest.source_digest !== sourceDigest()) stale.push("manifest.json (source digest)");
   if (stale.length) {
@@ -217,6 +223,9 @@ if (check) {
   console.log(`dist/ matches the sources (${outputs.size} files)`);
 } else {
   mkdirSync(dist, { recursive: true });
+  for (const name of readdirSync(dist)) {
+    if (!outputs.has(name)) unlinkSync(join(dist, name));
+  }
   for (const [name, bytes] of outputs) writeFileSync(join(dist, name), bytes);
   const size = (name) => `${name} ${outputs.get(name).length} B`;
   console.log([...outputs.keys()].filter((k) => k.endsWith(".js") || k.endsWith(".js.gz") || k.endsWith(".css") || k.endsWith(".css.gz")).sort().map(size).join(" · "));

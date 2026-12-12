@@ -62,7 +62,7 @@ End users do not need Node. Contributors modifying `crates/markitai-cli/src/serv
 
 ```sh
 cd crates/markitai-cli/src/server/web
-npm ci && node build.mjs          # commit generated dist/ + .gz twins
+npm ci && node build.mjs          # commit generated dist/ (.gz bundles + shell)
 npm test && npm run typecheck && npm run css && npm run contrast
 ```
 

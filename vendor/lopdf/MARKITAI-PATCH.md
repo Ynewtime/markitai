@@ -1,11 +1,13 @@
 # Markitai's pinned PDF object library
 
-This directory contains the published `lopdf` 0.46.0 package (`src`, `tests`,
-`examples`, `README.md`, `CHANGELOG.md`, `LICENSE`, `rustfmt.toml`) and its
-package manifest. `UPSTREAM.json` records the original archive checksum, the
-upstream commit the package names and every copied file's original checksum.
-The original MIT license remains in place. No Cargo registry source was modified. The workspace
-coordinator owns the path patch and lockfile.
+This directory contains the published `lopdf` 0.46.0 package's library source
+(`src`), `LICENSE` and its package manifest (examples, upstream tests,
+`README.md`, `CHANGELOG.md` and `rustfmt.toml` omitted; `src/lib.rs` drops the
+`#![doc = include_str!("../README.md")]` crate doc attribute and `Cargo.toml`
+omits the removed example/test targets). `UPSTREAM.json` records the original
+archive checksum, the upstream commit the package names and every copied file's
+original checksum. The original MIT license remains in place. No Cargo registry
+source was modified. The workspace coordinator owns the path patch and lockfile.
 
 The first local change, marked `markitai` in its comments, touches one upstream
 file and adds three (later changes are described at the end):

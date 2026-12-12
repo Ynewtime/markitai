@@ -194,7 +194,7 @@ class StageTests(unittest.TestCase):
 class ArchiveKeyTests(unittest.TestCase):
     """The cache key of the CLI archive: the files it is built from, and no others."""
     INSIDE = [".gitattributes", "Cargo.lock", "Cargo.toml", "LICENSE", "NOTICE", "README.md", "llms.txt",
-              "crates/markitai-core/src/lib.rs", "crates/markitai-cli/src/server/web/dist/app.js",
+              "crates/markitai-core/src/lib.rs", "crates/markitai-cli/src/server/web/dist/app.js.gz",
               "docs/cli.md", "docs/schema/document-v1.schema.json", "licenses/pricing/provenance.json",
               "scripts/release_build.py", "scripts/release_container.sh", "tests/support/bounded_read.rs",
               "vendor/lopdf/src/lib.rs"]

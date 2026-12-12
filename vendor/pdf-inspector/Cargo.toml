@@ -20,9 +20,7 @@ include = [
     "/build.rs",
     "/src/**",
     "/external/bcmaps/**",
-    "/docs/rust-api.md",
     "/LICENSE",
-    "/pdf_inspector.pyi",
 ]
 autolib = false
 autobins = false
@@ -30,7 +28,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Fast PDF inspection, classification, and text extraction with smart scanned vs text-based detection"
-readme = "docs/rust-api.md"
 license = "MIT"
 repository = "https://github.com/firecrawl/pdf-inspector"
 

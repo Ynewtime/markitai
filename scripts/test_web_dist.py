@@ -84,9 +84,14 @@ class WebDistTest(unittest.TestCase):
             "dist/ is stale: run `npm ci && node build.mjs` in crates/markitai-cli/src/server/web",
         )
 
-    def test_compressed_twins_decode_to_their_originals(self):
-        for name in ["app.js", "app.css"]:
-            self.assertEqual(gzip.decompress((DIST / f"{name}.gz").read_bytes()), (DIST / name).read_bytes(), name)
+    def test_compressed_assets_decode_cleanly_and_match_vendored_originals(self):
+        for name in sorted(self.manifest["files"]):
+            if not name.endswith(".gz"):
+                continue
+            compressed = (DIST / name).read_bytes()
+            plain = gzip.decompress(compressed)
+            self.assertGreater(len(plain), len(compressed), name)
+            plain.decode("utf-8")
         for name in ["marked.js", "purify.js"]:
             original = (VENDOR / name).read_bytes()
             self.assertEqual(gzip.decompress((DIST / f"{name}.gz").read_bytes()), original, name)

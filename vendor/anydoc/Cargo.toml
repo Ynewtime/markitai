@@ -17,8 +17,6 @@ version = "0.2.4"
 build = false
 include = [
     "/src",
-    "/examples/convert.rs",
-    "/README.md",
     "/LICENSE",
 ]
 autolib = false
@@ -27,7 +25,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Convert documents (doc, docx, odt, rtf, epub, pdf, presentations, spreadsheets, csv) to GitHub-Flavored Markdown"
-readme = "README.md"
 keywords = [
     "markdown",
     "docx",
@@ -45,10 +42,6 @@ repository = "https://github.com/firecrawl/anydoc"
 [lib]
 name = "anydoc"
 path = "src/lib.rs"
-
-[[example]]
-name = "convert"
-path = "examples/convert.rs"
 
 [dependencies.cfb]
 version = "0.14.0"

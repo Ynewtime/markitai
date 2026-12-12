@@ -6,12 +6,15 @@
 !.env.example
 **/__pycache__/
 **/*.pyc
+/.pytest_cache/
+**/*.egg-info/
 **/node_modules/
 **/*.node
 /bindings/node/markitai-vision-reader
 **/*.so
 **/*.dylib
 **/*.dll
+**/*.pyd
 **/*.a
 /dist/
 /.venv/

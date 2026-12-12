@@ -1,10 +1,12 @@
 # Markitai's pinned PDF reader policy
 
 This directory contains the published `pdf-inspector` 1.25.2 package's required
-source and BCMap data. `UPSTREAM.json` records the original archive checksum,
-upstream commit and every copied file's original checksum. The original MIT
-license and `external/bcmaps/LICENSE` remain in place. No Cargo registry source
-was modified. The workspace coordinator owns the path patch and lockfile.
+source and BCMap data (the upstream Python stub `pdf_inspector.pyi` and API doc
+`docs/rust-api.md` are omitted, along with their `Cargo.toml` entries).
+`UPSTREAM.json` records the original archive checksum, upstream commit and every
+copied file's original checksum. The original MIT license and
+`external/bcmaps/LICENSE` remain in place. No Cargo registry source was modified.
+The workspace coordinator owns the path patch and lockfile.
 
 The local changes, each marked `markitai` (or, for sorts, made through
 `crate::sort`), are limited to the upstream files listed here:

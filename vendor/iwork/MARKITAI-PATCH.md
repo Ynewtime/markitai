@@ -1,11 +1,11 @@
 # Markitai's pinned iWork reader
 
-This directory contains the published `iwork` 0.2.1 package's library and
-command source, integration tests, examples, `README.md`, `LICENSE` (MIT,
-unchanged) and its package manifest. `UPSTREAM.json` records the original
-archive checksum, upstream commit and every copied file's original checksum.
-No Cargo registry source was modified. The workspace coordinator owns the path
-patch and lockfile.
+This directory contains the published `iwork` 0.2.1 package's library source
+(`src`, without the standalone CLI `src/bin`), `LICENSE` (MIT, unchanged) and
+its package manifest (upstream integration tests, examples, CLI binary and
+`README.md` omitted). `UPSTREAM.json` records the original archive checksum,
+upstream commit and every copied file's original checksum. No Cargo registry
+source was modified. The workspace coordinator owns the path patch and lockfile.
 
 ## Why
 
@@ -22,12 +22,8 @@ Each change is marked `markitai` in a comment.
 
 - `Cargo.toml`: zip 9.0.5 with the `deflate-flate2-zlib-rs` backend the
   workspace already uses, instead of zip 2 with `deflate` (which also built
-  zopfli and miniz_oxide).
-- `tests/fixtures.rs`: zip 9's `ZipFile::name` returns a `Result`; the
-  assertion message unwraps it.
-
-Run its own suite in a copy outside the workspace (`cargo test` in the copied
-directory); all of it passes against zip 9.
+  zopfli and miniz_oxide); omitted `[[bin]]`, `[[example]]` and `[[test]]`
+  targets for the removed non-library files.
 
 ## Its own workspace
 

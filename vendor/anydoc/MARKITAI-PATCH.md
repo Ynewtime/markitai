@@ -1,7 +1,8 @@
 # Markitai's pinned document reader
 
-This directory contains the published `anydoc` 0.2.4 package's include set
-(`src`, `examples/convert.rs`, `README.md`, `LICENSE`) and its package manifest.
+This directory contains the published `anydoc` 0.2.4 package's library source
+(`src`), `LICENSE` and its package manifest (`examples/convert.rs` and
+`README.md` omitted, along with the `[[example]]` target in `Cargo.toml`).
 `UPSTREAM.json` records the original archive checksum, upstream commit and every
 copied file's original checksum. The original MIT license remains in place. No
 Cargo registry source was modified. The workspace coordinator owns the path

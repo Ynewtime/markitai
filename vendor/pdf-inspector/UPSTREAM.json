@@ -17,11 +17,6 @@
       "upstream_sha256": "c0689c6b1f93155007b113acbb55a3a9b8bf1c7bdae4b14aa4175b04b37207de"
     },
     {
-      "path": "docs/rust-api.md",
-      "bytes": 30470,
-      "upstream_sha256": "d6d093af7320059f2459cb7a2e915997f8ea885125c329f55b69e8c8d0dcff70"
-    },
-    {
       "path": "external/bcmaps/78-EUC-H.bcmap",
       "bytes": 2404,
       "upstream_sha256": "d92a261336dc18b8c03a46eb4d462382d33f4338fa195d303256b2031434c874"
@@ -867,11 +862,6 @@
       "upstream_sha256": "543923bead225732aba30976690ee89095a19628277b5863efecc2c728d5d7bf"
     },
     {
-      "path": "pdf_inspector.pyi",
-      "bytes": 21225,
-      "upstream_sha256": "816cd3f042fbac4e92eab237e1c5d4595072843749360efdfe50538091daeb34"
-    },
-    {
       "path": "src/adobe_korea1.rs",
       "bytes": 348818,
       "upstream_sha256": "58e70e97e5759f20a7b8cd9255f71e9c7049412605ece07a3dcc15d7dcefb714"
@@ -1262,5 +1252,5 @@
       "upstream_sha256": "2e37ef062b149a1a4ac7aa7740ef16e1713ed05cd5b8895c729e6291279c8639"
     }
   ],
-  "copy_scope": "Published source, bundled BCMaps, package manifest, public API description and license. No Cargo.lock, registry markers, build output or external test fixture directories copied."
+  "copy_scope": "The published package Rust source (`src`), `build.rs`, `external/bcmaps`, `LICENSE` and package manifest (Python stub `pdf_inspector.pyi` and `docs/rust-api.md` omitted)."
 }
