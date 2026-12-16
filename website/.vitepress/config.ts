@@ -75,9 +75,9 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
   '/zh/guide/pricing':
     'markitai 如何为转换计费、价格未知意味着什么、怎样让某个模型显示费用，以及每个文档的费用上限。',
   '/guide/code-signing-policy':
-    'Markitai code signing policy (SignPath Foundation), release team roles, build provenance, and privacy policy.',
+    'Markitai code signing status, build provenance attestations, release team roles, and privacy policy.',
   '/zh/guide/code-signing-policy':
-    'Markitai 代码签名策略（SignPath Foundation）、发布团队角色、构建溯源与隐私策略。',
+    'Markitai 代码签名状态、构建溯源证明、发布团队角色与隐私策略。',
   '/changelog':
     'Release history for markitai — every added, changed, removed and fixed item, newest first.',
   '/zh/changelog':

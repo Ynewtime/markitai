@@ -14,7 +14,7 @@ Unified native Windows desktop release with major document-conversion quality an
 
 ### Changed
 
-- **Native C11/Win32 Windows desktop shell & WiX v5 MSI installer**: replaced the Go/`mygo` + NSIS Windows desktop wrapper (`desktop/web/`, `markitai-setup-<ver>-amd64.exe`) with a pure C11/Win32/WebView2 native shell unified under `desktop/native/` (removing the Go toolchain dependency from desktop builds and CI) and a per-user multi-language (`en-US` / `zh-CN` / `ja-JP`) WiX v5 MSI installer (`markitai-<ver>-amd64.msi`) with embedded PE version/icon/manifest resources, graceful `--quit-now` upgrade handling, synchronous legacy NSIS cleanup, and single-approval SignPath deep-signing compatibility (releases published prior to SignPath activation remain unsigned; verify via `SHA256SUMS` and build provenance attestations).
+- **Native C11/Win32 Windows desktop shell & WiX v5 MSI installer**: replaced the Go/`mygo` + NSIS Windows desktop wrapper (`desktop/web/`, `markitai-setup-<ver>-amd64.exe`) with a pure C11/Win32/WebView2 native shell unified under `desktop/native/` (removing the Go toolchain dependency from desktop builds and CI) and a per-user multi-language (`en-US` / `zh-CN` / `ja-JP`) WiX v5 MSI installer (`markitai-<ver>-amd64.msi`) with embedded PE version/icon/manifest resources, graceful `--quit-now` upgrade handling, synchronous legacy NSIS cleanup, and MSI deep-signing compatibility (release builds remain unsigned; verify via `SHA256SUMS` and build provenance attestations).
 
 ### Fixed
 

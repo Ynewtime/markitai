@@ -1,19 +1,19 @@
 # Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+Markitai release binaries and desktop installers are currently **unsigned** (Windows packages are not Authenticode-signed, and macOS builds are not Apple-notarized). Verify downloads with `SHA256SUMS` and [GitHub build provenance attestations](https://github.com/Ynewtime/markitai/attestations) before running.
 
 ## Scope and build provenance
 
-- Signed Windows release binaries (`markitai-<version>-amd64.msi` and Windows CLI archives `markitai-cli-v<version>-*-pc-windows-msvc.zip`) are built exclusively on GitHub-hosted Actions runners from tagged commits on `main` of [`Ynewtime/markitai`](https://github.com/Ynewtime/markitai), with matching PE version metadata (`ProductName = Markitai`, `ProductVersion = <version>`).
-- Every release also publishes `SHA256SUMS` and [GitHub build provenance attestations](https://github.com/Ynewtime/markitai/attestations).
-- Releases published prior to SignPath signing activation and macOS/Linux packages are unsigned / non-notarized; verify them with `SHA256SUMS` and provenance attestations before running (see [Markitai desktop](desktop-web.md#unsigned-builds) and [Quick start](quickstart.md#unsigned-builds-on-macos)).
+- Official Windows release packages (`markitai-<version>-amd64.msi` and Windows CLI archives `markitai-cli-v<version>-*-pc-windows-msvc.zip`), as well as macOS and Linux packages, are built exclusively on GitHub-hosted Actions runners from tagged commits on `main` of [`Ynewtime/markitai`](https://github.com/Ynewtime/markitai). Windows binaries carry matching PE version metadata (`ProductName = Markitai`, `ProductVersion = <version>`).
+- Every release publishes `SHA256SUMS` and [GitHub build provenance attestations](https://github.com/Ynewtime/markitai/attestations).
+- Because release builds are currently unsigned / non-notarized, see [Markitai desktop](desktop-web.md#unsigned-builds) and [Quick start](quickstart.md#unsigned-builds-on-macos) for macOS Gatekeeper and Windows SmartScreen handling after verifying `SHA256SUMS`.
 
 ## Team roles and members
 
-All project maintainers enforce multi-factor authentication (MFA) on both GitHub and SignPath.
+All project maintainers enforce multi-factor authentication (MFA) on GitHub.
 
 - **Committers and reviewers:** [Ynewtime](https://github.com/Ynewtime) (repository maintainer; all external pull requests require maintainer review before merge)
-- **Approvers:** [Ynewtime](https://github.com/Ynewtime) (every release signing request requires manual approval in SignPath)
+- **Release maintainers:** [Ynewtime](https://github.com/Ynewtime) (official releases are tagged on `main` and published exclusively through GitHub Actions)
 
 ## Privacy policy
 

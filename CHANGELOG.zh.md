@@ -14,7 +14,7 @@ Windows 原生桌面端统一与核心文档转换质量、对照视图体验全
 
 ### 变更
 
-- **Windows 原生 C11/Win32 桌面壳与 WiX v5 MSI 安装包**：将基于 Go/`mygo` + NSIS 的 Windows 桌面壳（`desktop/web/`、`markitai-setup-<ver>-amd64.exe`）迁移为统一在 `desktop/native/` 下的纯 C11/Win32/WebView2 原生实现（桌面端构建与 CI 彻底移除 Go 工具链依赖），并改用用户级多语言（`en-US`/`zh-CN`/`ja-JP`）WiX v5 MSI 安装包（`markitai-<ver>-amd64.msi`），内嵌 PE 版本信息/图标/清单资源，支持运行中升级平滑退出（`--quit-now`）、同步清理旧版 NSIS 安装，并原生适配 SignPath 单次审批深签名（SignPath 签名激活前发布的安装包仍为未签名状态，请通过 `SHA256SUMS` 与构建溯源证明校验）。
+- **Windows 原生 C11/Win32 桌面壳与 WiX v5 MSI 安装包**：将基于 Go/`mygo` + NSIS 的 Windows 桌面壳（`desktop/web/`、`markitai-setup-<ver>-amd64.exe`）迁移为统一在 `desktop/native/` 下的纯 C11/Win32/WebView2 原生实现（桌面端构建与 CI 彻底移除 Go 工具链依赖），并改用用户级多语言（`en-US`/`zh-CN`/`ja-JP`）WiX v5 MSI 安装包（`markitai-<ver>-amd64.msi`），内嵌 PE 版本信息/图标/清单资源，支持运行中升级平滑退出（`--quit-now`）、同步清理旧版 NSIS 安装，并兼容 MSI 单包深签名（当前发布包仍为未签名状态，请通过 `SHA256SUMS` 与构建溯源证明校验）。
 
 ### 修复
 

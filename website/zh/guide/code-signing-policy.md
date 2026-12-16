@@ -1,25 +1,21 @@
 # 代码签名策略（Code signing policy）
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+Markitai 当前的发布产物与桌面安装包均为**未签名构建**（Windows 安装包与 CLI 未进行 Authenticode 代码签名，macOS 构建未经 Apple 公证）。运行前请先核对 `SHA256SUMS` 与 [GitHub 构建溯源证明（Build Provenance Attestations）](https://github.com/Ynewtime/markitai/attestations)。
 
-Windows 发布产物的免费代码签名由 [SignPath.io](https://about.signpath.io/) 提供，代码签名证书由 [SignPath Foundation](https://signpath.org/) 签发。
+## 范围与构建溯源
 
-## 签名范围与构建溯源
-
-- 已签名的 Windows 发布产物（`markitai-<version>-amd64.msi` 及 Windows CLI 压缩包 `markitai-cli-v<version>-*-pc-windows-msvc.zip`）全部在 GitHub 官方托管的 Actions runner 上从 [Ynewtime/markitai](https://github.com/Ynewtime/markitai) `main` 分支的发布 tag 自动构建，并包含一致的 PE 版本元数据（`ProductName = Markitai`，`ProductVersion = <version>`）。
+- 官方 Windows 发布产物（`markitai-<version>-amd64.msi` 及 Windows CLI 压缩包 `markitai-cli-v<version>-*-pc-windows-msvc.zip`）以及 macOS、Linux 安装包/压缩包，全部在 GitHub 官方托管的 Actions runner 上从 [Ynewtime/markitai](https://github.com/Ynewtime/markitai) `main` 分支的发布 tag 自动构建；Windows 二进制文件包含一致的 PE 版本元数据（`ProductName = Markitai`，`ProductVersion = <version>`）。
 - 每次发布同时提供 `SHA256SUMS` 校验文件与 [GitHub 构建溯源证明（Build Provenance Attestations）](https://github.com/Ynewtime/markitai/attestations)。
-- SignPath 签名启用前的历史版本，以及 macOS 与 Linux 安装包/压缩包仍为未签名/未公证构建；运行前请先核对 `SHA256SUMS`（见[快速开始](/zh/guide/getting-started)）。
+- 由于当前各平台发布构建尚未进行代码签名/公证，运行前请先核对 `SHA256SUMS`（macOS Gatekeeper 与 Windows SmartScreen 的处理说明见[快速开始](/zh/guide/getting-started)）。
 
 ## 团队角色与成员
 
-所有项目维护者均在 GitHub 与 SignPath 上强制启用双因素认证（MFA）。
+所有项目维护者均在 GitHub 上强制启用双因素认证（MFA）。
 
 - **提交者与审阅者（Committers and reviewers）：** [Ynewtime](https://github.com/Ynewtime)（仓库维护者；所有外部 Pull Request 合入前均需维护者审阅）
-- **签名审批者（Approvers）：** [Ynewtime](https://github.com/Ynewtime)（每次发布签名请求均需在 SignPath 后台人工审批）
+- **发布维护者（Release maintainers）：** [Ynewtime](https://github.com/Ynewtime)（正式版本均从 `main` 分支打 tag 并仅通过 GitHub Actions 发布）
 
 ## 隐私策略（Privacy policy）
-
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
 本程序不会向任何其他网络系统传输信息，除非由用户或安装、操作本程序的人员明确发起请求。
 
