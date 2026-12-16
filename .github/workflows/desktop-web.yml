@@ -336,9 +336,16 @@ jobs:
           $msiUpgradeLog = Join-Path $out 'msi-upgrade.log'
           $upgrader = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiUpgradeLog`"") -Wait -PassThru
           Check ($upgrader.ExitCode -eq 0) "in-place MSI upgrade exits 0 ($($upgrader.ExitCode))"
-          $arp = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
-            ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } |
-            Where-Object { $_.DisplayName -eq 'Markitai' })
+          $arpPaths = @(
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Installer\UserData\*\Products\*\InstallProperties'
+          )
+          $arp = @(Get-ItemProperty $arpPaths -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -eq 'Markitai' } |
+            ForEach-Object { if ($_.UninstallString) { $_.UninstallString } else { $_.PSPath } } |
+            Select-Object -Unique)
+          Log ("arp entries: " + ($arp -join '; '))
           Check ($arp.Count -eq 1) "Add/Remove Programs keeps a single Markitai entry after upgrade ($($arp.Count))"
 
           $msiUninstallLog = Join-Path $out 'msi-uninstall.log'
@@ -394,7 +401,8 @@ jobs:
           Check (-not (Test-Path (Join-Path $legacyDir 'legacy-marker.txt'))) 'legacy NSIS marker removed before MSI files installed'
           Check ((Test-Path (Join-Path $legacyDir 'Markitai.exe')) -and (Test-Path (Join-Path $legacyDir 'bin\markitai.exe'))) 'MSI preserved custom legacy NSIS install directory'
           Check (-not (Test-Path $legacyKey)) 'legacy NSIS ARP registry key removed'
-          $nsisUninstaller = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn') -Wait -PassThru
+          $msiNsisUninstallLog = Join-Path $out 'msi-nsis-uninstall.log'
+          $nsisUninstaller = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiNsisUninstallLog`"") -Wait -PassThru
           Check ($nsisUninstaller.ExitCode -eq 0) "post-migration MSI uninstall exits 0 ($($nsisUninstaller.ExitCode))"
           for ($i = 0; $i -lt 60 -and (Test-Path (Join-Path $legacyDir 'Markitai.exe')); $i++) { Start-Sleep -Milliseconds 500 }
           Check (-not (Test-Path (Join-Path $legacyDir 'Markitai.exe'))) 'post-migration MSI uninstall removes migrated Markitai.exe'

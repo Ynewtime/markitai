@@ -361,7 +361,7 @@ class RegistryTests(unittest.TestCase):
         # and multiple SetDirectory elements for INSTALLFOLDER must have distinct Action names.
         self.assertIn('Property="UninstallLegacyNsis"', wxs_text)
         self.assertIn('Execute="deferred"', wxs_text)
-        self.assertIn('Action="SetInstallFolderFromMsi"', wxs_text)
+        self.assertIn('Action="SetInstallFolderFromMsi" Value="[PREV_INSTALLFOLDER]" Condition="PREV_INSTALLFOLDER"', wxs_text)
         self.assertIn('Action="SetInstallFolderFromNsis"', wxs_text)
         # Never force-close Markitai.exe (same basename as independent CLI conversions) or delete Uninstall.exe.
         self.assertNotIn("CloseApplication", wxs_text)

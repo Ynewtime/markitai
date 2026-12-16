@@ -92,8 +92,8 @@
       <Custom Action="UninstallLegacyNsis" Before="InstallFiles" Condition="NOT Installed AND LEGACY_NSIS_UNINSTALLER AND LEGACY_NSIS_DIR" />
     </InstallExecuteSequence>
 
-    <!-- Preserve previous install directory when upgrading or migrating from legacy NSIS. -->
-    <SetDirectory Id="INSTALLFOLDER" Action="SetInstallFolderFromMsi" Value="[PREV_INSTALLFOLDER]" Condition="PREV_INSTALLFOLDER AND NOT Installed" />
+    <!-- Preserve previous install directory across upgrades, maintenance, and uninstall, or when migrating from legacy NSIS. -->
+    <SetDirectory Id="INSTALLFOLDER" Action="SetInstallFolderFromMsi" Value="[PREV_INSTALLFOLDER]" Condition="PREV_INSTALLFOLDER" />
     <SetDirectory Id="INSTALLFOLDER" Action="SetInstallFolderFromNsis" Value="[LEGACY_NSIS_DIR]" Condition="NOT PREV_INSTALLFOLDER AND LEGACY_NSIS_DIR AND NOT Installed" />
 
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
