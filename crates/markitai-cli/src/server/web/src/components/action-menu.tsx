@@ -3,8 +3,9 @@
 // from a bar pinned to the bottom of the screen. Entries may come in groups
 // split by hairlines; a destructive entry is last, in a group of its own, and
 // asks first, in a confirmation anchored to the "⋯" button.
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
 import type { IconName } from "./icon-paths.ts";
+import { pushLayer } from "../ui/layer-stack.ts";
 import { ConfirmPopover } from "./confirm-popover.tsx";
 import { Icon } from "./icons.tsx";
 
@@ -58,6 +59,7 @@ export function ActionMenu({
   /** A group's caption, shown above its entries ("Download"). */
   captions?: Record<string, string>;
 }) {
+  const layerId = useId();
   const [open, setOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
@@ -65,6 +67,7 @@ export function ActionMenu({
   const items = () => [...(root.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)') ?? [])];
   useEffect(() => {
     if (!open) return;
+    const pop = pushLayer({ id: `action-menu-${layerId}`, kind: "menu", modal: false, getHost: () => root.current, dismiss: () => setOpen(false) });
     requestAnimationFrame(() => items()[0]?.focus());
     const away = (event: PointerEvent) => {
       const target = event.target as Element | null;
@@ -72,8 +75,11 @@ export function ActionMenu({
       if (!root.current?.contains(target) && !target?.closest?.(".help-bubble")) setOpen(false);
     };
     document.addEventListener("pointerdown", away, true);
-    return () => document.removeEventListener("pointerdown", away, true);
-  }, [open]);
+    return () => {
+      pop();
+      document.removeEventListener("pointerdown", away, true);
+    };
+  }, [open, layerId]);
   const onKeyDown = (event: KeyboardEvent) => {
     if (!open) return;
     const list = items();

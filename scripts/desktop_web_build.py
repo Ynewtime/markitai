@@ -471,7 +471,7 @@ def run_cmd(command, cwd=None, environment=None):
         raise SystemExit(f"{' '.join(str(part) for part in command)} exited {result.returncode}")
 
 
-def macos_clang_command(root, platform, output, e2e=False, min_version="13.0"):
+def macos_clang_command(root, platform, output, e2e=False, min_version="14.0"):
     """`clang` invocation compiling the native macOS C11/ObjC Markitai binary."""
     _, goarch = platform.split("/")
     clang_arch = {"arm64": "arm64", "amd64": "x86_64"}[goarch]
@@ -523,7 +523,7 @@ def macos_info_plist(config, version, e2e=False):
     name = config["name"]
     identifier = config["identifier"] + (E2E_IDENTIFIER if e2e else "")
     macos = config.get("macos", {})
-    min_ver = macos.get("minimumSystemVersion", "13.0")
+    min_ver = macos.get("minimumSystemVersion", "14.0")
     plist = {
         "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": name,
@@ -678,7 +678,7 @@ def build_macos_native(platform, version, e2e, root, out):
     app_dir = root / APP_DIR
     config = json.loads((app_dir / APP_CONFIG).read_text(encoding="utf-8"))
     app_name = config["name"]
-    min_ver = config.get("macos", {}).get("minimumSystemVersion", "13.0")
+    min_ver = config.get("macos", {}).get("minimumSystemVersion", "14.0")
     goarch = platform.split("/")[1]
 
     out.mkdir(parents=True, exist_ok=True)

@@ -7,6 +7,7 @@
 import type { ComponentChildren } from "preact";
 import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { topModalHost } from "../ui/layer-stack.ts";
 import { Icon } from "./icons.tsx";
 
 const AUTO_HIDE_MS = 4000;
@@ -135,9 +136,8 @@ export function HelpTooltip({
               </dl>
             ) : null}
           </div>,
-          // Inside the page's main landmark (a bubble outside every landmark is content no
-          // landmark holds); the bubble is fixed to the viewport either way.
-          anchor.current?.closest("main") ?? document.body,
+          // Inside the active modal host when open (Stage 1 top-layer readiness), else the page's main landmark.
+          topModalHost() ?? anchor.current?.closest("main") ?? document.body,
         )}
     </span>
   );

@@ -14,7 +14,7 @@ Markitai (`dev.markitai.app`) is the native desktop app wrapping the [browser wo
 Build on the target platform using a matching CLI archive built from the same checkout (`python3 scripts/release_build.py cli`, or a matching GitHub Release archive when building a tagged release; `stage` verifies both `--version` and the supervised readiness handshake):
 
 ```sh
-# macOS (Apple silicon, macOS 13+)
+# macOS (Apple silicon, macOS 14+)
 python3 scripts/desktop_web_build.py stage --archive markitai-cli-v<version>-aarch64-apple-darwin.tar.gz --sums SHA256SUMS
 python3 scripts/desktop_web_build.py build --platform darwin/arm64
 open "desktop/native/build/darwin-arm64/Markitai.app"   # also writes markitai-<version>-arm64.dmg

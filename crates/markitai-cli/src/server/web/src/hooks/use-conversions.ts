@@ -21,6 +21,7 @@ import {
 import { EventStream, ReconnectBackoff, type StreamEvent } from "../api/events.ts";
 import type { CreateJobResponse, Features, HistoryEntry, ItemPayload, JobOptions, JobProgress, JobSnapshot } from "../api/types.ts";
 import { placeholderJob, type ConvJob } from "../lib/conversions.ts";
+import { settleBatchDelete } from "../lib/delete-batch.ts";
 import { askNotifyPermission, notifyDone } from "../lib/notify.ts";
 import { publicOptions } from "../lib/options.ts";
 import { publicSettings } from "../lib/request.ts";
@@ -104,8 +105,10 @@ export interface ConversionsApi {
 export interface RemoveManyResult {
   /** Conversions (items) removed, counting those that were already gone. */
   removed: number;
-  /** What could not be deleted: the item (or the submission's first item) and why. */
+  /** Every conversion item that failed to delete, expanded across failed whole-job requests. */
   failed: { item: SessionItem; error: unknown }[];
+  /** Item keys confirmed removed, so callers drop only deleted items from the selection. */
+  deletedKeys: Set<string>;
 }
 
 /** Single deletions at once when the backend has no batch route. */
@@ -444,7 +447,6 @@ export function useConversions(
   const removeMany = useCallback(
     async (jobIds: string[], chosen: SessionItem[]): Promise<RemoveManyResult> => {
       const all = itemsRef.current;
-      const firstOf = (jobId: string) => all.find((item) => item.jobId === jobId);
       const gone = (error: unknown) => error instanceof ApiError && error.status === 404;
       const jobOutcome: { jobId: string; error: unknown }[] = [];
       const itemOutcome: { item: SessionItem; error: unknown }[] = [];
@@ -492,34 +494,10 @@ export function useConversions(
         });
         [...byJob.values()].forEach((group, index) => group.forEach((item, position) => itemOutcome.push({ item, error: itemErrors[index]?.[position] ?? null })));
       }
-      let removed = 0;
-      const failed: RemoveManyResult["failed"] = [];
-      const deletedJobs = new Set<string>();
-      const deletedItems = new Set<string>();
-      for (const { jobId, error } of jobOutcome) {
-        const members = all.filter((item) => item.jobId === jobId);
-        if (error === null) {
-          deletedJobs.add(jobId);
-          removed += members.length;
-        } else {
-          const first = firstOf(jobId);
-          if (first) failed.push({ item: first, error });
-        }
-      }
-      for (const { item, error } of itemOutcome) {
-        if (error === null) {
-          deletedItems.add(item.key);
-          removed += 1;
-        } else failed.push({ item, error });
-      }
-      setItems((previous) => previous.filter((item) => !deletedItems.has(item.key) && !deletedJobs.has(item.jobId)));
-      // A submission whose every item went is gone too.
-      const emptied = new Set(deletedJobs);
-      for (const jobId of new Set(chosen.map((item) => item.jobId))) {
-        if (!all.some((item) => item.jobId === jobId && !deletedItems.has(item.key))) emptied.add(jobId);
-      }
-      for (const jobId of emptied) forgetJob(jobId);
-      return { removed, failed };
+      const { removed, failed, deletedKeys, emptiedJobs } = settleBatchDelete(all, chosen, jobOutcome, itemOutcome);
+      setItems((previous) => previous.filter((item) => !deletedKeys.has(item.key)));
+      for (const jobId of emptiedJobs) forgetJob(jobId);
+      return { removed, failed, deletedKeys };
     },
     [features, forgetJob],
   );

@@ -5,13 +5,16 @@
 // screen; on phones the window fills the screen. Dropping files
 // anywhere still converts; typing URLs is the Convert page's job.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import type { RemoveManyResult } from "../hooks/use-conversions.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { checkable, checkState, counts, deletable, FILTERS, isJobKey, itemOrder, submissionLabel, submissions, toggleAll, type ConvJob, type Filter, type LabelWords } from "../lib/conversions.ts";
+import { planBatchDelete, remainingChecked } from "../lib/delete-batch.ts";
 import { groupNotices, noticeEntries } from "../lib/notices.ts";
 import { listEntry, SUMMARY_ENTRY, type PaneMode } from "../lib/route.ts";
 import { waitingJobs, type SessionItem } from "../lib/session.ts";
 import { ActionMenu } from "./action-menu.tsx";
 import { ConfirmPopover } from "./confirm-popover.tsx";
+import { ConfirmDialog } from "../ui/confirm-dialog.tsx";
 import { ConversionList, SelectAll } from "./conversion-list.tsx";
 import { Icon } from "./icons.tsx";
 import { ItemInspector, itemActs, JobInspector, jobActs, Overview, stopAct, type ActSet, type InspectorContext, type ItemActionsApi, type JobActionsApi } from "./inspector.tsx";
@@ -69,8 +72,8 @@ export interface ConversionsPageProps {
   onCopied: () => void;
   announce: (message: string) => void;
   describe: (error: unknown) => { text: string; detail: string };
-  /** Delete whole submissions and single items; resolves once every request has answered. */
-  onDeleteMany: (jobIds: string[], items: SessionItem[]) => Promise<void>;
+  /** Delete whole submissions and single items; returns per-item outcomes so failed items stay selected. */
+  onDeleteMany: (jobIds: string[], items: SessionItem[]) => Promise<RemoveManyResult>;
   /** Take the originals of these items to the Convert page, options open, as a new conversion. */
   onReconvert: (items: SessionItem[]) => void;
 }
@@ -159,19 +162,14 @@ export function ConversionsPage(props: ConversionsPageProps) {
     setSelectMode(false);
     clearChecks();
   };
-  /** Whole submissions go as one request each; the rest item by item. */
+  /** Whole submissions go as one request each; the rest item by item. Failed items remain checked. */
   const deleteChosen = async () => {
-    const byJob = new Map<string, SessionItem[]>();
-    for (const item of chosen) byJob.set(item.jobId, [...(byJob.get(item.jobId) ?? []), item]);
-    const jobIds: string[] = [];
-    const singles: SessionItem[] = [];
-    for (const [jobId, members] of byJob) {
-      if (items.filter((item) => item.jobId === jobId).length === members.length) jobIds.push(jobId);
-      else singles.push(...members);
-    }
-    await props.onDeleteMany(jobIds, singles);
-    clearChecks();
-    if (phone) setSelectMode(false);
+    const snapshot = [...chosen];
+    if (!snapshot.length) return true;
+    const { jobIds, singles } = planBatchDelete(items, snapshot);
+    const result = await props.onDeleteMany(jobIds, singles);
+    setChecked((previous) => remainingChecked(previous, result.deletedKeys));
+    if (phone && result.failed.length === 0) setSelectMode(false);
     return true;
   };
 
@@ -246,17 +244,14 @@ export function ConversionsPage(props: ConversionsPageProps) {
         <div class="conv-title">
           <h1>{t.conversions}</h1>
           {!unloaded && !empty && (
-            <p class="conv-summary" aria-live="polite">
-              {summaryText(t, items)}
+            <div class="conv-summary">
+              <span aria-live="polite">{summaryText(t, items)}</span>
               {(kinds > 0 || tally.failed > 0) && (
-                <>
-                  {" · "}
-                  <button type="button" class="text-link" onClick={() => (props.onSelect(null), history.pushState({ wb: SUMMARY_ENTRY, only: props.only ?? undefined }, "", location.href), setOverview(true))}>
-                    {t.overviewLink}
-                  </button>
-                </>
+                <button type="button" class="text-link" onClick={() => (props.onSelect(null), history.pushState({ wb: SUMMARY_ENTRY, only: props.only ?? undefined }, "", location.href), setOverview(true))}>
+                  {t.overviewLink}
+                </button>
               )}
-            </p>
+            </div>
           )}
         </div>
         {/* Beside New conversion; on a phone, a row of its own under the status. */}
@@ -357,9 +352,11 @@ export function ConversionsPage(props: ConversionsPageProps) {
               <span class="select-count" role="status">
                 {t.selectedCount(chosen.length)}
               </span>
-              <button type="button" class="select-link" disabled={chosen.length === listed.length} onClick={checkAll}>
-                {t.selectAllN(listed.length)}
-              </button>
+              {chosen.length < listed.length && (
+                <button type="button" class="select-link" onClick={checkAll}>
+                  {t.selectAllN(listed.length)}
+                </button>
+              )}
               <button type="button" class="select-link" disabled={chosen.length === 0} onClick={clearChecks}>
                 {t.clearSelection}
               </button>
@@ -381,23 +378,39 @@ export function ConversionsPage(props: ConversionsPageProps) {
                 disabled={chosen.length === 0}
                 aria-haspopup="dialog"
                 aria-expanded={confirming}
-                onClick={() => setConfirming(true)}
+                onClick={() => setConfirming((open) => !open)}
               >
                 <Icon name="Trash" size={14} />
                 {t.deleteSelected}
               </button>
-              <ConfirmPopover
-                triggerLabel={t.deleteSelected}
-                title={t.deleteManyTitle(chosen.length)}
-                description={t.deleteManyText(chosen.length)}
-                confirmLabel={t.deleteSelected}
-                cancelLabel={t.cancel}
-                busyLabel={t.deleting}
-                anchor={() => deleteButton.current}
-                open={confirming && chosen.length > 0}
-                onClose={() => setConfirming(false)}
-                onConfirm={deleteChosen}
-              />
+              {chosen.length === 1 ? (
+                <ConfirmPopover
+                  triggerLabel={t.deleteSelected}
+                  title={t.deleteManyTitle(chosen.length)}
+                  description={t.deleteManyText(chosen.length)}
+                  confirmLabel={t.deleteManyConfirm(chosen.length)}
+                  cancelLabel={t.cancel}
+                  busyLabel={t.deleting}
+                  anchor={() => deleteButton.current}
+                  open={confirming && chosen.length === 1}
+                  onClose={() => setConfirming(false)}
+                  onConfirm={deleteChosen}
+                />
+              ) : (
+                <ConfirmDialog
+                  open={confirming && chosen.length > 1}
+                  locale={locale}
+                  title={t.deleteManyTitle(chosen.length)}
+                  description={t.deleteManyText(chosen.length)}
+                  inspectLabel={t.deleteManyInspect(chosen.length)}
+                  confirmLabel={t.deleteManyConfirm(chosen.length)}
+                  cancelLabel={t.cancel}
+                  busyLabel={t.deleting}
+                  items={chosen}
+                  onClose={() => setConfirming(false)}
+                  onConfirm={deleteChosen}
+                />
+              )}
             </div>
           )}
         </div>

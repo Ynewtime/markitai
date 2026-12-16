@@ -23,6 +23,7 @@ import { captureErrorText } from "../i18n/errors.ts";
 import { imagePages, norm, onShots, pageBlocks, pairBlocks, pairElements, placePictures, shotBlocks, TARGET_SELECTOR, targetsOf, unplacedPictures, webViews, type Located, type Target } from "../lib/compare.ts";
 import { download } from "../lib/download.ts";
 import { fmtBytes, readable } from "../lib/format.ts";
+import { scrollBehavior } from "../lib/motion.ts";
 import { loadLibraries, shownAs, shownFor } from "../lib/markdown.ts";
 import type { SessionItem } from "../lib/session.ts";
 import { InfoTip } from "./help-tooltip.tsx";
@@ -200,7 +201,7 @@ export function CompareView({
       );
     } else if (box.top < frame.top || box.bottom > frame.bottom || outX) {
       ++revealSeq.current;
-      element.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+      element.scrollIntoView({ block: "center", inline: "nearest", behavior: scrollBehavior() });
     }
   };
   const onOriginalHover = (id: string | null) => {
@@ -549,7 +550,7 @@ function PageFrame({
       const view = page.defaultView;
       const box = element.getBoundingClientRect();
       if (view && (box.top < 0 || box.bottom > view.innerHeight)) {
-        view.scrollTo({ top: view.scrollY + box.top - Math.max(16, (view.innerHeight - box.height) / 2), behavior: "smooth" });
+        view.scrollTo({ top: view.scrollY + box.top - Math.max(16, (view.innerHeight - box.height) / 2), behavior: scrollBehavior() });
       }
     }
     return () => element.removeAttribute(LINKED);
@@ -807,7 +808,7 @@ function Pages({
     if (!node) return;
     const size = pages[spot.page - 1];
     const top = node.offsetTop + (size ? (spot.box[1] / size.height) * node.clientHeight : 0);
-    if (top < root.scrollTop + 40 || top > root.scrollTop + root.clientHeight - 80) root.scrollTo({ top: Math.max(0, top - root.clientHeight / 3), behavior: "smooth" });
+    if (top < root.scrollTop + 40 || top > root.scrollTop + root.clientHeight - 80) root.scrollTo({ top: Math.max(0, top - root.clientHeight / 3), behavior: scrollBehavior() });
   }, [hover, located]);
 
   return (
@@ -913,7 +914,7 @@ function HtmlOriginal({
     if (element && pane) {
       const box = element.getBoundingClientRect();
       const frame = pane.getBoundingClientRect();
-      if (box.top < frame.top || box.bottom > frame.bottom) element.scrollIntoView({ block: "center", behavior: "smooth" });
+      if (box.top < frame.top || box.bottom > frame.bottom) element.scrollIntoView({ block: "center", behavior: scrollBehavior() });
     }
   }, [hover, pairs]);
   usePaired(onPaired, pairs.keys(), pairs);
@@ -989,7 +990,7 @@ function TextOriginal({
   const hot = hover ? lineOf.get(hover.id) : undefined;
   useEffect(() => {
     if (hot === undefined || hover?.source === "original") return;
-    document.querySelector(`.orig-text [data-line="${hot}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+    document.querySelector(`.orig-text [data-line="${hot}"]`)?.scrollIntoView({ block: "center", behavior: scrollBehavior() });
   }, [hot, hover]);
   if (error) return <p class="pane-note line-error">{error instanceof RangeError ? t.originalTooLarge : describe(error).text}</p>;
   if (text === null) return <p class="pane-note">{t.loading}</p>;

@@ -80,19 +80,27 @@
   color-scheme: light;
   --bg: #fafafa;
   --surface: #ffffff;
+  --surface-bar: #ffffff;
+  --surface-overlay: #ffffff;
+  --overlay-border: #d4d4d8;
+  --overlay-highlight: transparent;
   --strip: #f4f4f5;
   --sel: #f4f4f5;
   --text-1: #18181b;
   --text-2: #52525b;
   /* zinc-500 deepened a step so it keeps 4.5:1 on the strip and the diff tints */
   --text-3: #6b6b73;
+  --diff-gutter: #6b6b73;
   /* disabled controls only (exempt from contrast minimums): never informative text */
   --text-4: #a1a1aa;
   --hairline: #e4e4e7;
   --hairline-strong: #d4d4d8;
+  /* dedicated checkbox/control outline with >= 3:1 non-text contrast in both themes */
+  --control-border: #82828c;
   --accent: #18181b;
   --accent-hover: #27272a;
   --accent-contrast: #ffffff;
+  --focus-ring: var(--text-1);
   --err: #b91c1c;
   --warning: #b45309;
   --success: #15803d;
@@ -141,8 +149,10 @@
   --text-2xl: 24px;
   --text-mark: 15px;
 
+  --r-box: 4px;
   --r-xs: 6px;
   --r-sm: 8px;
+  --r-md: 12px;
   --r-term: 14px;
   --r-panel: 16px;
 
@@ -151,13 +161,16 @@
   --dur-slow: 160ms;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 
-  --shadow-pop: 0 8px 24px rgb(9 9 11 / 0.18);
-  --shadow-modal: 0 10px 28px rgb(9 9 11 / 0.16);
+  --shadow-pop: 0 8px 24px rgb(9 9 11 / 0.14);
+  --shadow-modal: 0 12px 32px rgb(9 9 11 / 0.16);
 
   --sel-strong: color-mix(in srgb, var(--text-1) 7%, var(--bg));
+  --seg-on: color-mix(in srgb, var(--text-1) 7%, var(--surface));
+  --checked-wash: color-mix(in srgb, var(--text-1) 5%, var(--bg));
+  --checked-hover: color-mix(in srgb, var(--text-1) 8%, var(--bg));
   --state-icon-bg: color-mix(in srgb, var(--text-1) 7%, var(--surface));
-  /* notices: tone B (surface + hairlines) */
-  --note-bg: var(--surface);
+  /* notices: tone B (overlay surface + hairlines) */
+  --note-bg: var(--surface-overlay);
   --note-rule: var(--hairline);
   --note-edge: var(--hairline-strong);
   --note-mark-err: var(--err);
@@ -206,23 +219,35 @@
     color-scheme: dark;
     --bg: #09090b;
     --surface: #18181b;
+    --surface-bar: #1c1c20;
+    --surface-overlay: #232328;
+    --overlay-border: rgb(255 255 255 / 0.10);
+    --overlay-highlight: rgb(255 255 255 / 0.05);
     --strip: #18181b;
     --sel: #18181b;
     --text-1: #fafafa;
     --text-2: #a1a1aa;
-    --text-3: #a1a1aa;
+    --text-3: #8b8b94;
+    --diff-gutter: #a1a1aa;
     --text-4: #71717a;
     --hairline: #27272a;
     --hairline-strong: #3f3f46;
+    --control-border: #82828c;
     --accent: #fafafa;
     --accent-hover: #e4e4e7;
     --accent-contrast: #18181b;
+    --focus-ring: var(--text-1);
     --err: #fca5a5;
     --warning: #fbbf24;
     --success: #86efac;
-    --danger-fill: #ef4444;
-    --danger-fill-hover: #f87171;
-    --danger-on-fill: #18181b;
+    --danger-fill: #cf3030;
+    --danger-fill-hover: #d53232;
+    --danger-on-fill: #ffffff;
+    --shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.06), 0 12px 32px rgb(0 0 0 / 0.55);
+    --shadow-modal: 0 0 0 1px rgb(255 255 255 / 0.08), 0 16px 40px rgb(0 0 0 / 0.62);
+    --seg-on: color-mix(in srgb, var(--text-1) 12%, var(--surface));
+    --checked-wash: color-mix(in srgb, var(--text-1) 6%, var(--bg));
+    --checked-hover: color-mix(in srgb, var(--text-1) 10%, var(--bg));
     --selection-bg: #fafafa;
     --selection-fg: #18181b;
     --logo-edge: #27272a;
@@ -259,23 +284,35 @@
   color-scheme: dark;
   --bg: #09090b;
   --surface: #18181b;
+  --surface-bar: #1c1c20;
+  --surface-overlay: #232328;
+  --overlay-border: rgb(255 255 255 / 0.10);
+  --overlay-highlight: rgb(255 255 255 / 0.05);
   --strip: #18181b;
   --sel: #18181b;
   --text-1: #fafafa;
   --text-2: #a1a1aa;
-  --text-3: #a1a1aa;
+  --text-3: #8b8b94;
+  --diff-gutter: #a1a1aa;
   --text-4: #71717a;
   --hairline: #27272a;
   --hairline-strong: #3f3f46;
+  --control-border: #82828c;
   --accent: #fafafa;
   --accent-hover: #e4e4e7;
   --accent-contrast: #18181b;
+  --focus-ring: var(--text-1);
   --err: #fca5a5;
   --warning: #fbbf24;
   --success: #86efac;
-  --danger-fill: #ef4444;
-  --danger-fill-hover: #f87171;
-  --danger-on-fill: #18181b;
+  --danger-fill: #cf3030;
+  --danger-fill-hover: #d53232;
+  --danger-on-fill: #ffffff;
+  --shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.06), 0 12px 32px rgb(0 0 0 / 0.55);
+  --shadow-modal: 0 0 0 1px rgb(255 255 255 / 0.08), 0 16px 40px rgb(0 0 0 / 0.62);
+  --seg-on: color-mix(in srgb, var(--text-1) 12%, var(--surface));
+  --checked-wash: color-mix(in srgb, var(--text-1) 6%, var(--bg));
+  --checked-hover: color-mix(in srgb, var(--text-1) 10%, var(--bg));
   --selection-bg: #fafafa;
   --selection-fg: #18181b;
   --logo-edge: #27272a;
@@ -323,6 +360,7 @@ html {
   line-height: 1.5;
   font-family: var(--font-sans);
   -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
 }
 body {
   min-height: 100dvh;
@@ -331,8 +369,100 @@ body {
   font-family: var(--font-sans);
   font-size: var(--text-base);
   line-height: 1.5;
+  overscroll-behavior: none;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+/* Desktop native hygiene: prevent accidental chrome text selection and link/logo ghost dragging,
+   while preserving text selection on readable content, code, diagnostics, and form inputs. */
+.sidebar,
+.phone-top,
+.tabbar,
+.page-head,
+.toolbar,
+.chips,
+.seg,
+.choice,
+.select-bar,
+.btn,
+.icon-btn,
+.rail-toggle,
+.row-icon,
+.peek-head,
+.dialog-head,
+.confirm-card,
+.pdf-card,
+.menu,
+.conv-list li {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.sidebar a,
+.brand,
+.nav-link,
+.tabbar a,
+.btn,
+button,
+svg {
+  -webkit-user-drag: none;
+}
+.doc-body,
+.pane.is-source,
+.cli-text,
+.facts dd,
+.insp-diag,
+.err-detail,
+.confirm-desc,
+pre,
+code,
+input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}
+/* Desktop shell HIG refinements (activated only inside native desktop WebViews via data-shell). */
+:root[data-shell] button,
+:root[data-shell] [role="button"],
+:root[data-shell] .nav-link:not(.is-external),
+:root[data-shell] .brand,
+:root[data-shell] .row,
+:root[data-shell] .group-head,
+:root[data-shell] .row-check {
+  cursor: default;
+}
+:root[data-shell] .text-link,
+:root[data-shell] .notice-name,
+:root[data-shell] .dotted-link,
+:root[data-shell] a.is-external,
+:root[data-shell] .doc-body a {
+  cursor: pointer;
+}
+:root[data-shell][data-window="inactive"] .nav-link.is-on {
+  background: color-mix(in srgb, var(--sel-strong) 65%, transparent);
+  color: var(--text-2);
+}
+:root[data-shell][data-window="inactive"] .nav-link.is-on svg {
+  color: var(--text-3);
+}
+/* Desktop viewport app-frame: lock the outer frame so scrolling lives inside .main-col,
+   eliminating top pull-down rubber-banding on WKWebView / WebView2 and sticky sidebar jitter. */
+@media screen and (min-width: 761px) {
+  html,
+  body {
+    height: 100%;
+    overflow: hidden;
+  }
+  .shell {
+    height: 100dvh;
+    overflow: hidden;
+  }
+  .main-col {
+    height: 100dvh;
+    overflow-y: auto;
+    overscroll-behavior: none;
+    scrollbar-gutter: stable;
+  }
 }
 body.has-modal {
   overflow: hidden;
@@ -352,7 +482,7 @@ a {
 }
 b,
 strong {
-  font-weight: 650;
+  font-weight: 600;
 }
 code,
 kbd,
@@ -530,7 +660,7 @@ textarea {
 }
 .brand-name {
   font-size: var(--text-md);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.01em;
 }
 .rail-toggle {
@@ -755,7 +885,7 @@ main:focus {
 }
 .page-head h1 {
   font-size: var(--text-xl);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-1);
 }
@@ -776,7 +906,7 @@ main:focus {
   margin: 0 auto 14px;
   max-width: 21em;
   font-size: clamp(30px, 4.2vw, 44px);
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.08;
   letter-spacing: -0.028em;
   text-wrap: balance;
@@ -799,10 +929,10 @@ main:focus {
   margin-bottom: 6px;
 }
 .recent-head h2 {
-  font-weight: 650;
+  font-weight: 600;
 }
 .recent-list {
-  border-top: 1px solid var(--accent);
+  border-top: 1px solid var(--hairline-strong);
 }
 .recent-row {
   display: grid;
@@ -1159,6 +1289,10 @@ main:focus {
   margin-right: auto;
 }
 .conv-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
   margin-top: 2px;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
@@ -1237,9 +1371,21 @@ main:focus {
 .filter-chip.is-on,
 .seg button.is-on,
 .choice button.is-on {
-  background: var(--sel-strong);
+  background: var(--seg-on);
   font-weight: 600;
   color: var(--text-1);
+}
+.filter-chip.is-on::after,
+.seg button.is-on::after,
+.choice button.is-on::after {
+  content: "";
+  position: absolute;
+  right: 8px;
+  bottom: 0;
+  left: 8px;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--text-1);
 }
 /* "Show items" narrowed the list: a thin tinted bar on top of it, its full width (the filter row keeps
    its place, Select stays on the right), the count with a filter mark and × to show everything again */
@@ -1320,7 +1466,7 @@ main:focus {
 
 /* the list: one line per item, a header per submission of several */
 .conv-list {
-  border-top: 1px solid var(--accent);
+  border-top: 1px solid var(--hairline-strong);
 }
 .conv-list [role="treeitem"] {
   outline: none;
@@ -1374,8 +1520,8 @@ main:focus {
   place-items: center;
   width: 16px;
   height: 16px;
-  border: 1px solid color-mix(in srgb, var(--text-3) 70%, var(--surface));
-  border-radius: 2px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--r-box);
   background: var(--surface);
   color: var(--accent-contrast);
   cursor: pointer;
@@ -1403,8 +1549,9 @@ main:focus {
   cursor: not-allowed;
   opacity: 0.6;
 }
-.row.is-checked:not(.is-selected) {
-  background: var(--mark-wash);
+.row.is-checked:not(.is-selected),
+.group-head.is-checked:not(.is-selected) {
+  background: var(--checked-wash);
 }
 /* the filter row's box for everything listed starts the row, over the rows' boxes (their 8px inset) */
 .toolbar .select-all {
@@ -1417,28 +1564,30 @@ main:focus {
   opacity: 0.45;
 }
 .select-all:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
-/* the bar for what is checked: it rides the bottom of the window while the list
-   scrolls under it, and rests below a short list */
+/* the bar for what is checked: same-polarity elevated dock in both themes, riding
+   the bottom of the window while the list scrolls under it */
 .select-bar {
   position: sticky;
   bottom: 16px;
   z-index: 3;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   min-height: 44px;
   margin-top: 16px;
-  padding: 6px 6px 6px 14px;
+  padding: 6px 8px 6px 14px;
+  border: 1px solid var(--overlay-border);
   border-radius: var(--r-sm);
-  background: var(--accent);
-  color: var(--accent-contrast);
+  background: var(--surface-bar);
+  color: var(--text-1);
   box-shadow: var(--shadow-pop);
 }
 .select-count {
-  margin-right: 8px;
+  margin-right: 4px;
+  font-size: var(--text-ui);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -1447,42 +1596,44 @@ main:focus {
   padding: 0 8px;
   border-radius: var(--r-xs);
   font-size: var(--text-ui);
-  color: color-mix(in srgb, var(--accent-contrast) 82%, var(--accent));
+  color: var(--text-2);
+  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
 }
 .select-link:disabled {
-  color: color-mix(in srgb, var(--accent-contrast) 62%, var(--accent));
+  color: var(--text-4);
   cursor: default;
 }
 .select-bar .select-reconvert {
   margin-left: auto;
-}
-.select-bar .select-delete:not(:disabled) {
-  border-color: transparent;
-  background: var(--danger-fill);
-  color: var(--danger-on-fill);
-}
-.select-bar .select-delete:disabled {
-  background: color-mix(in srgb, var(--accent-contrast) 14%, var(--accent));
-  color: color-mix(in srgb, var(--accent-contrast) 62%, var(--accent));
-  border-color: transparent;
-}
-.select-bar .select-reconvert {
-  border-color: transparent;
-  background: color-mix(in srgb, var(--accent-contrast) 16%, var(--accent));
-  color: var(--accent-contrast);
+  border: 1px solid var(--hairline-strong);
+  background: color-mix(in srgb, var(--text-1) 6%, var(--surface-bar));
+  color: var(--text-1);
 }
 .select-bar .select-reconvert:disabled {
-  background: color-mix(in srgb, var(--accent-contrast) 14%, var(--accent));
-  color: color-mix(in srgb, var(--accent-contrast) 62%, var(--accent));
+  opacity: 0.5;
 }
-.select-bar .select-reconvert:not(:disabled):hover {
-  background: color-mix(in srgb, var(--accent-contrast) 24%, var(--accent));
+.select-bar .select-delete:not(:disabled) {
+  border: 1px solid color-mix(in srgb, var(--err) 28%, var(--surface-bar));
+  background: color-mix(in srgb, var(--err) 10%, var(--surface-bar));
+  color: var(--err);
+}
+.select-bar .select-delete:disabled {
+  border-color: var(--hairline);
+  background: transparent;
+  color: var(--text-4);
 }
 .select-link:focus-visible,
 .select-bar .select-reconvert:focus-visible,
 .select-bar .select-delete:focus-visible {
-  outline: 2px solid var(--accent-contrast);
-  outline-offset: 1px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.row-stamp {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
 }
 .row-name {
   display: flex;
@@ -2898,9 +3049,9 @@ kbd {
   gap: 2px;
   width: 260px;
   padding: 4px;
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--overlay-border);
   border-radius: var(--r-sm);
-  background: var(--surface);
+  background: var(--surface-overlay);
   box-shadow: var(--shadow-pop);
 }
 .menu > button,
@@ -3648,7 +3799,7 @@ kbd {
   font-size: var(--text-sm);
   color: var(--text-2);
 }
-.settings-page input:not([type="checkbox"]):not([type="search"]) {
+:where(.settings-page) input:not([type="checkbox"]):not([type="search"]) {
   width: 100%;
   height: 32px;
   padding: 0 10px;
@@ -3658,15 +3809,24 @@ kbd {
   background: var(--surface);
   color: var(--text-1);
 }
-.settings-page input:not([type="checkbox"]):not([type="search"]):focus {
+:where(.settings-page) input:not([type="checkbox"]):not([type="search"]):focus {
   border-color: var(--text-3);
   outline: none;
+}
+:where(.settings-page) input:not([type="checkbox"]):not([type="search"]):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 /* a weight outside 0–100: the field says so (with its message below it) */
 .settings-page input[aria-invalid="true"],
 .settings-page input[aria-invalid="true"]:focus,
 .weight-input[aria-invalid="true"] {
   border-color: var(--err);
+}
+.settings-page input[aria-invalid="true"]:focus-visible,
+.weight-input[aria-invalid="true"]:focus-visible {
+  outline: 2px solid var(--err);
+  outline-offset: 1px;
 }
 .weight-error {
   margin-top: 6px;
@@ -4569,6 +4729,11 @@ kbd {
   padding: 0 8px;
   font-size: var(--text-sm);
 }
+.btn-lg {
+  height: 32px;
+  padding: 0 12px;
+  font-size: var(--text-ui);
+}
 /* a square button that holds one icon ("⋯") */
 .btn.btn-icon {
   width: 28px;
@@ -4596,6 +4761,7 @@ kbd {
   opacity: 0.4;
 }
 .btn-ghost {
+  border-color: transparent;
   background: transparent;
 }
 .btn-danger {
@@ -4652,80 +4818,130 @@ kbd {
   z-index: 70;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--hairline-strong);
-  border-radius: var(--r-term);
-  background: var(--surface);
-  box-shadow: var(--shadow-pop);
+  border: 1px solid var(--overlay-border);
+  border-radius: var(--r-md);
+  background: var(--surface-overlay);
+  box-shadow: inset 0 1px 0 var(--overlay-highlight), var(--shadow-pop);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   line-height: 1.5;
   color: var(--text-2);
   text-align: left;
   white-space: normal;
+  overflow-y: auto;
   visibility: hidden;
+  outline: none;
   animation: pop-in var(--dur-base) var(--ease-out);
 }
 .confirm-card {
-  width: min(352px, calc(100vw - 24px));
+  width: min(320px, calc(100vw - 24px));
   padding: 16px;
 }
-.confirm-arrow {
-  position: absolute;
-  top: -6px;
-  width: 10px;
-  height: 10px;
-  margin-left: -5px;
-  border: solid var(--hairline-strong);
-  border-width: 1px 0 0 1px;
-  background: var(--surface);
-  transform: rotate(45deg);
-}
-.is-above > .confirm-arrow {
-  top: auto;
-  bottom: -6px;
-  border-width: 0 1px 1px 0;
-}
 .confirm-head {
-  display: grid;
-  grid-template-columns: 34px minmax(0, 1fr);
-  align-items: start;
-  gap: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
 }
 .confirm-icon {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
-  border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--err) 10%, var(--surface));
   color: var(--err);
 }
-.confirm-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.confirm-copy strong,
+.confirm-head strong,
 .pdf-card strong {
   font-size: var(--text-base);
+  font-weight: 600;
   line-height: 1.4;
   color: var(--text-1);
+}
+.confirm-desc {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-2);
 }
 .confirm-actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid var(--hairline);
+  margin-top: 16px;
 }
 .confirm-actions .btn-danger:not(:disabled) {
   border-color: var(--danger-fill);
   background: var(--danger-fill);
   color: var(--danger-on-fill);
+  font-weight: 600;
+}
+/* Compact modal AlertDialog for multi-item irreversible deletions */
+.confirm-modal {
+  width: min(384px, calc(100vw - 24px));
+  padding: 18px;
+  border-radius: var(--r-md);
+  box-shadow: inset 0 1px 0 var(--overlay-highlight), var(--shadow-modal);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.confirm-inspect {
+  margin-top: 10px;
+}
+.confirm-inspect-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  margin-left: -4px;
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--text-1) 6%, var(--surface-overlay));
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-1);
+  transition: background-color var(--dur-fast) ease;
+}
+.confirm-inspect-toggle:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text-1) 11%, var(--surface-overlay));
+}
+.confirm-inspect-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.confirm-inspect-list {
+  margin-top: 8px;
+  max-height: 168px;
+  overflow-y: auto;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  scrollbar-width: thin;
+}
+.confirm-inspect-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: var(--text-sm);
+}
+.confirm-inspect-item:last-child {
+  border-bottom: 0;
+}
+.confirm-inspect-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-1);
+}
+.confirm-inspect-stamp {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
 }
 
 /* ------------------------------------------------------------ dialogs */
@@ -4750,9 +4966,10 @@ kbd {
   flex-direction: column;
   width: min(512px, 100%);
   max-height: calc(100dvh - 48px);
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--overlay-border);
   border-radius: var(--r-term);
-  background: var(--surface);
+  background: var(--surface-overlay);
+  box-shadow: var(--shadow-modal);
   outline: none;
   animation: card-in var(--dur-slow) var(--ease-out);
 }
@@ -6572,14 +6789,14 @@ input[type="password"],
   flex: none;
   width: 42px;
   padding-right: 10px;
-  color: var(--text-3);
+  color: var(--diff-gutter);
   text-align: right;
   user-select: none;
 }
 .diff-mark {
   flex: none;
   width: 16px;
-  color: var(--text-3);
+  color: var(--diff-gutter);
   white-space: pre;
   user-select: none;
 }
@@ -6898,12 +7115,16 @@ input[type="password"],
   .nav-link:not(.is-on):hover svg {
     color: var(--text-2);
   }
-  .row:not(.is-selected):hover,
-  .group-head:not(.is-selected):hover,
+  .row:not(.is-selected):not(.is-checked):hover,
+  .group-head:not(.is-selected):not(.is-checked):hover,
   .recent-row:hover,
   .failure-link:hover,
   .settings-index a:hover {
     background: var(--row-hover);
+  }
+  .row.is-checked:not(.is-selected):hover,
+  .group-head.is-checked:not(.is-selected):hover {
+    background: var(--checked-hover);
   }
   .tool:not(:disabled):hover,
   .tool-picker:not(.is-disabled):hover {
@@ -6946,19 +7167,26 @@ input[type="password"],
     background: var(--strip);
     color: var(--text-1);
   }
-  .btn:not(:disabled):not([aria-disabled="true"]):not(.btn-primary):not(.btn-danger):hover {
+  .btn:not(:disabled):not([aria-disabled="true"]):not(.btn-primary):not(.btn-danger):not(.btn-ghost):hover {
     border-color: var(--text-3);
+  }
+  .btn-ghost:not(:disabled):not([aria-disabled="true"]):hover {
+    background: var(--strip);
   }
   .btn-primary:not(:disabled):hover {
     background: var(--accent-hover);
   }
   .select-link:not(:disabled):hover {
-    background: color-mix(in srgb, var(--accent-contrast) 12%, var(--accent));
-    color: var(--accent-contrast);
+    background: color-mix(in srgb, var(--text-1) 6%, var(--surface-bar));
+    color: var(--text-1);
+  }
+  .select-bar .select-reconvert:not(:disabled):hover {
+    background: color-mix(in srgb, var(--text-1) 10%, var(--surface-bar));
   }
   .select-bar .select-delete:not(:disabled):hover {
-    background: var(--danger-fill-hover);
-    color: var(--danger-on-fill);
+    border-color: color-mix(in srgb, var(--err) 42%, var(--surface-bar));
+    background: color-mix(in srgb, var(--err) 16%, var(--surface-bar));
+    color: var(--err);
   }
   .row-check:not(.is-locked):hover {
     border-color: var(--text-1);
@@ -7005,11 +7233,8 @@ input[type="password"],
 :focus:not(:focus-visible) {
   outline: none;
 }
+/* Outer focus ring (2px with 2px offset) stays legible over solid fills including danger buttons. */
 .btn:focus-visible,
-.tab:focus-visible,
-.seg button:focus-visible,
-.filter-chip:focus-visible,
-.choice button:focus-visible,
 .switch:focus-visible,
 .icon-btn:focus-visible,
 .rail-toggle:focus-visible,
@@ -7022,20 +7247,31 @@ input[type="password"],
 .row-icon:focus-visible,
 .note-action:focus-visible,
 .toast-detail-toggle:focus-visible,
+.opt-choice:focus-visible,
+.build-commit:focus-visible,
+.help-anchor:focus-visible,
+.view-menu-btn:focus-visible,
+.toc-fab:focus-visible,
+.secret-toggle:focus-visible,
+.inline-action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+/* Inner focus ring for overflow-clipped segmented controls, rows, menus and scrollable regions. */
+.tab:focus-visible,
+.seg button:focus-visible,
+.filter-chip:focus-visible,
+.choice button:focus-visible,
 .notice-details summary:focus-visible,
 .doc-notices summary:focus-visible,
 .crumbs button:focus-visible,
-.opt-choice:focus-visible,
 .sheet-row:focus-visible,
 .sheet-opt[role="radio"]:focus-visible,
-.build-commit:focus-visible,
-.help-anchor:focus-visible,
 .recent-row:focus-visible,
 .failure-link:focus-visible,
 .settings-index a:focus-visible,
 .menu > :focus-visible,
 .menu > [role="group"] > :focus-visible,
-.view-menu-btn:focus-visible,
 .pane:focus-visible,
 .orig-scroll:focus-visible,
 .doc-body a:focus-visible,
@@ -7047,15 +7283,12 @@ input[type="password"],
 .facts > dt:focus-visible,
 .front-more:focus-visible,
 .toc-link:focus-visible,
-.toc-fab:focus-visible,
 .diff-fold:focus-visible,
 .test-failure-detail summary:focus-visible,
 .provider-pick:focus-visible,
 .provider-tile:focus-visible,
-.provider-item:focus-visible,
-.secret-toggle:focus-visible,
-.inline-action:focus-visible {
-  outline: 2px solid var(--text-2);
+.provider-item:focus-visible {
+  outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
 }
 /* borderless and unpadded: its ring sits outside the text */
@@ -7652,6 +7885,13 @@ input[type="password"],
   @page {
     size: A4;
     margin: 14mm 12mm;
+  }
+  html,
+  body,
+  .shell,
+  .main-col {
+    height: auto !important;
+    overflow: visible !important;
   }
   /* a plain print of the workbench never shows a link that carries the token */
   a[href*="token="] {

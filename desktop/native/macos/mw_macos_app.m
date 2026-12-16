@@ -1725,6 +1725,7 @@ static void persist_apple_language(const char *locale_tag) {
     self.window.title = @"Markitai";
     self.window.minSize = NSMakeSize(MW_MIN_WIDTH, MW_MIN_HEIGHT);
     self.window.backgroundColor = [self defaultBackgroundColor];
+    self.window.titlebarAppearsTransparent = YES;
     self.window.delegate = self;
     [self.window center];
 #ifdef MARKITAI_E2E

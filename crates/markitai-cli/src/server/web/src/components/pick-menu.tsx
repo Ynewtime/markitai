@@ -3,24 +3,30 @@
 // group of more than three choices, and a conversion's split Download
 // button, whose caret lists the formats to save. Also the OCR languages' names.
 import type { ComponentChildren } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { pushLayer } from "../ui/layer-stack.ts";
 import type { IconName } from "./icon-paths.ts";
 import { Icon } from "./icons.tsx";
 
 function useMenu() {
+  const layerId = useId();
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const items = () => [...(root.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)') ?? [])];
   useEffect(() => {
     if (!open) return;
+    const pop = pushLayer({ id: `pick-menu-${layerId}`, kind: "menu", modal: false, getHost: () => root.current, dismiss: () => setOpen(false) });
     requestAnimationFrame(() => (items().find((item) => item.getAttribute("aria-checked") === "true") ?? items()[0])?.focus());
     const away = (event: PointerEvent) => {
       if (!root.current?.contains(event.target as Node)) setOpen(false);
     };
     document.addEventListener("pointerdown", away, true);
-    return () => document.removeEventListener("pointerdown", away, true);
-  }, [open]);
+    return () => {
+      pop();
+      document.removeEventListener("pointerdown", away, true);
+    };
+  }, [open, layerId]);
   const close = () => {
     setOpen(false);
     trigger.current?.focus();

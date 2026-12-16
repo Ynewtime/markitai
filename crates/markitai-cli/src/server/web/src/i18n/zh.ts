@@ -922,6 +922,8 @@ export const zh: Dict = {
   reconvertReady: (n) => `${n} 项已准备好重新转换。选择选项后点击“转换”。`,
   reconvertNoModel: "尚未配置模型，本次无法使用 LLM 增强。",
   deleteManyTitle: (n) => `删除 ${n} 个转换任务？`,
+  deleteManyConfirm: (n) => `删除 ${n} 项`,
+  deleteManyInspect: (n) => `查看所选 ${n} 项`,
   deleteManyText: (n) => `这 ${n} 个转换任务的 Markdown、图片和保留的原件也会一并删除，且无法撤销。`,
   deletedMany: (n) => `已删除 ${n} 个转换任务`,
   deletedSome: (done, failed, name, why) => `已删除 ${done} 个 · ${failed} 个未删除${name ? `：${name}` : ""}${why ? ` · ${why}` : ""}`,

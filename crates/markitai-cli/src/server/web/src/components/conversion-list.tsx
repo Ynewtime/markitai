@@ -69,6 +69,7 @@ function warningLines(t: Dict, item: SessionItem): string[] {
 
 const Row = memo(function Row({
   t,
+  locale,
   item,
   selected,
   focusable,
@@ -76,8 +77,10 @@ const Row = memo(function Row({
   position,
   size,
   check,
+  duplicateName,
 }: {
   t: Dict;
+  locale: Locale;
   item: SessionItem;
   selected: boolean;
   focusable: boolean;
@@ -85,11 +88,13 @@ const Row = memo(function Row({
   position: number;
   size: number;
   check: Check;
+  duplicateName: boolean;
 }) {
   const glyph = glyphOf(item);
   const shown = rowWarnings(item.warnings);
   const warnings = useMemo(() => warningLines(t, item), [t, item.warnings]);
   const elapsed = useElapsed(item.status === "running" ? item.startedAt : null);
+  const stamp = duplicateName && item.finishedAt ? fmtClock(item.finishedAt, locale) : null;
   const right =
     glyph === "running" ? (
       elapsed === null ? null : <Duration t={t} ms={elapsed} />
@@ -115,9 +120,17 @@ const Row = memo(function Row({
       <StatusGlyph glyph={glyph} label={statusWord(t, glyph)} />
       <span class="row-name">
         <NameText name={item.name} kind={item.kind} />
+        {stamp && <span class="row-stamp">{stamp}</span>}
         {shown.length > 0 && (
-          // A press here shows the warnings instead of opening the row.
-          <span class="warn-wrap" onClick={(event) => event.stopPropagation()} onDblClick={(event) => event.stopPropagation()}>
+          // A press here shows the warnings instead of opening or toggling the row.
+          <span
+            class="warn-wrap"
+            onClick={(event) => event.stopPropagation()}
+            onDblClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === " " || event.key === "Enter" || event.key === "Delete" || event.key === "Backspace") event.stopPropagation();
+            }}
+          >
             <HelpTooltip text={`${t.itemWarnings(shown.length)}: ${warnings.join(" ")}`} lines={warnings} disabled>
               {() => (
                 <span class="warn-mark">
@@ -174,6 +187,15 @@ export function ConversionList({
 }) {
   const root = useRef<HTMLUListElement>(null);
   const order = navigationOrder(list, collapsed);
+  const duplicateNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const submission of list) {
+      for (const item of submission.shown) counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [name, count] of counts) if (count > 1) dups.add(name);
+    return dups;
+  }, [list]);
   const [cursor, setCursor] = useState<string | null>(null);
   const focusKey =
     cursor !== null && order.includes(cursor)
@@ -230,7 +252,9 @@ export function ConversionList({
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
-    const row = (event.target as Element | null)?.closest?.("[data-key]");
+    const origin = event.target as Element | null;
+    if (origin?.closest?.(".warn-wrap")) return;
+    const row = origin?.closest?.("[data-key]");
     const key = row?.getAttribute("data-key");
     if (!key || event.altKey) return;
     if (event.ctrlKey || event.metaKey) {
@@ -327,7 +351,19 @@ export function ConversionList({
         const position = index + 1;
         if (!isGroup(submission)) {
           return submission.shown.map((item) => (
-            <Row key={item.key} t={t} item={item} selected={selected === item.key} focusable={focusKey === item.key} level={1} position={position} size={list.length} check={checkOf([item])} />
+            <Row
+              key={item.key}
+              t={t}
+              locale={locale}
+              item={item}
+              selected={selected === item.key}
+              focusable={focusKey === item.key}
+              level={1}
+              position={position}
+              size={list.length}
+              check={checkOf([item])}
+              duplicateName={duplicateNames.has(item.name)}
+            />
           ));
         }
         const job = submission.job;
@@ -351,7 +387,7 @@ export function ConversionList({
             aria-checked={check === null || check === "locked" ? undefined : check === "mixed" ? "mixed" : check === "on"}
             tabIndex={focusKey === key ? 0 : -1}
             data-key={key}
-            class={`group-head${selected === key ? " is-selected" : ""}${check !== null ? " has-check" : ""}`}
+            class={`group-head${selected === key ? " is-selected" : ""}${check === "on" ? " is-checked" : ""}${check !== null ? " has-check" : ""}`}
           >
             <CheckBox check={check} label={t.selectBusy} />
             <span class="group-caret" aria-hidden="true">
@@ -366,7 +402,19 @@ export function ConversionList({
           </li>,
           ...(open
             ? submission.shown.map((item, child) => (
-                <Row key={item.key} t={t} item={item} selected={selected === item.key} focusable={focusKey === item.key} level={2} position={child + 1} size={submission.shown.length} check={checkOf([item])} />
+                <Row
+                  key={item.key}
+                  t={t}
+                  locale={locale}
+                  item={item}
+                  selected={selected === item.key}
+                  focusable={focusKey === item.key}
+                  level={2}
+                  position={child + 1}
+                  size={submission.shown.length}
+                  check={checkOf([item])}
+                  duplicateName={duplicateNames.has(item.name)}
+                />
               ))
             : []),
         ];

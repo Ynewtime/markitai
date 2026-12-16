@@ -1,11 +1,14 @@
 // Shared modal behaviour: the page behind stops scrolling, focus moves into
 // the dialog, Tab cycles inside it, and Escape closes it, unless a smaller
 // layer (a confirmation, the PDF settings card, an open "⋯" menu or the
-// contents sheet) is on top and owns both.
+// contents sheet) is on top and owns both. Registers the modal with the shared
+// LayerStack so nested popovers can mount inside the topmost modal host.
 import type { RefObject } from "preact";
 import { useEffect, useRef } from "preact/hooks";
+import { isTopLayer, pushLayer } from "../ui/layer-stack.ts";
 
 const FOCUSABLE = 'button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])';
+let modals = 0;
 
 export const topLayer = (): HTMLElement | null =>
   document.querySelector<HTMLElement>(".confirm-card") ??
@@ -13,20 +16,36 @@ export const topLayer = (): HTMLElement | null =>
   document.querySelector<HTMLElement>(".menu") ??
   document.querySelector<HTMLElement>(".toc-sheet");
 
-export function useModal(dialog: RefObject<HTMLElement | null>, onEscape: () => void): void {
+export function useModal(
+  dialog: RefObject<HTMLElement | null>,
+  onEscape: () => void,
+  options?: { isBusy?: () => boolean },
+): void {
   const escape = useRef(onEscape);
   escape.current = onEscape;
+  const busy = useRef(options?.isBusy);
+  busy.current = options?.isBusy;
 
   useEffect(() => {
+    const id = `modal-${++modals}`;
+    const pop = pushLayer({
+      id,
+      kind: "modal",
+      modal: true,
+      getHost: () => dialog.current,
+      isBusy: () => Boolean(busy.current?.()),
+      dismiss: () => escape.current(),
+    });
     document.body.classList.add("has-modal");
     dialog.current?.focus();
     const onKey = (event: KeyboardEvent) => {
+      if (!isTopLayer(id)) return;
       const layer = topLayer();
       if (event.key === "Escape") {
         if (layer !== null) return;
         event.preventDefault();
         event.stopPropagation();
-        escape.current();
+        if (!busy.current?.()) escape.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -54,6 +73,7 @@ export function useModal(dialog: RefObject<HTMLElement | null>, onEscape: () => 
     };
     document.addEventListener("keydown", onKey, true);
     return () => {
+      pop();
       document.removeEventListener("keydown", onKey, true);
       // The veil leaves the document after this cleanup; another may stay open.
       requestAnimationFrame(() => {

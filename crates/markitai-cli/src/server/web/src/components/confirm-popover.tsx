@@ -1,10 +1,11 @@
 // An anchored confirmation for a destructive action. The card lives on <body>
-// so no scrolling container clips it, and flips above its trigger when the
-// space below is short. Escape or a click elsewhere cancels; focus returns.
-// A menu entry opens it from outside (`open`, `anchor`): it then draws no
-// trigger of its own and points at the menu's button.
+// so no scrolling container clips it, flips above its trigger when the space
+// below is short, and clamps height so actions remain reachable. Escape or a
+// click elsewhere cancels (blocked while an irreversible delete is in flight);
+// focus returns to the element that opened the card.
 import { createPortal } from "preact/compat";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { pushLayer, topModalHost } from "../ui/layer-stack.ts";
 import { Icon } from "./icons.tsx";
 
 let cards = 0;
@@ -32,9 +33,9 @@ export function ConfirmPopover({
   cancelLabel: string;
   busyLabel: string;
   disabled?: boolean;
-  /** The element the card points at when it is opened from outside. */
+  /** The element the card anchors to when it is opened from outside. */
   anchor?: () => HTMLElement | null;
-  /** Opened by its owner (a menu entry) instead of its own trigger. */
+  /** Opened by its owner (a menu entry or keyboard shortcut) instead of its own trigger. */
   open?: boolean;
   onClose?: () => void;
   onConfirm: () => Promise<boolean>;
@@ -50,20 +51,24 @@ export function ConfirmPopover({
     } else setOwnOpen(next);
   };
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  busyRef.current = busy;
   const root = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const card = useRef<HTMLDivElement>(null);
-  const arrow = useRef<HTMLSpanElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
 
   const target = () => anchor?.() ?? trigger.current;
   const close = (returnFocus = true) => {
     setOpen(false);
-    if (returnFocus)
+    if (returnFocus) {
+      const origin = opener.current;
       requestAnimationFrame(() => {
-        const node = target();
+        const node = origin?.isConnected ? origin : target();
         if (node?.isConnected) node.focus();
       });
+    }
   };
   const closeRef = useRef(close);
   closeRef.current = close;
@@ -74,17 +79,22 @@ export function ConfirmPopover({
     if (!node || !box) return;
     const rect = node.getBoundingClientRect();
     const margin = 12;
-    const gap = 10;
-    const width = Math.min(352, window.innerWidth - margin * 2);
-    const height = box.offsetHeight || 154;
-    const below = window.innerHeight - rect.bottom >= height + gap + margin;
-    const top = below ? rect.bottom + gap : Math.max(margin, rect.top - height - gap);
+    const gap = 8;
+    const width = Math.min(320, window.innerWidth - margin * 2);
+    const spaceBelow = window.innerHeight - rect.bottom - gap - margin;
+    const spaceAbove = rect.top - gap - margin;
+    box.style.maxHeight = "";
+    const naturalHeight = box.offsetHeight || 140;
+    const below = spaceBelow >= naturalHeight || spaceBelow >= spaceAbove;
+    const avail = Math.max(120, Math.floor(below ? spaceBelow : spaceAbove));
+    const height = Math.min(naturalHeight, avail);
+    const top = below ? Math.min(window.innerHeight - height - margin, rect.bottom + gap) : Math.max(margin, rect.top - height - gap);
     const left = Math.min(window.innerWidth - width - margin, Math.max(margin, rect.right - width));
     box.classList.toggle("is-above", !below);
     box.style.top = `${top}px`;
     box.style.left = `${left}px`;
+    box.style.maxHeight = `${avail}px`;
     box.style.visibility = "visible";
-    if (arrow.current) arrow.current.style.left = `${Math.min(width - 20, Math.max(20, rect.left + rect.width / 2 - left))}px`;
   }, []);
 
   useLayoutEffect(() => {
@@ -102,24 +112,39 @@ export function ConfirmPopover({
 
   useEffect(() => {
     if (!open) return;
+    const pop = pushLayer({
+      id,
+      kind: "popover",
+      modal: false,
+      getHost: () => card.current,
+      isBusy: () => busyRef.current,
+      dismiss: () => closeRef.current(),
+    });
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : target();
     cancel.current?.focus();
     const away = (event: PointerEvent) => {
-      if (event.target instanceof Node && (root.current?.contains(event.target) || card.current?.contains(event.target))) return;
+      if (busyRef.current) return;
+      const anchorEl = target();
+      if (event.target instanceof Node && (root.current?.contains(event.target) || card.current?.contains(event.target) || anchorEl?.contains(event.target))) return;
       closeRef.current(false);
     };
     const keys = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        closeRef.current();
+        if (!busyRef.current) closeRef.current();
         return;
       }
-      // Tab stays between the two buttons while the card is up.
+      // Tab stays inside the card while it is up, keeping focus on the card if busy disables both buttons.
       if (event.key === "Tab" && card.current) {
         const buttons = [...card.current.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
         const first = buttons[0];
         const last = buttons[buttons.length - 1];
-        if (!first || !last) return;
+        if (!first || !last) {
+          event.preventDefault();
+          card.current.focus();
+          return;
+        }
         if (event.shiftKey && document.activeElement === first) {
           event.preventDefault();
           last.focus();
@@ -135,43 +160,46 @@ export function ConfirmPopover({
     document.addEventListener("pointerdown", away, true);
     document.addEventListener("keydown", keys, true);
     return () => {
+      pop();
       document.removeEventListener("pointerdown", away, true);
       document.removeEventListener("keydown", keys, true);
     };
-  }, [open]);
+  }, [open, id]);
 
   const confirm = async () => {
-    if (busy) return;
+    if (busyRef.current) return;
     setBusy(true);
+    card.current?.focus();
     const done = await onConfirm();
     setBusy(false);
     if (done) close(false);
-    else if (controlled) cancel.current?.focus();
+    else cancel.current?.focus();
   };
 
   return (
     <span ref={root} class="confirm" onClick={(event) => event.stopPropagation()}>
       {!controlled && (
-      <button
-        ref={trigger}
-        type="button"
-        class={triggerText ? "text-btn" : "row-icon is-danger"}
-        aria-label={triggerLabel}
-        title={triggerText ? undefined : triggerLabel}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
-        disabled={disabled || busy}
-        onClick={() => setOpen((value) => !value)}
-      >
-        {triggerText ?? <Icon name="Trash" size={14} />}
-      </button>
+        <button
+          ref={trigger}
+          type="button"
+          class={triggerText ? "text-btn" : "row-icon is-danger"}
+          aria-label={triggerLabel}
+          title={triggerText ? undefined : triggerLabel}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-controls={open ? id : undefined}
+          disabled={disabled || busy}
+          onClick={() => setOpen((value) => !value)}
+        >
+          {triggerText ?? <Icon name="Trash" size={14} />}
+        </button>
       )}
       {open &&
         createPortal(
           <div
             ref={card}
             id={id}
+            tabIndex={-1}
             class="confirm-card"
             role="alertdialog"
             aria-modal="false"
@@ -180,26 +208,25 @@ export function ConfirmPopover({
             aria-busy={busy || undefined}
             onClick={(event) => event.stopPropagation()}
           >
-            <span ref={arrow} class="confirm-arrow" aria-hidden="true" />
             <div class="confirm-head">
               <span class="confirm-icon" aria-hidden="true">
-                <Icon name="WarningFill" size={18} />
+                <Icon name="WarningFill" size={16} />
               </span>
-              <span class="confirm-copy">
-                <strong id={`${id}-title`}>{title}</strong>
-                <span id={`${id}-text`}>{description}</span>
-              </span>
+              <strong id={`${id}-title`}>{title}</strong>
             </div>
+            <p id={`${id}-text`} class="confirm-desc">
+              {description}
+            </p>
             <div class="confirm-actions">
-              <button ref={cancel} type="button" class="btn btn-ghost btn-sm" disabled={busy} onClick={() => close()}>
+              <button ref={cancel} type="button" class="btn" disabled={busy} onClick={() => close()}>
                 {cancelLabel}
               </button>
-              <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={() => void confirm()}>
+              <button type="button" class="btn btn-danger" disabled={busy} onClick={() => void confirm()}>
                 {busy ? busyLabel : confirmLabel}
               </button>
             </div>
           </div>,
-          document.body,
+          topModalHost() ?? document.body,
         )}
     </span>
   );

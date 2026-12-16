@@ -59,7 +59,8 @@ function NavLink({
       aria-current={current ? "page" : undefined}
       data-tip={label}
       onClick={(event) => {
-        if (!ownClick(event)) return;
+        const desktop = document.documentElement.hasAttribute("data-shell");
+        if (!desktop && !ownClick(event)) return;
         event.preventDefault();
         onNavigate(to);
       }}
@@ -138,6 +139,21 @@ function useFinished(active: number): "none" | "shown" | "leaving" {
 export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, collapsed, onToggle, onNavigate, sections, updateEntry, updateCheck, children }: ShellProps) {
   const [mac] = useState(() => isMacPlatform(browserPlatform()));
   const shortcut = sidebarShortcut(mac);
+  // In native desktop shells, dim the active sidebar tint while the window is unfocused.
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!root.hasAttribute("data-shell")) return;
+    const active = () => root.removeAttribute("data-window");
+    const inactive = () => root.setAttribute("data-window", "inactive");
+    if (typeof document.hasFocus === "function" && !document.hasFocus()) inactive();
+    window.addEventListener("focus", active);
+    window.addEventListener("blur", inactive);
+    return () => {
+      window.removeEventListener("focus", active);
+      window.removeEventListener("blur", inactive);
+      root.removeAttribute("data-window");
+    };
+  }, []);
   // Ctrl+B / ⌘B folds or unfolds the sidebar, as its toggle does: not while typing (a field or the
   // config editor keeps the keys), not over a dialog, a menu or the conversion window, and not on a
   // phone, which has no sidebar.
@@ -186,7 +202,8 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
             aria-label={t.homeAria}
             data-tip="Markitai"
             onClick={(event) => {
-              if (!ownClick(event)) return;
+              const desktop = document.documentElement.hasAttribute("data-shell");
+              if (!desktop && !ownClick(event)) return;
               event.preventDefault();
               onNavigate({ view: "convert" });
             }}
@@ -241,7 +258,8 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
             href="/"
             aria-label={t.homeAria}
             onClick={(event) => {
-              if (!ownClick(event)) return;
+              const desktop = document.documentElement.hasAttribute("data-shell");
+              if (!desktop && !ownClick(event)) return;
               event.preventDefault();
               onNavigate({ view: "convert" });
             }}

@@ -53,6 +53,7 @@ import {
   type Zoom,
 } from "../lib/pdf-view.ts";
 import type { SessionItem } from "../lib/session.ts";
+import { scrollBehavior } from "../lib/motion.ts";
 import { Icon } from "./icons.tsx";
 
 function ensurePdfStyles(): void {
@@ -528,7 +529,7 @@ export function PdfViewer({
         if (target.left !== undefined) node.scrollLeft = target.left;
         setScroll({ top: node.scrollTop, left: node.scrollLeft });
       } else {
-        target.behavior = "smooth";
+        target.behavior = scrollBehavior();
         node.scrollTo(target);
       }
     }
@@ -615,6 +616,7 @@ export function PdfViewer({
     <div
       ref={root}
       class="pdfv"
+      data-zoom-owner=""
       onKeyDown={onKeyDown}
       onPointerEnter={() => (pointerIn.current = true)}
       onPointerLeave={() => (pointerIn.current = false)}

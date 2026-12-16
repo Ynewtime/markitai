@@ -48,7 +48,6 @@ export function PdfExportCard({
   onClose: () => void;
 }) {
   const card = useRef<HTMLDivElement>(null);
-  const arrow = useRef<HTMLSpanElement>(null);
 
   const close = useCallback(
     (returnFocus = true) => {
@@ -68,7 +67,7 @@ export function PdfExportCard({
     if (!node || !box) return;
     const rect = node.getBoundingClientRect();
     const margin = 12;
-    const gap = 10;
+    const gap = 8;
     const width = Math.min(340, window.innerWidth - margin * 2);
     const height = box.offsetHeight || 200;
     const below = window.innerHeight - rect.bottom >= height + gap + margin;
@@ -77,7 +76,6 @@ export function PdfExportCard({
     const left = Math.min(window.innerWidth - width - margin, Math.max(margin, rect.right - width));
     box.style.left = `${left}px`;
     box.style.visibility = "visible";
-    if (arrow.current) arrow.current.style.left = `${Math.min(width - 20, Math.max(20, rect.left + rect.width / 2 - left))}px`;
   }, [anchor]);
 
   useLayoutEffect(() => {
@@ -129,7 +127,6 @@ export function PdfExportCard({
 
   return (
     <div ref={card} class="pdf-card" role="dialog" aria-modal="false" aria-labelledby="pdf-card-title" aria-describedby="pdf-card-hint" onClick={(event) => event.stopPropagation()}>
-      <span ref={arrow} class="confirm-arrow" aria-hidden="true" />
       <div class="pdf-card-head">
         <strong id="pdf-card-title">{t.exportPdf}</strong>
         {/* Touch screen readers have no Escape key: a visible way out. */}

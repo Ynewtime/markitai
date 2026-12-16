@@ -1172,16 +1172,17 @@ export function App() {
         onReconvert={(chosen) => void reconvert(chosen)}
         onDeleteMany={async (jobIds, chosen) => {
           const words = dicts[localeRef.current];
-          const { removed, failed } = await conversionsRef.current.removeMany(jobIds, chosen);
+          const result = await conversionsRef.current.removeMany(jobIds, chosen);
+          const { removed, failed } = result;
           if (selected !== null && !isJobKey(selected) && !conversionsRef.current.items.some((item) => item.key === selected)) updateList({ selected: null, mode: OPEN_MODE });
           if (!failed.length) {
-            announce(words.deletedMany(removed));
             note({ tone: "success", text: words.deletedMany(removed) });
-            return;
+            return result;
           }
           const [first] = failed;
           const why = first ? describe(first.error).text.split(/(?<=[.!?。！？])\s*/)[0] ?? "" : "";
           note({ tone: "error", text: words.deletedSome(removed, failed.length, first ? displayName(first.item.name) : "", why) });
+          return result;
         }}
       />
     ) : (

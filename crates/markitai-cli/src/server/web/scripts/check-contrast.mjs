@@ -52,6 +52,11 @@ export function resolve(value, tokens, depth = 0) {
     if (target === undefined) throw new Error(`undeclared ${variable[1]}`);
     return resolve(target, tokens, depth + 1);
   }
+  const rgb = /^rgb\(\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(?:\s*\/\s*(\d*\.?\d+)(%?))?\s*\)$/.exec(text);
+  if (rgb) {
+    const a = rgb[4] === undefined ? 1 : rgb[5] === "%" ? Number(rgb[4]) / 100 : Number(rgb[4]);
+    return [Number(rgb[1]), Number(rgb[2]), Number(rgb[3]), a];
+  }
   const mix = /^color-mix\(in srgb, (.+?)(?: (\d+(?:\.\d+)?)%)?, (.+?)(?: (\d+(?:\.\d+)?)%)?\)$/.exec(text);
   if (mix) {
     const a = resolve(mix[1], tokens, depth + 1);
@@ -105,8 +110,8 @@ export const PAIRS = [
   ["var(--text-3)", ["var(--surface)"], T, "hints, metadata, diff line numbers"],
   ["var(--text-3)", ["var(--strip)"], T, "provider card and link hover (was 4.40:1)"],
   ["var(--text-3)", ["var(--row-hover)"], T, "facts in hovered rows"],
-  ["var(--text-3)", ["var(--diff-add-bg)"], T, "line numbers of added lines (was --text-4)"],
-  ["var(--text-3)", ["var(--diff-del-bg)"], T, "line numbers and marks of removed lines"],
+  ["var(--diff-gutter)", ["var(--diff-add-bg)"], T, "line numbers of added lines (dedicated gutter token)"],
+  ["var(--diff-gutter)", ["var(--diff-del-bg)"], T, "line numbers and marks of removed lines"],
   ["var(--text-1)", ["var(--diff-add-bg)"], T, "added lines"],
   ["var(--text-1)", ["var(--diff-del-bg)"], T, "removed lines"],
   ["var(--accent-contrast)", ["var(--accent)"], T, "primary buttons"],
@@ -136,7 +141,24 @@ export const PAIRS = [
   ["var(--t-green)", ["var(--t-bg)"], T, "status pills: done"],
   ["var(--t-red)", ["var(--t-bg)"], T, "status pills: failed"],
   ["var(--t-amber)", ["var(--t-bg)"], T, "status pills: skipped"],
-  ["var(--text-1)", ["var(--sel-strong)"], T, "current sidebar entry, chosen filter and choice"],
+  ["var(--text-1)", ["var(--surface-bar)"], T, "selection bar count and primary text"],
+  ["var(--text-2)", ["var(--surface-bar)"], T, "selection bar secondary links"],
+  ["var(--text-1)", ["color-mix(in srgb, var(--text-1) 6%, var(--surface-bar))"], T, "selection bar reconvert button"],
+  ["var(--err)", ["color-mix(in srgb, var(--err) 10%, var(--surface-bar))"], T, "selection bar subtle delete trigger"],
+  ["var(--err)", ["color-mix(in srgb, var(--err) 16%, var(--surface-bar))"], T, "hovered selection bar subtle delete trigger"],
+  ["var(--text-1)", ["var(--surface-overlay)"], T, "popovers, menus, dialogs and toasts"],
+  ["var(--text-2)", ["var(--surface-overlay)"], T, "secondary copy in popovers and dialogs"],
+  ["var(--text-3)", ["var(--surface-overlay)"], T, "metadata and hints in overlays"],
+  ["var(--err)", ["var(--surface-overlay)"], G, "confirmation card inline warning icon"],
+  ["var(--control-border)", ["var(--surface)"], G, "unchecked checkbox outline"],
+  ["var(--text-1)", ["var(--seg-on)"], T, "selected filter chip and segment"],
+  ["var(--text-2)", ["var(--seg-on)"], T, "counts in selected filter chip"],
+  ["var(--text-1)", ["var(--checked-wash)"], T, "checked conversion row name"],
+  ["var(--text-3)", ["var(--checked-wash)"], T, "checked conversion row timestamp and duration"],
+  ["var(--err)", ["var(--checked-wash)"], T, "checked failed conversion row"],
+  ["var(--danger-fill)", ["var(--surface-overlay)"], G, "solid danger button contrast against confirmation overlay"],
+  ["var(--danger-fill-hover)", ["var(--surface-overlay)"], G, "hovered solid danger button contrast against confirmation overlay"],
+  ["var(--text-1)", ["var(--sel-strong)"], T, "current sidebar entry and narrowed-list bar"],
   ["var(--text-2)", ["var(--sel-strong)"], T, "counts in the chosen filter"],
   ["var(--text-1)", ["var(--sel)"], T, "selected list row"],
   ["var(--text-3)", ["var(--sel)"], T, "duration of the selected row"],

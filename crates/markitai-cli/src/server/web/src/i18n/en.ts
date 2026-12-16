@@ -974,6 +974,8 @@ export const en = {
   reconvertReady: (n: number) => (n === 1 ? "1 item is ready to convert again. Choose options, then Convert." : `${n} items are ready to convert again. Choose options, then Convert.`),
   reconvertNoModel: "No model is set up, so LLM enhancement is off for this run.",
   deleteManyTitle: (n: number) => (n === 1 ? "Delete 1 conversion?" : `Delete ${n} conversions?`),
+  deleteManyConfirm: (n: number) => (n === 1 ? "Delete 1 item" : `Delete ${n} items`),
+  deleteManyInspect: (n: number) => (n === 1 ? "Show selected item" : `Show ${n} selected items`),
   deleteManyText: (n: number) => `${plural(n, "Its", "Their")} Markdown, pictures and kept ${plural(n, "original", "originals")} are deleted too. This cannot be undone.`,
   deletedMany: (n: number) => (n === 1 ? "1 conversion deleted" : `${n} conversions deleted`),
   deletedSome: (done: number, failed: number, name: string, why: string) => `${done} deleted · ${failed} not deleted${name ? `: ${name}` : ""}${why ? ` · ${why}` : ""}`,

@@ -25,8 +25,9 @@ const vendor = join(here, "../../../../../vendor/web");
 const dist = join(here, "dist");
 const check = process.argv.includes("--check");
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
-// Browsers this targets: everything with color-mix(), :has() and container queries.
-const target = ["es2022", "chrome111", "edge111", "firefox121", "safari16.4"];
+// Browsers this targets: Safari 17+ (aligned with macOS 14.0 minimumSystemVersion),
+// Chromium 111+, Firefox 121+ (color-mix(), :has(), container queries, <dialog>, Popover API).
+const target = ["es2022", "chrome111", "edge111", "firefox121", "safari17.0"];
 
 /** Deterministic gzip: zlib level 9, zero mtime, "unknown" OS byte. */
 function gzip(bytes) {

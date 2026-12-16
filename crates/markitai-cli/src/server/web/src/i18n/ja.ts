@@ -943,6 +943,8 @@ export const ja: Dict = {
   reconvertReady: (n: number) => `${n} 件を再変換する準備ができました。オプションを選んで「変換」を押してください。`,
   reconvertNoModel: "モデルが設定されていないため、今回は LLM 強化を使えません。",
   deleteManyTitle: (n: number) => `${n} 件の変換を削除しますか？`,
+  deleteManyConfirm: (n: number) => `${n} 件を削除`,
+  deleteManyInspect: (n: number) => `選択した ${n} 件を表示`,
   deleteManyText: (n: number) => `${n} 件の Markdown、画像、保存された元ファイルも削除されます。この操作は元に戻せません。`,
   deletedMany: (n: number) => `${n} 件の変換を削除しました`,
   deletedSome: (done: number, failed: number, name: string, why: string) => `${done} 件を削除 · ${failed} 件は削除できませんでした${name ? `：${name}` : ""}${why ? ` · ${why}` : ""}`,
