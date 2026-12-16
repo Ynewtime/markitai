@@ -458,6 +458,73 @@ class SetupShTests(unittest.TestCase):
         self.assertIn("Could not install into this folder", result.stdout)
         self.assertEqual([path.name for path in (self.home / ".local/bin").iterdir()], [])
 
+    def test_wget_https_follows_https_redirects_and_refuses_http_downgrade_or_failed_rm(self):
+        # Extract only download helpers from setup.sh and test with stub wget / rm in an isolated PATH.
+        script_text = SETUP_SH.read_text(encoding="utf-8")
+        start = script_text.index("download_wget_https()")
+        end = script_text.index("sha256_of()")
+        helpers = script_text[start:end]
+
+        tools = self.work / "wget-tools"
+        tools.mkdir()
+        # Provide essential POSIX utilities without curl so download() selects wget.
+        for util in ("rm", "sed", "tail", "printf"):
+            src = shutil.which(util)
+            if src:
+                (tools / util).symlink_to(src)
+        (tools / "wget").write_text(
+            "#!/bin/sh\n"
+            "dest=''; url=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    -O) dest=\"$2\"; shift 2 ;;\n"
+            "    -*) shift ;;\n"
+            "    *) url=\"$1\"; shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "echo \"$url\" >> \"$HOME/wget_urls\"\n"
+            "case \"$url\" in\n"
+            "  https://example.test/downgrade)\n"
+            "    printf '  HTTP/1.1 302 Found\\r\\n  Location: http://evil.test/payload\\r\\n' >&2\n"
+            "    exit 8 ;;\n"
+            "  https://example.test/ok-redir)\n"
+            "    printf '  HTTP/1.1 302 Found\\r\\n  Location: https://cdn.example.test/final\\r\\n' >&2\n"
+            "    exit 8 ;;\n"
+            "  https://cdn.example.test/final)\n"
+            "    printf 'verified-payload' > \"$dest\"\n"
+            "    exit 0 ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        (tools / "wget").chmod(0o755)
+        dest = self.work / "downloaded.bin"
+        env = {"HOME": str(self.home), "PATH": str(tools), "LANG": "C.UTF-8"}
+
+        sh_bin = shutil.which("sh")
+        # 1. HTTPS -> HTTP redirect is rejected without ever requesting the http:// URL.
+        r1 = bounded_run.run([sh_bin, "-c", helpers + f'\ndownload https://example.test/downgrade "{dest}"'],
+                             env=env, text=True)
+        self.assertNotEqual(r1.returncode, 0)
+        self.assertFalse(dest.exists())
+        self.assertNotIn("http://evil.test/payload", (self.home / "wget_urls").read_text(encoding="utf-8"))
+
+        # 2. HTTPS -> HTTPS redirect succeeds and writes the payload.
+        r2 = bounded_run.run([sh_bin, "-c", helpers + f'\ndownload https://example.test/ok-redir "{dest}"'],
+                             env=env, text=True)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(dest.read_text(encoding="utf-8"), "verified-payload")
+
+        # 3. Failed rm -f of existing destination aborts download even when invoked under `||`.
+        (tools / "rm").unlink()
+        (tools / "rm").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (tools / "rm").chmod(0o755)
+        r3 = bounded_run.run(
+            [sh_bin, "-c", helpers + f'\nset -e\ndownload https://cdn.example.test/final "{dest}" || echo REFUSED'],
+            env=env, text=True,
+        )
+        self.assertIn("REFUSED", r3.stdout)
+
     def test_piped_into_sh_replaces_python_markitai_from_uv(self):
         tools = self.fake_uv()
         env = {"HOME": str(self.home), "PATH": f"{tools}:/usr/bin:/bin", "LANG": "C", "TERM": "dumb",

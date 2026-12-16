@@ -181,6 +181,25 @@ class StageTests(unittest.TestCase):
                 self.repo.stage(archive, host_system=host)
         self.repo.stage(archive)
 
+    def test_a_program_without_supervised_handshake_is_refused_where_it_runs(self):
+        host = desktop_web_build.host_platform()
+        if host not in ("darwin/arm64", "linux/amd64"):
+            return
+        target = PLATFORMS[host]
+        archive = tar_archive(self.repo.archives / archive_name(VERSION, target), version=VERSION)
+        with self.assertRaisesRegex(SystemExit, "ready pipe"):
+            self.repo.stage(archive, host_system=host)
+        self.assertFalse(self.repo.resources.exists())
+
+    def test_stale_stage_without_handshake_protocol_is_refused_by_build(self):
+        self.repo.stage(self.archive())
+        stamp_path = self.repo.resources / STAMP
+        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+        stamp.pop("handshake", None)
+        stamp_path.write_text(json.dumps(stamp), encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "handshake=2"):
+            build("darwin/arm64", root=self.repo.root)
+
     def test_a_failed_stage_keeps_the_resources_staged_before(self):
         before = self.repo.stage(self.archive())
         sums = self.directory / "BADSUMS"
@@ -357,15 +376,29 @@ class RegistryTests(unittest.TestCase):
         # Multi-language transforms require one shared ProductCode across cultures and IgnoreLanguage="yes".
         self.assertIn('ProductCode="$(var.ProductCode)"', wxs_text)
         self.assertIn('IgnoreLanguage="yes"', wxs_text)
-        # Legacy NSIS uninstall must be deferred inside the install transaction (never immediate pre-InstallValidate),
-        # and multiple SetDirectory elements for INSTALLFOLDER must have distinct Action names.
-        self.assertIn('Property="UninstallLegacyNsis"', wxs_text)
-        self.assertIn('Execute="deferred"', wxs_text)
-        self.assertIn('Action="SetInstallFolderFromMsi" Value="[PREV_INSTALLFOLDER]" Condition="PREV_INSTALLFOLDER"', wxs_text)
-        self.assertIn('Action="SetInstallFolderFromNsis"', wxs_text)
-        # Never force-close Markitai.exe (same basename as independent CLI conversions) or delete Uninstall.exe.
+        # Default desktop directory must stay distinct from standalone CLI `%LOCALAPPDATA%\Programs\markitai`.
+        self.assertIn('Id="INSTALLFOLDER" Name="Markitai Desktop"', wxs_text)
+        # Remember Property pattern: preserve explicit INSTALLFOLDER while restoring on uninstall/upgrade.
+        self.assertIn('Action="SetInstallFolderFromMsi"', wxs_text)
+        self.assertIn('Condition="PREV_INSTALLFOLDER AND (Installed OR NOT INSTALLFOLDER)"', wxs_text)
+        self.assertIn('Before="CostInitialize"', wxs_text)
+        # Legacy NSIS migration must be pure-MSI transactional cleanup (never execute external UninstallString),
+        # verified by requiring both Markitai.exe and Uninstall.exe in LEGACY_NSIS_DIR.
+        self.assertNotIn("UninstallLegacyNsis", wxs_text)
         self.assertNotIn("CloseApplication", wxs_text)
-        self.assertNotIn('Name="Uninstall.exe"', wxs_text)
+        root_xml = ET.parse(wxs_path).getroot()
+        ns = {"w": "http://wixtoolset.org/schemas/v4/wxs"}
+        self.assertIsNone(root_xml.find(".//w:RegistrySearch[@Name='UninstallString']", ns))
+        legacy_comp = root_xml.find(".//w:Component[@Id='LegacyNsisCleanup']", ns)
+        self.assertIsNotNone(legacy_comp)
+        cond = legacy_comp.attrib.get("Condition", "")
+        for prop in ("NOT Installed", "LEGACY_NSIS_DIR", "LEGACY_NSIS_EXE", "LEGACY_NSIS_UNINSTALLER"):
+            self.assertIn(prop, cond)
+        self.assertIsNotNone(legacy_comp.find("w:RemoveRegistryKey[@Id='RemoveLegacyNsisKey']", ns))
+        self.assertIsNotNone(legacy_comp.find("w:RemoveFile[@Id='RemoveLegacyNsisUninstaller']", ns))
+        main_comp = root_xml.find(".//w:Component[@Id='MainExecutable']", ns)
+        self.assertIsNotNone(main_comp)
+        self.assertIsNone(main_comp.find("w:RemoveRegistryKey[@Id='RemoveLegacyNsisKey']", ns))
         for culture, _lcid in desktop_web_build.WIX_CULTURES:
             self.assertTrue((wix_dir / f"{culture}.wxl").is_file())
         for xml_path in sorted(wix_dir.glob("*.wx[sl]")):
@@ -481,8 +514,11 @@ class WindowsPackageTests(unittest.TestCase):
         shutil.copyfile(ROOT / "desktop/icon.png", self.repo.root / "desktop/icon.png")
         shutil.copytree(ROOT / APP_DIR / "windows" / "wix", self.repo.root / APP_DIR / "windows" / "wix")
         self.repo.resources.mkdir()
-        (self.repo.resources / STAMP).write_text(json.dumps({"version": VERSION, "platform": "windows/amd64"}),
-                                                 encoding="utf-8")
+        (self.repo.resources / STAMP).write_text(
+            json.dumps({"version": VERSION, "platform": "windows/amd64",
+                        "handshake": desktop_web_build.HANDSHAKE_PROTOCOL}),
+            encoding="utf-8",
+        )
         cli = self.repo.resources / "windows-amd64/bin/markitai.exe"
         cli.parent.mkdir(parents=True)
         cli.write_bytes(b"MZ")
@@ -550,8 +586,11 @@ class LinuxPackageTests(unittest.TestCase):
         self.repo = Checkout(directory.name)
         shutil.copyfile(ROOT / "desktop/icon.png", self.repo.root / "desktop/icon.png")
         self.repo.resources.mkdir()
-        (self.repo.resources / STAMP).write_text(json.dumps({"version": VERSION, "platform": "linux/amd64"}),
-                                                 encoding="utf-8")
+        (self.repo.resources / STAMP).write_text(
+            json.dumps({"version": VERSION, "platform": "linux/amd64",
+                        "handshake": desktop_web_build.HANDSHAKE_PROTOCOL}),
+            encoding="utf-8",
+        )
         cli = self.repo.resources / "linux-amd64/bin/markitai"
         cli.parent.mkdir(parents=True)
         cli.write_bytes(b"#!/bin/sh\n")

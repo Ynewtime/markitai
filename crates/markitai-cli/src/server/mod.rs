@@ -24,6 +24,7 @@ mod launch;
 mod openapi;
 mod original;
 mod providers;
+pub(crate) mod ready_pipe;
 mod rerun;
 mod restart;
 mod retention;
@@ -512,46 +513,11 @@ async fn await_rehydrate(
     next.run(request).await
 }
 
-/// Signals the supervising desktop wrapper via its private inherited ready pipe
-/// right before `axum::serve` enters its accept loop, proving this child owns
-/// the bound loopback port before the wrapper sends the bearer token.
-#[cfg(unix)]
+/// Signals the supervising desktop wrapper via its pre-validated inherited
+/// ready pipe right before `axum::serve` enters its accept loop.
 fn signal_ready(port: u16) {
-    use std::io::Write;
-    use std::os::fd::FromRawFd;
-    let Some(fd) = std::env::var("MARKITAI_READY_FD")
-        .ok()
-        .and_then(|s| s.parse::<std::os::fd::RawFd>().ok())
-        .filter(|&fd| fd >= 3)
-    else {
-        return;
-    };
-    // SAFETY: the supervising parent (`Markitai`) passed this dedicated
-    // write-end pipe descriptor via `dup2(..., 3)` and `MARKITAI_READY_FD`.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let _ = writeln!(file, "ready {port}");
+    ready_pipe::signal_ready(port);
 }
-
-#[cfg(windows)]
-fn signal_ready(port: u16) {
-    use std::io::Write;
-    use std::os::windows::io::FromRawHandle;
-    let Some(raw) = std::env::var("MARKITAI_READY_HANDLE")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&h| h != 0)
-    else {
-        return;
-    };
-    // SAFETY: the supervising parent (`Markitai`) passed this inheritable
-    // anonymous-pipe write handle via `CreateProcessW` and `MARKITAI_READY_HANDLE`.
-    let mut file =
-        unsafe { std::fs::File::from_raw_handle(raw as std::os::windows::io::RawHandle) };
-    let _ = writeln!(file, "ready {port}");
-}
-
-#[cfg(not(any(unix, windows)))]
-fn signal_ready(_port: u16) {}
 
 async fn serve(
     cfg: Value,

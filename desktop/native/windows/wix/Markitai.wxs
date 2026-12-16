@@ -28,39 +28,88 @@
     <Property Id="ARPPRODUCTICON" Value="MarkitaiIcon" />
     <Property Id="ARPHELPLINK" Value="https://markitai.dev/" />
     <Property Id="ARPURLINFOABOUT" Value="https://markitai.dev/" />
+    <Property Id="INSTALLFOLDER" Secure="yes" />
 
-    <!-- Remember previously installed directory across upgrades. -->
-    <Property Id="PREV_INSTALLFOLDER">
+    <!-- Remember previously installed MSI directory across upgrades, maintenance, and uninstall. -->
+    <Property Id="PREV_INSTALLFOLDER" Secure="yes">
       <RegistrySearch Id="FindPrevInstallFolder"
                       Root="HKCU"
                       Key="Software\Ynewtime\Markitai"
                       Name="InstallFolder"
                       Type="raw" />
     </Property>
+    <Property Id="PREV_MSI_EXE" Secure="yes">
+      <RegistrySearch Id="FindPrevMsiExeReg"
+                      Root="HKCU"
+                      Key="Software\Ynewtime\Markitai"
+                      Name="InstallFolder"
+                      Type="directory">
+        <DirectorySearch Id="FindPrevMsiExeDir" Depth="0">
+          <FileSearch Id="FindPrevMsiExeFile" Name="Markitai.exe" />
+        </DirectorySearch>
+      </RegistrySearch>
+    </Property>
 
-    <!-- Detect legacy NSIS installation (pre-MSI releases). -->
-    <Property Id="LEGACY_NSIS_DIR">
+    <!-- Detect legacy NSIS installation (pre-MSI releases) and verify its directory owns
+         both Markitai.exe and Uninstall.exe before migrating or cleaning any legacy entry. -->
+    <Property Id="LEGACY_NSIS_DIR" Secure="yes">
       <RegistrySearch Id="FindLegacyNsisDir"
                       Root="HKCU"
                       Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app"
                       Name="InstallLocation"
-                      Type="raw" />
+                      Type="directory" />
     </Property>
-    <Property Id="LEGACY_NSIS_UNINSTALLER">
-      <RegistrySearch Id="FindLegacyNsisUninstaller"
+    <Property Id="LEGACY_NSIS_EXE" Secure="yes">
+      <RegistrySearch Id="FindLegacyNsisExeReg"
                       Root="HKCU"
                       Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app"
-                      Name="UninstallString"
-                      Type="raw" />
+                      Name="InstallLocation"
+                      Type="directory">
+        <DirectorySearch Id="FindLegacyNsisExeDir" Depth="0">
+          <FileSearch Id="FindLegacyNsisExeFile" Name="Markitai.exe" />
+        </DirectorySearch>
+      </RegistrySearch>
+    </Property>
+    <Property Id="LEGACY_NSIS_UNINSTALLER" Secure="yes">
+      <RegistrySearch Id="FindLegacyNsisUninstReg"
+                      Root="HKCU"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app"
+                      Name="InstallLocation"
+                      Type="directory">
+        <DirectorySearch Id="FindLegacyNsisUninstDir" Depth="0">
+          <FileSearch Id="FindLegacyNsisUninstFile" Name="Uninstall.exe" />
+        </DirectorySearch>
+      </RegistrySearch>
     </Property>
 
-    <!-- Graceful quit of running Markitai before touching installed files. -->
+    <!-- Remember Property pattern: populate INSTALLFOLDER before CostInitialize without
+         overriding an explicit INSTALLFOLDER passed via command line or UI, while still
+         restoring PREV_INSTALLFOLDER for maintenance and uninstall. -->
+    <CustomAction Id="SetInstallFolderFromMsi"
+                  Property="INSTALLFOLDER"
+                  Value="[PREV_INSTALLFOLDER]" />
+    <CustomAction Id="SetInstallFolderFromNsis"
+                  Property="INSTALLFOLDER"
+                  Value="[LEGACY_NSIS_DIR]" />
+
+    <!-- Subdirectories under a verified legacy NSIS install for transactional MSI cleanup. -->
+    <CustomAction Id="SetLegacyNsisBinDir"
+                  Property="LEGACY_NSIS_BIN_DIR"
+                  Value="[LEGACY_NSIS_DIR]bin\" />
+    <CustomAction Id="SetLegacyNsisLicensesDir"
+                  Property="LEGACY_NSIS_LICENSES_DIR"
+                  Value="[LEGACY_NSIS_DIR]licenses\" />
+    <CustomAction Id="SetLegacyNsisGoLicensesDir"
+                  Property="LEGACY_NSIS_GO_LICENSES_DIR"
+                  Value="[LEGACY_NSIS_DIR]licenses\go\" />
+
+    <!-- Graceful quit of a verified existing Markitai.exe before touching installed files. -->
     <CustomAction Id="SetExistingExeFromMsi"
                   Property="EXISTING_EXE"
-                  Value="[PREV_INSTALLFOLDER]Markitai.exe" />
+                  Value="[PREV_MSI_EXE]" />
     <CustomAction Id="SetExistingExeFromNsis"
                   Property="EXISTING_EXE"
-                  Value="[LEGACY_NSIS_DIR]\Markitai.exe" />
+                  Value="[LEGACY_NSIS_EXE]" />
 
     <CustomAction Id="SetQuitRunningCmd"
                   Property="WixQuietExec64CmdLine"
@@ -71,30 +120,44 @@
                   Execute="immediate"
                   Return="ignore" />
 
-    <!-- Synchronously uninstall legacy NSIS build inside the install transaction (deferred, before InstallFiles)
-         so cancelled/aborted installs never remove the legacy app and Add/Remove Programs has a single entry. -->
-    <CustomAction Id="SetUninstallLegacyNsisCmd"
-                  Property="UninstallLegacyNsis"
-                  Value="[LEGACY_NSIS_UNINSTALLER] /S _?=[LEGACY_NSIS_DIR]" />
-    <CustomAction Id="UninstallLegacyNsis"
-                  BinaryRef="Wix4UtilCA_X64"
-                  DllEntry="WixQuietExec64"
-                  Execute="deferred"
-                  Impersonate="yes"
-                  Return="ignore" />
+    <InstallUISequence>
+      <Custom Action="SetInstallFolderFromMsi"
+              Before="SetInstallFolderFromNsis"
+              Condition="PREV_INSTALLFOLDER AND (Installed OR NOT INSTALLFOLDER)" />
+      <Custom Action="SetInstallFolderFromNsis"
+              Before="CostInitialize"
+              Condition="NOT Installed AND NOT INSTALLFOLDER AND NOT PREV_INSTALLFOLDER AND LEGACY_NSIS_DIR AND LEGACY_NSIS_EXE AND LEGACY_NSIS_UNINSTALLER" />
+    </InstallUISequence>
 
     <InstallExecuteSequence>
-      <Custom Action="SetExistingExeFromMsi" After="AppSearch" Condition="PREV_INSTALLFOLDER AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="SetExistingExeFromNsis" After="SetExistingExeFromMsi" Condition="NOT EXISTING_EXE AND LEGACY_NSIS_DIR AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="SetQuitRunningCmd" Before="QuitRunningMarkitai" Condition="EXISTING_EXE AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="QuitRunningMarkitai" Before="InstallValidate" Condition="EXISTING_EXE AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="SetUninstallLegacyNsisCmd" Before="UninstallLegacyNsis" Condition="NOT Installed AND LEGACY_NSIS_UNINSTALLER AND LEGACY_NSIS_DIR" />
-      <Custom Action="UninstallLegacyNsis" Before="InstallFiles" Condition="NOT Installed AND LEGACY_NSIS_UNINSTALLER AND LEGACY_NSIS_DIR" />
+      <Custom Action="SetLegacyNsisBinDir"
+              After="AppSearch"
+              Condition="NOT Installed AND LEGACY_NSIS_DIR AND LEGACY_NSIS_EXE AND LEGACY_NSIS_UNINSTALLER" />
+      <Custom Action="SetLegacyNsisLicensesDir"
+              After="SetLegacyNsisBinDir"
+              Condition="NOT Installed AND LEGACY_NSIS_DIR AND LEGACY_NSIS_EXE AND LEGACY_NSIS_UNINSTALLER" />
+      <Custom Action="SetLegacyNsisGoLicensesDir"
+              After="SetLegacyNsisLicensesDir"
+              Condition="NOT Installed AND LEGACY_NSIS_DIR AND LEGACY_NSIS_EXE AND LEGACY_NSIS_UNINSTALLER" />
+      <Custom Action="SetInstallFolderFromMsi"
+              Before="SetInstallFolderFromNsis"
+              Condition="PREV_INSTALLFOLDER AND (Installed OR NOT INSTALLFOLDER)" />
+      <Custom Action="SetInstallFolderFromNsis"
+              Before="CostInitialize"
+              Condition="NOT Installed AND NOT INSTALLFOLDER AND NOT PREV_INSTALLFOLDER AND LEGACY_NSIS_DIR AND LEGACY_NSIS_EXE AND LEGACY_NSIS_UNINSTALLER" />
+      <Custom Action="SetExistingExeFromMsi"
+              After="CostInitialize"
+              Condition="PREV_MSI_EXE AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="SetExistingExeFromNsis"
+              After="SetExistingExeFromMsi"
+              Condition="NOT EXISTING_EXE AND LEGACY_NSIS_DIR AND LEGACY_NSIS_EXE AND LEGACY_NSIS_UNINSTALLER AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="SetQuitRunningCmd"
+              Before="QuitRunningMarkitai"
+              Condition="EXISTING_EXE AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="QuitRunningMarkitai"
+              Before="InstallValidate"
+              Condition="EXISTING_EXE AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
-
-    <!-- Preserve previous install directory across upgrades, maintenance, and uninstall, or when migrating from legacy NSIS. -->
-    <SetDirectory Id="INSTALLFOLDER" Action="SetInstallFolderFromMsi" Value="[PREV_INSTALLFOLDER]" Condition="PREV_INSTALLFOLDER" />
-    <SetDirectory Id="INSTALLFOLDER" Action="SetInstallFolderFromNsis" Value="[LEGACY_NSIS_DIR]" Condition="NOT PREV_INSTALLFOLDER AND LEGACY_NSIS_DIR AND NOT Installed" />
 
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
@@ -114,9 +177,11 @@
                Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
     </UI>
 
+    <!-- Default to %LOCALAPPDATA%\Programs\Markitai Desktop so the desktop app never
+         collides with standalone CLI installs under %LOCALAPPDATA%\Programs\markitai\. -->
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolderLocal" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="Markitai">
+        <Directory Id="INSTALLFOLDER" Name="Markitai Desktop">
           <Component Id="MainExecutable" Guid="9D3A6B7E-4C12-4F85-A3E1-7B2C5D9E4F10">
             <File Id="MarkitaiExe" Source="$(var.StageDir)\Markitai.exe" />
             <RegistryValue Root="HKCU"
@@ -125,12 +190,55 @@
                            Type="string"
                            Value="[INSTALLFOLDER]"
                            KeyPath="yes" />
+            <RemoveFolder Id="CleanupInstallFolder" On="uninstall" />
+            <RemoveFolder Id="CleanupProgramsFolderLocal" Directory="ProgramsFolderLocal" On="uninstall" />
+          </Component>
+
+          <!-- Pure-MSI transactional cleanup for verified legacy NSIS installations.
+               Avoids executing external UninstallString commands or recursive RMDir /r,
+               gives native Windows Installer rollback on cancel/failure, and removes
+               Uninstall.exe and the legacy ARP entry only when verified. -->
+          <Component Id="LegacyNsisCleanup"
+                     Guid="6B8E3D42-1F94-4A7C-8D25-3E7A9C1F4B60"
+                     Condition="NOT Installed AND LEGACY_NSIS_DIR AND LEGACY_NSIS_EXE AND LEGACY_NSIS_UNINSTALLER">
+            <RegistryValue Root="HKCU"
+                           Key="Software\Ynewtime\Markitai"
+                           Name="MigratedLegacyNsis"
+                           Type="integer"
+                           Value="1"
+                           KeyPath="yes" />
+            <RemoveFile Id="RemoveLegacyNsisUninstaller"
+                        Property="LEGACY_NSIS_DIR"
+                        Name="Uninstall.exe"
+                        On="install" />
+            <RemoveFile Id="RemoveLegacyNsisExe"
+                        Property="LEGACY_NSIS_DIR"
+                        Name="Markitai.exe"
+                        On="install" />
+            <RemoveFile Id="RemoveLegacyNsisCli"
+                        Property="LEGACY_NSIS_BIN_DIR"
+                        Name="markitai.exe"
+                        On="install" />
+            <RemoveFile Id="RemoveLegacyNsisGoLicenses"
+                        Property="LEGACY_NSIS_GO_LICENSES_DIR"
+                        Name="*"
+                        On="install" />
+            <RemoveFolder Id="RemoveLegacyNsisGoLicensesDir"
+                          Property="LEGACY_NSIS_GO_LICENSES_DIR"
+                          On="install" />
+            <RemoveFolder Id="RemoveLegacyNsisLicensesDir"
+                          Property="LEGACY_NSIS_LICENSES_DIR"
+                          On="install" />
+            <RemoveFolder Id="RemoveLegacyNsisBinDir"
+                          Property="LEGACY_NSIS_BIN_DIR"
+                          On="install" />
+            <RemoveFolder Id="RemoveLegacyNsisRootDir"
+                          Property="LEGACY_NSIS_DIR"
+                          On="install" />
             <RemoveRegistryKey Id="RemoveLegacyNsisKey"
                                Action="removeOnInstall"
                                Root="HKCU"
                                Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app" />
-            <RemoveFolder Id="CleanupInstallFolder" On="uninstall" />
-            <RemoveFolder Id="CleanupProgramsFolderLocal" Directory="ProgramsFolderLocal" On="uninstall" />
           </Component>
 
           <Directory Id="BinFolder" Name="bin">
@@ -172,6 +280,7 @@
 
     <Feature Id="ProductFeature" Title="Markitai" Level="1">
       <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="LegacyNsisCleanup" />
       <ComponentRef Id="BundledCli" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentGroupRef Id="LicensesGroup" />

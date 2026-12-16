@@ -394,6 +394,9 @@ impl Client {
         }
         let mut child = Command::new(&self.program)
             .args(&self.arguments)
+            .env_remove("MARKITAI_SERVE_TOKEN")
+            .env_remove("MARKITAI_READY_FD")
+            .env_remove("MARKITAI_READY_HANDLE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

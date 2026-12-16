@@ -40,7 +40,7 @@ Set `MARKITAI_HOME="$PWD/.local/try-home"` to isolate trial state. Local documen
 
 ## Build provenance and privacy
 
-Release binaries and desktop installers are currently unsigned and non-notarized. Every release publishes `SHA256SUMS` and [GitHub build provenance attestations](https://github.com/Ynewtime/markitai/attestations) built on GitHub-hosted Actions runners from tagged commits on `main`.
+Release binaries and desktop installers currently carry no Windows Authenticode or Apple Developer ID signature and are not Apple-notarized (macOS desktop bundles are ad hoc signed only). Every release publishes `SHA256SUMS` and [GitHub build provenance attestations](https://github.com/Ynewtime/markitai/attestations) built on GitHub-hosted Actions runners from tagged commits on `main`.
 
 - **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. See the [Code signing policy](https://markitai.dev/guide/code-signing-policy) ([repository copy](docs/code-signing-policy.md)) for verification, maintainer roles, and network behavior details.
 

@@ -154,6 +154,9 @@ fn open_target(target: &std::ffi::OsStr) -> Result<(), String> {
     let mut command = Command::new("xdg-open");
     let mut child = command
         .arg(target)
+        .env_remove("MARKITAI_SERVE_TOKEN")
+        .env_remove("MARKITAI_READY_FD")
+        .env_remove("MARKITAI_READY_HANDLE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

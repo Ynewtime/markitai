@@ -77,6 +77,22 @@ pub(super) fn equal_secret(left: &[u8], right: &[u8]) -> bool {
     }
     difference == 0
 }
+
+pub(super) fn ready_proof(token: &str, challenge: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let mut hasher = Sha256::new();
+    hasher.update(b"markitai-ready-v1:");
+    hasher.update(token.as_bytes());
+    hasher.update(b":");
+    hasher.update(challenge.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
 fn hostname(value: &str) -> Option<String> {
     let url = url::Url::parse(&format!("http://{value}/")).ok()?;
     if !url.username().is_empty()
@@ -367,12 +383,39 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
     // The control routes carry the control secret instead (`update.rs`).
     let control = super::update::control_path(request.uri().path());
     if api && token.is_some() && principal.is_none() && !control {
-        return ApiError::new(
+        let mut response = ApiError::new(
             401,
             "token_required",
             "authentication required: send the startup token in Authorization: Bearer or ?token=",
         )
         .into_response();
+        // When the supervising desktop wrapper verifies endpoint identity before
+        // sending the bearer token, prove possession of the shared startup token
+        // using a fresh challenge digest without disclosing the token.
+        if state.supervised
+            && loopback
+            && request.method() == axum::http::Method::GET
+            && request.uri().path() == "/api/capabilities"
+            && let Some(startup_token) = token.as_deref()
+            && let Some(challenge) = request
+                .headers()
+                .get("x-markitai-challenge")
+                .and_then(|v| v.to_str().ok())
+                .filter(|c| c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            let proof = ready_proof(startup_token, challenge);
+            if let Ok(value) = axum::http::HeaderValue::from_str(&proof) {
+                response.headers_mut().insert(
+                    axum::http::header::HeaderName::from_static("x-markitai-proof"),
+                    value,
+                );
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+            }
+        }
+        return response;
     }
     let authority = request.headers().get("host").and_then(|v| v.to_str().ok());
     let host = authority.and_then(hostname);

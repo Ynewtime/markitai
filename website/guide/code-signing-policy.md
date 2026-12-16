@@ -1,6 +1,6 @@
 # Code signing policy
 
-Markitai release binaries and desktop installers are currently **unsigned** (Windows packages are not Authenticode-signed, and macOS builds are not Apple-notarized). Verify downloads with `SHA256SUMS` and [GitHub build provenance attestations](https://github.com/Ynewtime/markitai/attestations) before running.
+Markitai release binaries and desktop installers currently carry no Windows Authenticode or Apple Developer ID signature and are not Apple-notarized (macOS desktop bundles are ad hoc signed only with `codesign -s -`). Verify downloads with `SHA256SUMS` and [GitHub build provenance attestations](https://github.com/Ynewtime/markitai/attestations) before running.
 
 ## Scope and build provenance
 
@@ -25,5 +25,5 @@ Specifically:
 - **Local conversion:** Converting local files without `--llm` makes no network requests for document content.
 - **URL fetching:** Converting a URL fetches the requested address directly. Third-party remote extraction services (Defuddle, Jina, Cloudflare) are used only when explicitly configured and consented to by the user (see [Fetch Policy](/guide/fetch-policy)), subject to each service's privacy policy.
 - **LLM enhancement:** Disabled by default (`llm.enabled: false`). When enabled by the user, document content is sent only to the LLM provider API or subscription CLI configured by the user (see [Configuration](/guide/configuration)), subject to that provider's privacy policy.
-- **Optional update checks:** Interactive terminal CLI runs check `https://github.com/Ynewtime/markitai/releases/latest/download/SHA256SUMS` at most once per day in the background (skipped in CI, pipes, `--json`, `-q`, `mcp`, and source builds). No personal data, files, or unique identifiers are transmitted. Disable automatic checks with `markitai config set update.check false` or `MARKITAI_NO_UPDATE_CHECK=1`. Manual `markitai update` and macOS **Check for Updates…** contact GitHub Releases only when invoked by the user.
+- **Optional update checks:** Interactive terminal CLI runs and standalone (non-desktop loopback) `markitai serve` instances check `https://github.com/Ynewtime/markitai/releases/latest/download/SHA256SUMS` in the background (once per day after success; failed checks retry with a 1-hour backoff, capped at 24 hours; skipped in CI, pipes, `--json`, `-q`, `mcp`, the desktop app's supervised server, and source builds). No personal data, files, or unique identifiers are transmitted. Disable automatic checks with `markitai config set update.check false` or `MARKITAI_NO_UPDATE_CHECK=1`. Manual `markitai update` and macOS **Check for Updates…** contact GitHub Releases only when invoked by the user.
 - **Optional component downloads:** `markitai doctor --fix` or first-use local `--ocr` downloads open-source Paddle OCR ONNX models (from `huggingface.co` / `www.modelscope.cn`) or Chrome for Testing headless shell when requested.

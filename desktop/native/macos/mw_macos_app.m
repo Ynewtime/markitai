@@ -1679,6 +1679,7 @@ static void persist_apple_language(const char *locale_tag) {
 }
 
 - (void)setupSignals {
+    signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, SIG_IGN);
     signal(SIGINT, SIG_IGN);
 

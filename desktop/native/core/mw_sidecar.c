@@ -11,7 +11,11 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -212,14 +216,14 @@ bool mw_parse_ready_signal(const char *buf, size_t len, uint16_t expected_port) 
     if (!buf || len == 0 || expected_port == 0) return false;
     const char *nl = (const char *)memchr(buf, '\n', len);
     if (!nl) return false;
+    /* Reject any trailing bytes after the terminating newline. */
+    if ((size_t)(nl - buf) + 1 != len) return false;
     size_t line_len = (size_t)(nl - buf);
     if (line_len > 0 && buf[line_len - 1] == '\r') {
         line_len--;
     }
-    if (line_len == 5 && memcmp(buf, "ready", 5) == 0) {
-        return true;
-    }
     if (line_len > 6 && memcmp(buf, "ready ", 6) == 0) {
+        if (buf[6] == '0') return false;
         unsigned long port = 0;
         for (size_t i = 6; i < line_len; i++) {
             unsigned char ch = (unsigned char)buf[i];
@@ -232,7 +236,57 @@ bool mw_parse_ready_signal(const char *buf, size_t len, uint16_t expected_port) 
     return false;
 }
 
-static bool probe_ready(const mw_child_t *c) {
+static bool child_is_alive(proc_state_t *ps) {
+    if (!ps || mw_atomic_load(&ps->cancelled)) return false;
+    bool alive = false;
+    mw_mutex_lock(&ps->mu);
+#ifdef _WIN32
+    if (!ps->reaped && ps->hproc != NULL) {
+        alive = (WaitForSingleObject(ps->hproc, 0) == WAIT_TIMEOUT);
+    }
+#else
+    if (!ps->reaped && ps->pid > 0) {
+        siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        int rc = waitid(P_PID, (id_t)ps->pid, &si, WEXITED | WNOWAIT | WNOHANG);
+        alive = (rc == 0 && si.si_pid == 0);
+    }
+#endif
+    mw_mutex_unlock(&ps->mu);
+    return alive;
+}
+
+static bool probe_ready(const mw_child_t *c, proc_state_t *ps) {
+    if (!child_is_alive(ps)) return false;
+
+    /* Step 1: Authenticate the loopback responder using a fresh challenge
+       BEFORE ever transmitting the bearer token. */
+    char challenge[MW_TOKEN_HEX_LEN + 1];
+    if (!mw_new_token(challenge)) return false;
+    int status = 0;
+    char got_proof[128];
+    got_proof[0] = '\0';
+    if (mw_http_get_header(c->port, "/api/capabilities",
+                           "X-Markitai-Challenge", challenge,
+                           "X-Markitai-Proof", 2000,
+                           &status, got_proof, sizeof(got_proof)) != 0) {
+        return false;
+    }
+    if (status != 401 || strlen(got_proof) != 64) {
+        return false;
+    }
+    char expected_proof[65];
+    mw_ready_proof(c->token, challenge, expected_proof);
+    unsigned char diff = 0;
+    for (size_t i = 0; i < 64; i++) {
+        diff |= (unsigned char)(got_proof[i] ^ expected_proof[i]);
+    }
+    if (diff != 0) return false;
+
+    /* Recheck cancellation and child liveness before sending the bearer token. */
+    if (!child_is_alive(ps)) return false;
+
+    /* Step 2: Responder proved possession of the supervised token; confirm capabilities. */
     char auth[128];
     snprintf(auth, sizeof(auth), "Bearer %s", c->token);
     mw_buf_t body;
@@ -246,7 +300,8 @@ static bool probe_ready(const mw_child_t *c) {
         }
     }
     mw_buf_free(&body);
-    return ok;
+    if (!ok || !child_is_alive(ps)) return false;
+    return true;
 }
 
 #ifdef _WIN32
@@ -338,13 +393,17 @@ static unsigned __stdcall await_ready_thread_win(void *arg) {
             }
         }
 
-        if (child_ready && probe_ready(&a->child)) {
-            mw_event_t ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.kind = MW_EV_READY;
-            ev.pid = a->child.pid;
-            sidecar_post(sc, &ev);
-            break;
+        if (child_ready) {
+            if (!child_is_alive(a->ps)) break;
+            if (probe_ready(&a->child, a->ps)) {
+                mw_event_t ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.kind = MW_EV_READY;
+                ev.pid = a->child.pid;
+                sidecar_post(sc, &ev);
+                break;
+            }
+            if (!child_is_alive(a->ps)) break;
         }
 
         int64_t now = sidecar_now_ms();
@@ -589,7 +648,17 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
         snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "CreatePipe failed (%lu)", (unsigned long)GetLastError());
         return true;
     }
-    SetHandleInformation(stdin_w, HANDLE_FLAG_INHERIT, 0);
+    if (!SetHandleInformation(stdin_w, HANDLE_FLAG_INHERIT, 0)) {
+        DWORD err = GetLastError();
+        CloseHandle(stdin_r);
+        CloseHandle(stdin_w);
+        CloseHandle(hlog);
+        free(wprog);
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "SetHandleInformation stdin failed (%lu)", (unsigned long)err);
+        return true;
+    }
 
     HANDLE ready_r = INVALID_HANDLE_VALUE, ready_w = INVALID_HANDLE_VALUE;
     if (!CreatePipe(&ready_r, &ready_w, &sa_pipe, 0)) {
@@ -602,7 +671,22 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
         snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "CreatePipe ready failed (%lu)", (unsigned long)GetLastError());
         return true;
     }
-    SetHandleInformation(ready_r, HANDLE_FLAG_INHERIT, 0);
+    if (!SetHandleInformation(ready_r, HANDLE_FLAG_INHERIT, 0) ||
+        !SetHandleInformation(stdin_r, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
+        !SetHandleInformation(ready_w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
+        !SetHandleInformation(hlog, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+        DWORD err = GetLastError();
+        CloseHandle(stdin_r);
+        CloseHandle(stdin_w);
+        CloseHandle(ready_r);
+        CloseHandle(ready_w);
+        CloseHandle(hlog);
+        free(wprog);
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "SetHandleInformation failed (%lu)", (unsigned long)err);
+        return true;
+    }
 
     char ready_env[64];
     snprintf(ready_env, sizeof(ready_env), "MARKITAI_READY_HANDLE=%llu",
@@ -618,23 +702,38 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
     wchar_t *wcmd = mw_utf8_to_wide(cmd_u8);
     wchar_t *wdir = mw_utf8_to_wide(mk_home);
 
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdInput = stdin_r;
-    si.hStdOutput = hlog;
-    si.hStdError = hlog;
+    /* Restrict inherited handles strictly to the child's stdin, log, and ready pipe. */
+    HANDLE inherit_list[3] = { stdin_r, hlog, ready_w };
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = attr_size > 0 ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size) : NULL;
+    bool attr_inited = attr_list != NULL && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size);
+    bool attr_ok = attr_inited && UpdateProcThreadAttribute(
+        attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        inherit_list, sizeof(inherit_list), NULL, NULL
+    );
+
+    STARTUPINFOEXW siex;
+    memset(&siex, 0, sizeof(siex));
+    siex.StartupInfo.cb = sizeof(siex);
+    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    siex.StartupInfo.wShowWindow = SW_HIDE;
+    siex.StartupInfo.hStdInput = stdin_r;
+    siex.StartupInfo.hStdOutput = hlog;
+    siex.StartupInfo.hStdError = hlog;
+    siex.lpAttributeList = attr_list;
 
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
-    BOOL ok = (wcmd && wdir && wenv) && CreateProcessW(
+    BOOL ok = (attr_ok && wcmd && wdir && wenv) && CreateProcessW(
         wprog, wcmd, NULL, NULL, TRUE,
-        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT,
-        wenv, wdir, &si, &pi
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+        wenv, wdir, &siex.StartupInfo, &pi
     );
     DWORD spawn_err = ok ? 0 : GetLastError();
+
+    if (attr_inited) DeleteProcThreadAttributeList(attr_list);
+    free(attr_list);
 
     CloseHandle(stdin_r);
     CloseHandle(ready_w);
@@ -760,6 +859,9 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
 static void sidecar_stop_pid(mw_sidecar_t *sc, int pid, mw_stop_mode_t mode) {
     for (size_t i = 0; i < sc->proc_count; i++) {
         if (sc->procs[i].pid == pid) {
+            if (sc->procs[i].ps) {
+                mw_atomic_store(&sc->procs[i].ps->cancelled, 1);
+            }
             HANDLE hw = sc->procs[i].stdin_w;
             if (hw != INVALID_HANDLE_VALUE) {
                 const char *line = (mode == MW_STOP_WHEN_DONE) ? "drain\n" : "now\n";
@@ -890,8 +992,8 @@ static void *await_ready_thread(void *arg) {
         }
 
         if (child_ready) {
-            if (mw_atomic_load(&a->ps->cancelled)) break;
-            if (probe_ready(&a->child)) {
+            if (!child_is_alive(a->ps)) break;
+            if (probe_ready(&a->child, a->ps)) {
                 mw_event_t ev;
                 memset(&ev, 0, sizeof(ev));
                 ev.kind = MW_EV_READY;
@@ -899,6 +1001,7 @@ static void *await_ready_thread(void *arg) {
                 sidecar_post(sc, &ev);
                 break;
             }
+            if (!child_is_alive(a->ps)) break;
             now = sidecar_now_ms();
             if (now >= deadline) continue;
             int wait_ms = delay_ms;
@@ -1141,8 +1244,32 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
         snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "pipe: %s", strerror(errno));
         return true;
     }
-    fcntl(stdin_pipe[1], F_SETFD, FD_CLOEXEC);
-    fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC);
+    if (fcntl(stdin_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
+        fcntl(stdin_pipe[1], F_SETFD, FD_CLOEXEC) != 0 ||
+        fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
+        fcntl(ready_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
+        int err = errno;
+        close(stdin_pipe[0]); close(stdin_pipe[1]);
+        close(ready_pipe[0]); close(ready_pipe[1]);
+        free(envp);
+        close(log_fd);
+        mw_env_free(&cenv);
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "fcntl FD_CLOEXEC: %s", strerror(err));
+        return true;
+    }
+#ifdef F_SETNOSIGPIPE
+    (void)fcntl(stdin_pipe[1], F_SETNOSIGPIPE, 1);
+#endif
+
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (long)rl.rlim_cur > maxfd) {
+        maxfd = (long)rl.rlim_cur;
+    }
+    if (maxfd < 4) maxfd = 4096;
+    if (maxfd > 65536) maxfd = 65536;
 
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
@@ -1170,17 +1297,27 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
         while (r_in <= 3) { r_in = dup(r_in); if (r_in < 0) _exit(126); }
         while (r_log <= 3) { r_log = dup(r_log); if (r_log < 0) _exit(126); }
         while (r_rdy <= 3) { r_rdy = dup(r_rdy); if (r_rdy < 0) _exit(126); }
-        dup2(r_in, STDIN_FILENO);
-        dup2(r_log, STDOUT_FILENO);
-        dup2(r_log, STDERR_FILENO);
-        dup2(r_rdy, 3);
-        fcntl(STDIN_FILENO, F_SETFD, 0);
-        fcntl(STDOUT_FILENO, F_SETFD, 0);
-        fcntl(STDERR_FILENO, F_SETFD, 0);
-        fcntl(3, F_SETFD, 0);
-        long maxfd = sysconf(_SC_OPEN_MAX);
-        if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
-        for (int fd = 4; fd < (int)maxfd; fd++) close(fd);
+        if (dup2(r_in, STDIN_FILENO) < 0 ||
+            dup2(r_log, STDOUT_FILENO) < 0 ||
+            dup2(r_log, STDERR_FILENO) < 0 ||
+            dup2(r_rdy, 3) < 0) {
+            _exit(126);
+        }
+        if (fcntl(STDIN_FILENO, F_SETFD, 0) != 0 ||
+            fcntl(STDOUT_FILENO, F_SETFD, 0) != 0 ||
+            fcntl(STDERR_FILENO, F_SETFD, 0) != 0 ||
+            fcntl(3, F_SETFD, 0) != 0) {
+            _exit(126);
+        }
+        bool closed_range = false;
+#if defined(__linux__) && defined(SYS_close_range)
+        if (syscall(SYS_close_range, 4u, ~0u, 0u) == 0) {
+            closed_range = true;
+        }
+#endif
+        if (!closed_range) {
+            for (int fd = 4; fd < (int)maxfd; fd++) close(fd);
+        }
         char *argv[] = {
             sc->program,
             (char *)"serve",
@@ -1321,10 +1458,17 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
 static void sidecar_stop_pid(mw_sidecar_t *sc, int pid, mw_stop_mode_t mode) {
     for (size_t i = 0; i < sc->proc_count; i++) {
         if (sc->procs[i].pid == pid) {
+            if (sc->procs[i].ps) {
+                mw_atomic_store(&sc->procs[i].ps->cancelled, 1);
+            }
             int fd = sc->procs[i].stdin_w;
             if (fd >= 0) {
                 const char *line = (mode == MW_STOP_WHEN_DONE) ? "drain\n" : "now\n";
-                if (write(fd, line, strlen(line)) < 0) {}
+                ssize_t wr = write(fd, line, strlen(line));
+                if (wr < 0 && errno == EPIPE) {
+                    close(fd);
+                    sc->procs[i].stdin_w = -1;
+                }
             }
             if (mode == MW_STOP_NOW && sc->procs[i].ps) {
                 kill_timer_ctx_t *k = (kill_timer_ctx_t *)malloc(sizeof(*k));

@@ -237,33 +237,51 @@ def npm_version(cargo):
     return f"{cargo}.0" if re.fullmatch(r"\d+\.\d+\.\d+-[a-z]+", cargo) else cargo
 
 
-def _replace_once(path, pattern, replacement):
+def _render_replace_once(path, pattern, replacement):
     text = path.read_text(encoding="utf-8")
     new, count = re.subn(pattern, replacement, text, count=1, flags=re.MULTILINE)
     if count != 1:
         raise SystemExit(f"{path}: no version to set")
-    path.write_bytes(new.encode("utf-8"))
+    return new.encode("utf-8")
+
+
+def _render_versions(root, version):
+    """Validate and render every manifest update in memory before writing any file."""
+    pinned = python_version(version)
+    old = workspace_version((root / "Cargo.toml").read_text(encoding="utf-8"))
+    updates = {
+        root / "Cargo.toml": _render_replace_once(
+            root / "Cargo.toml", r'(^\[workspace\.package\][^\[]*?^version\s*=\s*")[^"]+(")',
+            rf"\g<1>{version}\g<2>"),
+        root / "bindings/python/pyproject.toml": _render_replace_once(
+            root / "bindings/python/pyproject.toml", r'(^\[project\][^\[]*?^version\s*=\s*")[^"]+(")',
+            rf"\g<1>{pinned}\g<2>"),
+        root / "bindings/node/package.json": _render_replace_once(
+            root / "bindings/node/package.json", r'^(  "version": ")[^"]+(")',
+            rf"\g<1>{npm_version(version)}\g<2>"),
+        root / "desktop/native/app.json": _render_replace_once(
+            root / "desktop/native/app.json", r'^(  "version": ")[^"]+(")',
+            rf"\g<1>{version}\g<2>"),
+    }
+    server_path = root / "server.json"
+    try:
+        server = json.loads(server_path.read_text(encoding="utf-8"))
+        server["version"] = pinned
+        server["packages"][0]["version"] = pinned
+        for argument in server["packages"][0].get("runtimeArguments", []):
+            if argument.get("name") == "--from":
+                argument["value"] = f"markitai=={pinned}"
+    except (OSError, json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
+        raise SystemExit(f"{server_path}: invalid server.json: {error}") from None
+    updates[server_path] = (json.dumps(server, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    return old, updates
 
 
 def set_versions(root, version):
     """Write `version` into every manifest a release reads; returns the old Cargo version."""
-    python_version(version)
-    old = workspace_version((root / "Cargo.toml").read_text(encoding="utf-8"))
-    _replace_once(root / "Cargo.toml", r'(^\[workspace\.package\][^\[]*?^version\s*=\s*")[^"]+(")',
-                  rf"\g<1>{version}\g<2>")
-    _replace_once(root / "bindings/python/pyproject.toml", r'(^\[project\][^\[]*?^version\s*=\s*")[^"]+(")',
-                  rf"\g<1>{python_version(version)}\g<2>")
-    _replace_once(root / "bindings/node/package.json", r'^(  "version": ")[^"]+(")', rf"\g<1>{npm_version(version)}\g<2>")
-    _replace_once(root / "desktop/native/app.json", r'^(  "version": ")[^"]+(")', rf"\g<1>{version}\g<2>")
-    server_path = root / "server.json"
-    server = json.loads(server_path.read_text(encoding="utf-8"))
-    pinned = python_version(version)
-    server["version"] = pinned
-    server["packages"][0]["version"] = pinned
-    for argument in server["packages"][0].get("runtimeArguments", []):
-        if argument.get("name") == "--from":
-            argument["value"] = f"markitai=={pinned}"
-    server_path.write_bytes((json.dumps(server, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    old, updates = _render_versions(root, version)
+    for path, content in updates.items():
+        path.write_bytes(content)
     return old
 
 
@@ -298,6 +316,9 @@ def prepare_version(root, version, run_cargo=True):
         version = version[1:]
     if version.endswith("-dev"):
         raise SystemExit(f"{version} is a development version, not a release")
+    if run_cargo and os.name == "nt":
+        raise SystemExit("prepare-version with cargo help-snapshot refresh requires macOS or Linux "
+                         "(help_language.rs is Unix-only)")
     python_version(version)
     old = workspace_version((root / "Cargo.toml").read_text(encoding="utf-8"))
     if old == version:
@@ -307,18 +328,31 @@ def prepare_version(root, version, run_cargo=True):
         print(line)
     if stale:
         raise SystemExit(f"{len(stale)} lines still name {old}; update them before running prepare-version")
-    old = set_versions(root, version)
-    if run_cargo:
-        # Only the workspace's own entries in Cargo.lock change.
-        run(["cargo", "update", "--workspace"], cwd=root)
-        run(["cargo", "test", "--locked", "-p", "markitai-cli", "--test", "integration", "--",
-             "help_language::english_help_is_unchanged"], cwd=root, env={**os.environ, "MARKITAI_UPDATE_HELP_SNAPSHOT": "1"})
-    check_versions(root, f"v{version}")
-    stale = stale_versions(root, old)
-    for line in stale:
-        print(line)
-    if stale:
-        raise SystemExit(f"{len(stale)} lines still name {old}; update them in the release commit")
+    old, updates = _render_versions(root, version)
+    tracked_paths = [root / rel for rel in (*PREPARED_VERSION_FILES, "Cargo.lock")]
+    originals = {path: (path.read_bytes() if path.exists() else None) for path in tracked_paths}
+    try:
+        for path, content in updates.items():
+            path.write_bytes(content)
+        if run_cargo:
+            # Only the workspace's own entries in Cargo.lock change.
+            run(["cargo", "update", "--workspace"], cwd=root)
+            run(["cargo", "test", "--locked", "-p", "markitai-cli", "--test", "integration", "--",
+                 "help_language::english_help_is_unchanged"],
+                cwd=root, env={**os.environ, "MARKITAI_UPDATE_HELP_SNAPSHOT": "1"})
+        check_versions(root, f"v{version}")
+        stale = stale_versions(root, old)
+        for line in stale:
+            print(line)
+        if stale:
+            raise SystemExit(f"{len(stale)} lines still name {old}; update them in the release commit")
+    except BaseException:
+        for path, data in originals.items():
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(data)
+        raise
     print(f"Set {old} -> {version}; now move the release notes into CHANGELOG.md and CHANGELOG.zh.md "
           "(docs/ci.md#the-release-commit).")
 

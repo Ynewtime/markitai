@@ -524,6 +524,9 @@ pub(crate) fn xz_extractor() -> Option<XzExtractor> {
 fn detect_xz_extractor() -> Option<XzExtractor> {
     if std::process::Command::new("xz")
         .arg("--version")
+        .env_remove("MARKITAI_SERVE_TOKEN")
+        .env_remove("MARKITAI_READY_FD")
+        .env_remove("MARKITAI_READY_HANDLE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -534,6 +537,9 @@ fn detect_xz_extractor() -> Option<XzExtractor> {
     }
     let output = std::process::Command::new("tar")
         .arg("--version")
+        .env_remove("MARKITAI_SERVE_TOKEN")
+        .env_remove("MARKITAI_READY_FD")
+        .env_remove("MARKITAI_READY_HANDLE")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -628,6 +634,9 @@ fn unpack_tar_xz(
         }
     };
     let mut child = command
+        .env_remove("MARKITAI_SERVE_TOKEN")
+        .env_remove("MARKITAI_READY_FD")
+        .env_remove("MARKITAI_READY_HANDLE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -788,6 +797,8 @@ pub(crate) fn dry_start(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .env_remove("MARKITAI_TEST_UPDATE_AS")
+        .env_remove("MARKITAI_READY_FD")
+        .env_remove("MARKITAI_READY_HANDLE")
         .spawn();
     let mut child = started.map_err(|error| Error::StartFailed {
         reason: error.to_string(),

@@ -494,9 +494,14 @@ bool mw_resolve_cached_login_env(const mw_env_t *base_env, const char *cache_pat
                                  const mw_atomic_int_t *cancel_flag,
                                  mw_env_t *out, char *err_buf, size_t err_cap);
 
-/* ---- Loopback HTTP/1.1 client ---- */
+/* ---- Loopback HTTP/1.1 client & readiness proof ---- */
 int mw_http_get_json(uint16_t port, const char *path, const char *header_name,
                      const char *header_val, int timeout_ms, mw_buf_t *out_body);
+int mw_http_get_header(uint16_t port, const char *path, const char *req_header_name,
+                       const char *req_header_val, const char *resp_header_name,
+                       int timeout_ms, int *out_status, char *out_val, size_t out_cap);
+void mw_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]);
+void mw_ready_proof(const char *token, const char *challenge, char out_hex[65]);
 
 /* ---- Log tail & redaction ---- */
 void mw_log_tail_format(const char *data, size_t len, bool cut, const char *token, char *out, size_t cap);

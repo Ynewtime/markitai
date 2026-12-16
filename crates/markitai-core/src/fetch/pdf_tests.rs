@@ -414,3 +414,36 @@ fn policy_deferred_pdf_invalidates_html_cache_during_conditional_revalidation() 
     );
     assert!(!requests[2].to_ascii_lowercase().contains("if-none-match:"));
 }
+
+#[test]
+fn convert_with_page_capture_keeps_pdf_bytes_when_extraction_fails() {
+    for ocr in [false, true] {
+        let (_directory, mut cfg) = settings();
+        cfg["security"]["pdf_sanitize"] = json!("off");
+        cfg["ocr"]["enabled"] = json!(ocr);
+        cfg["screenshot"]["enabled"] = json!(false);
+        cfg["llm"]["enabled"] = json!(false);
+        let corrupt_pdf = b"%PDF-1.4\nnot-a-valid-pdf-stream-for-extraction\n";
+        let server = Server::new(vec![Reply::bytes("application/pdf", corrupt_pdf)]);
+        let source = server.url("/broken.pdf");
+        let mut capture = crate::page_capture::PageCapture::default();
+        let result = crate::convert_with_page_capture(
+            &source,
+            crate::ConvertOptions {
+                config: Some(cfg),
+                ..Default::default()
+            },
+            crate::ConvertContext::default(),
+            &mut capture,
+        );
+        assert!(
+            result.is_err(),
+            "corrupt PDF must fail extraction (ocr={ocr})"
+        );
+        assert_eq!(
+            capture.pdf.as_deref(),
+            Some(corrupt_pdf.as_slice()),
+            "original PDF bytes must still be captured for Compare on extraction failure (ocr={ocr})"
+        );
+    }
+}

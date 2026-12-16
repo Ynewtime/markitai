@@ -40,6 +40,7 @@ from pathlib import Path
 import argparse
 import ctypes
 import hashlib
+import http.client
 import io
 import json
 import lzma
@@ -47,6 +48,7 @@ import os
 import platform as host
 import plistlib
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -54,6 +56,7 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import threading
 import time
 import tomllib
 import uuid
@@ -144,6 +147,9 @@ SHIPPED = {"darwin/arm64", "linux/amd64", "windows/amd64"}
 CLI_ASSET_PREFIX = "markitai-cli-v"
 # What stage records beside the resources.
 STAMP = ".stage.json"
+# Minimum supervised readiness handshake protocol required by desktop/native/core:
+# port-bearing ready pipe (`ready <port>\n`) + unauthenticated X-Markitai-Challenge/Proof.
+HANDSHAKE_PROTOCOL = 2
 # Suffix added to the app's identifier in --e2e builds.
 E2E_IDENTIFIER = ".e2e"
 # APP_DIR/app.json's name, slug (which names the artifacts), Linux command (distinct from CLI
@@ -254,6 +260,111 @@ def probe_version(program, version):
                          f"not 'markitai {version}'" + (f"\n{stderr}" if stderr else ""))
 
 
+def probe_supervised_handshake(program):
+    """Verify the staged CLI supports the supervised ready-pipe + challenge-proof handshake."""
+    token = secrets.token_hex(32)
+    challenge = secrets.token_hex(32)
+    expected_proof = hashlib.sha256(f"markitai-ready-v1:{token}:{challenge}".encode("ascii")).hexdigest()
+    with tempfile.TemporaryDirectory() as work:
+        environment = dict(os.environ, HOME=work, USERPROFILE=work, APPDATA=work, LOCALAPPDATA=work, TEMP=work,
+                           TMP=work, MARKITAI_HOME=str(Path(work) / "state"), MARKITAI_LANG="en",
+                           MARKITAI_NO_UPDATE_CHECK="1", MARKITAI_SERVE_TOKEN=token)
+        environment.pop("MARKITAI_READY_FD", None)
+        environment.pop("MARKITAI_READY_HANDLE", None)
+        r_fd, w_fd = os.pipe()
+        popen_kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+                        "env": environment, "cwd": work}
+        if os.name == "nt":
+            import msvcrt
+            w_handle = msvcrt.get_osfhandle(w_fd)
+            os.set_handle_inheritable(w_handle, True)
+            si = subprocess.STARTUPINFO()
+            si.lpAttributeList = {"handle_list": [w_handle]}
+            popen_kwargs["startupinfo"] = si
+            popen_kwargs["close_fds"] = True
+            environment["MARKITAI_READY_HANDLE"] = str(w_handle)
+        else:
+            popen_kwargs["pass_fds"] = (w_fd,)
+            environment["MARKITAI_READY_FD"] = str(w_fd)
+
+        proc = None
+        buf = bytearray()
+
+        def reader():
+            try:
+                with os.fdopen(r_fd, "rb") as stream:
+                    data = stream.read(128)
+                    if data:
+                        buf.extend(data)
+            except OSError:
+                pass
+
+        read_thread = threading.Thread(target=reader, daemon=True)
+        try:
+            proc = subprocess.Popen(
+                [str(program), "serve", "--supervised", "--host", "127.0.0.1", "--port", "0", "--no-open"],
+                **popen_kwargs,
+            )
+            os.close(w_fd)
+            w_fd = -1
+            read_thread.start()
+            read_thread.join(timeout=15)
+            if read_thread.is_alive():
+                raise SystemExit(
+                    f"{program} did not signal the supervised ready pipe within 15 s "
+                    f"(required handshake protocol {HANDSHAKE_PROTOCOL}); "
+                    "build the CLI from this checkout with `python3 scripts/release_build.py cli`"
+                )
+            line = bytes(buf).decode("ascii", errors="replace")
+            if not line.endswith("\n"):
+                raise SystemExit(
+                    f"{program} closed the ready pipe without `ready <port>\\n` (got {line!r}); "
+                    "build the CLI from this checkout with `python3 scripts/release_build.py cli`"
+                )
+            body = line[:-1].removesuffix("\r")
+            if not body.startswith("ready ") or not body[6:].isdigit() or body[6:].startswith("0"):
+                raise SystemExit(f"{program} emitted invalid ready signal {line!r}")
+            port = int(body[6:])
+            if port < 1 or port > 65535:
+                raise SystemExit(f"{program} emitted out-of-range ready port {port}")
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/api/capabilities", headers={"X-Markitai-Challenge": challenge})
+                resp = conn.getresponse()
+                resp.read()
+                got_proof = resp.getheader("X-Markitai-Proof") or ""
+            finally:
+                conn.close()
+            if resp.status != 401 or got_proof != expected_proof:
+                raise SystemExit(
+                    f"{program} failed supervised readiness proof check (status={resp.status}, "
+                    f"proof present={bool(got_proof)}); "
+                    "build the CLI from this checkout with `python3 scripts/release_build.py cli`"
+                )
+            if proc.stdin is not None:
+                proc.stdin.close()
+            proc.wait(timeout=15)
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+            if read_thread.is_alive():
+                read_thread.join(timeout=2)
+
+
 def stage(archive, sums=None, *, root=ROOT, host_system=None):
     """Replace desktop/native/resources with the archive's program and attribution notices. The new
     resources are made apart and replace the old ones only once complete."""
@@ -273,12 +384,14 @@ def stage(archive, sums=None, *, root=ROOT, host_system=None):
         program.chmod(0o755)
         if (host_system or host_platform()) == platform:
             probe_version(program, version)
+            probe_supervised_handshake(program)
         for relative, data in archive_attribution(archive).items():
             path = staged / "licenses/markitai" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
         stamp = {"version": version, "platform": platform, "archive": archive.name,
-                 "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+                 "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                 "handshake": HANDSHAKE_PROTOCOL}
         (staged / STAMP).write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
         if resources.exists():
             shutil.rmtree(resources)
@@ -1486,10 +1599,15 @@ def build(platform, e2e=False, *, root=ROOT):
     resources = root / APP_DIR / "resources"
     stamp_path = resources / STAMP
     stamp = json.loads(stamp_path.read_text(encoding="utf-8")) if stamp_path.exists() else None
-    if stamp is None or (stamp.get("version"), stamp.get("platform")) != (version, platform):
-        held = "nothing staged" if stamp is None else f"{stamp.get('platform')} {stamp.get('version')}"
-        raise SystemExit(f"{APP_DIR}/resources holds {held}, not {platform} {version}; run: desktop_web_build.py "
-                         f"stage --archive {archive_name(version, PLATFORMS[platform])}")
+    if (stamp is None or
+            (stamp.get("version"), stamp.get("platform"), stamp.get("handshake")) !=
+            (version, platform, HANDSHAKE_PROTOCOL)):
+        held = ("nothing staged" if stamp is None
+                else f"{stamp.get('platform')} {stamp.get('version')} (handshake={stamp.get('handshake')})")
+        raise SystemExit(
+            f"{APP_DIR}/resources holds {held}, not {platform} {version} (handshake={HANDSHAKE_PROTOCOL}); "
+            f"run: desktop_web_build.py stage --archive {archive_name(version, PLATFORMS[platform])}"
+        )
     out = root / APP_DIR / ("build/e2e" if e2e else "build") / resources_dir(platform)
     if out.exists():
         shutil.rmtree(out)

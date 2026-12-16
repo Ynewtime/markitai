@@ -1,6 +1,6 @@
 # 代码签名策略（Code signing policy）
 
-Markitai 当前的发布产物与桌面安装包均为**未签名构建**（Windows 安装包与 CLI 未进行 Authenticode 代码签名，macOS 构建未经 Apple 公证）。运行前请先核对 `SHA256SUMS` 与 [GitHub 构建溯源证明（Build Provenance Attestations）](https://github.com/Ynewtime/markitai/attestations)。
+Markitai 当前的发布产物与桌面安装包未进行 Windows Authenticode 或 Apple Developer ID 代码签名，也未经 Apple 公证（macOS 桌面应用包仅使用 `codesign -s -` 进行本地 ad hoc 签名）。运行前请先核对 `SHA256SUMS` 与 [GitHub 构建溯源证明（Build Provenance Attestations）](https://github.com/Ynewtime/markitai/attestations)。
 
 ## 范围与构建溯源
 
@@ -25,5 +25,5 @@ Markitai 当前的发布产物与桌面安装包均为**未签名构建**（Wind
 - **本地转换：** 在不启用 `--llm` 且转换本地文件时，不会就文档内容发起任何网络请求。
 - **URL 抓取：** 转换网页链接时仅直接访问用户指定的目标地址；Defuddle、Jina、Cloudflare 等第三方远程抓取服务仅在用户显式配置并同意后才会启用（见[抓取策略](/zh/guide/fetch-policy)），并适用相应服务的隐私政策。
 - **LLM 增强：** 默认关闭（`llm.enabled: false`）；仅在用户主动开启并配置模型提供商 API 或订阅 CLI 后，才会将文档内容发送到用户指定的服务商（见[配置说明](/zh/guide/configuration)），并适用该服务商的隐私政策。
-- **可选的更新检查：** 交互式终端运行 CLI 时每天最多在后台请求一次 `https://github.com/Ynewtime/markitai/releases/latest/download/SHA256SUMS`（CI、管道、`--json`、`-q`、`mcp` 与源码构建会自动跳过）。该请求不发送任何个人数据、文件内容或设备标识，可通过 `markitai config set update.check false` 或 `MARKITAI_NO_UPDATE_CHECK=1` 关闭。手动执行 `markitai update` 或 macOS 菜单 **Check for Updates…** 仅在用户主动触发时访问 GitHub Releases。
+- **可选的更新检查：** 交互式终端运行 CLI 以及独立运行的回环 `markitai serve` 服务会在后台请求 `https://github.com/Ynewtime/markitai/releases/latest/download/SHA256SUMS`（成功后每天检查一次；请求失败时按 1 小时起步退避重试，上限 24 小时；CI、管道、`--json`、`-q`、`mcp`、桌面应用托管服务与源码构建会自动跳过）。该请求不发送任何个人数据、文件内容或设备标识，可通过 `markitai config set update.check false` 或 `MARKITAI_NO_UPDATE_CHECK=1` 关闭。手动执行 `markitai update` 或 macOS 菜单 **Check for Updates…** 仅在用户主动触发时访问 GitHub Releases。
 - **可选的组件下载：** 仅在用户主动执行 `markitai doctor --fix` 或首次使用本地 `--ocr` 时，按需从 `huggingface.co` / `www.modelscope.cn` 下载开源 Paddle OCR ONNX 模型，或下载 Chrome for Testing 无头浏览器。

@@ -271,12 +271,56 @@ glibc_at_least() { [ "$1" -gt 2 ] || { [ "$1" -eq 2 ] && [ "$2" -ge 28 ]; }; }
 
 # ---- downloads ----
 
+download_wget_https() {
+    _url="$1"
+    _dest="$2"
+    _hdr="${_dest}.headers"
+    _hops=0
+    while [ "$_hops" -lt 10 ]; do
+        rm -f "$_dest" "$_hdr" || return 1
+        if wget --max-redirect=0 --server-response -q -O "$_dest" "$_url" 2>"$_hdr"; then
+            rm -f "$_hdr"
+            return 0
+        fi
+        _loc=$(sed -n 's/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*\([^[:cntrl:]]*\).*$/\1/p' "$_hdr" | tail -n 1 | sed 's/[[:space:]]*$//')
+        rm -f "$_hdr"
+        if [ -z "$_loc" ]; then
+            rm -f "$_dest"
+            return 1
+        fi
+        case "$_loc" in
+            https://*)
+                _url="$_loc"
+                ;;
+            //*)
+                _url="https:${_loc}"
+                ;;
+            /*)
+                _origin=$(printf '%s\n' "$_url" | sed -n 's#^\(https://[^/]*\).*$#\1#p')
+                if [ -z "$_origin" ]; then
+                    rm -f "$_dest"
+                    return 1
+                fi
+                _url="${_origin}${_loc}"
+                ;;
+            *)
+                # Refuse protocol downgrades (e.g. http://) and non-HTTPS targets.
+                rm -f "$_dest"
+                return 1
+                ;;
+        esac
+        _hops=$((_hops + 1))
+    done
+    rm -f "$_dest"
+    return 1
+}
+
 download() {
     case "$1" in
         https://*) _secure=true ;;
         *) _secure=false ;;
     esac
-    rm -f "$2"
+    rm -f "$2" || return 1
     if command -v curl >/dev/null 2>&1; then
         if [ "$_secure" = true ]; then
             curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1" || return 1
@@ -285,7 +329,7 @@ download() {
         fi
     elif command -v wget >/dev/null 2>&1; then
         if [ "$_secure" = true ]; then
-            wget --https-only -q -O "$2" "$1" || return 1
+            download_wget_https "$1" "$2" || return 1
         else
             wget -q -O "$2" "$1" || return 1
         fi

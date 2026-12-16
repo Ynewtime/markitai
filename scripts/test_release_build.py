@@ -6,11 +6,13 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 from unittest.mock import patch
 
 import bounded_run
@@ -197,6 +199,48 @@ class PrepareVersionTests(unittest.TestCase):
             release_build.set_versions(ROOT, "2.0")
         self.assertEqual(release_build.npm_version("2.0.0-dev"), "2.0.0-dev.0")
         self.assertEqual(release_build.npm_version("2.0.0-rc.1"), "2.0.0-rc.1")
+
+    def test_prepare_version_rolls_back_on_malformed_manifest_cargo_or_postflight_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, old = self.copy(directory)
+            (root / "docs/guide.md").write_text("This is 9.8.7.\n", encoding="utf-8")
+            help_snap = root / "crates/markitai-cli/tests/fixtures/help_en.txt"
+            help_snap.parent.mkdir(parents=True, exist_ok=True)
+            help_snap.write_text(f"markitai {old}\n", encoding="utf-8")
+            bounded_run.run(["git", "add", "-A"], cwd=root, check=True)
+
+            # 1. Postflight failure (stale help_en.txt when run_cargo=False) rolls back all manifests.
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "still name"):
+                release_build.prepare_version(root, "v9.8.7", run_cargo=False)
+            self.assertEqual(release_build.workspace_version((root / "Cargo.toml").read_text(encoding="utf-8")), old)
+            self.assertEqual(json.loads((root / "desktop/native/app.json").read_text(encoding="utf-8"))["version"], old)
+
+            # 2. Malformed server.json fails in memory before mutating Cargo.toml or any other manifest.
+            help_snap.write_text("markitai 9.8.7\n", encoding="utf-8")
+            orig_server = (root / "server.json").read_bytes()
+            (root / "server.json").write_text("{broken json", encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "invalid server.json"):
+                release_build.prepare_version(root, "v9.8.7", run_cargo=False)
+            self.assertEqual(release_build.workspace_version((root / "Cargo.toml").read_text(encoding="utf-8")), old)
+            (root / "server.json").write_bytes(orig_server)
+
+            # 3. Cargo failure rolls back both manifests and Cargo.lock.
+            orig_lock = (root / "Cargo.lock").read_bytes()
+            def failing_run(cmd, cwd=None, env=None):
+                (root / "Cargo.lock").write_text('version = "9.8.7"\n', encoding="utf-8")
+                raise subprocess.CalledProcessError(1, cmd)
+            with mock.patch.object(release_build, "run", side_effect=failing_run), \
+                 mock.patch.object(release_build.os, "name", "posix"):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    release_build.prepare_version(root, "v9.8.7", run_cargo=True)
+            self.assertEqual(release_build.workspace_version((root / "Cargo.toml").read_text(encoding="utf-8")), old)
+            self.assertEqual((root / "Cargo.lock").read_bytes(), orig_lock)
+
+            # 4. Windows host refuses run_cargo=True early without mutating any file.
+            with mock.patch.object(release_build.os, "name", "nt"):
+                with self.assertRaisesRegex(SystemExit, "requires macOS or Linux"):
+                    release_build.prepare_version(root, "v9.8.7", run_cargo=True)
+            self.assertEqual(release_build.workspace_version((root / "Cargo.toml").read_text(encoding="utf-8")), old)
 
 
 class AssetTests(unittest.TestCase):

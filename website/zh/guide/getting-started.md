@@ -157,7 +157,7 @@ output/
 | Windows | x64 或 ARM64，都是原生构建（当前未代码签名，请通过 `SHA256SUMS` 与 [GitHub 构建溯源证明](https://github.com/Ynewtime/markitai/attestations) 校验，见[代码签名策略](/zh/guide/code-signing-policy)） |
 
 ::: details macOS：下载的文件提示「Apple 无法验证」
-macOS 构建未代码签名，也未经 Apple 公证。安装脚本和 `curl` 下载不受影响；浏览器下载的文件会受影响。核对 `SHA256SUMS` 确认可信后，清除它的隔离标记：`xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz`。
+macOS 构建未经 Apple Developer ID 签名，也未经 Apple 公证（macOS 桌面应用包仅作 ad hoc 签名）。安装脚本和 `curl` 下载不受影响；浏览器下载的文件会受影响。核对 `SHA256SUMS` 确认可信后，清除它的隔离标记：`xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz`。
 :::
 
 ::: details Windows：未签名构建的 SmartScreen 提示

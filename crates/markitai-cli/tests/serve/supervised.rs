@@ -519,16 +519,53 @@ fn coexisting_cli_and_desktop_do_not_interrupt_each_others_running_jobs() {
     cli.stop();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
-fn supervised_signals_bound_port_on_ready_fd_and_never_when_bind_fails() {
+fn supervised_signals_bound_port_on_ready_pipe_and_never_when_bind_fails() {
+    use sha2::{Digest, Sha256};
     use std::io::Read;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
+    use std::sync::mpsc;
 
-    let spawn_with_ready_pipe = |root: &Path, port: u16| {
-        let (mut ready_r, ready_w) = std::io::pipe().unwrap();
-        let ready_w_fd = ready_w.as_raw_fd();
+    struct ChildGuard(Option<std::process::Child>);
+    impl ChildGuard {
+        fn take(&mut self) -> std::process::Child {
+            self.0.take().unwrap()
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn read_pipe_bounded(mut reader: std::io::PipeReader, timeout: Duration) -> Result<String, ()> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = reader.read_to_string(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx.recv_timeout(timeout).map_err(|_| ())
+    }
+
+    fn expected_proof(token: &str, challenge: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"markitai-ready-v1:");
+        hasher.update(token.as_bytes());
+        hasher.update(b":");
+        hasher.update(challenge.as_bytes());
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    let spawn_with_ready_pipe = |root: &Path, port: u16| -> (ChildGuard, String) {
+        let (ready_r, ready_w) = std::io::pipe().unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_markitai"));
         command
             .args([
@@ -541,42 +578,97 @@ fn supervised_signals_bound_port_on_ready_fd_and_never_when_bind_fails() {
                 "--no-open",
             ])
             .env("HOME", root)
+            .env("USERPROFILE", root)
             .env("MARKITAI_HOME", root.join("home"))
             .env("MARKITAI_LANG", "en")
             .env("MARKITAI_NO_UPDATE_CHECK", "1")
             .env("MARKITAI_SERVE_TOKEN", TOKEN)
-            .env("MARKITAI_READY_FD", "3")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // SAFETY: only async-signal-safe `dup2`/`fcntl` are called in the child before exec.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::dup2(ready_w_fd, 3) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            let ready_w_fd = ready_w.as_raw_fd();
+            command.env("MARKITAI_READY_FD", "3");
+            // SAFETY: only async-signal-safe `dup2`/`fcntl` are called in the child before exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::dup2(ready_w_fd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
-        let child = command.spawn().unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{
+                HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+            };
+            let raw = ready_w.as_raw_handle() as HANDLE;
+            // SAFETY: setting inheritance on our own anonymous-pipe write handle.
+            assert_ne!(
+                unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) },
+                0
+            );
+            command.env("MARKITAI_READY_HANDLE", (raw as usize).to_string());
+        }
+
+        let mut guard = ChildGuard(Some(command.spawn().unwrap()));
         drop(ready_w);
-        let mut signal = String::new();
-        ready_r.read_to_string(&mut signal).unwrap();
-        (child, signal)
+        let signal = read_pipe_bounded(ready_r, WAIT).unwrap_or_else(|_| {
+            drop(guard.0.as_mut().and_then(|c| c.stdin.take()));
+            panic!("timed out waiting for ready pipe signal");
+        });
+        (guard, signal)
     };
 
-    // 1. Successful bind writes `ready <port>\n` matching the actual listening port.
+    // 1. Successful bind writes `ready <port>\n`, proves token possession on
+    //    unauthenticated challenge, and serves authenticated `/api/capabilities`.
     let temp = tempfile::tempdir().unwrap();
-    let (mut child, signal) = spawn_with_ready_pipe(temp.path(), 0);
+    let (mut child_guard, signal) = spawn_with_ready_pipe(temp.path(), 0);
     let port_str = signal
-        .trim()
-        .strip_prefix("ready ")
-        .unwrap_or_else(|| panic!("expected `ready <port>`, got {signal:?}"));
+        .strip_suffix('\n')
+        .map(|s| s.strip_suffix('\r').unwrap_or(s))
+        .and_then(|s| s.strip_prefix("ready "))
+        .unwrap_or_else(|| panic!("expected exact `ready <port>\\n`, got {signal:?}"));
     let port: u16 = port_str.parse().unwrap();
     assert_ne!(port, 0);
+
+    let challenge = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let unauth = request(
+        port,
+        "GET",
+        "/api/capabilities",
+        &[("X-Markitai-Challenge", challenge)],
+        &[],
+    );
+    assert_eq!(unauth.status, 401);
+    assert_eq!(
+        unauth.headers.get("x-markitai-proof").map(String::as_str),
+        Some(expected_proof(TOKEN, challenge).as_str()),
+        "supervised server must prove token possession on unauthenticated challenge"
+    );
+
+    let auth = format!("Bearer {TOKEN}");
+    let caps = request(
+        port,
+        "GET",
+        "/api/capabilities",
+        &[("Authorization", &auth)],
+        &[],
+    );
+    assert_eq!(caps.status, 200, "{}", caps.text());
+    assert_eq!(caps.json()["supervised"], Value::Bool(true));
+
+    let mut child = child_guard.take();
     drop(child.stdin.take());
     let out = child.wait_with_output().unwrap();
     assert!(
@@ -590,7 +682,8 @@ fn supervised_signals_bound_port_on_ready_fd_and_never_when_bind_fails() {
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = occupied.local_addr().unwrap().port();
     let temp2 = tempfile::tempdir().unwrap();
-    let (mut failed_child, failed_signal) = spawn_with_ready_pipe(temp2.path(), busy_port);
+    let (mut failed_guard, failed_signal) = spawn_with_ready_pipe(temp2.path(), busy_port);
+    let mut failed_child = failed_guard.take();
     drop(failed_child.stdin.take());
     let failed_out = failed_child.wait_with_output().unwrap();
     assert!(!failed_out.status.success());
@@ -599,4 +692,62 @@ fn supervised_signals_bound_port_on_ready_fd_and_never_when_bind_fails() {
         "expected empty ready pipe on bind failure, got {failed_signal:?}"
     );
     drop(occupied);
+
+    // 3. Stale/bogus readiness env vars never crash or corrupt unrelated descriptors.
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let temp3 = tempfile::tempdir().unwrap();
+        let sentinel = temp3.path().join("sentinel.txt");
+        std::fs::write(&sentinel, b"untouched").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&sentinel)
+            .unwrap();
+        let file_fd = file.as_raw_fd();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_markitai"));
+        command
+            .args([
+                "serve",
+                "--supervised",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--no-open",
+            ])
+            .env("HOME", temp3.path())
+            .env("MARKITAI_HOME", temp3.path().join("home"))
+            .env("MARKITAI_LANG", "en")
+            .env("MARKITAI_NO_UPDATE_CHECK", "1")
+            .env("MARKITAI_SERVE_TOKEN", TOKEN)
+            .env("MARKITAI_READY_FD", "3")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: async-signal-safe `dup2`/`fcntl` in child before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(file_fd, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(file);
+        // Wait for startup log line or exit, then close stdin to drain cleanly.
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+    }
 }

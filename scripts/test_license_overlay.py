@@ -429,6 +429,18 @@ class LicenseOverlayTests(unittest.TestCase):
             self.stage([])
         self.assertFalse(self.exists(self.destination))
 
+    def test_resealed_forged_commit_cannot_bypass_pin_or_claim_exact_match(self):
+        entry = next(p for p in self.manifest["packages"] if p["name"] == "napi-sys")
+        forged_commit = "0" * 40
+        entry["commit"] = forged_commit
+        entry["assets"][0]["source_url"] = f"https://raw.githubusercontent.com/napi-rs/napi-rs/{forged_commit}/LICENSE"
+        self.save_manifest()
+        with self.assertRaisesRegex(RuntimeError, "commit pin differs"):
+            self.stage([])
+        with self.assertRaisesRegex(RuntimeError, "commit pin differs"):
+            upstream_files(self.repository, files=self.files)
+        self.assertFalse(self.exists(self.destination))
+
     def test_wheel_and_npm_payloads_include_verified_offline_source_and_notices(self):
         files = upstream_files(self.repository, files=self.files)
         source_name = "licenses/upstream/source-archives/selectors-0.41.0.crate"

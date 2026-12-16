@@ -157,7 +157,7 @@ Every reader is built in, legacy `.doc`, `.ppt` and `.xls` included. Three thing
 | Windows | x64 or ARM64, both native builds (currently unsigned; verify via `SHA256SUMS` and [GitHub attestations](https://github.com/Ynewtime/markitai/attestations); see [Code signing policy](/guide/code-signing-policy)) |
 
 ::: details macOS: "Apple cannot verify" a download
-The macOS builds are not signed or Apple-notarized. The setup script and `curl` downloads are not affected; a file your browser downloaded is. Once you verify `SHA256SUMS`, clear its quarantine mark: `xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz`.
+The macOS builds are not Developer ID signed or Apple-notarized (macOS desktop bundles carry only an ad hoc signature). The setup script and `curl` downloads are not affected; a file your browser downloaded is. Once you verify `SHA256SUMS`, clear its quarantine mark: `xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz`.
 :::
 
 ::: details Windows: SmartScreen prompt on unsigned releases

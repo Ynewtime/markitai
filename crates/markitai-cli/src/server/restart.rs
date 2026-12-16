@@ -252,6 +252,9 @@ fn relaunch_with(
     let arguments: Vec<OsString> = std::env::args_os().collect();
     let mut command = std::process::Command::new(exe);
     command.args(arguments.iter().skip(1));
+    command
+        .env_remove("MARKITAI_READY_FD")
+        .env_remove("MARKITAI_READY_HANDLE");
     command.env(RESTARTED_FROM, from);
     // The update marker, if any, is the restarted server's.
     match Pending::load(home) {

@@ -11,7 +11,7 @@ Markitai (`dev.markitai.app`) is the native desktop app wrapping the [browser wo
 
 ## Building from source
 
-Build on the target platform using a matching-version CLI archive (from GitHub Releases or `release_build.py cli`):
+Build on the target platform using a matching CLI archive built from the same checkout (`python3 scripts/release_build.py cli`, or a matching GitHub Release archive when building a tagged release; `stage` verifies both `--version` and the supervised readiness handshake):
 
 ```sh
 # macOS (Apple silicon, macOS 13+)
@@ -22,7 +22,7 @@ open "desktop/native/build/darwin-arm64/Markitai.app"   # also writes markitai-<
 
 ## Unsigned builds
 
-Release packages are currently unsigned (see [Code signing policy](code-signing-policy.md) for build provenance and privacy details). On macOS (not signed or Apple-notarized), clear browser quarantine after verifying `SHA256SUMS`:
+Release packages have no Windows Authenticode or Apple Developer ID signature and are not Apple-notarized (macOS desktop bundles carry only an ad hoc `codesign -s -` signature; see [Code signing policy](code-signing-policy.md) for build provenance and privacy details). On macOS, clear browser quarantine after verifying `SHA256SUMS`:
 
 ```sh
 xattr -d com.apple.quarantine markitai-<version>-arm64.dmg
@@ -53,7 +53,7 @@ python scripts/desktop_web_build.py build --platform windows/amd64
 msiexec /i desktop\native\build\windows-amd64\markitai-<version>-amd64.msi
 ```
 
-Per-user multi-language (`en-US` / `zh-CN` / `ja-JP`) MSI installer targets `%LOCALAPPDATA%\Programs\Markitai` with `Markitai.exe` (no UAC prompt required; upgrades in place, cleans up legacy NSIS installs, and uninstalls cleanly through Settings → Apps via Windows Installer).
+Per-user multi-language (`en-US` / `zh-CN` / `ja-JP`) MSI installer defaults to `%LOCALAPPDATA%\Programs\Markitai Desktop` with `Markitai.exe` (keeping a separate directory from standalone CLI installs under `%LOCALAPPDATA%\Programs\markitai`; no UAC prompt required). Upgrades preserve previous custom directories unless overridden via `INSTALLFOLDER`, verified legacy NSIS installations migrate transactionally inside Windows Installer, and uninstall runs cleanly through Settings → Apps.
 
 ## Logs, paths and limits
 

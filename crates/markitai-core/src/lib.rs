@@ -781,31 +781,35 @@ fn convert_inner(
                 pdf_input = true;
                 pdf_media_requested = config::enabled(&cfg, "/ocr/enabled")
                     || config::enabled(&cfg, "/screenshot/enabled");
-                let mut document = if pdf_media_requested {
+                let extracted = if pdf_media_requested {
                     let mut media_cfg = cfg.clone();
                     if config::enabled(&cfg, "/llm/pure") {
                         // URL pure mode also wins over screenshot_only during
                         // PDF vision-budget checks and opt-out diagnostics.
                         media_cfg["screenshot"]["screenshot_only"] = false.into();
                     }
-                    let (document, captured, reliable) = prepare_pdf_media(
+                    prepare_pdf_media(
                         &downloaded.bytes,
                         &name,
                         output_dir.as_deref(),
                         &media_cfg,
                         vlm_disabled,
-                    )?;
-                    screenshots = captured;
-                    pdf_has_reliable_text = reliable;
-                    document
+                    )
+                    .map(|(document, captured, reliable)| (document, Some((captured, reliable))))
                 } else {
                     // Config-only screenshot_only does not turn on PDF capture.
-                    formats::extract_pdf_with_config(&downloaded.bytes, &cfg)?
+                    formats::extract_pdf_with_config(&downloaded.bytes, &cfg)
+                        .map(|document| (document, None))
                 };
                 if let Some(capture) = capture
                     && downloaded.bytes.len() <= page_capture::MAX_CAPTURED_PDF_BYTES
                 {
                     capture.pdf = Some(downloaded.bytes);
+                }
+                let (mut document, media_result) = extracted?;
+                if let Some((captured, reliable)) = media_result {
+                    screenshots = captured;
+                    pdf_has_reliable_text = reliable;
                 }
                 document.warnings.extend(downloaded.warnings);
                 document.metadata.insert("format".into(), "PDF".into());

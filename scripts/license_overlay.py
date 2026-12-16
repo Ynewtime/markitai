@@ -200,10 +200,95 @@ _SOURCE_ARCHIVES = {
     },
 }
 
-# Pinned scope and exact terms for reviewed parent/workspace license packages so
-# resealing manifest.json alone cannot weaken terms or expand inheritance claims.
+# Independently pinned identity for EVERY reviewed package in licenses/upstream/manifest.json
+# keyed by (name, version) so resealing manifest.json with a forged commit, URL, or evidence
+# digest cannot bypass pinning or fabricate exact-commit matches.
 _PINNED_PACKAGES = {
-    ("napi-sys", "3.4.1", "d9cb526c15e63ba30e06b4d169068c9854180595"): {
+    ("alloc-stdlib", "0.2.4"): {
+        "commit": "ae42d22078b98549e987d2f03d12df7b984fde47",
+        "path_in_vcs": "alloc-stdlib",
+        "repository": "dropbox/rust-alloc-no-stdlib",
+        "declared_license": "BSD-3-Clause",
+        "terms": {"LICENSE": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"},
+        "package_manifest_sha256": "77cff698112ee833c7c2e2b42c2b51677502ee04ca4a0c213155e3494a80fec3",
+        "vcs_sha256": "5d07554db80324e6f09a3074928e6ae0e7cea58248f4c1db3f32d9ce0ec85efb",
+    },
+    ("dispatch2", "0.3.1"): {
+        "commit": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+        "path_in_vcs": "crates/dispatch2",
+        "repository": "madsmtm/objc2",
+        "declared_license": "Zlib OR Apache-2.0 OR MIT",
+        "license_inherited_from_workspace": True,
+        "package_manifest_sha256": "f6aeef4bfe348b9e65e33db2bfb079be4149f9ab0f4b0b3bf3f5d04c144545af",
+        "vcs_sha256": "26f5e6d699ba3ce13b8eea253ad7a7f7feb9345e9da3c01bb9b9bd911a6a7dba",
+    },
+    ("objc2-core-foundation", "0.3.2"): {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path_in_vcs": "framework-crates/objc2-core-foundation",
+        "repository": "madsmtm/objc2",
+        "declared_license": "Zlib OR Apache-2.0 OR MIT",
+        "license_inherited_from_workspace": True,
+        "version_inherited_from_workspace": True,
+        "package_manifest_sha256": "44cd6a4440c3ea1ba85df240ab9b9e7a95da3a5873ce623ac426ac5acfbe507f",
+        "vcs_sha256": "1c1a87985a2bd25015f5e2413f4041379bea0172b2fce88dae3e6482b50aab26",
+    },
+    ("objc2-core-graphics", "0.3.2"): {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path_in_vcs": "framework-crates/objc2-core-graphics",
+        "repository": "madsmtm/objc2",
+        "declared_license": "Zlib OR Apache-2.0 OR MIT",
+        "license_inherited_from_workspace": True,
+        "version_inherited_from_workspace": True,
+        "package_manifest_sha256": "8156455095991b7501f4fa30bdf29c5a541a41e3c479558e757932b07d0b16d1",
+        "vcs_sha256": "264ea4e6453d508410c33c7e5c05ef71f067cac56efc06603862b36d1fe5dfc3",
+    },
+    ("objc2-encode", "4.1.0"): {
+        "commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+        "path_in_vcs": "crates/objc2-encode",
+        "repository": "madsmtm/objc2",
+        "declared_license": "MIT",
+        "package_manifest_sha256": "12972b1faf213492f9e78226f23642c461284b739f7be5437d9401465a2869a6",
+        "vcs_sha256": "b23c761215887d90ac44e18b18c8b386f93139c65a4a14f110e22405830cb3f1",
+    },
+    ("objc2-foundation", "0.3.2"): {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path_in_vcs": "framework-crates/objc2-foundation",
+        "repository": "madsmtm/objc2",
+        "declared_license": "MIT",
+        "version_inherited_from_workspace": True,
+        "package_manifest_sha256": "71158540d55a9b5ce073c856347f0ed1e0e71f4210cfb48a82b1f0e505ba6a50",
+        "vcs_sha256": "de34f3c84d7cb1cafcedb4e83b7efdd64047872566827477b954f8a853536bb1",
+    },
+    ("objc2-image-io", "0.3.2"): {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path_in_vcs": "framework-crates/objc2-image-io",
+        "repository": "madsmtm/objc2",
+        "declared_license": "Zlib OR Apache-2.0 OR MIT",
+        "license_inherited_from_workspace": True,
+        "version_inherited_from_workspace": True,
+        "package_manifest_sha256": "250d26341e336c569ebefd4cc61efdde1fb3f519afec9764485ad4fc6b75bb2e",
+        "vcs_sha256": "583b666cbc15ad0671d5b1d819af352ac817f6e5293d019df09e45ad31dde6a7",
+    },
+    ("objc2-vision", "0.3.2"): {
+        "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+        "path_in_vcs": "framework-crates/objc2-vision",
+        "repository": "madsmtm/objc2",
+        "declared_license": "Zlib OR Apache-2.0 OR MIT",
+        "license_inherited_from_workspace": True,
+        "version_inherited_from_workspace": True,
+        "package_manifest_sha256": "52f2acd216b057c7905ce1d71ac08d05baa125df96fefc6492f3e0e5e68a6a5a",
+        "vcs_sha256": "61fac1dc7e1ea63f2a153ba80353ec96a26ee5a278cbb5a321b57c5fe0636a22",
+    },
+    ("selectors", "0.41.0"): {
+        "commit": "34d25f741765a0bdb894f8271852e633299352d8",
+        "path_in_vcs": "selectors",
+        "repository": "servo/stylo",
+        "declared_license": "MPL-2.0",
+        "package_manifest_sha256": "83a81d4b9309f7a2eefa9e2309c30d131b18e2d6737a2057bcb1583f2a465fb3",
+        "vcs_sha256": "f226a170c11137299dda27987268e283b50c60c35fd07fbc20c335911d716bc9",
+    },
+    ("napi-sys", "3.4.1"): {
+        "commit": "d9cb526c15e63ba30e06b4d169068c9854180595",
         "path_in_vcs": "crates/sys",
         "repository": "napi-rs/napi-rs",
         "declared_license": "MIT",
@@ -211,7 +296,34 @@ _PINNED_PACKAGES = {
         "package_manifest_sha256": "82b7eef9b33624a95256db45c4736805c2a77ae37319c34a4b0286c87694ae10",
         "vcs_sha256": "2a3eb2bd1135dbf07a332c93f714fc0ccf768187c7ece05d35009c3ccebb54fc",
     },
-    ("alloc-stdlib", "0.3.0", "0a81fd6928ea3b33c8cd484aa4575d50ffb98012"): {
+    ("heifer", "0.2.0"): {
+        "commit": "515c7a7fd67599c29b4e52e8b77fbc0674f7f24e",
+        "path_in_vcs": "crates/heifer",
+        "repository": "HarpeLm/Heifer",
+        "declared_license": "MIT OR Apache-2.0",
+        "license_inherited_from_workspace": True,
+        "version_inherited_from_workspace": True,
+        "terms": {
+            "LICENSE-MIT": "fea27f8faa7a178621d21d677ff89532776b7ba9292939085914bb6639f33fb1",
+            "LICENSE-APACHE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        },
+        "package_manifest_sha256": "890a44aab1c0f3166f0384b92faa130c1817a94fd3b320cb88c75250fb5193dd",
+        "vcs_sha256": "c134c325f688540ea4b5f2dfd7097c5fa389e0caef5a0ce6d62beb7556311a27",
+    },
+    ("atomig-macro", "0.4.0"): {
+        "commit": "abd42e50a6a1b0615505189a780fcb5da19d7385",
+        "path_in_vcs": "atomig-macro",
+        "repository": "LukasKalbertodt/atomig",
+        "declared_license": "MIT/Apache-2.0",
+        "terms": {
+            "LICENSE-MIT": "6f54826bbf67526f2d41937c1904ae2de63ef5707b80c68deadbf073b5669c40",
+            "LICENSE-APACHE": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+        },
+        "package_manifest_sha256": "376fabdd7a9edbaad7aef35443688f75ad61baa610ee5d4126e5a4a7c65f1db2",
+        "vcs_sha256": "f96c4373958f2482c91689a55077b16877cbacf21f916721d4814defeb7e796b",
+    },
+    ("alloc-stdlib", "0.3.0"): {
+        "commit": "0a81fd6928ea3b33c8cd484aa4575d50ffb98012",
         "path_in_vcs": "alloc-stdlib",
         "repository": "dropbox/rust-alloc-no-stdlib",
         "declared_license": "BSD-3-Clause",
@@ -219,7 +331,8 @@ _PINNED_PACKAGES = {
         "package_manifest_sha256": "13c6e8d5ec2e75ae6b66542498e049e1100e71ef25e29ccb9cb083b40d6279ea",
         "vcs_sha256": "2bfc044805e0e75273a7e4d06c9d72f4e029a6cb926e4645c382bde160ecfd95",
     },
-    ("jni", "0.22.4", "5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7"): {
+    ("jni", "0.22.4"): {
+        "commit": "5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7",
         "path_in_vcs": "crates/jni",
         "repository": "jni-rs/jni-rs",
         "declared_license": "MIT OR Apache-2.0",
@@ -231,7 +344,8 @@ _PINNED_PACKAGES = {
         "package_manifest_sha256": "420d0c6c04c3579946386ceea541bf5dd5f564b6b190e76568cce83bad0b9db3",
         "vcs_sha256": "0619bb2725fac7b26a1935d1379d5eea7427eb987731a982500389de5efd5b8b",
     },
-    ("jni-macros", "0.22.4", "33045a124105c939d1e2cbdcb5a39e5d868ffa03"): {
+    ("jni-macros", "0.22.4"): {
+        "commit": "33045a124105c939d1e2cbdcb5a39e5d868ffa03",
         "path_in_vcs": "crates/jni-macros",
         "repository": "jni-rs/jni-rs",
         "declared_license": "MIT OR Apache-2.0",
@@ -242,7 +356,8 @@ _PINNED_PACKAGES = {
         "package_manifest_sha256": "cfa3ca54bc23baa582a42df863f397debe8c4312a80ead221e8e049b834f93b5",
         "vcs_sha256": "5b271175fb5d736bf6e71f696a8829f37c6c00391065111526d7e43fdeb537e1",
     },
-    ("jni-sys-macros", "0.4.1", "64d77b7a5f119d7b55b4e2c169a4668067ff59e6"): {
+    ("jni-sys-macros", "0.4.1"): {
+        "commit": "64d77b7a5f119d7b55b4e2c169a4668067ff59e6",
         "path_in_vcs": "jni-sys-macros",
         "repository": "jni-rs/jni-sys",
         "declared_license": "MIT OR Apache-2.0",
@@ -253,14 +368,16 @@ _PINNED_PACKAGES = {
         "package_manifest_sha256": "6501ef93eff9b37ab65ec846bd06992d79cc28d8ef1f02f13b0488ff441ed90a",
         "vcs_sha256": "1824b83bc25a1e245bcb97a6503105bfe07078a47cddc924c6b7db91e8852f45",
     },
-    ("objc2", "0.6.5", "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df"): {
+    ("objc2", "0.6.5"): {
+        "commit": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
         "path_in_vcs": "crates/objc2",
         "repository": "madsmtm/objc2",
         "declared_license": "MIT",
         "package_manifest_sha256": "4a1e1561612efc4a8aea4dd574c781f6215fa5416696425227558fc782353cba",
         "vcs_sha256": "5f7c8e095d3933c477ff1f71021b551cbfe497a62346a1dc8615debd9846e257",
     },
-    ("rustls-platform-verifier-android", "0.2.0", "252e25161a91af476cbea620e29d277592d27ec7"): {
+    ("rustls-platform-verifier-android", "0.2.0"): {
+        "commit": "252e25161a91af476cbea620e29d277592d27ec7",
         "path_in_vcs": "android-release-support",
         "repository": "rustls/rustls-platform-verifier",
         "declared_license": "MIT OR Apache-2.0",
@@ -492,7 +609,6 @@ def _verified_overlay(source, destination, packages, files=DISK):
             _relative(path)
         if entry.get("package_manifest_matches_published_original") is not True:
             raise RuntimeError("Upstream package manifest differs from published original")
-        exact_matches += 1
         pub_ev = entry.get("published_evidence")
         if type(pub_ev) is not dict or set(pub_ev) != {".cargo_vcs_info.json", "Cargo.toml.orig"}:
             raise RuntimeError("Missing exact-version package evidence")
@@ -503,34 +619,38 @@ def _verified_overlay(source, destination, packages, files=DISK):
                     or not re.fullmatch(r"[0-9a-f]{64}", meta["sha256"])):
                 raise RuntimeError("Invalid license evidence identity")
 
-        reviewed = _PINNED_PACKAGES.get((entry["name"], entry["version"], commit), {})
-        if reviewed:
-            if (repo != reviewed["repository"] or path != reviewed["path_in_vcs"]
-                    or key != f"registry+https://github.com/rust-lang/crates.io-index#{entry['name']}@{entry['version']}"
-                    or entry["declared_license"] != reviewed["declared_license"]
-                    or entry.get("license_inherited_from_workspace")
-                    is not reviewed.get("license_inherited_from_workspace", False)
-                    or entry.get("version_inherited_from_workspace") is not False
-                    or pub_ev["Cargo.toml.orig"]["sha256"] != reviewed["package_manifest_sha256"]
-                    or pub_ev[".cargo_vcs_info.json"]["sha256"] != reviewed["vcs_sha256"]):
+        reviewed = _PINNED_PACKAGES.get((entry["name"], entry["version"]))
+        if reviewed is None:
+            raise RuntimeError(f"Unpinned license overlay package: {entry['name']}@{entry['version']}")
+        if (commit != reviewed["commit"] or repo != reviewed["repository"] or path != reviewed["path_in_vcs"]
+                or key != f"registry+https://github.com/rust-lang/crates.io-index#{entry['name']}@{entry['version']}"
+                or entry["declared_license"] != reviewed["declared_license"]
+                or entry.get("license_inherited_from_workspace")
+                is not reviewed.get("license_inherited_from_workspace", False)
+                or entry.get("version_inherited_from_workspace")
+                is not reviewed.get("version_inherited_from_workspace", False)
+                or pub_ev["Cargo.toml.orig"]["sha256"] != reviewed["package_manifest_sha256"]
+                or pub_ev[".cargo_vcs_info.json"]["sha256"] != reviewed["vcs_sha256"]):
+            raise RuntimeError("Reviewed parent license package scope or commit pin differs")
+        if "terms" in reviewed:
+            expected_options = re.split(r"\s+OR\s+|/", reviewed["declared_license"])
+            if (entry["complete_license_options_present"] != expected_options
+                    or len(entry["assets"]) != len(reviewed["terms"])):
                 raise RuntimeError("Reviewed parent license package scope differs")
-            if "terms" in reviewed:
-                if (entry["complete_license_options_present"] != reviewed["declared_license"].split(" OR ")
-                        or len(entry["assets"]) != len(reviewed["terms"])):
-                    raise RuntimeError("Reviewed parent license package scope differs")
-                seen_terms = {}
-                for asset in entry["assets"]:
-                    name = Path(asset["path"]).name
-                    seen_terms[name] = asset
-                    if (asset.get("source_kind", "same_commit") != "same_commit"
-                            or asset.get("source_byte_range") is not None
-                            or name not in reviewed["terms"]
-                            or asset.get("sha256") != reviewed["terms"][name]
-                            or asset.get("source_sha256") != reviewed["terms"][name]
-                            or asset.get("content_kind") != "full_license_text"):
-                        raise RuntimeError("Reviewed parent original terms hash or classification differs")
-                if set(seen_terms) != set(reviewed["terms"]):
-                    raise RuntimeError("Reviewed parent license package scope differs")
+            seen_terms = {}
+            for asset in entry["assets"]:
+                name = Path(asset["path"]).name
+                seen_terms[name] = asset
+                if (asset.get("source_kind", "same_commit") != "same_commit"
+                        or asset.get("source_byte_range") is not None
+                        or name not in reviewed["terms"]
+                        or asset.get("sha256") != reviewed["terms"][name]
+                        or asset.get("source_sha256") != reviewed["terms"][name]
+                        or asset.get("content_kind") != "full_license_text"):
+                    raise RuntimeError("Reviewed parent original terms hash or classification differs")
+            if set(seen_terms) != set(reviewed["terms"]):
+                raise RuntimeError("Reviewed parent license package scope differs")
+        exact_matches += 1
 
         kind = entry["content_kind"]
         options = entry["complete_license_options_present"]

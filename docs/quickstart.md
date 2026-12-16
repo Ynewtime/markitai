@@ -68,7 +68,7 @@ uv tool install "git+https://github.com/Ynewtime/markitai@v1.2.0#subdirectory=pa
 
 ### Unsigned builds on macOS
 
-Release binaries are currently unsigned and macOS builds are not Apple-notarized (see [Code signing policy](code-signing-policy.md) for build provenance and privacy details). Archives fetched via `curl` (including `setup.sh`) have no quarantine mark; browser-downloaded archives do. After verifying `SHA256SUMS`, clear quarantine on the archive before extracting (or on `$Install/markitai` afterwards):
+Release binaries are not Developer ID signed or Apple-notarized (macOS desktop bundles carry only an ad hoc signature; see [Code signing policy](https://markitai.dev/guide/code-signing-policy) for build provenance and privacy details). Archives fetched via `curl` (including `setup.sh`) have no quarantine mark; browser-downloaded archives do. After verifying `SHA256SUMS`, clear quarantine on the archive before extracting (or on `$Install/markitai` afterwards):
 
 ```sh
 xattr -d com.apple.quarantine markitai-cli-v<version>-aarch64-apple-darwin.tar.gz

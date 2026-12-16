@@ -265,10 +265,13 @@ jobs:
           $since = Get-Date
 
           $msi = Get-Item desktop\native\build\windows-amd64\markitai-*.msi
+          $builtExeHash = (Get-FileHash desktop\native\build\windows-amd64\Markitai.exe -Algorithm SHA256).Hash
           $msiInstallLog = Join-Path $out 'msi-install.log'
           $installer = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiInstallLog`"") -Wait -PassThru
           Check ($installer.ExitCode -eq 0) "the MSI installer exits 0 ($($installer.ExitCode))"
-          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Markitai'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Markitai Desktop'
+          $cliDir = Join-Path $env:LOCALAPPDATA 'Programs\markitai'
+          Check ($dir.ToLowerInvariant() -ne $cliDir.ToLowerInvariant()) "desktop default dir ($dir) is distinct from standalone CLI dir ($cliDir)"
           $exe = Join-Path $dir 'Markitai.exe'
           $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Markitai.lnk'
           Check ((Test-Path $exe) -and (Test-Path "$dir\bin\markitai.exe") -and (Test-Path "$dir\licenses") -and (-not (Test-Path "$dir\Uninstall.exe"))) "the app is installed in $dir without Uninstall.exe"
@@ -326,27 +329,12 @@ jobs:
             foreach ($field in ([xml]$_.ToXml()).Event.EventData.Data) { $data[$field.Name] = $field.'#text' }
             if ($data.Application -match 'markitai') {
               # Markitai.exe, the app, or bin\markitai.exe, its server
-            [pscustomobject]@{ Id = $_.Id; Application = $data.Application -replace '^.*\\programs\\markitai\\', ''; Address = $data.SourceAddress; Port = $data.SourcePort }
+            [pscustomobject]@{ Id = $_.Id; Application = $data.Application -replace '^.*\\programs\\markitai desktop\\', ''; Address = $data.SourceAddress; Port = $data.SourcePort }
             }
           })
           foreach ($listen in $listens) { Log "listen event $($listen.Id): $($listen.Application) $($listen.Address):$($listen.Port)" }
           Check ($listens.Count -gt 0) 'the listens are audited'
           Check (@($listens | Where-Object { $_.Address -notin '127.0.0.1', '::1' }).Count -eq 0) 'the app and its server listen on loopback alone, so the firewall never asks'
-
-          $msiUpgradeLog = Join-Path $out 'msi-upgrade.log'
-          $upgrader = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiUpgradeLog`"") -Wait -PassThru
-          Check ($upgrader.ExitCode -eq 0) "in-place MSI upgrade exits 0 ($($upgrader.ExitCode))"
-          $arpPaths = @(
-            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Installer\UserData\*\Products\*\InstallProperties'
-          )
-          $arp = @(Get-ItemProperty $arpPaths -ErrorAction SilentlyContinue |
-            Where-Object { $_.DisplayName -eq 'Markitai' } |
-            ForEach-Object { if ($_.UninstallString) { $_.UninstallString } else { $_.PSPath } } |
-            Select-Object -Unique)
-          Log ("arp entries: " + ($arp -join '; '))
-          Check ($arp.Count -eq 1) "Add/Remove Programs keeps a single Markitai entry after upgrade ($($arp.Count))"
 
           $msiUninstallLog = Join-Path $out 'msi-uninstall.log'
           $uninstaller = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiUninstallLog`"") -Wait -PassThru
@@ -356,7 +344,72 @@ jobs:
           Check (-not (Test-Path $shortcut)) 'and its Start menu shortcut'
           Check (Test-Path (Join-Path $isolated.APPDATA 'Markitai')) "and leaves the app's data"
 
-          # Verify embedded zh-CN transform (LCID 2052) installs and uninstalls cleanly.
+          # Helpers inspecting Windows ARP stores independently without deduplicating distinct ProductCodes.
+          function Get-UninstallArp {
+            $keys = @(
+              'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+              'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+            )
+            return @(Get-ItemProperty $keys -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -eq 'Markitai' -and $_.SystemComponent -ne 1 })
+          }
+          function Get-MsiInstallProps {
+            return @(Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Installer\UserData\*\Products\*\InstallProperties' -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -eq 'Markitai' -and $_.SystemComponent -ne 1 })
+          }
+
+          # Build an older synthetic 2.0.0 MSI with a distinct ProductCode and the same UpgradeCode
+          # to exercise a genuine MajorUpgrade (FindRelatedProducts + RemoveExistingProducts).
+          $oldWork = Join-Path $env:RUNNER_TEMP 'markitai-old-msi'
+          $oldStage = Join-Path $oldWork 'stage'
+          New-Item -ItemType Directory -Force "$oldStage\bin", "$oldStage\licenses" | Out-Null
+          Set-Content -Path "$oldStage\Markitai.exe" -Value 'old-2.0.0-desktop' -Encoding ASCII
+          Set-Content -Path "$oldStage\bin\markitai.exe" -Value 'old-2.0.0-cli' -Encoding ASCII
+          Set-Content -Path "$oldStage\licenses\LICENSE" -Value 'MIT' -Encoding ASCII
+          $oldProductCode = '11111111-2222-4333-8444-555555555555'
+          & python -c "import pathlib, sys; sys.path.insert(0, 'scripts'); import desktop_web_build as d; w = pathlib.Path(sys.argv[1]); s = w / 'stage'; (w / 'app.ico').write_bytes(d.build_ico_bytes(d.make_ico_frames(pathlib.Path('desktop/icon.png')))); (w / 'License.rtf').write_text(d.license_to_rtf(pathlib.Path('LICENSE').read_text('utf-8')), 'utf-8'); d.generate_licenses_wxs(s / 'licenses', w / 'licenses.wxs')" "$oldWork"
+          if ($LASTEXITCODE -ne 0) { throw 'failed to prepare synthetic 2.0.0 MSI inputs' }
+          $oldMsi = Join-Path $oldWork 'markitai-2.0.0-amd64.msi'
+          & wix build -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -culture en-US -loc desktop\native\windows\wix\en-US.wxl -d "MsiVersion=2.0.0" -d "ProductCode=$oldProductCode" -d "StageDir=$oldStage" -d "IconPath=$oldWork\app.ico" -d "LicenseRtf=$oldWork\License.rtf" desktop\native\windows\wix\Markitai.wxs "$oldWork\licenses.wxs" -o "$oldMsi"
+          if ($LASTEXITCODE -ne 0) { throw "wix build for synthetic 2.0.0 MSI failed ($LASTEXITCODE)" }
+
+          # 1. Major upgrade preserves custom directory, replaces binaries, and leaves one visible ARP entry.
+          $customDir = Join-Path $env:RUNNER_TEMP 'markitai-custom-upgrade'
+          $oldInstall = Start-Process msiexec.exe -ArgumentList @('/i', "`"$oldMsi`"", "INSTALLFOLDER=`"$customDir`"", '/qn') -Wait -PassThru
+          Check ($oldInstall.ExitCode -eq 0) "synthetic 2.0.0 MSI install to custom dir exits 0 ($($oldInstall.ExitCode))"
+          Check (Test-Path "$customDir\Markitai.exe") "2.0.0 MSI installed into $customDir"
+          $msiUpgradeLog = Join-Path $out 'msi-upgrade.log'
+          $upgrader = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiUpgradeLog`"") -Wait -PassThru
+          Check ($upgrader.ExitCode -eq 0) "major upgrade from 2.0.0 to HEAD exits 0 ($($upgrader.ExitCode))"
+          $upgradeLogText = Get-Content -Raw $msiUpgradeLog
+          Check (($upgradeLogText -match 'WIX_UPGRADE_DETECTED') -and ($upgradeLogText -match 'RemoveExistingProducts')) 'upgrade log proves MajorUpgrade (WIX_UPGRADE_DETECTED + RemoveExistingProducts)'
+          Check ((Test-Path "$customDir\Markitai.exe") -and ((Get-FileHash "$customDir\Markitai.exe" -Algorithm SHA256).Hash -eq $builtExeHash)) 'major upgrade preserved custom directory and replaced Markitai.exe with HEAD binary'
+          $arpUninstall = Get-UninstallArp
+          $arpMsi = Get-MsiInstallProps
+          Log ("uninstall arp after major upgrade: " + (($arpUninstall | ForEach-Object { "$($_.PSChildName) v$($_.DisplayVersion) [$($_.UninstallString)]" }) -join '; '))
+          Log ("msi installprops after major upgrade: " + (($arpMsi | ForEach-Object { "v$($_.DisplayVersion) [$($_.UninstallString)]" }) -join '; '))
+          Check ($arpMsi.Count -eq 1 -and $arpMsi[0].UninstallString -notmatch [regex]::Escape($oldProductCode) -and $arpMsi[0].DisplayVersion -ne '2.0.0') "MSI InstallProperties has a single HEAD Markitai entry without old 2.0.0 ProductCode ($($arpMsi.Count))"
+          Check ($arpUninstall.Count -le 1 -and (@($arpUninstall | Where-Object { $_.PSChildName -match [regex]::Escape($oldProductCode) -or $_.DisplayVersion -eq '2.0.0' }).Count -eq 0)) "Uninstall ARP store has no duplicate or stale 2.0.0 entry ($($arpUninstall.Count))"
+          $upgradeUninst = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn') -Wait -PassThru
+          Check ($upgradeUninst.ExitCode -eq 0) "post-upgrade uninstall exits 0 ($($upgradeUninst.ExitCode))"
+          for ($i = 0; $i -lt 60 -and (Test-Path $customDir); $i++) { Start-Sleep -Milliseconds 500 }
+          Check (-not (Test-Path $customDir)) 'post-upgrade uninstall removes custom install directory'
+
+          # 2. Explicit INSTALLFOLDER on upgrade overrides previously recorded directory.
+          $overrideDir = Join-Path $env:RUNNER_TEMP 'markitai-override-dir'
+          $oldInstall2 = Start-Process msiexec.exe -ArgumentList @('/i', "`"$oldMsi`"", "INSTALLFOLDER=`"$customDir`"", '/qn') -Wait -PassThru
+          Check ($oldInstall2.ExitCode -eq 0) "second 2.0.0 MSI install exits 0 ($($oldInstall2.ExitCode))"
+          $msiOverrideLog = Join-Path $out 'msi-override-upgrade.log'
+          $overrideUpgrade = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", "INSTALLFOLDER=`"$overrideDir`"", '/qn', '/l*v', "`"$msiOverrideLog`"") -Wait -PassThru
+          Check ($overrideUpgrade.ExitCode -eq 0) "major upgrade with explicit INSTALLFOLDER exits 0 ($($overrideUpgrade.ExitCode))"
+          Check ((Test-Path "$overrideDir\Markitai.exe") -and ((Get-FileHash "$overrideDir\Markitai.exe" -Algorithm SHA256).Hash -eq $builtExeHash)) 'explicit INSTALLFOLDER overrode previous registry directory'
+          Check (-not (Test-Path "$customDir\Markitai.exe")) 'old install directory was cleaned by MajorUpgrade when moving to override directory'
+          $overrideUninst = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn') -Wait -PassThru
+          Check ($overrideUninst.ExitCode -eq 0) "override uninstall exits 0 ($($overrideUninst.ExitCode))"
+          for ($i = 0; $i -lt 60 -and (Test-Path $overrideDir); $i++) { Start-Sleep -Milliseconds 500 }
+          Check (-not (Test-Path $overrideDir)) 'override uninstall removes overridden directory'
+
+          # 3. Verify embedded zh-CN transform (LCID 2052) installs and uninstalls cleanly.
           $msiZhLog = Join-Path $out 'msi-zh-install.log'
           $zhInstaller = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", 'TRANSFORMS=:2052', '/qn', '/l*v', "`"$msiZhLog`"") -Wait -PassThru
           Check ($zhInstaller.ExitCode -eq 0) "zh-CN transform MSI install exits 0 ($($zhInstaller.ExitCode))"
@@ -366,46 +419,49 @@ jobs:
           for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
           Check (-not (Test-Path $dir)) 'zh-CN transform uninstall removes the app'
 
-          # Verify legacy NSIS migration preserves custom install directory, runs deferred uninstaller, and clears old ARP key.
-          $legacyWork = Join-Path $env:RUNNER_TEMP 'markitai-legacy-work'
-          $legacyDir = Join-Path $env:RUNNER_TEMP 'markitai-legacy-nsis'
-          New-Item -ItemType Directory -Force $legacyWork, $legacyDir | Out-Null
-          Set-Content -Path (Join-Path $legacyDir 'legacy-marker.txt') -Value 'old-nsis' -Encoding ASCII
-          $legacyStub = Join-Path $legacyWork 'legacy-uninst.exe'
-          Add-Type -OutputType ConsoleApplication -OutputAssembly $legacyStub -TypeDefinition @'
-          using System;
-          using System.IO;
-          public static class LegacyUninstStub {
-              public static int Main(string[] args) {
-                  string joined = string.Join(" ", args);
-                  File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "nsis-migrated.txt"), joined);
-                  foreach (string a in args) {
-                      if (a.StartsWith("_?=")) {
-                          string marker = Path.Combine(a.Substring(3), "legacy-marker.txt");
-                          if (File.Exists(marker)) File.Delete(marker);
-                      }
-                  }
-                  return 0;
-              }
-          }
-          '@
+          # 4. Stale/spoofed legacy NSIS key without Markitai.exe + Uninstall.exe is ignored safely.
           $legacyKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app'
+          $staleDir = Join-Path $env:RUNNER_TEMP 'markitai-stale-nsis'
+          New-Item -ItemType Directory -Force $staleDir | Out-Null
+          Set-Content -Path (Join-Path $staleDir 'user-file.txt') -Value 'keep-me' -Encoding ASCII
           New-Item -Path $legacyKey -Force | Out-Null
+          Set-ItemProperty -Path $legacyKey -Name 'InstallLocation' -Value $staleDir
+          Set-ItemProperty -Path $legacyKey -Name 'UninstallString' -Value '"C:\nonexistent\evil.exe"'
+          $staleInstall = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", '/qn') -Wait -PassThru
+          Check ($staleInstall.ExitCode -eq 0) "install with stale legacy NSIS key exits 0 ($($staleInstall.ExitCode))"
+          Check ((Test-Path $exe) -and (Test-Path "$staleDir\user-file.txt") -and (Test-Path $legacyKey)) 'stale legacy NSIS key ignored without touching unrelated dir or removing unverified ARP key'
+          $staleUninst = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn') -Wait -PassThru
+          Check ($staleUninst.ExitCode -eq 0) "stale-key test uninstall exits 0 ($($staleUninst.ExitCode))"
+          for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
+
+          # 5. Verified in-directory legacy NSIS migration uses pure-MSI transactional cleanup:
+          #    preserves legacy directory & unrelated user files, removes Uninstall.exe & legacy Go licenses & ARP key,
+          #    and never executes UninstallString.
+          $legacyDir = Join-Path $env:RUNNER_TEMP 'markitai-legacy-nsis'
+          New-Item -ItemType Directory -Force "$legacyDir\bin", "$legacyDir\licenses\go" | Out-Null
+          Set-Content -Path (Join-Path $legacyDir 'Markitai.exe') -Value 'old-nsis-app' -Encoding ASCII
+          Set-Content -Path (Join-Path $legacyDir 'Uninstall.exe') -Value 'old-nsis-uninst' -Encoding ASCII
+          Set-Content -Path (Join-Path $legacyDir 'bin\markitai.exe') -Value 'old-nsis-cli' -Encoding ASCII
+          Set-Content -Path (Join-Path $legacyDir 'licenses\go\GO-LICENSE') -Value 'old-go-license' -Encoding ASCII
+          Set-Content -Path (Join-Path $legacyDir 'user-notes.txt') -Value 'user-owned' -Encoding ASCII
           Set-ItemProperty -Path $legacyKey -Name 'InstallLocation' -Value $legacyDir
-          Set-ItemProperty -Path $legacyKey -Name 'UninstallString' -Value "`"$legacyStub`""
+          Set-ItemProperty -Path $legacyKey -Name 'UninstallString' -Value '"C:\nonexistent\evil.exe"'
           $msiNsisLog = Join-Path $out 'msi-nsis-migrate.log'
           $nsisMigrator = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiNsisLog`"") -Wait -PassThru
           Check ($nsisMigrator.ExitCode -eq 0) "legacy NSIS migration MSI install exits 0 ($($nsisMigrator.ExitCode))"
-          $legacyProof = Join-Path $legacyWork 'nsis-migrated.txt'
-          Check ((Test-Path $legacyProof) -and ((Get-Content -Raw $legacyProof) -match '/S') -and ((Get-Content -Raw $legacyProof) -match [regex]::Escape("_?=$legacyDir"))) 'deferred legacy NSIS uninstaller ran with /S _?=<dir>'
-          Check (-not (Test-Path (Join-Path $legacyDir 'legacy-marker.txt'))) 'legacy NSIS marker removed before MSI files installed'
-          Check ((Test-Path (Join-Path $legacyDir 'Markitai.exe')) -and (Test-Path (Join-Path $legacyDir 'bin\markitai.exe'))) 'MSI preserved custom legacy NSIS install directory'
-          Check (-not (Test-Path $legacyKey)) 'legacy NSIS ARP registry key removed'
+          Check (-not (Test-Path (Join-Path $legacyDir 'Uninstall.exe'))) 'in-directory legacy Uninstall.exe removed by transactional MSI cleanup'
+          Check (-not (Test-Path (Join-Path $legacyDir 'licenses\go\GO-LICENSE'))) 'legacy Go license files removed'
+          Check ((Test-Path (Join-Path $legacyDir 'Markitai.exe')) -and ((Get-FileHash (Join-Path $legacyDir 'Markitai.exe') -Algorithm SHA256).Hash -eq $builtExeHash) -and (Test-Path (Join-Path $legacyDir 'bin\markitai.exe'))) 'MSI preserved legacy NSIS directory and installed HEAD binaries'
+          Check (Test-Path (Join-Path $legacyDir 'user-notes.txt')) 'migration preserved unrelated user files (no RMDir /r)'
+          Check (-not (Test-Path $legacyKey)) 'legacy NSIS ARP registry key removed after verified migration'
+          $arpMigratedUninstall = Get-UninstallArp
+          $arpMigratedMsi = Get-MsiInstallProps
+          Check ($arpMigratedMsi.Count -eq 1 -and $arpMigratedUninstall.Count -le 1) "ARP stores have a single Markitai entry after NSIS migration (msi=$($arpMigratedMsi.Count), uninstall=$($arpMigratedUninstall.Count))"
           $msiNsisUninstallLog = Join-Path $out 'msi-nsis-uninstall.log'
           $nsisUninstaller = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiNsisUninstallLog`"") -Wait -PassThru
           Check ($nsisUninstaller.ExitCode -eq 0) "post-migration MSI uninstall exits 0 ($($nsisUninstaller.ExitCode))"
           for ($i = 0; $i -lt 60 -and (Test-Path (Join-Path $legacyDir 'Markitai.exe')); $i++) { Start-Sleep -Milliseconds 500 }
-          Check (-not (Test-Path (Join-Path $legacyDir 'Markitai.exe'))) 'post-migration MSI uninstall removes migrated Markitai.exe'
+          Check ((-not (Test-Path (Join-Path $legacyDir 'Markitai.exe'))) -and (Test-Path (Join-Path $legacyDir 'user-notes.txt'))) 'post-migration MSI uninstall removes Markitai.exe and preserves user-notes.txt'
           if ($failures) { throw "$failures check(s) failed" }
       - name: Keep the evidence
         if: always()

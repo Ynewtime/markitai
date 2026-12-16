@@ -224,11 +224,13 @@ void mw_phase_next(const mw_phase_t *cur, const mw_event_t *ev, mw_phase_t *out_
                 case MW_EV_STOP:
                     memset(out_phase, 0, sizeof(*out_phase));
                     out_phase->kind = MW_PHASE_STOPPING;
-                    out_phase->mode = ev->mode;
+                    /* A child that has not finished starting may never read stdin ("drain");
+                       escalate startup cancellation to a bounded forced stop. */
+                    out_phase->mode = MW_STOP_NOW;
                     out_phase->stopping_pid = c->pid;
                     out_effect->kind = MW_EFF_STOP;
                     out_effect->pid = c->pid;
-                    out_effect->mode = ev->mode;
+                    out_effect->mode = MW_STOP_NOW;
                     return;
                 default:
                     return;

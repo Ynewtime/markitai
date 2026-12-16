@@ -316,6 +316,9 @@ fn run_credential_program(command: &[String]) -> Result<(AwsCredentials, Duratio
     };
     let output = std::process::Command::new(program)
         .args(&command[1..])
+        .env_remove("MARKITAI_SERVE_TOKEN")
+        .env_remove("MARKITAI_READY_FD")
+        .env_remove("MARKITAI_READY_HANDLE")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -800,6 +803,9 @@ impl GoogleTokens {
             GoogleSource::Cli => {
                 let output = std::process::Command::new("gcloud")
                     .args(["auth", "application-default", "print-access-token"])
+                    .env_remove("MARKITAI_SERVE_TOKEN")
+                    .env_remove("MARKITAI_READY_FD")
+                    .env_remove("MARKITAI_READY_HANDLE")
                     .stdin(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .output()

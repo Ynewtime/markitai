@@ -32,12 +32,19 @@ mod task;
 mod term;
 mod update;
 
+/// Validates and claims an inherited supervised readiness pipe at single-threaded
+/// process entry, before helper processes or async runtimes open descriptors.
+pub fn claim_ready_pipe(arguments: &[std::ffi::OsString]) {
+    server::ready_pipe::claim(arguments);
+}
+
 /// Runs the command line `arguments`, the program name first (which selects
 /// the MCP launcher when it is `markitai-mcp`), and returns the exit status
 /// for the caller to exit with at once.
 pub fn run(arguments: Vec<std::ffi::OsString>) -> i32 {
     limit_malloc_arenas();
     let code = app::run(arguments);
+    server::ready_pipe::close_unsignaled();
     signals::yield_to_handler();
     code
 }

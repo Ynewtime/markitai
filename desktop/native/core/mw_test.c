@@ -130,6 +130,22 @@ TEST(lifecycle_not_ready_and_dying_retry) {
     assert(eff.kind == MW_EFF_NONE);
     p = np;
 
+    /* Stop during STARTING must escalate to bounded MW_STOP_NOW so a hung child never stalls quit */
+    {
+        mw_phase_t sp, snp;
+        mw_effect_t seff;
+        memset(&sp, 0, sizeof(sp));
+        sp.kind = MW_PHASE_STARTING;
+        sp.child.pid = 77;
+        mw_event_t sev;
+        memset(&sev, 0, sizeof(sev));
+        sev.kind = MW_EV_STOP;
+        sev.mode = MW_STOP_WHEN_DONE;
+        mw_phase_next(&sp, &sev, &snp, &seff);
+        assert(snp.kind == MW_PHASE_STOPPING && snp.mode == MW_STOP_NOW && snp.stopping_pid == 77);
+        assert(seff.kind == MW_EFF_STOP && seff.pid == 77 && seff.mode == MW_STOP_NOW);
+    }
+
     /* Dying exits -> spawns immediately */
     memset(&ev, 0, sizeof(ev));
     ev.kind = MW_EV_EXITED;
@@ -465,11 +481,13 @@ TEST(env_and_log_tail) {
     mw_log_tail_format(raw_log, strlen(raw_log), true, "secret123456", tail, sizeof(tail));
     assert(strcmp(tail, "line with [redacted] inside") == 0);
 
-    /* Sidecar ready-pipe protocol validation */
-    assert(mw_parse_ready_signal("ready\n", 6, 23601));
-    assert(mw_parse_ready_signal("ready\r\n", 7, 23601));
+    /* Sidecar ready-pipe protocol validation (strict port-bearing line, no trailing bytes) */
+    assert(!mw_parse_ready_signal("ready\n", 6, 23601));
+    assert(!mw_parse_ready_signal("ready\r\n", 7, 23601));
     assert(mw_parse_ready_signal("ready 23601\n", 12, 23601));
     assert(mw_parse_ready_signal("ready 23601\r\n", 13, 23601));
+    assert(!mw_parse_ready_signal("ready 23601\nextra", 17, 23601));
+    assert(!mw_parse_ready_signal("ready 023601\n", 13, 23601));
     assert(!mw_parse_ready_signal("ready 23602\n", 12, 23601));
     assert(!mw_parse_ready_signal("ready 23601", 11, 23601));
     assert(!mw_parse_ready_signal("ready \n", 7, 23601));
@@ -477,6 +495,20 @@ TEST(env_and_log_tail) {
     assert(!mw_parse_ready_signal("ready 23601x\n", 13, 23601));
     assert(!mw_parse_ready_signal("nope\n", 5, 23601));
     assert(!mw_parse_ready_signal("ready 23601\n", 12, 0));
+
+    /* SHA-256 and readiness challenge proof */
+    char hex[65];
+    mw_sha256_hex((const uint8_t *)"", 0, hex);
+    assert(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+    mw_sha256_hex((const uint8_t *)"abc", 3, hex);
+    assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+    const char *blk56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    mw_sha256_hex((const uint8_t *)blk56, strlen(blk56), hex);
+    assert(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0);
+    char proof1[65], proof2[65];
+    mw_ready_proof("tok-a", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", proof1);
+    mw_ready_proof("tok-b", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", proof2);
+    assert(strlen(proof1) == 64 && strcmp(proof1, proof2) != 0);
 }
 
 typedef struct {
@@ -565,6 +597,61 @@ TEST(http_loopback_content_length_and_chunked) {
             assert(mw_json_get_int(body.data, "waiting_jobs", &w) && w == 42);
         }
         mw_buf_free(&body);
+#ifdef _WIN32
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+        closesocket(sfd);
+#else
+        pthread_join(th, NULL);
+        close(sfd);
+#endif
+    }
+
+    /* Verify mw_http_get_header parses status and case-insensitive response header on 401 */
+    {
+        char expected_proof[65];
+        mw_ready_proof("tok1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", expected_proof);
+        char resp[512];
+        snprintf(resp, sizeof(resp),
+                 "HTTP/1.1 401 Unauthorized\r\nx-markitai-proof: %s\r\nContent-Length: 2\r\n\r\n{}",
+                 expected_proof);
+#ifdef _WIN32
+        SOCKET sfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(sfd != INVALID_SOCKET);
+#else
+        int sfd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(sfd >= 0);
+#endif
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(bind(sfd, (struct sockaddr *)&addr, (int)sizeof(addr)) == 0);
+        assert(listen(sfd, 1) == 0);
+#ifdef _WIN32
+        int slen = (int)sizeof(addr);
+#else
+        socklen_t slen = sizeof(addr);
+#endif
+        assert(getsockname(sfd, (struct sockaddr *)&addr, &slen) == 0);
+        uint16_t port = ntohs(addr.sin_port);
+
+        http_srv_t ctx = { .srv_fd = sfd, .response = resp };
+#ifdef _WIN32
+        HANDLE th = (HANDLE)_beginthreadex(NULL, 0, mini_http_server, &ctx, 0, NULL);
+        assert(th != NULL);
+#else
+        pthread_t th;
+        assert(pthread_create(&th, NULL, mini_http_server, &ctx) == 0);
+#endif
+        int status = 0;
+        char got[128];
+        assert(mw_http_get_header(port, "/api/capabilities", "X-Markitai-Challenge",
+                                  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                                  "X-Markitai-Proof", 2000, &status, got, sizeof(got)) == 0);
+        assert(status == 401);
+        assert(strcmp(got, expected_proof) == 0);
 #ifdef _WIN32
         WaitForSingleObject(th, INFINITE);
         CloseHandle(th);
