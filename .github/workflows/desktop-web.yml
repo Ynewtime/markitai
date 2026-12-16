@@ -384,12 +384,12 @@ jobs:
           $upgradeLogText = Get-Content -Raw $msiUpgradeLog
           Check (($upgradeLogText -match 'WIX_UPGRADE_DETECTED') -and ($upgradeLogText -match 'RemoveExistingProducts')) 'upgrade log proves MajorUpgrade (WIX_UPGRADE_DETECTED + RemoveExistingProducts)'
           Check ((Test-Path "$customDir\Markitai.exe") -and ((Get-FileHash "$customDir\Markitai.exe" -Algorithm SHA256).Hash -eq $builtExeHash)) 'major upgrade preserved custom directory and replaced Markitai.exe with HEAD binary'
-          $arpUninstall = Get-UninstallArp
-          $arpMsi = Get-MsiInstallProps
+          $arpUninstall = @(Get-UninstallArp)
+          $arpMsi = @(Get-MsiInstallProps)
           Log ("uninstall arp after major upgrade: " + (($arpUninstall | ForEach-Object { "$($_.PSChildName) v$($_.DisplayVersion) [$($_.UninstallString)]" }) -join '; '))
           Log ("msi installprops after major upgrade: " + (($arpMsi | ForEach-Object { "v$($_.DisplayVersion) [$($_.UninstallString)]" }) -join '; '))
           Check ($arpMsi.Count -eq 1 -and $arpMsi[0].UninstallString -notmatch [regex]::Escape($oldProductCode) -and $arpMsi[0].DisplayVersion -ne '2.0.0') "MSI InstallProperties has a single HEAD Markitai entry without old 2.0.0 ProductCode ($($arpMsi.Count))"
-          Check ($arpUninstall.Count -le 1 -and (@($arpUninstall | Where-Object { $_.PSChildName -match [regex]::Escape($oldProductCode) -or $_.DisplayVersion -eq '2.0.0' }).Count -eq 0)) "Uninstall ARP store has no duplicate or stale 2.0.0 entry ($($arpUninstall.Count))"
+          Check ($arpUninstall.Count -eq 1 -and $arpUninstall[0].PSChildName -notmatch [regex]::Escape($oldProductCode) -and $arpUninstall[0].DisplayVersion -ne '2.0.0') "visible Uninstall ARP store has a single HEAD Markitai entry without old 2.0.0 ProductCode ($($arpUninstall.Count))"
           $upgradeUninst = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn') -Wait -PassThru
           Check ($upgradeUninst.ExitCode -eq 0) "post-upgrade uninstall exits 0 ($($upgradeUninst.ExitCode))"
           for ($i = 0; $i -lt 60 -and (Test-Path $customDir); $i++) { Start-Sleep -Milliseconds 500 }
@@ -454,9 +454,9 @@ jobs:
           Check ((Test-Path (Join-Path $legacyDir 'Markitai.exe')) -and ((Get-FileHash (Join-Path $legacyDir 'Markitai.exe') -Algorithm SHA256).Hash -eq $builtExeHash) -and (Test-Path (Join-Path $legacyDir 'bin\markitai.exe'))) 'MSI preserved legacy NSIS directory and installed HEAD binaries'
           Check (Test-Path (Join-Path $legacyDir 'user-notes.txt')) 'migration preserved unrelated user files (no RMDir /r)'
           Check (-not (Test-Path $legacyKey)) 'legacy NSIS ARP registry key removed after verified migration'
-          $arpMigratedUninstall = Get-UninstallArp
-          $arpMigratedMsi = Get-MsiInstallProps
-          Check ($arpMigratedMsi.Count -eq 1 -and $arpMigratedUninstall.Count -le 1) "ARP stores have a single Markitai entry after NSIS migration (msi=$($arpMigratedMsi.Count), uninstall=$($arpMigratedUninstall.Count))"
+          $arpMigratedUninstall = @(Get-UninstallArp)
+          $arpMigratedMsi = @(Get-MsiInstallProps)
+          Check ($arpMigratedMsi.Count -eq 1 -and $arpMigratedUninstall.Count -eq 1) "ARP stores each have a single Markitai entry after NSIS migration (msi=$($arpMigratedMsi.Count), uninstall=$($arpMigratedUninstall.Count))"
           $msiNsisUninstallLog = Join-Path $out 'msi-nsis-uninstall.log'
           $nsisUninstaller = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiNsisUninstallLog`"") -Wait -PassThru
           Check ($nsisUninstaller.ExitCode -eq 0) "post-migration MSI uninstall exits 0 ($($nsisUninstaller.ExitCode))"
