@@ -8,6 +8,16 @@
 1.x 版本是 Python 实现，其说明见
 [1.2.0 更新日志](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.zh.md)。
 
+## [2.5.1] - 2026-12-16
+
+桌面端 sidecar 安全握手、Windows MSI 安装包事务化迁移与发布工具链加固版本：在桌面壳发送 Bearer token 之前先通过进程入口校验接管的私有就绪管道与未认证 `X-Markitai-Challenge`/`X-Markitai-Proof` 双向确认受管服务身份，收紧子进程句柄/描述符继承与 macOS `SIGPIPE` 处理；将 Windows 桌面端 MSI 默认安装目录隔离至 `%LOCALAPPDATA%\Programs\Markitai Desktop`，引入 Remember Property 模式保留显式 `INSTALLFOLDER` 与自定义目录卸载能力，并以纯 MSI 事务化清理替代外部 `UninstallString` 执行；同时加固 `setup.sh` 对 `curl 8.14.x` 4xx 误返 `0` 与 `wget` 降级重定向的防护，优化 URL PDF 零拷贝抓取并在提取失败时保留原件，以及更正文档中关于未签名与 macOS ad hoc 签名的说明。获取 2.5.1 请运行 `markitai update`（2.2.0 及以后）、在 macOS 桌面端点击「检查更新…」，或按原来的安装方式更新：重新运行安装命令，或执行 `uv tool upgrade markitai` / `pip install -U markitai`。
+
+### 修复
+
+- **桌面端 sidecar 身份握手与进程安全加固**：要求 `markitai serve --supervised` 在单线程进程入口即认领并校验私有继承就绪管道（Unix `MARKITAI_READY_FD`、Windows `MARKITAI_READY_HANDLE`），回报精确端口（`ready <port>\n`），并在桌面壳发送 Bearer token 前先通过未认证的 `X-Markitai-Challenge` / `X-Markitai-Proof` 校验证明对端持有同一启动令牌；在探测前后复核取消状态与子进程存活，收紧子进程句柄/描述符继承，在 macOS 忽略 `SIGPIPE`，将启动阶段（`STARTING`）的停止请求升级为有界强制停止，剥离外部辅助子进程环境中的 `MARKITAI_SERVE_TOKEN` 与就绪变量，并在 `desktop_web_build.py stage` 阶段校验受管握手协议兼容性。
+- **Windows MSI 事务化 NSIS 迁移、Remember Property 与安装目录隔离**：将 Windows 桌面端默认安装目录调整为 `%LOCALAPPDATA%\Programs\Markitai Desktop`，避免与独立 CLI 目录 `%LOCALAPPDATA%\Programs\markitai` 冲突；在 `CostInitialize` 前采用 WiX Remember Property 模式，确保显式 `INSTALLFOLDER` 参数不被旧注册表路径覆盖，同时在维护/卸载时正确还原 `PREV_INSTALLFOLDER`；移除对外部 `UninstallString` 的执行，改为校验 `InstallLocation` 同时存在 `Markitai.exe` 与 `Uninstall.exe` 后通过纯 MSI 事务化 `LegacyNsisCleanup` 组件清理旧版 `Uninstall.exe`、旧版产物与旧 ARP 键（自带 Windows Installer 原生回滚）；并在 Windows 桌面端 CI 覆盖真实跨 `ProductCode` 的大版本升级、显式 `INSTALLFOLDER` 覆盖、`zh-CN`（`TRANSFORMS=:2052`）安装、失效注册表项防护及目录内旧版 NSIS 迁移验证。
+- **安装脚本、发布工具、许可证审计、PDF 抓取与文档加固**：在 `setup.sh` 中补齐目标文件删除失败校验（`rm -f || return 1`）、`curl 8.14.x` 4xx 误返 `0` 防护以及 `wget` HTTPS 跳降 HTTP 重定向拦截；使 `release_build.py prepare-version` 在写盘前于内存中完成全部清单校验渲染、在 Windows 上提前拒绝 Unix 专属的帮助快照刷新，并在任意下游失败时自动回滚所有已改文件；在 `license_overlay.py` 中按 `(name, version)` 为全部 18 个上游许可证包独立固定 commit 与校验哈希；URL PDF 抓取直接移动字节缓冲区且在提取失败时仍保留原始 PDF 供 Compare 使用；统一澄清未签名构建、macOS ad hoc 签名及独立 `markitai serve` 后台更新检查说明。
+
 ## [2.5.0] - 2026-12-11
 
 Windows 原生桌面端统一与核心文档转换质量、对照视图体验全面升级版本：以纯 C11/Win32/WebView2 原生外壳和多语言 WiX v5 MSI 安装包（`markitai-<ver>-amd64.msi`）取代 Go/NSIS 桌面壳，在对照视图中支持 PDF URL 直接交互预览、PDF 表格单元格级联动及书签大纲联动 Markdown，并合入五轮真实语料库转换质量打磨，全面提升 PDF（Form XObject 表格、CFF/Type1C 编码、TeX 数学字形、稀疏 `ToUnicode`、窄分栏排版、全文断词还原）、`.msg`（Exchange 发件人头、CJK 代码页、压缩 RTF/HTML）、`.xlsx`/`.xlsb` 文本框、`.ppt` Symbol/Wingdings、`.ods`/`.odt`/`.doc` 批注与内嵌对象、RTF 组内 `\*` 及 PPTX 演讲者备注转换效果。获取 2.5.0 请运行 `markitai update`（2.2.0 及以后）、在 macOS 桌面端点击「检查更新…」，或按原来的安装方式更新：重新运行安装命令，或执行 `uv tool upgrade markitai` / `pip install -U markitai`。
