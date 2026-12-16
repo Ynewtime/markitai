@@ -518,3 +518,85 @@ fn coexisting_cli_and_desktop_do_not_interrupt_each_others_running_jobs() {
     );
     cli.stop();
 }
+
+#[cfg(unix)]
+#[test]
+fn supervised_signals_bound_port_on_ready_fd_and_never_when_bind_fails() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let spawn_with_ready_pipe = |root: &Path, port: u16| {
+        let (mut ready_r, ready_w) = std::io::pipe().unwrap();
+        let ready_w_fd = ready_w.as_raw_fd();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_markitai"));
+        command
+            .args([
+                "serve",
+                "--supervised",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--no-open",
+            ])
+            .env("HOME", root)
+            .env("MARKITAI_HOME", root.join("home"))
+            .env("MARKITAI_LANG", "en")
+            .env("MARKITAI_NO_UPDATE_CHECK", "1")
+            .env("MARKITAI_SERVE_TOKEN", TOKEN)
+            .env("MARKITAI_READY_FD", "3")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: only async-signal-safe `dup2`/`fcntl` are called in the child before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(ready_w_fd, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        drop(ready_w);
+        let mut signal = String::new();
+        ready_r.read_to_string(&mut signal).unwrap();
+        (child, signal)
+    };
+
+    // 1. Successful bind writes `ready <port>\n` matching the actual listening port.
+    let temp = tempfile::tempdir().unwrap();
+    let (mut child, signal) = spawn_with_ready_pipe(temp.path(), 0);
+    let port_str = signal
+        .trim()
+        .strip_prefix("ready ")
+        .unwrap_or_else(|| panic!("expected `ready <port>`, got {signal:?}"));
+    let port: u16 = port_str.parse().unwrap();
+    assert_ne!(port, 0);
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "supervised server exited {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. Occupied port fails before `signal_ready` and closes the pipe with zero bytes.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = occupied.local_addr().unwrap().port();
+    let temp2 = tempfile::tempdir().unwrap();
+    let (mut failed_child, failed_signal) = spawn_with_ready_pipe(temp2.path(), busy_port);
+    drop(failed_child.stdin.take());
+    let failed_out = failed_child.wait_with_output().unwrap();
+    assert!(!failed_out.status.success());
+    assert!(
+        failed_signal.is_empty(),
+        "expected empty ready pipe on bind failure, got {failed_signal:?}"
+    );
+    drop(occupied);
+}

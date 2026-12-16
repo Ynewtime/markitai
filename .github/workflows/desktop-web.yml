@@ -333,6 +333,14 @@ jobs:
           Check ($listens.Count -gt 0) 'the listens are audited'
           Check (@($listens | Where-Object { $_.Address -notin '127.0.0.1', '::1' }).Count -eq 0) 'the app and its server listen on loopback alone, so the firewall never asks'
 
+          $msiUpgradeLog = Join-Path $out 'msi-upgrade.log'
+          $upgrader = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiUpgradeLog`"") -Wait -PassThru
+          Check ($upgrader.ExitCode -eq 0) "in-place MSI upgrade exits 0 ($($upgrader.ExitCode))"
+          $arp = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } |
+            Where-Object { $_.DisplayName -eq 'Markitai' })
+          Check ($arp.Count -eq 1) "Add/Remove Programs keeps a single Markitai entry after upgrade ($($arp.Count))"
+
           $msiUninstallLog = Join-Path $out 'msi-uninstall.log'
           $uninstaller = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiUninstallLog`"") -Wait -PassThru
           Check ($uninstaller.ExitCode -eq 0) "msiexec /x exits 0 ($($uninstaller.ExitCode))"
@@ -340,6 +348,56 @@ jobs:
           Check (-not (Test-Path $dir)) 'the uninstaller removes the app'
           Check (-not (Test-Path $shortcut)) 'and its Start menu shortcut'
           Check (Test-Path (Join-Path $isolated.APPDATA 'Markitai')) "and leaves the app's data"
+
+          # Verify embedded zh-CN transform (LCID 2052) installs and uninstalls cleanly.
+          $msiZhLog = Join-Path $out 'msi-zh-install.log'
+          $zhInstaller = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", 'TRANSFORMS=:2052', '/qn', '/l*v', "`"$msiZhLog`"") -Wait -PassThru
+          Check ($zhInstaller.ExitCode -eq 0) "zh-CN transform MSI install exits 0 ($($zhInstaller.ExitCode))"
+          Check ((Test-Path $exe) -and (Test-Path "$dir\bin\markitai.exe")) 'zh-CN transform install deploys Markitai.exe and bin\markitai.exe'
+          $zhUninstaller = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn') -Wait -PassThru
+          Check ($zhUninstaller.ExitCode -eq 0) "zh-CN transform MSI uninstall exits 0 ($($zhUninstaller.ExitCode))"
+          for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
+          Check (-not (Test-Path $dir)) 'zh-CN transform uninstall removes the app'
+
+          # Verify legacy NSIS migration preserves custom install directory, runs deferred uninstaller, and clears old ARP key.
+          $legacyWork = Join-Path $env:RUNNER_TEMP 'markitai-legacy-work'
+          $legacyDir = Join-Path $env:RUNNER_TEMP 'markitai-legacy-nsis'
+          New-Item -ItemType Directory -Force $legacyWork, $legacyDir | Out-Null
+          Set-Content -Path (Join-Path $legacyDir 'legacy-marker.txt') -Value 'old-nsis' -Encoding ASCII
+          $legacyStub = Join-Path $legacyWork 'legacy-uninst.exe'
+          Add-Type -OutputType ConsoleApplication -OutputAssembly $legacyStub -TypeDefinition @'
+          using System;
+          using System.IO;
+          public static class LegacyUninstStub {
+              public static int Main(string[] args) {
+                  string joined = string.Join(" ", args);
+                  File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "nsis-migrated.txt"), joined);
+                  foreach (string a in args) {
+                      if (a.StartsWith("_?=")) {
+                          string marker = Path.Combine(a.Substring(3), "legacy-marker.txt");
+                          if (File.Exists(marker)) File.Delete(marker);
+                      }
+                  }
+                  return 0;
+              }
+          }
+          '@
+          $legacyKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.markitai.app'
+          New-Item -Path $legacyKey -Force | Out-Null
+          Set-ItemProperty -Path $legacyKey -Name 'InstallLocation' -Value $legacyDir
+          Set-ItemProperty -Path $legacyKey -Name 'UninstallString' -Value "`"$legacyStub`""
+          $msiNsisLog = Join-Path $out 'msi-nsis-migrate.log'
+          $nsisMigrator = Start-Process msiexec.exe -ArgumentList @('/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$msiNsisLog`"") -Wait -PassThru
+          Check ($nsisMigrator.ExitCode -eq 0) "legacy NSIS migration MSI install exits 0 ($($nsisMigrator.ExitCode))"
+          $legacyProof = Join-Path $legacyWork 'nsis-migrated.txt'
+          Check ((Test-Path $legacyProof) -and ((Get-Content -Raw $legacyProof) -match '/S') -and ((Get-Content -Raw $legacyProof) -match [regex]::Escape("_?=$legacyDir"))) 'deferred legacy NSIS uninstaller ran with /S _?=<dir>'
+          Check (-not (Test-Path (Join-Path $legacyDir 'legacy-marker.txt'))) 'legacy NSIS marker removed before MSI files installed'
+          Check ((Test-Path (Join-Path $legacyDir 'Markitai.exe')) -and (Test-Path (Join-Path $legacyDir 'bin\markitai.exe'))) 'MSI preserved custom legacy NSIS install directory'
+          Check (-not (Test-Path $legacyKey)) 'legacy NSIS ARP registry key removed'
+          $nsisUninstaller = Start-Process msiexec.exe -ArgumentList @('/x', "`"$($msi.FullName)`"", '/qn') -Wait -PassThru
+          Check ($nsisUninstaller.ExitCode -eq 0) "post-migration MSI uninstall exits 0 ($($nsisUninstaller.ExitCode))"
+          for ($i = 0; $i -lt 60 -and (Test-Path (Join-Path $legacyDir 'Markitai.exe')); $i++) { Start-Sleep -Milliseconds 500 }
+          Check (-not (Test-Path (Join-Path $legacyDir 'Markitai.exe'))) 'post-migration MSI uninstall removes migrated Markitai.exe'
           if ($failures) { throw "$failures check(s) failed" }
       - name: Keep the evidence
         if: always()

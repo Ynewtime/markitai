@@ -71,14 +71,16 @@
                   Execute="immediate"
                   Return="ignore" />
 
-    <!-- Synchronously uninstall legacy NSIS build before installing MSI files so Add/Remove Programs has a single entry. -->
+    <!-- Synchronously uninstall legacy NSIS build inside the install transaction (deferred, before InstallFiles)
+         so cancelled/aborted installs never remove the legacy app and Add/Remove Programs has a single entry. -->
     <CustomAction Id="SetUninstallLegacyNsisCmd"
-                  Property="WixQuietExec64CmdLine"
+                  Property="UninstallLegacyNsis"
                   Value="[LEGACY_NSIS_UNINSTALLER] /S _?=[LEGACY_NSIS_DIR]" />
     <CustomAction Id="UninstallLegacyNsis"
                   BinaryRef="Wix4UtilCA_X64"
                   DllEntry="WixQuietExec64"
-                  Execute="immediate"
+                  Execute="deferred"
+                  Impersonate="yes"
                   Return="ignore" />
 
     <InstallExecuteSequence>
@@ -86,12 +88,13 @@
       <Custom Action="SetExistingExeFromNsis" After="SetExistingExeFromMsi" Condition="NOT EXISTING_EXE AND LEGACY_NSIS_DIR AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="SetQuitRunningCmd" Before="QuitRunningMarkitai" Condition="EXISTING_EXE AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="QuitRunningMarkitai" Before="InstallValidate" Condition="EXISTING_EXE AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="SetUninstallLegacyNsisCmd" After="QuitRunningMarkitai" Condition="NOT Installed AND LEGACY_NSIS_UNINSTALLER AND LEGACY_NSIS_DIR" />
-      <Custom Action="UninstallLegacyNsis" After="SetUninstallLegacyNsisCmd" Condition="NOT Installed AND LEGACY_NSIS_UNINSTALLER AND LEGACY_NSIS_DIR" />
+      <Custom Action="SetUninstallLegacyNsisCmd" Before="UninstallLegacyNsis" Condition="NOT Installed AND LEGACY_NSIS_UNINSTALLER AND LEGACY_NSIS_DIR" />
+      <Custom Action="UninstallLegacyNsis" Before="InstallFiles" Condition="NOT Installed AND LEGACY_NSIS_UNINSTALLER AND LEGACY_NSIS_DIR" />
     </InstallExecuteSequence>
 
-    <!-- Preserve previous install directory when upgrading. -->
-    <SetDirectory Id="INSTALLFOLDER" Value="[PREV_INSTALLFOLDER]" Condition="PREV_INSTALLFOLDER AND NOT Installed" />
+    <!-- Preserve previous install directory when upgrading or migrating from legacy NSIS. -->
+    <SetDirectory Id="INSTALLFOLDER" Action="SetInstallFolderFromMsi" Value="[PREV_INSTALLFOLDER]" Condition="PREV_INSTALLFOLDER AND NOT Installed" />
+    <SetDirectory Id="INSTALLFOLDER" Action="SetInstallFolderFromNsis" Value="[LEGACY_NSIS_DIR]" Condition="NOT PREV_INSTALLFOLDER AND LEGACY_NSIS_DIR AND NOT Installed" />
 
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />

@@ -225,6 +225,12 @@ STALE_VERSION_EXEMPT = ("*.test.ts", "scripts/test_*.py", "scripts/release_build
                         "crates/markitai-cli/src/server/web/package.json",
                         "crates/markitai-cli/src/server/web/package-lock.json")
 
+# Files that `prepare_version` itself updates; excluded from the preflight scan so
+# stale references elsewhere abort before mutating the checkout.
+PREPARED_VERSION_FILES = ("Cargo.toml", "bindings/python/pyproject.toml", "bindings/node/package.json",
+                          "desktop/native/app.json", "server.json",
+                          "crates/markitai-cli/tests/fixtures/help_en.txt")
+
 
 def npm_version(cargo):
     """The npm form of a Cargo version: 2.0.0-dev -> 2.0.0-dev.0; others as they are."""
@@ -261,15 +267,18 @@ def set_versions(root, version):
     return old
 
 
-def stale_versions(root, old):
-    """Tracked files outside STALE_VERSION_EXEMPT that still name the old version, with line numbers."""
+def stale_versions(root, old, exclude=()):
+    """Tracked files outside STALE_VERSION_EXEMPT (and `exclude`) that still name the old version, with line numbers."""
     spellings = sorted({old, python_version(old), npm_version(old)}, key=len, reverse=True)
     # Not part of a longer number: 192.0.0.8 does not name 2.0.0.
     pattern = re.compile(r"(?<![\d.])(?:" + "|".join(map(re.escape, spellings)) + r")(?!\d|\.\d)")
+    excluded = set(exclude)
     names = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode("utf-8").split("\0")
     found = []
     for name in filter(None, names):
         path = root / name
+        if name in excluded:
+            continue
         if any(PurePosixPath(name).match(glob) or fnmatch.fnmatch(name, glob) for glob in STALE_VERSION_EXEMPT):
             continue
         if not path.is_file() or path.is_symlink():
@@ -289,8 +298,15 @@ def prepare_version(root, version, run_cargo=True):
         version = version[1:]
     if version.endswith("-dev"):
         raise SystemExit(f"{version} is a development version, not a release")
-    if workspace_version((root / "Cargo.toml").read_text(encoding="utf-8")) == version:
+    python_version(version)
+    old = workspace_version((root / "Cargo.toml").read_text(encoding="utf-8"))
+    if old == version:
         raise SystemExit(f"The workspace is already at {version}")
+    stale = stale_versions(root, old, exclude=PREPARED_VERSION_FILES)
+    for line in stale:
+        print(line)
+    if stale:
+        raise SystemExit(f"{len(stale)} lines still name {old}; update them before running prepare-version")
     old = set_versions(root, version)
     if run_cargo:
         # Only the workspace's own entries in Cargo.lock change.

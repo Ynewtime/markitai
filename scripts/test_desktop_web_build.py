@@ -357,6 +357,12 @@ class RegistryTests(unittest.TestCase):
         # Multi-language transforms require one shared ProductCode across cultures and IgnoreLanguage="yes".
         self.assertIn('ProductCode="$(var.ProductCode)"', wxs_text)
         self.assertIn('IgnoreLanguage="yes"', wxs_text)
+        # Legacy NSIS uninstall must be deferred inside the install transaction (never immediate pre-InstallValidate),
+        # and multiple SetDirectory elements for INSTALLFOLDER must have distinct Action names.
+        self.assertIn('Property="UninstallLegacyNsis"', wxs_text)
+        self.assertIn('Execute="deferred"', wxs_text)
+        self.assertIn('Action="SetInstallFolderFromMsi"', wxs_text)
+        self.assertIn('Action="SetInstallFolderFromNsis"', wxs_text)
         # Never force-close Markitai.exe (same basename as independent CLI conversions) or delete Uninstall.exe.
         self.assertNotIn("CloseApplication", wxs_text)
         self.assertNotIn('Name="Uninstall.exe"', wxs_text)

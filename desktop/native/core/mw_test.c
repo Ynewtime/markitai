@@ -433,11 +433,20 @@ TEST(env_and_log_tail) {
 #endif
     assert(foo_count == 1 && strcmp(mw_env_get(&fb, "FOO"), "new") == 0);
 
-    /* mw_build_child_env also deduplicates duplicate keys (last wins) */
-    char *dup_items[] = { (char *)"PATH=/usr/bin", (char *)"PATH=/opt/homebrew/bin:/usr/bin", (char *)"LANG=en_US.UTF-8", NULL };
-    mw_env_t dup_login = { .items = dup_items, .count = 3 };
+    /* mw_build_child_env also deduplicates duplicate keys (last wins) and strips ready-pipe vars */
+    char *dup_items[] = {
+        (char *)"PATH=/usr/bin",
+        (char *)"PATH=/opt/homebrew/bin:/usr/bin",
+        (char *)"LANG=en_US.UTF-8",
+        (char *)"MARKITAI_READY_FD=9",
+        (char *)"MARKITAI_READY_HANDLE=1234",
+        NULL
+    };
+    mw_env_t dup_login = { .items = dup_items, .count = 5 };
     mw_env_t dedup_child;
     mw_build_child_env(&dup_login, "tok1", "en", mkhome, &dedup_child);
+    assert(mw_env_get(&dedup_child, "MARKITAI_READY_FD") == NULL);
+    assert(mw_env_get(&dedup_child, "MARKITAI_READY_HANDLE") == NULL);
     int child_path_count = 0;
     const char *child_first_path = NULL;
     for (size_t i = 0; i < dedup_child.count; i++) {
@@ -455,6 +464,19 @@ TEST(env_and_log_tail) {
     const char *raw_log = "partial\nline with secret123456 inside\n  ";
     mw_log_tail_format(raw_log, strlen(raw_log), true, "secret123456", tail, sizeof(tail));
     assert(strcmp(tail, "line with [redacted] inside") == 0);
+
+    /* Sidecar ready-pipe protocol validation */
+    assert(mw_parse_ready_signal("ready\n", 6, 23601));
+    assert(mw_parse_ready_signal("ready\r\n", 7, 23601));
+    assert(mw_parse_ready_signal("ready 23601\n", 12, 23601));
+    assert(mw_parse_ready_signal("ready 23601\r\n", 13, 23601));
+    assert(!mw_parse_ready_signal("ready 23602\n", 12, 23601));
+    assert(!mw_parse_ready_signal("ready 23601", 11, 23601));
+    assert(!mw_parse_ready_signal("ready \n", 7, 23601));
+    assert(!mw_parse_ready_signal("ready 99999\n", 12, 23601));
+    assert(!mw_parse_ready_signal("ready 23601x\n", 13, 23601));
+    assert(!mw_parse_ready_signal("nope\n", 5, 23601));
+    assert(!mw_parse_ready_signal("ready 23601\n", 12, 0));
 }
 
 typedef struct {

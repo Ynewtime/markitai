@@ -156,10 +156,18 @@ class PrepareVersionTests(unittest.TestCase):
     def test_sets_every_manifest_and_lists_what_still_names_the_old_version(self):
         with tempfile.TemporaryDirectory() as directory:
             root, old = self.copy(directory)
+            # Preflight catches stale version strings in non-manifest files before mutating anything.
             with contextlib.redirect_stdout(io.StringIO()) as printed, self.assertRaises(SystemExit) as raised:
                 release_build.prepare_version(root, "v9.8.7", run_cargo=False)
             self.assertIn("1 lines still name", str(raised.exception))
             self.assertEqual(printed.getvalue().strip(), f"docs/guide.md:1: {old}")
+            self.assertEqual(release_build.workspace_version((root / "Cargo.toml").read_text(encoding="utf-8")), old)
+            self.assertEqual(json.loads((root / "desktop/native/app.json").read_text(encoding="utf-8"))["version"], old)
+
+            # Once stale references are updated, prepare_version updates every manifest cleanly.
+            (root / "docs/guide.md").write_text("This is 9.8.7.\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                release_build.prepare_version(root, "v9.8.7", run_cargo=False)
             self.assertEqual(check_versions(root, "v9.8.7")["python_version"], "9.8.7")
             package = json.loads((root / "bindings/node/package.json").read_text(encoding="utf-8"))
             self.assertEqual(package["version"], "9.8.7")
@@ -169,7 +177,6 @@ class PrepareVersionTests(unittest.TestCase):
             self.assertEqual((server["version"], server["packages"][0]["version"]), ("9.8.7", "9.8.7"))
             self.assertIn({"--from": "markitai==9.8.7"},
                           [{item["name"]: item["value"]} for item in server["packages"][0]["runtimeArguments"]])
-            (root / "docs/guide.md").write_text("This is 9.8.7.\n", encoding="utf-8")
             self.assertEqual(release_build.stale_versions(root, old), [])
             with self.assertRaises(SystemExit):
                 release_build.prepare_version(root, "9.8.7", run_cargo=False)

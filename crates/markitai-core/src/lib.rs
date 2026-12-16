@@ -778,11 +778,6 @@ fn convert_inner(
                 document
             }
             fetch::FetchContent::Pdf(downloaded) => {
-                if let Some(capture) = capture
-                    && downloaded.bytes.len() <= page_capture::MAX_CAPTURED_PDF_BYTES
-                {
-                    capture.pdf = Some(downloaded.bytes.clone());
-                }
                 pdf_input = true;
                 pdf_media_requested = config::enabled(&cfg, "/ocr/enabled")
                     || config::enabled(&cfg, "/screenshot/enabled");
@@ -807,6 +802,11 @@ fn convert_inner(
                     // Config-only screenshot_only does not turn on PDF capture.
                     formats::extract_pdf_with_config(&downloaded.bytes, &cfg)?
                 };
+                if let Some(capture) = capture
+                    && downloaded.bytes.len() <= page_capture::MAX_CAPTURED_PDF_BYTES
+                {
+                    capture.pdf = Some(downloaded.bytes);
+                }
                 document.warnings.extend(downloaded.warnings);
                 document.metadata.insert("format".into(), "PDF".into());
                 document

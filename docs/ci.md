@@ -33,8 +33,8 @@ On failed tag runs, use **Re-run failed jobs** within 14 days (never start a fre
 
 ### The release commit
 
-1. Run `python3 scripts/release_build.py prepare-version X.Y.Z` (updates `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `bindings/node/package.json`, `server.json`, `desktop/native/app.json`, `help_en.txt` and lists stale version strings).
-2. Update any flagged guide lines until `prepare-version` finishes clean.
+1. Run `python3 scripts/release_build.py prepare-version X.Y.Z` (preflights tracked files for stale references to the previous version before mutating manifests, then updates `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `bindings/node/package.json`, `server.json`, `desktop/native/app.json`, and `help_en.txt`).
+2. If preflight flags stale guide lines, update them and re-run `prepare-version` until it finishes clean.
 3. Move `.local/changelog-unreleased[.zh].md` into `CHANGELOG[.zh].md` under `## [X.Y.Z] - YYYY-MM-DD` and verify with `release_build.py notes --version X.Y.Z --output notes.md`.
 4. Run `release_build.py version --tag vX.Y.Z` and `python3 scripts/check.py`, commit & push `main`, run a dry run (`gh workflow run release.yml --ref main`), then push annotated tag `vX.Y.Z`.
 

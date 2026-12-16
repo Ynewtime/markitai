@@ -512,11 +512,11 @@ async fn await_rehydrate(
     next.run(request).await
 }
 
-/// Signals the supervising desktop wrapper via `MARKITAI_READY_FD` right
-/// before `axum::serve` enters its accept loop so readiness has zero polling
-/// delay.
+/// Signals the supervising desktop wrapper via its private inherited ready pipe
+/// right before `axum::serve` enters its accept loop, proving this child owns
+/// the bound loopback port before the wrapper sends the bearer token.
 #[cfg(unix)]
-fn signal_ready() {
+fn signal_ready(port: u16) {
     use std::io::Write;
     use std::os::fd::FromRawFd;
     let Some(fd) = std::env::var("MARKITAI_READY_FD")
@@ -526,14 +526,32 @@ fn signal_ready() {
     else {
         return;
     };
-    // SAFETY: the supervising parent (`Markitai Web`) passed this dedicated
-    // write-end pipe descriptor via `ExtraFiles` and `MARKITAI_READY_FD`.
+    // SAFETY: the supervising parent (`Markitai`) passed this dedicated
+    // write-end pipe descriptor via `dup2(..., 3)` and `MARKITAI_READY_FD`.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let _ = file.write_all(b"ready\n");
+    let _ = writeln!(file, "ready {port}");
 }
 
-#[cfg(not(unix))]
-fn signal_ready() {}
+#[cfg(windows)]
+fn signal_ready(port: u16) {
+    use std::io::Write;
+    use std::os::windows::io::FromRawHandle;
+    let Some(raw) = std::env::var("MARKITAI_READY_HANDLE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&h| h != 0)
+    else {
+        return;
+    };
+    // SAFETY: the supervising parent (`Markitai`) passed this inheritable
+    // anonymous-pipe write handle via `CreateProcessW` and `MARKITAI_READY_HANDLE`.
+    let mut file =
+        unsafe { std::fs::File::from_raw_handle(raw as std::os::windows::io::RawHandle) };
+    let _ = writeln!(file, "ready {port}");
+}
+
+#[cfg(not(any(unix, windows)))]
+fn signal_ready(_port: u16) {}
 
 async fn serve(
     cfg: Value,
@@ -754,7 +772,7 @@ async fn serve(
     let shutdown_state = state.clone();
     let mut restart_requested = state.update.restart.subscribe();
     if options.supervised {
-        signal_ready();
+        signal_ready(address.port());
     }
     let outcome = axum::serve(
         listener,

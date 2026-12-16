@@ -501,6 +501,9 @@ int mw_http_get_json(uint16_t port, const char *path, const char *header_name,
 /* ---- Log tail & redaction ---- */
 void mw_log_tail_format(const char *data, size_t len, bool cut, const char *token, char *out, size_t cap);
 
+/* ---- Sidecar readiness protocol ---- */
+bool mw_parse_ready_signal(const char *buf, size_t len, uint16_t expected_port);
+
 /* ---- Sidecar supervisor ---- */
 typedef struct mw_sidecar mw_sidecar_t;
 typedef void (*mw_phase_cb)(const mw_phase_t *phase, void *ctx);

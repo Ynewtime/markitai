@@ -376,7 +376,8 @@ void mw_build_child_env(const mw_env_t *login, const char *token, const char *la
         if (has_prefix_ci(kv, nlen, "MARKITAI_SERVE_") ||
             has_prefix_ci(kv, nlen, "MYGO_") ||
             eq_ci_n(kv, nlen, "MARKITAI_HOME") ||
-            eq_ci_n(kv, nlen, "MARKITAI_READY_FD")) {
+            eq_ci_n(kv, nlen, "MARKITAI_READY_FD") ||
+            eq_ci_n(kv, nlen, "MARKITAI_READY_HANDLE")) {
             continue;
         }
         (void)env_put(out, kv);

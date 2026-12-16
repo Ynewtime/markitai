@@ -276,21 +276,24 @@ download() {
         https://*) _secure=true ;;
         *) _secure=false ;;
     esac
+    rm -f "$2"
     if command -v curl >/dev/null 2>&1; then
         if [ "$_secure" = true ]; then
-            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1" || return 1
         else
-            curl -fsSL --retry 3 -o "$2" "$1"
+            curl -fsSL --retry 3 -o "$2" "$1" || return 1
         fi
     elif command -v wget >/dev/null 2>&1; then
         if [ "$_secure" = true ]; then
-            wget --https-only -q -O "$2" "$1"
+            wget --https-only -q -O "$2" "$1" || return 1
         else
-            wget -q -O "$2" "$1"
+            wget -q -O "$2" "$1" || return 1
         fi
     else
         fail "$(msg error_download_tool)"
     fi
+    # Guard against curl 8.14.x returning 0 on HTTP 4xx with --retry without writing the file.
+    [ -s "$2" ]
 }
 
 sha256_of() {

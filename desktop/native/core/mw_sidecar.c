@@ -208,6 +208,30 @@ static void sidecar_post(mw_sidecar_t *sc, const mw_event_t *ev) {
     mw_mutex_unlock(&sc->mu);
 }
 
+bool mw_parse_ready_signal(const char *buf, size_t len, uint16_t expected_port) {
+    if (!buf || len == 0 || expected_port == 0) return false;
+    const char *nl = (const char *)memchr(buf, '\n', len);
+    if (!nl) return false;
+    size_t line_len = (size_t)(nl - buf);
+    if (line_len > 0 && buf[line_len - 1] == '\r') {
+        line_len--;
+    }
+    if (line_len == 5 && memcmp(buf, "ready", 5) == 0) {
+        return true;
+    }
+    if (line_len > 6 && memcmp(buf, "ready ", 6) == 0) {
+        unsigned long port = 0;
+        for (size_t i = 6; i < line_len; i++) {
+            unsigned char ch = (unsigned char)buf[i];
+            if (ch < '0' || ch > '9') return false;
+            port = port * 10ul + (unsigned long)(ch - '0');
+            if (port > 65535ul) return false;
+        }
+        return port == (unsigned long)expected_port;
+    }
+    return false;
+}
+
 static bool probe_ready(const mw_child_t *c) {
     char auth[128];
     snprintf(auth, sizeof(auth), "Bearer %s", c->token);
@@ -262,6 +286,7 @@ typedef struct {
     mw_sidecar_t *sc;
     mw_child_t child;
     int64_t log_from;
+    HANDLE ready_r;
     proc_state_t *ps;
 } await_ctx_t;
 
@@ -270,20 +295,58 @@ static unsigned __stdcall await_ready_thread_win(void *arg) {
     mw_sidecar_t *sc = a->sc;
     int64_t deadline = sidecar_now_ms() + (int64_t)sc->ready_timeout_sec * 1000;
     int delay_ms = 2;
-
-    if (!mw_atomic_load(&a->ps->cancelled) && probe_ready(&a->child)) {
-        mw_event_t ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.kind = MW_EV_READY;
-        ev.pid = a->child.pid;
-        sidecar_post(sc, &ev);
-        proc_state_release(a->ps);
-        free(a);
-        sidecar_worker_exit(sc);
-        return 0;
-    }
+    char ready_buf[64];
+    size_t ready_len = 0;
+    bool child_ready = false;
+    bool pipe_done = false;
 
     while (!mw_atomic_load(&a->ps->cancelled)) {
+        if (!child_ready && !pipe_done && a->ready_r != INVALID_HANDLE_VALUE) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(a->ready_r, NULL, 0, NULL, &avail, NULL)) {
+                CloseHandle(a->ready_r);
+                a->ready_r = INVALID_HANDLE_VALUE;
+                pipe_done = true;
+            } else if (avail > 0) {
+                DWORD want = (DWORD)(sizeof(ready_buf) - 1 - ready_len);
+                if (want > 0) {
+                    DWORD got = 0;
+                    if (ReadFile(a->ready_r, ready_buf + ready_len, want, &got, NULL) && got > 0) {
+                        ready_len += (size_t)got;
+                        ready_buf[ready_len] = '\0';
+                        if (mw_parse_ready_signal(ready_buf, ready_len, a->child.port)) {
+                            child_ready = true;
+                            CloseHandle(a->ready_r);
+                            a->ready_r = INVALID_HANDLE_VALUE;
+                            delay_ms = 2;
+                        } else if (memchr(ready_buf, '\n', ready_len) != NULL ||
+                                   ready_len >= sizeof(ready_buf) - 1) {
+                            CloseHandle(a->ready_r);
+                            a->ready_r = INVALID_HANDLE_VALUE;
+                            pipe_done = true;
+                        }
+                    } else {
+                        CloseHandle(a->ready_r);
+                        a->ready_r = INVALID_HANDLE_VALUE;
+                        pipe_done = true;
+                    }
+                } else {
+                    CloseHandle(a->ready_r);
+                    a->ready_r = INVALID_HANDLE_VALUE;
+                    pipe_done = true;
+                }
+            }
+        }
+
+        if (child_ready && probe_ready(&a->child)) {
+            mw_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = MW_EV_READY;
+            ev.pid = a->child.pid;
+            sidecar_post(sc, &ev);
+            break;
+        }
+
         int64_t now = sidecar_now_ms();
         if (now >= deadline) {
             mw_event_t ev;
@@ -295,23 +358,15 @@ static unsigned __stdcall await_ready_thread_win(void *arg) {
             break;
         }
         int wait_ms = delay_ms;
+        if (!child_ready && wait_ms > 20) wait_ms = 20;
         if (deadline - now < wait_ms) wait_ms = (int)(deadline - now);
         if (wait_ms < 1) wait_ms = 1;
         Sleep((DWORD)wait_ms);
-
-        if (mw_atomic_load(&a->ps->cancelled)) break;
-        if (probe_ready(&a->child)) {
-            mw_event_t ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.kind = MW_EV_READY;
-            ev.pid = a->child.pid;
-            sidecar_post(sc, &ev);
-            break;
-        }
         delay_ms *= 2;
         if (delay_ms > 100) delay_ms = 100;
     }
 
+    if (a->ready_r != INVALID_HANDLE_VALUE) CloseHandle(a->ready_r);
     proc_state_release(a->ps);
     free(a);
     sidecar_worker_exit(sc);
@@ -431,13 +486,21 @@ static HANDLE open_serve_log_win(mw_sidecar_t *sc) {
     return h;
 }
 
-static wchar_t *build_win_env_block(const mw_env_t *env) {
+static wchar_t *build_win_env_block(const mw_env_t *env, const char *extra) {
     size_t total = 2; /* trailing double-NUL */
-    wchar_t **witems = (wchar_t **)calloc(env->count ? env->count : 1, sizeof(wchar_t *));
+    size_t cap = env->count + (extra && extra[0] ? 1 : 0);
+    wchar_t **witems = (wchar_t **)calloc(cap ? cap : 1, sizeof(wchar_t *));
     if (!witems) return NULL;
     size_t wcount = 0;
     for (size_t i = 0; i < env->count; i++) {
         wchar_t *w = mw_utf8_to_wide(env->items[i]);
+        if (w) {
+            witems[wcount++] = w;
+            total += wcslen(w) + 1;
+        }
+    }
+    if (extra && extra[0]) {
+        wchar_t *w = mw_utf8_to_wide(extra);
         if (w) {
             witems[wcount++] = w;
             total += wcslen(w) + 1;
@@ -513,18 +576,12 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
         return true;
     }
 
-    mw_env_t cenv;
-    mw_build_child_env(&sc->env, token, texts->lang_code, mk_home, &cenv);
-    wchar_t *wenv = build_win_env_block(&cenv);
-    mw_env_free(&cenv);
-
     SECURITY_ATTRIBUTES sa_pipe;
     memset(&sa_pipe, 0, sizeof(sa_pipe));
     sa_pipe.nLength = sizeof(sa_pipe);
     sa_pipe.bInheritHandle = TRUE;
     HANDLE stdin_r = INVALID_HANDLE_VALUE, stdin_w = INVALID_HANDLE_VALUE;
     if (!CreatePipe(&stdin_r, &stdin_w, &sa_pipe, 0)) {
-        free(wenv);
         CloseHandle(hlog);
         free(wprog);
         out_ev->kind = MW_EV_SPAWN_FAILED;
@@ -533,6 +590,27 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
         return true;
     }
     SetHandleInformation(stdin_w, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE ready_r = INVALID_HANDLE_VALUE, ready_w = INVALID_HANDLE_VALUE;
+    if (!CreatePipe(&ready_r, &ready_w, &sa_pipe, 0)) {
+        CloseHandle(stdin_r);
+        CloseHandle(stdin_w);
+        CloseHandle(hlog);
+        free(wprog);
+        out_ev->kind = MW_EV_SPAWN_FAILED;
+        out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "CreatePipe ready failed (%lu)", (unsigned long)GetLastError());
+        return true;
+    }
+    SetHandleInformation(ready_r, HANDLE_FLAG_INHERIT, 0);
+
+    char ready_env[64];
+    snprintf(ready_env, sizeof(ready_env), "MARKITAI_READY_HANDLE=%llu",
+             (unsigned long long)(uintptr_t)ready_w);
+    mw_env_t cenv;
+    mw_build_child_env(&sc->env, token, texts->lang_code, mk_home, &cenv);
+    wchar_t *wenv = build_win_env_block(&cenv, ready_env);
+    mw_env_free(&cenv);
 
     char cmd_u8[1280];
     snprintf(cmd_u8, sizeof(cmd_u8), "\"%s\" serve --supervised --host 127.0.0.1 --port %u",
@@ -559,6 +637,7 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
     DWORD spawn_err = ok ? 0 : GetLastError();
 
     CloseHandle(stdin_r);
+    CloseHandle(ready_w);
     CloseHandle(hlog);
     free(wprog);
     free(wcmd);
@@ -567,6 +646,7 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
 
     if (!ok) {
         CloseHandle(stdin_w);
+        CloseHandle(ready_r);
         out_ev->kind = MW_EV_SPAWN_FAILED;
         out_ev->cause.kind = MW_CAUSE_SPAWN_FAILED;
         snprintf(out_ev->cause.detail, sizeof(out_ev->cause.detail), "CreateProcessW failed (err %lu)", (unsigned long)spawn_err);
@@ -584,6 +664,7 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
     proc_state_t *ps = proc_state_new(child.pid, 3);
     if (!ps || sc->proc_count >= MAX_PROCS) {
         CloseHandle(stdin_w);
+        CloseHandle(ready_r);
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 5000);
         CloseHandle(pi.hProcess);
@@ -610,6 +691,7 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
         actx->sc = sc;
         actx->child = child;
         actx->log_from = log_from;
+        actx->ready_r = ready_r;
         actx->ps = ps;
         sidecar_worker_enter(sc);
         uintptr_t th = _beginthreadex(NULL, 0, await_ready_thread_win, actx, 0, NULL);
@@ -622,6 +704,7 @@ static bool sidecar_spawn(mw_sidecar_t *sc, mw_event_t *out_ev) {
         }
     }
     if (!ready_started) {
+        CloseHandle(ready_r);
         TerminateProcess(ps->hproc, 1);
         WaitForSingleObject(ps->hproc, 5000);
         CloseHandle(sc->procs[proc_idx].stdin_w);
@@ -757,19 +840,10 @@ static void *await_ready_thread(void *arg) {
     mw_sidecar_t *sc = a->sc;
     int64_t deadline = sidecar_now_ms() + (int64_t)sc->ready_timeout_sec * 1000;
     int delay_ms = 2;
-
-    if (!mw_atomic_load(&a->ps->cancelled) && probe_ready(&a->child)) {
-        mw_event_t ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.kind = MW_EV_READY;
-        ev.pid = a->child.pid;
-        sidecar_post(sc, &ev);
-        if (a->ready_r >= 0) close(a->ready_r);
-        proc_state_release(a->ps);
-        free(a);
-        sidecar_worker_exit(sc);
-        return NULL;
-    }
+    char ready_buf[64];
+    size_t ready_len = 0;
+    bool child_ready = false;
+    bool pipe_done = false;
 
     while (!mw_atomic_load(&a->ps->cancelled)) {
         int64_t now = sidecar_now_ms();
@@ -782,40 +856,64 @@ static void *await_ready_thread(void *arg) {
             sidecar_post(sc, &ev);
             break;
         }
-        int wait_ms = delay_ms;
-        if (deadline - now < wait_ms) wait_ms = (int)(deadline - now);
-        if (wait_ms < 1) wait_ms = 1;
 
-        if (a->ready_r >= 0) {
+        if (!child_ready && !pipe_done && a->ready_r >= 0) {
+            int wait_ms = 50;
+            if (deadline - now < wait_ms) wait_ms = (int)(deadline - now);
+            if (wait_ms < 1) wait_ms = 1;
             struct pollfd pfd = { .fd = a->ready_r, .events = POLLIN, .revents = 0 };
             int pr = poll(&pfd, 1, wait_ms);
             if (pr > 0) {
-                char tmp[64];
-                ssize_t r = read(a->ready_r, tmp, sizeof(tmp));
+                size_t cap = sizeof(ready_buf) - 1 - ready_len;
+                ssize_t r = cap > 0 ? read(a->ready_r, ready_buf + ready_len, cap) : 0;
                 if (r > 0) {
+                    ready_len += (size_t)r;
+                    ready_buf[ready_len] = '\0';
+                    if (mw_parse_ready_signal(ready_buf, ready_len, a->child.port)) {
+                        child_ready = true;
+                        close(a->ready_r);
+                        a->ready_r = -1;
+                        delay_ms = 2;
+                    } else if (memchr(ready_buf, '\n', ready_len) != NULL ||
+                               ready_len >= sizeof(ready_buf) - 1) {
+                        close(a->ready_r);
+                        a->ready_r = -1;
+                        pipe_done = true;
+                    }
+                } else if (r == 0 || (r < 0 && errno != EINTR)) {
                     close(a->ready_r);
                     a->ready_r = -1;
-                    delay_ms = 2;
-                } else if (r == 0) {
-                    close(a->ready_r);
-                    a->ready_r = -1;
+                    pipe_done = true;
                 }
             }
-        } else {
-            usleep((useconds_t)wait_ms * 1000);
+            if (!child_ready) continue;
         }
 
-        if (mw_atomic_load(&a->ps->cancelled)) break;
-        if (probe_ready(&a->child)) {
-            mw_event_t ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.kind = MW_EV_READY;
-            ev.pid = a->child.pid;
-            sidecar_post(sc, &ev);
-            break;
+        if (child_ready) {
+            if (mw_atomic_load(&a->ps->cancelled)) break;
+            if (probe_ready(&a->child)) {
+                mw_event_t ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.kind = MW_EV_READY;
+                ev.pid = a->child.pid;
+                sidecar_post(sc, &ev);
+                break;
+            }
+            now = sidecar_now_ms();
+            if (now >= deadline) continue;
+            int wait_ms = delay_ms;
+            if (deadline - now < wait_ms) wait_ms = (int)(deadline - now);
+            if (wait_ms < 1) wait_ms = 1;
+            usleep((useconds_t)wait_ms * 1000);
+            delay_ms *= 2;
+            if (delay_ms > 100) delay_ms = 100;
+        } else {
+            /* Child closed ready_pipe without confirming bind; never probe or leak token. */
+            int wait_ms = 20;
+            if (deadline - now < wait_ms) wait_ms = (int)(deadline - now);
+            if (wait_ms < 1) wait_ms = 1;
+            usleep((useconds_t)wait_ms * 1000);
         }
-        delay_ms *= 2;
-        if (delay_ms > 100) delay_ms = 100;
     }
 
     if (a->ready_r >= 0) close(a->ready_r);
