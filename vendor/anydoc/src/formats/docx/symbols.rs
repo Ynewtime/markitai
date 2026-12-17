@@ -28,6 +28,32 @@ pub fn symbol_char(font: &str, code: &str) -> Option<char> {
     }
 }
 
+/// A legacy presentation glyph, identified by its actual typeface and
+/// byte. In addition to normal Symbol characters, equation slides use
+/// delimiter pieces (Adobe Symbol encoding, Unicode Miscellaneous Technical).
+/// Unrecognized fonts and unmapped glyphs must be left alone.
+pub fn presentation_symbol(font: &str, byte: u8) -> Option<char> {
+    match symbol_face(font)? {
+        "Wingdings" if byte == 0x20 => Some(' '),
+        "Wingdings" => wingdings(byte),
+        "Symbol" => match byte {
+            0xBE => Some('\u{23AF}'), // horizontal line extension
+            0xE6..=0xE8 => char::from_u32(0x239B + u32::from(byte - 0xE6)),
+            0xE9..=0xEB => char::from_u32(0x23A1 + u32::from(byte - 0xE9)),
+            0xEC..=0xEE => char::from_u32(0x23A7 + u32::from(byte - 0xEC)),
+            0xEF => Some('\u{23AA}'),
+            0xF3 => Some('\u{2320}'),
+            0xF4 => Some('\u{23AE}'),
+            0xF5 => Some('\u{2321}'),
+            0xF6..=0xF8 => char::from_u32(0x239E + u32::from(byte - 0xF6)),
+            0xF9..=0xFB => char::from_u32(0x23A4 + u32::from(byte - 0xF9)),
+            0xFC..=0xFE => char::from_u32(0x23AB + u32::from(byte - 0xFC)),
+            _ => symbol_font(byte),
+        },
+        _ => None,
+    }
+}
+
 /// markitai: whether text set in `font` shows that font's glyphs rather than
 /// the characters it holds: the legacy symbol fonts with a table here.
 /// (LibreOffice's OpenSymbol is a Unicode font and is not one of them.)

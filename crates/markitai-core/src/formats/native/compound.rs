@@ -1,4 +1,4 @@
-//! Bounded repair of OLE compound files whose unused mini stream is malformed.
+//! Bounded repair of OLE compound files with malformed unused entries.
 //!
 //! macOS's Word 97 exporter (TextEdit, `textutil -convert doc`) declares a
 //! mini stream and its MiniFAT although every stream is stored in regular
@@ -22,11 +22,12 @@ const STREAM: u8 = 2;
 const ROOT: u8 = 5;
 
 /// A repaired copy of `bytes`, when the file is a compound file this reader
-/// can walk, no stream is stored in its mini stream, and it needs repair: a
+/// can walk. A directory padded with 0xFF gets empty, unreferenced slots.
+/// Otherwise, only when no stream is stored in the mini stream, a
 /// FAT one sector short of the file gets the missing entries in a sector
 /// appended to the copy, and a declared mini stream is detached. `None`
 /// leaves the file as it is.
-pub(super) fn repaired(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn repaired(bytes: &[u8]) -> Option<(Vec<u8>, &'static str)> {
     if bytes.len() < 512 || bytes[..8] != SIGNATURE {
         return None;
     }
@@ -159,19 +160,49 @@ pub(super) fn repaired(bytes: &[u8]) -> Option<Vec<u8>> {
             || next >= file_sectors
             || fat[next] != END_OF_CHAIN
         {
-            directory = Some(current);
+            directory = Some((current, highest));
             break;
         }
         fat[last] = next as u32;
     }
-    let directory = directory?;
+    let (directory, highest) = directory?;
 
-    // Only a file with nothing in the mini stream is repaired.
     let cutoff = u64::from(u32_at(0x38)?);
     let root = offset(*directory.first()?)?;
     if bytes[root + 66] != ROOT {
         return None;
     }
+    // Some older producers pad the last directory sector with FF bytes.
+    // Only replace an entire suffix of unused entries, never a damaged
+    // record in the middle or one that any sibling or child can reach.
+    if added == 0 {
+        let last = offset(*directory.last()?)?;
+        let entries = bytes[last..last + sector].as_chunks::<DIRECTORY_ENTRY>().0;
+        let padding = entries
+            .iter()
+            .rev()
+            .take_while(|e| e.iter().all(|&b| b == 0xff))
+            .count();
+        if padding > 0 {
+            let first = directory.len() * entries_per_sector - padding;
+            if padding == entries_per_sector || highest >= first {
+                return None;
+            }
+            let mut copy = bytes.to_vec();
+            let start = last + sector - padding * DIRECTORY_ENTRY;
+            for entry in copy[start..last + sector]
+                .as_chunks_mut::<DIRECTORY_ENTRY>()
+                .0
+            {
+                entry.fill(0);
+                entry[67] = 1; // black node
+                entry[68..80].fill(0xff); // no siblings or children
+            }
+            return Some((copy, "unused directory entries were filled with 0xFF"));
+        }
+    }
+
+    // Only a file with nothing in the mini stream can lose its MiniFAT.
     for &n in &directory {
         let at = offset(n)?;
         for entry in bytes[at..at + sector].as_chunks::<DIRECTORY_ENTRY>().0 {
@@ -209,7 +240,10 @@ pub(super) fn repaired(bytes: &[u8]) -> Option<Vec<u8>> {
     repaired[0x40..0x44].fill(0);
     repaired[root + 116..root + 120].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
     repaired[root + 120..root + 128].fill(0);
-    Some(repaired)
+    Some((
+        repaired,
+        "the allocation tables had a malformed unused mini stream or a short FAT",
+    ))
 }
 
 /// The chain of sectors from `start` in `fat`; `None` for a chain that
@@ -242,7 +276,7 @@ mod tests {
         let error = cfb::CompoundFile::open(Cursor::new(TEXTEDIT_LONG_DOC))
             .expect_err("the exported file has a short FAT");
         assert!(error.to_string().contains("is invalid"), "{error}");
-        let repaired = repaired(TEXTEDIT_LONG_DOC).unwrap();
+        let repaired = repaired(TEXTEDIT_LONG_DOC).unwrap().0;
         assert_eq!(repaired.len(), TEXTEDIT_LONG_DOC.len() + 512);
         let file = cfb::CompoundFile::open(Cursor::new(&repaired)).unwrap();
         let names: Vec<_> = file
@@ -273,7 +307,7 @@ mod tests {
         let error = cfb::CompoundFile::open(Cursor::new(TEXTEDIT_DOC))
             .expect_err("the exported file has the malformed MiniFAT");
         assert!(error.to_string().contains("pointed to twice"), "{error}");
-        let repaired = repaired(TEXTEDIT_DOC).unwrap();
+        let repaired = repaired(TEXTEDIT_DOC).unwrap().0;
         assert_eq!(repaired.len(), TEXTEDIT_DOC.len());
         let mut original = Vec::new();
         {
@@ -304,6 +338,41 @@ mod tests {
             "{:?}",
             document.warnings
         );
+    }
+
+    #[test]
+    fn ff_directory_padding_is_repaired_without_touching_live_streams() {
+        use std::io::Read;
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        file.create_stream("/small")
+            .unwrap()
+            .write_all(b"live")
+            .unwrap();
+        let mut bytes = file.into_inner().into_inner();
+        let sector = 1usize << u16::from_le_bytes(bytes[30..32].try_into().unwrap());
+        let id = u32::from_le_bytes(bytes[48..52].try_into().unwrap()) as usize;
+        let base = (id + 1) * sector;
+        let end = base + sector;
+        let start = end - 2 * DIRECTORY_ENTRY;
+        bytes[start..end].fill(0xff);
+        assert!(cfb::CompoundFile::open(Cursor::new(&bytes)).is_err());
+        let (copy, _) = repaired(&bytes).unwrap();
+        assert_eq!(&copy[..start], &bytes[..start]);
+        assert_eq!(&copy[end..], &bytes[end..]);
+        let mut read = cfb::CompoundFile::open_strict(Cursor::new(copy)).unwrap();
+        let mut data = String::new();
+        read.open_stream("/small")
+            .unwrap()
+            .read_to_string(&mut data)
+            .unwrap();
+        assert_eq!(data, "live");
+
+        let mut referenced = bytes.clone();
+        let target = sector / DIRECTORY_ENTRY - 1;
+        referenced[base + 76..base + 80].copy_from_slice(&(target as u32).to_le_bytes());
+        assert!(repaired(&referenced).is_none());
+        bytes[end - 1] = 0;
+        assert!(repaired(&bytes).is_none());
     }
 
     #[test]

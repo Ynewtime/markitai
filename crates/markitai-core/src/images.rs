@@ -318,6 +318,8 @@ pub(crate) struct ImageBytes<'a> {
     bytes: &'a [u8],
     header: [u8; 16],
     header_len: usize,
+    // Only for an indexed TIFF page (see tiff::palette_reader).
+    palette_byte: Option<usize>,
     position: u64,
 }
 
@@ -328,6 +330,7 @@ impl<'a> ImageBytes<'a> {
             bytes,
             header: [0; 16],
             header_len: 0,
+            palette_byte: None,
             position: 0,
         }
     }
@@ -363,6 +366,14 @@ impl BufRead for ImageBytes<'_> {
         let position = usize::try_from(self.position).unwrap_or(usize::MAX);
         if position < self.header_len {
             return Ok(&self.header[position..self.header_len]);
+        }
+        if let Some(at) = self.palette_byte {
+            if position < at {
+                return Ok(&self.bytes[position..at]);
+            }
+            if position == at {
+                return Ok(&[1]); // BlackIsZero
+            }
         }
         Ok(self.bytes.get(position..).unwrap_or_default())
     }
@@ -827,50 +838,59 @@ pub(crate) fn extract(
     if heif::signature(&bytes) {
         return extract_heif(path, &bytes, cfg, local_ocr);
     }
-    let (image, svg) = single_vision(&bytes, path, cfg)?;
-    let (name, asset) = if svg {
-        ("image.svg".into(), bytes.clone())
-    } else {
-        (
-            format!("image.{}", mime_extension(image.mime)),
-            image.bytes.clone(),
-        )
-    };
-    let mut doc = image_document(path, &name, asset);
-    if svg {
+    let (mut doc, pixels, labels) = if vector(&bytes, path) {
+        let mut doc = image_document(path, "image.svg", bytes);
         doc.metadata.insert("format".into(), "SVG".into());
-    }
-    if local_ocr {
-        let recognized = if tiff::signature(&bytes) {
-            crate::ocr::recognize_rgb(rgb_on_white(&tiff::Pages::new(&bytes)?.decode(0)?), cfg)?
-        } else if svg {
-            crate::ocr::recognize_rgb(rgb_on_white(&svg::render_for_ocr(&bytes)?), cfg)?
-        } else {
-            crate::ocr::recognize(&bytes, cfg)?
-        };
-        if recognized.text.trim().is_empty() {
-            // An image with text that could not be read has its own warning.
-            if !recognized.unread {
-                doc.warnings.push(no_text_warning(cfg));
-            }
-        } else {
-            doc.markdown.push('\n');
-            doc.markdown.push_str(&recognized.text);
-            if !doc.markdown.ends_with('\n') {
-                doc.markdown.push('\n');
-            }
+        let source = &doc.assets[0].bytes;
+        if !local_ocr {
+            let image = svg_vision(source, cfg)?;
+            return Ok((doc, vec![image]));
         }
-        if recognized.unread {
-            doc.warnings.push(crate::ocr::unread_warning("this image"));
-        }
-        if recognized.capped {
-            doc.warnings.push(crate::ocr::capped_warning("this image"));
-        }
-        ocr_metadata(&mut doc, cfg);
-        Ok((doc, Vec::new()))
+        // The linked asset is the SVG itself. Render once at the OCR
+        // scale, without encoding a separate, unused vision-model PNG.
+        let (pixels, labels) = svg::render_for_ocr(source)?;
+        (doc, pixels, labels)
     } else {
-        Ok((doc, vec![image]))
+        let (image, pixels) = raster_vision(&bytes, cfg)?;
+        let name = format!("image.{}", mime_extension(image.mime));
+        if !local_ocr {
+            return Ok((
+                image_document(path, &name, image.bytes.clone()),
+                vec![image],
+            ));
+        }
+        // Ordinary raster OCR has a separate input limit. Use the
+        // upright original, never the compressed asset.
+        if !tiff::signature(&bytes) {
+            crate::ocr::check_input_size(&bytes)?;
+        }
+        (image_document(path, &name, image.bytes), pixels, Vec::new())
+    };
+    let rgb = match pixels {
+        DynamicImage::ImageRgb8(rgb) => rgb,
+        other => rgb_on_white(&other),
+    };
+    let recognized = crate::ocr::recognize_labeled(rgb, cfg, &labels)?;
+    if recognized.text.trim().is_empty() {
+        // An image with text that could not be read has its own warning.
+        if !recognized.unread {
+            doc.warnings.push(no_text_warning(cfg));
+        }
+    } else {
+        doc.markdown.push('\n');
+        doc.markdown.push_str(&recognized.text);
+        if !doc.markdown.ends_with('\n') {
+            doc.markdown.push('\n');
+        }
     }
+    if recognized.unread {
+        doc.warnings.push(crate::ocr::unread_warning("this image"));
+    }
+    if recognized.capped {
+        doc.warnings.push(crate::ocr::capped_warning("this image"));
+    }
+    ocr_metadata(&mut doc, cfg);
+    Ok((doc, Vec::new()))
 }
 
 /// Prepare every document page for one image-analysis request. Animated image
@@ -964,24 +984,33 @@ fn prepare_vision_unlimited(bytes: &[u8], name: &str, cfg: &Value) -> Result<Vec
             return Ok(images);
         }
     }
-    Ok(vec![single_vision(bytes, Path::new(name), cfg)?.0])
+    Ok(vec![if vector(bytes, Path::new(name)) {
+        svg_vision(bytes, cfg)?
+    } else {
+        raster_vision(bytes, cfg)?.0
+    }])
 }
 
-fn single_vision(bytes: &[u8], path: &Path, cfg: &Value) -> Result<(VisionImage, bool)> {
-    let extension = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let detected = image::guess_format(bytes)
-        .ok()
-        .or_else(|| tiff::signature(bytes).then_some(ImageFormat::Tiff));
-    if detected.is_none() && !heif::signature(bytes) && (extension == "svg" || svg::is_svg(bytes)) {
-        let rendered = svg::render(bytes)?;
-        let (bytes, _, mime) = encode(&rendered, cfg, true)?;
-        return Ok((VisionImage { mime, bytes }, true));
-    }
-    let (image, format) = if detected == Some(ImageFormat::Tiff) {
+fn vector(bytes: &[u8], path: &Path) -> bool {
+    image::guess_format(bytes).is_err()
+        && !tiff::signature(bytes)
+        && !heif::signature(bytes)
+        && (path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+            || svg::is_svg(bytes))
+}
+
+fn svg_vision(bytes: &[u8], cfg: &Value) -> Result<VisionImage> {
+    let rendered = svg::render(bytes)?;
+    let (bytes, _, mime) = encode(&rendered, cfg, true)?;
+    Ok(VisionImage { mime, bytes })
+}
+
+/// Return the original pixels as well. Local OCR needs them at their
+/// original resolution and orientation even when the asset is compressed.
+fn raster_vision(bytes: &[u8], cfg: &Value) -> Result<(VisionImage, DynamicImage)> {
+    let (image, format) = if tiff::signature(bytes) {
         (
             tiff::Pages::new(bytes)?.decode(0)?,
             DecodedFormat::Raster(ImageFormat::Tiff),
@@ -1010,7 +1039,7 @@ fn single_vision(bytes: &[u8], path: &Path, cfg: &Value) -> Result<(VisionImage,
         let (bytes, _, mime) = encode(&image, cfg, preserve)?;
         (bytes, mime)
     };
-    Ok((VisionImage { mime, bytes }, false))
+    Ok((VisionImage { mime, bytes }, image))
 }
 
 fn primary_notice(doc: &mut Document, info: heif::Info) {

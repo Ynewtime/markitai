@@ -67,6 +67,7 @@ pdf-inspector = { version = "1.25.2", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 cfb = "0.15"
 encoding_rs = "0.8"
+chardetng = "1.0"
 csv = "1"
 cssparser = "0.38"
 scraper = "0.29"
@@ -97,7 +98,7 @@ memchr = { version = "2", optional = true }
 # fallback) and keeps `portable-pdf-render` opt-in since macOS renders PDFs
 # with CoreGraphics by default. `portable-media` enables both for compatibility.
 default = ["portable-ocr"]
-portable-ocr = ["dep:qppocr", "dep:qppocr-core", "dep:qppocr-kernels", "dep:rayon"]
+portable-ocr = ["dep:qppocr-metal", "dep:qppocr", "dep:qppocr-core", "dep:qppocr-kernels", "dep:rayon"]
 portable-pdf-render = ["dep:hayro", "dep:memchr"]
 portable-media = ["portable-ocr", "portable-pdf-render"]
 
@@ -128,3 +129,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 [dev-dependencies]
 md-5 = "0.11"
 tempfile.workspace = true
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+qppocr-metal = { path = "../../vendor/qppocr-metal", optional = true }

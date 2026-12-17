@@ -2,6 +2,8 @@
 
 PDF extraction runs natively in Rust (`pdf-inspector` for text/layout and reliability verdicts, `lopdf` for bounded inspection and embedded images, CoreGraphics or `hayro` for page rendering) with zero Python or external binaries. Pages are delimited internally by `<!-- Page number: N -->`, omitted from final Markdown unless `--page-markers` (`output.page_markers=true`) is set.
 
+For eligible searchable scans, the reader uses the gap between two dense prose columns to recover reading order. It may omit a regularly spaced sequence of marginal line numbers inside that gap. Check the page image when citing by line number. Wide elements spanning the gap and complex tables can still make the reading order ambiguous.
+
 ## Hidden text policy
 
 `security.pdf_sanitize` guards extracted text for both local and downloaded PDFs (including text passed to OCR, screenshots, and LLM enhancement) without altering original PDF bytes or screenshots:

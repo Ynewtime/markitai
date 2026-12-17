@@ -419,13 +419,109 @@ fn html_body(
     Ok((markdown, bound))
 }
 
-/// The reference's header block, `## Content` and body; an empty body leaves
-/// the bare heading.
-fn message_head(message: &Message<'_>, body: &str) -> String {
+/// A few senders split a UTF-8 code point between adjacent encoded words.
+/// Reassemble their bytes before validating. Retain the MIME parser's result
+/// for mixed charsets, malformed delimiters and incomplete sequences.
+fn joined_words(raw: &str) -> Option<String> {
+    let mut rest = raw;
+    let mut result = Vec::new();
+    let mut words = 0;
+    while let Some((prefix, word)) = rest.split_once("=?") {
+        let (charset, word) = word.split_once('?')?;
+        if !charset.eq_ignore_ascii_case("utf-8") {
+            return None;
+        }
+        let (encoding, payload) = word.split_once('?')?;
+        let end = payload.find("?=")? + 2;
+        let mut stream = mail_parser::parsers::MessageStream::new(&payload.as_bytes()[..end]);
+        let bytes = match encoding {
+            "q" | "Q" => stream.decode_quoted_printable_word()?,
+            "b" | "B" => stream.decode_base64_word()?,
+            _ => return None,
+        };
+        if words == 0 || !prefix.trim_ascii().is_empty() {
+            result.extend_from_slice(prefix.as_bytes());
+        }
+        result.extend_from_slice(&bytes);
+        words += 1;
+        rest = &payload[end..];
+    }
+    result.extend_from_slice(rest.as_bytes());
+    let joined = String::from_utf8(result).ok()?;
+    (words > 1 && !joined.contains('\u{fffd}')).then_some(joined)
+}
+
+/// Only guess when unlabeled raw bytes would otherwise be lost. Restrict
+/// this extra pass to modest inputs with evidence beyond a stray bad byte.
+/// Do not reinterpret a genuine replacement character or a mixed UTF-8 body.
+fn unlabeled(raw: &[u8], warnings: &mut Vec<String>) -> Option<String> {
+    if raw.len() > 2 * 1024 * 1024 || std::str::from_utf8(raw).is_ok() {
+        return None;
+    }
+    let mut high = 0;
+    for chunk in raw.utf8_chunks() {
+        if !chunk.valid().is_ascii() {
+            return None;
+        }
+        high += chunk.invalid().len();
+    }
+    if high < 4 {
+        return None;
+    }
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+    detector.feed(raw, true);
+    let encoding = detector.guess(None, chardetng::Utf8Detection::Allow);
+    let text = encoding.decode_without_bom_handling_and_without_replacement(raw)?;
+    warnings.push(format!(
+        "EML has unlabeled non-UTF-8 text. Guessed {}. Verify the reading against the original.",
+        encoding.name()
+    ));
+    Some(text.into_owned())
+}
+
+fn recover_header(raw: &[u8], warnings: &mut Vec<String>) -> Option<String> {
+    if raw.len() > 64 * 1024 {
+        return None;
+    }
+    if raw.is_ascii() {
+        return joined_words(std::str::from_utf8(raw).ok()?);
+    }
+    if raw.windows(2).any(|pair| pair == b"=?") {
+        return None;
+    }
+    unlabeled(raw, warnings)
+}
+
+/// The reference's header block, §## Content§ and body; an empty body leaves
+/// the bare heading. Keep a recovered subject for the metadata too.
+fn message_head(
+    message: &Message<'_>,
+    body: &str,
+    warnings: &mut Vec<String>,
+) -> (String, Option<String>) {
     let mut headers = Vec::new();
+    let mut subject = None;
     for name in ["From", "To", "Cc", "Date", "Subject"] {
-        for value in message.header_as(name, mail_parser::HeaderForm::Text) {
+        let key = HeaderName::from(name);
+        let fields = message.headers().iter().filter(|h| h.name == key);
+        for (field, value) in fields.zip(message.header_as(name, mail_parser::HeaderForm::Text)) {
             if let Some(value) = value.as_text() {
+                let recovered = value
+                    .contains('\u{fffd}')
+                    .then(|| {
+                        let raw = message
+                            .raw_message
+                            .get(field.offset_start as usize..field.offset_end as usize)?;
+                        recover_header(raw, warnings)
+                    })
+                    .flatten();
+                if name == "Subject"
+                    && message.subject() == Some(value)
+                    && let Some(fixed) = &recovered
+                {
+                    subject = Some(safe_header(fixed));
+                }
+                let value = recovered.as_deref().unwrap_or(value);
                 let date = (name == "Date")
                     .then(|| message.date())
                     .flatten()
@@ -453,7 +549,7 @@ fn message_head(message: &Message<'_>, body: &str) -> String {
     } else {
         markdown.push_str(&format!("\n\n## Content\n\n{body}"));
     }
-    markdown
+    (markdown, subject)
 }
 
 /// The reference's attachment label: its filename, else `attachment_N`
@@ -501,7 +597,7 @@ fn quote(markdown: &str) -> String {
 /// One nested message at the reference's depth limit: headers, body without
 /// Content-ID binding, and attachment names only. It owns no assets; the
 /// original message stays downloadable.
-fn nested_message(message: &Message<'_>) -> Result<String> {
+fn nested_message(message: &Message<'_>, warnings: &mut Vec<String>) -> Result<String> {
     let body_id = body_part(message, &mut Vec::new());
     let body = match body_id
         .and_then(|id| message.parts.get(id))
@@ -511,7 +607,7 @@ fn nested_message(message: &Message<'_>) -> Result<String> {
         Some(PartType::Text(text)) => text.to_string(),
         _ => String::new(),
     };
-    let mut markdown = message_head(message, &body);
+    let (mut markdown, _) = message_head(message, &body, warnings);
     let names: Vec<String> = message
         .attachments
         .iter()
@@ -599,10 +695,28 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
             {
                 warnings.push("EML body declares an unknown charset; the MIME parser's UTF-8 fallback was used.".into());
             }
+            let recovered = match &part.body {
+                PartType::Text(text) | PartType::Html(text)
+                    if text.contains('\u{fffd}')
+                        && !part.is_encoding_problem
+                        && part
+                            .content_type()
+                            .and_then(|ct| ct.attribute("charset"))
+                            .is_none()
+                        && part
+                            .content_transfer_encoding()
+                            .is_none_or(|e| e.eq_ignore_ascii_case("8bit")) =>
+                {
+                    bytes
+                        .get(part.offset_body as usize..part.offset_end as usize)
+                        .and_then(|raw| unlabeled(raw, &mut warnings))
+                }
+                _ => None,
+            };
             match &part.body {
                 PartType::Html(html) => {
                     let (markdown, shown) = html_body(
-                        html,
+                        recovered.as_deref().unwrap_or(html),
                         &message,
                         id,
                         &parents,
@@ -613,13 +727,13 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
                     bound = shown;
                     markdown
                 }
-                PartType::Text(text) => text.to_string(),
+                PartType::Text(text) => recovered.unwrap_or_else(|| text.to_string()),
                 _ => String::new(),
             }
         }
         None => String::new(),
     };
-    let mut markdown = message_head(&message, &body);
+    let (mut markdown, subject) = message_head(&message, &body, &mut warnings);
     let mut listing = Vec::new();
     let mut sections = Vec::new();
     let mut originals = HashSet::new();
@@ -632,6 +746,9 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
         }
         originals.insert(name.clone());
         let label = attachment_label(part, position);
+        if label.contains('\u{fffd}') {
+            warnings.push(format!("EML attachment {} has a replacement character in its filename. Check the original filename encoding.", position + 1));
+        }
         let target = format!(".markitai/assets/{name}");
         if let PartType::Message(nested) = &part.body {
             // As in the reference, one nested level is quoted; the original
@@ -639,7 +756,7 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
             sections.push(format!(
                 "### Attached message: {}\n\n{}",
                 safe_header(&label),
-                quote(&nested_message(nested)?)
+                quote(&nested_message(nested, &mut warnings)?)
             ));
         }
         // Download originals, including explicitly attached CID images and
@@ -665,7 +782,10 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
         markdown.push_str(&sections.join("\n\n"));
     }
     let mut metadata = serde_json::Map::new();
-    let title = message.subject().unwrap_or("");
+    let title = subject
+        .as_deref()
+        .or_else(|| message.subject())
+        .unwrap_or("");
     if !title.is_empty() {
         metadata.insert("title".into(), title.into());
     }
@@ -715,6 +835,40 @@ mod tests {
     }
     fn refs(doc: &Document) -> Vec<String> {
         output_profiles::image_references(&doc.markdown)
+    }
+
+    #[test]
+    fn split_utf8_words_are_joined_before_decoding_without_crossing_other_charsets() {
+        let message = b"Subject: =?utf-8?Q?=E3=81?=\r\n =?UTF-8?Q?=82_TEST?=\r\n\r\nbody";
+        let doc = extract(message).unwrap();
+        assert!(doc.markdown.contains("**Subject:** あ TEST"));
+        assert_eq!(doc.metadata["title"], "あ TEST");
+        assert_eq!(
+            joined_words("=?utf-8?B?4w==?= =?utf-8?B?gYI=?=").as_deref(),
+            Some("あ")
+        );
+        assert!(joined_words("=?utf-8?Q?=E3?= =?iso-8859-1?Q?=81=82?=").is_none());
+        assert!(joined_words("=?utf-8?Q?=E3?= =?utf-8?Q?=81?=").is_none());
+    }
+
+    #[test]
+    fn legacy_unlabeled_text_is_recovered_with_a_warning_only_when_safe() {
+        let text = "Сегодня хорошая погода";
+        let bytes = encoding_rs::KOI8_R.encode(text).0;
+        let raw = [b"Subject: ".as_slice(), &bytes, b"\r\n\r\n", &bytes].concat();
+        let doc = extract(&raw).unwrap();
+        assert_eq!(doc.markdown.matches(text).count(), 2);
+        assert_eq!(doc.metadata["title"], text);
+        assert!(doc.warnings.iter().any(|w| w.contains("Guessed")));
+        let raw = [
+            b"Content-Type: text/plain; charset=utf-8\r\n\r\n".as_slice(),
+            &bytes,
+        ]
+        .concat();
+        assert!(!extract(&raw).unwrap().markdown.contains(text));
+        assert!(unlabeled("literal �".as_bytes(), &mut Vec::new()).is_none());
+        assert!(unlabeled(b"input \xff", &mut Vec::new()).is_none());
+        assert!(unlabeled(&["日本".as_bytes(), &bytes].concat(), &mut Vec::new()).is_none());
     }
 
     #[test]

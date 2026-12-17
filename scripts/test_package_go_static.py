@@ -20,11 +20,12 @@ from package_go_static import (EM_X86_64, LINUX_NOEXECSTACK, TARGETS, bundle_lic
 from portable_attribution import portable_files, stage_portable_files
 
 ROOT = Path(__file__).resolve().parents[1]
-# Compiler notes as rustc 1.98.1 printed them for each packaged target.
+# Compiler notes from rustc 1.100.1 on macOS and 1.98.1 on Linux.
 NOTES = {
-    "aarch64-apple-darwin": "note: native-static-libs: -framework Vision -framework Foundation -framework ImageIO "
-                            "-framework CoreGraphics -framework CoreFoundation -lobjc -framework Foundation "
-                            "-framework CoreFoundation -liconv -lSystem -lc -lm",
+    "aarch64-apple-darwin": "note: native-static-libs: -framework CoreFoundation -framework CoreGraphics "
+                            "-framework ImageIO -framework Vision -framework Foundation -framework Metal -lSystem "
+                            "-lobjc -framework ImageIO -framework CoreGraphics -framework CoreFoundation -lobjc "
+                            "-framework Foundation -framework Security -framework CoreFoundation -liconv -lSystem -lc -lm",
     "x86_64-unknown-linux-gnu": "note: native-static-libs: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc",
 }
 

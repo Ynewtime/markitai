@@ -2339,9 +2339,7 @@ pub fn build_cmap_from_truetype(font_data: &[u8]) -> Option<ToUnicodeCMap> {
     );
 
     let mut cmap = ToUnicodeCMap::new();
-    for (gid, text) in &gid_to_unicode {
-        cmap.char_map.insert(*gid, text.clone());
-    }
+    cmap.char_map = gid_to_unicode;
     cmap.code_byte_length = 2; // Identity-H uses 2-byte CIDs
     cmap.refresh_gap_fills();
 
@@ -2485,12 +2483,29 @@ fn strip_pua_char(ch: char) -> char {
 /// cmap gives it, and names the glyphs the cmap leaves out.
 pub(crate) fn build_gid_to_unicode(face: &ttf_parser::Face<'_>) -> Option<HashMap<u16, String>> {
     let cmap_chars = cmap_glyph_chars(face);
+    // markitai: post v2 stores Pascal strings. Individual glyph_name()
+    // calls walk the list from the beginning, quadratic on large subsets.
+    // Index custom names once, leaving predefined names and CFF to the
+    // normal reader. The index is bounded by the 16-bit name indices.
+    let names = post_names(face);
     let mut gid_to_unicode: HashMap<u16, String> = HashMap::new();
     for gid in (0..face.number_of_glyphs()).chain(cmap_chars.keys().copied()) {
         if gid_to_unicode.contains_key(&gid) {
             continue;
         }
-        if let Some(text) = glyph_text(face, &cmap_chars, gid) {
+        let name = || {
+            if let Some((indices, custom)) = &names {
+                let at = usize::from(gid) * 2;
+                if let Some(raw) = indices.get(at..at + 2) {
+                    let index = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+                    if let Some(index) = index.checked_sub(258) {
+                        return custom.get(index).copied();
+                    }
+                }
+            }
+            face.glyph_name(ttf_parser::GlyphId(gid))
+        };
+        if let Some(text) = mapped_glyph(&cmap_chars, gid, name) {
             gid_to_unicode.insert(gid, text);
         }
     }
@@ -2500,6 +2515,24 @@ pub(crate) fn build_gid_to_unicode(face: &ttf_parser::Face<'_>) -> Option<HashMa
     }
 
     Some(gid_to_unicode)
+}
+
+fn post_names<'a>(face: &ttf_parser::Face<'a>) -> Option<(&'a [u8], Vec<&'a str>)> {
+    // A CFF font can supply its own names after a missing post entry.
+    if face.tables().cff.is_some() {
+        return None;
+    }
+    let post = face.tables().post?;
+    let raw = face
+        .raw_face()
+        .table(ttf_parser::Tag::from_bytes(b"post"))?;
+    if raw.get(..4)? != [0, 2, 0, 0] {
+        return None;
+    }
+    let n = u16::from_be_bytes(raw.get(32..34)?.try_into().ok()?);
+    let indices = raw.get(34..34 + 2 * usize::from(n))?;
+    let custom = post.names().take(65536 - 258).collect();
+    Some((indices, custom))
 }
 
 /// Glyph index → the character the font's Unicode and Windows Symbol cmap
@@ -2546,12 +2579,22 @@ pub(crate) fn glyph_text(
     cmap_chars: &HashMap<u16, char>,
     gid: u16,
 ) -> Option<String> {
+    mapped_glyph(cmap_chars, gid, || {
+        face.glyph_name(ttf_parser::GlyphId(gid))
+    })
+}
+
+fn mapped_glyph<'a>(
+    cmap_chars: &HashMap<u16, char>,
+    gid: u16,
+    name: impl FnOnce() -> Option<&'a str>,
+) -> Option<String> {
     let private_use = |c: char| matches!(c, '\u{E000}'..='\u{F8FF}');
     let from_cmap = cmap_chars.get(&gid).copied();
     if let Some(ch) = from_cmap.filter(|ch| !private_use(*ch)) {
         return Some(ch.to_string());
     }
-    face.glyph_name(ttf_parser::GlyphId(gid))
+    name()
         .and_then(glyph_name_to_string)
         .or_else(|| from_cmap.map(|ch| ch.to_string()))
 }

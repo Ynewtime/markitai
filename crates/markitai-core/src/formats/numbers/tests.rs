@@ -285,3 +285,80 @@ fn a_cell_s_line_breaks_are_one_br_each_and_none_at_its_edges() {
     escaped(&mut html, "a\u{2029}\u{0b}b", true);
     assert_eq!(html, "a<br>b");
 }
+
+#[test]
+fn scientific_rounding_preserves_sign_exponent_and_decimal_carry() {
+    for (mantissa, exponent, places, written) in [
+        (1234, -303, Some(4), "1.2340E-300"),
+        (-99995, -4, Some(3), "-1.000E+01"),
+        (99, -3, Some(0), "1E-01"),
+        (0, -42, Some(2), "0.00E+00"),
+        (1234000, 12, None, "1.234E+18"),
+        (
+            12345678901234567890123456789,
+            -28,
+            None,
+            "1.2345678901234567890123456789E+00",
+        ),
+    ] {
+        assert_eq!(scientific(Decimal { mantissa, exponent }, places), written);
+    }
+}
+
+#[test]
+fn missing_shared_strings_leave_the_other_cells_intact_with_a_warning() {
+    use iwork::pb::{Message, Value};
+    let mut doc = iwork::Document::new_spreadsheet("S", "T", 2, 2).unwrap();
+    doc.table_mut("T")
+        .unwrap()
+        .set_block("A1", &[vec!["kept", "missing"]])
+        .unwrap();
+    // Materialize pending edits into the package before removing the dictionary entries.
+    let (doc, _) = container::open(&bytes(&doc)).unwrap();
+    for remove_all in [false, true] {
+        let mut package = doc.package().clone();
+        for (name, data) in &mut package.entries {
+            if !name.ends_with(".iwa") {
+                continue;
+            }
+            let mut objects = iwork::iwa::parse(data).unwrap();
+            for obj in &mut objects {
+                for msg in &mut obj.messages {
+                    if !matches!(msg.message_type, 6005 | 6201) {
+                        continue;
+                    }
+                    let mut list = Message::decode(&msg.payload).unwrap();
+                    list.fields.retain(|field| {
+                        if field.number != 3 {
+                            return true;
+                        }
+                        let Value::Bytes(raw) = &field.value else {
+                            return true;
+                        };
+                        let item = Message::decode(raw).unwrap();
+                        item.bytes(3).is_none_or(|s| !remove_all && s != b"missing")
+                    });
+                    msg.payload = list.encode();
+                }
+            }
+            *data = iwork::iwa::serialize(&objects);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.numbers");
+        package.write(&path).unwrap();
+        let result = extract(&std::fs::read(path).unwrap());
+        if remove_all {
+            assert!(result.unwrap_err().to_string().contains("missing text"));
+        } else {
+            let document = result.unwrap();
+            assert!(document.markdown.contains("kept"));
+            assert!(!document.markdown.contains("missing"));
+            assert!(
+                document
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("missing shared strings: 1."))
+            );
+        }
+    }
+}

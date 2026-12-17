@@ -9,7 +9,22 @@ copied file's original checksum. The original MIT license and
 The workspace coordinator owns the path patch and lockfile.
 
 The local changes, each marked `markitai` (or, for sorts, made through
-`crate::sort`), are limited to the upstream files listed here:
+`crate::sort`), are limited to the files listed here:
+
+- `src/lib.rs`, `src/extractor/mod.rs` let the caller's bounded page
+  workers prepare text runs with a worker-local font cache. Results go
+  back to the originating document in order under the existing run budget.
+  Partition text, lines and rectangles once, keeping masks and repeated
+  or out-of-order page selections intact.
+- `src/transcript_columns.rs` (added), `src/lib.rs` read parallel columns
+  of dense prose on accepted OCR layers. Check the character inventory,
+  allowing line-end hyphenation and regularly spaced gutter line numbers.
+- `src/extractor/content_stream.rs`, `src/extractor/word_gaps.rs` use
+  mapped space widths when an ordinary letter occupies the guessed CID
+  space slot. Actual glyph advances stay unchanged.
+- `src/tounicode.rs`, `src/tounicode_mac_order_tests.rs` index custom
+  TrueType post names once per glyph-map build and test equality with
+  direct glyph lookups.
 
 - `src/text_utils.rs`: page-number recognition requires a complete folio
   expression, preserving paragraphs such as `Page 42 explains the result` and

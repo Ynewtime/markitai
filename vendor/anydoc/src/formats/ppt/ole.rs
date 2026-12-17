@@ -255,6 +255,18 @@ fn finish(read: Result<Vec<Block>, ConvertError>) -> Result<Vec<Block>, ConvertE
     }
 }
 
+/// markitai: a document shown inside a Word field retains its titles.
+pub(crate) fn document_blocks(mut blocks: Vec<Block>) -> Vec<Block> {
+    detach(&mut blocks);
+    blocks
+        .into_iter()
+        .map(|block| match block {
+            Block::Heading { content, .. } => Block::Paragraph(content),
+            other => other,
+        })
+        .collect()
+}
+
 /// Blocks read from an object's own document, made to stand in the deck:
 /// that document's assets and notes are not the deck's, so an image keeps
 /// only its alt text and a note reference is dropped.

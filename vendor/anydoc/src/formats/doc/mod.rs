@@ -86,6 +86,25 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     let total_cp = textbox_base
         .checked_add(ccp_txbx)
         .ok_or_else(|| ConvertError::malformed("Word textbox positions overflow"))?;
+    // An otherwise empty template may have all of its visible content
+    // in page-anchored drawing text. Ordinary headers and footers are
+    // still excluded. Do not extend nonempty documents into this story.
+    let page = if ccp_text == 1
+        && ccp_ftn == 0
+        && ccp_edn == 0
+        && ccp_atn == 0
+        && ccp_txbx == 0
+        && ccp_hdd > 0
+    {
+        objects::page_headers(&word_doc, &table, ccp_hdd)
+    } else {
+        None
+    };
+    let header_boxes =
+        if page.is_some() { get_u32(&word_doc, 0x68).unwrap_or(0) as usize } else { 0 };
+    let template_end = total_cp
+        .checked_add(header_boxes)
+        .ok_or_else(|| ConvertError::malformed("Word header textbox positions overflow"))?;
     // Compressed (8-bit) piece text decodes in the document's ANSI code
     // page: FibBase.lid, or FibRgW97.lidFE when fFarEast is set.
     let lid = if flags & 0x4000 != 0 {
@@ -94,7 +113,7 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         get_u16(&word_doc, 0x06)
     };
     let encoding = lid_encoding(lid.unwrap_or(0));
-    let text = extract_text(&word_doc, &pieces, total_cp, encoding);
+    let text = extract_text(&word_doc, &pieces, template_end, encoding);
 
     let data = read_ole_stream(&mut ole, "Data").unwrap_or_default();
     let chpx_runs = parse_fkps(&word_doc, &table, 0xFA, FkpKind::Chpx, &data);
@@ -172,6 +191,42 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         }
         notes.push(Note { id, kind, blocks: assembler.build_blocks(lo, hi, None, None)? });
     }
+    let mut recovered_header = false;
+    if blocks.is_empty()
+        && header_boxes > 0
+        && assembler.text.chars.first() == Some(&'\r')
+        && let Some(page) = page
+    {
+        let boxes = objects::Textboxes::read_story(
+            &word_doc,
+            &table,
+            &assembler.text,
+            ccp_hdd,
+            total_cp,
+            header_boxes,
+            Some(ccp_text),
+        )?;
+        let mut ranges: Vec<_> = boxes.ranges.into_iter().collect();
+        ranges.sort_unstable_by_key(|r| r.0);
+        let visible = objects::fields(
+            &word_doc,
+            &table,
+            &assembler.text,
+            &[(0x122, ccp_text, ccp_hdd), (0x272, total_cp, header_boxes)],
+        )?;
+        for (anchor, (lo, hi)) in ranges {
+            let relative = (assembler.text.cps[anchor] as usize).saturating_sub(ccp_text);
+            if !page.contains(&relative)
+                || !visible.exposes(anchor)
+                || !assembler.object_props(assembler.text.fcs[anchor], anchor).is_special()
+                || !assembler.plain_template_box(lo, hi)
+            {
+                continue;
+            }
+            blocks.extend(assembler.build_blocks_impl(lo, hi, None, None, true)?);
+        }
+        recovered_header = !blocks.is_empty();
+    }
     let assets = std::mem::take(&mut assembler.assets.borrow_mut().assets);
     let mut warnings = assembler
         .objects
@@ -181,6 +236,12 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         .unwrap_or_default();
     warnings.extend(assembler.textboxes.warnings.iter().cloned());
     warnings.extend(assembler.pictures.warnings.iter().cloned());
+    if recovered_header {
+        warnings.push(
+            "Word body is empty. Text from anchored page header or footer boxes was recovered."
+                .into(),
+        );
+    }
     Ok(Document { blocks, notes, assets, slide_starts: Vec::new(), warnings })
 }
 
@@ -821,6 +882,32 @@ impl ParaBuilder {
 }
 
 impl Assembler<'_> {
+    /// This fallback is for plain, visible text only. Never promote fields,
+    /// hidden/deleted runs, objects or control data from a header.
+    fn plain_template_box(&self, lo: usize, hi: usize) -> bool {
+        let mut suppressed = false;
+        let mut check = |data: &[u8]| {
+            sprm::walk_sprms(data, |kind, op| {
+                if matches!(kind, 0x0800 | 0x0802 | 0x0811 | 0x083C) && op.first() != Some(&0) {
+                    suppressed = true;
+                }
+            });
+        };
+        for i in lo..hi {
+            let c = self.text.chars[i];
+            if c.is_control() && !matches!(c, '\t' | '\r' | '\u{b}') {
+                return false;
+            }
+            if let Some(run) = self.chpx.lookup(self.text.fcs[i]) {
+                check(&run.chpx);
+            }
+            if let Some(prm) = self.piece_prm(self.text.piece_of[i] as usize) {
+                check(prm);
+            }
+        }
+        !suppressed
+    }
+
     fn build_blocks(
         &self,
         lo: usize,

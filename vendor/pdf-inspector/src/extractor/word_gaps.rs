@@ -45,6 +45,38 @@ const KERN_ALLOWANCE_EM: f32 = 0.12;
 /// between tracked glyphs, stays well under this.
 const TAKE_BACK_MIN: f32 = 0.7;
 
+/// markitai: /W is keyed by CID. A producer assigning codes in first-use
+/// order may have put an ordinary wide letter at the guessed space slot.
+/// A normal word gap then falls below 40% of the supposed space advance.
+/// Change only the estimate used for spacing decisions, never glyph widths.
+pub(super) fn check_cid_space(font: &mut FontWidthInfo, map: &crate::tounicode::ToUnicodeCMap) {
+    let guessed = if font.widths.contains_key(&32) { 32 } else { 3 };
+    if font.space_width <= 250
+        || map.code_byte_length != 2
+        || map.cid_passthrough
+        || !map
+            .char_map
+            .get(&guessed)
+            .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_graphic())
+    {
+        return;
+    }
+    // Keep the work per page independent of the size of an embedded CMap.
+    // For a Latin subset without a written space, use the ordinary quarter-em
+    // estimate. Prefer the narrowest explicitly mapped space.
+    let width = (map.char_map.len() <= 512)
+        .then(|| {
+            map.char_map
+                .iter()
+                .filter(|(_, text)| text.as_str() == " ")
+                .filter_map(|(code, _)| font.widths.get(code).copied())
+                .filter(|&w| w > 0)
+                .min()
+        })
+        .flatten();
+    font.space_width = width.unwrap_or(250);
+}
+
 /// `TJ` offset, in thousandths of the font size, beyond which pen travel
 /// between two runs is a word space: 0.4 of the font's space width, at
 /// least 0.08 em, and 0.12 em for a font without metrics.
@@ -781,6 +813,28 @@ mod tests {
             wmode: 0,
             cid_codes: None,
         }
+    }
+
+    #[test]
+    fn a_wide_letter_at_cid_32_is_not_a_word_space() {
+        let mut widths = font();
+        widths.is_cid = true;
+        widths.widths.insert(32, 800);
+        widths.space_width = 800;
+        let mut cmap = crate::tounicode::ToUnicodeCMap::new();
+        cmap.code_byte_length = 2;
+        cmap.char_map.insert(32, " ".into());
+        check_cid_space(&mut widths, &cmap);
+        assert_eq!(widths.space_width, 800);
+        cmap.char_map.insert(32, "M".into());
+        check_cid_space(&mut widths, &cmap);
+        assert_eq!(widths.space_width, 250);
+        widths.space_width = 800;
+        widths.widths.insert(9, 278);
+        cmap.char_map.insert(9, " ".into());
+        check_cid_space(&mut widths, &cmap);
+        assert_eq!(widths.space_width, 278);
+        assert_eq!(widths.widths[&32], 800);
     }
 
     fn latin(code: &Object) -> Option<(String, bool)> {

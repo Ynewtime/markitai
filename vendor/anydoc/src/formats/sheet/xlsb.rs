@@ -211,7 +211,7 @@ fn read_shared_strings(data: &[u8]) -> Result<Vec<String>, ConvertError> {
         if id == BRT_SST_ITEM {
             let mut f = Fields::new(payload);
             f.u8()?; // fRichStr / fExtStr flags
-            out.push(clean_cell_text(&f.wide_string()?));
+            out.push(f.cell_text()?);
         }
     }
     Ok(out)
@@ -301,10 +301,10 @@ fn cell_text(
     Ok(match id {
         BRT_CELL_RK => render_number(fmt, rk_number(f.u32()?), date1904),
         BRT_CELL_REAL | BRT_FMLA_NUM => render_number(fmt, f.f64()?, date1904),
-        BRT_CELL_ST | BRT_FMLA_STRING => format_as_text(fmt, &clean_cell_text(&f.wide_string()?)),
+        BRT_CELL_ST | BRT_FMLA_STRING => format_as_text(fmt, &f.cell_text()?),
         BRT_CELL_RSTRING => {
             f.u8()?; // RichStr flags; runs and phonetic data trail the string
-            format_as_text(fmt, &clean_cell_text(&f.wide_string()?))
+            format_as_text(fmt, &f.cell_text()?)
         }
         BRT_CELL_ISST => {
             let isst = f.u32()?;
@@ -440,6 +440,17 @@ impl<'a> Fields<'a> {
         Ok(f64::from_le_bytes(self.take(8)?.try_into().expect("8-byte slice")))
     }
 
+    // markitai: some generators prepend a swapped UTF-16 BOM or
+    // a zero-padded UTF-8 BOM before an otherwise UTF-16LE cell. Do not
+    // reinterpret the following text or strip in-band characters.
+    fn cell_text(&mut self) -> Result<String, ConvertError> {
+        let text = self.wide_string()?;
+        let value = text.strip_prefix('\u{fffe}')
+            .or_else(|| text.strip_prefix("\u{bbef}\u{bf}"))
+            .unwrap_or(&text);
+        Ok(clean_cell_text(value))
+    }
+
     /// XLWideString (MS-XLSB 2.5.169): a u32 character count, then that many
     /// UTF-16LE code units. Unpaired surrogates decode to U+FFFD.
     fn wide_string(&mut self) -> Result<String, ConvertError> {
@@ -468,6 +479,24 @@ mod tests {
     use super::*;
     use crate::model::{Block, CellSlot, Table, inlines_to_plain_text};
     use std::io::Write;
+
+    #[test]
+    fn only_initial_cell_signatures_are_removed() {
+        for (text, expected) in [
+            ("\u{feff}abc", "abc"),
+            ("\u{fffe}abc", "abc"),
+            ("\u{bbef}\u{bf}abc", "abc"),
+            ("\u{bbef}abc", "\u{bbef}abc"),
+            ("a\u{bbef}\u{bf}b", "a\u{bbef}\u{bf}b"),
+            ("𝛼\r\n𝛽", "𝛼\n𝛽"),
+        ] {
+            let mut bytes = (text.encode_utf16().count() as u32).to_le_bytes().to_vec();
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            let mut f = Fields { data: &bytes, pos: 0 };
+            assert_eq!(f.cell_text().unwrap(), expected);
+            assert_eq!(f.pos, bytes.len());
+        }
+    }
 
     const PKG_RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
     const WS_REL: &str =

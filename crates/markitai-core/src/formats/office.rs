@@ -358,8 +358,38 @@ fn position(shape: &Node, layout: Option<&Node>, master: Option<&Node>) -> (i64,
     )
 }
 
+/// A symbol fallback typeface applies only to the legacy F0xx glyphs,
+/// never the Latin letters next to them in the very same run.
+fn append_run(run: &Node, out: &mut String) {
+    let face = run.child(Ns::Drawing, "rPr").and_then(|props| {
+        props
+            .child(Ns::Drawing, "sym")
+            .or_else(|| props.child(Ns::Drawing, "latin"))?
+            .attr("typeface")
+    });
+    for child in &run.children {
+        if !child.is(Ns::Drawing, "t") {
+            continue;
+        }
+        if let Some(font) = face
+            && child.text.as_bytes().contains(&0xef)
+        {
+            out.extend(child.text.chars().map(|ch| match ch {
+                '\u{f020}'..='\u{f0ff}' => {
+                    anydoc::presentation_symbol(font, ch as u8).unwrap_or(ch)
+                }
+                _ => ch,
+            }));
+        } else {
+            out.push_str(&child.text);
+        }
+    }
+}
+
 fn paragraph(node: &Node, output: &mut String) {
-    if node.is(Ns::Drawing, "t") {
+    if node.is(Ns::Drawing, "r") || node.is(Ns::Drawing, "fld") {
+        append_run(node, output);
+    } else if node.is(Ns::Drawing, "t") {
         output.push_str(&node.text);
     } else if node.is(Ns::Drawing, "br") {
         output.push('\n');
@@ -432,9 +462,7 @@ fn paragraph_text(paragraph: &Node, rels: &BTreeMap<String, Relationship>) -> St
     ) {
         if node.is(Ns::Drawing, "r") || node.is(Ns::Drawing, "fld") {
             let mut text = String::new();
-            for child in node.children.iter().filter(|c| c.is(Ns::Drawing, "t")) {
-                text.push_str(&child.text);
-            }
+            append_run(node, &mut text);
             pieces.push(Piece::Text(text, run_link(node, rels)));
         } else if node.is(Ns::Drawing, "t") {
             pieces.push(Piece::Text(node.text.clone(), None));
@@ -2437,6 +2465,19 @@ mod tests {
             "<!-- Slide number: 1 -->\nSubtitle\n\n1. Numbered by layout\n\nShape opts out\n\n* Master bullet\n\n\
              Text box\n\n* Text box with its own bullet"
         );
+    }
+
+    #[test]
+    fn a_symbol_font_does_not_change_the_other_letters_in_a_run() {
+        let source = format!(
+            r#"<a:p xmlns:a="{A}"><a:r><a:rPr><a:sym typeface="Wingdings"/></a:rPr>
+            <a:t>J&#xF04A;L&#xF04C;</a:t></a:r><a:r><a:t>&#xF04A;</a:t></a:r></a:p>"#
+        );
+        let node = xml(source.as_bytes()).unwrap();
+        let mut plain = String::new();
+        paragraph(&node, &mut plain);
+        assert_eq!(plain, "J☺L☹\u{F04A}");
+        assert_eq!(paragraph_text(&node, &BTreeMap::new()), plain);
     }
 
     #[test]

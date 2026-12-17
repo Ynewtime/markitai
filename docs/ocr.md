@@ -11,10 +11,14 @@ markitai scanned.pdf --ocr --no-llm -o out/
 
 | Backend | Availability | Selection | Key Behavior |
 |---|---|---|---|
-| **Portable Paddle** *(default on all platforms)* | macOS, Linux, Windows | Default (`MARKITAI_OCR_BACKEND=paddle`) | Pure-Rust inference inside Markitai; requires downloaded ONNX models (`markitai doctor --fix`) |
+| **Portable Paddle** *(default on all platforms)* | macOS, Linux, Windows | Default (`MARKITAI_OCR_BACKEND=paddle`) | In-process inference with verified ONNX models (`markitai doctor --fix`) |
 | **macOS Vision** | macOS only (fails in VMs & under Rosetta 2) | `MARKITAI_OCR_BACKEND=vision` | Runs in a dedicated helper process `markitai-vision-reader` (killed & restarted if Apple Vision hangs; 15 min fallback timeout when helper absent). First run compiles OS models (~20 s). |
 
 `MARKITAI_OCR_ENGINE=qppocr` selects the alternate portable engine variant (adds `ppocr-lcnet-textline-ori` orientation model).
+
+On Apple silicon, the default Paddle reader tries Metal for detection, line direction, multilingual recognition and Korean recognition. Other recognizers use the CPU. The reader checks the device output and falls back to the CPU if setup or inference fails. Floating-point differences can change a close recognition decision.
+
+Set `MARKITAI_OCR_DEVICE=cpu` **before starting Markitai** to use CPU inference for these models. This leaves the Vision backend and the alternate engine selection unchanged. Use `MARKITAI_OCR_TRACE=1` to see which models use Metal and the time spent on each stage.
 
 ## Language selection
 
@@ -36,7 +40,7 @@ Set `ocr.lang` (or `--config-json '{"ocr":{"lang":"ja"}}'`):
 
 ### Languages
 
-Unsupported `ocr.lang` values return an explicit error rather than silently falling back. Both backends normalize orientation (0°/90°/180°/270° rotated pages), group reading order across lines/columns, and preserve code/number/table-cell spacing where layout cues allow—but OCR does not guarantee exact punctuation, code indentation, or handwriting fidelity.
+Unsupported `ocr.lang` values return an explicit error rather than silently falling back. Both backends use sustained runs of prose to distinguish narrow column gaps from spaces between short table cells. They normalize orientation (0°/90°/180°/270° rotated pages), group reading order across lines/columns, and preserve code/number/table-cell spacing where layout cues allow—but OCR does not guarantee exact punctuation, code indentation, or handwriting fidelity.
 
 ## The portable engine
 

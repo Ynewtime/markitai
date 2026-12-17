@@ -10,7 +10,7 @@ pub(super) fn extract(source: &str, extension: &str) -> Result<Document> {
     let source = source.replace("\r\n", "\n").replace('\r', "\n");
     let mut doc = Document::default();
     doc.markdown = match extension {
-        "rst" => rst(&source, &mut doc.warnings, 0),
+        "rst" => rst(&source, &mut doc.warnings, 0, None),
         "org" => org(&source, &mut doc.metadata, &mut doc.warnings, 0),
         "tex" | "latex" => tex(&source, &mut doc.metadata, &mut doc.warnings),
         _ => {
@@ -204,9 +204,40 @@ fn adornment(line: &str) -> Option<char> {
 }
 
 #[derive(Default)]
-struct RstRefs {
+struct RstRefs<'a> {
+    parent: Option<&'a RstRefs<'a>>,
+    expanded: std::cell::Cell<usize>,
     targets: HashMap<String, String>,
     substitutions: HashMap<String, String>,
+}
+
+// A definition in the containing document remains available inside a list,
+// description or directive. Borrow the enclosing scopes instead of copying
+// their maps for every method. Count repeated inserts against one budget.
+const MAX_RST_EXPANSION: usize = 32 * 1024 * 1024;
+
+impl RstRefs<'_> {
+    fn lookup(&self, key: &str, target: bool) -> Option<&str> {
+        let name = reference_name(key);
+        let mut scope = self;
+        let mut found = None;
+        loop {
+            let map = if target {
+                &scope.targets
+            } else {
+                &scope.substitutions
+            };
+            found = found.or_else(|| map.get(&name));
+            let Some(parent) = scope.parent else {
+                break;
+            };
+            scope = parent;
+        }
+        let value = found?;
+        let size = scope.expanded.get().saturating_add(value.len());
+        scope.expanded.set(size);
+        (size <= MAX_RST_EXPANSION).then_some(value)
+    }
 }
 
 fn reference_name(text: &str) -> String {
@@ -216,8 +247,77 @@ fn reference_name(text: &str) -> String {
         .to_lowercase()
 }
 
-fn rst_inline(text: &str, refs: &RstRefs) -> String {
-    let mut out = String::new();
+/// Documentation roles name an object, not necessarily a linkable address.
+/// Keep the entire spelling, including an explicit label or target.
+fn rst_object(name: &str) -> bool {
+    let name = name
+        .strip_prefix("py:")
+        .or_else(|| name.strip_prefix("c:"))
+        .unwrap_or(name);
+    matches!(
+        name,
+        "function"
+            | "method"
+            | "class"
+            | "attribute"
+            | "module"
+            | "data"
+            | "exception"
+            | "macro"
+            | "type"
+            | "member"
+            | "struct"
+            | "enum"
+            | "enumerator"
+            | "var"
+            | "classmethod"
+            | "staticmethod"
+    )
+}
+
+fn rst_role(text: &str) -> Option<(&str, usize)> {
+    let after = text.strip_prefix(':')?;
+    let prefix = after.as_bytes().iter().take(32).position(|&c| c == b'`')?;
+    let name = after[..prefix].strip_suffix(':')?;
+    let name = name
+        .strip_prefix("py:")
+        .or_else(|| name.strip_prefix("c:"))
+        .unwrap_or(name);
+    if !rst_object(name)
+        && !matches!(
+            name,
+            "ref"
+                | "doc"
+                | "meth"
+                | "func"
+                | "attr"
+                | "mod"
+                | "exc"
+                | "const"
+                | "obj"
+                | "code"
+                | "command"
+                | "file"
+                | "option"
+                | "envvar"
+                | "literal"
+        )
+    {
+        return None;
+    }
+    let body = &after[prefix + 1..];
+    let end = body.find('`')?;
+    (end > 0).then_some((&body[..end], prefix + end + 3))
+}
+
+fn rst_inline(text: &str, refs: &RstRefs<'_>) -> String {
+    // All supported inline constructs contain at least one of these
+    // delimiters. Pass ordinary prose through without scanning each word.
+    let references = text.contains('_');
+    if !references && !text.contains(['`', '|']) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     while pos < text.len() {
         let tail = &text[pos..];
@@ -239,7 +339,7 @@ fn rst_inline(text: &str, refs: &RstRefs) -> String {
                     .and_then(|(a, b)| b.strip_suffix('>').map(|b| (a, b)))
                 {
                     out.push_str(&link(text, target));
-                } else if let Some(target) = refs.targets.get(&reference_name(body)) {
+                } else if let Some(target) = refs.lookup(body, true) {
                     out.push_str(&link(body, target));
                 } else {
                     out.push_str(&tail[..end + 3]);
@@ -257,9 +357,17 @@ fn rst_inline(text: &str, refs: &RstRefs) -> String {
             pos += end + 8;
             continue;
         }
+        if tail.starts_with(':')
+            && (pos == 0 || !text[..pos].ends_with(char::is_alphanumeric))
+            && let Some((value, len)) = rst_role(tail)
+        {
+            out.push_str(&code(value));
+            pos += len;
+            continue;
+        }
         if tail.starts_with('|')
             && let Some(end) = tail[1..].find('|')
-            && let Some(value) = refs.substitutions.get(&reference_name(&tail[1..end + 1]))
+            && let Some(value) = refs.lookup(&tail[1..end + 1], false)
         {
             out.push_str(value);
             pos += end + 2;
@@ -276,7 +384,8 @@ fn rst_inline(text: &str, refs: &RstRefs) -> String {
             }
         }
         let ch = tail.chars().next().unwrap();
-        if ch.is_alphanumeric()
+        if references
+            && ch.is_alphanumeric()
             && (pos == 0 || !text[..pos].chars().last().unwrap().is_alphanumeric())
         {
             let end = tail
@@ -286,7 +395,7 @@ fn rst_inline(text: &str, refs: &RstRefs) -> String {
                 .unwrap_or(tail.len());
             let word = &tail[..end];
             if let Some(name) = word.strip_suffix('_')
-                && let Some(target) = refs.targets.get(&reference_name(name))
+                && let Some(target) = refs.lookup(name, true)
             {
                 out.push_str(&link(name, target));
                 pos += end;
@@ -299,7 +408,12 @@ fn rst_inline(text: &str, refs: &RstRefs) -> String {
     out
 }
 
-fn rst(source: &str, warnings: &mut Vec<String>, depth: usize) -> String {
+fn rst(
+    source: &str,
+    warnings: &mut Vec<String>,
+    depth: usize,
+    parent: Option<&RstRefs<'_>>,
+) -> String {
     if depth > MAX_DEPTH {
         warn(
             warnings,
@@ -308,8 +422,11 @@ fn rst(source: &str, warnings: &mut Vec<String>, depth: usize) -> String {
         return fence(source, "rst");
     }
     let lines: Vec<_> = source.lines().collect();
-    let mut refs = RstRefs::default();
-    for line in &lines {
+    let mut refs = RstRefs {
+        parent,
+        ..Default::default()
+    };
+    for (index, line) in lines.iter().enumerate() {
         if let Some(def) = line.strip_prefix(".. _")
             && let Some((name, target)) = def
                 .split_once(": ")
@@ -327,8 +444,17 @@ fn rst(source: &str, warnings: &mut Vec<String>, depth: usize) -> String {
         if let Some(def) = line.strip_prefix(".. |")
             && let Some((name, body)) = def.split_once("| replace::")
         {
-            refs.substitutions
-                .insert(reference_name(name), body.trim().to_owned());
+            let end = indented_end(&lines, index + 1, 0);
+            let value = std::iter::once(body.trim())
+                .chain(lines[index + 1..end].iter().map(|s| s.trim()))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            // Substitutions are literal, never recursively expanded.
+            refs.substitutions.insert(
+                reference_name(name),
+                rst_inline(&value, &RstRefs::default()),
+            );
         }
     }
     let mut levels: HashMap<(char, bool), usize> = HashMap::new();
@@ -469,16 +595,69 @@ fn rst(source: &str, warnings: &mut Vec<String>, depth: usize) -> String {
             if let Some((name, argument)) =
                 trimmed.strip_prefix(".. ").and_then(|v| v.split_once("::"))
             {
+                let name = name.trim();
+                if rst_object(name)
+                    || matches!(
+                        name,
+                        "only"
+                            | "versionadded"
+                            | "versionchanged"
+                            | "deprecated"
+                            | "versionremoved"
+                            | "seealso"
+                            | "availability"
+                            | "rubric"
+                    )
+                {
+                    // Keep signatures, field lists and directive options.
+                    // Conditional branches are labeled and never evaluated.
+                    let arg = argument.trim();
+                    let heading = if name == "rubric" {
+                        format!("**{}**", rst_inline(arg, &refs))
+                    } else if arg.is_empty() {
+                        format!("**{name}**")
+                    } else if rst_object(name) || name == "only" {
+                        format!("**{name}** {}", code(arg))
+                    } else {
+                        format!("**{name}** {}", rst_inline(arg, &refs))
+                    };
+                    let body = dedent(&lines[i + 1..end]);
+                    let nested = rst(&body, warnings, depth + 1, Some(&refs));
+                    if matches!(
+                        name,
+                        "versionadded"
+                            | "versionchanged"
+                            | "deprecated"
+                            | "versionremoved"
+                            | "seealso"
+                            | "availability"
+                    ) {
+                        let mut note = format!("> {heading}");
+                        if !nested.is_empty() {
+                            note.push_str("\n>");
+                            for line in nested.lines() {
+                                note.push_str("\n> ");
+                                note.push_str(line);
+                            }
+                        }
+                        push_block(&mut out, note);
+                    } else {
+                        push_block(&mut out, heading);
+                        push_block(&mut out, nested.trim_end().to_owned());
+                    }
+                    i = end;
+                    continue;
+                }
                 let mut options = HashMap::new();
                 let mut body_start = i + 1;
                 while body_start < end {
                     let option = lines[body_start].trim();
                     if option.is_empty() {
-                        body_start += 1;
-                        continue;
+                        break;
                     }
                     if let Some((key, value)) =
                         option.strip_prefix(':').and_then(|v| v.split_once(':'))
+                        && (value.is_empty() || value.starts_with(char::is_whitespace))
                     {
                         options.insert(key, value.trim());
                         body_start += 1;
@@ -507,7 +686,7 @@ fn rst(source: &str, warnings: &mut Vec<String>, depth: usize) -> String {
                             },
                         );
                         if !body.is_empty() {
-                            let caption = rst(&body, warnings, depth + 1);
+                            let caption = rst(&body, warnings, depth + 1, Some(&refs));
                             push_block(&mut out, caption.trim_end().to_owned());
                         }
                     }
@@ -527,7 +706,7 @@ fn rst(source: &str, warnings: &mut Vec<String>, depth: usize) -> String {
                             format!(
                                 "> **{}**\n>\n{}",
                                 label(title),
-                                rst(&content, warnings, depth + 1)
+                                rst(&content, warnings, depth + 1, Some(&refs))
                                     .lines()
                                     .map(|s| format!("> {s}"))
                                     .collect::<Vec<_>>()
@@ -568,13 +747,25 @@ fn rst(source: &str, warnings: &mut Vec<String>, depth: usize) -> String {
         // line and the definition (itself RST) the block after it.
         if let Some(end) = definition_end(&lines, i) {
             push_block(&mut out, format!("**{}**", rst_inline(line.trim(), &refs)));
-            let definition = rst(&dedent(&lines[i + 1..end]), warnings, depth + 1);
+            let definition = rst(
+                &dedent(&lines[i + 1..end]),
+                warnings,
+                depth + 1,
+                Some(&refs),
+            );
             push_block(&mut out, definition.trim_end().to_owned());
             i = end;
             continue;
         }
         out.push(rst_inline(line, &refs));
         i += 1;
+    }
+    if parent.is_none() && refs.expanded.get() > MAX_RST_EXPANSION {
+        warn(
+            warnings,
+            "RST reference expansion limit reached; original source preserved.",
+        );
+        return fence(source, "rst");
     }
     finish(join_blocks(out))
 }
@@ -630,7 +821,7 @@ fn grid_border(line: &str) -> bool {
         && text.chars().all(|c| "+-=".contains(c))
 }
 
-fn rst_grid(lines: &[&str], refs: &RstRefs) -> Option<String> {
+fn rst_grid(lines: &[&str], refs: &RstRefs<'_>) -> Option<String> {
     let widths: Vec<_> = lines
         .first()?
         .split('+')
@@ -1080,6 +1271,20 @@ fn command(text: &str, pos: usize) -> (&str, usize) {
     (&text[start..end], end)
 }
 
+/// A `\verb` literal ends at the matching delimiter on its own line.
+/// Braces, percent signs and environment names inside have no TeX effect.
+fn verb(text: &str, pos: usize) -> Option<(&str, usize)> {
+    let delimiter = text[pos..].chars().next()?;
+    if delimiter.is_whitespace() {
+        return None;
+    }
+    let start = pos + delimiter.len_utf8();
+    let end = start + text[start..].find([delimiter, '\n'])?;
+    text[end..]
+        .starts_with(delimiter)
+        .then_some((&text[start..end], end + delimiter.len_utf8()))
+}
+
 fn group(
     text: &str,
     pos: usize,
@@ -1098,6 +1303,15 @@ fn group(
     while at < text.len() {
         let ch = text[at..].chars().next().unwrap();
         if ch == '\\' {
+            if text[at..].starts_with("\\verb") {
+                let (name, end) = command(text, at);
+                if matches!(name, "verb" | "verb*")
+                    && let Some((_, end)) = verb(text, end)
+                {
+                    at = end;
+                    continue;
+                }
+            }
             at += 1;
             if let Some(next) = text[at..].chars().next() {
                 at += next.len_utf8();
@@ -1162,6 +1376,12 @@ fn environment_end<'a>(text: &'a str, start: usize, name: &str) -> (&'a str, usi
             let command_start = at;
             let (cmd, next) = command(text, at);
             at = next;
+            if matches!(cmd, "verb" | "verb*")
+                && let Some((_, end)) = verb(text, at)
+            {
+                at = end;
+                continue;
+            }
             if let Some((value, next, _)) = argument(text, at) {
                 at = next;
                 if cmd == "begin" && value == name {
@@ -1205,6 +1425,12 @@ fn tex(
         if ch == '\\' {
             let (name, next) = command(source, at);
             at = next;
+            if matches!(name, "verb" | "verb*")
+                && let Some((_, end)) = verb(source, at)
+            {
+                at = end;
+                continue;
+            }
             if let Some((_, next, _)) = group(source, at, '[', ']', true) {
                 at = next;
             }
@@ -1349,13 +1575,10 @@ fn tex_render(
             continue;
         }
         if name == "verb" {
-            if let Some(delimiter) = source[pos..].chars().next() {
-                let start = pos + delimiter.len_utf8();
-                if let Some(end) = source[start..].find(delimiter) {
-                    out.push_str(&code(&source[start..start + end]));
-                    pos = start + end + delimiter.len_utf8();
-                    continue;
-                }
+            if let Some((literal, next)) = verb(source, pos) {
+                out.push_str(&code(literal));
+                pos = next;
+                continue;
             }
             warn(warnings, "Unclosed TeX verbatim command; source preserved.");
             out.push_str(&source[begin..]);
@@ -1393,8 +1616,11 @@ fn tex_render(
                     .find_map(|part| part.trim().strip_prefix("language="))
                     .unwrap_or("");
             }
-            if matches!(environment, "tabular" | "tabular*" | "tabularx") {
-                if environment != "tabular"
+            if matches!(
+                environment,
+                "tabular" | "tabular*" | "tabularx" | "longtable"
+            ) {
+                if matches!(environment, "tabular*" | "tabularx")
                     && let Some((_, next, _)) = argument(source, pos)
                 {
                     pos = next;
@@ -1431,14 +1657,19 @@ fn tex_render(
                     .map(|line| format!("> {line}"))
                     .collect::<Vec<_>>()
                     .join("\n"),
-                "tabular" | "tabular*" | "tabularx" => tex_table(body, warnings, depth + 1)
-                    .unwrap_or_else(|| {
-                        warn(
-                            warnings,
-                            "TeX table with spans or unsupported structure preserved as source.",
-                        );
-                        fence(&source[begin..pos], "tex")
-                    }),
+                "tabular" | "tabular*" | "tabularx" | "longtable" => tex_table(
+                    body,
+                    warnings,
+                    depth + 1,
+                    environment == "longtable",
+                )
+                .unwrap_or_else(|| {
+                    warn(
+                        warnings,
+                        "TeX table with spans or unsupported structure preserved as source.",
+                    );
+                    fence(&source[begin..pos], "tex")
+                }),
                 "document" | "center" | "flushleft" | "flushright" | "figure" | "figure*"
                 | "table" | "table*" | "minipage" => {
                     tex_render(body, warnings, depth + 1, list, list_depth)
@@ -1652,13 +1883,16 @@ fn tex_render(
     out
 }
 
-fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize) -> Option<String> {
+fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize, long: bool) -> Option<String> {
     if source.contains("\\multicolumn")
         || source.contains("\\multirow")
-        || source.contains("\\begin")
+        || !long && source.contains("\\begin")
     {
         return None;
     }
+    let mut caption = None;
+    let mut first_head = None;
+    let mut head_len = None;
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut cell = String::new();
@@ -1675,6 +1909,91 @@ fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize) -> Option<S
         }
         if ch == '\\' {
             let (name, next) = command(source, pos);
+            if matches!(name, "verb" | "verb*") {
+                let (_, end) = verb(source, next)?;
+                cell.push_str(&source[pos..end]);
+                pos = end;
+                continue;
+            }
+            if braces == 0 && !math && long {
+                match name {
+                    // A minipage in a rectangular cell only supplies width
+                    // and alignment. Keep nested environments as source.
+                    "begin" => {
+                        let ("minipage", end, true) = argument(source, next)? else {
+                            return None;
+                        };
+                        let start = group(source, end, '[', ']', true).map_or(end, |(_, n, _)| n);
+                        let (_, start, true) = argument(source, start)? else {
+                            return None;
+                        };
+                        let (body, end, true) = environment_end(source, start, "minipage") else {
+                            return None;
+                        };
+                        if body.contains("\\begin") {
+                            return None;
+                        }
+                        let body = body.trim();
+                        let body = if body.starts_with('\\') {
+                            let (align, n) = command(body, 0);
+                            if matches!(align, "centering" | "raggedright" | "raggedleft") {
+                                body[n..].trim()
+                            } else {
+                                body
+                            }
+                        } else {
+                            body
+                        };
+                        cell.push_str(body);
+                        pos = end;
+                        continue;
+                    }
+                    "caption"
+                        if caption.is_none()
+                            && rows.is_empty()
+                            && row.is_empty()
+                            && cell.trim().is_empty() =>
+                    {
+                        let (text, end, true) = argument(source, next)? else {
+                            return None;
+                        };
+                        caption = Some(tex_render(text, warnings, depth + 1, None, 0));
+                        pos = end;
+                        continue;
+                    }
+                    "noalign" => {
+                        let ("", end, true) = argument(source, next)? else {
+                            return None;
+                        };
+                        pos = end;
+                        continue;
+                    }
+                    "endfirsthead" | "endhead" | "endfoot" | "endlastfoot" => {
+                        if !cell.trim().is_empty() || !row.is_empty() {
+                            return None;
+                        }
+                        match name {
+                            "endfirsthead" if first_head.is_none() && head_len.is_none() => {
+                                first_head = Some(std::mem::take(&mut rows));
+                            }
+                            "endhead" if head_len.is_none() => {
+                                if let Some(first) = first_head.take()
+                                    && first != rows
+                                {
+                                    return None;
+                                }
+                                head_len = Some(rows.len());
+                                header = !rows.is_empty();
+                            }
+                            "endfoot" | "endlastfoot" if rows.len() == head_len.unwrap_or(0) => {}
+                            _ => return None,
+                        }
+                        pos = next;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if braces == 0
                 && !math
                 && matches!(
@@ -1693,7 +2012,7 @@ fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize) -> Option<S
                 }
                 continue;
             }
-            if name == "\\" && braces == 0 && !math {
+            if matches!(name, "\\" | "tabularnewline") && braces == 0 && !math {
                 row.push(tex_render(cell.trim(), warnings, depth + 1, None, 0));
                 cell.clear();
                 if row.iter().any(|v| !v.is_empty()) {
@@ -1732,10 +2051,16 @@ fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize) -> Option<S
         row.push(tex_render(cell.trim(), warnings, depth + 1, None, 0));
         rows.push(row);
     }
-    if rows.is_empty() || rows.iter().any(|row| row.len() != rows[0].len()) {
+    if first_head.is_some() || rows.is_empty() || rows.iter().any(|row| row.len() != rows[0].len())
+    {
         return None;
     }
-    Some(table(&rows, header))
+    let rendered = table(&rows, header);
+    Some(if let Some(caption) = caption {
+        format!("{caption}\n\n{rendered}")
+    } else {
+        rendered
+    })
 }
 
 #[cfg(test)]
@@ -1744,6 +2069,80 @@ mod tests {
 
     fn read(source: &str, extension: &str) -> Document {
         extract(source, extension).unwrap()
+    }
+
+    #[test]
+    fn rst_api_bodies_and_nested_conditional_content_are_markdown() {
+        let doc = read(
+            ".. py:method:: Config.set(x)\n\n   See :meth:`other`.\n\n   .. versionadded:: 3.2\n\n   .. only:: html\n\n      .. image:: logo.png\n         :alt: Project\n\n   .. include:: local.rst",
+            "rst",
+        );
+        assert!(doc.markdown.contains("`Config.set(x)`"));
+        assert!(doc.markdown.contains("See `other`."));
+        assert!(doc.markdown.contains("> **versionadded** 3.2"));
+        assert!(doc.markdown.contains("**only** `html`"));
+        assert!(doc.markdown.contains("![Project](logo.png)"));
+        assert!(doc.markdown.contains("```rst\n.. include:: local.rst"));
+        assert!(!doc.warnings.is_empty());
+    }
+
+    #[test]
+    fn literal_environment_commands_cannot_truncate_the_document() {
+        let doc = read(
+            r"\begin{document}A \verb=\end{document}= B \verb*|%| C \end{document} omitted",
+            "tex",
+        );
+        assert_eq!(doc.markdown.trim_end(), r"A `\end{document}` B `%` C");
+    }
+
+    #[test]
+    fn longtable_deduplicates_only_identical_page_headers() {
+        let source = r"\begin{longtable}[]{lr}
+\caption{Inventory}\tabularnewline
+\toprule\noalign{}
+Name & Qty \\
+\endfirsthead
+Name & Qty \\
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Lime & 15 \\
+\end{longtable}";
+        let doc = read(source, "tex");
+        assert_eq!(
+            doc.markdown.trim_end(),
+            "Inventory\n\n| Name | Qty |\n| --- | --- |\n| Lime | 15 |"
+        );
+        let different = read(&source.replacen("Qty", "Volume", 1), "tex");
+        assert!(
+            different
+                .markdown
+                .contains(source.replacen("Qty", "Volume", 1).as_str())
+        );
+        assert!(!different.warnings.is_empty());
+    }
+
+    #[test]
+    fn rst_inherits_definitions_and_a_role_opening_a_note_is_body_text() {
+        let doc = read(
+            ".. |rw| replace::\n   Read and write\n   `modes`.\n\n.. _Guide: https://example.org\n\n.. function:: open()\n\n   .. warning::\n      :c:func:`open` is not atomic.\n\n   |rw| See Guide_.",
+            "rst",
+        );
+        assert!(
+            doc.markdown.contains("> `open` is not atomic."),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("Read and write `modes`. See [Guide](https://example.org)")
+        );
+        let refs = RstRefs {
+            targets: HashMap::from([("t".into(), "endpoint".into())]),
+            ..Default::default()
+        };
+        refs.expanded.set(MAX_RST_EXPANSION - 2);
+        assert_eq!(rst_inline("t_", &refs), "t_");
     }
 
     #[test]

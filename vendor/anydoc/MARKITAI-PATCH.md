@@ -11,6 +11,24 @@ patch and lockfile.
 The local changes, each marked `markitai` in its comment, are limited to these
 upstream files:
 
+- `src/formats/sheet/{mod,xlsb}.rs`, `src/shared/text.rs` remove a
+  byte-swapped or padded UTF-8 signature at the start of XLSB cell values,
+  shortcut exact decimal integers and normalize cell line breaks in one pass.
+
+- `src/formats/doc/{mod,objects,objects_tests}.rs`: the final spare
+  textbox sentinel may extend past the story. All real ranges stay bounded
+  and require a unique live shape. Empty templates can supply ordinary text
+  in anchored page boxes. The object reader recognizes local Office
+  packages and known document streams of validated references, detaches
+  document-local assets and reads only the label of an Ole10Native package.
+  It never follows paths, links or scripts.
+- `src/formats/{docx/symbols,ppt/mod,ppt/ole,mod}.rs` and `src/lib.rs`:
+  expose font-specific presentation symbols, including legacy bracket
+  components (Adobe Symbol, Unicode U+239B–U+23AF), and detach embedded
+  document content without treating a title like a sheet name.
+- `src/package/xml.rs`: accept known Open Office draft namespace URIs
+  when interning names. `src/formats/rtf/tables.rs`: interpret multibyte
+  numbering patterns with character offsets when the full pattern fits.
 - `src/formats/doc/mod.rs`, `src/formats/doc/objects.rs` and the added
   `pictures.rs`/`pictures_tests.rs`: main-story floating pictures follow their
   UTF-16 text anchor through shape IDs and picture-store slots, including

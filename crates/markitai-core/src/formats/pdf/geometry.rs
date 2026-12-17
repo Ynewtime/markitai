@@ -54,8 +54,16 @@ struct Trace {
 }
 
 /// Rules, list marks, chart bars, series lines, and closed rectangles of
-/// any colour at least [`BOX_MIN`] wide (a chart's frame or background).
-type Shapes = (Vec<Edge>, Vec<Mark>, Vec<Bar>, Vec<Trace>, Vec<[f32; 4]>);
+/// any colour at least [`BOX_MIN`] wide (a chart's frame or background),
+/// and filled cell rectangles for alternating-row tables.
+type Shapes = (
+    Vec<Edge>,
+    Vec<Mark>,
+    Vec<Bar>,
+    Vec<Trace>,
+    Vec<[f32; 4]>,
+    Vec<[f32; 4]>,
+);
 
 /// The smallest rectangle, in points, kept as a possible chart frame.
 const BOX_MIN: [f32; 2] = [40., 30.];
@@ -188,11 +196,13 @@ fn edge(a: [f32; 2], b: [f32; 2]) -> Option<Edge> {
 /// Page resources a rule verdict may pass over: graphics states that change
 /// nothing it depends on (full opacity, normal blending, no soft mask; line and
 /// rendering parameters are allowed) and image XObjects, which paint pixels but
-/// no rules. Forms, other states and unknown names keep the page unsafe.
+/// no rules. An isolated Form in the page margin excludes the
+/// margin from table detection. Other Forms and unknown names decline it.
 #[derive(Debug, Default)]
 pub(super) struct RuleResources {
     pub states: HashSet<Vec<u8>>,
     pub images: HashSet<Vec<u8>>,
+    forms: HashMap<Vec<u8>, [f32; 4]>,
 }
 
 fn resolved<'a>(pdf: &'a lopdf::Document, value: &'a Object) -> Option<&'a Object> {
@@ -258,18 +268,23 @@ pub(super) fn rule_resources(pdf: &lopdf::Document, id: ObjectId) -> RuleResourc
             .and_then(|value| value.as_dict().ok())
         {
             for (name, value) in objects.iter() {
-                if seen_objects.insert(name.clone())
-                    && resolved(pdf, value)
-                        .and_then(|value| value.as_stream().ok())
-                        .is_some_and(|stream| {
-                            stream
-                                .dict
-                                .get(b"Subtype")
-                                .and_then(Object::as_name)
-                                .is_ok_and(|kind| kind == b"Image")
-                        })
-                {
-                    found.images.insert(name.clone());
+                if !seen_objects.insert(name.clone()) {
+                    continue;
+                }
+                let Some(stream) = resolved(pdf, value).and_then(|v| v.as_stream().ok()) else {
+                    continue;
+                };
+                let dict = &stream.dict;
+                match dict.get(b"Subtype").and_then(Object::as_name) {
+                    Ok(b"Image") => {
+                        found.images.insert(name.clone());
+                    }
+                    Ok(b"Form") if !dict.has(b"Matrix") && !requires_compositing(stream) => {
+                        if let Some(bounds) = dict.get(b"BBox").ok().and_then(rectangle) {
+                            found.forms.insert(name.clone(), bounds);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -318,6 +333,7 @@ fn shapes(content: &Content, frame: Frame, resources: &RuleResources) -> Option<
         fill: [0; 3],
         stroke: [0; 3],
     };
+    let mut margin_form = false;
     let mut stack = Vec::new();
     let mut points = Vec::<[f32; 2]>::new();
     let mut segments = Vec::new();
@@ -335,6 +351,7 @@ fn shapes(content: &Content, frame: Frame, resources: &RuleResources) -> Option<
     let mut bars_overflow = false;
     let mut traces = Vec::new();
     let mut boxes = Vec::new();
+    let mut fills = Vec::new();
     let mut subpaths = 0usize;
     for op in &content.operations {
         let numbers = || {
@@ -466,7 +483,9 @@ fn shapes(content: &Content, frame: Frame, resources: &RuleResources) -> Option<
                 );
                 let clipping = pending_clip;
                 if pending_clip {
-                    if !rectangular || curved {
+                    let outlined =
+                        subpaths == 1 && charts::closed_rectangle(&points, &segments, bounds);
+                    if (!rectangular && !outlined) || curved {
                         state.shaped_clip = true;
                     }
                     state.clip = [
@@ -498,6 +517,15 @@ fn shapes(content: &Content, frame: Frame, resources: &RuleResources) -> Option<
                 if fill && !curved && !state.shaped_clip && points.iter().all(|&p| state.inside(p))
                 {
                     let [x0, y0, x1, y1] = bounds;
+                    if x1 - x0 >= 24.
+                        && y1 - y0 >= 7.
+                        && !clipping
+                        && subpaths == 1
+                        && fills.len() <= MAX_BOXES
+                        && charts::closed_rectangle(&points, &segments, bounds)
+                    {
+                        fills.push(bounds);
+                    }
                     if y1 - y0 <= 1.5 && x1 - x0 >= 3.0 {
                         output.push(Edge {
                             horizontal: true,
@@ -615,14 +643,46 @@ fn shapes(content: &Content, frame: Frame, resources: &RuleResources) -> Option<
                 .is_some_and(|name| resources.images.contains(name)) => {}
             // Unknown resource colours, transparency, Forms and shading make
             // a geometrical table verdict unsafe. Text can still be recovered.
-            "gs" | "cs" | "CS" | "sc" | "SC" | "scn" | "SCN" | "sh" | "Do" | "BI" => return None,
+            // A logo in a margin cannot supply rules in the page body.
+            // Only use the body rules; never infer a chart from this pass.
+            "Do" => {
+                let name = op.operands.first()?.as_name().ok()?;
+                let [x0, y0, x1, y1] = *resources.forms.get(name)?;
+                let mut low = f32::INFINITY;
+                let mut high = f32::NEG_INFINITY;
+                for [x, y] in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
+                    let [_, v] = state.point(x, y)?;
+                    low = low.min(v);
+                    high = high.max(v);
+                }
+                if high > frame.height * 0.08 && low < frame.height * 0.92 {
+                    return None;
+                }
+                margin_form = true;
+            }
+            "gs" | "cs" | "CS" | "sc" | "SC" | "scn" | "SCN" | "sh" | "BI" => return None,
             _ => {}
         }
         if points.len() > MAX_EDGES || segments.len() > MAX_EDGES {
             return None;
         }
     }
-    Some((output, marks, bars, traces, boxes))
+    if margin_form {
+        output.retain(|edge| {
+            let (low, high) = if edge.horizontal {
+                (edge.position, edge.position)
+            } else {
+                (edge.start, edge.end)
+            };
+            low > frame.height * 0.08 && high < frame.height * 0.92
+        });
+        marks.clear();
+        bars.clear();
+        traces.clear();
+        boxes.clear();
+        fills.clear();
+    }
+    Some((output, marks, bars, traces, boxes, fills))
 }
 
 #[cfg(test)]
@@ -700,6 +760,60 @@ pub(super) fn grids(content: &Content, frame: Frame, resources: &RuleResources) 
     page_shapes(content, frame, resources).0
 }
 
+/// In a borderless table some producers fill alternate rows one
+/// rectangle per cell. Insist on a unique stack of at least three such
+/// strips with the very same column edges. The unpainted intervals are
+/// rows too. The text pass still checks that the words fit their cells.
+fn striped_table(fills: &[[f32; 4]]) -> Option<HorizontalBand> {
+    if !(9..=MAX_BOXES).contains(&fills.len()) {
+        return None;
+    }
+    let mut rects = fills.to_vec();
+    rects.sort_by(|a, b| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])));
+    let mut ys = Vec::new();
+    let mut columns: Vec<f32> = Vec::new();
+    for strip in rects.chunk_by(|a, b| (a[1] - b[1]).abs() <= 0.5 && (a[3] - b[3]).abs() <= 0.5) {
+        if strip.len() == 1 {
+            continue;
+        }
+        if strip
+            .iter()
+            .any(|r| (r[1] - strip[0][1]).abs() > 0.5 || (r[3] - strip[0][3]).abs() > 0.5)
+        {
+            return None;
+        }
+        if !(3..=32).contains(&strip.len())
+            || strip.windows(2).any(|p| (p[0][2] - p[1][0]).abs() > 0.5)
+        {
+            return None;
+        }
+        let mut edges = vec![strip[0][0]];
+        edges.extend(strip.iter().map(|b| b[2]));
+        if columns.is_empty() {
+            columns = edges;
+        } else if columns.len() != edges.len()
+            || columns.iter().zip(edges).any(|(a, b)| (a - b).abs() > 0.5)
+        {
+            return None;
+        }
+        if let Some(&last) = ys.last()
+            && !(7.0..=160.0).contains(&(strip[0][1] - last))
+        {
+            return None;
+        }
+        ys.extend([strip[0][1], strip[0][3]]);
+    }
+    if ys.len() < 6 || (ys.len() - 1) * (columns.len() - 1) > 4096 {
+        return None;
+    }
+    Some(HorizontalBand {
+        left: columns[0],
+        right: *columns.last()?,
+        ys,
+        verticals: columns[1..columns.len() - 1].to_vec(),
+    })
+}
+
 /// One bounded geometry walk supplies ruled grids, horizontal-ruled table
 /// bands, bullet marks and chart candidates.
 pub(super) fn page_shapes_and_bands(
@@ -707,14 +821,21 @@ pub(super) fn page_shapes_and_bands(
     frame: Frame,
     resources: &RuleResources,
 ) -> (Vec<Grid>, Vec<HorizontalBand>, Vec<Mark>, Vec<Chart>) {
-    let Some((edges, marks, bars, traces, boxes)) = shapes(content, frame, resources) else {
+    let Some((edges, marks, bars, traces, boxes, fills)) = shapes(content, frame, resources) else {
         return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
     let edges = merge(edges);
     let mut charts = charts::detect(&edges, &bars, frame);
     charts::plots(&edges, &bars, &traces, &boxes, frame, &mut charts);
     let grids = detect_grids(&edges);
-    let bands = detect_horizontal_bands(&edges, &grids, &charts);
+    let mut bands = detect_horizontal_bands(&edges, &grids, &charts);
+    if grids.is_empty()
+        && bands.is_empty()
+        && charts.is_empty()
+        && let Some(band) = striped_table(&fills)
+    {
+        bands.push(band);
+    }
     (grids, bands, marks, charts)
 }
 
@@ -1803,6 +1924,15 @@ fn detect_horizontal_bands(
         let mut ys: Vec<f32> = group.iter().map(|e| e.position).collect();
         ys.sort_by(f32::total_cmp);
         ys.dedup_by(|a, b| (*a - *b).abs() <= TOLERANCE);
+        // Repeated hairlines at the bottom/top of a table can be one
+        // decorative border. Keep the innermost rule of each edge cluster.
+        let leading = ys.windows(2).take_while(|w| w[1] - w[0] < 4.).count();
+        let trailing = ys.windows(2).rev().take_while(|w| w[1] - w[0] < 4.).count();
+        if leading > 2 || trailing > 2 || ys.len() < leading + trailing + 3 {
+            continue;
+        }
+        ys.truncate(ys.len() - trailing);
+        ys.drain(..leading);
         if !(3..=513).contains(&ys.len())
             || ys.windows(2).any(|w| w[1] - w[0] < 4.0)
             || (ys[ys.len() - 1] - ys[0]) / (ys.len() - 1) as f32 > 250.0
@@ -2544,6 +2674,49 @@ mod tests {
             .map(|edges| detect_grids(&merge(edges)).len());
             assert_eq!(found, grids, "{extra}");
         }
+    }
+
+    #[test]
+    fn alternating_fills_require_repeated_aligned_cells() {
+        let mut fills = Vec::new();
+        for y in [50., 90., 130.] {
+            for x in [10., 90., 170.] {
+                fills.push([x, y, x + 80., y + 20.]);
+            }
+        }
+        let band = striped_table(&fills).unwrap();
+        assert_eq!(band.ys, [50., 70., 90., 110., 130., 150.]);
+        assert_eq!(band.verticals, [90., 170.]);
+        assert!(striped_table(&fills[..6]).is_none());
+        fills[4][2] -= 6.;
+        assert!(striped_table(&fills).is_none());
+    }
+
+    #[test]
+    fn a_footer_form_leaves_body_rules_but_a_body_form_does_not() {
+        let frame = Frame {
+            x: 0.,
+            y: 0.,
+            width: 300.,
+            height: 400.,
+        };
+        let mut resources = RuleResources::default();
+        resources.forms.insert(b"Logo".to_vec(), [0., 0., 50., 14.]);
+        let scan = |y| {
+            let data = format!(
+                "q 1 0 0 1 0 {y} cm /Logo Do Q 10 325 m 290 325 l S 10 110 m 290 110 l S 10 80 m 290 80 l S 10 77 m 290 77 l S 10 74 m 290 74 l S"
+            );
+            let content = Content::decode(data.as_bytes()).unwrap();
+            page_shapes_and_bands(&content, frame, &resources).1
+        };
+        assert_eq!(scan(10)[0].ys, [80., 110., 325.]);
+        assert!(scan(210).is_empty());
+        let edges = parsed_edges(
+            b"q 0 49 m 100 49 l 100 51 l 0 51 l h W n 10 50 m 90 50 l S Q",
+            frame,
+        )
+        .unwrap();
+        assert_eq!(edges.len(), 1);
     }
 
     #[test]

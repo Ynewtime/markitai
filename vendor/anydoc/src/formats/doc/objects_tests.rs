@@ -860,3 +860,102 @@ fn invalid_textbox_boundaries_and_duplicate_anchor_or_range_identities_never_cho
         assert!(!boxes.warnings.is_empty());
     }
 }
+
+// markitai: the spare's end is not a real textbox end. Header CPs refer to
+// the header story, and a shape from a different drawing cannot match.
+#[test]
+fn header_boxes_require_their_own_drawing_and_visible_simple_text() {
+    let bytes = pool(&[]);
+    let main = "\r\u{8}\r";
+    let boxed = "Page title\r";
+    let (mut reader, mut word, mut table) = with_textbox(main, boxed, &bytes, &[], &[]);
+    word.copy_within(0x25a..0x262, 0x26a);
+    word.copy_within(0x1da..0x1e2, 0x1e2);
+    let fspa = get_u32(&word, 0x1e2).unwrap() as usize;
+    table[fspa..fspa + 4].copy_from_slice(&0u32.to_le_bytes());
+    let ftx = get_u32(&word, 0x26a).unwrap() as usize;
+    table[ftx + 8..ftx + 12].copy_from_slice(&200u32.to_le_bytes());
+    let boxes = |data: &[u8]| {
+        objects::Textboxes::read_story(&word, data, &reader.text, 2, 3, boxed.len() + 1, Some(1))
+            .unwrap()
+    };
+    assert!(boxes(&table).ranges.is_empty());
+    let drawing = get_u32(&word, 0x22a).unwrap() as usize;
+    table[drawing + 8] = 1;
+    assert_eq!(boxes(&table).ranges.get(&1), Some(&(3, 3 + boxed.len())));
+    assert!(reader.plain_template_box(3, 3 + boxed.len()));
+    reader.chpx.runs[0].props.chpx = vec![0x3c, 0x08, 1];
+    assert!(!reader.plain_template_box(3, 3 + boxed.len()));
+    let plc: Vec<u8> = [0u32, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 44]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    put_part(&mut word, &mut table, 0xf2, &plc);
+    assert_eq!(objects::page_headers(&word, &table, 2), Some(0..1));
+    assert!(objects::page_headers(&word, &table, 9).is_none());
+}
+
+fn stored_object(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    file.create_storage("/ObjectPool").unwrap();
+    file.create_storage("/ObjectPool/_7").unwrap();
+    file.create_stream(format!("/ObjectPool/_7/{name}")).unwrap().write_all(data).unwrap();
+    file.into_inner().into_inner()
+}
+
+#[test]
+fn a_package_only_shows_its_label_and_never_a_path_or_its_payload() {
+    let text = "\u{13} EMBED Package \u{14}\u{15}\r";
+    let data = b"\x02\x00D:\\local\\report.txt\x00secret_path\x00not_extracted";
+    let native = [&(data.len() as u32).to_le_bytes()[..], data].concat();
+    let bytes = stored_object("\u{1}Ole10Native", &native);
+    let read = |field| {
+        let reader = assembler(text, &bytes, field);
+        md(reader.build_blocks(0, text.len(), None, None).unwrap())
+    };
+    let output = read(known());
+    assert!(output.contains("report.txt"), "{output}");
+    for private in ["local", "secret", "extracted"] {
+        assert!(!output.contains(private));
+    }
+    assert!(!read(objects::Field { end_flags: Some(0x82), ..known() }).contains("report.txt"));
+    let bytes = stored_object("\u{1}Ole10Native", &native[..native.len() - 1]);
+    let reader = assembler(text, &bytes, known());
+    assert!(!md(reader.build_blocks(0, text.len(), None, None).unwrap()).contains("report.txt"));
+}
+
+#[test]
+fn a_title_only_presentation_in_an_embedded_package_keeps_the_title() {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let p = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    let a = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    let r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    for (part, value) in [
+        (
+            "ppt/presentation.xml",
+            format!(
+                r#"<p:presentation xmlns:p="{p}" xmlns:r="{r}"><p:sldIdLst><p:sldId r:id="a"/></p:sldIdLst></p:presentation>"#
+            ),
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="a" Type="{r}/slide" Target="slides/s.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "ppt/slides/s.xml",
+            format!(
+                r#"<p:sld xmlns:p="{p}" xmlns:a="{a}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Title only</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+            ),
+        ),
+    ] {
+        zip.start_file(part, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(value.as_bytes()).unwrap();
+    }
+    let bytes = stored_object("package", &zip.finish().unwrap().into_inner());
+    let text = "\u{13} EMBED PowerPoint.Show.12 \u{14}\u{15}\r";
+    let reader = assembler(text, &bytes, known());
+    let output = md(reader.build_blocks(0, text.len(), None, None).unwrap());
+    assert!(output.contains("Title only"), "{output}");
+}

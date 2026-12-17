@@ -8,7 +8,7 @@ pub(super) const HEIGHT: u32 = 48;
 pub(super) const WIDTH: u32 = 192;
 pub(super) const BATCH: usize = 6;
 /// A line is turned over only when the classifier is at least this sure.
-const SURE: f32 = 0.9;
+pub(super) const SURE: f32 = 0.9;
 
 /// The classifier's input for one line, as BGR planes normalized to [-1, 1]
 /// on a [`WIDTH`]-pixel input padded with zeros.

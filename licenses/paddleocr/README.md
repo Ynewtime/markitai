@@ -1,8 +1,8 @@
 # PaddleOCR models for the portable OCR engine
 
-The portable local OCR engine (Windows, Linux, and macOS builds with the
-`portable-media` feature) runs PaddleOCR's PP-OCR models in process with the
-pure-Rust `tract` inference engine, or optionally (`MARKITAI_OCR_ENGINE=qppocr`) `qppocr`. The models are not part of any Markitai
+The portable local OCR engine (Windows, Linux and macOS builds with
+`portable-ocr`, enabled by default) runs PaddleOCR's PP-OCR models in process
+with `qppocr`. The models are not part of any Markitai
 executable, library or package. `markitai doctor --fix`, or the first OCR that
 needs one, downloads each model file from the official mirror listed in
 [`crates/markitai-core/src/ocr/paddle/models.json`](../../crates/markitai-core/src/ocr/paddle/models.json)
@@ -49,7 +49,8 @@ recognizer form the default set (`doctor --fix` installs them, about 45.2 MB);
 names their language. Every digest above, except the qppocr classifier's,
 equals the one RapidOCR 3.9.2 publishes for the file.
 
-The inference engine itself (`tract-onnx` 0.23.8 and its `tract-*` crates,
-MIT OR Apache-2.0) is compiled into the executable and is covered by the
-dependency license inventory of each package. This record is mechanical
-provenance, not a legal review.
+The engine uses [qppocr 0.5.0](https://github.com/qinwenhui/qppocr).
+Apple silicon builds also include the `qppocr-metal` runtime and shaders
+by qinwh under the [Apache License 2.0](PaddleOCR-LICENSE). The source
+tree records the upstream archive, its license and Markitai's changes to
+linking, diagnostics and plan caching in `vendor/qppocr-metal/`.

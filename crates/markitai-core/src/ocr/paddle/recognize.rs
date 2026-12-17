@@ -86,19 +86,45 @@ pub(super) fn decode(
             "recognition model outputs do not match its character dictionary",
         ));
     }
+    collapse(
+        probabilities.chunks_exact(classes).map(|step| {
+            step.iter()
+                .enumerate()
+                .fold((0, f32::NEG_INFINITY), |(i, b), (j, p)| {
+                    if *p > b { (j, *p) } else { (i, b) }
+                })
+        }),
+        dictionary,
+    )
+}
+
+/// The accelerator returns each step's top probability and its class index
+/// stored in the bits of a second float.
+pub(super) fn decode_pairs(pairs: &[f32], dictionary: &Dictionary) -> Result<Reading> {
+    if !pairs.len().is_multiple_of(2) {
+        return Err(failure("incomplete recognition probability pair"));
+    }
+    collapse(
+        pairs
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| (pair[1].to_bits() as usize, pair[0])),
+        dictionary,
+    )
+}
+
+fn collapse(steps: impl Iterator<Item = (usize, f32)>, dictionary: &Dictionary) -> Result<Reading> {
     let mut text = String::new();
     let (mut sum, mut kept) = (0.0f64, 0usize);
     let mut previous = usize::MAX;
     // Each kept symbol's first and last step, and its character count.
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
     let mut in_symbol = false;
-    for (number, step) in probabilities.chunks_exact(classes).enumerate() {
-        let (index, best) =
-            step.iter()
-                .enumerate()
-                .fold((0, f32::NEG_INFINITY), |(i, b), (j, p)| {
-                    if *p > b { (j, *p) } else { (i, b) }
-                });
+    for (number, (index, best)) in steps.enumerate() {
+        if index >= dictionary.outputs() {
+            return Err(failure("recognition class outside dictionary"));
+        }
         if !best.is_finite() {
             return Err(failure("recognition model returned invalid probabilities"));
         }
@@ -186,19 +212,28 @@ pub(super) fn cut(image: &RgbImage, corners: &[[f32; 2]; 4]) -> Result<RgbImage>
     let transform = perspective(&target, corners)
         .ok_or_else(|| failure("a text region has degenerate corners"))?;
     let (iw, ih) = image.dimensions();
+    let pixels = image.as_raw().as_chunks::<3>().0;
     let sample = |x: f64, y: f64| -> Rgb<u8> {
         let x = x.clamp(0.0, f64::from(iw - 1));
         let y = y.clamp(0.0, f64::from(ih - 1));
-        let (x0, y0) = (x.floor() as u32, y.floor() as u32);
+        let (x0, y0) = (x as u32, y as u32);
         let (x1, y1) = ((x0 + 1).min(iw - 1), (y0 + 1).min(ih - 1));
         let (fx, fy) = (x - f64::from(x0), y - f64::from(y0));
-        let p = |x: u32, y: u32| image.get_pixel(x, y).0.map(f64::from);
+        let p = |x: u32, y: u32| pixels[y as usize * iw as usize + x as usize];
         let (a, b, c, d) = (p(x0, y0), p(x1, y0), p(x0, y1), p(x1, y1));
-        Rgb([0, 1, 2].map(|i| {
-            let top = a[i] + (b[i] - a[i]) * fx;
-            let bottom = c[i] + (d[i] - c[i]) * fx;
-            (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u8
-        }))
+        let mut color = [0u8; 3];
+        for i in 0..3 {
+            let (a, b, c, d) = (
+                f64::from(a[i]),
+                f64::from(b[i]),
+                f64::from(c[i]),
+                f64::from(d[i]),
+            );
+            let top = a + (b - a) * fx;
+            let bottom = c + (d - c) * fx;
+            color[i] = (top + (bottom - top) * fy).round() as u8;
+        }
+        Rgb(color)
     };
     Ok(RgbImage::from_fn(width, height, |u, v| {
         let (u, v) = (f64::from(u), f64::from(v));
@@ -257,17 +292,19 @@ pub(super) fn turn_counter_clockwise(image: &RgbImage) -> RgbImage {
 /// Returns the data and the input's width.
 /// Also returns the width the line itself takes in the input.
 pub(super) fn input(line: &RgbImage, min_width: u32) -> (Vec<f32>, u32, u32) {
+    let (width, scaled) = input_width(line, min_width);
+    let pixels = super::resize(line, scaled, HEIGHT);
+    (super::planes(&pixels, width, HEIGHT), width, scaled)
+}
+
+/// Both the padded model width and the width occupied by actual pixels.
+pub(super) fn input_width(line: &RgbImage, min_width: u32) -> (u32, u32) {
     let (w, h) = line.dimensions();
     let scaled_width =
         ((HEIGHT as f32 * w as f32 / h.max(1) as f32).ceil() as u32).clamp(1, MAX_WIDTH);
     let width = scaled_width.div_ceil(BUCKET).max(1) * BUCKET;
     let width = width.max(min_width).min(MAX_WIDTH);
-    let scaled = super::resize(line, scaled_width.min(width), HEIGHT);
-    (
-        super::planes(&scaled, width, HEIGHT),
-        width,
-        scaled_width.min(width),
-    )
+    (width, scaled_width.min(width))
 }
 
 /// Whether [`spaced`] may put a space into a line of `characters`.
@@ -339,6 +376,32 @@ mod tests {
         // a space is a symbol.
         assert_eq!(Dictionary::parse("x\n \ny").unwrap().outputs(), 5);
         assert!(Dictionary::parse("").is_err());
+    }
+
+    #[test]
+    fn compact_ctc_preserves_repeats_centers_spaces_and_confidence() {
+        let dict = dictionary();
+        let mut dense = Vec::new();
+        let mut pairs = Vec::new();
+        for (index, p) in [
+            (0, 0.99),
+            (1, 0.9),
+            (1, 0.95),
+            (0, 0.96),
+            (1, 0.8),
+            (2, 0.85),
+            (dict.outputs() - 1, 0.8),
+        ] {
+            dense.extend(step(index, p, dict.outputs()));
+            pairs.extend([p, f32::from_bits(index as u32)]);
+        }
+        assert_eq!(
+            decode_pairs(&pairs, &dict).unwrap(),
+            decode(&dense, dict.outputs(), &dict).unwrap()
+        );
+        assert!(decode_pairs(&[0.9], &dict).is_err());
+        assert!(decode_pairs(&[0.9, f32::from_bits(dict.outputs() as u32)], &dict).is_err());
+        assert!(decode_pairs(&[f32::NAN, 0.], &dict).is_err());
     }
 
     #[test]
@@ -483,6 +546,29 @@ mod tests {
         let turned = turn_counter_clockwise(&edge);
         assert_eq!(turned.dimensions(), (39, 9));
         assert!(super::cut(&image, &[[1.0, 1.0]; 4]).is_err());
+    }
+
+    #[test]
+    fn fractional_samples_interpolate_each_channel_and_repeat_edges() {
+        // Every channel is linear, so bilinear interpolation gives its
+        // value at the translated coordinates (clipped at each edge).
+        let image = RgbImage::from_fn(17, 9, |x, y| {
+            Rgb([(8 * x) as u8, (12 * y) as u8, (4 * x + 5 * y + 7) as u8])
+        });
+        let out = cut(
+            &image,
+            &[[-0.75, -0.75], [18.25, -0.75], [18.25, 9.25], [-0.75, 9.25]],
+        )
+        .unwrap();
+        assert_eq!(out.dimensions(), (19, 10));
+        for (u, v, p) in out.enumerate_pixels() {
+            let x = (f64::from(u) - 0.75).clamp(0., 16.);
+            let y = (f64::from(v) - 0.75).clamp(0., 8.);
+            assert_eq!(
+                p.0,
+                [8. * x, 12. * y, 4. * x + 5. * y + 7.].map(|a| a.round() as u8)
+            );
+        }
     }
 
     #[test]

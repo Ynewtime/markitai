@@ -374,12 +374,35 @@ pub fn normalize_ooxml_uri(uri: &str) -> Option<String> {
     Some(format!("http://schemas.openxmlformats.org/{family}/2006/{tail}"))
 }
 
+/// markitai: the first OASIS Open Office namespace family (Committee
+/// Draft 1.0) used `openoffice` instead of `opendocument`. Normalize only
+/// known ODF vocabularies in resolved names, never arbitrary content.
+fn legacy_odf(uri: &str) -> Option<&'static str> {
+    Some(match uri.strip_prefix("urn:oasis:names:tc:openoffice:xmlns:")? {
+        "office:1.0" => ns::OFFICE,
+        "text:1.0" => ns::TEXT,
+        "table:1.0" => ns::TABLE,
+        "drawing:1.0" => ns::DRAW,
+        "style:1.0" => ns::STYLE,
+        "xsl-fo-compatible:1.0" => ns::FO,
+        "presentation:1.0" => ns::PRESENTATION,
+        "manifest:1.0" => ns::MANIFEST,
+        "svg-compatible:1.0" => ns::SVG_COMPAT,
+        "form:1.0" => ns::FORM,
+        "chart:1.0" => ns::ODF_CHART,
+        _ => return None,
+    })
+}
+
 fn intern(interner: &mut HashMap<Vec<u8>, Rc<str>>, uri: &[u8]) -> Rc<str> {
     if let Some(rc) = interner.get(uri) {
         return rc.clone();
     }
     let raw = String::from_utf8_lossy(uri).into_owned();
-    let rc: Rc<str> = Rc::from(normalize_ooxml_uri(&raw).unwrap_or(raw));
+    let rc: Rc<str> = match legacy_odf(&raw) {
+        Some(uri) => Rc::from(uri),
+        None => Rc::from(normalize_ooxml_uri(&raw).unwrap_or(raw)),
+    };
     interner.insert(uri.to_vec(), rc.clone());
     rc
 }
@@ -612,6 +635,20 @@ mod tests {
         // cross-namespace lookup never picks up the unqualified one.
         assert_eq!(kid.attr("urn:r", "id"), Some("rel"));
         assert_eq!(kid.attr_qualified("urn:other", "id"), None);
+    }
+
+    #[test]
+    fn open_office_draft_names_are_matched_by_uri_not_prefix() {
+        let root = parse_xml(
+            br#"<a:body xmlns:a="urn:oasis:names:tc:openoffice:xmlns:office:1.0"
+          xmlns:q="urn:oasis:names:tc:openoffice:xmlns:text:1.0"
+          xmlns:w="urn:oasis:names:tc:openoffice:xmlns:text:1.0-suffix">
+          <q:p q:style-name="X"/><w:span/></a:body>"#,
+        )
+        .unwrap();
+        let body = root.find(ns::OFFICE, "body").unwrap();
+        assert_eq!(body.find(ns::TEXT, "p").unwrap().attr(ns::TEXT, "style-name"), Some("X"));
+        assert!(body.find(ns::TEXT, "span").is_none());
     }
 
     #[test]

@@ -15,7 +15,9 @@
 //! v2 and PP-LCNet direction classifiers, and all PP-OCRv5 single-script
 //! mobile recognizers (via `HardSwish` lowering to `HardSigmoid` + `Mul`) —
 //! executes on `qppocr-core`'s pure-Rust runtime with runtime AVX2/FMA and
-//! NEON dispatch. When `MARKITAI_OCR_ENGINE=qppocr` is set explicitly and its
+//! NEON dispatch. On Apple Silicon, supported models can run the same
+//! model on Metal, with the CPU plan available for fallback. When
+//! `MARKITAI_OCR_ENGINE=qppocr` is set explicitly and its
 //! PP-LCNet classifier is installed, [`qpp`] runs `qppocr::Engine`'s fused
 //! full-page pipeline for multilingual reads, with the session pipeline here
 //! handling single-script models and the Korean second reading.
@@ -40,7 +42,27 @@ use qppocr_kernels::buf::F32Buf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-type Plan = Arc<Session>;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal;
+
+struct Plan {
+    cpu: Session,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal: Option<metal::Accelerator>,
+}
+
+impl Plan {
+    fn new(mut graph: Graph, _name: &str) -> Self {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let metal = metal::Accelerator::load(&graph, _name);
+        let initializers = std::mem::take(&mut graph.initializers);
+        Self {
+            cpu: Session::from_parts(graph, initializers),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal,
+        }
+    }
+}
 
 /// The multilingual recognizer the default language reads with.
 const MULTILINGUAL: &str = "ppocrv6-rec-small";
@@ -58,30 +80,54 @@ fn resize(image: &RgbImage, width: u32, height: u32) -> RgbImage {
     if image.dimensions() == (width, height) {
         return image.clone();
     }
-    image::imageops::resize(
-        image,
-        width.max(1),
-        height.max(1),
-        image::imageops::FilterType::Triangle,
-    )
+    if image.width() == 0 || image.height() == 0 {
+        return RgbImage::new(width.max(1), height.max(1));
+    }
+    // Small line images already run side by side on the OCR pool.
+    let workers = if u64::from(width) * u64::from(height) >= 256 * 1024 {
+        pool().cloned()
+    } else {
+        None
+    };
+    crate::images::resize::triangle_rgb(image, width.max(1), height.max(1), workers)
 }
 
 /// `image` as BGR planes normalized to [-1, 1], on a `width` by `height`
 /// input padded with zeros on the right and below.
 fn planes(image: &RgbImage, width: u32, height: u32) -> Vec<f32> {
-    let (w, h) = (width as usize, height as usize);
-    let plane = w * h;
-    let mut data = vec![0.0f32; plane * 3];
-    let (iw, ih) = image.dimensions();
-    for y in 0..(ih as usize).min(h) {
-        for x in 0..(iw as usize).min(w) {
-            let pixel = image.get_pixel(x as u32, y as u32).0;
-            for channel in 0..3 {
-                data[(2 - channel) * plane + y * w + x] = f32::from(pixel[channel]) / 127.5 - 1.0;
-            }
+    let mut data = vec![0.0f32; width as usize * height as usize * 3];
+    write_planes(&mut data, image, width, 0);
+    data
+}
+
+/// Write into an already padded BGR tensor, one source row at a time.
+/// The row offset is used for detection of thin strips.
+fn write_planes(data: &mut [f32], image: &RgbImage, width: u32, top: u32) {
+    let w = width as usize;
+    let plane = data.len() / 3;
+    let (blue, rest) = data.split_at_mut(plane);
+    let (green, red) = rest.split_at_mut(plane);
+    let len = w.min(image.width() as usize);
+    if len == 0 {
+        return;
+    }
+    let rows = (plane / w).saturating_sub(top as usize);
+    for (y, row) in image
+        .as_raw()
+        .chunks_exact(image.width() as usize * 3)
+        .take(rows)
+        .enumerate()
+    {
+        let start = (top as usize + y) * w;
+        let b = &mut blue[start..start + len];
+        let g = &mut green[start..start + len];
+        let r = &mut red[start..start + len];
+        for (i, &[red, green, blue]) in row.as_chunks::<3>().0[..len].iter().enumerate() {
+            b[i] = detect::normalize(blue);
+            g[i] = detect::normalize(green);
+            r[i] = detect::normalize(red);
         }
     }
-    data
 }
 
 fn engine_error(what: &str, error: impl std::fmt::Display) -> crate::Error {
@@ -200,20 +246,22 @@ fn load_session(name: &str, role: models::Role) -> Result<Plan> {
             qppocr_core::detect_backend()
         ));
     }
-    let initializers = std::mem::take(&mut graph.initializers);
-    Ok(Arc::new(Session::from_parts(graph, initializers)))
+    Ok(Plan::new(graph, name))
+}
+
+struct Prediction {
+    values: F32Buf,
+    shape: Vec<usize>,
+    /// A recognizer returned the best (probability, class) per time step.
+    pairs: bool,
 }
 
 /// Run a session on one input of `shape` and return its first output's values
 /// and shape.
-fn run(
-    plan: &Session,
-    shape: &[usize],
-    data: Vec<f32>,
-    name: &str,
-) -> Result<(Vec<f32>, Vec<usize>)> {
+fn run(plan: &Plan, shape: &[usize], data: Vec<f32>, name: &str) -> Result<Prediction> {
     init_threads();
     let input_name = plan
+        .cpu
         .graph
         .inputs
         .first()
@@ -226,19 +274,30 @@ fn run(
             data.len()
         )));
     }
-    let tensor = Tensor {
-        name: input_name.clone(),
-        shape: shape.iter().map(|&d| d as i64).collect(),
-        dtype: DType::F32,
-        f32: F32Buf::from_vec(&data),
-        i64: Vec::new(),
+    let input = || {
+        let tensor = Tensor {
+            name: input_name.clone(),
+            shape: shape.iter().map(|&d| d as i64).collect(),
+            dtype: DType::F32,
+            f32: F32Buf::from_vec(&data),
+            i64: Vec::new(),
+        };
+        vec![(input_name.clone(), tensor)]
     };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(accelerator) = &plan.metal
+        && let Some(prediction) = accelerator.run(input, shape)
+    {
+        return Ok(prediction);
+    }
+    let inputs = input();
     drop(data);
-    let outputs = plan
-        .run(vec![(input_name, tensor)])
-        .map_err(|error| engine_error(&format!("the model {name} failed"), error))?;
-    let output = outputs
-        .first()
+    let output = plan
+        .cpu
+        .run(inputs)
+        .map_err(|error| engine_error(&format!("the model {name} failed"), error))?
+        .into_iter()
+        .next()
         .ok_or_else(|| failure(&format!("the model {name} returned no output")))?;
     if output.dtype != DType::F32 {
         return Err(failure(&format!(
@@ -246,7 +305,11 @@ fn run(
         )));
     }
     let out_shape = output.shape.iter().map(|&d| d.max(0) as usize).collect();
-    Ok((output.as_f32().to_vec(), out_shape))
+    Ok(Prediction {
+        values: output.f32,
+        shape: out_shape,
+        pairs: false,
+    })
 }
 
 /// The detector: one dynamic-shape `qppocr-core` session loaded once per
@@ -262,7 +325,11 @@ impl Detector {
         let layout = detect::Layout::of(image.width(), image.height());
         let shape = [1, 3, layout.height as usize, layout.width as usize];
         let data = detect::input(image, &layout);
-        let (map, out) = run(&self.session, &shape, data, DETECTOR)?;
+        let Prediction {
+            values: map,
+            shape: out,
+            ..
+        } = run(&self.session, &shape, data, DETECTOR)?;
         if !detection_shape(&out, map.len(), layout.width, layout.height) {
             return Err(failure("detection model returned a map of the wrong size"));
         }
@@ -368,6 +435,7 @@ impl Recognizer {
     fn load(name: &'static str) -> Result<Recognizer> {
         let plan = load_session(name, models::Role::Recognize)?;
         let listing = plan
+            .cpu
             .graph
             .metadata
             .get("character")
@@ -384,19 +452,44 @@ impl Recognizer {
     fn read(&self, line: &RgbImage) -> Result<recognize::Reading> {
         let (data, width, scaled) = recognize::input(line, recognize::MIN_WIDTH);
         let shape = [1, 3, recognize::HEIGHT as usize, width as usize];
-        let (probabilities, out) = run(&self.plan, &shape, data, self.name)?;
+        let Prediction {
+            values: probabilities,
+            shape: out,
+            pairs,
+        } = run(&self.plan, &shape, data, self.name)?;
         let classes = *out.last().unwrap_or(&0);
-        let mut reading = recognize::decode(&probabilities, classes, &self.dictionary)?;
+        let reading = if pairs {
+            recognize::decode_pairs(&probabilities, &self.dictionary)?
+        } else {
+            recognize::decode(&probabilities, classes, &self.dictionary)?
+        };
+        Ok(self.finish(
+            line,
+            width,
+            scaled,
+            out.get(1).copied().unwrap_or(1),
+            reading,
+        ))
+    }
+
+    fn finish(
+        &self,
+        line: &RgbImage,
+        width: u32,
+        scaled: u32,
+        steps: usize,
+        mut reading: recognize::Reading,
+    ) -> recognize::Reading {
         if self.right_to_left {
             reading.text = recognize::logical(&reading.text);
         } else {
             // Output steps cover the input evenly; the line takes `scaled` of
             // its `width` pixels, `line.width()` of its own.
-            let steps = out.get(1).copied().unwrap_or(1).max(1) as f32;
+            let steps = steps.max(1) as f32;
             let pixels = width as f32 / steps * line.width() as f32 / scaled.max(1) as f32;
             reading.text = recognize::spaced(line, &reading, pixels);
         }
-        Ok(reading)
+        reading
     }
 }
 
@@ -604,7 +697,7 @@ fn classified(classifier: &Plan, image: &RgbImage, regions: &[detect::Region]) -
             classify::HEIGHT as usize,
             classify::WIDTH as usize,
         ];
-        let (answers, _) = run(classifier, &shape, data, CLASSIFIER)?;
+        let answers = run(classifier, &shape, data, CLASSIFIER)?.values;
         let turned = classify::upside_down(&answers, cuts.len())?;
         for (cut, over) in cuts.iter_mut().zip(turned) {
             cut.flagged = over;
@@ -617,7 +710,10 @@ fn classified(classifier: &Plan, image: &RgbImage, regions: &[detect::Region]) -
 /// One cut-out line read with `recognizer`: as cut, and also turned over
 /// when the classifier flagged it, keeping the more confident reading.
 fn read_cut(recognizer: &Recognizer, cut: &Cut) -> Result<Line> {
-    let mut reading = recognizer.read(&cut.image)?;
+    finish_cut(recognizer, cut, recognizer.read(&cut.image)?)
+}
+
+fn finish_cut(recognizer: &Recognizer, cut: &Cut, mut reading: recognize::Reading) -> Result<Line> {
     let mut direction = cut.direction;
     if cut.flagged {
         let turned = image::imageops::rotate180(&cut.image);
@@ -638,6 +734,13 @@ fn read_cut(recognizer: &Recognizer, cut: &Cut) -> Result<Line> {
 
 /// Read each cut-out line with `recognizer`; one line per cut, in order.
 fn read_lines(recognizer: &Recognizer, cuts: &[&Cut]) -> Result<Vec<Line>> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if cuts.len() > 1
+        && let Some(device) = &recognizer.plan.metal
+        && device.active()
+    {
+        return device.read_lines(recognizer, cuts);
+    }
     // One or two lines (a label, a caption) use qppocr-kernels' internal pool;
     // more are read side by side on `pool()`, one serial worker per line.
     if cuts.len() <= 2 {
@@ -1898,11 +2001,15 @@ mod tests {
         assert_eq!(graph.nodes[0].op_type, "HardSigmoid");
         assert_eq!(graph.nodes[1].op_type, "Mul");
 
-        let session = Session::from_parts(graph, std::collections::HashMap::new());
+        let session = Plan::new(graph, "test");
         let input = vec![-6.0f32, -3.0, -1.0, 0.0, 1.0, 3.0, 6.0];
-        let (output, shape) = run(&session, &[1, 7], input.clone(), "hardswish-test").unwrap();
+        let Prediction {
+            values: output,
+            shape,
+            ..
+        } = run(&session, &[1, 7], input.clone(), "hardswish-test").unwrap();
         assert_eq!(shape, vec![1, 7]);
-        for (x, y) in input.into_iter().zip(output) {
+        for (x, y) in input.into_iter().zip(output.iter()) {
             let expected = x * ((x / 6.0) + 0.5).clamp(0.0, 1.0);
             assert!(
                 (y - expected).abs() < 1e-5,
@@ -1959,11 +2066,13 @@ mod tests {
         prepare_graph(&mut graph);
         assert_eq!(graph.nodes[0].inputs[0], "x");
         assert_eq!(graph.nodes[0].inputs[1], "w");
-        let inits = std::mem::take(&mut graph.initializers);
-        let session = Session::from_parts(graph, inits);
-        let (output, shape) =
-            run(&session, &[1, 4], vec![1.0, 2.0, 3.0, 4.0], "affine-test").unwrap();
+        let session = Plan::new(graph, "test");
+        let Prediction {
+            values: output,
+            shape,
+            ..
+        } = run(&session, &[1, 4], vec![1.0, 2.0, 3.0, 4.0], "affine-test").unwrap();
         assert_eq!(shape, vec![1, 4]);
-        assert_eq!(output, vec![3.5, 6.5, 9.5, 12.5]);
+        assert_eq!(output.as_slice(), &[3.5, 6.5, 9.5, 12.5]);
     }
 }

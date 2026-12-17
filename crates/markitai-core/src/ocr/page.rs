@@ -17,7 +17,7 @@ const INK: f32 = 0.6;
 /// rules of a table and a picture's pale areas are marked, not ink.
 const MARK: f32 = 0.88;
 /// A pixel whose channels differ by this much is colored.
-const CHROMA: i16 = 48;
+const CHROMA: u8 = 48;
 /// A page whose paper is darker than this is not read for marks.
 const MIN_PAPER: f32 = 80.0;
 
@@ -55,14 +55,14 @@ pub(super) struct Word {
     pub italic: bool,
 }
 
-/// A page's pixels, as luminance, with the paper's level.
+/// Classify each pixel once for the horizontal and vertical scans.
+/// A byte is 0 (paper), 1 (marked only) or 2 (dark ink, also marked).
+/// This takes the same space as the luminance plane it replaces.
 pub(super) struct Page<'a> {
     image: &'a RgbImage,
     width: u32,
     height: u32,
-    luma: Vec<u8>,
-    ink: u8,
-    mark: u8,
+    levels: Vec<u8>,
 }
 
 /// Rules of one table: its box, the x of its column edges and the y of its
@@ -81,8 +81,11 @@ impl<'a> Page<'a> {
         if width < 8 || height < 8 {
             return None;
         }
-        let luma: Vec<u8> = image
-            .pixels()
+        let pixels = image.as_raw()[..width as usize * height as usize * 3]
+            .as_chunks::<3>()
+            .0;
+        let mut luma: Vec<u8> = pixels
+            .iter()
             .map(|p| {
                 ((299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2])) / 1000)
                     as u8
@@ -103,31 +106,34 @@ impl<'a> Page<'a> {
             }
         }
         let paper = paper as f32;
-        (paper >= MIN_PAPER).then_some(Page {
+        if paper < MIN_PAPER {
+            return None;
+        }
+        let ink = (INK * paper) as u8;
+        let mark = (MARK * paper) as u8;
+        for (level, &[r, g, b]) in luma.iter_mut().zip(pixels) {
+            let color = r.max(g).max(b) - r.min(g).min(b);
+            *level = u8::from(*level < ink) + u8::from(*level < mark || color >= CHROMA);
+        }
+        Some(Self {
             image,
             width,
             height,
-            luma,
-            ink: (INK * paper) as u8,
-            mark: (MARK * paper) as u8,
+            levels: luma,
         })
     }
 
-    fn at(&self, x: u32, y: u32) -> u8 {
-        self.luma[(y * self.width + x) as usize]
+    fn band(&self, y: u32, left: u32, right: u32) -> &[u8] {
+        let row = y as usize * self.width as usize;
+        &self.levels[row + left as usize..row + right as usize]
     }
 
     fn ink(&self, x: u32, y: u32) -> bool {
-        self.at(x, y) < self.ink
+        self.levels[(y * self.width + x) as usize] == 2
     }
 
     fn marked(&self, x: u32, y: u32) -> bool {
-        if self.at(x, y) < self.mark {
-            return true;
-        }
-        let p = self.image.get_pixel(x, y);
-        let (high, low) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
-        i16::from(high) - i16::from(low) >= CHROMA
+        self.levels[(y * self.width + x) as usize] != 0
     }
 
     /// The whole pixels of `bounds` within the page; none when empty.
@@ -147,15 +153,18 @@ impl<'a> Page<'a> {
     fn stroke_in(&self, [l, t, r, b]: [u32; 4]) -> Option<(f32, u32)> {
         let (mut area, mut edges) = (0u32, 0u32);
         for y in t..b {
-            for x in l..r {
-                let ink = self.ink(x, y);
-                area += u32::from(ink);
-                if x + 1 < r && ink != self.ink(x + 1, y) {
-                    edges += 1;
-                }
-                if y + 1 < b && ink != self.ink(x, y + 1) {
-                    edges += 1;
-                }
+            let row = self.band(y, l, r);
+            area += row.iter().filter(|&&a| a == 2).count() as u32;
+            edges += row
+                .windows(2)
+                .filter(|pair| (pair[0] == 2) != (pair[1] == 2))
+                .count() as u32;
+            if y + 1 < b {
+                edges += row
+                    .iter()
+                    .zip(self.band(y + 1, l, r))
+                    .filter(|&(&a, &b)| (a == 2) != (b == 2))
+                    .count() as u32;
             }
         }
         (area >= MIN_WORD_INK && edges > 0).then(|| (2.0 * area as f32 / edges as f32, area))
@@ -174,10 +183,9 @@ impl<'a> Page<'a> {
             for y in t..b {
                 // Higher rows lean right in italic: shift them back left.
                 let shift = (shear * (b - 1 - y) as f32).round() as usize;
-                for x in l..r {
-                    if self.ink(x, y) {
-                        profile[(x - l) as usize + margin - shift.min(margin)] += 1;
-                    }
+                let start = margin - shift.min(margin);
+                for (count, &pixel) in profile[start..].iter_mut().zip(self.band(y, l, r)) {
+                    *count += u32::from(pixel == 2);
                 }
             }
             let score: u64 = profile.iter().map(|&c| u64::from(c) * u64::from(c)).sum();
@@ -247,7 +255,12 @@ impl<'a> Page<'a> {
     /// less).
     fn type_size(&self, [l, t, r, b]: [u32; 4]) -> Option<f32> {
         let rows: Vec<u32> = (t..b)
-            .map(|y| (l..r).filter(|&x| self.ink(x, y)).count() as u32)
+            .map(|y| {
+                self.band(y, l, r)
+                    .iter()
+                    .filter(|&&pixel| pixel == 2)
+                    .count() as u32
+            })
             .collect();
         let fullest = *rows.iter().max()?;
         if fullest == 0 {
@@ -425,8 +438,11 @@ impl<'a> Page<'a> {
     pub(super) fn grids(&self, body: f32) -> Vec<Grid> {
         let thick = ((0.15 * body) as u32).max(3) + 1;
         let across = self.rules(true, ((3.0 * body) as u32).max(self.width / 16), thick);
+        if !(2..=1998).contains(&across.len()) {
+            return Vec::new();
+        }
         let down = self.rules(false, ((1.2 * body) as u32).max(8), thick);
-        if across.len() < 2 || down.len() < 2 || across.len() + down.len() > 2000 {
+        if down.len() < 2 || across.len() + down.len() > 2000 {
             return Vec::new();
         }
         let tolerance = (0.3 * body).max(4.0) as u32;
@@ -640,6 +656,50 @@ impl<'a> Page<'a> {
 pub(super) mod tests {
     use super::*;
     use image::Rgb;
+
+    #[test]
+    fn cached_marks_and_strokes_match_direct_rgb_measurements() {
+        let image = RgbImage::from_fn(64, 36, |x, y| {
+            let i = x + 64 * y;
+            if i % 3 == 0 {
+                Rgb([255; 3]) // The paper sample.
+            } else {
+                Rgb([i as u8, (i * 57) as u8, (i / 3) as u8])
+            }
+        });
+        let page = Page::new(&image).unwrap();
+        let level = |x, y| {
+            let [r, g, b] = image.get_pixel(x, y).0.map(u32::from);
+            let y = (299 * r + 587 * g + 114 * b) / 1000;
+            let color = r.max(g).max(b) - r.min(g).min(b);
+            (
+                y < (INK * 255.) as u32,
+                y < (MARK * 255.) as u32 || color >= 48,
+            )
+        };
+        for (x, y, _) in image.enumerate_pixels() {
+            assert_eq!((page.ink(x, y), page.marked(x, y)), level(x, y));
+        }
+        for [l, t, r, b] in [
+            [1, 3, 59, 36],
+            [0, 0, 64, 36],
+            [17, 1, 18, 20],
+            [0, 1, 8, 2],
+        ] {
+            let (mut area, mut edges) = (0, 0);
+            for y in t..b {
+                for x in l..r {
+                    let ink = level(x, y).0;
+                    area += u32::from(ink);
+                    edges += u32::from(x + 1 < r && ink != level(x + 1, y).0);
+                    edges += u32::from(y + 1 < b && ink != level(x, y + 1).0);
+                }
+            }
+            let expected = (area >= MIN_WORD_INK && edges > 0)
+                .then(|| (2. * area as f32 / edges as f32, area));
+            assert_eq!(page.stroke_in([l, t, r, b]), expected);
+        }
+    }
 
     pub(crate) fn paper(width: u32, height: u32) -> RgbImage {
         RgbImage::from_pixel(width, height, Rgb([255; 3]))

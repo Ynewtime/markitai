@@ -64,4 +64,4 @@ Build with `-tags markitai_static` using target-specific `native/<goos>_<goarch>
 - `source_files`: every `git ls-files` path mapped to `{"bytes", "sha256"}`
 - `archive`, `native_static_libs`, `metadata`: `{"bytes", "sha256"}` of each input
 
-Consumers only need dynamic system libraries (macOS: Vision, Foundation, ImageIO, CoreGraphics, CoreFoundation, ObjC, iconv, C/math; Linux: `libgcc_s`, `libm`, `libc` matching build glibc). On macOS, a library using Vision OCR requires `markitai-vision-reader` beside it ([local OCR](ocr.md)).
+The static package links to system libraries. On macOS these include Vision, Metal, Foundation, ImageIO, CoreGraphics, CoreFoundation, Security, ObjC, iconv and the C and math libraries. Linux needs `libgcc_s`, `libm` and `libc` matching the build's glibc. On macOS, a library using Vision OCR requires `markitai-vision-reader` beside it ([local OCR](ocr.md)).

@@ -50,6 +50,7 @@ pub mod tables;
 mod text_quality;
 pub mod text_utils;
 pub mod tounicode;
+mod transcript_columns; // markitai: narrow gutters on scanned pages
 pub mod types;
 pub mod vision;
 mod xref_repair;
@@ -820,22 +821,106 @@ impl LoadedPdf {
         if self.pages.get_or_init(|| self.doc.get_pages()).get(&page) != Some(&id) {
             return false;
         }
-        let streams: Vec<&[u8]> = content.streams().collect();
-        self.runs.keep_ocr_signals(
+        if self.runs.contains(page) {
+            return false;
+        }
+        let prepared = prepare_runs(
+            &self.doc,
+            self.font_cmaps(),
+            &mut self.styles.borrow_mut(),
             page,
-            detector::page_ocr_signals_from(&self.doc, id, Some(&streams)),
+            id,
+            content,
+            decoded,
         );
-        content.limit == extractor::content_decode::MAX_PAGE_CONTENT_BYTES
-            && extractor::keep_page_runs_from(
-                &self.doc,
-                id,
+        self.keep_prepared_runs(prepared)
+    }
+
+    /// markitai: prepare independent pages on scoped inspection threads.
+    /// Only immutable PDF objects and character maps are shared.
+    pub fn page_run_reader(&self) -> PageRunReader<'_> {
+        PageRunReader {
+            doc: &self.doc,
+            maps: self.font_cmaps(),
+            pages: self.pages.get_or_init(|| self.doc.get_pages()),
+            styles: extractor::FontStyleCache::default(),
+        }
+    }
+
+    /// Insert a worker's results in page order under the same document
+    /// budget as `keep_page_runs`. Reject results from any other document.
+    pub fn keep_prepared_runs(&self, prepared: PreparedRuns<'_>) -> bool {
+        if !std::ptr::eq(&self.doc, prepared.doc) || self.runs.contains(prepared.page) {
+            return false;
+        }
+        self.runs.keep_ocr_signals(prepared.page, prepared.signals);
+        prepared
+            .text
+            .is_some_and(|text| self.runs.keep_text(prepared.page, text))
+    }
+}
+
+/// markitai: a page worker owns its font-program cache.
+pub struct PageRunReader<'a> {
+    doc: &'a Document,
+    maps: &'a FontCMaps,
+    pages: &'a BTreeMap<u32, lopdf::ObjectId>,
+    styles: extractor::FontStyleCache,
+}
+
+/// The decoded text and OCR signals of one inspected page.
+pub struct PreparedRuns<'a> {
+    doc: &'a Document,
+    page: u32,
+    signals: detector::PageOcrSignals,
+    text: Option<extractor::content_stream::PageRunText>,
+}
+
+impl<'a> PageRunReader<'a> {
+    /// As `LoadedPdf::keep_page_runs`, with the same requirements on
+    /// `content` and `decoded`. Returns `None` for a mismatched page ID.
+    pub fn read(
+        &mut self,
+        page: u32,
+        id: lopdf::ObjectId,
+        content: &PageContent,
+        decoded: &lopdf::content::Content,
+    ) -> Option<PreparedRuns<'a>> {
+        (self.pages.get(&page) == Some(&id)).then(|| {
+            prepare_runs(
+                self.doc,
+                self.maps,
+                &mut self.styles,
                 page,
-                self.font_cmaps(),
-                &mut self.styles.borrow_mut(),
-                &self.runs,
-                content.bytes(),
+                id,
+                content,
                 decoded,
             )
+        })
+    }
+}
+
+fn prepare_runs<'a>(
+    doc: &'a Document,
+    maps: &FontCMaps,
+    styles: &mut extractor::FontStyleCache,
+    page: u32,
+    id: lopdf::ObjectId,
+    content: &PageContent,
+    decoded: &lopdf::content::Content,
+) -> PreparedRuns<'a> {
+    let streams: Vec<&[u8]> = content.streams().collect();
+    let signals = detector::page_ocr_signals_from(doc, id, Some(&streams));
+    let text = if content.limit == extractor::content_decode::MAX_PAGE_CONTENT_BYTES {
+        extractor::read_page_runs_from(doc, id, page, maps, styles, content.bytes(), decoded)
+    } else {
+        None
+    };
+    PreparedRuns {
+        doc,
+        page,
+        signals,
+        text,
     }
 }
 
@@ -1302,6 +1387,58 @@ mod loaded_pdf_tests {
         );
     }
 
+    #[test]
+    fn requested_pages_keep_duplicates_and_order() {
+        let loaded = LoadedPdf::load_mem(&two_pages()).unwrap();
+        let full = loaded.pages_markdown(None).unwrap();
+        let subset = loaded.pages_markdown(Some(&[1, 0, 1])).unwrap();
+        assert_eq!(subset.pages.len(), 3);
+        for (actual, expected) in subset.pages.iter().zip([1, 0, 1]) {
+            assert_eq!(actual.page, expected as u32);
+            assert_eq!(actual.markdown, full.pages[expected].markdown);
+        }
+    }
+
+    #[test]
+    fn worker_keeps_page_identity_order_and_bounds() {
+        let bytes = two_pages();
+        let fed = LoadedPdf::load_mem(&bytes).unwrap();
+        let other = LoadedPdf::load_mem(&bytes).unwrap();
+        let pages = fed.document().get_pages();
+        let id = pages[&1];
+        let content = PageContent::read(fed.document(), id, 64 << 20).unwrap();
+        let decoded = lopdf::content::Content::decode(content.bytes()).unwrap();
+        let mut worker = fed.page_run_reader();
+        assert!(worker.read(1, pages[&2], &content, &decoded).is_none());
+        assert!(!other.keep_prepared_runs(worker.read(1, id, &content, &decoded).unwrap()));
+        assert!(other.runs.ocr_signals(1).is_none());
+        let bounded = PageContent::read(fed.document(), id, 1 << 20).unwrap();
+        assert!(!fed.keep_prepared_runs(worker.read(1, id, &bounded, &decoded).unwrap()));
+        assert_eq!(fed.runs.kept(), (0, 0));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = pages
+                .iter()
+                .map(|(&number, &id)| {
+                    let mut worker = fed.page_run_reader();
+                    let content = PageContent::read(fed.document(), id, 64 << 20).unwrap();
+                    scope.spawn(move || {
+                        let ops = lopdf::content::Content::decode(content.bytes()).unwrap();
+                        worker.read(number, id, &content, &ops).unwrap()
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert!(fed.keep_prepared_runs(handle.join().unwrap()));
+            }
+        });
+        assert!(!fed.keep_prepared_runs(worker.read(1, id, &content, &decoded).unwrap()));
+        assert_eq!(fed.runs.kept().0, 2);
+        assert_eq!(
+            format!("{:?}", fed.pages_markdown(None)),
+            format!("{:?}", other.pages_markdown(None))
+        );
+    }
+
     /// markitai: the reading of the pages' Markdown takes the OCR signals
     /// kept for a page instead of scanning its content again.
     #[test]
@@ -1612,6 +1749,42 @@ fn extract_pages_markdown_from_doc(
         HashSet::new()
     };
 
+    // markitai: group in one pass, keeping each mask alongside its item.
+    // A requested page can occur repeatedly or out of order.
+    #[derive(Default, Clone)]
+    struct PageInput {
+        items: Vec<TextItem>,
+        mask: Vec<bool>,
+        rects: Vec<PdfRect>,
+        lines: Vec<types::PdfLine>,
+        uses: usize,
+    }
+    let mut inputs = HashMap::<u32, PageInput>::new();
+    for &index in pages_slice.iter().filter(|&&i| i < page_count) {
+        inputs.entry(index + 1).or_default().uses += 1;
+    }
+    for (item, remove) in all_items.into_iter().zip(page_number_removal_mask) {
+        if let Some(page) = inputs.get_mut(&item.page) {
+            if !repeated_header_footer_items.is_empty()
+                && repeated_header_footer_items.contains(&HeaderFooterItemKey::from(&item))
+            {
+                continue;
+            }
+            page.items.push(item);
+            page.mask.push(remove);
+        }
+    }
+    for rect in all_rects {
+        if let Some(page) = inputs.get_mut(&rect.page) {
+            page.rects.push(rect);
+        }
+    }
+    for line in all_lines {
+        if let Some(page) = inputs.get_mut(&line.page) {
+            page.lines.push(line);
+        }
+    }
+
     let mut results = Vec::with_capacity(pages_slice.len());
     let mut pages_needing_ocr = Vec::new();
     let mut ocr_reasons_by_page = BTreeMap::new();
@@ -1639,16 +1812,19 @@ fn extract_pages_markdown_from_doc(
             off_page_text_by_page.push((page_1idx, items));
         }
 
-        // Partition items, removal decisions, and rects for this page only.
-        let (page_items, page_number_removal_mask): (Vec<TextItem>, Vec<bool>) = all_items
-            .iter()
-            .zip(&page_number_removal_mask)
-            .filter(|(item, _)| {
-                item.page == page_1idx
-                    && !repeated_header_footer_items.contains(&HeaderFooterItemKey::from(*item))
-            })
-            .map(|(item, remove)| (item.clone(), *remove))
-            .unzip();
+        let page = inputs.get_mut(&page_1idx).expect("in-range page");
+        page.uses -= 1;
+        let PageInput {
+            items: page_items,
+            mask: page_number_removal_mask,
+            rects: page_rects,
+            lines: page_lines,
+            ..
+        } = if page.uses == 0 {
+            std::mem::take(page)
+        } else {
+            page.clone()
+        };
         // markitai: list bullets painted as shapes, each before the first
         // item of its line. Font statistics and folio decisions above were
         // made without them; a bullet is no page number.
@@ -1675,18 +1851,6 @@ fn extract_pages_markdown_from_doc(
                 (items, mask)
             }
         };
-
-        let page_rects: Vec<PdfRect> = all_rects
-            .iter()
-            .filter(|r| r.page == page_1idx)
-            .cloned()
-            .collect();
-
-        let page_lines: Vec<types::PdfLine> = all_lines
-            .iter()
-            .filter(|l| l.page == page_1idx)
-            .cloned()
-            .collect();
 
         #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
         {
@@ -1769,21 +1933,48 @@ fn extract_pages_markdown_from_doc(
         let md = if has_text_quality_issue || (signals.ocr_layer.is_some() && layer.is_none()) {
             String::new()
         } else {
-            markdown::to_markdown_from_items_with_rects_and_lines(
-                page_items,
-                options,
-                &page_rects,
-                &page_lines,
-                markdown::MarkdownDocumentContext {
-                    page_thresholds: &page_thresholds,
-                    struct_roles: None,
-                    struct_tables: &struct_tables,
-                    page_count,
-                    prefiltered_page_number_pages: Some(&removed_page_number_pages),
-                    prefiltered_page_number_mask: Some(&page_number_removal_mask),
-                    precomputed_chart_regions: Some(&chart_regions),
-                },
-            )
+            let columns = layer.and_then(|l| {
+                transcript_columns::partition(&page_items, &page_number_removal_mask, l.page_box)
+            });
+            let render = |page_items: Vec<TextItem>, mask: &[bool]| {
+                markdown::to_markdown_from_items_with_rects_and_lines(
+                    page_items,
+                    options.clone(),
+                    &page_rects,
+                    &page_lines,
+                    markdown::MarkdownDocumentContext {
+                        page_thresholds: &page_thresholds,
+                        struct_roles: None,
+                        struct_tables: &struct_tables,
+                        page_count,
+                        prefiltered_page_number_pages: Some(&removed_page_number_pages),
+                        prefiltered_page_number_mask: Some(mask),
+                        precomputed_chart_regions: Some(&chart_regions),
+                    },
+                )
+            };
+            let original = render(page_items, &page_number_removal_mask);
+            if let Some(groups) = columns {
+                let ordered = groups
+                    .parts
+                    .into_iter()
+                    .filter(|(items, _)| !items.is_empty())
+                    .map(|(items, mask)| render(items, &mask))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if transcript_columns::same_text(
+                    &original,
+                    &ordered,
+                    &groups.removed,
+                    groups.hyphens,
+                ) {
+                    ordered
+                } else {
+                    original
+                }
+            } else {
+                original
+            }
         };
 
         // markitai: the replacement characters of the runs kept were

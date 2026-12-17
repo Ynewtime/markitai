@@ -468,20 +468,72 @@ fn is_plain_cell(value: &str) -> bool {
         .any(|&b| matches!(b, b'\\' | b'|' | b'<' | b'\n' | b'\r' | 0x0b | 0xc2 | 0xe2))
 }
 
-/// Append a plain value (a CSV field, a slide's table cell) directly into `out`
-/// as one Markdown table cell without intermediate allocations on the common
-/// single-line path.
-#[inline]
+/// CSV and TSV contain literal fields. Markdown links in other table sources
+/// may be intentional, but here e.g. `[C@H](N)` is a molecular structure.
 fn write_cell(out: &mut String, value: &str) {
-    if is_plain_cell(value) {
-        out.push_str(value.trim());
-    } else {
-        let escaped = literal_breaks(&value.replace('\\', "\\\\").replace('|', "\\|"));
-        out.push_str(&joined_lines(&escaped, false));
+    let value = value.trim();
+    if !value.as_bytes().iter().any(|&b| {
+        matches!(
+            b,
+            b'\\'
+                | b'|'
+                | b'<'
+                | b'&'
+                | b'['
+                | b'`'
+                | b'*'
+                | b'_'
+                | b'~'
+                | b'\n'
+                | b'\r'
+                | 0x0b
+                | 0xc2
+                | 0xe2
+        )
+    }) {
+        out.push_str(value);
+        return;
+    }
+    let mut first = true;
+    for line in value
+        .split(LINE_BREAKS)
+        .map(str::trim_end)
+        .filter(|v| !v.is_empty())
+    {
+        if !first {
+            out.push_str("<br>");
+        }
+        first = false;
+        for token in line.split_inclusive(char::is_whitespace) {
+            // GFM autolinks include backslashes literally inside URLs.
+            let url = token.starts_with("https://") || token.starts_with("http://");
+            for (i, ch) in token.char_indices() {
+                let rest = &token[i + ch.len_utf8()..];
+                let escape = match ch {
+                    '_' | '~' | '*' if url => false,
+                    // Keep ordinary field_names readable. Within a word an
+                    // underscore cannot open or close emphasis.
+                    '_' => {
+                        !(i > 0
+                            && token.as_bytes()[i - 1].is_ascii_alphanumeric()
+                            && rest
+                                .as_bytes()
+                                .first()
+                                .is_some_and(u8::is_ascii_alphanumeric))
+                    }
+                    '\\' | '|' | '[' | '`' | '*' | '~' => true,
+                    _ => super::native::opens_html(ch, rest),
+                };
+                if escape {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+        }
     }
 }
 
-/// A plain value (a CSV field, a slide's table cell) as one Markdown table
+/// A slide's table cell, including generated links, as one Markdown table
 /// cell: `\` and `|` are escaped, a `<br>` written in the value stays text,
 /// and its lines (see [`LINE_BREAKS`]; an Alt+Enter in a sheet) are joined
 /// with `<br>` (see [`cell_lines`]).
@@ -763,7 +815,11 @@ fn source_text(value: &Value) -> Result<String> {
 }
 
 pub(super) fn fence(source: &str, language: &str) -> String {
-    let longest = source.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let longest = if source.contains('`') {
+        source.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+    } else {
+        0
+    };
     let marker = "`".repeat(longest.saturating_add(1).max(3));
     format!(
         "{marker}{language}\n{}\n{marker}",
@@ -787,39 +843,89 @@ pub(super) fn json(source: &str) -> Result<Document> {
 /// JSON re-indented, unless indenting it would pass `limit` bytes: deep
 /// nesting indents every line by its depth.
 fn json_within(source: &str, limit: usize) -> Result<Document> {
-    struct Limited(Vec<u8>, usize);
-    impl std::io::Write for Limited {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0.len() + bytes.len() > self.1 {
-                return Err(std::io::Error::other("output limit"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let value: Value = serde_json::from_str(source)?;
-    let mut pretty = Limited(
-        Vec::with_capacity(source.len().saturating_mul(2).min(limit)),
-        limit,
-    );
+    // Validate without building a map or rounding numbers through f64. Retain
+    // duplicate members, member order and the exact spelling of every number.
+    serde_json::from_str::<serde::de::IgnoredAny>(source)?;
     let mut warnings = Vec::new();
-    let text = if serde_json::to_writer_pretty(&mut pretty, &value).is_ok() {
-        String::from_utf8(pretty.0).map_err(|e| Error::Conversion(e.to_string()))?
+    let text = if let Some(pretty) = layout_json(source, Some(limit))? {
+        pretty
     } else {
         warnings.push(format!(
             "JSON nested this deeply would pass {} MiB when indented; it is shown without indentation.",
             limit >> 20
         ));
-        serde_json::to_string(&value)?
+        layout_json(source, None)?.expect("compact layout has no indentation limit")
     };
     Ok(Document {
         markdown: fence(&text, "json"),
         warnings,
         ..Document::default()
     })
+}
+
+/// Whitespace-only layout of validated JSON. Decode escaped Unicode for
+/// readability as before. A compact retry still checks nesting and strings.
+fn layout_json(source: &str, limit: Option<usize>) -> Result<Option<String>> {
+    let pretty = limit.is_some();
+    let limit = limit.unwrap_or(usize::MAX);
+    let mut out = String::with_capacity(source.len().min(limit));
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut previous = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let close = matches!(b, b']' | b'}');
+        let after_open = matches!(previous, b'[' | b'{');
+        if close {
+            depth -= 1;
+        }
+        if pretty && ((close != after_open) || previous == b',') {
+            out.push('\n');
+            out.extend(std::iter::repeat_n(' ', depth * 2));
+        }
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            let mut unicode = false;
+            while bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    unicode |= bytes[i] == b'u';
+                }
+                i += 1;
+            }
+            let token = &source[start..=i];
+            if unicode {
+                let decoded = serde_json::from_str::<String>(token)?;
+                out.push_str(&serde_json::to_string(&decoded)?);
+            } else {
+                out.push_str(token);
+            }
+        } else {
+            out.push(char::from(b));
+            if b == b':' && pretty {
+                out.push(' ');
+            } else if matches!(b, b'[' | b'{') {
+                depth += 1;
+                // IgnoredAny skips containers iteratively. Retain serde_json's
+                // original recursion limit for document inputs.
+                if depth >= 128 {
+                    return Err(Error::Conversion("JSON recursion limit exceeded".into()));
+                }
+            }
+        }
+        if out.len() > limit {
+            return Ok(None);
+        }
+        previous = b;
+        i += 1;
+    }
+    Ok(Some(out))
 }
 
 pub(super) fn xml(source: &str) -> Result<Document> {
@@ -834,7 +940,9 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
     let mut depth = 0usize;
     let mut roots = 0usize;
     let mut indentation = 0usize;
-    let mut blocks = Vec::new();
+    // Stream directly into the final outline. Reuse the text buffer for
+    // attributes between runs of mixed character data and references.
+    let mut markdown = String::with_capacity(source.len().min(1 << 20));
     let mut pending = String::new();
     let malformed =
         |error: &dyn std::fmt::Display| Error::Conversion(format!("Malformed XML: {error}"));
@@ -848,7 +956,8 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
                             "XML text outside document element".into(),
                         ));
                     }
-                    blocks.push(pending.trim().to_owned());
+                    markdown.push_str("\n\n");
+                    super::native::push_literal_paragraph(&mut markdown, pending.trim());
                 }
                 pending.clear();
             }
@@ -866,8 +975,13 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
                 }
                 let local_name = element.local_name();
                 let name = local_name.into_inner();
+                if !markdown.is_empty() {
+                    markdown.push_str("\n\n");
+                }
                 if level <= 6 {
-                    blocks.push(format!("{} {name}", "#".repeat(level)));
+                    markdown.push_str(&"######"[..level]);
+                    markdown.push(' ');
+                    markdown.push_str(name);
                 } else {
                     indentation += 2 * (level - 7);
                     if indentation > limit {
@@ -876,7 +990,10 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
                             limit >> 20
                         )));
                     }
-                    blocks.push(format!("{}- **{name}**", "  ".repeat(level - 7)));
+                    markdown.extend(std::iter::repeat_n(' ', 2 * (level - 7)));
+                    markdown.push_str("- **");
+                    markdown.push_str(name);
+                    markdown.push_str("**");
                 }
                 for attr in element.attributes() {
                     let attr = attr.map_err(|e| malformed(&e))?;
@@ -890,7 +1007,12 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
                     let value = attr
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .map_err(|e| malformed(&e))?;
-                    blocks.push(format!("{key}: {value}"));
+                    pending.push_str(key);
+                    pending.push_str(": ");
+                    pending.push_str(&value);
+                    markdown.push_str("\n\n");
+                    super::native::push_literal_paragraph(&mut markdown, &pending);
+                    pending.clear();
                 }
                 if !empty {
                     depth += 1;
@@ -926,10 +1048,11 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
     }
     let source = source.trim();
     if source.len() < 20 * 1024 {
-        blocks.push(fence(source, "xml"));
+        markdown.push_str("\n\n");
+        markdown.push_str(&fence(source, "xml"));
     }
     Ok(Document {
-        markdown: blocks.join("\n\n"),
+        markdown,
         ..Document::default()
     })
 }
@@ -1074,6 +1197,31 @@ mod tests {
         assert!(delimited("", b',').unwrap().markdown.is_empty());
     }
     #[test]
+    fn delimited_values_stay_literal_when_rendered_as_markdown() {
+        let field = r"C[C@H](N)C(=O)O _ala_ **q** ~~z~~ `n` <i> &copy; C:\tmp";
+        let source = format!("sample_name,smiles\nx,{field}");
+        let doc = delimited(&source, b',').unwrap();
+        assert!(doc.markdown.starts_with("| sample_name |"));
+        let visible: String = pulldown_cmark::Parser::new_ext(
+            &doc.markdown,
+            pulldown_cmark::Options::ENABLE_TABLES | pulldown_cmark::Options::ENABLE_STRIKETHROUGH,
+        )
+        .filter_map(|e| match e {
+            pulldown_cmark::Event::Text(t) => Some(t.into_string()),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(visible, format!("sample_namesmilesx{field}"));
+        let urls = "https://example.org/~lib/a http://example.net/a___b";
+        assert!(
+            delimited(&format!("address\n{urls}"), b',')
+                .unwrap()
+                .markdown
+                .contains(urls)
+        );
+    }
+
+    #[test]
     fn one_wide_row_over_many_short_ones_does_not_multiply_the_table() {
         let source = format!("{}\n{}", "h,".repeat(2_000), "x\n".repeat(2_000));
         let doc = delimited(&source, b',').unwrap();
@@ -1088,6 +1236,58 @@ mod tests {
         assert_eq!(
             delimited("a,b,c\n1\n", b',').unwrap().markdown,
             "| a | b | c |\n| --- | --- | --- |\n| 1 |  |  |"
+        );
+    }
+
+    #[test]
+    fn json_keeps_order_duplicate_keys_and_exact_number_tokens() {
+        let input = r#" { "z": [ -0, 1.2300E+012, 18446744073709551616123 ], "a": { }, "z":"\u4e2d\"\\:,{}" } "#;
+        let doc = json(input).unwrap();
+        assert_eq!(
+            doc.markdown,
+            r#"```json
+{
+  "z": [
+    -0,
+    1.2300E+012,
+    18446744073709551616123
+  ],
+  "a": {},
+  "z": "中\"\\:,{}"
+}
+```"#
+        );
+        let flat = json_within(input, 10).unwrap();
+        assert!(
+            flat.markdown.contains(
+                r#"{"z":[-0,1.2300E+012,18446744073709551616123],"a":{},"z":"中\"\\:,{}"}"#
+            )
+        );
+        assert_eq!(json("1e500").unwrap().markdown, "```json\n1e500\n```");
+        for malformed in ["[1,]", "true false", r#""\ud800""#, "01", "1.", "{null}"] {
+            assert!(json(malformed).is_err(), "{malformed}");
+        }
+        assert!(json(&format!("{}{}", "[".repeat(128), "]".repeat(128))).is_err());
+    }
+
+    #[test]
+    fn xml_outline_keeps_literal_html_and_fences_visible() {
+        let src = "<root attr=\"&lt;span&gt;\"><![CDATA[~~~\n# literal\n<type>]]></root>";
+        let md = xml(src).unwrap().markdown;
+        assert!(
+            md.starts_with("# root\n\nattr: \\<span>\n\n\\~\\~\\~\n\\# literal\n\\<type>"),
+            "{md}"
+        );
+        assert!(md.ends_with(&format!("```xml\n{src}\n```")));
+    }
+
+    #[test]
+    fn xml_outline_separates_attributes_mixed_text_and_adjacent_elements() {
+        let src = r#"<doc key_id="é *中*" flag="2">A &amp; B<![CDATA[&copy;]]><a/>1. text<b n="5"/>2026-01</doc>"#;
+        let md = xml(src).unwrap().markdown;
+        assert_eq!(
+            md.split_once("\n\n```xml").unwrap().0,
+            "# doc\n\nkey\\_id: é \\*中\\*\n\nflag: 2\n\nA & B\\&copy;\n\n## a\n\n1\\. text\n\n## b\n\nn: 5\n\n2026-01"
         );
     }
 
@@ -1118,7 +1318,7 @@ mod tests {
             "| Task | Notes |\n| --- | --- |\n\
              | Plant bulbs | Bring gloves<br>and a trowel |\n\
              | Rake | Into bags<br>by the shed<br>today |\n\
-             | Literal | type \\<br> or \\<BR/>, not <bring> |\n\
+             | Literal | type \\<br> or \\<BR/>, not \\<bring> |\n\
              | Sweep | last |"
         );
     }

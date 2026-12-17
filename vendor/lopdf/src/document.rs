@@ -5,6 +5,7 @@ use crate::encryption::{self, EncryptionState, PasswordAlgorithm};
 use crate::xobject::PdfImage;
 use crate::xref::{Xref, XrefRecovery, XrefType};
 use crate::{DecompressError, Error, ObjectStream, Result, Stream};
+use indexmap::IndexSet;
 use log::debug;
 use std::cmp::max;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -239,29 +240,35 @@ impl Document {
 
     /// Traverse objects from trailer recursively, return all referenced object IDs.
     pub fn traverse_objects<A: Fn(&mut Object)>(&mut self, action: A) -> Vec<ObjectId> {
-        fn traverse_array<A: Fn(&mut Object)>(array: &mut [Object], action: &A, refs: &mut Vec<ObjectId>) {
+        self.traverse_references(action).into_iter().collect()
+    }
+
+    // markitai: keep discovery order (including cycles and dangling references)
+    // while making membership independent of the number already discovered.
+    pub(crate) fn traverse_references<A: Fn(&mut Object)>(&mut self, action: A) -> IndexSet<ObjectId> {
+        fn traverse_array<A: Fn(&mut Object)>(array: &mut [Object], action: &A, refs: &mut IndexSet<ObjectId>) {
             for item in array.iter_mut() {
                 traverse_object(item, action, refs);
             }
         }
-        fn traverse_dictionary<A: Fn(&mut Object)>(dict: &mut Dictionary, action: &A, refs: &mut Vec<ObjectId>) {
+        fn traverse_dictionary<A: Fn(&mut Object)>(dict: &mut Dictionary, action: &A, refs: &mut IndexSet<ObjectId>) {
             for (_, v) in dict.iter_mut() {
                 traverse_object(v, action, refs);
             }
         }
-        fn traverse_object<A: Fn(&mut Object)>(object: &mut Object, action: &A, refs: &mut Vec<ObjectId>) {
+        fn traverse_object<A: Fn(&mut Object)>(object: &mut Object, action: &A, refs: &mut IndexSet<ObjectId>) {
             action(object);
             match object {
                 Object::Array(array) => traverse_array(array, action, refs),
                 Object::Dictionary(dict) => traverse_dictionary(dict, action, refs),
                 Object::Stream(stream) => traverse_dictionary(&mut stream.dict, action, refs),
-                Object::Reference(id) if !refs.contains(id) => {
-                    refs.push(*id);
+                Object::Reference(id) => {
+                    refs.insert(*id);
                 }
                 _ => {}
             }
         }
-        let mut refs = vec![];
+        let mut refs = IndexSet::new();
         traverse_dictionary(&mut self.trailer, &action, &mut refs);
         let mut index = 0;
         while index < refs.len() {

@@ -5,6 +5,11 @@
 /// CRLF pair is one break. U+200C (ZWNJ) and U+200D (ZWJ) are **preserved**:
 /// they carry meaning in Arabic/Indic shaping and emoji sequences.
 pub fn clean_text(text: &str) -> String {
+    clean_with_break(text, ' ')
+}
+
+// markitai: normalize CR/LF pairs and layout controls in a single pass.
+fn clean_with_break(text: &str, line_break: char) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -16,9 +21,9 @@ pub fn clean_text(text: &str) -> String {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                out.push(' ');
+                out.push(line_break);
             }
-            '\n' => out.push(' '),
+            '\n' => out.push(line_break),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -29,15 +34,7 @@ pub fn clean_text(text: &str) -> String {
 /// markitai: [`clean_text`] for a spreadsheet cell, whose line breaks (Alt+Enter
 /// in Excel) are content: each break, a CRLF pair included, stays one `\n`.
 pub fn clean_cell_text(text: &str) -> String {
-    if !text.contains(['\r', '\n']) {
-        return clean_text(text);
-    }
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .split('\n')
-        .map(clean_text)
-        .collect::<Vec<_>>()
-        .join("\n")
+    clean_with_break(text, '\n')
 }
 
 /// Collapse whitespace runs to single spaces.
@@ -60,7 +57,14 @@ pub fn collapse_ws(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_text;
+    use super::{clean_cell_text, clean_text};
+
+    #[test]
+    fn cell_breaks_include_empty_lines_and_keep_joiners() {
+        let s = "a\r\nb\r\rc\n\n\u{200d}\u{ad}d";
+        assert_eq!(clean_text(s), "a b  c  \u{200d}d");
+        assert_eq!(clean_cell_text(s), "a\nb\n\nc\n\n\u{200d}d");
+    }
 
     #[test]
     fn join_controls_preserved() {

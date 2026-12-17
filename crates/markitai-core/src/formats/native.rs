@@ -103,36 +103,69 @@ fn conversion_error_for_format(error: anydoc::ConvertError, format: anydoc::Form
     Error::Conversion(format!("Native document conversion failed: {error}{hint}"))
 }
 
+pub(super) fn opens_html(ch: char, rest: &str) -> bool {
+    // Text that opens an HTML tag, comment or entity is raw HTML to a
+    // Markdown renderer, which hides the `<int>` of `std::vector<int>`
+    // or turns a literal `&copy;` into a symbol.
+    match ch {
+        '<' => rest
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?')),
+        '&' => {
+            rest.starts_with('#')
+                || rest
+                    .find(|c: char| !c.is_ascii_alphanumeric())
+                    .is_some_and(|end| end > 0 && rest[end..].starts_with(';'))
+        }
+        _ => false,
+    }
+}
+
 /// Text escaped without knowing what stands around it, as the PDF and PPTX
 /// writers use it: every `\`, `*`, `_`, `[`, `]` and backtick, and `<` or `&`
 /// that would open an HTML tag or an entity. The document renderer escapes in
 /// context instead (`line.rs`).
 fn escape(text: &str) -> String {
-    let mut output = String::new();
-    for (index, ch) in text.char_indices() {
-        let rest = &text[index + ch.len_utf8()..];
-        // Text that opens an HTML tag, comment or entity is raw HTML to a
-        // Markdown renderer, which hides the `<int>` of `std::vector<int>`
-        // or turns a literal `&copy;` into a symbol.
-        let html = match ch {
-            '<' => rest
-                .chars()
-                .next()
-                .is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?')),
-            '&' => {
-                rest.starts_with('#')
-                    || rest
-                        .find(|c: char| !c.is_ascii_alphanumeric())
-                        .is_some_and(|end| end > 0 && rest[end..].starts_with(';'))
-            }
-            _ => false,
-        };
-        if html || matches!(ch, '\\' | '*' | '_' | '[' | ']' | '`') {
-            output.push('\\');
-        }
-        output.push(ch);
-    }
+    let mut output = String::with_capacity(text.len());
+    push_escaped(&mut output, text);
     output
+}
+
+fn push_escaped(output: &mut String, text: &str) {
+    // Only ASCII delimiters need escapes. Copy each uninterrupted run
+    // directly, including any multibyte UTF-8 in it.
+    let mut start = 0;
+    for (i, c) in text.bytes().enumerate() {
+        if matches!(c, b'\\' | b'*' | b'_' | b'[' | b']' | b'`')
+            || (matches!(c, b'<' | b'&') && opens_html(char::from(c), &text[i + 1..]))
+        {
+            output.push_str(&text[start..i]);
+            output.push('\\');
+            start = i;
+        }
+    }
+    output.push_str(&text[start..]);
+}
+
+/// Source text in which neither inline nor block Markdown is intended.
+pub(super) fn push_literal_paragraph(out: &mut String, text: &str) {
+    // An escaped opening bracket, asterisk or backtick is already safe.
+    // For a single line starting with a number only a list marker could
+    // start a block. Percentages and dates are common in XML attributes.
+    let rest = text.trim_start_matches(' ');
+    let block = match rest.as_bytes().first() {
+        Some(b'#' | b'-' | b'+' | b'>' | b'~') => true,
+        Some(b'0'..=b'9') => rest
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .starts_with(['.', ')']),
+        _ => false,
+    };
+    if block || text.contains('\n') {
+        out.push_str(&literal_heading_marks(&escape(text)));
+    } else {
+        push_escaped(out, text);
+    }
 }
 
 /// A paragraph's lines with the mark that would make Markdown read a line as
@@ -827,6 +860,26 @@ impl Renderer<'_> {
         })
     }
 
+    /// A plain value with no Markdown delimiters or line breaks can be
+    /// placed directly in a pipe table. Avoid allocating a line, per-character
+    /// escape map and block sequence for every number in a spreadsheet.
+    fn pipe_cell(&mut self, blocks: &[Block]) -> String {
+        if let [Block::Paragraph(values)] = blocks
+            && let [Inline::Text { text, style }] = values.as_slice()
+            && *style == anydoc::model::Style::PLAIN
+            && text.bytes().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        b' ' | b'.' | b',' | b'+' | b'-' | b'/' | b':' | b'%' | b'$' | b'(' | b')'
+                    )
+            })
+        {
+            return text.trim().to_owned();
+        }
+        table_cell(self.cell_text(blocks).trim())
+    }
+
     /// A cell's blocks as the text of one Markdown table cell. A table
     /// nested in the cell cannot be written as a Markdown table: each of its
     /// rows becomes a line of its cells' text.
@@ -1056,9 +1109,7 @@ impl Renderer<'_> {
                             row.iter()
                                 .map(|slot| match slot {
                                     CellSlot::Covered { .. } => String::new(),
-                                    CellSlot::Origin(cell) => {
-                                        table_cell(self.cell_text(&cell.blocks).trim())
-                                    }
+                                    CellSlot::Origin(cell) => self.pipe_cell(&cell.blocks),
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -1389,13 +1440,12 @@ pub(super) fn extract(bytes: &[u8], extension: &str) -> Result<Document> {
     if format == anydoc::Format::Pptx {
         return office::extract_presentation(bytes);
     }
-    // A compound file that fails for an unused, malformed mini stream or a
-    // FAT one sector short (the macOS Word 97 exporter writes both) is read
-    // from a repaired copy; if the copy fails too, the original error stands.
+    // Retry compound files with a known directory padding or allocation
+    // defect on a copy. If that fails too, the original error stands.
     let (mut parsed, repaired) = match anydoc::to_document(bytes, format) {
         Err(error) if error.to_string().contains("not an OLE2 compound file") => {
             match compound::repaired(bytes)
-                .and_then(|repaired| Some((anydoc::to_document(&repaired, format).ok()?, repaired)))
+                .and_then(|copy| Some((anydoc::to_document(&copy.0, format).ok()?, copy)))
             {
                 Some((parsed, repaired)) => (parsed, Some(repaired)),
                 None => return Err(conversion_error_for_format(error, format)),
@@ -1406,7 +1456,7 @@ pub(super) fn extract(bytes: &[u8], extension: &str) -> Result<Document> {
             None,
         ),
     };
-    let bytes = repaired.as_deref().unwrap_or(bytes);
+    let bytes = repaired.as_ref().map_or(bytes, |(copy, _)| copy.as_slice());
     if matches!(extension, "xlsx" | "xlsm") {
         xstrings(&mut parsed.blocks);
     }
@@ -1472,8 +1522,10 @@ pub(super) fn extract(bytes: &[u8], extension: &str) -> Result<Document> {
     // What the reader left out on purpose, such as a Word document's
     // embedded part in a format it does not convert.
     warnings.append(&mut parsed.warnings);
-    if repaired.is_some() {
-        warnings.push("The compound file's allocation tables were malformed (an unused mini stream or a short FAT, as the macOS Word 97 exporter writes); it was read from a repaired copy.".into());
+    if let Some((_, reason)) = repaired {
+        warnings.push(format!(
+            "The compound file was read from a repaired copy because {reason}."
+        ));
     }
     if renderer.merged_cells {
         warnings.push("Merged table cells are represented by their origin cell with empty covered cells in Markdown.".into());

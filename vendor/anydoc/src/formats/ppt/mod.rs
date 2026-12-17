@@ -8,12 +8,12 @@
 
 // markitai: embedded objects read as their data.
 mod ole;
-pub(crate) use ole::object_file as embedded_object;
+pub(crate) use ole::{document_blocks, object_file as embedded_object};
 pub(crate) mod pictures;
 mod styletext;
 
 use crate::error::ConvertError;
-use crate::formats::docx::symbols::{symbol_char, symbol_face};
+use crate::formats::docx::symbols::{presentation_symbol, symbol_face};
 use crate::model::{
     Block, Cell, Document, GridBuilder, Inline, Style, Table, TableKind, inlines_are_empty,
 };
@@ -971,14 +971,21 @@ fn map_symbol_char(
         let name = fonts.get(idx? as usize)?;
         symbol_face(name)
     };
+    if c == '\u{F020}'
+        && symbol_font_ref
+            .and_then(|n| fonts.get(n as usize))
+            .is_some_and(|font| font.trim().eq_ignore_ascii_case("Greek Symbols"))
+    {
+        return ' ';
+    }
     if (0xF020..=0xF0FF).contains(&code) {
         if let Some(face) = face_of(symbol_font_ref).or_else(|| face_of(font_ref)) {
-            return symbol_char(face, &format!("F0{:02X}", code & 0xFF)).unwrap_or(c);
+            return presentation_symbol(face, code as u8).unwrap_or(c);
         }
     } else if (0x20..=0xFF).contains(&code)
         && let Some(face) = face_of(font_ref)
     {
-        return symbol_char(face, &format!("F0{:02X}", code & 0xFF)).unwrap_or(c);
+        return presentation_symbol(face, code as u8).unwrap_or(c);
     }
     c
 }
@@ -1287,6 +1294,10 @@ mod tests {
         assert_eq!(map_symbol_char('\u{F0AE}', Some(2), Some(0), &fonts), '→');
         assert_eq!(map_symbol_char('\u{F0CA}', Some(1), Some(0), &fonts), '↘');
         assert_eq!(map_symbol_char('\u{F04A}', Some(1), Some(0), &fonts), '☺');
+        assert_eq!(map_symbol_char('\u{F0E9}', Some(2), None, &fonts), '⎡');
+        assert_eq!(map_symbol_char('\u{F0FB}', Some(2), None, &fonts), '⎦');
+        assert_eq!(map_symbol_char('\u{F0EB}', None, Some(0), &fonts), '\u{F0EB}');
+        assert_eq!(map_symbol_char('\u{F020}', Some(0), None, &["Greek Symbols".into()]), ' ');
         // Regular ASCII characters in an Arial run with a symbolFontRef stay untouched.
         assert_eq!(map_symbol_char('A', Some(2), Some(0), &fonts), 'A');
         // Direct Symbol fontRef decodes ASCII byte values as Greek letters.

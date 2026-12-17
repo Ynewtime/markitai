@@ -17,6 +17,7 @@ use crate::error::ConvertError;
 use crate::model::Document;
 
 // markitai: see `crate::format_number`.
+pub use docx::symbols::presentation_symbol;
 pub(crate) use sheet::format_number;
 // markitai: see `crate::embedded_object`.
 pub(crate) use ppt::embedded_object;

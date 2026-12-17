@@ -575,18 +575,37 @@ fn character_counts(text: &str) -> BTreeMap<char, usize> {
     let mut counts = BTreeMap::new();
     // These are generated decorations in the original native Markdown, not
     // arbitrary source HTML to interpret. Unknown constructs fail agreement.
-    let text = without_url_destinations(text)
-        .replace("<u>", "")
-        .replace("</u>", "")
-        .replace("<s>", "")
-        .replace("</s>", "")
-        .replace("<sup>", "")
-        .replace("</sup>", "")
-        .replace("<sub>", "")
-        .replace("</sub>", "")
-        .replace("<br>", "");
-    for c in text.chars().filter(|c| c.is_alphanumeric()) {
-        *counts.entry(c).or_default() += 1;
+    let text = without_url_destinations(text);
+    let stripped;
+    let visible = if text.contains('<') {
+        stripped = text
+            .replace("<u>", "")
+            .replace("</u>", "")
+            .replace("<s>", "")
+            .replace("</s>", "")
+            .replace("<sup>", "")
+            .replace("</sup>", "")
+            .replace("<sub>", "")
+            .replace("</sub>", "")
+            .replace("<br>", "");
+        stripped.as_str()
+    } else {
+        &text
+    };
+    // Many pages contain thousands of ASCII letters. Accumulate them
+    // directly and visit the tree only once per distinct character.
+    let mut ascii = [0usize; 128];
+    for c in visible.chars() {
+        if c.is_ascii_alphanumeric() {
+            ascii[c as usize] += 1;
+        } else if !c.is_ascii() && c.is_alphanumeric() {
+            *counts.entry(c).or_default() += 1;
+        }
+    }
+    for (n, count) in ascii.into_iter().enumerate() {
+        if count != 0 {
+            counts.insert(n as u8 as char, count);
+        }
     }
     counts
 }
@@ -835,6 +854,26 @@ fn stripped_edge_furniture_indices(
         let mut both = t.clone();
         both.extend(b.iter().copied());
         subsets.push(both);
+    }
+    // Some readers drop only an isolated folio from a line that
+    // also holds a running title. Require an exact character delta.
+    for line in [&top_cand, &bot_cand].into_iter().flatten() {
+        for &index in line {
+            let item = &items[index];
+            let label = item.text.trim();
+            if line.len() >= 2
+                && (1..=5).contains(&label.len())
+                && label.bytes().all(|c| c.is_ascii_digit())
+                && (item.x < frame.width * 0.15 || item.x + item.width > frame.width * 0.85)
+                && line.iter().all(|&j| {
+                    j == index
+                        || items[j].x > item.x + item.width + item.height * 1.5
+                        || items[j].x + items[j].width < item.x - item.height * 1.5
+                })
+            {
+                subsets.push(vec![index]);
+            }
+        }
     }
     for subset in subsets {
         let drop_text: String = subset.iter().map(|&idx| items[idx].text.as_str()).collect();
@@ -2116,10 +2155,27 @@ fn flow(
                 list_prefix(&first.text).is_some_and(str::is_empty)
                     || number_prefix(&first.text).is_some_and(|(_, rest)| rest.is_empty())
             });
+        // A detached folio on an isolated footer line is not a prose
+        // column. Keep both fragments instead of abandoning the table
+        // earlier on the page. No exception for intervening body lines.
+        let footer = index + 1 == lines.len()
+            && index > 0
+            && line.y < line.size * 8.
+            && lines[index - 1].y - line.y > line.size * 2.5
+            && line.items.len() == 2
+            && line.items[1]
+                .text
+                .trim()
+                .split_once('-')
+                .is_some_and(|(a, b)| {
+                    [a, b].iter().all(|part| {
+                        (1..=4).contains(&part.len()) && part.bytes().all(|c| c.is_ascii_digit())
+                    })
+                });
         if line
             .items
             .windows(2)
-            .skip(usize::from(marker_item))
+            .skip(usize::from(marker_item || footer))
             .any(|p| p[1].x - (p[0].x + p[0].width) > line.size * 3.)
         {
             return None;
@@ -2317,6 +2373,61 @@ impl Table {
     }
 }
 
+/// The header and the foot have rules, but the body has only whitespace.
+/// A new row must start in multiple columns on a common baseline, with
+/// extra leading compared with the wrapped lines of the preceding row.
+fn split_body_rows(
+    band: &HorizontalBand,
+    xs: &[f32],
+    inside: &[&TextItem],
+    em: f32,
+) -> Option<Vec<f32>> {
+    if band.ys.len() != 3
+        || xs.len() < 4
+        || !(3.0..=72.0).contains(&em)
+        || band.ys[2] - band.ys[1] > em * 4.
+        || band.ys[1] - band.ys[0] < em * 6.
+    {
+        return None;
+    }
+    let mut lines: Vec<_> = inside
+        .iter()
+        .copied()
+        .filter(|i| i.y < band.ys[1])
+        .collect();
+    lines.sort_by(|a, b| b.y.total_cmp(&a.y));
+    let mut ys = vec![band.ys[2], band.ys[1]];
+    let mut previous: Option<f32> = None;
+    for row in lines.chunk_by(|a, b| (a.y - b.y).abs() < em * 0.2) {
+        let y = row[0].y;
+        if row
+            .iter()
+            .any(|i| (i.font_size - em).abs() > em * 0.2 || (i.y - y).abs() > em * 0.2)
+        {
+            return None;
+        }
+        if previous.is_none_or(|prev| prev - y >= em * 1.6) {
+            let hits = row
+                .iter()
+                .map(|i| xs.partition_point(|&x| x < i.x + i.width * 0.5))
+                .collect::<HashSet<_>>();
+            if hits.len() < 2 {
+                return None;
+            }
+            if let Some(prev) = previous {
+                ys.push((prev + y + em) * 0.5);
+            }
+        }
+        previous = Some(y);
+    }
+    if ys.len() < 4 || ys.len() > 512 || ys.len() * (xs.len() - 1) > 4096 {
+        return None;
+    }
+    ys.push(band.ys[0]);
+    ys.reverse();
+    Some(ys)
+}
+
 /// Infer column borders for a horizontal-ruled table band (`ys` given by
 /// matching horizontal rules, optional internal `verticals`) by projecting
 /// text items in each horizontal span between known vertical dividers onto
@@ -2400,8 +2511,23 @@ fn resolve_horizontal_band(band: &HorizontalBand, items: &[TextItem]) -> Option<
             }
         }
         if clusters.len() >= 2 && clusters.iter().filter(|c| c.2 >= 2).count() >= 2 {
-            for pair in clusters.windows(2) {
-                xs.push((pair[0].1 + pair[1].0) / 2.0);
+            // Short labels leave a large apparent gap before a prose
+            // column. If every left edge fits an equal-width grid and
+            // no text crosses a boundary, use the actual column measure
+            // when deciding whether wrapped lines belong together.
+            let step = (hi - lo) / clusters.len() as f32;
+            let pad = clusters[0].0 - lo;
+            let regular = pad <= median_fs
+                && clusters.iter().enumerate().all(|(k, c)| {
+                    let left = lo + step * k as f32;
+                    (c.0 - left - pad).abs() <= 1.5 && c.1 <= left + step + 1.
+                });
+            for (k, pair) in clusters.windows(2).enumerate() {
+                xs.push(if regular {
+                    lo + step * (k + 1) as f32
+                } else {
+                    (pair[0].1 + pair[1].0) / 2.0
+                });
             }
         }
         xs.push(hi);
@@ -2412,10 +2538,8 @@ fn resolve_horizontal_band(band: &HorizontalBand, items: &[TextItem]) -> Option<
     {
         return None;
     }
-    Some(Grid {
-        xs,
-        ys: band.ys.clone(),
-    })
+    let ys = split_body_rows(band, &xs, &inside, median_fs).unwrap_or_else(|| band.ys.clone());
+    Some(Grid { xs, ys })
 }
 
 fn table(
@@ -2872,6 +2996,57 @@ struct Rendered {
     ending: Option<(f32, Ending)>,
 }
 
+/// Some printers overpaint an isolated "Page N" label, once as a
+/// single run and once as two fragments. Do not discard a page
+/// reference in a paragraph, a table, or a lone label without this
+/// exact coverage and matching positions.
+fn overprinted_folio(
+    items: &[TextItem],
+    frame: Frame,
+    grids: &[Grid],
+    bands: &[HorizontalBand],
+) -> Option<[usize; 3]> {
+    let low = items.iter().map(|i| i.y).reduce(f32::min)?;
+    if low > frame.height * 0.12
+        || items.len() <= 3
+        || grids.iter().any(|g| g.ys[0] <= low)
+        || bands.iter().any(|g| g.ys[0] <= low)
+    {
+        return None;
+    }
+    let line: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.y - low < 1.)
+        .collect();
+    if line.len() != 3 {
+        return None;
+    }
+    let (whole, run) = line
+        .iter()
+        .copied()
+        .find(|(_, i)| i.text.trim().split_once(' ').is_some())?;
+    let (prefix, number) = run.text.trim().split_once(' ')?;
+    if !prefix.eq_ignore_ascii_case("page")
+        || !(1..=4).contains(&number.len())
+        || !number.bytes().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let (a, left) = line
+        .iter()
+        .copied()
+        .find(|(_, i)| i.text.trim() == prefix)?;
+    let (b, right) = line
+        .iter()
+        .copied()
+        .find(|(_, i)| i.text.trim() == number)?;
+    ((left.x - run.x).abs() < 0.5
+        && (left.x + left.width - right.x).abs() < 0.5
+        && (right.x + right.width - run.x - run.width).abs() < 0.5)
+        .then_some([whole, a, b])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render(
     mut items: Vec<TextItem>,
@@ -2990,6 +3165,9 @@ fn render(
                 dropped_indices.extend(edge_dropped);
             }
         }
+    }
+    if let Some(repeated) = overprinted_folio(&items, frame, &grids, &bands) {
+        dropped_indices.extend(repeated);
     }
     if !dropped_indices.is_empty() {
         let mut kept = Vec::with_capacity(items.len().saturating_sub(dropped_indices.len()));

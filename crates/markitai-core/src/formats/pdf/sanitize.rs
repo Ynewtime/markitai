@@ -324,7 +324,7 @@ pub(super) fn apply(
         .into_iter()
         .filter(|(number, _)| selected.contains(number))
     {
-        let (inspection, _) = super::inspect_page(&source, id);
+        let (inspection, inspected) = super::inspect_page(&source, id);
         let mut report = Report::default();
         if inspection.incomplete {
             report
@@ -342,13 +342,13 @@ pub(super) fn apply(
                 continue;
             }
         };
-        let content = match source.get_page_content_with_limit(id, MAX_STREAM_BYTES) {
-            Ok(content) => content,
-            Err(_) => {
-                report.notes.insert("page content could not be decoded");
-                reports.insert(number, report);
-                continue;
-            }
+        // Inspection decoded the same bounded streams and parsed their
+        // operators. Move the operators into the probe, retaining only the
+        // original bytes for the independent filtering pass.
+        let Some(content) = inspected else {
+            report.notes.insert("page content could not be decoded");
+            reports.insert(number, report);
+            continue;
         };
         let mut probe_resources = resources.clone();
         let mut rewriter = Rewriter::new(
@@ -359,7 +359,8 @@ pub(super) fn apply(
             Pass::Probe,
         );
         let outcome = rewriter.content(
-            &content,
+            content.streams.bytes(),
+            Some(content.operations),
             &mut probe_resources,
             GraphicsState::default(),
             &mut BTreeSet::new(),
@@ -374,7 +375,14 @@ pub(super) fn apply(
                     page.set("Contents", stream);
                     page.set("Resources", probe_resources);
                 }
-                probed.insert(number, (content, resources, kinds));
+                probed.insert(
+                    number,
+                    ProbedPage {
+                        streams: content.streams,
+                        resources,
+                        kinds,
+                    },
+                );
                 ids.insert(number, id);
             }
             Err(why) => {
@@ -402,14 +410,22 @@ pub(super) fn apply(
         .filter(|page| page.needs_ocr)
         .map(|page| page.number as u32)
         .collect();
-    for (number, (content, mut resources, kinds)) in probed {
+    for (
+        number,
+        ProbedPage {
+            streams,
+            mut resources,
+            kinds,
+        },
+    ) in probed
+    {
         let id = ids[&number];
         let report = reports
             .get_mut(&number)
             .expect("every probed page has a report");
         let frame = super::geometry::frame(&source, id);
         let page_runs = runs.as_ref().and_then(|runs| runs.get(&number));
-        let painted = has_background(&source, id, &mut BTreeSet::new(), 0);
+        let painted = kinds.contains(&"white text") && has_background(&source, id, streams.bytes());
         let mut hidden = BTreeSet::new();
         let mut texts = Vec::new();
         for (index, kind) in kinds.iter().enumerate() {
@@ -458,7 +474,8 @@ pub(super) fn apply(
             Pass::Filter(&hidden),
         )
         .content(
-            &content,
+            streams.bytes(),
+            None,
             &mut resources,
             GraphicsState::default(),
             &mut BTreeSet::new(),
@@ -624,6 +641,12 @@ fn probe_color(index: usize) -> Option<[u8; 3]> {
     (value < 1 << 24).then_some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
 }
 
+struct ProbedPage {
+    streams: pdf_inspector::PageContent,
+    resources: Dictionary,
+    kinds: Vec<&'static str>,
+}
+
 /// Each probed page's suspicious runs as the positioned reader reads them,
 /// by their index: the first item painted in a run's colour. A run merged
 /// into another item has no entry. `None` when the probe cannot be read.
@@ -632,7 +655,7 @@ fn probe_color(index: usize) -> Option<[u8; 3]> {
 fn probe_runs(
     mut probe: Document,
     input_bytes: usize,
-    probed: &BTreeMap<u32, (Vec<u8>, Dictionary, Vec<&'static str>)>,
+    probed: &BTreeMap<u32, ProbedPage>,
     ids: &BTreeMap<u32, ObjectId>,
 ) -> Option<BTreeMap<u32, BTreeMap<usize, pdf_inspector::TextItem>>> {
     if probed.is_empty() {
@@ -711,10 +734,10 @@ fn probe_runs(
             continue;
         };
         let value = (usize::from(r) << 16) | (usize::from(g) << 8) | usize::from(b);
-        let Some((_, _, kinds)) = probed.get(&number) else {
+        let Some(page) = probed.get(&number) else {
             continue;
         };
-        if value == 0 || value > kinds.len() {
+        if value == 0 || value > page.kinds.len() {
             continue;
         }
         item.page = number;
@@ -819,16 +842,8 @@ pub(super) fn normalize_inherited_resources(
 /// Whiteness alone proves nothing on a page with a painted background.
 /// Abstain for any path/image/shading/pattern paint, including Forms. This is
 /// intentionally conservative rather than approximating coverage rectangles.
-fn has_background(
-    pdf: &Document,
-    id: ObjectId,
-    seen: &mut BTreeSet<ObjectId>,
-    depth: usize,
-) -> bool {
+fn has_background(pdf: &Document, id: ObjectId, bytes: &[u8]) -> bool {
     let Ok(resources) = page_resources(pdf, id) else {
-        return true;
-    };
-    let Ok(bytes) = pdf.get_page_content_with_limit(id, MAX_STREAM_BYTES) else {
         return true;
     };
     Background {
@@ -837,10 +852,10 @@ fn has_background(
         streams: 0,
     }
     .content(
-        &bytes,
+        bytes,
         &resources.into_iter().collect::<Vec<_>>(),
-        seen,
-        depth,
+        &mut BTreeSet::new(),
+        0,
     )
 }
 
@@ -980,6 +995,7 @@ impl<'a> Rewriter<'a> {
     fn content(
         &mut self,
         bytes: &[u8],
+        inspected: Option<Content>,
         resources: &mut Dictionary,
         mut state: GraphicsState,
         seen: &mut BTreeSet<ObjectId>,
@@ -995,8 +1011,10 @@ impl<'a> Rewriter<'a> {
         self.streams += 1;
         self.bytes += bytes.len();
         *self.global_bytes += bytes.len();
-        let content =
-            Content::decode(bytes).map_err(|_| "content operators could not be decoded")?;
+        let content = match inspected {
+            Some(content) => content,
+            None => Content::decode(bytes).map_err(|_| "content operators could not be decoded")?,
+        };
         if content.operations.len() > MAX_CONTENT_OPERATIONS {
             return Err("operator filtering exceeded its operation budget");
         }
@@ -1107,8 +1125,14 @@ impl<'a> Rewriter<'a> {
                             inherited.ctm_scale *= scale;
                         }
                         let bytes = decoded(stream).map_err(|_| "a Form could not be decoded")?;
-                        let (content, form_changed) =
-                            self.content(&bytes, &mut form_resources, inherited, seen, depth + 1)?;
+                        let (content, form_changed) = self.content(
+                            &bytes,
+                            None,
+                            &mut form_resources,
+                            inherited,
+                            seen,
+                            depth + 1,
+                        )?;
                         seen.remove(&id);
                         if form_changed {
                             let mut dictionary = stream.dict.clone();
@@ -1202,6 +1226,7 @@ mod position_tests {
         )
         .content(
             content,
+            None,
             &mut resources,
             GraphicsState::default(),
             &mut BTreeSet::new(),

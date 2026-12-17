@@ -39,12 +39,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const DELAYED: [&str; 5] = [
+const DELAYED: [&str; 6] = [
     "CoreFoundation",
     "Foundation",
     "CoreGraphics",
     "ImageIO",
     "Vision",
+    "Metal",
 ];
 
 fn main() {

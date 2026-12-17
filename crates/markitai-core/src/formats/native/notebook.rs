@@ -55,7 +55,9 @@ fn terminal_text(text: &str) -> String {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\u{1b}' {
-            stripped.push(c);
+            if !c.is_control() || matches!(c, '\t' | '\n' | '\r' | '\u{8}') {
+                stripped.push(c);
+            }
             continue;
         }
         match chars.peek() {
@@ -94,16 +96,42 @@ fn terminal_text(text: &str) -> String {
             None => {}
         }
     }
-    stripped
-        .replace("\r\n", "\n")
-        .split('\n')
-        .map(|line| {
-            line.rsplit('\r')
-                .find(|part| !part.is_empty())
-                .unwrap_or("")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    if !stripped.contains(['\r', '\u{8}']) {
+        return stripped;
+    }
+    let mut output = String::with_capacity(stripped.len());
+    let mut cells = Vec::new();
+    for (i, line) in stripped.split('\n').enumerate() {
+        if i > 0 {
+            output.push('\n');
+        }
+        let last = line
+            .rsplit('\r')
+            .find(|part| !part.is_empty())
+            .unwrap_or("");
+        if !last.contains('\u{8}') {
+            output.push_str(last);
+            continue;
+        }
+        // A backspace moves the cursor, without erasing text unless a later
+        // character replaces it. A progress bar can end with many of them.
+        cells.clear();
+        let mut cursor = 0usize;
+        for ch in last.chars() {
+            if ch == '\u{8}' {
+                cursor = cursor.saturating_sub(1);
+            } else {
+                if cursor == cells.len() {
+                    cells.push(ch);
+                } else {
+                    cells[cursor] = ch;
+                }
+                cursor += 1;
+            }
+        }
+        output.extend(&cells);
+    }
+    output
 }
 
 /// `text` cut to `limit` lines (the first `head` and the last ones) with a
@@ -575,6 +603,15 @@ mod tests {
             terminal_text("10%\r50%\r100%\nnext\r\nlast\r"),
             "100%\nnext\nlast"
         );
+    }
+
+    #[test]
+    fn stream_backspaces_overwrite_only_the_replaced_text() {
+        assert_eq!(
+            terminal_text("\u{8}1β3\u{8}\u{8}中\nok\u{8}\u{8}\n\t\u{7}done\u{7f}"),
+            "1中3\nok\n\tdone"
+        );
+        assert_eq!(terminal_text("50%\r99%\u{8}\u{8}8%\r\n"), "98%\n");
     }
 
     #[test]

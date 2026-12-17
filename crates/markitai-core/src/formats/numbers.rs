@@ -90,7 +90,13 @@ fn render(archive: iwork::Document, expected_tables: usize) -> Result<Document> 
         );
     }
     if flags.formats {
-        output.warnings.push("Numbers display formatting is normalized: basic decimal, percentage and currency formats are supported; rich-text styling, bullets, locale, custom formats, date patterns and interactive controls may differ from Numbers.".into());
+        output.warnings.push("Numbers display formatting is normalized: basic decimal, scientific, percentage and currency formats are supported; rich-text styling, bullets, locale, custom formats, date patterns and interactive controls may differ from Numbers.".into());
+    }
+    if flags.missing_strings != 0 {
+        output.warnings.push(format!(
+            "Numbers: text cells left blank due to missing shared strings: {}.",
+            flags.missing_strings
+        ));
     }
     if flags.hidden {
         output.warnings.push(
@@ -116,6 +122,7 @@ struct Flags {
     hidden: bool,
     canvas: bool,
     unplaced: bool,
+    missing_strings: usize,
 }
 
 fn table_metadata(table: &Table, sheet: &str) -> serde_json::Value {
@@ -160,8 +167,11 @@ fn append_table(out: &mut String, table: &Table, flags: &mut Flags) -> Result<()
     let mut previous = None;
     for cell in table.cells() {
         let position = (cell.row, cell.column);
-        if cell.row >= table.rows || cell.column >= table.columns || previous == Some(position) {
-            return Err(error("duplicate or out-of-range table cell"));
+        if cell.row >= table.rows
+            || cell.column >= table.columns
+            || previous.is_some_and(|last| last >= position)
+        {
+            return Err(error("duplicate, unsorted or out-of-range table cell"));
         }
         previous = Some(position);
         if matches!(&cell.value, CellValue::Text(text) | CellValue::RichText(text) if text.len() > MAX_TEXT)
@@ -174,7 +184,17 @@ fn append_table(out: &mut String, table: &Table, flags: &mut Flags) -> Result<()
         if let Some(key) = cell.record.string_id
             && !table.side_tables().strings.entries.contains_key(&key)
         {
-            return Err(error("cell references missing text"));
+            // An otherwise populated dictionary can have dangling entries.
+            // iwork emits an empty string there. Retain the rest of the sheet
+            // and report the loss, but never mask a missing whole dictionary
+            // or a broken formula result this way.
+            if table.side_tables().strings.entries.is_empty()
+                || cell.has_formula
+                || !matches!(&cell.value, CellValue::Text(s) if s.is_empty())
+            {
+                return Err(error("cell references missing text"));
+            }
+            flags.missing_strings += 1;
         }
     }
     flags.hidden |= table
@@ -196,11 +216,14 @@ fn append_table(out: &mut String, table: &Table, flags: &mut Flags) -> Result<()
 }
 
 fn markdown_table(out: &mut String, table: &Table, flags: &mut Flags) -> Result<()> {
+    // The records are already in row-major order. A single cursor also
+    // visits a sparse worksheet without a binary search per empty slot.
+    let mut cells = table.cells().iter().peekable();
     for row in 0..table.rows {
         out.push('|');
         for column in 0..table.columns {
             out.push(' ');
-            if let Some(cell) = table.cell(row, column) {
+            if let Some(cell) = cells.next_if(|c| (c.row, c.column) == (row, column)) {
                 escaped(out, &cell_text(cell, table, flags)?, false);
             }
             out.push_str(" |");
@@ -249,10 +272,13 @@ fn html_table(out: &mut String, table: &Table, flags: &mut Flags, area: usize) -
         }
         anchors.insert((merge.row, merge.column), merge);
     }
+    let mut cells = table.cells().iter().peekable();
     out.push_str("<table>\n");
     for row in 0..table.rows {
         out.push_str("<tr>");
         for column in 0..table.columns {
+            // Covered slots may themselves have a stored span record.
+            let cell = cells.next_if(|c| (c.row, c.column) == (row, column));
             let merge = anchors.get(&(row, column));
             if covered[row * table.columns + column] && merge.is_none() {
                 continue;
@@ -263,7 +289,8 @@ fn html_table(out: &mut String, table: &Table, flags: &mut Flags, area: usize) -
             } else {
                 "td"
             };
-            write!(out, "<{tag}").unwrap();
+            out.push('<');
+            out.push_str(tag);
             if let Some(merge) = merge {
                 if merge.rows > 1 {
                     write!(out, " rowspan=\"{}\"", merge.rows).unwrap();
@@ -273,10 +300,12 @@ fn html_table(out: &mut String, table: &Table, flags: &mut Flags, area: usize) -
                 }
             }
             out.push('>');
-            if let Some(cell) = table.cell(row, column) {
+            if let Some(cell) = cell {
                 escaped(out, &cell_text(cell, table, flags)?, true);
             }
-            write!(out, "</{tag}>").unwrap();
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
             limit(out)?;
         }
         out.push_str("</tr>\n");
@@ -298,11 +327,14 @@ fn cell_text(cell: &Cell, table: &Table, flags: &mut Flags) -> Result<String> {
         .and_then(|entry| entry.format.as_ref());
     let decimals = format
         .and_then(|f| f.varint(2))
-        .filter(|n| *n <= 12)
+        .filter(|n| *n <= 34)
         .map(|n| n as usize);
     match &cell.value {
         CellValue::Number(value) | CellValue::Currency(value) => {
             // Preserve decimal128's integer mantissa; do not round through f64.
+            if cell.format == CellFormat::Scientific {
+                return Ok(scientific(*value, decimals));
+            }
             let mut value = *value;
             if cell.format == CellFormat::Percentage {
                 value.exponent += 2;
@@ -341,6 +373,30 @@ fn cell_text(cell: &Cell, table: &Table, flags: &mut Flags) -> Result<String> {
         CellValue::Error => Ok("#ERROR!".into()),
         _ => Ok(cell.value.to_text()),
     }
+}
+
+/// Round the significand, not the saved value. In particular 1.23E-50
+/// with two decimal places must not become 0.00. Decimal128's mantissa
+/// fits within 35 digits, so the shifted exponent also stays bounded.
+fn scientific(value: Decimal, places: Option<usize>) -> String {
+    let magnitude = value.mantissa.unsigned_abs().checked_ilog10().unwrap_or(0) as i32;
+    let mut exponent = if value.mantissa == 0 {
+        0
+    } else {
+        i64::from(value.exponent) + i64::from(magnitude)
+    };
+    let mut scaled = Decimal {
+        mantissa: value.mantissa,
+        exponent: -magnitude,
+    };
+    let mut coefficient = decimal(scaled, places);
+    if coefficient.trim_start_matches('-').starts_with("10") {
+        exponent += 1;
+        scaled.mantissa = scaled.mantissa.signum();
+        scaled.exponent = 0;
+        coefficient = decimal(scaled, places);
+    }
+    format!("{coefficient}E{exponent:+03}")
 }
 
 fn decimal(value: Decimal, places: Option<usize>) -> String {

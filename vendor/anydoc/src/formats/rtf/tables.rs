@@ -39,6 +39,41 @@ fn build_pattern(
     let Some((&count, rest)) = text.split_first() else {
         return Vec::new();
     };
+    // markitai: Word can count characters, not bytes, both in the length and
+    // in `\levelnumbers`. A DBCS prefix otherwise shifts the placeholders
+    // (leaking a NUL) and cuts the suffix. Require a complete decoding
+    // with all declared offsets pointing to actual level characters.
+    let positions = positions.strip_suffix(b";").unwrap_or(positions);
+    let payload = &rest[..rest.len().min(usize::from(count) * 4)];
+    if !payload.is_ascii()
+        && let Some(decoded) = enc.decode_without_bom_handling_and_without_replacement(payload)
+    {
+        let chars: Vec<_> = decoded.chars().take(count as usize).collect();
+        if chars.len() == count as usize
+            && positions
+                .iter()
+                .all(|&b| b > 0 && chars.get(usize::from(b) - 1).is_some_and(|&c| c as u32 <= 8))
+        {
+            let mut pattern = Vec::new();
+            let mut span = String::new();
+            for (index, ch) in chars.into_iter().enumerate() {
+                if (ch as u32) <= 8
+                    && (positions.is_empty() || positions.contains(&((index + 1) as u8)))
+                {
+                    if !span.is_empty() {
+                        pattern.push(NumberText::Literal(std::mem::take(&mut span)));
+                    }
+                    pattern.push(NumberText::Level(ch as u8));
+                } else {
+                    span.push(ch);
+                }
+            }
+            if !span.is_empty() {
+                pattern.push(NumberText::Literal(span));
+            }
+            return pattern;
+        }
+    }
     let chars = &rest[..rest.len().min(count as usize)];
     let mut out: Vec<NumberText> = Vec::new();
     let mut literal: Vec<u8> = Vec::new();
@@ -633,6 +668,16 @@ mod tests {
         let mut found: Vec<i32> = found.into_iter().collect();
         found.sort_unstable();
         found
+    }
+
+    #[test]
+    fn number_positions_in_big5_characters_include_both_surrounding_words() {
+        let text = [5, 0xb2, 0xc4, b' ', 0, b' ', 0xb3, 0xb9, b';'];
+        let pattern = build_pattern(&text, &[3, b';'], encoding_rs::BIG5);
+        assert!(
+            matches!(&pattern[..], [NumberText::Literal(prefix),NumberText::Level(0),NumberText::Literal(suffix)] if prefix=="第 " && suffix==" 章"),
+            "{pattern:?}"
+        );
     }
 
     #[test]

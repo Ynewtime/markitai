@@ -764,7 +764,7 @@ pub(crate) fn read_page_runs(
         build_font_encodings(doc, &fonts, &font_ids, font_cmaps, style_cache);
 
     // Build font width info for accurate text positioning
-    let font_widths = build_font_widths(doc, &fonts, &font_ids, style_cache);
+    let mut font_widths = build_font_widths(doc, &fonts, &font_ids, style_cache);
     let font_kinds = build_font_kinds(&fonts);
     let type3_scales = build_type3_scales(doc, &fonts);
     let type3_y_flips = build_type3_y_flips(doc, &fonts);
@@ -829,6 +829,22 @@ pub(crate) fn read_page_runs(
     // Cache font encodings from lopdf (once per font, not per text operand).
     // This avoids re-parsing ToUnicode CMap streams for every Tj/TJ operator.
     // markitai: each resolved when a string first needs it.
+    // markitai: subset CIDs need not be Unicode code points. Correct
+    // the word-gap estimate only for direct, horizontal CID addressing.
+    for (name, info) in &mut font_widths {
+        if !info.is_cid || info.cid_codes.is_some() || info.wmode != 0 {
+            continue;
+        }
+        let map = inline_cmaps.get(name).or_else(|| {
+            font_tounicode_refs
+                .get(name)
+                .and_then(|&key| font_cmaps.get_by_obj(key))
+        });
+        if let Some(entry) = map {
+            super::word_gaps::check_cid_space(info, &entry.primary);
+        }
+    }
+
     let encoding_cache = LopdfEncodings::new(doc, &fonts);
 
     let mut cmap_decisions = CMapDecisionCache::new();

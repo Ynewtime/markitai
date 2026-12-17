@@ -1,4 +1,4 @@
-//! Lanczos3 downscaling of 8-bit RGB that gives the bytes `image`'s
+//! Lanczos3 and triangle resampling of 8-bit RGB that gives the bytes `image`'s
 //! `DynamicImage::resize` does, with the same arithmetic, on several threads
 //! and one row at a time. `image` resizes pixel by pixel through generic
 //! accessors and keeps a full-size `f32` RGBA intermediate (70 MB for a
@@ -31,10 +31,10 @@ struct Taps {
     weights: Vec<f32>,
 }
 
-fn taps(length: u32, new_length: u32) -> Vec<Taps> {
+fn taps(length: u32, new_length: u32, radius: f32, kernel: impl Fn(f32) -> f32) -> Vec<Taps> {
     let ratio = length as f32 / new_length as f32;
     let sratio = if ratio < 1.0 { 1.0 } else { ratio };
-    let support = 3.0 * sratio;
+    let support = radius * sratio;
     (0..new_length)
         .map(|n| {
             let input = (n as f32 + 0.5) * ratio;
@@ -42,7 +42,7 @@ fn taps(length: u32, new_length: u32) -> Vec<Taps> {
             let right = ((input + support).ceil() as i64).clamp(left + 1, i64::from(length));
             let input = input - 0.5;
             let mut weights: Vec<f32> = (left..right)
-                .map(|i| lanczos3((i as f32 - input) / sratio))
+                .map(|i| kernel((i as f32 - input) / sratio))
                 .collect();
             let mut sum = 0.0;
             for weight in &weights {
@@ -51,10 +51,18 @@ fn taps(length: u32, new_length: u32) -> Vec<Taps> {
             for weight in &mut weights {
                 *weight /= sum;
             }
-            Taps {
-                left: left as usize,
-                weights,
+            // Triangle support often reaches a zero tap on either side.
+            // All source samples are finite. Discarding those terms leaves
+            // the order of the nonzero additions unchanged.
+            let mut left = left as usize;
+            if weights.first() == Some(&0.) {
+                left += 1;
+                weights.remove(0);
             }
+            if weights.last() == Some(&0.) {
+                weights.pop();
+            }
+            Taps { left, weights }
         })
         .collect()
 }
@@ -99,14 +107,55 @@ pub(crate) fn lanczos3_rgb_with_threads(
     new_height: u32,
     max_threads: usize,
 ) -> RgbImage {
-    let vertical = taps(height, new_height);
-    let horizontal = taps(width, new_width);
+    resample(
+        pixels,
+        width,
+        channels,
+        &taps(height, new_height, 3.0, lanczos3),
+        &taps(width, new_width, 3.0, lanczos3),
+        Workers::Scoped(max_threads),
+    )
+}
+
+enum Workers {
+    Scoped(usize),
+    #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+    Pool(std::sync::Arc<rayon::ThreadPool>),
+}
+
+/// Use the OCR models' triangle kernel with the same row buffers. The
+/// dimensions and input pixel count have already been checked by OCR.
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+pub(crate) fn triangle_rgb(
+    image: &RgbImage,
+    width: u32,
+    height: u32,
+    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+) -> RgbImage {
+    let triangle = |x: f32| (1.0 - x.abs()).max(0.0);
+    resample(
+        image.as_raw(),
+        image.width(),
+        3,
+        &taps(image.height(), height, 1.0, triangle),
+        &taps(image.width(), width, 1.0, triangle),
+        pool.map_or(Workers::Scoped(1), Workers::Pool),
+    )
+}
+
+fn resample(
+    pixels: &[u8],
+    width: u32,
+    channels: usize,
+    vertical: &[Taps],
+    horizontal: &[Taps],
+    workers: Workers,
+) -> RgbImage {
+    let new_width = horizontal.len() as u32;
+    let new_height = vertical.len() as u32;
     let stride = width as usize * channels;
     let row_bytes = new_width as usize * 3;
     let mut out = vec![0u8; row_bytes * new_height as usize];
-    let threads = crate::available_parallelism()
-        .min(max_threads.max(1))
-        .min(new_height as usize / 16 + 1);
     let render_band = |band_start: usize, rows: &mut [u8]| {
         let mut column = vec![0f32; width as usize * 3];
         for (n, row) in rows.chunks_mut(row_bytes).enumerate() {
@@ -114,6 +163,13 @@ pub(crate) fn lanczos3_rgb_with_threads(
             let tap = &vertical[band_start + n];
             for (i, &weight) in tap.weights.iter().enumerate() {
                 let source = &pixels[(tap.left + i) * stride..][..stride];
+                if channels == 3 {
+                    // Packed RGB: the whole scan line is one contiguous sum.
+                    for (sum, &byte) in column.iter_mut().zip(source) {
+                        *sum += f32::from(byte) * weight;
+                    }
+                    continue;
+                }
                 for (sum, pixel) in column
                     .as_chunks_mut::<3>()
                     .0
@@ -125,13 +181,14 @@ pub(crate) fn lanczos3_rgb_with_threads(
                     sum[2] += f32::from(pixel[2]) * weight;
                 }
             }
-            for (out, tap) in row.as_chunks_mut::<3>().0.iter_mut().zip(&horizontal) {
+            let pixels = column.as_chunks::<3>().0;
+            for (out, tap) in row.as_chunks_mut::<3>().0.iter_mut().zip(horizontal) {
                 let mut t = [0f32; 3];
-                for (i, &weight) in tap.weights.iter().enumerate() {
-                    let at = (tap.left + i) * 3;
-                    t[0] += column[at] * weight;
-                    t[1] += column[at + 1] * weight;
-                    t[2] += column[at + 2] * weight;
+                let src = &pixels[tap.left..tap.left + tap.weights.len()];
+                for (&[r, g, b], &weight) in src.iter().zip(&tap.weights) {
+                    t[0] += r * weight;
+                    t[1] += g * weight;
+                    t[2] += b * weight;
                 }
                 for (byte, value) in out.iter_mut().zip(t) {
                     *byte = value.clamp(0.0, 255.0).round() as u8;
@@ -139,17 +196,32 @@ pub(crate) fn lanczos3_rgb_with_threads(
             }
         }
     };
-    if threads <= 1 {
-        render_band(0, &mut out);
-    } else {
-        let rows_each = (new_height as usize).div_ceil(threads);
-        std::thread::scope(|scope| {
+    let threads = match &workers {
+        Workers::Scoped(limit) if *limit <= 1 => 1,
+        Workers::Scoped(limit) => crate::available_parallelism().min(*limit),
+        #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+        Workers::Pool(pool) => pool.current_num_threads(),
+    }
+    .min(new_height as usize / 16 + 1);
+    let rows_each = (new_height as usize).div_ceil(threads);
+    match workers {
+        _ if threads == 1 => render_band(0, &mut out),
+        Workers::Scoped(_) => std::thread::scope(|scope| {
             for (band, rows) in out.chunks_mut(rows_each * row_bytes).enumerate() {
                 let band_start = band * rows_each;
                 let render_band = &render_band;
                 scope.spawn(move || render_band(band_start, rows));
             }
-        });
+        }),
+        #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+        Workers::Pool(pool) => {
+            use rayon::prelude::*;
+            pool.install(|| {
+                out.par_chunks_mut(rows_each * row_bytes)
+                    .enumerate()
+                    .for_each(|(band, rows)| render_band(band * rows_each, rows))
+            });
+        }
     }
     RgbImage::from_raw(new_width, new_height, out).expect("rows fill the buffer")
 }
@@ -179,6 +251,38 @@ mod tests {
             }
         }
         bytes
+    }
+
+    #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+    #[test]
+    fn triangle_matches_image_for_up_down_and_single_axis_scaling() {
+        let pool = std::sync::Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        );
+        for (w, h, nw, nh) in [
+            (1, 1, 9, 11),
+            (1, 32, 19, 48),
+            (32, 1, 9, 12),
+            (17, 8, 17, 8),
+            (200, 96, 100, 48),
+            (302, 203, 127, 131),
+            (361, 57, 1, 1),
+            (93, 19, 88, 48),
+            (1003, 11, 511, 11),
+            (2048, 233, 1600, 192),
+            (117, 47, 220, 48),
+            (70, 56, 70, 31),
+        ] {
+            let image = RgbImage::from_raw(w, h, picture(w, h, 3)).unwrap();
+            let expected = image::imageops::resize(&image, nw, nh, FilterType::Triangle);
+            for workers in [None, Some(pool.clone())] {
+                let out = triangle_rgb(&image, nw, nh, workers);
+                assert!(out == expected, "{w}x{h} => {nw}x{nh}");
+            }
+        }
     }
 
     #[test]

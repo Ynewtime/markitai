@@ -113,6 +113,10 @@ fn classify(pkg: &mut Package, part: &str) -> Result<Option<Container>, ConvertE
 /// binary representation (`3554.7000000000003`); 15 digits still keeps small
 /// values like 0.0000004 exact.
 fn format_float(f: f64) -> String {
+    // markitai: integers up to 15 digits are already exact at this precision.
+    if f.abs() < 1e15 && f.fract() == 0.0 {
+        return f.to_string();
+    }
     match format!("{f:.14e}").parse::<f64>() {
         Ok(rounded) => format!("{rounded}"),
         Err(_) => format!("{f}"),
@@ -204,6 +208,9 @@ mod tests {
     fn tiny_floats_survive() {
         assert_eq!(format_float(0.0000004), "0.0000004");
         assert_eq!(format_float(12.0), "12");
+        assert_eq!(format_float(-0.0), "-0");
+        assert_eq!(format_float(-999_999_999_999_999.0), "-999999999999999");
+        assert_eq!(format_float(1_000_000_000_000_001.0), "1000000000000000");
         assert_eq!(format_float(1.5), "1.5");
     }
 

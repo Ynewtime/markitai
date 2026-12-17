@@ -13,6 +13,8 @@ const MAX_TEXT: u64 = 16 * 1024 * 1024;
 const MAX_ATTACHMENT: u64 = 64 * 1024 * 1024;
 const MAX_PROPERTIES: u64 = 1024 * 1024;
 const MAX_SUBOBJECTS: usize = 1024;
+const RECIPIENT: &str = "__recip_version1.0_#";
+const DISPLAY: [(u16, u32, &str); 3] = [(0x0e04, 1, "to"), (0x0e03, 2, "cc"), (0x0e02, 3, "bcc")];
 
 fn error(message: impl std::fmt::Display) -> Error {
     Error::Conversion(format!("MSG conversion failed: {message}"))
@@ -20,6 +22,7 @@ fn error(message: impl std::fmt::Display) -> Error {
 
 #[derive(Default)]
 struct Properties {
+    recipient_count: Option<u32>,
     values: BTreeMap<u32, [u8; 8]>,
     ambiguous: HashSet<u16>,
 }
@@ -60,7 +63,13 @@ impl Properties {
         if remainder.iter().any(|byte| *byte != 0) {
             return Err(error("truncated property entry"));
         }
-        Ok(Self { values, ambiguous })
+        let recipient_count =
+            (header == 32).then(|| u32::from_le_bytes(bytes[16..20].try_into().unwrap()));
+        Ok(Self {
+            values,
+            ambiguous,
+            recipient_count,
+        })
     }
 
     fn integer(&self, id: u16) -> Option<u32> {
@@ -426,13 +435,66 @@ fn sender_header(
     })
 }
 
+// Large distribution lists sometimes already have every display name in
+// the message. Use those same three headers only when their Unicode fields
+// are present (including empty Cc/Bcc), their lengths agree and they account
+// for every recipient storage. Never open a partial list of subobjects.
+fn complete_distribution_list(
+    reader: &Reader<'_>,
+    properties: &Properties,
+    display: &[String],
+) -> Result<bool> {
+    let Some(expected) = properties
+        .recipient_count
+        .filter(|&n| n as usize > MAX_SUBOBJECTS)
+    else {
+        return Ok(false);
+    };
+    let mut labels = 0;
+    for ((id, _, _), value) in DISPLAY.into_iter().zip(display) {
+        let Some(length) = properties.typed(id, 0x001f) else {
+            return Ok(false);
+        };
+        let Ok(entry) = reader.compound.entry(format!("/__substg1.0_{id:04X}001F")) else {
+            return Ok(false);
+        };
+        // The stream may itself include a trailing NUL. The variable
+        // property size includes two additional bytes for Unicode.
+        if !entry.is_stream()
+            || u64::from(u32::from_le_bytes(length[..4].try_into().unwrap())) != entry.len() + 2
+            || entry
+                .len()
+                .abs_diff(value.encode_utf16().count() as u64 * 2)
+                > 2
+        {
+            return Ok(false);
+        }
+        if !value.is_empty() {
+            for label in value.split(';') {
+                if label.trim().is_empty() {
+                    return Ok(false);
+                }
+                labels += 1;
+            }
+        }
+    }
+    Ok(labels == expected as usize
+        && labels
+            == reader
+                .compound
+                .read_storage("/")
+                .map_err(error)?
+                .filter(|entry| entry.is_storage() && entry.name().starts_with(RECIPIENT))
+                .count())
+}
+
 fn recipient_headers(
     reader: &mut Reader<'_>,
     codepage: Option<u32>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<u32, Vec<String>>> {
     let mut groups = BTreeMap::<u32, Vec<String>>::new();
-    for path in reader.objects("__recip_version1.0_#")? {
+    for path in reader.objects(RECIPIENT)? {
         let recipient = (|| {
             let properties = reader.properties(&path, 8)?;
             let kind = properties.integer(0x0c15).unwrap_or(1);
@@ -569,12 +631,19 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
     let mut document = Document::default();
     let subject = reader.string(root, 0x0037, codepage, &mut document.warnings)?;
     let from = sender_header(&mut reader, root, codepage, &mut document.warnings)?;
-    let recipients = recipient_headers(&mut reader, codepage, &mut document.warnings)?;
-    let mut display = Vec::new();
-    for (id, kind, key) in [(0x0e04, 1, "to"), (0x0e03, 2, "cc"), (0x0e02, 3, "bcc")] {
-        let mut value = reader.string(root, id, codepage, &mut document.warnings)?;
+    let mut display = DISPLAY
+        .into_iter()
+        .map(|(id, _, _)| reader.string(root, id, codepage, &mut document.warnings))
+        .collect::<Result<Vec<_>>>()?;
+    let recipients = if complete_distribution_list(&reader, &properties, &display)? {
+        document.warnings.push("MSG used the complete To/Cc/Bcc display fields without opening more than 1024 individual recipient objects.".into());
+        BTreeMap::new()
+    } else {
+        recipient_headers(&mut reader, codepage, &mut document.warnings)?
+    };
+    for ((_, kind, key), value) in DISPLAY.into_iter().zip(&mut display) {
         if value.is_empty() {
-            value = recipients
+            *value = recipients
                 .get(&kind)
                 .map(|items| items.join("; "))
                 .unwrap_or_default();
@@ -582,7 +651,6 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
         if !value.is_empty() {
             document.metadata.insert(key.into(), value.clone().into());
         }
-        display.push(value);
     }
     if !subject.is_empty() {
         document
@@ -1127,6 +1195,55 @@ mod tests {
                 .unwrap();
         }
         compound.into_inner().into_inner()
+    }
+
+    #[test]
+    fn only_a_complete_display_list_avoids_the_recipient_object_limit() {
+        let to = (0..=MAX_SUBOBJECTS)
+            .map(|i| format!("Group member {i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let file = |names: &str| {
+            let display = utf16(names);
+            let mut properties = property_stream(
+                32,
+                &[
+                    (0x0e04001f, display.len() as u64 + 2),
+                    (0x0e03001f, 2),
+                    (0x0e02001f, 2),
+                ],
+            );
+            properties[16..20].copy_from_slice(&(MAX_SUBOBJECTS as u32 + 1).to_le_bytes());
+            let bytes = message(vec![
+                ("/__properties_version1.0", properties),
+                ("/__substg1.0_0E04001F", display),
+                ("/__substg1.0_0E03001F", Vec::new()),
+                ("/__substg1.0_0E02001F", Vec::new()),
+                ("/__substg1.0_1000001F", utf16("Annual report")),
+            ]);
+            let mut compound = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+            for i in 0..=MAX_SUBOBJECTS {
+                compound
+                    .create_storage(format!("/{RECIPIENT}{i:08X}"))
+                    .unwrap();
+            }
+            compound.into_inner().into_inner()
+        };
+        let document = extract(&file(&to)).unwrap();
+        assert_eq!(document.metadata["to"], to);
+        assert!(document.markdown.contains("Annual report"));
+        assert!(
+            document
+                .warnings
+                .iter()
+                .any(|w| w.contains("display fields"))
+        );
+        assert!(
+            extract(&file(to.split_once("; ").unwrap().1))
+                .unwrap_err()
+                .to_string()
+                .contains("subobjects")
+        );
     }
 
     #[test]

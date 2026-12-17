@@ -230,6 +230,7 @@ markitai config validate              # 还会对不起作用的键给出警告
 | `MARKITAI_NO_REMOTE_FETCH` | 不用远程抓取服务，`-s` 也不行 |
 | `MARKITAI_NO_VLM_OCR` | `--ocr --llm` 在本机做 OCR，只发送文字 |
 | `MARKITAI_OCR_BACKEND` | `paddle`（默认），macOS 上也可以是 `vision` |
+| `MARKITAI_OCR_DEVICE` | Apple 芯片上的默认 Paddle 引擎自动尝试 Metal。启动前设为 `cpu` 可固定使用 CPU |
 | `MARKITAI_BROWSER_EXECUTABLE`、`PLAYWRIGHT_BROWSERS_PATH` | 要用的 Chrome/Chromium；额外搜索的浏览器目录 |
 | `MARKITAI_SERVE_TOKEN` | `markitai serve` 的固定访问令牌（只认进程环境变量） |
 | `COPILOT_CLI_PATH`、`CLAUDE_CLI_PATH`、`CODEX_CLI_PATH`、`CURSOR_AGENT_CLI_PATH`、`AGY_CLI_PATH` | 订阅命令行所在位置（[订阅](/zh/guide/subscriptions)） |

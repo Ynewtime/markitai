@@ -7,7 +7,7 @@ use crate::model::{Block, CellSlot, ImageSource, Inline, LinkTarget};
 use crate::package::limits;
 use crate::shared::binary::{get_u32, read_ole_stream};
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 
 const MAX_OBJECTS: usize = 1024;
 const MAX_REFERENCES: u64 = 100_000;
@@ -205,8 +205,8 @@ pub(super) fn fields(
     Ok(result)
 }
 
-/// Only single-chain textboxes with an unambiguous live main-story anchor
-/// are recovered. Spare ranges, header stories and unbound storage stay out.
+/// Only single-chain textboxes with an unambiguous live anchor in their story
+/// are recovered. Spare ranges and unbound storage stay out.
 #[derive(Default)]
 pub(super) struct Textboxes {
     pub(super) ranges: HashMap<usize, (usize, usize)>,
@@ -222,20 +222,36 @@ impl Textboxes {
         textbox_base: usize,
         textbox_count: usize,
     ) -> Result<Self, ConvertError> {
+        Self::read_story(word, table, text, main_count, textbox_base, textbox_count, None)
+    }
+
+    /// Header shapes have their own story-relative CPs, textbox PLC and
+    /// OfficeArt drawing. They cannot satisfy a main-story reference.
+    pub(super) fn read_story(
+        word: &[u8],
+        table: &[u8],
+        text: &TextStream,
+        story_count: usize,
+        textbox_base: usize,
+        textbox_count: usize,
+        header_base: Option<usize>,
+    ) -> Result<Self, ConvertError> {
+        let header = header_base.is_some();
+        let (box_plc, anchor_plc) = if header { (0x26A, 0x1E2) } else { (0x25A, 0x1DA) };
         let mut output = Self::default();
         if textbox_count == 0 {
             return Ok(output);
         }
-        let Some(boxes) = textbox_plc(word, table, 0x25A, 22)? else {
+        let Some(boxes) = textbox_plc(word, table, box_plc, 22)? else {
             output.reject("textbox ranges are missing or malformed");
             return Ok(output);
         };
-        let Some(anchors) = textbox_plc(word, table, 0x1DA, 26)? else {
-            output.reject("main shape anchors are missing or malformed");
+        let Some(anchors) = textbox_plc(word, table, anchor_plc, 26)? else {
+            output.reject("shape anchors are missing or malformed");
             return Ok(output);
         };
-        let Some(shapes) = main_shapes(word, table)? else {
-            output.reject("main drawing shape identities are missing or malformed");
+        let Some(shapes) = story_shapes(word, table, header)? else {
+            output.reject("drawing shape identities are missing or malformed");
             return Ok(output);
         };
         let box_count = (boxes.len() - 4) / 26;
@@ -248,19 +264,24 @@ impl Textboxes {
         }
         // The last FTXBXS range is the ignored spare; it is never exposed.
         if box_count < 2
-            || !increasing_cps(boxes, box_count, Some(textbox_count))
+            // [MS-DOC] PlcftxbxTxt: the final CP terminates only the
+            // ignored spare. It need not be within this story. All real
+            // ranges, including the very last end, must fit the story.
+            || !increasing_cps(boxes, box_count, None)
+            || get_u32(boxes,4*(box_count-1)).unwrap() as usize > textbox_count
             || !increasing_cps(anchors, anchor_count, None)
         {
-            output.reject("textbox or main shape CP boundaries are inconsistent");
+            output.reject("textbox or shape CP boundaries are inconsistent");
             return Ok(output);
         }
         let mut by_shape = HashMap::new();
         for n in 0..anchor_count {
             let cp = get_u32(anchors, 4 * n).unwrap() as usize;
             let lid = get_u32(anchors, 4 * (anchor_count + 1) + 26 * n).unwrap();
-            let index = text.index_of_cp(cp);
-            let valid = cp < main_count
-                && text.cps.get(index).copied() == Some(cp as u32)
+            let absolute = header_base.unwrap_or(0).saturating_add(cp);
+            let index = text.index_of_cp(absolute);
+            let valid = cp < story_count
+                && text.cps.get(index).copied().map(|c| c as usize) == Some(absolute)
                 && text.chars.get(index) == Some(&'\u{8}');
             // A repeated lid has no unique anchor, even if only one of those
             // CPs is otherwise valid. Never repair by choosing the first one.
@@ -289,7 +310,7 @@ impl Textboxes {
             let lo = text.index_of_cp(lo_cp);
             let hi = text.index_of_cp(hi_cp);
             let Some(&Some(anchor)) = by_shape.get(&lid) else {
-                output.reject("textbox has no unique main shape anchor; its data was not read");
+                output.reject("textbox has no unique shape anchor; its data was not read");
                 continue;
             };
             if reusable != 0
@@ -347,7 +368,39 @@ pub(super) fn increasing_cps(data: &[u8], count: usize, bound: Option<usize>) ->
     true
 }
 
+/// Header and footer text follows six separator stories. Ignore the
+/// trailing PLC sentinel. Never interpret a separator as a page anchor.
+pub(super) fn page_headers(
+    word: &[u8],
+    table: &[u8],
+    count: usize,
+) -> Option<std::ops::Range<usize>> {
+    let offset = get_u32(word, 0xF2)? as usize;
+    let size = get_u32(word, 0xF6)? as usize;
+    let data = table.get(offset..)?.get(..size)?;
+    if size < 14 * 4
+        || size / 4 > MAX_REFERENCES as usize
+        || !size.is_multiple_of(4)
+        || !(size / 4 - 8).is_multiple_of(6)
+    {
+        return None;
+    }
+    let mut previous = 0;
+    for at in (0..size - 4).step_by(4) {
+        let cp = get_u32(data, at)? as usize;
+        if cp < previous || cp >= count {
+            return None;
+        }
+        previous = cp;
+    }
+    (previous + 1 == count).then_some(get_u32(data, 24)? as usize..previous)
+}
+
 pub(super) fn drawing_parts<'a>(word: &[u8], table: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    story_drawing(word, table, false)
+}
+
+fn story_drawing<'a>(word: &[u8], table: &'a [u8], header: bool) -> Option<(&'a [u8], &'a [u8])> {
     use crate::shared::officeart::record_at;
     let offset = get_u32(word, 0x22A).unwrap_or(0) as usize;
     let length = get_u32(word, 0x22E).unwrap_or(0) as usize;
@@ -374,7 +427,7 @@ pub(super) fn drawing_parts<'a>(word: &[u8], table: &'a [u8]) -> Option<(&'a [u8
         if drawing_count > 2 {
             return None;
         }
-        if selector == 0 && main.replace(body).is_some() {
+        if selector == u8::from(header) && main.replace(body).is_some() {
             return None;
         }
         cursor += 8 + body.len();
@@ -382,8 +435,12 @@ pub(super) fn drawing_parts<'a>(word: &[u8], table: &'a [u8]) -> Option<(&'a [u8
     Some((group, main?))
 }
 
-fn main_shapes(word: &[u8], table: &[u8]) -> Result<Option<HashMap<u32, bool>>, ConvertError> {
-    let Some((_, main)) = drawing_parts(word, table) else {
+fn story_shapes(
+    word: &[u8],
+    table: &[u8],
+    header: bool,
+) -> Result<Option<HashMap<u32, bool>>, ConvertError> {
+    let Some((_, main)) = story_drawing(word, table, header) else {
         return Ok(None);
     };
     let mut shapes = HashMap::new();
@@ -478,6 +535,26 @@ fn drawing_shapes(
     Ok(true)
 }
 
+/// The Ole10Native display name is a NUL-terminated label after the
+/// native length and type. Never use the following original/temporary
+/// file paths or the embedded payload. A label can itself contain a path.
+fn package_label<F: Read + std::io::Seek>(stream: cfb::Stream<F>) -> Option<String> {
+    let len = stream.len();
+    let mut header = Vec::new();
+    stream.take(1024).read_to_end(&mut header).ok()?;
+    if u64::from(get_u32(&header, 0)?) + 4 != len || header.get(4..6)? != [2, 0] {
+        return None;
+    }
+    let data = header.get(6..)?;
+    let nul = data.iter().position(|&c| c == 0)?;
+    let label = std::str::from_utf8(&data[..nul]).ok()?.rsplit(['\\', '/', ':']).next()?.trim();
+    (!matches!(label, "" | "." | "..")
+        && !label
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')))
+    .then(|| label.to_owned())
+}
+
 pub(super) struct Objects<'a> {
     ole: cfb::CompoundFile<Cursor<&'a [u8]>>,
     decoded: HashMap<i32, Vec<Block>>,
@@ -546,23 +623,10 @@ impl<'a> Objects<'a> {
                     detail: "Word stored objects exceed 1,024".into(),
                 });
             }
-            let path = format!("/ObjectPool/_{id}/package_stream");
-            let blocks = if self.ole.is_stream(&path) {
-                let package = read_ole_stream(&mut self.ole, &path)?;
-                self.package_bytes = self.package_bytes.saturating_add(package.len() as u64);
-                if self.package_bytes > limits::MAX_TOTAL_BYTES {
-                    return Err(ConvertError::ResourceLimit {
-                        limit: "max_total_bytes",
-                        detail: "Word object packages exceed 512 MiB".into(),
-                    });
-                }
-                match crate::formats::ppt::embedded_object(&package) {
-                    Ok(blocks) => blocks,
-                    Err(error @ ConvertError::ResourceLimit { .. }) => return Err(error),
-                    Err(_) => Vec::new(),
-                }
-            } else {
-                Vec::new()
+            let blocks = match self.stored(id, cp) {
+                Ok(blocks) => blocks,
+                Err(error @ ConvertError::ResourceLimit { .. }) => return Err(error),
+                Err(_) => Vec::new(),
             };
             if blocks.is_empty() {
                 self.warn(cp, "stored object data is missing, unsupported or unreadable; any existing picture is retained");
@@ -573,6 +637,96 @@ impl<'a> Objects<'a> {
         let blocks = &self.decoded[&id];
         self.written.add(Cost::of(blocks))?;
         Ok(blocks.clone())
+    }
+
+    fn charge(&mut self, size: u64) -> Result<(), ConvertError> {
+        self.package_bytes = self.package_bytes.saturating_add(size);
+        if self.package_bytes > limits::MAX_TOTAL_BYTES {
+            return Err(ConvertError::ResourceLimit {
+                limit: "max_total_bytes",
+                detail: "Word object packages exceed 512 MiB".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Read only data local to the validated separator's storage. Never
+    /// follow a link, open a path from a package or enumerate siblings.
+    fn stored(&mut self, id: i32, cp: u32) -> Result<Vec<Block>, ConvertError> {
+        let root = format!("/ObjectPool/_{id}");
+        let stream = |name: &str| format!("{root}/{name}");
+        let path = stream("package_stream");
+        if self.ole.is_stream(&path) {
+            let data = read_ole_stream(&mut self.ole, &path)?;
+            self.charge(data.len() as u64)?;
+            return crate::formats::ppt::embedded_object(&data);
+        }
+        let path = stream("Package");
+        if self.ole.is_stream(&path) {
+            let data = read_ole_stream(&mut self.ole, &path)?;
+            self.charge(data.len() as u64)?;
+            return self.package(&data);
+        }
+        let path = stream("\u{1}Ole10Native");
+        if self.ole.is_stream(&path) {
+            if let Ok(native) = self.ole.open_stream(&path)
+                && let Some(name) = package_label(native)
+            {
+                self.warn(cp, "only the packaged file label was read; its payload was not opened");
+                return Ok(vec![Block::Paragraph(vec![Inline::plain(format!(
+                    "Attachment: {name}"
+                ))])]);
+            }
+            return Ok(Vec::new());
+        }
+        // Build an isolated in-memory file containing only known document
+        // streams. No ObjectPool, scripts, or nested storages are copied.
+        let types: &[(crate::Format, &[&str])] = &[
+            (crate::Format::Excel, &["Workbook"]),
+            (crate::Format::Excel, &["Book"]),
+            (crate::Format::Doc, &["WordDocument", "0Table", "1Table", "Data"]),
+            (crate::Format::Ppt, &["PowerPoint Document", "Current User", "Pictures"]),
+        ];
+        let mut found = types.iter().filter(|(_, names)| self.ole.is_stream(stream(names[0])));
+        let Some(&(format, names)) = found.next() else { return Ok(Vec::new()) };
+        if found.next().is_some() {
+            return Ok(Vec::new());
+        }
+        let invalid = |_| ConvertError::malformed("unreadable embedded Office storage");
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).map_err(invalid)?;
+        for name in names {
+            let path = stream(name);
+            if self.ole.is_stream(&path) {
+                let data = read_ole_stream(&mut self.ole, &path)?;
+                self.charge(data.len() as u64)?;
+                file.create_stream(*name).map_err(invalid)?.write_all(&data).map_err(invalid)?;
+            }
+        }
+        let bytes = file.into_inner().into_inner();
+        Ok(crate::formats::ppt::document_blocks(crate::formats::parse(&bytes, format)?.blocks))
+    }
+
+    /// Charge the archive's expanded sizes as well as the outer stream.
+    /// The individual readers also enforce actual read, node and depth caps.
+    fn package(&mut self, data: &[u8]) -> Result<Vec<Block>, ConvertError> {
+        use crate::Format;
+        let invalid = |_| ConvertError::malformed("unreadable Office package");
+        let mut zip = zip::ZipArchive::new(Cursor::new(data)).map_err(invalid)?;
+        if zip.len() > limits::MAX_ENTRY_COUNT {
+            return Err(ConvertError::ResourceLimit {
+                limit: "max_entry_count",
+                detail: "too many embedded Office package entries".into(),
+            });
+        }
+        for i in 0..zip.len() {
+            self.charge(zip.by_index_raw(i).map_err(invalid)?.size())?;
+        }
+        drop(zip);
+        let Some(format @ (Format::Excel | Format::Docx | Format::Pptx)) = Format::from_bytes(data)
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(crate::formats::ppt::document_blocks(crate::formats::parse(data, format)?.blocks))
     }
 
     #[cfg(test)]

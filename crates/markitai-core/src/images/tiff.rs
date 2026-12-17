@@ -45,7 +45,7 @@ impl<'a> Pages<'a> {
                 .ifd_pointer()
                 .ok_or_else(|| error("missing TIFF page directory"))?
                 .0;
-            let mut decoder = page_decoder(bytes, offset)?;
+            let (mut decoder, _) = page_decoder(bytes, offset)?;
             let (width, height) = decoder.dimensions();
             let pixels = u64::from(width) * u64::from(height);
             total_pixels = total_pixels
@@ -86,7 +86,7 @@ impl<'a> Pages<'a> {
             .offsets
             .get(index)
             .ok_or_else(|| error("TIFF page is out of range"))?;
-        let mut decoder = page_decoder(self.bytes, offset)?;
+        let (mut decoder, _) = page_decoder(self.bytes, offset)?;
         let (width, height) = decoder.dimensions();
         Ok(if super::turned(decoder.orientation().map_err(error)?) {
             (height, width)
@@ -100,20 +100,40 @@ impl<'a> Pages<'a> {
             .offsets
             .get(index)
             .ok_or_else(|| error("TIFF page is out of range"))?;
-        let mut decoder = page_decoder(self.bytes, offset)?;
+        let (mut decoder, palette) = page_decoder(self.bytes, offset)?;
         let orientation = decoder.orientation().map_err(error)?;
         let mut image = DynamicImage::from_decoder(decoder).map_err(error)?;
         image.apply_orientation(orientation);
+        if let Some(colors) = palette {
+            let indices = image
+                .as_luma8()
+                .ok_or_else(|| error("invalid TIFF index plane"))?;
+            let pixels = image::ImageBuffer::from_fn(indices.width(), indices.height(), |x, y| {
+                let i = usize::from(indices.get_pixel(x, y)[0]);
+                image::Rgb([colors[i], colors[256 + i], colors[512 + i]])
+            });
+            return Ok(DynamicImage::ImageRgb16(pixels));
+        }
         Ok(image)
     }
 }
 
-fn page_decoder(
-    bytes: &[u8],
-    offset: u64,
-) -> Result<image::codecs::tiff::TiffDecoder<ImageBytes<'_>>> {
-    let mut decoder =
-        image::codecs::tiff::TiffDecoder::new(page_reader(bytes, offset)?).map_err(error)?;
+type PageDecoder<'a> = image::codecs::tiff::TiffDecoder<ImageBytes<'a>>;
+
+fn page_decoder(bytes: &[u8], offset: u64) -> Result<(PageDecoder<'_>, Option<Vec<u16>>)> {
+    let (mut decoder, palette) = match PageDecoder::new(page_reader(bytes, offset)?) {
+        Ok(page) => (page, None),
+        Err(original) => {
+            let Some((reader, colors)) = palette_reader(bytes, offset) else {
+                return Err(error(original));
+            };
+            let decoder = PageDecoder::new(reader).map_err(error)?;
+            if decoder.color_type() != image::ColorType::L8 {
+                return Err(error(original));
+            }
+            (decoder, Some(colors))
+        }
+    };
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(error(
@@ -126,7 +146,91 @@ fn page_decoder(
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODED);
     decoder.set_limits(limits).map_err(error)?;
-    Ok(decoder)
+    Ok((decoder, palette))
+}
+
+/// The TIFF decoder handles strips, compression, predictor and orientation,
+/// but declines indexed color. For a single unsigned byte per pixel, decode
+/// the indices as BlackIsZero and then look up the three 16-bit color planes
+/// (TIFF 6.0, ColorMap). No input mutation or whole-file copy per page.
+fn palette_reader(bytes: &[u8], offset: u64) -> Option<(ImageBytes<'_>, Vec<u16>)> {
+    use ::tiff::tags::{Tag, Type};
+
+    let mut dir = Decoder::new(page_reader(bytes, offset).ok()?).ok()?;
+    if dir.get_tag_u32(Tag::PhotometricInterpretation).ok()? != 3
+        || dir.get_tag_u32(Tag::BitsPerSample).ok()? != 8
+        || dir
+            .find_tag_unsigned::<u16>(Tag::SamplesPerPixel)
+            .ok()?
+            .unwrap_or(1)
+            != 1
+        || dir
+            .find_tag_unsigned::<u16>(Tag::SampleFormat)
+            .ok()?
+            .unwrap_or(1)
+            != 1
+    {
+        return None;
+    }
+    let map = dir.image_ifd().find_entry(Tag::ColorMap)?;
+    if map.field_type() != Type::SHORT || map.count() != 3 * 256 {
+        return None;
+    }
+    let colors = dir.get_tag_u16_vec(Tag::ColorMap).ok()?;
+    if colors.len() != 3 * 256 {
+        return None;
+    }
+    let mut reader = page_reader(bytes, offset).ok()?;
+    reader.palette_byte = Some(palette_byte(bytes, offset, reader.header_len)?);
+    Some((reader, colors))
+}
+
+/// Find the inline SHORT value for tag 262 in this IFD. Refuse duplicate
+/// tags and nonstandard encodings. Both classic TIFF and BigTIFF use a
+/// two-byte tag and type, with different count and value widths.
+fn palette_byte(bytes: &[u8], offset: u64, header: usize) -> Option<usize> {
+    let start = usize::try_from(offset).ok()?;
+    if start < header {
+        return None;
+    }
+    let little = bytes.starts_with(b"II");
+    let word = |b: &[u8]| {
+        let v = [b[0], b[1]];
+        if little {
+            u16::from_le_bytes(v)
+        } else {
+            u16::from_be_bytes(v)
+        }
+    };
+    let directory = bytes.get(start..)?;
+    let (count, prefix, stride, value) = if header == 8 {
+        (usize::from(word(directory.get(..2)?)), 2, 12, 8)
+    } else {
+        let raw = directory.get(..8)?.try_into().ok()?;
+        let count = if little {
+            u64::from_le_bytes(raw)
+        } else {
+            u64::from_be_bytes(raw)
+        };
+        (usize::try_from(count).ok()?, 8, 20, 12)
+    };
+    let entries = directory.get(prefix..)?.get(..count.checked_mul(stride)?)?;
+    let mut index = None;
+    for (i, entry) in entries.chunks_exact(stride).enumerate() {
+        if word(entry) == 262 {
+            let n = &entry[4..value];
+            let one = if little { 0 } else { n.len() - 1 };
+            if index.is_some()
+                || word(&entry[2..]) != 3
+                || n.iter().enumerate().any(|(j, &b)| b != u8::from(j == one))
+                || word(&entry[value..]) != 3
+            {
+                return None;
+            }
+            index = Some(start + prefix + i * stride + value + usize::from(!little));
+        }
+    }
+    index
 }
 
 // The image crate handles sample formats, planar data and orientation. Give its
@@ -159,6 +263,7 @@ fn page_reader(bytes: &[u8], offset: u64) -> Result<ImageBytes<'_>> {
         bytes,
         header,
         header_len,
+        palette_byte: None,
         position: 0,
     })
 }
@@ -195,6 +300,56 @@ mod tests {
             .find(|&entry| u16::from_le_bytes(bytes[entry..entry + 2].try_into().unwrap()) == tag)
             .unwrap();
         bytes[entry + 8..entry + 12].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn palette_indices_use_the_full_color_map_and_the_page_orientation() {
+        use ::tiff::encoder::Compression;
+        let mut colors = vec![0_u16; 768];
+        colors[1] = 65535;
+        colors[256 + 2] = 32512;
+        colors[512 + 255] = 40000;
+        let mut buffer = Cursor::new(Vec::new());
+        let mut encoder = TiffEncoder::new(&mut buffer)
+            .unwrap()
+            .with_compression(Compression::Lzw);
+        encoder
+            .write_image::<colortype::Gray8>(1, 1, &[75])
+            .unwrap();
+        let mut page = encoder.new_image::<colortype::Gray8>(3, 1).unwrap();
+        page.encoder()
+            .write_tag(Tag::PhotometricInterpretation, 3u16)
+            .unwrap();
+        page.encoder()
+            .write_tag(Tag::ColorMap, &colors[..])
+            .unwrap();
+        page.encoder().write_tag(Tag::Orientation, 6u16).unwrap();
+        page.write_data(&[1, 2, 255]).unwrap();
+        let bytes = buffer.into_inner();
+        let pages = Pages::new(&bytes).unwrap();
+        assert_eq!(pages.size(1).unwrap(), (1, 3));
+        assert_eq!(pages.decode(0).unwrap().as_luma8().unwrap().as_raw(), &[75]);
+        assert_eq!(
+            pages.decode(1).unwrap().to_rgb16().into_raw(),
+            [65535, 0, 0, 0, 32512, 0, 0, 0, 40000]
+        );
+        let mut damaged = bytes.clone();
+        change_tag(&mut damaged, pages.offsets[1], 320, u32::MAX);
+        assert!(Pages::new(&damaged).is_err());
+    }
+
+    #[test]
+    fn palette_ifd_byte_is_checked_before_use() {
+        let mut bytes = b"MM\0+\0\x08\0\0\0\0\0\0\0\0\0\x10".to_vec();
+        bytes.extend(1u64.to_be_bytes());
+        bytes.extend([1, 6, 0, 3]);
+        bytes.extend(1u64.to_be_bytes());
+        bytes.extend([0, 3, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(palette_byte(&bytes, 16, 16), Some(37));
+        assert_eq!(palette_byte(&bytes[..38], 16, 16), None);
+        assert_eq!(palette_byte(&bytes, u64::MAX, 16), None);
+        bytes[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(palette_byte(&bytes, 16, 16), None);
     }
 
     #[test]

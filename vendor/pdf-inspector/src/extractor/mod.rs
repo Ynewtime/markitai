@@ -699,7 +699,7 @@ impl PageRunCache {
 
     /// [`PageRunCache::keep`] of runs no reading is waiting for, which are
     /// moved rather than copied; whether they are kept.
-    fn keep_text(&self, page: u32, text: content_stream::PageRunText) -> bool {
+    pub(crate) fn keep_text(&self, page: u32, text: content_stream::PageRunText) -> bool {
         let kept = self.kept.get().saturating_add(text.items.len());
         if kept > MAX_CACHED_RUNS {
             return false;
@@ -709,7 +709,7 @@ impl PageRunCache {
         true
     }
 
-    fn contains(&self, page: u32) -> bool {
+    pub(crate) fn contains(&self, page: u32) -> bool {
         self.pages.borrow().contains_key(&page)
     }
 
@@ -816,30 +816,21 @@ fn read_page_text(
     Ok(page.finish(options))
 }
 
-/// Walk page `page_num` (`page_id`) from `decoded`, the decode of `content`,
-/// which its caller read as `Document::get_page_content_with_limit` reads
-/// it under the walk's own bound and decoded with `Content::decode`, and
-/// keep its runs in `runs` for the readings that share them, as their own
-/// walk would (markitai). Nothing is kept, and those readings walk the
-/// page themselves, when the walk would read the content otherwise (see
-/// [`content_stream::walk_reads_as_decoded`]) or the runs are already
-/// kept or past the cache's bound. Returns whether the runs are kept.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn keep_page_runs_from(
+/// markitai: walk an already decoded stream iff the native walk would
+/// read exactly those bytes. The caller enforces the normal page limit.
+pub(crate) fn read_page_runs_from(
     doc: &Document,
     page_id: ObjectId,
     page_num: u32,
     font_cmaps: &FontCMaps,
     style_cache: &mut FontStyleCache,
-    runs: &PageRunCache,
     content: &[u8],
     decoded: &lopdf::content::Content,
-) -> bool {
-    if runs.contains(page_num) || !content_stream::walk_reads_as_decoded(content) {
-        return false;
+) -> Option<content_stream::PageRunText> {
+    if !content_stream::walk_reads_as_decoded(content) {
+        return None;
     }
-    // A walk given its content fails nowhere: only the decode can.
-    let Ok(page) = content_stream::read_page_runs(
+    let page = content_stream::read_page_runs(
         doc,
         page_id,
         page_num,
@@ -848,10 +839,9 @@ pub(crate) fn keep_page_runs_from(
         style_cache,
         &mut FormWalkBudget::new(),
         Some(decoded),
-    ) else {
-        return false;
-    };
-    runs.keep_text(page_num, page.text)
+    )
+    .ok()?;
+    Some(page.text)
 }
 
 /// The document-level reading of per-page Markdown —

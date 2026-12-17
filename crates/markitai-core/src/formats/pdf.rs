@@ -2701,10 +2701,22 @@ fn extract_pages_inner(
                 let budget = budget.clone();
                 let entries = &entries;
                 let inspect_one = &inspect_one;
+                let mut reader = shared.map(pdf_inspector::LoadedPdf::page_run_reader);
                 handles.push(scope.spawn(move || {
                     lopdf::with_current_decompress_budget(budget, || {
                         for &(number, id) in entries.iter().skip(worker).step_by(parallel_workers) {
-                            if tx.send(inspect_one(number, id)).is_err() {
+                            let mut page = inspect_one(number, id);
+                            // Decode while the operations are local. The bounded channel
+                            // carries the smaller runs, never the page's stream or tree.
+                            let runs = page.content.take().and_then(|content| {
+                                reader.as_mut()?.read(
+                                    number,
+                                    id,
+                                    &content.streams,
+                                    &content.operations,
+                                )
+                            });
+                            if tx.send((page, runs)).is_err() {
                                 break;
                             }
                         }
@@ -2712,9 +2724,12 @@ fn extract_pages_inner(
                 }));
             }
             for index in 0..entries.len() {
-                let page = receivers[index % parallel_workers]
+                let (page, runs) = receivers[index % parallel_workers]
                     .recv()
                     .expect("page inspection worker");
+                if let (Some(loaded), Some(runs)) = (shared, runs) {
+                    loaded.keep_prepared_runs(runs);
+                }
                 consume(page);
             }
             drop(receivers);

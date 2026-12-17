@@ -346,3 +346,30 @@ fn mac_order_declines_a_unicode_keyed_font() {
     }
     assert!(build_cmap_from_mac_glyph_order(&cmapless_truetype(&glyphs)).is_none());
 }
+
+#[test]
+fn indexed_post_names_match_per_glyph_decoding() {
+    for cmap in [false, true] {
+        let mut data = truetype(&[(true, 500); 64], cmap, true);
+        let offset = {
+            let f = ttf_parser::Face::parse(&data, 0).unwrap();
+            let raw = f
+                .raw_face()
+                .table(ttf_parser::Tag::from_bytes(b"post"))
+                .unwrap();
+            raw.as_ptr() as usize - data.as_ptr() as usize
+        };
+        for id in [258u16, 259, 65535, 36] {
+            data[offset + 34 + 2 * 36..offset + 34 + 2 * 37].copy_from_slice(&id.to_be_bytes());
+            let face = ttf_parser::Face::parse(&data, 0).unwrap();
+            let decoded = crate::tounicode::build_gid_to_unicode(&face).unwrap_or_default();
+            let by_cmap = crate::tounicode::cmap_glyph_chars(&face);
+            for gid in 0..64 {
+                assert_eq!(
+                    decoded.get(&gid).cloned(),
+                    crate::tounicode::glyph_text(&face, &by_cmap, gid)
+                );
+            }
+        }
+    }
+}

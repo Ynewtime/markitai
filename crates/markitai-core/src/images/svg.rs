@@ -1,7 +1,7 @@
 //! Static SVG rendering with explicit resource and external-reference boundaries.
 
 use super::{MAX_PIXELS, error};
-use crate::Result;
+use crate::{Result, ocr::Recognized};
 use base64::Engine;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use resvg::{tiny_skia, usvg};
@@ -54,6 +54,48 @@ fn check_structure(source: &str) -> Result<()> {
     Ok(())
 }
 
+/// Some diagram exporters prefix otherwise static SVG with the W3C
+/// public identifier. Remove only this exact declaration from the XML
+/// prolog. Never enable DTDs, read a system identifier or expand entities.
+/// The original vector asset is unchanged.
+fn static_xml(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use quick_xml::events::Event;
+    use std::borrow::Cow;
+    if bytes.len() > MAX_SOURCE || !bytes.contains(&b'!') {
+        return Cow::Borrowed(bytes);
+    }
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let mut reader = quick_xml::Reader::from_reader(bytes);
+    loop {
+        let start = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Decl(_) | Event::Comment(_)) => (),
+            Ok(Event::Text(t)) if t.as_ref().trim_ascii().is_empty() => (),
+            Ok(Event::DocType(_)) => {
+                let end = reader.buffer_position() as usize;
+                let Some(tag) = bytes
+                    .get(start..end)
+                    .and_then(|raw| std::str::from_utf8(raw).ok())
+                    .filter(|tag| tag.len() <= 256)
+                else {
+                    break;
+                };
+                let normalized = tag.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+                if normalized
+                    == r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">"#
+                {
+                    let mut source = bytes.to_vec();
+                    source[start..end].fill(b' ');
+                    return Cow::Owned(source);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    Cow::Borrowed(bytes)
+}
+
 fn xml(bytes: &[u8]) -> Result<usvg::roxmltree::Document<'_>> {
     if bytes.len() > MAX_SOURCE {
         return Err(error("SVG exceeds the 8 MiB input limit"));
@@ -78,7 +120,7 @@ pub(super) fn is_svg(bytes: &[u8]) -> bool {
     bytes
         .first()
         .is_some_and(|byte| matches!(byte, b'<' | b' ' | b'\t' | b'\n' | b'\r' | 0xef))
-        && xml(bytes).is_ok_and(|document| svg_root(&document))
+        && xml(&static_xml(bytes)).is_ok_and(|document| svg_root(&document))
 }
 
 fn svg_root(document: &usvg::roxmltree::Document<'_>) -> bool {
@@ -236,20 +278,21 @@ enum Width {
 const OCR_SCALE: f64 = 2.0;
 
 pub(super) fn render(bytes: &[u8]) -> Result<DynamicImage> {
-    render_with(bytes, Width::Pixels(VISION_WIDTH))
+    render_with(bytes, Width::Pixels(VISION_WIDTH)).map(|(image, _)| image)
 }
 
-pub(super) fn render_for_ocr(bytes: &[u8]) -> Result<DynamicImage> {
+pub(super) fn render_for_ocr(bytes: &[u8]) -> Result<(DynamicImage, Vec<Recognized>)> {
     render_with(bytes, Width::Times(OCR_SCALE))
 }
 
 #[cfg(test)]
 fn render_at_width(bytes: &[u8], width: u32) -> Result<DynamicImage> {
-    render_with(bytes, Width::Pixels(width))
+    render_with(bytes, Width::Pixels(width)).map(|(image, _)| image)
 }
 
-fn render_with(bytes: &[u8], width: Width) -> Result<DynamicImage> {
-    let document = xml(bytes)?;
+fn render_with(bytes: &[u8], width: Width) -> Result<(DynamicImage, Vec<Recognized>)> {
+    let source = static_xml(bytes);
+    let document = xml(&source)?;
     let has_text = preflight(&document)?;
     let fontdb = if has_text {
         fonts()
@@ -263,7 +306,7 @@ fn render_document(
     document: &usvg::roxmltree::Document<'_>,
     pixel_width: Width,
     fontdb: Arc<usvg::fontdb::Database>,
-) -> Result<DynamicImage> {
+) -> Result<(DynamicImage, Vec<Recognized>)> {
     let rejected_image = AtomicBool::new(false);
     let rejected_font = AtomicBool::new(false);
     let embedded_pixels = AtomicU64::new(0);
@@ -343,6 +386,7 @@ fn render_document(
     if f64::from(width).ceil() * f64::from(height).ceil() > MAX_PIXELS as f64 {
         return Err(error("SVG canvas exceeds 32 million pixels"));
     }
+    let ocr = matches!(pixel_width, Width::Times(_));
     let pixel_width = match pixel_width {
         Width::Pixels(pixels) => pixels,
         Width::Times(times) => (f64::from(width) * times)
@@ -367,7 +411,67 @@ fn render_document(
     }
     let rgba = RgbaImage::from_raw(pixel_width, pixel_height, pixmap.take_demultiplied())
         .ok_or_else(|| error("Invalid SVG pixel buffer"))?;
-    Ok(DynamicImage::ImageRgba8(rgba))
+    let mut labels = Vec::new();
+    if ocr {
+        collect_labels(tree.root(), scale as f32, &mut labels);
+        labels.retain(|label| {
+            let [l, t, r, b] = label.bounds;
+            l >= 0. && t >= 0. && r <= pixel_width as f32 && b <= pixel_height as f32
+        });
+    }
+    Ok((DynamicImage::ImageRgba8(rgba), labels))
+}
+
+/// Simple horizontal labels in the rendered tree, never the XML contents
+/// of metadata, definitions or arbitrary invisible text. These may only
+/// disambiguate similar characters at an independent OCR observation.
+fn collect_labels(group: &usvg::Group, scale: f32, labels: &mut Vec<Recognized>) {
+    if group.opacity().get() != 1.
+        || group.mask().is_some()
+        || group.clip_path().is_some()
+        || !group.filters().is_empty()
+    {
+        return;
+    }
+    for node in group.children() {
+        if labels.len() >= crate::ocr::MAX_TEXT_REGIONS {
+            break;
+        }
+        match node {
+            usvg::Node::Group(child) => collect_labels(child, scale, labels),
+            usvg::Node::Text(text) => {
+                let [chunk] = text.chunks() else {
+                    continue;
+                };
+                let [style] = chunk.spans() else {
+                    continue;
+                };
+                let label = chunk.text();
+                let transform = text.abs_transform();
+                if !style.is_visible()
+                    || style.small_caps()
+                    || !style.fill().is_some_and(|fill| {
+                        fill.opacity().get() == 1. && matches!(fill.paint(), usvg::Paint::Color(_))
+                    })
+                    || transform.kx != 0.
+                    || transform.ky != 0.
+                    || transform.sx <= 0.
+                    || transform.sy <= 0.
+                    || !(1..=64).contains(&label.len())
+                    || !label.bytes().all(|c| c.is_ascii_alphanumeric())
+                {
+                    continue;
+                }
+                let rect = text.abs_bounding_box();
+                labels.push(Recognized {
+                    text: label.to_owned(),
+                    bounds: [rect.left(), rect.top(), rect.right(), rect.bottom()]
+                        .map(|v| v * scale),
+                });
+            }
+            _ => (),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -383,13 +487,41 @@ mod tests {
     fn local_ocr_renders_twice_the_drawing_at_most_the_vision_width() {
         let small = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="blue"/></svg>"#;
         let size = |image: DynamicImage| (image.width(), image.height());
-        assert_eq!(size(render_for_ocr(small.as_bytes()).unwrap()), (400, 200));
+        assert_eq!(
+            size(render_for_ocr(small.as_bytes()).unwrap().0),
+            (400, 200)
+        );
         assert_eq!(size(render(small.as_bytes()).unwrap()), (2048, 1024));
         let large = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3000 1500"><rect width="3000" height="1500" fill="blue"/></svg>"#;
         assert_eq!(
-            size(render_for_ocr(large.as_bytes()).unwrap()),
+            size(render_for_ocr(large.as_bytes()).unwrap().0),
             (2048, 1024)
         );
+    }
+
+    #[test]
+    fn hidden_transparent_and_outside_labels_do_not_correct_ocr() {
+        if fonts()
+            .query(&usvg::fontdb::Query {
+                families: &[usvg::fontdb::Family::SansSerif],
+                ..Default::default()
+            })
+            .is_none()
+        {
+            return;
+        }
+        let svg = picture(
+            r#"<g font-family="sans-serif" font-size="11">
+            <text x="5" y="20">A1</text>
+            <text x="5" y="35" visibility="hidden">A2</text>
+            <text x="5" y="50" fill-opacity="0">A3</text>
+            <g opacity="0"><text x="5" y="65">A4</text></g>
+            <text x="240" y="20">A5</text>
+        </g>"#,
+        );
+        let (_, labels) = render_for_ocr(svg.as_bytes()).unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].text, "A1");
     }
 
     #[test]
@@ -545,6 +677,31 @@ mod tests {
             usvg::fontdb::Family::Monospace,
         ] {
             assert_eq!(generic(&database, family).as_deref(), Some("Text"));
+        }
+    }
+
+    #[test]
+    fn static_public_identifier_is_discarded_without_resolving_it() {
+        let tag = r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+ "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">"#;
+        let image = picture("<rect width='10' height='10'/>");
+        let source = format!("\u{feff}<?xml version='1.0'?>\n<!-- chart -->{tag}\n{image}");
+        assert!(is_svg(source.as_bytes()));
+        assert!(render_at_width(source.as_bytes(), 100).is_ok());
+        assert!(!String::from_utf8_lossy(&static_xml(source.as_bytes())).contains("DOCTYPE"));
+        for invalid in [
+            format!("{tag}{tag}{image}"),
+            format!("{tag}{}", picture("<script>no()</script>")),
+            format!("{tag}{}", picture("<text>&unknown;</text>")),
+            format!("{}{}", tag.replace("www.w3.org", "invalid.test"), image),
+            format!(
+                "{}{}",
+                tag.replace('>', " [<!ENTITY x 'substitution'>]>"),
+                image
+            ),
+            format!("<svg>{tag}</svg>"),
+        ] {
+            assert!(render_at_width(invalid.as_bytes(), 100).is_err());
         }
     }
 

@@ -24,8 +24,8 @@ markitai scanned.pdf --ocr --text-only -o out/
 | Format | Native behavior & limits |
 |---|---|
 | **HEIF / HEIC / AVIF** | System ImageIO on macOS; pure-Rust decoders (`heifer` HEVC, `rav1d` AV1) on Windows/Linux. Inter-predicted HEIF sequences, 16-bit extended HEIF, and AVIF `iovl` overlays fail with an explicit unsupported error. |
-| **Multi-page TIFF** | Preserves original download and renders every page preview with EXIF orientation applied before local OCR or vision LLM requests. Bounded by page, pixel, and encoded-byte caps (oversized files fail rather than omitting pages). |
-| **SVG** | Rasterized natively in process (`resvg`) under bounded pixel/dimension budgets for OCR/vision; external remote references in SVG are never fetched. |
+| **Multi-page TIFF** | Supports 8-bit indexed palettes. Preserves the original download and renders every page preview with EXIF orientation applied before local OCR or vision LLM requests. Bounded by page, pixel, and encoded-byte caps (oversized files fail rather than omitting pages). |
+| **SVG** | Rasterized in process (`resvg`) under pixel and dimension limits. The standard SVG 1.1 public declaration is ignored without loading a DTD. Other document types and external resource references remain disabled. Local OCR can use a uniquely aligned visible text label to disambiguate similar characters. |
 | **EMF / WMF (Windows metafiles)** | Embedded Office metafiles convert via isolated LibreOffice (same sandboxed profile as [Office rendering](pdf-rendering.md#office-page-rendering)) when available, else omitted with a warning. |
 
 ## Embedded assets and filtering

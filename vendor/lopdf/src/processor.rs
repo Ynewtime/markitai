@@ -65,17 +65,16 @@ impl Document {
     /// Prune all unused objects.
     pub fn prune_objects(&mut self) -> Vec<ObjectId> {
         let mut ids = vec![];
-        let refs = self.traverse_objects(|_| {});
-        for id in self.objects.keys() {
-            if !refs.contains(id) {
+        // markitai: keep the traversal's membership index for the sweep.
+        let refs = self.traverse_references(|_| {});
+        self.objects.retain(|id, _| {
+            if refs.contains(id) {
+                true
+            } else {
                 ids.push(*id);
+                false
             }
-        }
-
-        for id in &ids {
-            self.objects.remove(id);
-        }
-
+        });
         ids
     }
 
@@ -305,4 +304,37 @@ impl Document {
         }
         Ok(())
     }
+}
+
+#[test]
+fn markitai_prune_preserves_discovery_order_cycles_and_generations() {
+    use std::cell::RefCell;
+    let mut doc = Document::new();
+    doc.trailer.set("Root", Object::Reference((8, 1)));
+    doc.objects.insert(
+        (8, 1),
+        Object::Array(vec![
+            Object::Reference((9, 0)),
+            Object::Reference((4, 0)),
+            Object::Reference((9, 0)),
+        ]),
+    );
+    doc.objects.insert((9, 0), Object::Reference((8, 1)));
+    doc.objects.insert((4, 0), Object::Reference((17, 0)));
+    doc.objects.insert((8, 0), Object::Null);
+    doc.objects.insert((2, 0), Object::Reference((2, 0)));
+    let visited = RefCell::new(Vec::new());
+    let order = doc.traverse_objects(|item| {
+        if let Object::Reference(id) = item {
+            visited.borrow_mut().push(*id);
+        }
+    });
+    assert_eq!(order, [(8, 1), (9, 0), (4, 0), (17, 0)]);
+    assert_eq!(visited.into_inner(), [(8, 1), (9, 0), (4, 0), (9, 0), (8, 1), (17, 0)]);
+    assert_eq!(doc.prune_objects(), [(2, 0), (8, 0)]);
+    assert_eq!(
+        doc.objects.keys().copied().collect::<Vec<_>>(),
+        [(4, 0), (8, 1), (9, 0)]
+    );
+    assert!(doc.prune_objects().is_empty());
 }

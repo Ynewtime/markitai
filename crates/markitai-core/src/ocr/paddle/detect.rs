@@ -176,31 +176,24 @@ const EDGE_PIXELS: u32 = 12;
 pub(super) fn input(image: &RgbImage, layout: &Layout) -> Vec<f32> {
     let (w, h) = (layout.width as usize, layout.height as usize);
     let plane = w * h;
-    let background = background(image);
-    let mut data = vec![0.0f32; plane * 3];
-    let fill = background.map(normalize);
-    for (channel, value) in fill.iter().enumerate() {
-        data[(2 - channel) * plane..(3 - channel) * plane].fill(*value);
-    }
     let inner_height = ((layout.image_height as f32 * layout.scale_y).round() as u32)
         .clamp(1, layout.height.saturating_sub(layout.top).max(1));
     let scaled = super::resize(image, layout.width, inner_height);
-    for y in 0..inner_height as usize {
-        let row = (y + layout.top as usize) * w;
-        if y + layout.top as usize >= h {
-            break;
-        }
-        for x in 0..w {
-            let pixel = scaled.get_pixel(x as u32, y as u32).0;
-            for channel in 0..3 {
-                data[(2 - channel) * plane + row + x] = normalize(pixel[channel]);
-            }
+    let mut data = vec![0.0f32; plane * 3];
+    if inner_height != layout.height || layout.top != 0 {
+        let fill = background(image).map(normalize);
+        let start = w * (layout.top as usize).min(h);
+        let end = (start + w * inner_height as usize).min(plane);
+        for (channel, value) in data.chunks_exact_mut(plane).zip(fill.into_iter().rev()) {
+            channel[..start].fill(value);
+            channel[end..].fill(value);
         }
     }
+    super::write_planes(&mut data, &scaled, layout.width, layout.top);
     data
 }
 
-fn normalize(value: u8) -> f32 {
+pub(super) fn normalize(value: u8) -> f32 {
     f32::from(value) / 127.5 - 1.0
 }
 

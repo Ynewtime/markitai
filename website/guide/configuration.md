@@ -230,6 +230,7 @@ Switches are on with `1`, `true`, `yes` or `on`.
 | `MARKITAI_NO_REMOTE_FETCH` | No remote fetch services, even with `-s` |
 | `MARKITAI_NO_VLM_OCR` | `--ocr --llm` OCRs locally and sends only the text |
 | `MARKITAI_OCR_BACKEND` | `paddle` (default) or, on macOS, `vision` |
+| `MARKITAI_OCR_DEVICE` | The default Paddle reader tries Metal on Apple silicon. Set to `cpu` before startup to force CPU inference |
 | `MARKITAI_BROWSER_EXECUTABLE`, `PLAYWRIGHT_BROWSERS_PATH` | The Chrome/Chromium to use; extra browser folders to search |
 | `MARKITAI_SERVE_TOKEN` | Fixed `markitai serve` access token (process environment only) |
 | `COPILOT_CLI_PATH`, `CLAUDE_CLI_PATH`, `CODEX_CLI_PATH`, `CURSOR_AGENT_CLI_PATH`, `AGY_CLI_PATH` | Where the subscription CLIs are ([Subscriptions](/guide/subscriptions)) |

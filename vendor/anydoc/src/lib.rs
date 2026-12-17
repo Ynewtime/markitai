@@ -16,6 +16,7 @@ mod shared;
 mod sort; // markitai: shared sort instantiations
 
 pub use error::ConvertError;
+pub use formats::presentation_symbol;
 
 use render::markdown::document_to_markdown;
 

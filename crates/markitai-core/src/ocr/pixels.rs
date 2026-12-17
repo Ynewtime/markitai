@@ -48,13 +48,18 @@ pub(super) fn prepare(bytes: &[u8]) -> Result<Prepared> {
     prepare_rgb(upright(bytes)?)
 }
 
+pub(crate) fn check_input_size(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() || bytes.len() > MAX_INPUT {
+        return Err(unreadable("image input is empty or exceeds 64 MiB"));
+    }
+    Ok(())
+}
+
 /// The pixels of an encoded image, within the input, pixel and decoder
 /// allocation limits, with its EXIF orientation applied and alpha
 /// composited over white.
 pub(super) fn upright(bytes: &[u8]) -> Result<RgbImage> {
-    if bytes.is_empty() || bytes.len() > MAX_INPUT {
-        return Err(unreadable("image input is empty or exceeds 64 MiB"));
-    }
+    check_input_size(bytes)?;
     let mut reader = ImageReader::new(ImageBytes::new(bytes))
         .with_guessed_format()
         .map_err(|_| unreadable("cannot identify image encoding"))?;

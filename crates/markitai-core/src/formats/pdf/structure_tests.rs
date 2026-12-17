@@ -443,3 +443,60 @@ fn chart_pixels_replace_only_the_validated_band_and_preserve_repeated_prose() {
         .is_none()
     );
 }
+
+#[test]
+fn horizontally_ruled_tables_group_wrapped_lines_and_use_equal_column_widths() {
+    let band = HorizontalBand {
+        left: 10.,
+        right: 310.,
+        ys: vec![40., 160., 180.],
+        verticals: vec![],
+    };
+    let mut items = Vec::new();
+    for y in [165., 145., 117., 89., 61.] {
+        for x in [13., 113., 213.] {
+            items.push(run("value", x, y, 44., 10., "Normal"));
+        }
+    }
+    items.push(run("wrapped", 13., 133., 54., 10., "Normal"));
+    let grid = resolve_horizontal_band(&band, &items).unwrap();
+    assert_eq!(grid.xs, [10., 110., 210., 310.]);
+    assert_eq!(grid.ys.len(), 6);
+    assert_eq!(grid.ys[4], 160.);
+    // A single-column paragraph starting after a large gap is ambiguous.
+    items.retain(|i| i.y != 117. || i.x < 50.);
+    assert_eq!(resolve_horizontal_band(&band, &items).unwrap().ys, band.ys);
+}
+
+#[test]
+fn only_an_exact_overprinted_folio_at_the_edge_can_be_omitted() {
+    let frame = Frame {
+        x: 0.,
+        y: 0.,
+        width: 500.,
+        height: 700.,
+    };
+    let mut items = vec![
+        run("First paragraph", 40., 600., 100., 12., "Normal"),
+        run("Page ", 420., 24., 25., 10., "Normal"),
+        run("Page 12", 420., 24., 35., 10., "Normal"),
+        run("12", 445., 24., 10., 10., "Normal"),
+    ];
+    assert!(overprinted_folio(&items, frame, &[], &[]).is_some());
+    items[3].x += 4.;
+    assert!(overprinted_folio(&items, frame, &[], &[]).is_none());
+    items[3].x -= 4.;
+    for i in &mut items[1..] {
+        i.y = 200.;
+    }
+    assert!(overprinted_folio(&items, frame, &[], &[]).is_none());
+}
+
+#[test]
+fn layout_counts_ascii_and_unicode_text_but_not_inserted_markup() {
+    assert_eq!(
+        character_counts("Öa2<sup>自</sup><u>ö</u>a3<br>日"),
+        character_counts("日自Ööaa32")
+    );
+    assert_ne!(character_counts("a2"), character_counts("a3"));
+}

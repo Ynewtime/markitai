@@ -21,6 +21,7 @@ mod layout;
 pub(crate) mod paddle;
 mod page;
 mod pixels;
+pub(crate) use pixels::check_input_size;
 #[cfg(target_os = "macos")]
 mod reader;
 pub(crate) mod trace;
@@ -210,24 +211,30 @@ pub(crate) fn recognize(bytes: &[u8], cfg: &Value) -> Result<OcrResult> {
         read(&pixels::prepare_rgb(image.clone())?, &spelling),
         &image,
         false,
+        &[],
     )
 }
 
 /// Recognize upright RGB pixels already composited over white by a renderer.
 #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn recognize_rgb(image: image::RgbImage, cfg: &Value) -> Result<OcrResult> {
-    recognize_pixels(image, cfg, false)
+    recognize_pixels(image, cfg, false, &[])
 }
 
 /// [`recognize_rgb`] for a rendered PDF page: its pictures are also cut out
 /// ([`OcrResult::figures`]) and their labels left out of its text.
 #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn recognize_page(image: image::RgbImage, cfg: &Value) -> Result<OcrResult> {
-    recognize_pixels(image, cfg, true)
+    recognize_pixels(image, cfg, true, &[])
 }
 
 #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
-fn recognize_pixels(image: image::RgbImage, cfg: &Value, figures: bool) -> Result<OcrResult> {
+fn recognize_pixels(
+    image: image::RgbImage,
+    cfg: &Value,
+    figures: bool,
+    labels: &[Recognized],
+) -> Result<OcrResult> {
     if !available() {
         return Err(Error::Unsupported(
             "Local OCR requires macOS 11 or later; no local OCR backend is available on this platform"
@@ -240,6 +247,7 @@ fn recognize_pixels(image: image::RgbImage, cfg: &Value, figures: bool) -> Resul
         read(&pixels::prepare_rgb(image.clone())?, &spelling),
         &image,
         figures,
+        labels,
     )
 }
 
@@ -459,7 +467,7 @@ pub(crate) fn recognize(bytes: &[u8], cfg: &Value) -> Result<OcrResult> {
         Backend::Vision => read(&pixels::prepare_rgb(image.clone())?, &spelling),
         Backend::Paddle => read_portable(&image, &spelling),
     };
-    with_pixels(read, &image, false)
+    with_pixels(read, &image, false, &[])
 }
 
 /// Read with the portable engine, or with Vision when [`vision_instead`] says so. A language
@@ -505,18 +513,23 @@ fn vision_instead(error: &Error) -> bool {
 /// Recognize upright RGB pixels already composited over white by a renderer.
 #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) fn recognize_rgb(image: image::RgbImage, cfg: &Value) -> Result<OcrResult> {
-    recognize_pixels(image, cfg, false)
+    recognize_pixels(image, cfg, false, &[])
 }
 
 /// [`recognize_rgb`] for a rendered PDF page: its pictures are also cut out
 /// ([`OcrResult::figures`]) and their labels left out of its text.
 #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) fn recognize_page(image: image::RgbImage, cfg: &Value) -> Result<OcrResult> {
-    recognize_pixels(image, cfg, true)
+    recognize_pixels(image, cfg, true, &[])
 }
 
 #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
-fn recognize_pixels(image: image::RgbImage, cfg: &Value, figures: bool) -> Result<OcrResult> {
+fn recognize_pixels(
+    image: image::RgbImage,
+    cfg: &Value,
+    figures: bool,
+    labels: &[Recognized],
+) -> Result<OcrResult> {
     let backend = selected()?;
     #[cfg(target_os = "macos")]
     if backend == Backend::Vision {
@@ -531,7 +544,7 @@ fn recognize_pixels(image: image::RgbImage, cfg: &Value, figures: bool) -> Resul
             read_portable(&image, &spelling)
         }
     };
-    with_pixels(read, &image, figures)
+    with_pixels(read, &image, figures, labels)
 }
 
 /// A reading assembled again with the pixels it was read from: bold and
@@ -541,19 +554,20 @@ fn with_pixels(
     read: Result<OcrResult>,
     image: &image::RgbImage,
     figures: bool,
+    labels: &[Recognized],
 ) -> Result<OcrResult> {
-    let read = read?;
+    let mut read = read?;
     if read.raw.is_empty() {
         return Ok(read);
     }
     let (width, height) = image.dimensions();
     let mut lap = trace::Lap::start();
-    let mut again = assemble_with(
-        read.raw.clone(),
-        width,
-        height,
-        Some(Pixels { image, figures }),
-    )?;
+    if !labels.is_empty() {
+        for line in &mut read.raw {
+            disambiguate(line, labels);
+        }
+    }
+    let mut again = assemble_with(read.raw, width, height, Some(Pixels { image, figures }))?;
     trace::line(format_args!("pixels={:.0}ms", lap.ms()));
     again.confidence = read.confidence;
     again.scale = read.scale;
@@ -1087,6 +1101,51 @@ pub(crate) enum Block {
     Heading { size: f32, text: String },
     /// The picture of that index in [`OcrResult::figures`].
     Figure(usize),
+}
+
+/// Local OCR of a drawing with optional labels from its vector rendering.
+pub(crate) fn recognize_labeled(
+    image: image::RgbImage,
+    cfg: &Value,
+    labels: &[Recognized],
+) -> Result<OcrResult> {
+    recognize_pixels(image, cfg, false, labels)
+}
+
+/// A vector label is a hint, not an additional reading. Require one
+/// overlapping label of the same length, matching every character up
+/// to case and the two most common letter/digit confusions.
+fn disambiguate(line: &mut Line, labels: &[Recognized]) {
+    let [l, t, r, b] = line.bounds;
+    let mut candidates = labels.iter().filter(|label| {
+        let [x, y, u, v] = label.bounds;
+        let w = r.min(u) - l.max(x);
+        let h = b.min(v) - t.max(y);
+        // The detector pads narrow glyphs. Require comparable heights,
+        // close centres and at least two thirds of the smaller box.
+        let observed = (r - l) * (b - t);
+        let printed = (u - x) * (v - y);
+        w > 0.
+            && h > 0.
+            && h >= 0.6 * (b - t).max(v - y)
+            && (r + l - u - x).abs() <= (r - l).max(u - x) * 0.5
+            && w * h * 3. >= 2. * observed.min(printed)
+            && w * h * 3. >= observed.max(printed)
+    });
+    let Some(label) = candidates.next() else {
+        return;
+    };
+    let key = |c: u8| match c {
+        b'1' | b'l' | b'I' => b'1',
+        b'0' | b'O' | b'o' => b'0',
+        _ => c.to_ascii_lowercase(),
+    };
+    if candidates.next().is_none()
+        && line.text != label.text
+        && line.text.bytes().map(key).eq(label.text.bytes().map(key))
+    {
+        line.text.clone_from(&label.text);
+    }
 }
 
 /// A picture cut out of a page: where it is, and its pixels.
@@ -1798,7 +1857,7 @@ fn top_then_left(a: &Line, b: &Line) -> std::cmp::Ordering {
 
 /// Lines in reading order as blocks: a page of text columns is read column
 /// by column. A column gutter is the widest horizontal gap between the lines
-/// narrower than three fifths of the text, at least one line height wide,
+/// narrower than three fifths of the text, normally at least one line height wide,
 /// with at least three lines of prose (a median of 12 characters) on each side
 /// overlapping by two line heights; short cells side by side, such as a
 /// receipt's items and prices, stay rows. Lines crossing the gutter (a title)
@@ -1836,7 +1895,7 @@ fn columns(mut lines: Vec<Line>, depth: usize) -> Vec<Vec<Line>> {
     let mut reach = f32::NEG_INFINITY;
     for (start, end) in spans {
         if reach.is_finite()
-            && start - reach >= line_height
+            && start - reach >= (line_height / 8.).max(1.)
             && gutter.is_none_or(|(a, b)| start - reach > b - a)
         {
             gutter = Some((reach, start));
@@ -1872,7 +1931,37 @@ fn columns(mut lines: Vec<Line>, depth: usize) -> Vec<Vec<Line>> {
     };
     let ((left_top, left_bottom), (right_top, right_bottom)) = (band(&on_left), band(&on_right));
     let overlap = left_bottom.min(right_bottom) - left_top.max(right_top);
-    if !prose(&on_left) || !prose(&on_right) || overlap < 2.0 * line_height {
+    // Scans of narrow columns often leave only a few pixels clear
+    // between the padded detector boxes. Require sustained parallel
+    // prose on both sides before treating a thin gap as a gutter.
+    let long_lines = |side: &[&Line]| {
+        side.iter()
+            .filter(|line| {
+                let [l, t, r, b] = line.bounds;
+                r - l >= 8. * (b - t)
+                    && line
+                        .text
+                        .chars()
+                        .filter(|c| c.is_alphabetic())
+                        .nth(MIN_PROSE_CHARS - 1)
+                        .is_some()
+            })
+            .count()
+    };
+    let dense = |side: &[&Line]| side.len() >= 10 && long_lines(side) * 5 >= side.len() * 3;
+    let gap = gap_right - gap_left;
+    let separate = if gap < line_height {
+        overlap >= 8. * line_height && dense(&on_left) && dense(&on_right)
+    } else {
+        // Facing pages can include short figure labels alongside the body.
+        // Require a wide clear margin as well as long paragraphs on each.
+        (overlap >= 2. * line_height && prose(&on_left) && prose(&on_right))
+            || (gap >= (4. * line_height).max((right - left) * 0.08)
+                && overlap >= 10. * line_height
+                && long_lines(&on_left) >= 10
+                && long_lines(&on_right) >= 10)
+    };
+    if !separate {
         return vec![lines];
     }
     let mut blocks = Vec::new();
@@ -2586,6 +2675,41 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn only_matching_vector_labels_disambiguate_text() {
+        let label = Recognized {
+            bounds: [1., 1., 13., 21.],
+            text: "l".into(),
+        };
+        let mut line = Line {
+            bounds: [2., 2., 14., 20.],
+            text: "1".into(),
+            direction: [1., 0.],
+            confidence: 0.95,
+            marks: page::Marks::default(),
+        };
+        disambiguate(&mut line, &[label.clone(), label.clone()]);
+        assert_eq!(line.text, "1");
+        disambiguate(
+            &mut line,
+            &[Recognized {
+                bounds: [30., 1., 44., 21.],
+                ..label.clone()
+            }],
+        );
+        assert_eq!(line.text, "1");
+        disambiguate(
+            &mut line,
+            &[Recognized {
+                text: "2".into(),
+                ..label.clone()
+            }],
+        );
+        assert_eq!(line.text, "1");
+        disambiguate(&mut line, &[label]);
+        assert_eq!(line.text, "l");
+    }
+
     // The macOS tests below are about Vision, which is no longer what the
     // public entry points read with by default.
     #[cfg(target_os = "macos")]
@@ -3155,6 +3279,61 @@ pub(crate) mod tests {
         assert_eq!(blank.confidence, 0.0);
         assert!(assemble(vec![line("bad", [0., 0., 1000., 1.], 1.)], 10, 10).is_err());
         assert!(assemble(vec![line("bad", [0., 0., 1., 1.], f32::NAN)], 10, 10).is_err());
+    }
+
+    #[test]
+    fn a_thin_gutter_requires_prose_on_both_sides() {
+        let page = |right: &str, rows: usize| {
+            let mut lines = vec![];
+            for i in 0..rows {
+                let top = 14. * i as f32;
+                for (x, text) in [(0., "An extended printed column"), (102., right)] {
+                    lines.push(Line {
+                        text: text.to_owned(),
+                        bounds: [x, top, x + 100., top + 10.],
+                        confidence: 1.,
+                        direction: [1., 0.],
+                        marks: Default::default(),
+                    });
+                }
+            }
+            columns(lines, 0)
+        };
+        let prose = "A second column of prose";
+        let columns = page(prose, 16);
+        assert_eq!(columns.len(), 2);
+        assert!(columns[1].iter().all(|line| line.text == prose));
+        assert_eq!(page(prose, 6).len(), 1);
+        assert_eq!(page("USD 34.21", 16).len(), 1);
+        assert_eq!(page("34 986 12 74 54 200", 16).len(), 1);
+    }
+
+    #[test]
+    fn a_wide_page_margin_separates_prose_with_labels_but_not_receipts() {
+        let spread = |gap: f32, has_body: bool| {
+            let mut lines = Vec::new();
+            for i in 0..24 {
+                let top = 14. * i as f32;
+                let right = if has_body && i < 10 {
+                    "Text beside a diagram"
+                } else {
+                    "14.50"
+                };
+                for (x, text) in [(0., "An extended printed column"), (100. + gap, right)] {
+                    lines.push(Line {
+                        text: text.to_owned(),
+                        bounds: [x, top, x + 100., top + 10.],
+                        confidence: 1.,
+                        direction: [1., 0.],
+                        marks: Default::default(),
+                    });
+                }
+            }
+            columns(lines, 0)
+        };
+        assert_eq!(spread(50., true).len(), 2);
+        assert_eq!(spread(50., false).len(), 1);
+        assert_eq!(spread(12., true).len(), 1);
     }
 
     #[test]

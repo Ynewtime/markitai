@@ -219,3 +219,13 @@ Cargo workspace (a worktree under `.claude/worktrees`) fails.
 - `src/lib.rs`: exposed `pub fn glyph_code_from_name(name: &[u8]) -> Option<u16>`
   so `pdf-inspector` reuses lopdf's packed Adobe Glyph List without duplicating
   the ~70 KiB table.
+
+### Ordered reference traversal
+
+`src/document.rs` uses the existing `indexmap` dependency to track referenced
+object IDs in discovery order. `src/processor.rs` reuses that index when
+pruning unused objects from a PDF. This avoids two quadratic scans on large
+page trees during Markitai's hidden-text inspection. The traversal still
+visits every reference occurrence, expands each target once, and reports
+unreachable objects in object-ID order. A test covers cycles, shared targets,
+missing objects and generations.
