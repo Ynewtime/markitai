@@ -1,27 +1,36 @@
-// Compact true modal AlertDialog for multi-item / ambiguous irreversible deletions.
-// Shows clear consequence copy, an expandable list of the exact selected items
-// (with completion timestamps for duplicate URLs/names), 32px action buttons
-// with secondary Cancel initially focused, solid danger Confirm carrying the exact
-// item count, and busy-state protection against Escape/backdrop dismissal.
+// Compact true modal AlertDialog (A1-a + H1) for multi-item irreversible deletions.
+// Flush editorial header with close button, unified disclosure drawer listing every
+// selected item with status mark, host/path formatting and consistent tabular
+// timestamps, and a grounded footer with secondary Cancel initially focused and
+// busy-state guards against Escape/backdrop dismissal.
 import { createPortal } from "preact/compat";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { useModal } from "../hooks/use-modal.ts";
-import { fmtClock } from "../lib/format.ts";
-import type { Locale } from "../i18n/index.ts";
+import { displayName, fmtDateTime } from "../lib/format.ts";
 import { Icon } from "../components/icons.tsx";
 
 export interface ConfirmDialogItem {
   key: string;
   name: string;
-  finishedAt: string | null;
+  kind: "file" | "url";
+  status: "queued" | "running" | "done" | "error";
+  timestamp: string | null;
+}
+
+function splitUrlDisplay(name: string): { host: string; path: string } | null {
+  const shown = displayName(name);
+  const slash = shown.indexOf("/");
+  if (slash <= 0) return null;
+  return { host: shown.slice(0, slash), path: shown.slice(slash) };
 }
 
 export function ConfirmDialog({
   open,
-  locale,
   title,
   description,
   inspectLabel,
+  irreversibleLabel,
+  closeLabel,
   confirmLabel,
   cancelLabel,
   busyLabel,
@@ -30,10 +39,11 @@ export function ConfirmDialog({
   onConfirm,
 }: {
   open: boolean;
-  locale: Locale;
   title: string;
   description: string;
   inspectLabel: string;
+  irreversibleLabel: string;
+  closeLabel: string;
   confirmLabel: string;
   cancelLabel: string;
   busyLabel: string;
@@ -74,12 +84,13 @@ export function ConfirmDialog({
   return (
     <ConfirmDialogBody
       id={id}
-      locale={locale}
       dialog={dialog}
       cancel={cancel}
       title={title}
       description={description}
       inspectLabel={inspectLabel}
+      irreversibleLabel={irreversibleLabel}
+      closeLabel={closeLabel}
       confirmLabel={confirmLabel}
       cancelLabel={cancelLabel}
       busyLabel={busyLabel}
@@ -107,12 +118,13 @@ export function ConfirmDialog({
 
 function ConfirmDialogBody({
   id,
-  locale,
   dialog,
   cancel,
   title,
   description,
   inspectLabel,
+  irreversibleLabel,
+  closeLabel,
   confirmLabel,
   cancelLabel,
   busyLabel,
@@ -124,12 +136,13 @@ function ConfirmDialogBody({
   onConfirm,
 }: {
   id: string;
-  locale: Locale;
   dialog: { current: HTMLDivElement | null };
   cancel: { current: HTMLButtonElement | null };
   title: string;
   description: string;
   inspectLabel: string;
+  irreversibleLabel: string;
+  closeLabel: string;
   confirmLabel: string;
   cancelLabel: string;
   busyLabel: string;
@@ -141,9 +154,6 @@ function ConfirmDialogBody({
   onConfirm: () => Promise<void>;
 }) {
   useModal(dialog, onClose, { isBusy: () => busy });
-
-  const nameCounts = new Map<string, number>();
-  for (const item of items) nameCounts.set(item.name, (nameCounts.get(item.name) ?? 0) + 1);
 
   return createPortal(
     <div
@@ -163,52 +173,76 @@ function ConfirmDialogBody({
         aria-describedby={`${id}-text`}
         aria-busy={busy || undefined}
       >
-        <div class="confirm-head">
-          <span class="confirm-icon" aria-hidden="true">
-            <Icon name="WarningFill" size={16} />
-          </span>
-          <strong id={`${id}-title`}>{title}</strong>
-        </div>
-        <p id={`${id}-text`} class="confirm-desc">
-          {description}
-        </p>
-        {items.length > 0 && (
-          <div class="confirm-inspect">
-            <button
-              type="button"
-              class="confirm-inspect-toggle"
-              aria-expanded={expanded}
-              disabled={busy}
-              onClick={onToggleExpand}
-            >
-              <Icon name={expanded ? "CaretDown" : "CaretRight"} size={13} />
-              <span>{inspectLabel}</span>
-            </button>
-            {expanded && (
-              <ul class="confirm-inspect-list">
-                {items.map((item) => {
-                  const dup = (nameCounts.get(item.name) ?? 0) > 1;
-                  const stamp = dup && item.finishedAt ? fmtClock(item.finishedAt, locale) : null;
-                  return (
-                    <li key={item.key} class="confirm-inspect-item">
-                      <span class="confirm-inspect-name" title={item.name}>
-                        {item.name}
-                      </span>
-                      {stamp && <span class="confirm-inspect-stamp">{stamp}</span>}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
+        <div class="confirm-modal-body">
+          <div class="confirm-modal-head">
+            <div class="confirm-modal-title-row">
+              <h2 id={`${id}-title`} class="confirm-modal-title">
+                {title}
+              </h2>
+              <button type="button" class="icon-btn confirm-modal-close" aria-label={closeLabel} disabled={busy} onClick={onClose}>
+                <Icon name="X" size={14} />
+              </button>
+            </div>
+            <p id={`${id}-text`} class="confirm-modal-desc">
+              {description}
+            </p>
           </div>
-        )}
-        <div class="confirm-actions">
-          <button ref={cancel} type="button" class="btn btn-lg" disabled={busy} onClick={onClose}>
-            {cancelLabel}
-          </button>
-          <button type="button" class="btn btn-danger btn-lg" disabled={busy} onClick={() => void onConfirm()}>
-            {busy ? busyLabel : confirmLabel}
-          </button>
+          {items.length > 0 && (
+            <div class="confirm-drawer">
+              <button
+                type="button"
+                class="confirm-drawer-toggle"
+                aria-expanded={expanded}
+                disabled={busy}
+                onClick={onToggleExpand}
+              >
+                <span>{inspectLabel}</span>
+                <span class={expanded ? "confirm-drawer-caret is-open" : "confirm-drawer-caret"} aria-hidden="true">
+                  <Icon name="CaretRight" size={13} />
+                </span>
+              </button>
+              {expanded && (
+                <ul class="confirm-inspect-list">
+                  {items.map((item) => {
+                    const urlParts = item.kind === "url" ? splitUrlDisplay(item.name) : null;
+                    const stamp = fmtDateTime(item.timestamp);
+                    return (
+                      <li key={item.key} class="confirm-inspect-item">
+                        <span
+                          class={`confirm-inspect-mark${item.status === "error" ? " is-err" : item.status === "done" ? " is-ok" : ""}`}
+                          aria-hidden="true"
+                        >
+                          <Icon name={item.status === "error" ? "X" : item.status === "done" ? "Check" : "Minus"} size={12} />
+                        </span>
+                        <span class="confirm-inspect-name" title={item.name}>
+                          {urlParts ? (
+                            <>
+                              <span class="confirm-inspect-host">{urlParts.host}</span>
+                              {urlParts.path}
+                            </>
+                          ) : (
+                            item.name
+                          )}
+                        </span>
+                        <span class="confirm-inspect-stamp">{stamp}</span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+        <div class="confirm-modal-foot">
+          <span class="confirm-modal-note">{irreversibleLabel}</span>
+          <div class="confirm-modal-actions">
+            <button ref={cancel} type="button" class="btn btn-lg confirm-modal-cancel" disabled={busy} onClick={onClose}>
+              {cancelLabel}
+            </button>
+            <button type="button" class="btn btn-danger btn-lg" disabled={busy} onClick={() => void onConfirm()}>
+              {busy ? busyLabel : confirmLabel}
+            </button>
+          </div>
         </div>
       </div>
     </div>,

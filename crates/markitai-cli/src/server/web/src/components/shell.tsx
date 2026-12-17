@@ -196,6 +196,19 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
       </a>
       <aside id="sidebar" class="sidebar" aria-label={t.sidebarAria}>
         <div class="sidebar-head">
+          <button
+            type="button"
+            class="rail-toggle"
+            aria-controls="sidebar"
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? t.expandSidebar : t.collapseSidebar}
+            aria-keyshortcuts={shortcut.aria}
+            data-tip={`${collapsed ? t.expandSidebar : t.collapseSidebar} ${shortcut.label}`}
+            title={collapsed ? undefined : `${t.collapseSidebar} ${shortcut.label}`}
+            onClick={onToggle}
+          >
+            <Icon name="SidebarSimple" size={17} />
+          </button>
           <a
             class="brand"
             href="/"
@@ -212,19 +225,6 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
             <span class="brand-name">Markitai</span>
           </a>
           {updateEntry?.("sidebar")}
-          <button
-            type="button"
-            class="rail-toggle"
-            aria-controls="sidebar"
-            aria-expanded={!collapsed}
-            aria-label={collapsed ? t.expandSidebar : t.collapseSidebar}
-            aria-keyshortcuts={shortcut.aria}
-            data-tip={`${collapsed ? t.expandSidebar : t.collapseSidebar} ${shortcut.label}`}
-            title={collapsed ? undefined : `${t.collapseSidebar} ${shortcut.label}`}
-            onClick={onToggle}
-          >
-            <Icon name="SidebarSimple" size={17} />
-          </button>
         </div>
         <nav class="nav-group" aria-label={t.workNavAria}>
           <NavLink to={{ view: "convert" }} icon="Plus" label={t.navConvert} current={route.view === "convert"} onNavigate={onNavigate} />
@@ -240,15 +240,9 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
           {sections.map((entry) => settingsLink(entry, SECTION_ICONS[entry], sectionLabels[entry]))}
         </nav>
         <div class="sidebar-foot">
-          {/* The version sits beside Docs, the commit beside GitHub; "Build:" with the build's date and time (one English label in every language) is plain quiet text centred under them, not a row. */}
+          {/* The version sits beside Docs, the commit beside GitHub. */}
           <External href={docsUrl} label={t.docsLabel} icon="BookOpen" note={t.opensNewTab} tag={version?.parts.version ?? null} tagTitle={version ? t.buildTitle(version.parts) : undefined} />
           <External href={sourceUrl} label="GitHub" icon="GithubLogo" note={t.opensNewTab} tag={version ? commitLabel(version) : null} tagTitle={version ? t.buildTitle(version.parts) : undefined} />
-          {version?.parts.date && (
-            <p class="build-line" title={t.buildTitle(version.parts)}>
-              <span class="build-copy">Build: {version.parts.date}</span>
-              {updateCheck}
-            </p>
-          )}
         </div>
       </aside>
       <div class="main-col">
@@ -284,6 +278,12 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
         <main id="main" tabIndex={-1}>
           {children}
         </main>
+        {version?.parts.date && (
+          <p class="build-line" title={t.buildTitle(version.parts)}>
+            <span class="build-copy">Build: {version.parts.date}</span>
+            {updateCheck}
+          </p>
+        )}
       </div>
       <nav class="tabbar" aria-label={t.workNavAria}>
         <NavLink to={{ view: "convert" }} icon="Plus" label={t.navConvert} current={route.view === "convert"} onNavigate={onNavigate} />

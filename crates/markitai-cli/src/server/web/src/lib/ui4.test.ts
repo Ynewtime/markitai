@@ -68,7 +68,7 @@ test("the request options stay open or folded for the browser, and storage that 
   storeRequestOpen(true, broken); // does not throw
 });
 
-test("Details: ItemInspector uses the Plan C structured panel and JobInspector keeps its toggle before Facts", () => {
+test("Details: ItemInspector, JobInspector and Overview share the Plan C structured panel", () => {
   const inspector = read("../components/inspector.tsx");
   const itemBody = inspector.slice(inspector.indexOf("export function ItemInspector"), inspector.indexOf("export function fmtWhen"));
   assert.ok(itemBody.includes('class="insp-kpis"'), "ItemInspector renders the 4-cell KPI strip");
@@ -79,37 +79,31 @@ test("Details: ItemInspector uses the Plan C structured panel and JobInspector k
   assert.ok(!itemBody.includes("t.noModelLine"), "ItemInspector merges unconfigured LLM into the LLM / Cost KPI cell");
 
   const jobBody = inspector.slice(inspector.indexOf("export function JobInspector"), inspector.indexOf("export function stopAct"));
-  const line = jobBody.indexOf('<p class="insp-line">');
-  const toggle = jobBody.indexOf("<RequestToggle");
-  const strip = jobBody.indexOf("<RequestStrip");
-  assert.ok(line > 0 && line < toggle && toggle < strip, "JobInspector: status line, toggle, then the strip");
-  // nothing between the toggle and its block
-  assert.match(jobBody.slice(toggle), /^<RequestToggle [^\n]*\/>\}\n\s*\{request && requestOpen && <RequestStrip /);
-  assert.ok(strip < jobBody.indexOf("<Facts>"), "the strip comes before the facts");
+  assert.ok(jobBody.includes("<ProgressStrip"), "JobInspector renders the compact progress card");
+  assert.ok(jobBody.includes('class="insp-kpis"'), "JobInspector renders the 4-cell KPI strip");
+  assert.ok(jobBody.includes('class="insp-card"') && jobBody.includes("<RequestStrip"), "JobInspector embeds the request disclosure in the property card");
+  assert.ok(jobBody.includes('class="insp-diag is-warn"'), "JobInspector wraps notices in a warning diagnostic panel");
+  assert.ok(jobBody.includes('class="insp-diag is-error"'), "JobInspector wraps failures in an error diagnostic panel");
+
+  const overviewBody = inspector.slice(inspector.indexOf("export function Overview"));
+  assert.ok(overviewBody.includes("<ProgressStrip"), "Overview renders the compact progress card");
+  assert.ok(overviewBody.includes('class="insp-kpis"'), "Overview renders the 4-cell KPI strip");
+  assert.ok(overviewBody.includes('class="insp-diag is-warn"'), "Overview wraps notices in a warning diagnostic panel");
 
   assert.ok(!/<dt>\{t\.factOptions\}<\/dt>\s*<dd class="fact-request">/.test(inspector), "no command line row in the facts any more");
-  assert.match(inspector, /aria-expanded=\{open\}/);
   assert.match(inspector, /aria-expanded=\{requestOpen\}/);
   assert.match(inspector, /<Icon name="Terminal" size=\{14\} \/>/);
   const css = read("../styles/app.css");
   const block = (selector: string) => css.slice(css.indexOf(`\n${selector} {`) + 1, css.indexOf("}", css.indexOf(`\n${selector} {`)));
-  // one column: the mark's box and gap are the status glyph's
-  assert.match(block(".glyph"), /width: 18px;/);
-  assert.match(block(".req-mark"), /width: 18px;/);
-  assert.match(block(".insp.is-peek .insp-line"), /gap: 8px;/);
-  assert.match(block(".req-toggle"), /gap: 8px;[\s\S]*padding: 0;/);
-  assert.match(block(".insp-request"), /margin-top: 4px;/);
   assert.match(block(".insp-kpis"), /grid-template-columns: repeat\(4, minmax\(0, 1fr\)\);/);
+  assert.match(block(".peek.is-summary"), /height: auto;/);
 });
 
-test("Details facts: the label column takes its labels' width up to 120 px (96 px on a phone), a longer label scrolls on one line", () => {
+test("Details facts CSS: .facts keeps its scrolling label column rule", () => {
   const css = read("../styles/app.css");
   assert.match(css, /\n\.facts \{\n {2}display: grid;\n {2}\/\*[^*]*\*\/\n {2}grid-template-columns: fit-content\(120px\) minmax\(0, 1fr\);/);
   assert.match(css, /\n {2}\.facts \{\n {4}grid-template-columns: fit-content\(96px\) minmax\(0, 1fr\);/);
   assert.match(css, /\.front-key,\n\.front-cell,\n\.facts > dt \{\n {2}overflow-x: auto;\n {2}overflow-y: hidden;\n {2}overscroll-behavior-x: contain;\n {2}scrollbar-width: none;\n {2}white-space: nowrap;/);
-  const inspector = read("../components/inspector.tsx");
-  assert.match(inspector, /watchScrollCells\(list\.current, "\.facts > dt"\)/);
-  assert.equal((inspector.match(/<dl class="facts">/g) ?? []).length, 0, "every facts list watches its labels");
 });
 
 test("the start of a result switches Rendered and Source, Rendered first; only a Markdown output has the switch", () => {

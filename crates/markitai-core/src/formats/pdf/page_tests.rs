@@ -1397,7 +1397,7 @@ fn form_xobject_with_smask_image_composites_cleanly_while_text_form_stays_text()
 }
 
 #[test]
-fn side_by_side_form_charts_merge_into_one_horizontal_band() {
+fn side_by_side_form_charts_split_when_each_panel_has_its_own_caption() {
     let mut pdf = lopdf::Document::with_version("1.7");
     let tree = pdf.new_object_id();
     let font = pdf.add_object(dictionary! {
@@ -1444,11 +1444,77 @@ fn side_by_side_form_charts_merge_into_one_horizontal_band() {
         .iter()
         .filter(|a| a.name.starts_with("pdf-chart-1-"))
         .collect();
-    assert_eq!(charts.len(), 1, "{}", document.markdown);
+    assert_eq!(charts.len(), 2, "{}", document.markdown);
     let md = &document.markdown;
     assert!(!md.contains("Probability of Event"), "{md}");
     assert!(!md.contains("Aggregate Forecast Curve"), "{md}");
-    assert!(md.contains("Figure S1: Side by side comparison"), "{md}");
+    let cap_a = md.find("(a) First Subgroup").expect(md);
+    let img_a = md
+        .find(&format!(".markitai/assets/{}", charts[0].name))
+        .expect(md);
+    let cap_b = md.find("(b) Second Subgroup").expect(md);
+    let img_b = md
+        .find(&format!(".markitai/assets/{}", charts[1].name))
+        .expect(md);
+    let fig_s1 = md.find("Figure S1: Side by side comparison").expect(md);
+    assert!(
+        cap_a < img_a && img_a < cap_b && cap_b < img_b && img_b < fig_s1,
+        "expected caption a -> image a -> caption b -> image b -> Figure S1:\n{md}"
+    );
+}
+
+#[test]
+fn side_by_side_form_charts_without_panel_captions_still_merge() {
+    let mut pdf = lopdf::Document::with_version("1.7");
+    let tree = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+    });
+    let bold = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold"
+    });
+    let left_form = synthetic_vector_chart_form(&mut pdf, font, bold, false);
+    let right_form = synthetic_vector_chart_form(&mut pdf, font, bold, false);
+    let stream = [
+        "BT /F2 12 Tf 1 0 0 1 85 730 Tm (Supplementary Figures) Tj ET",
+        "q 0.5 0 0 0.5 85 520 cm /FmL Do Q",
+        "q 0.5 0 0 0.5 305 520 cm /FmR Do Q",
+        "BT /F1 9 Tf 1 0 0 1 85 490 Tm (Figure S1: Side by side comparison across subgroups.) Tj ET",
+    ]
+    .join("\n");
+    let content = pdf.add_object(Stream::new(Dictionary::new(), stream.into_bytes()));
+    let page = pdf.add_object(dictionary! {
+        "Type" => "Page", "Parent" => tree, "Contents" => content,
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => font, "F2" => bold },
+            "XObject" => dictionary! { "FmL" => left_form, "FmR" => right_form }
+        }
+    });
+    pdf.objects.insert(
+        tree,
+        dictionary! {
+            "Type" => "Pages", "Count" => 1, "Kids" => vec![page.into()],
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()]
+        }
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+
+    let document = extract_pages(&bytes).unwrap().finish().unwrap();
+    let charts: Vec<_> = document
+        .assets
+        .iter()
+        .filter(|a| a.name.starts_with("pdf-chart-1-"))
+        .collect();
+    assert_eq!(charts.len(), 1, "{}", document.markdown);
+    assert!(
+        document
+            .markdown
+            .contains("Figure S1: Side by side comparison")
+    );
 }
 
 #[test]

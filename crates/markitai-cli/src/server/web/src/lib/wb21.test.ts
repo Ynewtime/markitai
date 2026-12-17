@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { buildDate, versionLine } from "./build.ts";
+import { buildCompactDate, buildDate, versionLine } from "./build.ts";
+import { shortenPath } from "./format.ts";
+import { needsWrapToggle } from "./tables.ts";
 import { mathTitle } from "./math-syntax.ts";
 import { entryOnly, listEntry } from "./route.ts";
 
@@ -54,25 +56,68 @@ test("a submission's header takes a single item's columns: box, then chevron ove
 test("the sidebar and the phone Settings list show the build's date and time in local time", () => {
   const built = new Date(2026, 9, 17, 19, 54, 7).toISOString();
   assert.equal(buildDate(built), "20261017 19:54");
+  assert.equal(buildCompactDate(built), "20261017T1954");
   assert.equal(buildDate(new Date(2025, 0, 2, 3, 4).toISOString()), "20250102 03:04");
+  assert.equal(buildCompactDate(new Date(2025, 0, 2, 3, 4).toISOString()), "20250102T0304");
   assert.equal(buildDate("not a time"), null);
+  assert.equal(buildCompactDate("not a time"), null);
   const line = versionLine({ version: "2.0.0-dev", build: { version: "2.0.0-dev", commit: "3efaa92", built_at: built, dirty: false } });
   assert.equal(line?.parts.date, "20261017 19:54");
+  assert.equal(line?.parts.compactDate, "20261017T1954");
   assert.equal(versionLine({ version: "2.0.0-dev" })?.parts.date, null);
   const shell = readFileSync(new URL("../components/shell.tsx", import.meta.url), "utf8");
   const settings = readFileSync(new URL("../components/settings-page.tsx", import.meta.url), "utf8");
   // the sidebar: plain text "Build: 20261017 19:54" in every language (the label is not translated), not a row with an icon
   assert.match(shell, /<p class="build-line" title=\{t\.buildTitle\(version\.parts\)\}>\s*<span class="build-copy">Build: \{version\.parts\.date\}<\/span>\s*\{updateCheck\}\s*<\/p>/);
-  // the phone Settings page (2026-10-24): one line under the list, version · commit · build time
+  // the phone Settings page: human-readable version + update check, with collapsible compact ISO build disclosure underneath
   assert.ok(settings.indexOf('class="build-line is-index"') > settings.indexOf("</ul>"));
-  assert.match(settings, /\{version\.parts\.version\}[\s\S]*\{commit\}[\s\S]*\{version\.parts\.date\}\s*<\/>/);
+  assert.match(settings, /Markitai \{displayVersion\}[\s\S]*\{updateCheck\}[\s\S]*Build \{version\.parts\.compactDate\}[\s\S]*\{commit\}/);
   const block = (selector: string) => new RegExp(`\\n${selector.replace(/[.[\]]/g, "\\$&")} \\{\\n([^}]*)\\}`).exec(css)?.[1] ?? "";
   assert.match(block(".build-line"), /text-align: center;/);
-  assert.match(block(":root[data-rail] .build-line"), /display: none;/);
+  assert.ok(shell.indexOf('<p class="build-line"') > shell.indexOf("</main>"), "Build line sits at the bottom center of the main column");
+});
+
+test("shortenPath keeps head and tail of long paths and OptionsPanel resets openRequest once consumed", () => {
+  assert.equal(shortenPath("/Users/alice/.markitai/config.json"), "/Users/alice/.markitai/config.json");
+  assert.equal(
+    shortenPath("/Users/alice/.gemini/antigravity/brain/810717ee-f687-418f/scratch/preview-home/markitai/config.json"),
+    "/Users/alice/…/markitai/config.json",
+  );
+  assert.equal(
+    shortenPath("C:\\Users\\alice\\AppData\\Local\\Temp\\deep\\workspace\\markitai\\config.json"),
+    "C:\\Users\\…\\markitai\\config.json",
+  );
+  const panel = readFileSync(new URL("../components/options-panel.tsx", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
+  assert.match(panel, /onOpenRequestHandled\?\.\(\);/);
+  assert.match(app, /onOpenRequestHandled=\{\(\) => setOptionsRequest\(0\)\}/);
 });
 
 test("the front matter's line is one button across the row", () => {
   const card = readFileSync(new URL("../components/front-matter.tsx", import.meta.url), "utf8");
   assert.match(card, /<button type="button" class="front-head" aria-expanded=\{open\}/);
   assert.match(/\n\.front-head \{\n([^}]*)\}/.exec(css)?.[1] ?? "", /width: 100%;/);
+});
+
+test("sidebar toggle stays pinned at a fixed top-left origin and eligible tables expose a wrap toggle", () => {
+  const shell = readFileSync(new URL("../components/shell.tsx", import.meta.url), "utf8");
+  const headStart = shell.indexOf('<div class="sidebar-head">');
+  const head = shell.slice(headStart, shell.indexOf("</div>", headStart));
+  assert.ok(head.indexOf('class="rail-toggle"') < head.indexOf('class="brand"'));
+  assert.match(css, /:root\[data-rail\] \.sidebar \{\n  align-items: center;\n  padding: 14px 9px 12px 10px;/);
+  const view = readFileSync(new URL("../components/markdown-view.tsx", import.meta.url), "utf8");
+  assert.match(view, /btn\.className = "table-wrap-btn";/);
+  assert.match(view, /btn\.append\(svg\);/);
+  assert.match(view, /scroller\.classList\.toggle\("is-wrapped"\)/);
+  assert.match(view, /syncTableWrapNeed\(frame\)/);
+  assert.match(/\n\.table-wrap-btn \{\n([^}]*)\}/.exec(css)?.[1] ?? "", /border: 0;/);
+  assert.match(/\n\.table-wrap-btn \{\n([^}]*)\}/.exec(css)?.[1] ?? "", /background: transparent;/);
+  assert.match(css, /\.doc-body \.table-bar:not\(\.has-caption\) \{\n  position: absolute;/);
+  assert.match(css, /\.doc-body \.table-wrap > \.table-scroll:not\(\.is-wrapped\) th,\n\.doc-body \.table-wrap > \.table-scroll:not\(\.is-wrapped\) td \{/);
+  assert.match(css, /\.doc-body \.table-scroll\.is-tall\.is-wrapped th,\n\.doc-body \.table-scroll\.is-tall\.is-wrapped td \{/);
+  // Wrapping changes layout when unwrapped width expands or wrapped height grows; identical tables stay hidden.
+  assert.equal(needsWrapToggle(495, 520, 1400, 320), true);
+  assert.equal(needsWrapToggle(493, 13851, 4429, 1902), true);
+  assert.equal(needsWrapToggle(495, 220, 495, 220), false);
+  assert.equal(needsWrapToggle(672, 140, 672, 140), false);
 });

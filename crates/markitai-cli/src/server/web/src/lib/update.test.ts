@@ -131,9 +131,11 @@ test("every language has the update's words, Chinese with full-width punctuation
   }
 });
 
-test("E3 sits beside the sidebar toggle and before the phone's links; the card is a flyout or a sheet", () => {
+test("E3 sits in the sidebar header and before the phone's links; the card is a flyout or a sheet", () => {
   const shell = read("../components/shell.tsx");
-  assert.ok(shell.indexOf('updateEntry?.("sidebar")') < shell.indexOf('class="rail-toggle"'), "before the sidebar toggle");
+  const head = shell.slice(shell.indexOf('<div class="sidebar-head">'), shell.indexOf("</div>", shell.indexOf('<div class="sidebar-head">')));
+  assert.ok(head.includes('class="rail-toggle"') && head.includes('updateEntry?.("sidebar")'), "both live in the sidebar header");
+  assert.ok(head.indexOf('class="rail-toggle"') < head.indexOf('class="brand"'), "sidebar toggle stays pinned first so its coordinates never shift");
   const links = shell.slice(shell.indexOf('<span class="phone-links">'));
   assert.ok(links.indexOf('updateEntry?.("phone")') < links.indexOf("href={docsUrl}"), "first of the phone's links");
   const card = read("../components/update.tsx");
@@ -334,11 +336,15 @@ test("manual check placement, sizing, request guards and single detail UI stay i
   const build = shell.slice(buildStart, shell.indexOf("</p>", buildStart));
   assert.ok(build.indexOf("Build:") < build.indexOf("{updateCheck}"));
   const settings = read("../components/settings-page.tsx");
-  const indexStart = settings.indexOf('<p class="build-line is-index"');
-  const index = settings.slice(indexStart, settings.indexOf("</p>", indexStart));
-  assert.ok(index.indexOf("version.parts.version") < index.indexOf("{updateCheck}"));
-  assert.ok(index.indexOf("version.parts.date") < index.indexOf("{updateCheck}"));
-  assert.equal(settings.match(/<ul class="settings-index">/g)?.length, 1);
+  const footStart = settings.indexOf('<div class="index-foot">');
+  const foot = settings.slice(footStart);
+  assert.ok(foot.indexOf("displayVersion") < foot.indexOf("{updateCheck}"));
+  assert.ok(foot.indexOf("{updateCheck}") < foot.indexOf('class="build-line is-index"'));
+  assert.match(foot, /Build \{version\.parts\.compactDate\}/);
+  assert.equal(settings.match(/<ul class="settings-index">/g)?.length, 2);
+  // phone manual check renders only one icon per phase (Check alone when up to date, ArrowCircleUp at rest)
+  assert.match(manual, /if \(place === "phone"\)[\s\S]*view\.phase === "current"[\s\S]*Icon name="Check"[\s\S]*t\.updUpToDateShort/);
+  assert.match(manual, /Icon name=\{view\.phase === "offline" \? "WarningCircle" : "ArrowCircleUp"\}/);
   const app = read("../app.tsx");
   assert.match(app, /updateCheck=\{caps\?\.update \? <UpdateCheck t=\{t\} update=\{update\} place="sidebar" \/> : undefined\}/);
   assert.match(app, /updateCheck=\{caps\?\.update \? <UpdateCheck t=\{t\} update=\{update\} place="phone" \/> : undefined\}/);

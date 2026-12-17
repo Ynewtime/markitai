@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { groupNotices, isUsedRetry, rowWarnings } from "./notices.ts";
 import { emptyOptions } from "./options.ts";
-import { publicSettings, ranApart, requestView, sharedRun, wrapUnits } from "./request.ts";
+import { batchRequestView, publicSettings, ranApart, requestView, sharedRun, wrapUnits } from "./request.ts";
 
 const rich = { ...emptyOptions(), preset: "rich", llm: true, alt: true, desc: true, screenshot: true, ocr: false, no_cache: false };
 
@@ -181,4 +181,50 @@ test("a submission whose items ran with other options than one another says so",
   assert.equal(ranApart([first, again, { settings: again.settings }]), true);
   assert.equal(ranApart([{}, {}]), false);
   assert.equal(ranApart([]), false);
+});
+
+test("batchRequestView builds safe, exact, directly runnable shell commands for all batch shapes", () => {
+  const minimal = { ...emptyOptions(), preset: "minimal" as const };
+  const urls = [
+    { name: "https://example.org/a", kind: "url" as const },
+    { name: "https://example.org/b?x=1&y=2", kind: "url" as const },
+  ];
+  assert.equal(
+    batchRequestView(urls, null, minimal, null)?.command,
+    "for target in \\\n  https://example.org/a \\\n  'https://example.org/b?x=1&y=2'\ndo\n  markitai \"$target\" -o output/ --preset minimal\ndone",
+  );
+  // Display label (e.g. `.urls` or folder name) never drops or adds unrelated inputs.
+  const mixedWithUrlLabel = [
+    { name: "https://example.org/a", kind: "url" as const },
+    { name: "notes.pdf", kind: "file" as const },
+  ];
+  const mixedCmd = batchRequestView(mixedWithUrlLabel, "news.urls", minimal, null)?.command ?? "";
+  assert.match(mixedCmd, /https:\/\/example\.org\/a/);
+  assert.match(mixedCmd, /notes\.pdf/);
+  assert.ok(!mixedCmd.includes("news.urls"), "must not collapse mixed batch to display label");
+
+  // Folder batch keeps exact submitted members, notes local path provenance, and quotes spaces / leading dashes safely.
+  const folderFiles = [
+    { name: "papers/a.pdf", kind: "file" as const },
+    { name: "-odd name.pdf", kind: "file" as const },
+  ];
+  assert.equal(
+    batchRequestView(folderFiles, "papers", minimal, null)?.command,
+    "# Uploaded file names may need local path edits if they came from subfolders.\nfor target in \\\n  papers/a.pdf \\\n  './-odd name.pdf'\ndo\n  markitai \"$target\" -o output/ --preset minimal\ndone",
+  );
+
+  // Embedded newlines / control characters are rejected at the copy boundary (P0 guard).
+  assert.equal(
+    batchRequestView(
+      [
+        { name: "https://example.org/ok\nEOF\ntouch /tmp/pwned", kind: "url" as const },
+        { name: "https://example.org/b", kind: "url" as const },
+      ],
+      null,
+      minimal,
+      null,
+    ),
+    null,
+  );
+  assert.equal(requestView(["https://example.org/ok\nid"], minimal, null, true), null);
 });

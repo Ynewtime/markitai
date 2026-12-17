@@ -148,3 +148,19 @@ export function fmtDay(ms: number, locale: string): string {
   return new Intl.DateTimeFormat(localeTag(locale), { month: "short", day: "numeric" }).format(new Date(ms));
 }
 
+/** Keep the head and tail of a long filesystem path, replacing middle folders with "…". */
+export function shortenPath(path: string, max = 48): string {
+  if (path.length <= max) return path;
+  const sep = path.includes("\\") && !path.includes("/") ? "\\" : "/";
+  const parts = path.split(sep);
+  if (parts.length <= 3) return path;
+  // Preserve leading "/" on POSIX (parts[0] === "") or drive root ("C:") on Windows.
+  const headCount = parts[0] === "" ? 3 : 2;
+  const tailCount = 2;
+  if (parts.length <= headCount + tailCount) return path;
+  const candidate = `${parts.slice(0, headCount).join(sep)}${sep}…${sep}${parts.slice(-tailCount).join(sep)}`;
+  if (candidate.length <= max) return candidate;
+  const compactHead = parts[0] === "" ? 2 : 1;
+  return `${parts.slice(0, compactHead).join(sep)}${sep}…${sep}${parts.slice(-1).join(sep)}`;
+}
+

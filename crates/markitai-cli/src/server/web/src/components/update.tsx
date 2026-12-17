@@ -115,6 +115,66 @@ export function UpdateCheck({ t, update, place }: { t: Dict; update: UpdateContr
     if (pressed.current !== null) clearTimeout(pressed.current);
     pressed.current = null;
   };
+  if (place === "phone") {
+    if (view.phase === "checking") {
+      return (
+        <span class="update-check-status is-checking" role="status">
+          <span class="spinner" aria-hidden="true" />
+          <span>{text}</span>
+        </span>
+      );
+    }
+    if (view.phase === "current") {
+      return (
+        <span class="update-check-status is-current" role="status">
+          <Icon name="Check" size={14} />
+          <span>{t.updUpToDateShort}</span>
+        </span>
+      );
+    }
+    if (view.phase === "limited") {
+      return (
+        <span class="update-check-status is-limited" role="status">
+          <Icon name="ClockCountdown" size={14} />
+          <span>{text}</span>
+        </span>
+      );
+    }
+    return (
+      <button
+        type="button"
+        class={`update-check-phone${view.phase === "offline" ? " is-offline" : ""}${tip ? " is-tip" : ""}`}
+        aria-label={label}
+        data-tip={label}
+        data-update-check="phone"
+        disabled={disabled}
+        onPointerDown={(event) => {
+          if (event.pointerType === "mouse" || disabled) return;
+          long.current = false;
+          pressed.current = setTimeout(() => {
+            long.current = true;
+            setTip(true);
+          }, LONG_PRESS_MS);
+        }}
+        onPointerUp={release}
+        onPointerCancel={release}
+        onContextMenu={(event) => {
+          if (long.current) event.preventDefault();
+        }}
+        onClick={(event) => {
+          if (long.current) {
+            event.preventDefault();
+            long.current = false;
+            return;
+          }
+          manual.run();
+        }}
+      >
+        <Icon name={view.phase === "offline" ? "WarningCircle" : "ArrowCircleUp"} size={14} />
+        <span>{view.phase === "offline" ? text : t.updCheckShort}</span>
+      </button>
+    );
+  }
   return (
     <>
       {view.phase !== "rest" && (
@@ -126,33 +186,12 @@ export function UpdateCheck({ t, update, place }: { t: Dict; update: UpdateContr
       {(view.phase === "rest" || view.phase === "offline" || view.phase === "limited") && (
         <button
           type="button"
-          class={`update-check${tip ? " is-tip" : ""}`}
+          class="update-check"
           aria-label={label}
-          title={place === "sidebar" ? label : undefined}
-          data-tip={place === "phone" ? label : undefined}
-          data-update-check={place}
+          title={label}
+          data-update-check="sidebar"
           disabled={disabled}
-          onPointerDown={(event) => {
-            if (place !== "phone" || event.pointerType === "mouse" || disabled) return;
-            long.current = false;
-            pressed.current = setTimeout(() => {
-              long.current = true;
-              setTip(true);
-            }, LONG_PRESS_MS);
-          }}
-          onPointerUp={release}
-          onPointerCancel={release}
-          onContextMenu={(event) => {
-            if (long.current) event.preventDefault();
-          }}
-          onClick={(event) => {
-            if (long.current) {
-              event.preventDefault();
-              long.current = false;
-              return;
-            }
-            manual.run();
-          }}
+          onClick={() => manual.run()}
         >
           <Icon name="ArrowClockwise" size={14} />
         </button>

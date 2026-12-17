@@ -399,14 +399,21 @@ export function ConversionsPage(props: ConversionsPageProps) {
               ) : (
                 <ConfirmDialog
                   open={confirming && chosen.length > 1}
-                  locale={locale}
                   title={t.deleteManyTitle(chosen.length)}
-                  description={t.deleteManyText(chosen.length)}
+                  description={t.deleteManyScope(chosen.length)}
                   inspectLabel={t.deleteManyInspect(chosen.length)}
+                  irreversibleLabel={t.deleteIrreversible}
+                  closeLabel={t.close}
                   confirmLabel={t.deleteManyConfirm(chosen.length)}
                   cancelLabel={t.cancel}
                   busyLabel={t.deleting}
-                  items={chosen}
+                  items={chosen.map((item) => ({
+                    key: item.key,
+                    name: item.name,
+                    kind: item.kind,
+                    status: item.status,
+                    timestamp: item.finishedAt ?? jobs[item.jobId]?.createdAt ?? null,
+                  }))}
                   onClose={() => setConfirming(false)}
                   onConfirm={deleteChosen}
                 />

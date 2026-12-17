@@ -12,6 +12,7 @@ import type { Dict, Locale } from "../i18n/index.ts";
 import { serviceNote } from "../i18n/errors.ts";
 import { addingIsBlocked, listFailure, providerWords, regionBlocked, runtimeFailure, testFailure, type TestFailure } from "../lib/model-test.ts";
 import { endpointFor, modelName, pickerRows, refusedHosts, removals, WEIGHT_MAX } from "../lib/models.ts";
+import { shortenPath } from "../lib/format.ts";
 import {
   batchProviderGroups,
   batchReasoningEffortOptions,
@@ -1112,14 +1113,14 @@ export function ModelsSettings({
       <button
         type="button"
         class="dotted-link"
-        title={t.openConfigFile}
+        title={`${t.openConfigFile} (${(settings as SettingsView).config_path})`}
         onClick={() =>
           void openConfig().catch((error: unknown) => {
             setListError(describe(error));
           })
         }
       >
-        {(settings as SettingsView).config_path}
+        {shortenPath((settings as SettingsView).config_path)}
       </button>
     </p>
   );

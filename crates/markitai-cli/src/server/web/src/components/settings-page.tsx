@@ -473,64 +473,145 @@ function NewToken({ t, token, heading: title, onDone }: { t: Dict; token: Regene
   );
 }
 
-/** Phones: the section list behind the tab bar's Settings. */
-export function SettingsIndex({ t, version, sourceUrl, sections, user = false, updateCheck, onNavigate }: { t: Dict; version: VersionLine | null; sourceUrl: string; sections: Section[]; user?: boolean; updateCheck?: ComponentChildren; onNavigate: (route: Route) => void }) {
-  const entries: Record<Section, [IconName, string]> = {
-    appearance: ["Palette", t.navAppearanceShort],
-    models: ["Cpu", t.navModels],
-    access: ["Key", t.navAccess],
-    config: ["FileCode", user ? t.navConfigUser : t.navConfig],
+/** Phones: dual-group section index (General / Advanced) behind the tab bar's Settings. */
+export function SettingsIndex({
+  t,
+  unauthorized = false,
+  offline = false,
+  version,
+  sourceUrl,
+  sections,
+  user = false,
+  updateCheck,
+  onNavigate,
+}: {
+  t: Dict;
+  unauthorized?: boolean;
+  offline?: boolean;
+  version: VersionLine | null;
+  sourceUrl: string;
+  sections: Section[];
+  user?: boolean;
+  updateCheck?: ComponentChildren;
+  onNavigate: (route: Route) => void;
+}) {
+  const [showBuild, setShowBuild] = useState(false);
+
+  const entries: Record<Section, { icon: IconName; label: string; desc: string }> = {
+    appearance: { icon: "Palette", label: t.navAppearanceShort, desc: t.indexAppearanceDesc },
+    models: { icon: "Cpu", label: t.navModels, desc: t.indexModelsDesc },
+    access: { icon: "Key", label: t.navAccess, desc: t.indexAccessDesc },
+    config: { icon: "FileCode", label: user ? t.navConfigUser : t.navConfig, desc: user ? t.indexConfigUserDesc : t.indexConfigDesc },
   };
-  const entry = (section: Section, icon: IconName, label: string) => (
-    <li key={section}>
-      <a
-        href={`/settings/${section}`}
-        onClick={(event) => {
-          if (!ownClick(event)) return;
-          event.preventDefault();
-          onNavigate({ view: "settings", section });
-        }}
-      >
-        <Icon name={icon} size={18} />
-        <span class="index-copy">
-          <span class="index-label">{label}</span>
-        </span>
-        <Icon name="CaretRight" size={14} />
-      </a>
-    </li>
-  );
-  const commit = version && commitLabel(version);
-  return (
-    <section class="settings-page" aria-labelledby="settings-index-title">
-      <div class="page-head">
-        <h1 id="settings-index-title">{t.settingsTitle}</h1>
-      </div>
-      <ul class="settings-index">
-        {sections.map((section) => entry(section, ...entries[section]))}
-      </ul>
-      {/* not a list item: one quiet line under the list, version · commit · build time (the commit opens GitHub) */}
-      {version && (
-        <p class="build-line is-index" title={t.buildTitle(version.parts)}>
-          <span class="build-copy">
-            {version.parts.version}
-            {commit && (
-              <>
-                <span aria-hidden="true"> · </span>
-                <a class="build-commit" href={sourceUrl} target="_blank" rel="noopener noreferrer">
-                  {commit}
-                  <span class="sr-only"> GitHub {t.opensNewTab}</span>
-                </a>
-              </>
-            )}
-            {version.parts.date && (
-              <>
-                <span aria-hidden="true"> · </span>
-                {version.parts.date}
-              </>
-            )}
+
+  const generalSections = sections.filter((section) => section === "appearance" || section === "models");
+  const advancedSections = sections.filter((section) => section === "access" || section === "config");
+  const showGroupLabels = generalSections.length > 0 && advancedSections.length > 0;
+
+  const alertPill = offline
+    ? { tone: "warn", text: t.indexStatusOffline }
+    : unauthorized
+      ? { tone: "err", text: t.indexStatusAuth }
+      : null;
+
+  const entry = (section: Section) => {
+    const spec = entries[section];
+    return (
+      <li key={section}>
+        <a
+          href={`/settings/${section}`}
+          onClick={(event) => {
+            if (!ownClick(event)) return;
+            event.preventDefault();
+            onNavigate({ view: "settings", section });
+          }}
+        >
+          <span class="index-icon" aria-hidden="true">
+            <Icon name={spec.icon} size={18} />
           </span>
-          {updateCheck}
-        </p>
+          <span class="index-copy">
+            <span class="index-label">{spec.label}</span>
+            <span class="index-desc">{spec.desc}</span>
+          </span>
+          <span class="index-chevron" aria-hidden="true">
+            <Icon name="CaretRight" size={14} />
+          </span>
+        </a>
+      </li>
+    );
+  };
+
+  const commit = version && commitLabel(version);
+  const displayVersion = version ? `v${version.parts.version.replace(/^v/i, "")}` : null;
+  const hasBuildDetail = Boolean(version && (version.parts.compactDate || commit));
+
+  return (
+    <section class="settings-page settings-index-page" aria-labelledby="settings-index-title">
+      <div class="page-head settings-index-head">
+        <h1 id="settings-index-title">{t.settingsTitle}</h1>
+        {alertPill && (
+          <span class="index-status" role="status">
+            <span class={`index-dot is-${alertPill.tone}`} aria-hidden="true" />
+            <span class="index-status-text">{alertPill.text}</span>
+          </span>
+        )}
+      </div>
+      {generalSections.length > 0 && (
+        <div class="index-group">
+          {showGroupLabels && <h2 class="index-group-title">{t.indexGroupGeneral}</h2>}
+          <ul class="settings-index">{generalSections.map(entry)}</ul>
+        </div>
+      )}
+      {advancedSections.length > 0 && (
+        <div class="index-group">
+          {showGroupLabels && <h2 class="index-group-title">{t.indexGroupAdvanced}</h2>}
+          <ul class="settings-index">{advancedSections.map(entry)}</ul>
+        </div>
+      )}
+      {version && displayVersion && (
+        <div class="index-foot">
+          <div class="index-foot-main">
+            {hasBuildDetail ? (
+              <button
+                type="button"
+                class="index-version-btn"
+                aria-expanded={showBuild}
+                title={t.buildTitle(version.parts)}
+                onClick={() => setShowBuild((value) => !value)}
+              >
+                Markitai {displayVersion}
+              </button>
+            ) : (
+              <span class="index-version-text" title={t.buildTitle(version.parts)}>
+                Markitai {displayVersion}
+              </span>
+            )}
+            {updateCheck && (
+              <>
+                <span class="index-foot-sep" aria-hidden="true">
+                  ·
+                </span>
+                {updateCheck}
+              </>
+            )}
+          </div>
+          {hasBuildDetail && (
+            <p class="build-line is-index" hidden={!showBuild} title={t.buildTitle(version.parts)}>
+              <span class="build-copy">
+                {version.parts.compactDate && <>Build {version.parts.compactDate}</>}
+                {commit && (
+                  <>
+                    {version.parts.compactDate && <span aria-hidden="true"> · </span>}
+                    <a class="build-commit" href={sourceUrl} target="_blank" rel="noopener noreferrer">
+                      {commit}
+                      <span class="sr-only"> GitHub {t.opensNewTab}</span>
+                    </a>
+                  </>
+                )}
+              </span>
+            </p>
+          )}
+        </div>
       )}
     </section>
   );

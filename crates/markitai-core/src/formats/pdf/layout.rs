@@ -4,7 +4,7 @@ use pdf_inspector::{TextItem, types::ItemType};
 use std::collections::{BTreeMap, HashSet};
 
 #[path = "links.rs"]
-mod links;
+pub(super) mod links;
 #[cfg(test)]
 #[path = "structure_tests.rs"]
 mod structure_tests;
@@ -3129,33 +3129,120 @@ fn render_figures(
     if super::figures::resolve_regions(&items, &candidates).len() != candidates.len() {
         return None;
     }
+    // Group figures into vertically ordered row bands; side-by-side subfigures
+    // share a row band and are sorted left-to-right within it.
+    let mut row_bands: Vec<Vec<&super::figures::Figure>> = Vec::new();
+    for figure in context.figures {
+        if let Some(band) = row_bands.last_mut() {
+            let band_y0 = band
+                .iter()
+                .map(|f| f.bounds.y0)
+                .fold(f32::INFINITY, f32::min);
+            let band_y1 = band
+                .iter()
+                .map(|f| f.bounds.y1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if figure.bounds.y0 <= band_y1 && band_y0 <= figure.bounds.y1 {
+                band.push(figure);
+                continue;
+            }
+        }
+        row_bands.push(vec![figure]);
+    }
+    for band in &mut row_bands {
+        band.sort_by(|a, b| a.bounds.x0.total_cmp(&b.bounds.x0));
+    }
+
     let mut blocks = Vec::new();
     let mut continues = false;
     let mut ending = None;
-    for figure in context
-        .figures
-        .iter()
-        .map(Some)
-        .chain(std::iter::once(None))
-    {
-        let top = figure.map_or(f32::NEG_INFINITY, |f| f.bounds.y1);
-        let bottom = figure.map_or(f32::NEG_INFINITY, |f| f.bounds.y0);
+    for row in row_bands.iter().map(Some).chain(std::iter::once(None)) {
+        let top = row.map_or(f32::NEG_INFINITY, |figs| {
+            figs.iter()
+                .map(|f| f.bounds.y1)
+                .fold(f32::NEG_INFINITY, f32::max)
+        });
+        let bottom = row.map_or(f32::NEG_INFINITY, |figs| {
+            figs.iter()
+                .map(|f| f.bounds.y0)
+                .fold(f32::INFINITY, f32::min)
+        });
+        let sub_captions = row.and_then(|figs| {
+            if figs.len() < 2 {
+                return None;
+            }
+            let charts: Vec<_> = figs.iter().map(|f| f.bounds).collect();
+            let clipped: Vec<[f32; 2]> = figs
+                .iter()
+                .flat_map(|f| f.clipped_text.iter().copied())
+                .collect();
+            super::figures::subfigure_captions(&items, &charts, &clipped)
+        });
+        let caption_index_set: HashSet<usize> = sub_captions
+            .as_ref()
+            .map(|sc| sc.panels.iter().flatten().copied().collect())
+            .unwrap_or_default();
+        let mut panel_caption_items: Vec<Vec<TextItem>> = sub_captions
+            .as_ref()
+            .map(|sc| {
+                sc.panels
+                    .iter()
+                    .map(|indices| {
+                        let mut cap: Vec<TextItem> =
+                            indices.iter().map(|&idx| items[idx].clone()).collect();
+                        if !cap.is_empty() {
+                            let x0 = cap.iter().map(|i| i.x).fold(f32::INFINITY, f32::min);
+                            let x1 = cap
+                                .iter()
+                                .map(|i| i.x + i.width)
+                                .fold(f32::NEG_INFINITY, f32::max);
+                            let y0 = cap.iter().map(|i| i.y).fold(f32::INFINITY, f32::min);
+                            let y1 = cap
+                                .iter()
+                                .map(|i| i.y + i.height)
+                                .fold(f32::NEG_INFINITY, f32::max);
+                            for annot in items
+                                .iter()
+                                .filter(|i| matches!(i.item_type, ItemType::Link(_)))
+                            {
+                                let ay0 = annot.y.min(annot.y + annot.height);
+                                let ay1 = annot.y.max(annot.y + annot.height);
+                                let ax0 = annot.x.min(annot.x + annot.width);
+                                let ax1 = annot.x.max(annot.x + annot.width);
+                                if ay1 >= y0 - 2.0
+                                    && ay0 <= y1 + 2.0
+                                    && ax1 >= x0 - 2.0
+                                    && ax0 <= x1 + 2.0
+                                {
+                                    cap.push(annot.clone());
+                                }
+                            }
+                        }
+                        cap
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut band = Vec::new();
         let mut rest = Vec::new();
-        for item in items {
-            if figure.is_some_and(|f| {
-                super::figures::matches_clipped(&item, &f.clipped_text)
+        for (idx, item) in items.into_iter().enumerate() {
+            if caption_index_set.contains(&idx) {
+                continue;
+            }
+            if row.is_some_and(|figs| {
+                figs.iter()
+                    .any(|f| super::figures::matches_clipped(&item, &f.clipped_text))
                     || (matches!(item.item_type, ItemType::Text)
                         && item.y + item.height >= bottom
                         && item.y - item.font_size * 0.25 <= top)
             }) {
-                // Labels in this figure's validated box (and text clipped outside
+                // Labels in this figure band's validated boxes (and text clipped outside
                 // its Form `/BBox`) are carried by its pixels.
                 continue;
             }
             if item.y > top {
                 band.push(item);
-            } else if figure.is_none() || item.y < bottom {
+            } else if row.is_none() || item.y < bottom {
                 rest.push(item);
             }
         }
@@ -3169,11 +3256,13 @@ fn render_figures(
                 band_grids.push(grid);
             } else if high < bottom {
                 remaining_grids.push(grid);
-            } else if figure.is_some_and(|f| {
-                low >= f.bounds.y0
-                    && high <= f.bounds.y1
-                    && grid.xs.first().is_some_and(|x| *x >= f.bounds.x0)
-                    && grid.xs.last().is_some_and(|x| *x <= f.bounds.x1)
+            } else if row.is_some_and(|figs| {
+                figs.iter().any(|f| {
+                    low >= f.bounds.y0
+                        && high <= f.bounds.y1
+                        && grid.xs.first().is_some_and(|x| *x >= f.bounds.x0)
+                        && grid.xs.last().is_some_and(|x| *x <= f.bounds.x1)
+                })
             }) {
                 // Chart grids are part of the figure, never a Markdown table.
             } else {
@@ -3190,11 +3279,13 @@ fn render_figures(
                 band_hbands.push(hband);
             } else if high < bottom {
                 remaining_hbands.push(hband);
-            } else if figure.is_some_and(|f| {
-                low >= f.bounds.y0
-                    && high <= f.bounds.y1
-                    && hband.left >= f.bounds.x0
-                    && hband.right <= f.bounds.x1
+            } else if row.is_some_and(|figs| {
+                figs.iter().any(|f| {
+                    low >= f.bounds.y0
+                        && high <= f.bounds.y1
+                        && hband.left >= f.bounds.x0
+                        && hband.right <= f.bounds.x1
+                })
             }) {
                 // Chart rules are part of the figure, never a Markdown table.
             } else {
@@ -3246,11 +3337,60 @@ fn render_figures(
                 None => return None,
             }
         }
-        if let Some(figure) = figure {
-            blocks.push(format!(
-                "![Chart on page {}](.markitai/assets/{})",
-                figure.page, figure.name
-            ));
+        if let Some(figs) = row {
+            let caption_side = sub_captions.as_ref().map(|sc| sc.side);
+            for (panel_idx, figure) in figs.iter().enumerate() {
+                let caption_md = panel_caption_items
+                    .get_mut(panel_idx)
+                    .map(std::mem::take)
+                    .filter(|cap| !cap.is_empty())
+                    .map(|cap| {
+                        let baseline = cap
+                            .iter()
+                            .filter(|i| matches!(i.item_type, ItemType::Text))
+                            .map(|i| i.text.as_str())
+                            .collect::<String>();
+                        let mut child = Tables {
+                            continued: None,
+                            pitch: context.pitch,
+                            tagged: context.tagged,
+                            figures: &[],
+                            vocab: context.vocab,
+                        };
+                        render(
+                            cap.clone(),
+                            faces,
+                            frame,
+                            Vec::new(),
+                            Vec::new(),
+                            marks,
+                            &baseline,
+                            &mut child,
+                        )
+                        .map(|r| r.markdown)
+                        .unwrap_or_else(|| reader_markdown(cap, faces))
+                    })
+                    .filter(|s| !s.is_empty());
+                let image_md = format!(
+                    "![Chart on page {}](.markitai/assets/{})",
+                    figure.page, figure.name
+                );
+                match caption_side {
+                    Some(super::figures::CaptionSide::Above) => {
+                        if let Some(cap) = caption_md {
+                            blocks.push(cap);
+                        }
+                        blocks.push(image_md);
+                    }
+                    Some(super::figures::CaptionSide::Below) => {
+                        blocks.push(image_md);
+                        if let Some(cap) = caption_md {
+                            blocks.push(cap);
+                        }
+                    }
+                    None => blocks.push(image_md),
+                }
+            }
             ending = None;
         }
     }

@@ -7,17 +7,17 @@
 | Route | Role | Key behavior |
 |---|---|---|
 | `/` (**Convert**) | File/folder/URL staging & submission | Stages files/folders/`.urls` until **Convert**; **Options** dialog edits presets/options with live equivalent CLI command and **Save as default** (`/api/convert-defaults`); shows latest 3 submissions |
-| `/jobs` (**Conversions**) | Live & 7-day history list | Filter by name / All / Failed / Notices; multi-select batch delete (compact confirmation modal with expandable target list & duplicate-name timestamps; partial failures retain unchecked-failed items with per-item counts); **Stop remaining**, **Retry failed**, **Download all .zip**; item dialog/fullscreen with **Preview** (Rendered/Source/PDF/Files), **Compare** (side-by-side PDF/HTML/Office/web with bidirectional block, table-cell, and PDF outline sync), **Details**, and notices |
+| `/jobs` (**Conversions**) | Live & 7-day history list | Filter by name / All / Failed / Notices; multi-select batch delete (compact confirmation modal with expandable target list & per-row timestamps; partial failures retain unchecked-failed items with per-item counts); **Stop remaining**, **Retry failed**, **Download all .zip**; item dialog/fullscreen with **Preview** (Rendered/Source/PDF/Files), **Compare** (side-by-side PDF/HTML/Office/web with bidirectional block, table-cell, and PDF outline sync), **Details**, and notices |
 | `/settings/appearance` | Language & theme | English, Chinese, Japanese; Light/Dark/System |
 | `/settings/models` | LLM connections & models | Starts empty when unconfigured (no background detection/display of local `codex`/`claude`/`copilot`/`cursor-agent`/`agy` session models); per-provider detection runs on demand only after clicking **Add models** and selecting a provider. Supports **Batch edit** (select by row/provider, bulk routing group, weight, visibility, reasoning effort, or delete). Admin: saved deployments + `Shared by the admin` toggle (`share`); User token: own models + per-user weights/tests on admin-shared models |
 | `/settings/access` | Admin token & user tokens | Admin only (hidden under `--supervised` or user token): regenerate admin token, create/revoke user tokens with sign-in link & QR |
 | `/settings/config` | **Edit config** | Masked raw JSON editor with revision conflict check (`GET`/`PUT /api/settings/config` for admin; `/api/me/config` for user token) |
 
-Unknown paths render "Page not found" with HTTP 404. Sidebar collapses to an icon rail (`Ctrl+B` / `⌘B`, remembered per browser); mobile uses a top bar + bottom tabs. Preview strips referrers on `https://` images, plays linked video posters lazily on click, chunks tables `> 500` rows, and prints via **PDF…** (or **Export…** in the Markitai desktop app).
+Unknown paths render "Page not found" with HTTP 404. Sidebar collapses to an icon rail (`Ctrl+B` / `⌘B`, remembered per browser); mobile uses a top bar + bottom tabs. Preview strips referrers on `https://` images, plays linked video posters lazily on click, chunks tables `> 500` rows, offers an on-demand table cell-wrap toggle, and prints via **PDF…** (or **Export…** in the Markitai desktop app).
 
 ## Updating the server
 
-When `Capabilities.update` is present (loopback admin, non-supervised), the sidebar footer shows build version/commit/time and a `↻` check trigger backed by `GET/POST/DELETE /api/update` and `POST /api/update/check` ([serve](serve.md#startup-configuration-and-updates)).
+When `Capabilities.update` is present (loopback admin, non-supervised), the sidebar footer shows version/commit links and the main footer shows the build timestamp and a manual check trigger (on mobile, under the Settings index) backed by `GET/POST/DELETE /api/update` and `POST /api/update/check` ([serve](serve.md#startup-configuration-and-updates)).
 
 ## Access token and Cloudflare processing
 

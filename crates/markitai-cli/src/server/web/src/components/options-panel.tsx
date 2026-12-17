@@ -35,6 +35,7 @@ export function OptionsPanel({
   onFiles,
   onFolder,
   openRequest = 0,
+  onOpenRequestHandled,
   textOnly = false,
   localOnly = false,
   documentJson = false,
@@ -68,6 +69,8 @@ export function OptionsPanel({
   onFolder: (files: File[], hidden: number) => void;
   /** Counts up each time something outside asks for the options to be shown (Re-convert). */
   openRequest?: number;
+  /** Clears the pending openRequest once consumed so remounting Convert never reopens the dialog. */
+  onOpenRequestHandled?: () => void;
   /** The backend offers Text only (`features.text_only`). */
   textOnly?: boolean;
   /** A user token: its conversions never use a remote service, so the remote
@@ -89,7 +92,10 @@ export function OptionsPanel({
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (openRequest > 0) setOpen(true);
+    if (openRequest > 0) {
+      setOpen(true);
+      onOpenRequestHandled?.();
+    }
   }, [openRequest]);
   // The dialog has a history entry of its own, as the conversion window has: Back (or the swipe)
   // closes it and stays on Convert, and closing it by hand goes back over that entry. An entry

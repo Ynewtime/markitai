@@ -51,9 +51,318 @@ pub(super) fn regions(items: &[TextItem], charts: &[Chart]) -> Vec<Chart> {
         .collect()
 }
 
-/// Validate chart and composited-figure candidates, merging horizontally
-/// adjacent side-by-side subfigures in the same horizontal band when no prose
-/// lies between them.
+/// Side of a horizontal subfigure band where per-panel captions sit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptionSide {
+    Above,
+    Below,
+}
+
+/// Text items belonging to each panel of a side-by-side subfigure band.
+#[derive(Clone, Debug)]
+pub(super) struct SubfigureCaptions {
+    pub side: CaptionSide,
+    /// One vector of indices into `items` per panel (in left-to-right order).
+    pub panels: Vec<Vec<usize>>,
+}
+
+/// Whether `text` begins with a subfigure panel marker such as `(a)`, `a)`,
+/// `a.`, `(A)`, `(1)`, `(i)`, `Fig. 1a`, `Figure S1a`, `图 1a`, or `图(a)`.
+fn subfigure_marker(text: &str) -> bool {
+    let s = text.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    // `(a)`, `(A)`, `(1)`, `(i)`, `(ii)`, `(iv)`
+    if bytes.starts_with(b"(")
+        && let Some(close) = s[1..].find(')')
+        && (1..=3).contains(&close)
+    {
+        let inner = &s[1..1 + close];
+        let is_alpha = inner.len() == 1 && inner.bytes().all(|b| b.is_ascii_alphabetic());
+        let is_digit = inner.bytes().all(|b| b.is_ascii_digit());
+        let is_roman = inner
+            .bytes()
+            .all(|b| matches!(b.to_ascii_lowercase(), b'i' | b'v' | b'x'));
+        if is_alpha || is_digit || is_roman {
+            return true;
+        }
+    }
+    // `a)`, `A)`, `a.`, `A.` followed by whitespace
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && matches!(bytes[1], b')' | b'.')
+        && bytes[2].is_ascii_whitespace()
+    {
+        return true;
+    }
+    // Full-width CJK parentheses `（a）` or `图(a)` / `图 1a`
+    if let Some(rest) = s.strip_prefix('（')
+        && let Some(close) = rest.find('）')
+        && (1..=3).contains(&close)
+        && rest[..close].bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("fig.")
+        || lower.starts_with("fig ")
+        || lower.starts_with("figure ")
+        || lower.starts_with("panel ")
+        || s.starts_with("图")
+}
+
+/// Detect whether horizontally disjoint charts in one vertical band carry
+/// distinct per-panel captions immediately above or below them (for example
+/// `(a) ...` over the left chart and `(b) ...` over the right chart).
+pub(super) fn subfigure_captions(
+    items: &[TextItem],
+    charts: &[Chart],
+    clipped: &[[f32; 2]],
+) -> Option<SubfigureCaptions> {
+    if charts.len() < 2 {
+        return None;
+    }
+    let band_y0 = charts.iter().map(|c| c.y0).fold(f32::INFINITY, f32::min);
+    let band_y1 = charts
+        .iter()
+        .map(|c| c.y1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mids: Vec<f32> = charts
+        .windows(2)
+        .map(|pair| (pair[0].x1 + pair[1].x0) * 0.5)
+        .collect();
+    let col_of = |cx: f32| -> Option<usize> {
+        let col = mids.partition_point(|&mid| cx >= mid);
+        let chart = charts.get(col)?;
+        (cx >= chart.x0 - 24.0 && cx <= chart.x1 + 24.0).then_some(col)
+    };
+    let in_any_chart = |item: &TextItem| -> bool {
+        let cx = item.x + item.width * 0.5;
+        let cy = item.y + item.height * 0.5;
+        charts
+            .iter()
+            .any(|c| cx >= c.x0 - 1.5 && cx <= c.x1 + 1.5 && cy >= c.y0 - 2.5 && cy <= c.y1 + 2.5)
+    };
+
+    struct StripRow<'a> {
+        y: f32,
+        font: f32,
+        items: Vec<(usize, &'a TextItem)>,
+    }
+
+    let mut best: Option<(bool, SubfigureCaptions)> = None;
+
+    for side in [CaptionSide::Above, CaptionSide::Below] {
+        // Collect candidate text items within a bounded vertical strip near the band.
+        let mut strip: Vec<(usize, &TextItem)> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                if !matches!(item.item_type, ItemType::Text)
+                    || item.text.trim().is_empty()
+                    || ![item.x, item.y, item.width, item.height, item.font_size]
+                        .iter()
+                        .all(|v| v.is_finite())
+                    || item.rotation.abs() > 5.0
+                    || matches_clipped(item, clipped)
+                    || in_any_chart(item)
+                {
+                    return false;
+                }
+                match side {
+                    CaptionSide::Above => item.y >= band_y1 - 1.5 && item.y <= band_y1 + 56.0,
+                    CaptionSide::Below => {
+                        let top = item.y + item.height;
+                        top <= band_y0 + 1.5 && top >= band_y0 - 56.0
+                    }
+                }
+            })
+            .collect();
+        if strip.is_empty() {
+            continue;
+        }
+        // Order closest to the chart band first.
+        match side {
+            CaptionSide::Above => {
+                strip.sort_by(|a, b| a.1.y.total_cmp(&b.1.y).then(a.1.x.total_cmp(&b.1.x)))
+            }
+            CaptionSide::Below => {
+                strip.sort_by(|a, b| b.1.y.total_cmp(&a.1.y).then(a.1.x.total_cmp(&b.1.x)))
+            }
+        }
+
+        // Group into baseline rows.
+        let mut rows: Vec<StripRow<'_>> = Vec::new();
+        for (idx, item) in strip {
+            if let Some(row) = rows.last_mut()
+                && (row.y - item.y).abs() <= 2.5
+            {
+                row.font = row.font.max(item.font_size);
+                row.items.push((idx, item));
+            } else {
+                rows.push(StripRow {
+                    y: item.y,
+                    font: item.font_size,
+                    items: vec![(idx, item)],
+                });
+            }
+        }
+
+        let mut panels: Vec<Vec<usize>> = vec![Vec::new(); charts.len()];
+        let mut panel_extents: Vec<(f32, f32)> =
+            vec![(f32::INFINITY, f32::NEG_INFINITY); charts.len()];
+        let mut base_font: Option<f32> = None;
+        let mut prev_y: Option<f32> = None;
+
+        for (accepted_rows, mut row) in rows.into_iter().enumerate() {
+            if accepted_rows >= 3 {
+                break;
+            }
+            let (row_y, row_font) = (row.y, row.font);
+            row.items.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+            if let Some(bf) = base_font {
+                // Stop before headings (larger font) or vertically detached lines.
+                if row_font > bf * 1.18 {
+                    break;
+                }
+                if let Some(py) = prev_y
+                    && (row_y - py).abs() > (bf * 1.9).max(18.0)
+                {
+                    break;
+                }
+            } else {
+                // First row must sit close to the chart band.
+                let edge_gap = match side {
+                    CaptionSide::Above => row_y - band_y1,
+                    CaptionSide::Below => band_y0 - (row_y + row_font),
+                };
+                if edge_gap > (row_font * 4.5).max(40.0) {
+                    break;
+                }
+            }
+
+            // Reject any row with an item straddling a column midpoint or prose running across it.
+            let crosses_mid = row.items.iter().any(|(_, item)| {
+                mids.iter()
+                    .any(|&mid| item.x < mid - 2.0 && item.x + item.width > mid + 2.0)
+            });
+            if crosses_mid {
+                break;
+            }
+            let mut row_cols: Vec<Vec<(usize, &TextItem)>> = vec![Vec::new(); charts.len()];
+            let mut outside = false;
+            for (idx, item) in &row.items {
+                let cx = item.x + item.width * 0.5;
+                if let Some(col) = col_of(cx) {
+                    row_cols[col].push((*idx, *item));
+                } else {
+                    outside = true;
+                    break;
+                }
+            }
+            if outside {
+                break;
+            }
+            let prose_bridging = row_cols.windows(2).any(|pair| {
+                let Some((_, left_last)) = pair[0].last() else {
+                    return false;
+                };
+                let Some((_, right_first)) = pair[1].first() else {
+                    return false;
+                };
+                let gap = right_first.x - (left_last.x + left_last.width);
+                gap < row_font * 0.9
+            });
+            if prose_bridging {
+                break;
+            }
+
+            for (col, entries) in row_cols.into_iter().enumerate() {
+                for (idx, item) in entries {
+                    panels[col].push(idx);
+                    panel_extents[col].0 = panel_extents[col].0.min(item.x);
+                    panel_extents[col].1 = panel_extents[col].1.max(item.x + item.width);
+                }
+            }
+            base_font.get_or_insert(row_font);
+            prev_y = Some(row_y);
+        }
+
+        if panels.iter().any(Vec::is_empty) {
+            continue;
+        }
+
+        // Order each panel's indices by stable baseline row (top-to-bottom), then X.
+        let mut texts = Vec::with_capacity(charts.len());
+        for indices in &mut panels {
+            indices.sort_by(|&a, &b| {
+                items[b]
+                    .y
+                    .total_cmp(&items[a].y)
+                    .then(items[a].x.total_cmp(&items[b].x))
+            });
+            let mut panel_rows: Vec<(f32, Vec<usize>)> = Vec::new();
+            for &idx in indices.iter() {
+                let y = items[idx].y;
+                if let Some(last) = panel_rows.last_mut()
+                    && (last.0 - y).abs() <= 2.5
+                {
+                    last.1.push(idx);
+                } else {
+                    panel_rows.push((y, vec![idx]));
+                }
+            }
+            indices.clear();
+            for (_, mut row_idxs) in panel_rows {
+                row_idxs.sort_by(|&a, &b| items[a].x.total_cmp(&items[b].x));
+                indices.extend(row_idxs);
+            }
+            let mut text = String::new();
+            for &idx in indices.iter() {
+                let part = items[idx].text.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(part);
+            }
+            texts.push(text);
+        }
+
+        if texts
+            .iter()
+            .any(|t| t.is_empty() || t.chars().count() > 140)
+        {
+            continue;
+        }
+        let all_marked = texts.iter().all(|t| subfigure_marker(t));
+        let bf = base_font.unwrap_or(9.0);
+        let clear_gutter = panel_extents
+            .windows(2)
+            .all(|pair| pair[1].0 - pair[0].1 >= bf * 2.0);
+        let all_short = texts.iter().all(|t| t.chars().count() <= 80);
+        if all_marked || (clear_gutter && all_short) {
+            let candidate = SubfigureCaptions { side, panels };
+            match &best {
+                None => best = Some((all_marked, candidate)),
+                Some((prev_marked, _)) if all_marked && !prev_marked => {
+                    best = Some((true, candidate));
+                }
+                _ => {}
+            }
+        }
+    }
+    best.map(|(_, sc)| sc)
+}
+
+/// Validate chart and composited-figure candidates, keeping horizontally
+/// adjacent side-by-side subfigures separate when each panel carries its own
+/// caption above or below, and otherwise merging them into one horizontal band
+/// when no prose lies between them.
 pub(super) fn resolve_regions(items: &[TextItem], candidates: &[Candidate]) -> Vec<Candidate> {
     if candidates.len() > 8 || items.len() > 20_000 {
         return Vec::new();
@@ -193,6 +502,7 @@ pub(super) fn resolve_regions(items: &[TextItem], candidates: &[Candidate]) -> V
         {
             return Vec::new();
         }
+        let band_charts: Vec<Chart> = band.iter().map(|c| c.chart).collect();
         let x0 = band
             .iter()
             .map(|c| c.chart.x0)
@@ -221,6 +531,13 @@ pub(super) fn resolve_regions(items: &[TextItem], candidates: &[Candidate]) -> V
         if !validate(combined_chart, 4096, &[]) {
             continue;
         }
+        // Keep side-by-side subfigures separate when each panel has its own caption
+        // (e.g. `(a) ...` and `(b) ...`) so Markdown renders caption a + image a,
+        // caption b + image b instead of merging both captions and both charts.
+        if subfigure_captions(items, &band_charts, &all_clipped).is_some() {
+            merged.extend(band);
+            continue;
+        }
         let mut masked_images = Vec::new();
         let mut clipped_text = Vec::new();
         for c in band {
@@ -238,13 +555,29 @@ pub(super) fn resolve_regions(items: &[TextItem], candidates: &[Candidate]) -> V
         });
     }
 
-    merged.sort_by(|a, b| b.chart.y1.total_cmp(&a.chart.y1));
-    if merged.len() > 4
-        || merged
-            .windows(2)
-            .any(|pair| pair[0].chart.y0 <= pair[1].chart.y1)
-    {
+    // Order top-to-bottom by vertical band, then left-to-right within a horizontal band.
+    merged.sort_by(|a, b| {
+        let same_band = a.chart.y0 <= b.chart.y1 && b.chart.y0 <= a.chart.y1;
+        if same_band {
+            a.chart.x0.total_cmp(&b.chart.x0)
+        } else {
+            b.chart.y1.total_cmp(&a.chart.y1)
+        }
+    });
+    if merged.len() > 6 {
         return Vec::new();
+    }
+    // Reject any 2D overlap between final regions; horizontally disjoint panels in
+    // the same vertical band are allowed.
+    for i in 0..merged.len() {
+        for j in (i + 1)..merged.len() {
+            let (a, b) = (merged[i].chart, merged[j].chart);
+            let y_overlap = a.y0 <= b.y1 && b.y0 <= a.y1;
+            let x_overlap = a.x0 <= b.x1 - 4.0 && b.x0 <= a.x1 - 4.0;
+            if y_overlap && x_overlap {
+                return Vec::new();
+            }
+        }
     }
     merged
 }
@@ -342,7 +675,7 @@ impl Raster {
             .dimensions(number as usize, dpi)
             .map_err(|_| "page geometry could not be rendered")?;
         let pixels = u64::from(width) * u64::from(height);
-        if pixels > 8_000_000 || self.pixels + pixels > 64_000_000 || candidates.len() > 4 {
+        if pixels > 8_000_000 || self.pixels + pixels > 64_000_000 || candidates.len() > 6 {
             return Err("chart rendering exceeds the pixel budget");
         }
         // Upright frame only; tolerate the renderer's integer rounding.

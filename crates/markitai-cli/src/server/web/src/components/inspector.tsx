@@ -5,7 +5,7 @@
 // The summary of everything listed is the Overview. The actions are an action
 // set the window's header draws: the one or two that matter, the rest in "⋯".
 import type { ComponentChildren } from "preact";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { fetchBlob, filePath, imagePath } from "../api/client.ts";
 import { hasToken } from "../api/token.ts";
 import type { ItemResult, JobOptions, JobSettings } from "../api/types.ts";
@@ -24,9 +24,8 @@ import { groupNotices, type NoticeGroup, noticeEntries } from "../lib/notices.ts
 import { copyText } from "../lib/clipboard.ts";
 import type { PresetTable } from "../lib/options.ts";
 import { openPreviewAs, readRequestOpen, storeRequestOpen } from "../lib/peek-pref.ts";
-import { ranApart, requestView, sharedRun, wrapUnits, type RequestView } from "../lib/request.ts";
+import { batchRequestView, ranApart, requestView, sharedRun, wrapUnits, type RequestView } from "../lib/request.ts";
 import { cachedExcerpt, loadExcerpt, resultKey, sourceStart } from "../lib/results.ts";
-import { watchScrollCells } from "../lib/scroll-cells.ts";
 import { canRetry, isPreviewable, type SessionItem } from "../lib/session.ts";
 import type { MenuDanger } from "./action-menu.tsx";
 import { FileName } from "./file-name.tsx";
@@ -89,34 +88,6 @@ export function ActionError({ t, failure }: { t: Dict; failure: ActionFailure | 
         </details>
       )}
     </div>
-  );
-}
-
-/** A lasting condition of this conversion (it ran without a model; its history
- * could not be saved): one line in the style of the failure reason, with at
- * most one link. */
-function ConditionLine({ tone, text, action }: { tone: "info" | "error"; text: string; action?: { label: string; run: () => void } }) {
-  return (
-    <p class={`condition-line is-${tone}`}>
-      {tone === "error" ? (
-        <StatusGlyph glyph="failed" />
-      ) : (
-        <span class="condition-mark" aria-hidden="true">
-          <Icon name="Info" size={14} />
-        </span>
-      )}
-      <span>
-        {text}
-        {action && (
-          <>
-            {" "}
-            <button type="button" class="inline-action" onClick={action.run}>
-              {action.label}
-            </button>
-          </>
-        )}
-      </span>
-    </p>
   );
 }
 
@@ -203,33 +174,6 @@ function useRequestOpen(): [boolean, () => void] {
   ];
 }
 
-/** A facts list whose labels stay on one line, a long one scrolling in its cell. */
-function Facts({ children }: { children: ComponentChildren }) {
-  const list = useRef<HTMLDListElement>(null);
-  useLayoutEffect(() => (list.current ? watchScrollCells(list.current, ".facts > dt") : undefined), []);
-  return (
-    <dl ref={list} class="facts">
-      {children}
-    </dl>
-  );
-}
-
-/** Under the status line: a quiet text button whose terminal mark sits in the status mark's column,
- * the request's command line straight under it when open. */
-function RequestToggle({ t, open, onToggle, controls }: { t: Dict; open: boolean; onToggle: () => void; controls: string }) {
-  return (
-    <button type="button" class="req-toggle" aria-expanded={open} aria-controls={open ? controls : undefined} onClick={onToggle}>
-      <span class="req-mark" aria-hidden="true">
-        <Icon name="Terminal" size={14} />
-      </span>
-      <span>{open ? t.requestHide : t.requestShow}</span>
-      <span class="req-caret" aria-hidden="true">
-        <Icon name="CaretDown" size={12} />
-      </span>
-    </button>
-  );
-}
-
 /** The request on the composer's dark strip with a copy button, and the settings no flag sets as chips under it;
  * `note` is a sentence under them, as a submission's when its items did not all run with this request. */
 function RequestStrip({ t, view, id, note }: { t: Dict; view: RequestView; id: string; note?: string }) {
@@ -241,19 +185,26 @@ function RequestStrip({ t, view, id, note }: { t: Dict; view: RequestView; id: s
   }, [copied]);
   const copy = () => void copyText(view.command).then((ok) => setCopied(ok ? "copied" : "failed"));
   const label = copied === "copied" ? t.copied : copied === "failed" ? t.copyFailed : t.copyCommand;
+  const multiline = view.command.includes("\n");
   return (
     <div id={id} class="insp-request">
       <div class="request-line">
-        <code class="request-command" role="group" tabIndex={0} aria-label={t.cliAria}>
-          <span class="cli-prompt" aria-hidden="true">
-            ${" "}
-          </span>
-          {wrapUnits(view.words).map((unit, index) => (
-            <span key={index}>
-              {index > 0 && " "}
-              <span class="request-unit">{unit}</span>
-            </span>
-          ))}
+        <code class={multiline ? "request-command is-multiline" : "request-command"} role="group" tabIndex={0} aria-label={t.cliAria}>
+          {multiline ? (
+            view.command
+          ) : (
+            <>
+              <span class="cli-prompt" aria-hidden="true">
+                ${" "}
+              </span>
+              {wrapUnits(view.words).map((unit, index) => (
+                <span key={index}>
+                  {index > 0 && " "}
+                  <span class="request-unit">{unit}</span>
+                </span>
+              ))}
+            </>
+          )}
         </code>
         <button type="button" class={copied === "copied" ? "icon-btn request-copy is-done" : "icon-btn request-copy"} aria-label={label} title={label} onClick={copy}>
           <Icon name={copied === "copied" ? "Check" : "Copy"} size={14} />
@@ -274,17 +225,6 @@ function RequestStrip({ t, view, id, note }: { t: Dict; view: RequestView; id: s
       {note && <p class="request-note">{note}</p>}
     </div>
   );
-}
-
-/** An older CLI history entry's options: its short summary, as a fact. */
-function OptionsFact({ t, options }: { t: Dict; options: JobOptions | null | undefined }) {
-  const summary = optionsText(t, { options });
-  return summary ? (
-    <>
-      <dt>{t.factOptions}</dt>
-      <dd>{summary}</dd>
-    </>
-  ) : null;
 }
 
 function optionsText(t: Dict, item: { options?: SessionItem["options"] | null }): string {
@@ -865,8 +805,8 @@ export function fmtWhen(value: string, locale: Locale): string {
   return new Intl.DateTimeFormat(localeTag(locale), { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(ms));
 }
 
-/** Done, failed, converting and waiting, as one bar (A2): the submission's one bold element. */
-function ProgressStrip({ t, items }: { t: Dict; items: SessionItem[] }) {
+/** Done, failed, converting and waiting, inside one calm header-and-track card. */
+function ProgressStrip({ t, items, meta }: { t: Dict; items: SessionItem[]; meta?: ComponentChildren }) {
   const tally = counts(items);
   const parts: [string, number, string][] = [
     ["done", tally.done + tally.skipped, t.statusDone],
@@ -876,20 +816,23 @@ function ProgressStrip({ t, items }: { t: Dict; items: SessionItem[] }) {
     ["queued", tally.queued, t.statusQueued],
   ];
   return (
-    <div class="strip-wrap">
+    <div class="insp-progress-card">
+      <div class="insp-progress-head">
+        {meta && <div class="insp-progress-meta">{meta}</div>}
+        <p class="strip-legend" aria-hidden="true">
+          {parts
+            .filter(([, n]) => n > 0)
+            .map(([kind, n, word]) => (
+              <span key={kind} class={`legend-${kind}`}>
+                <i />
+                {n} {word}
+              </span>
+            ))}
+        </p>
+      </div>
       <div class="strip" role="img" aria-label={parts.filter(([, n]) => n > 0).map(([, n, word]) => `${n} ${word}`).join(", ")}>
         {parts.map(([kind, n]) => (n > 0 ? <span key={kind} class={`strip-${kind}`} style={{ flexGrow: n }} /> : null))}
       </div>
-      <p class="strip-legend" aria-hidden="true">
-        {parts
-          .filter(([, n]) => n > 0)
-          .map(([kind, n, word]) => (
-            <span key={kind} class={`legend-${kind}`}>
-              <i />
-              {n} {word}
-            </span>
-          ))}
-      </p>
     </div>
   );
 }
@@ -916,6 +859,10 @@ export function JobInspector({
   const label = submissionLabel(job, items, ctx.labelWords);
   const notices = useMemo(() => groupNotices(items.flatMap((item) => noticeEntries(item))), [items]);
   const cost = totalCost(items);
+  const costPhase = totalCostPhase(items);
+  const costNumeric = costPhase === "amount" && (cost.kind === "complete" || cost.kind === "partial");
+  const costUnknown = cost.kind === "unknown" && costPhase === "amount";
+  const costLabel = totalCostText(t, items, cost);
   const running = job.status === "running";
   const kept = keptUntil(ctx, job.finishedAt);
   // How the items last ran, which a retry changes for each, when they agree; else what was asked,
@@ -923,96 +870,159 @@ export function JobInspector({
   const ran = sharedRun(items) ?? { options: job.options, settings: job.settings };
   const apart = ranApart(items);
   const preset = presetOf(ran.options);
-  const request = requestOf(ctx, {
-    inputs: items.length <= 3 ? items.map((item) => item.name) : [],
-    options: ran.options,
-    settings: ran.settings,
-    // the URL strategy applies to a submission's URLs, files and all
-    url: items.some((item) => item.kind === "url"),
-    origin: job.origin,
-  });
+  const request =
+    job.origin === "cli" && !ran.settings
+      ? null
+      : batchRequestView(items, job.label, ran.options, ran.settings, ctx.presets) ??
+        requestOf(ctx, { inputs: [], options: ran.options, settings: ran.settings, url: items.some((item) => item.kind === "url"), origin: job.origin });
+  const requestNote = apart ? t.requestApart : undefined;
+  const legacyOptions = !request ? optionsText(t, { options: ran.options }) : "";
+  const hasCardRows = Boolean(legacyOptions) || job.origin === "cli";
+  const noticeCount = notices.reduce((sum, group) => sum + group.count, 0);
   const [requestOpen, toggleRequest] = useRequestOpen();
   return (
     <section class={peek ? "insp is-peek" : "insp"} aria-labelledby={peek ? undefined : headingId}>
       <ActionError t={t} failure={ctx.failure?.key === `job:${job.jobId}` ? ctx.failure : null} />
-      <header class="insp-head">
-        {!peek && (
+      {!peek && (
+        <header class="insp-head">
           <h2 id={headingId} class="insp-title">
             <span class="insp-name">{label}</span>
           </h2>
-        )}
-        <p class="insp-line">
-          {/* above the request's terminal mark, the submission's own mark keeps the two texts in one column */}
-          {request && peek && (
-            <span class="condition-mark" aria-hidden="true">
+        </header>
+      )}
+      <div class="insp-stack">
+        <ProgressStrip
+          t={t}
+          items={items}
+          meta={
+            <>
               <Icon name="Files" size={14} />
-            </span>
-          )}
-          {t.itemsCount(items.length)}
-          {preset && ` · ${t.presetName(preset)}`}
-          {job.createdAt && ` · ${fmtWhen(job.createdAt, locale)}`}
-        </p>
-        {request && <RequestToggle t={t} open={requestOpen} onToggle={toggleRequest} controls={`${headingId}-request`} />}
-        {request && requestOpen && <RequestStrip t={t} view={request} id={`${headingId}-request`} note={apart ? t.requestApart : undefined} />}
-      </header>
-      <ProgressStrip t={t} items={items} />
-      {job.persistenceError && <ConditionLine tone="error" text={persistenceText(locale, job.persistenceError).text} />}
-      <Facts>
-        <dt>{t.factCost}</dt>
-        <dd class={cost.kind === "unknown" ? "is-unknown" : undefined}>
-          {totalCostText(t, items, cost)}
-          {cost.kind === "unknown" && cost.unknownItems > 0 && <span class="fact-dim"> · {t.costUnknownItems(cost.unknownItems)}</span>}
-        </dd>
-        {!request && <OptionsFact t={t} options={ran.options} />}
-        {!running && job.durationMs !== null && (
-          <>
-            <dt>{t.factTook}</dt>
-            <dd>
-              <Duration t={t} ms={job.durationMs} />
-            </dd>
-          </>
-        )}
-        {job.finishedAt && !running && (
-          <>
-            <dt>{t.factFinished}</dt>
-            <dd>{fmtWhen(job.finishedAt, locale)}</dd>
-          </>
-        )}
-        {kept && !running && (
-          <>
-            <dt>{t.factKept}</dt>
-            <dd>{kept}</dd>
-          </>
-        )}
-        {job.origin === "cli" && (
-          <>
-            <dt>{t.factOrigin}</dt>
-            <dd>{t.originCliLong}</dd>
-          </>
-        )}
-      </Facts>
-      {tally.failed > 0 && (
-        <section class="insp-section" aria-labelledby={`${headingId}-failed`}>
-          <h3 id={`${headingId}-failed`}>{t.failedHeading(tally.failed)}</h3>
-          <ul class="failures">
-            {items.filter(isFailed).slice(0, 8).map((item) => (
-              <li key={item.key}>
-                <button type="button" class="failure-link" onClick={() => actions.select(item.key)}>
-                  <span class="failure-name">{readable(item.name)}</span>
-                  <span class="failure-why">{itemErrorText(locale, { error: item.error, error_code: item.errorCode, kind: item.kind }).text}</span>
+              <span>
+                {t.itemsCount(items.length)}
+                {preset && ` · ${t.presetName(preset)}`}
+                {job.createdAt && ` · ${fmtWhen(job.createdAt, locale)}`}
+              </span>
+            </>
+          }
+        />
+
+        <div class="insp-kpis">
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.factCost}</div>
+            <div class={`insp-kpi-val${costUnknown ? " is-unknown" : ""}`}>
+              <span class={costNumeric ? "mono insp-kpi-cost" : costUnknown ? "insp-kpi-cost" : "insp-kpi-cost is-desc"} title={costLabel}>
+                {costLabel}
+              </span>
+              {cost.kind === "unknown" && cost.unknownItems > 0 && <span class="fact-dim"> · {t.costUnknownItems(cost.unknownItems)}</span>}
+            </div>
+          </div>
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.factTook}</div>
+            <div class="insp-kpi-val insp-kpi-num">
+              {!running && job.durationMs !== null ? <Duration t={t} ms={job.durationMs} /> : <span class="insp-kpi-muted">—</span>}
+            </div>
+          </div>
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.factFinished}</div>
+            <div class="insp-kpi-val insp-kpi-num">
+              {job.finishedAt && !running ? fmtWhen(job.finishedAt, locale) : <span class="insp-kpi-muted">—</span>}
+            </div>
+          </div>
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.factKept}</div>
+            <div class="insp-kpi-val insp-kpi-num">
+              {kept && !running ? kept : <span class="insp-kpi-muted">—</span>}
+            </div>
+          </div>
+        </div>
+
+        {(hasCardRows || request) && (
+          <div class="insp-card">
+            {hasCardRows && (
+              <dl class="insp-rows">
+                {legacyOptions && (
+                  <div class="insp-row">
+                    <dt>{t.factOptions}</dt>
+                    <dd>{legacyOptions}</dd>
+                  </div>
+                )}
+                {job.origin === "cli" && (
+                  <div class="insp-row">
+                    <dt>{t.factOrigin}</dt>
+                    <dd>{t.originCliLong}</dd>
+                  </div>
+                )}
+              </dl>
+            )}
+            {request && (
+              <div class={hasCardRows ? "insp-card-req" : "insp-card-req is-solo"}>
+                <button
+                  type="button"
+                  class="insp-req-btn"
+                  aria-expanded={requestOpen}
+                  aria-controls={requestOpen ? `${headingId}-request` : undefined}
+                  onClick={toggleRequest}
+                >
+                  <span class="insp-req-label">
+                    <Icon name="Terminal" size={14} />
+                    <span>{t.requestParamsLabel}</span>
+                  </span>
+                  <span class="req-caret" aria-hidden="true">
+                    <Icon name="CaretDown" size={12} />
+                  </span>
                 </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-      {notices.length > 0 && (
-        <section class="insp-section" aria-labelledby={`${headingId}-notices`}>
-          <h3 id={`${headingId}-notices`}>{t.noticeKinds(notices.length)}</h3>
-          <NoticeList t={t} groups={notices} docsUrl={ctx.docsUrl} where onShow={(group) => onShowItems(group.items)} onOpen={(key) => onShowItems([key])} />
-        </section>
-      )}
-      {tally.stopped > 0 && <p class="insp-note">{t.stoppedCount(tally.stopped)}</p>}
+                {requestOpen && <RequestStrip t={t} view={request} id={`${headingId}-request`} note={requestNote} />}
+              </div>
+            )}
+          </div>
+        )}
+
+        {job.persistenceError && (
+          <div class="insp-diag is-error is-banner" role="alert">
+            <StatusGlyph glyph="failed" />
+            <span>{persistenceText(locale, job.persistenceError).text}</span>
+          </div>
+        )}
+
+        {tally.failed > 0 && (
+          <section class="insp-diag is-error" aria-labelledby={`${headingId}-failed`}>
+            <div class="insp-diag-head">
+              <h3 id={`${headingId}-failed`} class="insp-diag-heading">
+                <StatusGlyph glyph="failed" />
+                <span>{t.failedHeading(tally.failed)}</span>
+              </h3>
+              <span class="insp-diag-badge">{tally.failed}</span>
+            </div>
+            <ul class="failures">
+              {items.filter(isFailed).slice(0, 8).map((item) => (
+                <li key={item.key}>
+                  <button type="button" class="failure-link" onClick={() => actions.select(item.key)}>
+                    <span class="failure-name">{readable(item.name)}</span>
+                    <span class="failure-why">{itemErrorText(locale, { error: item.error, error_code: item.errorCode, kind: item.kind }).text}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {notices.length > 0 && (
+          <section class="insp-diag is-warn" aria-labelledby={`${headingId}-notices`}>
+            <div class="insp-diag-head">
+              <h3 id={`${headingId}-notices`} class="insp-diag-heading">
+                <span class="insp-diag-icon" aria-hidden="true">
+                  <Icon name="Warning" size={14} />
+                </span>
+                <span>{t.noticeKinds(notices.length)}</span>
+              </h3>
+              <span class="insp-diag-badge">{noticeCount}</span>
+            </div>
+            <NoticeList t={t} groups={notices} docsUrl={ctx.docsUrl} where onShow={(group) => onShowItems(group.items)} onOpen={(key) => onShowItems([key])} />
+          </section>
+        )}
+
+        {tally.stopped > 0 && <p class="insp-state-hint">{t.stoppedCount(tally.stopped)}</p>}
+      </div>
     </section>
   );
 }
@@ -1056,38 +1066,83 @@ export function Overview({ ctx, items, peek = false, onShowItems }: { ctx: Inspe
   const tally = counts(items);
   const notices = useMemo(() => groupNotices(items.flatMap((item) => noticeEntries(item))), [items]);
   const cost = totalCost(items);
+  const costPhase = totalCostPhase(items);
+  const costNumeric = costPhase === "amount" && (cost.kind === "complete" || cost.kind === "partial");
+  const costUnknown = cost.kind === "unknown" && costPhase === "amount";
+  const costLabel = totalCostText(t, items, cost);
+  const noticeCount = notices.reduce((sum, group) => sum + group.count, 0);
   if (!items.length) return <div class="insp is-empty"><p>{t.overviewEmpty}</p></div>;
+  const doneCount = tally.done + tally.skipped;
+  const allDone = tally.failed === 0 && tally.running === 0 && tally.queued === 0 && tally.stopped === 0;
   return (
     <section class={peek ? "insp is-overview is-peek" : "insp is-overview"} aria-labelledby={peek ? undefined : "overview-title"}>
-      <header class="insp-head">
-        {!peek && (
+      {!peek && (
+        <header class="insp-head">
           <h2 id="overview-title" class="insp-title">
             <span class="insp-name">{t.overviewTitle}</span>
           </h2>
-        )}
-        <p class="insp-line">{t.selectHint}</p>
-      </header>
-      <ProgressStrip t={t} items={items} />
-      <Facts>
-        <dt>{t.factCost}</dt>
-        <dd class={cost.kind === "unknown" ? "is-unknown" : undefined}>
-          {totalCostText(t, items, cost)}
-          {cost.kind === "unknown" && cost.unknownItems > 0 && <span class="fact-dim"> · {t.costUnknownItems(cost.unknownItems)}</span>}
-        </dd>
-      </Facts>
-      {tally.failed > 0 && (
-        <p class="insp-note">
-          <button type="button" class="text-link" onClick={() => onShowItems(items.filter(isFailed).map((item) => item.key))}>
-            {t.failedHeading(tally.failed)}
+        </header>
+      )}
+      <div class="insp-stack">
+        <ProgressStrip t={t} items={items} meta={<span>{t.selectHint}</span>} />
+
+        <div class="insp-kpis">
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.statusDone}</div>
+            <div class={`insp-kpi-val insp-kpi-num${allDone ? " is-done" : ""}`}>
+              {doneCount} / {tally.total}
+            </div>
+          </div>
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.statusFailed}</div>
+            <div class={`insp-kpi-val insp-kpi-num${tally.failed > 0 ? " is-failed" : ""}`}>
+              {tally.failed > 0 ? tally.failed : <span class="insp-kpi-muted">0</span>}
+            </div>
+          </div>
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.filterNotices}</div>
+            <div class={`insp-kpi-val insp-kpi-num${tally.notices > 0 ? " is-unknown" : ""}`}>
+              {tally.notices > 0 ? tally.notices : <span class="insp-kpi-muted">0</span>}
+            </div>
+          </div>
+          <div class="insp-kpi">
+            <div class="insp-kpi-label">{t.factCost}</div>
+            <div class={`insp-kpi-val${costUnknown ? " is-unknown" : ""}`}>
+              <span class={costNumeric ? "mono insp-kpi-cost" : costUnknown ? "insp-kpi-cost" : "insp-kpi-cost is-desc"} title={costLabel}>
+                {costLabel}
+              </span>
+              {cost.kind === "unknown" && cost.unknownItems > 0 && <span class="fact-dim"> · {t.costUnknownItems(cost.unknownItems)}</span>}
+            </div>
+          </div>
+        </div>
+
+        {tally.failed > 0 && (
+          <button
+            type="button"
+            class="insp-diag is-error is-banner is-action"
+            onClick={() => onShowItems(items.filter(isFailed).map((item) => item.key))}
+          >
+            <StatusGlyph glyph="failed" />
+            <span class="insp-banner-label">{t.failedHeading(tally.failed)}</span>
+            <Icon name="CaretRight" size={14} />
           </button>
-        </p>
-      )}
-      {notices.length > 0 && (
-        <section class="insp-section" aria-labelledby="overview-notices">
-          <h3 id="overview-notices">{t.noticeKinds(notices.length)}</h3>
-          <NoticeList t={t} groups={notices} docsUrl={ctx.docsUrl} where onShow={(group) => onShowItems(group.items)} onOpen={(key) => onShowItems([key])} />
-        </section>
-      )}
+        )}
+
+        {notices.length > 0 && (
+          <section class="insp-diag is-warn" aria-labelledby="overview-notices">
+            <div class="insp-diag-head">
+              <h3 id="overview-notices" class="insp-diag-heading">
+                <span class="insp-diag-icon" aria-hidden="true">
+                  <Icon name="Warning" size={14} />
+                </span>
+                <span>{t.noticeKinds(notices.length)}</span>
+              </h3>
+              <span class="insp-diag-badge">{noticeCount}</span>
+            </div>
+            <NoticeList t={t} groups={notices} docsUrl={ctx.docsUrl} where onShow={(group) => onShowItems(group.items)} onOpen={(key) => onShowItems([key])} />
+          </section>
+        )}
+      </div>
     </section>
   );
 }

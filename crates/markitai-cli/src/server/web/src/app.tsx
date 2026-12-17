@@ -1012,6 +1012,7 @@ export function App() {
       announce={announce}
       busy={submitting || cloudflare.pending !== null}
       openRequest={optionsRequest}
+      onOpenRequestHandled={() => setOptionsRequest(0)}
       textOnly={features?.text_only === true}
       documentJson={features?.document_json === true}
       ocrLanguages={features?.ocr_lang === true ? (caps?.ocr_languages ?? null) : null}
@@ -1216,7 +1217,17 @@ export function App() {
       page =
         section === null ? (
           <div class="page">
-            <SettingsIndex t={t} version={versionInfo} sourceUrl={sourceUrl} sections={sections} user={role === "user"} updateCheck={caps?.update ? <UpdateCheck t={t} update={update} place="phone" /> : undefined} onNavigate={navigate} />
+            <SettingsIndex
+              t={t}
+              unauthorized={unauthorized}
+              offline={offline}
+              version={versionInfo}
+              sourceUrl={sourceUrl}
+              sections={sections}
+              user={role === "user"}
+              updateCheck={caps?.update ? <UpdateCheck t={t} update={update} place="phone" /> : undefined}
+              onNavigate={navigate}
+            />
           </div>
         ) : caps === null && !unauthorized && ADMIN_SECTIONS.has(section) ? (
           // Who is asking is not known yet: an admin page waits rather than ask as the wrong one.

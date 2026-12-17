@@ -4,7 +4,7 @@ import test from "node:test";
 import { entryAt, tocEntries } from "./toc.ts";
 import { compareLines, foldRows } from "./diff.ts";
 import { classifyTestText, testFailure } from "./model-test.ts";
-import { countTableRows, emptyPlan, extendPlan, planTokens, splitMarkdown, type Token } from "./markdown.ts";
+import { countTableRows, emptyPlan, extendPlan, headingLabel, PDF_ANCHOR_ID, planTokens, splitMarkdown, type Token } from "./markdown.ts";
 // The vendored parser the page loads as /ui/marked.js.
 import { marked } from "../../../../../../../vendor/web/marked.js";
 
@@ -149,4 +149,28 @@ test("markdown view advances a monotonic headingCursor instead of rescanning all
   assert.match(view, /let headingCursor = 0;/);
   assert.match(view, /while \(headingCursor < plan\.headings\.length && \(plan\.headings\[headingCursor\] as Heading\)\.chunk === index\) headingCursor\+\+;/);
   assert.ok(!/plan\.headings\.map\([\s\S]*?\.filter\(/.test(view), "O(chunks * headings) scan must be gone");
+});
+
+test("PDF internal cross-reference anchors are tightly scoped and keep heading TOC labels clean", () => {
+  assert.equal(PDF_ANCHOR_ID.test("pdf-cite-calo2015robotics"), true);
+  assert.equal(PDF_ANCHOR_ID.test("pdf-p5-y588"), true);
+  assert.equal(PDF_ANCHOR_ID.test("pdf-"), false);
+  assert.equal(PDF_ANCHOR_ID.test("main"), false);
+  assert.equal(PDF_ANCHOR_ID.test("pdf-Upper"), false);
+  assert.equal(PDF_ANCHOR_ID.test("pdf-bad_char"), false);
+  assert.equal(PDF_ANCHOR_ID.test(`pdf-${"a".repeat(81)}`), false);
+  const tokens = lex('## <a id="pdf-section-13"></a>Survey Content\n\nSee \\[[5](#pdf-cite-5)\\].\n');
+  const heading = tokens.find((tok) => tok.type === "heading");
+  assert.ok(heading);
+  assert.equal(headingLabel(heading), "Survey Content");
+  const renderedHtml = html('See \\[[5](#pdf-cite-5)\\].\n\n<a id="pdf-cite-5"></a>\\[5\\] Ryan Calo.');
+  assert.match(renderedHtml, /<a href="#pdf-cite-5">5<\/a>/);
+  assert.match(renderedHtml, /<a id="pdf-cite-5"><\/a>\[5\] Ryan Calo\./);
+  const view = readFileSync(new URL("../components/markdown-view.tsx", import.meta.url), "utf8");
+  assert.match(view, /a\[href\^="#"\]/);
+  assert.match(view, /drawUntil\.current\(/);
+  assert.match(view, /highlightEl\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(view, /anchor-flash/);
+  const md = readFileSync(new URL("./markdown.ts", import.meta.url), "utf8");
+  assert.match(md, /seenAnchors\.has\(value\)/);
 });

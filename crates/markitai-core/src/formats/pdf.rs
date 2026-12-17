@@ -2931,8 +2931,16 @@ fn extract_pages_inner(
     let mut image_places = BTreeMap::new();
     let mut prominent_title = None;
     let mut layout = None;
+    let mut internal_anchors = BTreeMap::new();
     if let Some((all_items, rotations)) = positioned {
         cached_rotations.extend(rotations.keys().copied());
+        let page_frames: BTreeMap<u32, geometry::Frame> = page_geometry
+            .iter()
+            .map(|(&num, (frame, _, _, _))| (num, *frame))
+            .collect();
+        let internal =
+            layout::links::extract_internal_links(pdf, &page_ids, &page_frames, &all_items);
+        internal_anchors = internal.anchors;
         if !image_pages.is_empty() {
             let image_items: Vec<pdf_inspector::TextItem> = all_items
                 .iter()
@@ -2957,7 +2965,7 @@ fn extract_pages_inner(
             });
         }
         if !layout_pages.is_empty() {
-            let layout_items = if layout_pages.len() == positioned_pages.len() {
+            let mut layout_items = if layout_pages.len() == positioned_pages.len() {
                 all_items
             } else {
                 all_items
@@ -2965,6 +2973,12 @@ fn extract_pages_inner(
                     .filter(|item| layout_pages.contains(&item.page))
                     .collect()
             };
+            layout_items.extend(
+                internal
+                    .link_items
+                    .into_iter()
+                    .filter(|item| layout_pages.contains(&item.page)),
+            );
             match layout::Layout::from_items(layout_items, &rotations, &page_geometry) {
                 Ok(built) => layout = Some(built),
                 Err(reason) => {
@@ -3231,6 +3245,13 @@ fn extract_pages_inner(
                 running::strip(edge, &mut page.markdown);
             }
         }
+    }
+    if !internal_anchors.is_empty() {
+        let mut page_refs: Vec<(u32, &mut String)> = extracted_pages
+            .iter_mut()
+            .map(|p| (p.number as u32, &mut p.markdown))
+            .collect();
+        layout::links::inject_anchors_and_clean(&mut page_refs, &internal_anchors);
     }
     // Reviewers' comments follow their pages.
     let comments = annotations::sections(pdf, &page_ids, &fetch_positioned);

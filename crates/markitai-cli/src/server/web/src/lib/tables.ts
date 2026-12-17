@@ -182,6 +182,67 @@ export function freezeColumns(table: HTMLTableElement): void {
   table.classList.add("is-frozen");
 }
 
+/** Release frozen column widths so wrapped cells can reflow cleanly to the viewport. */
+export function unfreezeColumns(table: HTMLTableElement): void {
+  if (!table.classList.contains("is-frozen")) return;
+  table.classList.remove("is-frozen");
+  table.style.removeProperty("width");
+  const head = table.tHead?.rows[0] ?? table.rows[0];
+  if (head) for (const cell of head.cells) cell.style.removeProperty("width");
+}
+
+/** True when switching between wrapped and single-line cells measurably changes a table's layout. */
+export function needsWrapToggle(wrapW: number, wrapH: number, nowrapW: number, nowrapH: number): boolean {
+  return nowrapW > wrapW + 2 || wrapH > nowrapH + 2;
+}
+
+/** Measure whether this table's wrap toggle changes its layout at its current container width. */
+export function syncTableWrapNeed(frame: HTMLElement): void {
+  const scroller = frame.querySelector<HTMLElement>(":scope > .table-scroll");
+  const table = scroller?.querySelector<HTMLTableElement>(":scope > table");
+  if (!scroller || !table) return;
+  const width = Math.round(scroller.clientWidth);
+  if (width <= 0) return;
+  if (frame.dataset.wrapWidth === String(width)) return;
+  frame.dataset.wrapWidth = String(width);
+
+  const wasWrapped = scroller.classList.contains("is-wrapped");
+  if (table.classList.contains("is-frozen")) {
+    frame.classList.toggle("can-wrap", scroller.scrollWidth > scroller.clientWidth + 2);
+    return;
+  }
+  if (!wasWrapped && scroller.scrollWidth <= scroller.clientWidth + 2) {
+    frame.classList.remove("can-wrap");
+    return;
+  }
+
+  const prevScrollLeft = scroller.scrollLeft;
+  const prevScrollTop = scroller.scrollTop;
+  let wrapW: number;
+  let wrapH: number;
+  let nowrapW: number;
+  let nowrapH: number;
+  if (wasWrapped) {
+    wrapW = table.scrollWidth;
+    wrapH = table.scrollHeight;
+    scroller.classList.remove("is-wrapped");
+    nowrapW = table.scrollWidth;
+    nowrapH = table.scrollHeight;
+    scroller.classList.add("is-wrapped");
+  } else {
+    nowrapW = table.scrollWidth;
+    nowrapH = table.scrollHeight;
+    scroller.classList.add("is-wrapped");
+    wrapW = table.scrollWidth;
+    wrapH = table.scrollHeight;
+    scroller.classList.remove("is-wrapped");
+  }
+  scroller.scrollLeft = prevScrollLeft;
+  scroller.scrollTop = prevScrollTop;
+
+  frame.classList.toggle("can-wrap", needsWrapToggle(wrapW, wrapH, nowrapW, nowrapH));
+}
+
 /** Mark the columns whose filled cells are all numeric (header included in the mark). */
 export function markNumericColumns(table: HTMLTableElement, sample = 200): void {
   const rows = [...table.tBodies].flatMap((body) => [...body.rows]).slice(0, sample);

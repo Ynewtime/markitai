@@ -78,6 +78,8 @@ export interface RenderContext {
   fallbackAlt: string;
   tableLabel: string;
   codeLabel: string;
+  /** Shared across chunks of one document so duplicate `<a id="pdf-...">` anchors are deduplicated. */
+  seenAnchors?: Set<string>;
 }
 
 /** A block of marked's token list: only what the chunk plan reads. */
@@ -107,6 +109,7 @@ export interface Libraries {
 
 interface AttributeHook {
   attrName: string;
+  attrValue?: string;
   keepAttr: boolean;
 }
 interface Purify {
@@ -136,10 +139,13 @@ const FORBID_TAGS = [
   // In drawings: anything that loads, embeds a document or animates attributes.
   "image", "feimage", "foreignobject", "animate", "animatecolor", "animatemotion", "animatetransform", "set", "mpath", "tref", "altglyph", "font-face-uri", "cursor",
 ];
-// `id` is kept on drawing elements only (see `drawingIds`).
+// `id` is kept on drawing elements (see `drawingIds`) and validated PDF
+// cross-reference anchors (`<a id="pdf-..."></a>`), never on arbitrary HTML.
 const FORBID_ATTR = ["style", "srcset", "poster", "ping", "target", "name"];
 const SVG_NS = "http://www.w3.org/2000/svg";
 const XLINK_NS = "http://www.w3.org/1999/xlink";
+/** Validated internal PDF destination anchor ids emitted by the PDF converter. */
+export const PDF_ANCHOR_ID = /^pdf-[a-z0-9][a-z0-9-]{0,79}$/;
 
 /** Parse, sanitize and rewrite. Raw HTML never reaches the live document. */
 export async function renderMarkdown(markdown: string, context: RenderContext): Promise<DocumentFragment> {
@@ -315,8 +321,15 @@ function sanitized(purify: Purify, html: string, context: RenderContext, numberi
     if (!style) return;
     for (const [name, value] of presentationFromStyle(style)) if (!node.hasAttribute(name)) node.setAttribute(name, value);
   });
+  const seenAnchors = context.seenAnchors ?? new Set<string>();
   purify.addHook("uponSanitizeAttribute", (node, data) => {
-    if (data.attrName === "id" && node.namespaceURI !== SVG_NS) data.keepAttr = false;
+    if (data.attrName !== "id" || node.namespaceURI === SVG_NS) return;
+    const value = data.attrValue ?? "";
+    if (node.tagName === "A" && PDF_ANCHOR_ID.test(value) && !seenAnchors.has(value)) {
+      seenAnchors.add(value);
+      return;
+    }
+    data.keepAttr = false;
   });
   let fragment: DocumentFragment;
   try {

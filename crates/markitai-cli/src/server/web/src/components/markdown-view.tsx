@@ -26,6 +26,7 @@ import type { ResultDocument } from "../hooks/use-result-document.ts";
 import { compareLines, foldRows, sideBySide, type Comparison, type DiffRow, type SideCell, type SideRow } from "../lib/diff.ts";
 import { download, interceptDownload } from "../lib/download.ts";
 import { basename, fmtBytes, localeTag, readable } from "../lib/format.ts";
+import { scrollBehavior } from "../lib/motion.ts";
 import { cardFacts, parseFrontMatter } from "../lib/frontmatter.ts";
 import {
   type DocumentPlan,
@@ -35,6 +36,7 @@ import {
   countTableRows,
   emptyPlan,
   loadLibraries,
+  PDF_ANCHOR_ID,
   readPiece,
   renderChunk,
   renderMarkdown,
@@ -48,7 +50,19 @@ import { typeset } from "../lib/math.ts";
 import { groupNotices, noticeEntries } from "../lib/notices.ts";
 import { cachedExcerpt, resultKey } from "../lib/results.ts";
 import type { SessionItem } from "../lib/session.ts";
-import { capTables, repairTables, freezeColumns, markNumericColumns, MARKER, ROW_CHUNK, ROW_LIMIT, tableSlice, type CappedTable } from "../lib/tables.ts";
+import {
+  capTables,
+  repairTables,
+  freezeColumns,
+  unfreezeColumns,
+  markNumericColumns,
+  syncTableWrapNeed,
+  MARKER,
+  ROW_CHUNK,
+  ROW_LIMIT,
+  tableSlice,
+  type CappedTable,
+} from "../lib/tables.ts";
 import { entryAt, tocEntries } from "../lib/toc.ts";
 import { FrontCard } from "./front-matter.tsx";
 import { Icon, Logo } from "./icons.tsx";
@@ -209,6 +223,10 @@ export function MarkdownView({
   const pane = useRef<HTMLDivElement>(null);
   /** Draws every chunk up to the given one now (a contents jump past the drawn part). */
   const drawUpTo = useRef<(chunk: number) => void>(() => undefined);
+  /** Incrementally draws remaining chunks across animation slices until `predicate()` succeeds. */
+  const drawUntil = useRef<(predicate: () => boolean) => Promise<void>>(async () => undefined);
+  /** Active cleanup for in-pane fragment jump listeners / highlight timers. */
+  const anchorCleanup = useRef<(() => void) | null>(null);
   const headingEls = useRef<(HTMLElement | null)[]>([]);
   const [headings, setHeadings] = useState<Heading[]>([]);
   const [reading, setReading] = useState(0);
@@ -254,6 +272,7 @@ export function MarkdownView({
       fallbackAlt: t.figureFrom(readable(item.name)),
       tableLabel: t.tableAria,
       codeLabel: t.codeAria,
+      seenAnchors: new Set<string>(),
     };
     // The section being read: the last heading at or above the top of the reading area. The
     // chunk at that line is found by its box (a chunk off screen is never laid out for this),
@@ -312,11 +331,31 @@ export function MarkdownView({
       onRendered?.(target);
     };
 
+    const tableObserver =
+      typeof ResizeObserver === "function"
+        ? new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              const frame = (entry.target as HTMLElement).closest<HTMLElement>(".table-wrap");
+              if (frame) syncTableWrapNeed(frame);
+            }
+          })
+        : null;
+    if (tableObserver) stops.push(() => tableObserver.disconnect());
+    const observeTables = (root: ParentNode, reset = false) => {
+      for (const frame of root.querySelectorAll<HTMLElement>(".table-wrap")) {
+        if (reset) delete frame.dataset.wrapWidth;
+        const scroller = frame.querySelector<HTMLElement>(":scope > .table-scroll");
+        if (scroller) tableObserver?.observe(scroller);
+        syncTableWrapNeed(frame);
+      }
+    };
+
     const kept = takeDrawn(key);
     if (kept) {
       // Shown before: its nodes come back as they were, pictures included.
       drawn = kept;
       target.replaceChildren(...kept.nodes);
+      observeTables(target, true);
       capped.current = kept.capped;
       capHosts.current = kept.capHosts;
       headingEls.current = kept.headings;
@@ -388,7 +427,85 @@ export function MarkdownView({
               const table = wrap.querySelector("table");
               if (!table) continue;
               markNumericColumns(table);
-              if (table.rows.length > TALL_ROWS) wrap.classList.add("is-tall");
+              const isTall = table.rows.length > TALL_ROWS;
+              if (isTall) wrap.classList.add("is-tall");
+              else wrap.classList.add("is-wrapped");
+              const frame = document.createElement("div");
+              const emptyHead = Boolean(
+                table.tHead &&
+                  table.tHead.rows.length > 0 &&
+                  [...table.tHead.rows].every((row) => [...row.cells].every((cell) => !(cell.textContent ?? "").trim())),
+              );
+              frame.className = [
+                "table-wrap",
+                wrap.classList.contains("is-capped") ? "is-capped" : "",
+                emptyHead ? "has-empty-head" : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+              const bar = document.createElement("div");
+              bar.className = "table-bar";
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "table-wrap-btn";
+              btn.setAttribute("aria-pressed", String(!isTall));
+              btn.setAttribute("aria-label", t.tableWrapAria);
+              btn.title = t.tableWrapAria;
+              const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+              svg.setAttribute("width", "15");
+              svg.setAttribute("height", "15");
+              svg.setAttribute("viewBox", "0 0 256 256");
+              svg.setAttribute("fill", "none");
+              svg.setAttribute("stroke", "currentColor");
+              svg.setAttribute("stroke-width", "18");
+              svg.setAttribute("stroke-linecap", "round");
+              svg.setAttribute("stroke-linejoin", "round");
+              svg.setAttribute("aria-hidden", "true");
+              svg.setAttribute("focusable", "false");
+              const l1 = document.createElementNS("http://www.w3.org/2000/svg", "line");
+              l1.setAttribute("x1", "36");
+              l1.setAttribute("y1", "64");
+              l1.setAttribute("x2", "220");
+              l1.setAttribute("y2", "64");
+              const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+              p.setAttribute("d", "M36 128 H184 a32 32 0 0 1 0 64 H136");
+              const poly = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+              poly.setAttribute("points", "156 172 136 192 156 212");
+              const l2 = document.createElementNS("http://www.w3.org/2000/svg", "line");
+              l2.setAttribute("x1", "36");
+              l2.setAttribute("y1", "192");
+              l2.setAttribute("x2", "96");
+              l2.setAttribute("y2", "192");
+              svg.append(l1, p, poly, l2);
+              btn.append(svg);
+              bar.append(btn);
+              // Share the row with an immediately preceding short table caption paragraph when present.
+              let captionCandidate: Element | null = wrap.previousElementSibling;
+              while (
+                captionCandidate &&
+                captionCandidate.tagName === "P" &&
+                !(captionCandidate.textContent ?? "").trim() &&
+                captionCandidate.querySelector("a[id]")
+              ) {
+                captionCandidate = captionCandidate.previousElementSibling;
+              }
+              if (!captionCandidate && target.lastElementChild?.classList.contains("doc-chunk")) {
+                captionCandidate = target.lastElementChild.lastElementChild;
+              }
+              if (
+                captionCandidate instanceof HTMLElement &&
+                captionCandidate.tagName === "P" &&
+                !captionCandidate.querySelector("img, svg, video, pre, table")
+              ) {
+                const captionText = (captionCandidate.textContent ?? "").trim();
+                if (captionText.length > 0 && (captionText.length <= 140 || /^(?:Table|Tab\.|表)\s*[\dA-Za-z]/i.test(captionText))) {
+                  frame.classList.add("has-caption");
+                  bar.classList.add("has-caption");
+                  bar.prepend(captionCandidate);
+                }
+              }
+              wrap.replaceWith(frame);
+              frame.append(bar, wrap);
             }
             const chunk = document.createElement("div");
             chunk.className = "doc-chunk";
@@ -422,6 +539,7 @@ export function MarkdownView({
               }
             }
             target.append(chunk);
+            observeTables(chunk);
             void typeset(chunk);
             void drawDiagrams(chunk, t);
             current.nodes.push(chunk);
@@ -431,6 +549,15 @@ export function MarkdownView({
           drawUpTo.current = (chunk) => {
             while (!stale && next <= chunk && more()) drawOne();
             list();
+          };
+          drawUntil.current = async (predicate) => {
+            while (!stale && !predicate() && more()) {
+              const until = performance.now() + SLICE_MS;
+              do drawOne();
+              while (!stale && !predicate() && more() && performance.now() < until);
+              list();
+              if (!stale && !predicate() && more()) await yieldToMain();
+            }
           };
           if (more()) drawOne();
           list();
@@ -450,6 +577,9 @@ export function MarkdownView({
     return () => {
       stale = true;
       drawUpTo.current = () => undefined;
+      drawUntil.current = async () => undefined;
+      anchorCleanup.current?.();
+      anchorCleanup.current = null;
       for (const stop of stops) stop();
       spying?.removeEventListener("scroll", onScroll);
       for (const kind of UNPIN_EVENTS) spying?.removeEventListener(kind, unpin);
@@ -547,6 +677,10 @@ export function MarkdownView({
       setExpanding((previous) => ({ ...previous, [index]: from }));
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
+    if (wrap instanceof HTMLElement && wrap.classList.contains("table-wrap")) {
+      delete wrap.dataset.wrapWidth;
+      syncTableWrapNeed(wrap);
+    }
   };
 
   // ---- Diff
@@ -638,10 +772,130 @@ export function MarkdownView({
           : `${docName}.html`
       : basename(kept?.name || item.name);
   const onDocumentLink = (event: MouseEvent) => {
-    const link = (event.target as Element | null)?.closest?.("a[data-artifact]");
+    const clicked = event.target as Element | null;
+    const wrapBtn = event.type === "click" ? clicked?.closest?.<HTMLButtonElement>("button.table-wrap-btn") : null;
+    if (wrapBtn) {
+      event.preventDefault();
+      const scroller = wrapBtn.closest<HTMLElement>(".table-wrap")?.querySelector<HTMLElement>(".table-scroll");
+      if (scroller) {
+        const wrapped = scroller.classList.toggle("is-wrapped");
+        wrapBtn.setAttribute("aria-pressed", String(wrapped));
+        if (wrapped) {
+          const table = scroller.querySelector("table");
+          if (table) unfreezeColumns(table);
+        }
+      }
+      return;
+    }
+    const link = clicked?.closest?.("a[data-artifact]");
     const relpath = link?.getAttribute("data-artifact");
-    if (!relpath) return;
-    interceptDownload(event, filePath(item.jobId, relpath), basename(relpath), (error) => onError?.(describe(error).text));
+    if (relpath) {
+      interceptDownload(event, filePath(item.jobId, relpath), basename(relpath), (error) => onError?.(describe(error).text));
+      return;
+    }
+    const anchor = clicked?.closest?.('a[href^="#"]');
+    const rawHref = anchor?.getAttribute("href");
+    if (!rawHref || rawHref.length < 2) return;
+    let id = "";
+    try {
+      id = decodeURIComponent(rawHref.slice(1));
+    } catch {
+      return;
+    }
+    if (!id) return;
+    const root = body.current;
+    const scroller = pane.current;
+    if (!root || !scroller) return;
+    const findTarget = () => {
+      const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id) : id.replace(/["\\]/g, "\\$&");
+      return root.querySelector<HTMLElement>(`[id="${escaped}"]`);
+    };
+    const jumpTo = (target: HTMLElement) => {
+      anchorCleanup.current?.();
+      anchorCleanup.current = null;
+      const highlightEl = ((): HTMLElement => {
+        const block = target.closest<HTMLElement>("h1, h2, h3, h4, h5, h6, li, tr, p");
+        if (block && block.tagName === "P" && !block.textContent?.trim() && block.nextElementSibling instanceof HTMLElement) {
+          return block.nextElementSibling;
+        }
+        return block ?? target;
+      })();
+      const behavior = scrollBehavior();
+      const computeTop = () => {
+        const offset = Math.min(96, scroller.clientHeight * 0.24);
+        return Math.max(0, scroller.scrollTop + highlightEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top - offset);
+      };
+      const beforeTop = scroller.scrollTop;
+      const desiredTop = computeTop();
+      const needsScroll = Math.abs(desiredTop - beforeTop) > 2;
+      const cleanups: (() => void)[] = [];
+      if (needsScroll) {
+        scroller.scrollTo({ top: desiredTop, behavior });
+        if (behavior === "auto") {
+          let raf1 = 0;
+          let raf2 = 0;
+          raf1 = requestAnimationFrame(() => {
+            raf2 = requestAnimationFrame(() => scroller.scrollTo({ top: computeTop(), behavior: "auto" }));
+          });
+          cleanups.push(() => {
+            cancelAnimationFrame(raf1);
+            cancelAnimationFrame(raf2);
+          });
+        } else {
+          const stopSettle = () => {
+            scroller.removeEventListener("scrollend", settle);
+            for (const kind of UNPIN_EVENTS) scroller.removeEventListener(kind, stopSettle);
+            clearTimeout(settleTimer);
+          };
+          const settle = () => {
+            stopSettle();
+            const box = highlightEl.getBoundingClientRect();
+            const frame = scroller.getBoundingClientRect();
+            if (box.top < frame.top || box.bottom > frame.bottom) scroller.scrollTo({ top: computeTop(), behavior: "auto" });
+          };
+          scroller.addEventListener("scrollend", settle, { once: true });
+          for (const kind of UNPIN_EVENTS) scroller.addEventListener(kind, stopSettle, { passive: true, once: true });
+          const settleTimer = window.setTimeout(stopSettle, 900);
+          cleanups.push(stopSettle);
+        }
+      }
+      highlightEl.tabIndex = -1;
+      highlightEl.focus({ preventScroll: true });
+      highlightEl.classList.remove("anchor-flash");
+      if (behavior !== "auto") {
+        void highlightEl.offsetWidth;
+        highlightEl.classList.add("anchor-flash");
+        const clearFlash = () => {
+          highlightEl.classList.remove("anchor-flash");
+          highlightEl.removeEventListener("animationend", clearFlash);
+          clearTimeout(flashTimer);
+        };
+        highlightEl.addEventListener("animationend", clearFlash, { once: true });
+        const flashTimer = window.setTimeout(clearFlash, 1600);
+        cleanups.push(clearFlash);
+      }
+      anchorCleanup.current = () => {
+        for (const stop of cleanups) stop();
+      };
+    };
+    const immediate = findTarget();
+    if (immediate) {
+      event.preventDefault();
+      jumpTo(immediate);
+      return;
+    }
+    if (!PDF_ANCHOR_ID.test(id)) return;
+    event.preventDefault();
+    anchorCleanup.current?.();
+    let cancelled = false;
+    anchorCleanup.current = () => {
+      cancelled = true;
+    };
+    void drawUntil.current(() => cancelled || findTarget() !== null).then(() => {
+      if (cancelled || body.current !== root || pane.current !== scroller) return;
+      const found = findTarget();
+      if (found) jumpTo(found);
+    });
   };
   const words = new Intl.NumberFormat(localeTag(locale));
 

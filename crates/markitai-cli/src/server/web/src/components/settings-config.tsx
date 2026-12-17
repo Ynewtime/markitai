@@ -17,6 +17,7 @@ import type { ConfigDocument } from "../api/types.ts";
 import type { Dict } from "../i18n/index.ts";
 import { compareLines, foldRows } from "../lib/diff.ts";
 import { jsonProblem } from "../lib/config-text.ts";
+import { shortenPath } from "../lib/format.ts";
 import { editorText, fileText, textLayout } from "../lib/line-endings.ts";
 import { toast } from "../lib/toast.ts";
 import { Icon } from "./icons.tsx";
@@ -112,7 +113,7 @@ export function ConfigSettings({
         <h1 id="config-title">{t.navConfig}</h1>
         {doc && !user && (
           <p class="config-path">
-            <code>{doc.path}</code>
+            {doc.path && <code title={doc.path}>{shortenPath(doc.path)}</code>}
             {!doc.exists && <span class="config-new"> · {t.configAbsent}</span>}
           </p>
         )}
@@ -221,9 +222,13 @@ export function ConfigSettings({
         {(stage === "edit" || !doc.read_only) && (
           <div class={stage === "edit" ? "config-actions is-foot" : "config-actions"}>
             {stage === "edit" && (
-              <p id="config-check" class={problem ? "config-check is-error" : "config-check"} aria-live="polite">
-                <Icon name={problem ? "WarningCircle" : "Check"} size={14} />
-                <span>{problem ?? (changed ? t.configValidChanged : t.configValid)}</span>
+              <p
+                id="config-check"
+                class={problem ? "config-check is-error" : !doc.exists && !changed ? "config-check is-muted" : "config-check"}
+                aria-live="polite"
+              >
+                <Icon name={problem ? "WarningCircle" : !doc.exists && !changed ? "Info" : "Check"} size={14} />
+                <span>{problem ?? (!doc.exists && !changed ? t.configNotCreatedHint : changed ? t.configValidChanged : t.configValid)}</span>
               </p>
             )}
             {doc.read_only ? null : stage === "edit" ? (

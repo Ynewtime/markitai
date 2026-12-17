@@ -20,6 +20,7 @@ export interface RequestView {
 }
 
 const NAME = /^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+){1,3}$/;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 /** Only dotted keys with plain values: anything else a backend sends is left out. */
 export function publicSettings(raw: unknown): JobSettings | null {
@@ -131,6 +132,7 @@ export function requestView(
   url: boolean,
   table: PresetTable = BUILTIN_PRESETS,
 ): RequestView | null {
+  if (inputs.some((input) => CONTROL_CHARS.test(input))) return null;
   const words = ["markitai", ...(inputs.length ? inputs.map(inputWord) : ["<files-or-urls>"]), "-o", "output/"];
   const chips: RequestChip[] = [];
   if (settings) {
@@ -144,4 +146,34 @@ export function requestView(
     if (flags.ocr.per_page_routing === false) chips.push({ key: "ocr.per_page_routing", value: "false" });
   } else return null;
   return { command: words.join(" "), words, chips };
+}
+
+/** A directly copy-paste-runnable POSIX shell command for a batch job.
+ * Every submitted target is individually POSIX-quoted in a `for` loop —
+ * never clobbering a local `urls.urls` file, never letting a display label
+ * drop or add unrelated inputs, and rejecting inputs with control characters
+ * (such as embedded newlines) at the copy boundary. */
+export function batchRequestView(
+  items: readonly { name: string; kind: "file" | "url" }[],
+  _label: string | null | undefined,
+  options: JobOptions | null | undefined,
+  settings: JobSettings | null | undefined,
+  table: PresetTable = BUILTIN_PRESETS,
+): RequestView | null {
+  if (items.length === 0) return null;
+  const targets: string[] = [];
+  for (const entry of items) {
+    if (!entry.name || CONTROL_CHARS.test(entry.name)) return null;
+    targets.push(entry.name);
+  }
+  const hasUrl = items.some((entry) => entry.kind === "url");
+  const hasFile = items.some((entry) => entry.kind === "file");
+  if (targets.length === 1) return requestView([targets[0]!], options, settings, hasUrl, table);
+  const base = requestView(["__MARKITAI_TARGET__"], options, settings, hasUrl, table);
+  if (!base) return null;
+  const run = ["markitai", '"$target"', ...base.words.slice(2)].join(" ");
+  const quoted = targets.map((target) => `  ${inputWord(target)}`).join(" \\\n");
+  const note = hasFile ? "# Uploaded file names may need local path edits if they came from subfolders.\n" : "";
+  const command = `${note}for target in \\\n${quoted}\ndo\n  ${run}\ndone`;
+  return { command, words: base.words, chips: base.chips };
 }

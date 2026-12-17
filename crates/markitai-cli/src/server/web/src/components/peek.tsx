@@ -95,8 +95,9 @@ export function Peek(props: PeekProps) {
   const tabs: PeekTab[] = previewable ? (compareAvailable ? ["preview", "compare", "details"] : ["preview", "details"]) : ["details"];
   const tab = tabs.includes(props.tab) ? props.tab : "details";
   const labels: Record<PeekTab, string> = { details: t.peekDetails, preview: t.preview, compare: t.compare };
+  const summary = item === null;
   const [full, setFull] = useState(readFull);
-  const wide = full && !phone;
+  const wide = !summary && full && !phone;
   const toggleFull = useCallback(() => {
     setFull((value) => {
       storeFull(!value);
@@ -149,7 +150,7 @@ export function Peek(props: PeekProps) {
       if (document.querySelector(".confirm-card, .menu, .pdf-card, .toc-sheet")) return;
       const target = event.target as Element | null;
       if (target?.closest?.(".conv-list")) return;
-      if ((event.key === "f" || event.key === "F") && !phone) {
+      if ((event.key === "f" || event.key === "F") && !phone && !summary) {
         event.preventDefault();
         toggleFull();
       } else if ((event.key === "c" || event.key === "C") && tabs.includes("compare")) {
@@ -164,7 +165,7 @@ export function Peek(props: PeekProps) {
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [phone, tab, tabs.join(), onTab, onNext, onPrevious, toggleFull]);
+  }, [phone, summary, tab, tabs.join(), onTab, onNext, onPrevious, toggleFull]);
 
   const onTabKey = (event: KeyboardEvent) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
@@ -278,7 +279,7 @@ export function Peek(props: PeekProps) {
         {pdfOpen && tools && (
           <PdfExportCard t={t} anchor={menuAnchor} furniture={tools.furniture} supervised={props.supervised} onToggle={tools.toggleFurniture} onPrint={tools.exportPdf} onClose={closePdf} />
         )}
-        {!phone && (
+        {!summary && !phone && (
           <button type="button" class="icon-btn" aria-pressed={full} aria-label={t.peekFullScreen} title={`${full ? t.peekExitFullScreen : t.peekFullScreen} (F)`} onClick={toggleFull}>
             <Icon name={full ? "ArrowsInSimple" : "ArrowsOutSimple"} size={15} />
           </button>
@@ -295,7 +296,7 @@ export function Peek(props: PeekProps) {
   const body = (
     <div
       ref={frame}
-      class={`peek${wide ? " is-full" : ""}${phone ? " is-phone" : ""}`}
+      class={`peek${wide ? " is-full" : ""}${summary && !phone ? " is-summary" : ""}${phone ? " is-phone" : ""}`}
       role="dialog"
       aria-modal="true"
       aria-labelledby="peek-title"
@@ -336,7 +337,7 @@ export function Peek(props: PeekProps) {
           <PeekDocument {...props} item={item} mode={tab === "compare" ? "compare" : "preview"} onTools={setTools} barHost={tab === "preview" ? slot : null} compactBar={compactBar} wantFiles={wantFiles} onFilesShown={() => setWantFiles(false)} />
         )}
       </div>
-      {!phone && (
+      {!phone && !summary && (
         <footer class="peek-keys" aria-hidden="true">
           {position && (
             <span>
