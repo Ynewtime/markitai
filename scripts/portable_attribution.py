@@ -7,7 +7,9 @@ import stat
 
 HAYRO_NAMES = ("LICENSE_FOXIT", "CGATS_LICENSE.txt", "CMAP_LICENSE.txt",
                "hayro-interpret-assets-README.md", "README.md")
-PADDLE_NAMES = ("PaddleOCR-LICENSE", "RapidOCR-LICENSE", "README.md", "provenance.json")
+MODEL_LICENSES = ("PaddleOCR-LICENSE", "RapidOCR-LICENSE")
+ENGINE_NOTICES = ("qppocr-LICENSE-APACHE", "qppocr-NOTICE", "malloc_buf-LICENSE-MIT")
+PADDLE_NAMES = MODEL_LICENSES + ENGINE_NOTICES + ("README.md", "provenance.json")
 LIBWEBP_NAMES = ("COPYING", "PATENTS", "README.md")
 RAV1D_NAMES = ("COPYING", "LICENSE-dav1d-rs", "README.md")
 MAX_FILE = 1024 * 1024
@@ -42,16 +44,16 @@ def portable_files(root):
     if (not isinstance(provenance, dict) or provenance.get("schema_version") != 1
             or provenance.get("manifest") != "crates/markitai-core/src/ocr/paddle/models.json"):
         raise RuntimeError("Unsupported portable OCR attribution manifest")
-    entries = provenance.get("licenses")
-    expected = {"PaddleOCR-LICENSE", "RapidOCR-LICENSE"}
-    if (not isinstance(entries, list) or len(entries) != len(expected)
-            or any(not isinstance(item, dict) or not isinstance(item.get("file"), str) for item in entries)
-            or {item.get("file") for item in entries} != expected):
-        raise RuntimeError("Portable OCR attribution inventory differs from provenance")
-    for item in entries:
-        content = files["licenses/paddleocr/" + item["file"]]
-        if len(content) != item.get("bytes") or hashlib.sha256(content).hexdigest() != item.get("sha256"):
-            raise RuntimeError("Portable OCR license bytes differ from provenance")
+    for key, expected in [("licenses", MODEL_LICENSES), ("engine_notices", ENGINE_NOTICES)]:
+        entries = provenance.get(key)
+        if (not isinstance(entries, list) or len(entries) != len(expected)
+                or any(not isinstance(item, dict) or not isinstance(item.get("file"), str) for item in entries)
+                or {item["file"] for item in entries} != set(expected)):
+            raise RuntimeError("Portable OCR attribution inventory differs from provenance")
+        for item in entries:
+            content = files["licenses/paddleocr/" + item["file"]]
+            if len(content) != item.get("bytes") or hashlib.sha256(content).hexdigest() != item.get("sha256"):
+                raise RuntimeError("Portable OCR license bytes differ from provenance")
     return files
 
 

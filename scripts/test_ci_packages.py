@@ -570,7 +570,8 @@ class PackageValidationTests(unittest.TestCase):
         files = package_attribution(source)
         expected = {"licenses/hayro/" + name for name in ["LICENSE_FOXIT", "CGATS_LICENSE.txt", "CMAP_LICENSE.txt",
                     "hayro-interpret-assets-README.md", "README.md"]} | {
-                    "licenses/paddleocr/" + name for name in ["PaddleOCR-LICENSE", "RapidOCR-LICENSE", "README.md", "provenance.json"]} | {
+                    "licenses/paddleocr/" + name for name in ["PaddleOCR-LICENSE", "RapidOCR-LICENSE", "README.md",
+                    "provenance.json", "qppocr-LICENSE-APACHE", "qppocr-NOTICE", "malloc_buf-LICENSE-MIT"]} | {
                     "licenses/libwebp/" + name for name in ["COPYING", "PATENTS", "README.md"]} | {
                     "licenses/rav1d/" + name for name in ["COPYING", "LICENSE-dav1d-rs", "README.md"]}
         self.assertTrue(expected <= set(files))

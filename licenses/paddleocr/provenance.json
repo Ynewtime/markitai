@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "subject": "PaddleOCR models downloaded at run time by the portable OCR engine; not redistributed",
+  "subject": "Portable OCR engine notices and model attribution. Models download at run time.",
   "manifest": "crates/markitai-core/src/ocr/paddle/models.json",
   "mirror": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/",
   "mirror_release": "RapidOCR v3.9.2 (default_models.yaml)",
@@ -24,6 +24,32 @@
       "retrieved": "2026-10-02",
       "bytes": 11422,
       "sha256": "3e0af25fdd06aa9586ae97adb00ea927ebe5a3805ac77d2d3a81ce5f55693333"
+    }
+  ],
+  "engine_notices": [
+    {
+      "project": "qppocr 0.5.0",
+      "license": "Apache-2.0",
+      "file": "qppocr-LICENSE-APACHE",
+      "source_url": "https://raw.githubusercontent.com/qinwenhui/qppocr/5f51e48df8380f6f035c74d01568b28edcdbdd18/LICENSE-APACHE",
+      "bytes": 11345,
+      "sha256": "dd2e0dff0e0e893e4dfbd1c95cf4e8a123e4e4bd2aea200cfd60ec90571f2f15"
+    },
+    {
+      "project": "qppocr 0.5.0",
+      "file": "qppocr-NOTICE",
+      "source_url": "https://raw.githubusercontent.com/qinwenhui/qppocr/5f51e48df8380f6f035c74d01568b28edcdbdd18/NOTICE",
+      "bytes": 1016,
+      "sha256": "464eff06793217da9fa0a2eb43ce05e31237ab9bce996eca1ec47181f0ce2ba7"
+    },
+    {
+      "project": "malloc_buf",
+      "scope": "Supplemental upstream text published after 0.0.6",
+      "license": "MIT",
+      "file": "malloc_buf-LICENSE-MIT",
+      "source_url": "https://raw.githubusercontent.com/SSheldon/malloc_buf/d9a3e539642bd90e07df458d226b19cdfa606863/LICENSE",
+      "bytes": 1071,
+      "sha256": "aced7b57e474a63edb5a724954222bf7659c01ceef0e648a03af799582991db7"
     }
   ],
   "legal_review": "not_performed"

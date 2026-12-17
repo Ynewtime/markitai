@@ -49,8 +49,21 @@ recognizer form the default set (`doctor --fix` installs them, about 45.2 MB);
 names their language. Every digest above, except the qppocr classifier's,
 equals the one RapidOCR 3.9.2 publishes for the file.
 
-The engine uses [qppocr 0.5.0](https://github.com/qinwenhui/qppocr).
-Apple silicon builds also include the `qppocr-metal` runtime and shaders
-by qinwh under the [Apache License 2.0](PaddleOCR-LICENSE). The source
-tree records the upstream archive, its license and Markitai's changes to
-linking, diagnostics and plan caching in `vendor/qppocr-metal/`.
+## Engine and Apple Silicon support
+
+Markitai uses [qppocr 0.5.0](https://github.com/qinwenhui/qppocr/tree/5f51e48df8380f6f035c74d01568b28edcdbdd18)
+by qinwh under the [Apache License 2.0](qppocr-LICENSE-APACHE) option.
+The license and [NOTICE](qppocr-NOTICE) come from the upstream release tag.
+The original sources of `qppocr`, `qppocr-core`, `qppocr-kernels`,
+`qppocr-gpu` and `qppocr-metal` match that tag. The published crates list
+a different Git revision. The Markitai source tree records the upstream
+archive and changes to linking, diagnostics and plan caching in
+`vendor/qppocr-metal/`.
+
+The Apple Silicon backend also uses
+[`block` 0.1.6](https://github.com/SSheldon/rust-block/blob/47178790cfc9d4a8b092051d8b413b78bd31254a/Cargo.toml)
+and [`malloc_buf` 0.0.6](https://github.com/SSheldon/malloc_buf/blob/a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9/Cargo.toml).
+Both manifests credit Steven Sheldon and specify MIT. Neither release tag
+contains a license file. The [MIT text for malloc_buf](malloc_buf-LICENSE-MIT)
+comes from a later commit in that project. Both releases remain flagged
+for review in the per-crate license inventory.

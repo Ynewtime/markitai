@@ -21,12 +21,12 @@ class PortableAttributionTests(unittest.TestCase):
             shutil.copytree(ROOT / "licenses" / name, self.root / "source/licenses" / name)
         self.source = self.root / "source"
 
-    def test_all_fifteen_real_notices_keep_their_original_bytes(self):
+    def test_all_real_notices_keep_their_original_bytes(self):
         files = portable_files(self.source)
         expected = ({"licenses/hayro/" + name for name in HAYRO_NAMES} | {"licenses/paddleocr/" + name for name in PADDLE_NAMES}
                     | {"licenses/libwebp/" + name for name in LIBWEBP_NAMES}
                     | {"licenses/rav1d/" + name for name in RAV1D_NAMES})
-        self.assertEqual(len(expected), 15)
+        self.assertEqual(len(expected), 18)
         self.assertEqual(set(files), expected)
         record = stage_portable_files(self.source, self.root / "package")
         self.assertEqual(set(record), expected)
@@ -65,7 +65,8 @@ class PortableAttributionTests(unittest.TestCase):
             path.write_bytes(content)
 
     def test_same_length_license_damage_is_rejected(self):
-        for name in ["PaddleOCR-LICENSE", "RapidOCR-LICENSE"]:
+        for name in ["PaddleOCR-LICENSE", "RapidOCR-LICENSE", "qppocr-LICENSE-APACHE",
+                     "qppocr-NOTICE", "malloc_buf-LICENSE-MIT"]:
             path = self.source / "licenses/paddleocr" / name
             original = path.read_bytes()
             path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
@@ -76,11 +77,14 @@ class PortableAttributionTests(unittest.TestCase):
     def test_manifest_cannot_change_the_license_inventory(self):
         path = self.source / "licenses/paddleocr/provenance.json"
         original = json.loads(path.read_bytes())
-        for replacement in [[], original["licenses"] * 2, [{"file": "../outside"}], [{"file": []}]]:
-            changed = dict(original, licenses=replacement)
-            path.write_text(json.dumps(changed), encoding="utf-8")
-            with self.assertRaises(RuntimeError):
-                portable_files(self.source)
+        for key in ["licenses", "engine_notices"]:
+            rest = original[key][1:]
+            for replacement in [[], original[key] * 2, [rest[0], *rest],
+                                [{"file": "../outside"}, *rest], [{"file": []}, *rest]]:
+                changed = {**original, key: replacement}
+                path.write_text(json.dumps(changed), encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    portable_files(self.source)
 
     def test_oversized_and_nonregular_notices_are_rejected(self):
         path = self.source / "licenses/hayro/CGATS_LICENSE.txt"

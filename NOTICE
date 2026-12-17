@@ -79,6 +79,7 @@ uses its .dist-info/licenses/ directory). Three historical objc2-family MIT
 notices remain explicitly review-needed. This collection does not complete a
 legal review or resolve the upstream Apple SDK licensing discussion.
 
-The Apple Silicon portable OCR implementation uses the qppocr-metal 0.5.0
-runtime and shaders by qinwh under Apache-2.0. Attribution, license, source
-hashes and local changes are recorded in vendor/qppocr-metal/.
+Portable OCR uses qppocr 0.5.0 by qinwh under Apache-2.0, including the
+qppocr-metal runtime and shaders on Apple Silicon. See licenses/paddleocr/
+for the upstream license, NOTICE and support library attribution. The source
+tree records the modified Metal backend and its provenance in vendor/qppocr-metal/.
