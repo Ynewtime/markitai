@@ -276,7 +276,7 @@ fn visibility_warning(text: &str) -> bool {
 /// text left out. The original PDF and its image payloads are never changed;
 /// a page read from its OCR layer is not touched.
 pub(super) fn apply(
-    bytes: &[u8],
+    mut background: super::Background<'_>,
     max_pages: Option<usize>,
     mode: Mode,
     pages: &mut PdfPages,
@@ -305,6 +305,12 @@ pub(super) fn apply(
         Mode::Remove => "remove",
         _ => "warn",
     };
+    // Only a transferred object graph has the same page mapping and
+    // geometry as the title pass. A reloaded document must start fresh.
+    background
+        .pages
+        .retain(|page, _| source.is_some() && selected.contains(page));
+    let bytes = background.bytes;
     let source = match source.map_or_else(|| lopdf::Document::load_mem(bytes), Ok) {
         Ok(source) => source,
         Err(_) => {
@@ -351,6 +357,12 @@ pub(super) fn apply(
             reports.insert(number, report);
             continue;
         };
+        // Check for paint while the original, bounded operations are still
+        // available. The probe inserts colour operators of its own.
+        let painted = inspection
+            .signals
+            .contains("white text")
+            .then(|| has_background(&source, &resources, &content));
         let mut probe_resources = resources.clone();
         let mut rewriter = Rewriter::new(
             &source,
@@ -367,6 +379,8 @@ pub(super) fn apply(
             &mut BTreeSet::new(),
             0,
         );
+        let page_only = rewriter.streams == 1;
+        let form_labels = std::mem::take(&mut rewriter.form_labels);
         let kinds = std::mem::take(&mut rewriter.kinds);
         match outcome {
             Ok((probe, _)) => {
@@ -378,12 +392,31 @@ pub(super) fn apply(
                     page.set("Contents", stream);
                     page.set("Resources", probe_resources);
                 }
+                // If the probe found white text that inspection did not,
+                // use the original bounded walk rather than assuming white paper.
+                let painted = painted.unwrap_or_else(|| {
+                    kinds.contains(&"white text")
+                        && Background {
+                            pdf: &source,
+                            bytes: 0,
+                            streams: 0,
+                        }
+                        .content(
+                            content.streams.bytes(),
+                            &[&resources],
+                            &mut BTreeSet::new(),
+                            0,
+                        )
+                });
                 probed.insert(
                     number,
                     ProbedPage {
                         streams: content.streams,
                         resources,
                         kinds,
+                        painted,
+                        page_only,
+                        form_labels,
                     },
                 );
                 ids.insert(number, id);
@@ -394,7 +427,11 @@ pub(super) fn apply(
         }
         reports.insert(number, report);
     }
-    let runs = probe_runs(probe_document, bytes.len(), &probed, &ids);
+    let runs = probe_runs(probe_document, bytes.len(), &mut probed, &ids);
+    let muted = runs
+        .as_ref()
+        .and_then(|runs| muted_form_labels(&source, bytes.len(), &probed, &ids, runs))
+        .unwrap_or_default();
     // Second pass: the runs judged hidden become invisible (`Tr` 3 or 7, as
     // the reader leaves out), keeping every advance.
     // Form and content streams are always new objects. Stage these
@@ -409,7 +446,6 @@ pub(super) fn apply(
     // page whose only suspicious runs are invisible ones keeps its signal.
     let mut checked = BTreeSet::new();
     let mut quoted: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let mut background = super::Background::new(bytes);
     // A page that goes to OCR is not read from its text layer: its
     // invisible text (a rejected scan layer) is not quoted.
     let to_ocr: BTreeSet<u32> = pages
@@ -424,6 +460,9 @@ pub(super) fn apply(
             streams,
             mut resources,
             kinds,
+            painted,
+            page_only,
+            ..
         },
     ) in probed
     {
@@ -433,23 +472,30 @@ pub(super) fn apply(
             .expect("every probed page has a report");
         let frame = super::geometry::frame(&source, id);
         let page_runs = runs.as_ref().and_then(|runs| runs.get(&number));
-        let painted = kinds.contains(&"white text") && has_background(&source, id, streams.bytes());
-        let mut hidden = BTreeSet::new();
+        let mut edits = BTreeMap::new();
         let mut texts = Vec::new();
         for (index, kind) in kinds.iter().enumerate() {
             let run = page_runs.and_then(|runs| runs.get(&index));
             let hides = match *kind {
                 super::INVISIBLE_RENDERING => true,
+                "white text" if !painted => true,
                 "white text" => {
-                    let under = if painted {
-                        run.zip(frame.as_ref())
-                            .and_then(|(run, frame)| background.under(run, frame))
-                    } else {
-                        // Nothing is painted on the page: white on white.
-                        Some(1.0)
-                    };
+                    let under = run
+                        .zip(frame.as_ref())
+                        .and_then(|(run, frame)| background.under(run, frame));
                     match under {
-                        Some(under) => under > super::Background::WHITE,
+                        Some(under) if under > super::Background::WHITE => true,
+                        Some(under) => {
+                            // Require a visible increase over the muted rendering,
+                            // beyond one level of 8-bit quantisation.
+                            if muted
+                                .get(&(number, index))
+                                .is_some_and(|without| under - without > 1.0 / 255.0)
+                            {
+                                edits.insert(index, Edit::FormLabel);
+                            }
+                            false
+                        }
                         None if mode == Mode::Remove => true,
                         None => {
                             report.notes.insert(
@@ -462,7 +508,7 @@ pub(super) fn apply(
                 _ => true,
             };
             if hides {
-                hidden.insert(index);
+                edits.insert(index, Edit::Hide);
                 if *kind == super::INVISIBLE_RENDERING && to_ocr.contains(&number) {
                     continue;
                 }
@@ -474,12 +520,26 @@ pub(super) fn apply(
                 }
             }
         }
+        // The filter visits each page once, in order.
+        background.pages.remove(&number);
+        // A complete, single-stream probe with no hidden runs has nothing
+        // to rewrite. Still charge the filter's bytes so later pages have
+        // exactly the same budget. Forms and uncertain paint take both passes.
+        if page_only
+            && edits.is_empty()
+            && report.notes.is_empty()
+            && streams.bytes().len() <= MAX_REWRITE_BYTES.saturating_sub(global_bytes)
+        {
+            global_bytes += streams.bytes().len();
+            checked.insert(number);
+            continue;
+        }
         let outcome = Rewriter::new(
             &source,
             &mut additions,
             &mut global_bytes,
             report,
-            Pass::Filter(&hidden),
+            Pass::Filter(&edits),
         )
         .content(
             streams.bytes(),
@@ -536,7 +596,7 @@ pub(super) fn apply(
         let reread = rewritten
             .save_to(&mut buffer)
             .ok()
-            .and_then(|_| super::extract_pages_inner(&buffer.bytes, max_pages, false, trust).ok());
+            .and_then(|_| super::extract_pages_inner(&buffer.bytes, max_pages, None, trust).ok());
         if let Some((mut reread, _)) = reread {
             let mut by_page: BTreeMap<_, _> = reread
                 .pages
@@ -664,22 +724,104 @@ struct ProbedPage {
     streams: pdf_inspector::PageContent,
     resources: Dictionary,
     kinds: Vec<&'static str>,
+    painted: bool,
+    page_only: bool,
+    form_labels: Vec<usize>,
 }
 
-/// Each probed page's suspicious runs as the positioned reader reads them,
-/// by their index: the first item painted in a run's colour. A run merged
-/// into another item has no entry. `None` when the probe cannot be read.
-/// Only the probed pages are written and read: the probe document's page
-/// tree holds just them, so a long document is not read twice for a page.
-fn probe_runs(
-    mut probe: Document,
+/// Compare whole lines with their own ink removed. Only vertically
+/// disjoint labels share a view, so one cannot account for another's
+/// contrast. Grid lines and opaque objects are unchanged in both views.
+fn muted_form_labels(
+    source: &Document,
     input_bytes: usize,
     probed: &BTreeMap<u32, ProbedPage>,
     ids: &BTreeMap<u32, ObjectId>,
-) -> Option<BTreeMap<u32, BTreeMap<usize, pdf_inspector::TextItem>>> {
-    if probed.is_empty() {
-        return None;
+    runs: &ProbeRuns,
+) -> Option<BTreeMap<(u32, usize), f32>> {
+    let mut views = BTreeMap::new();
+    let mut labels = Vec::new();
+    let mut draft = None;
+    let mut rewritten = 0;
+    let mut remaining = MAX_REWRITE_BYTES;
+    for (&number, page) in probed {
+        if !page.painted || page.form_labels.is_empty() {
+            continue;
+        }
+        let id = ids[&number];
+        let Some(frame) = super::geometry::frame(source, id) else {
+            continue;
+        };
+        // Bound both the copies of the source page and their 36 dpi RGB
+        // renders. Where the check cannot run, retain the reader's omission.
+        let scale = super::Background::DPI / 72.;
+        let width = (f64::from(frame.width) * scale).ceil() as usize;
+        let height = (f64::from(frame.height) * scale).ceil() as usize;
+        let cost = input_bytes.saturating_add(width.saturating_mul(height).saturating_mul(3));
+        if cost > remaining {
+            continue;
+        }
+        remaining -= cost;
+        let draft = draft.get_or_insert_with(|| source.clone());
+        let mut resources = page.resources.clone();
+        let mut report = Report::default();
+        let edits = page
+            .form_labels
+            .iter()
+            .map(|&i| (i, Edit::Hide))
+            .collect::<BTreeMap<_, _>>();
+        let (content, changed) = Rewriter::new(
+            source,
+            draft,
+            &mut rewritten,
+            &mut report,
+            Pass::Filter(&edits),
+        )
+        .content(
+            page.streams.bytes(),
+            None,
+            &mut resources,
+            GraphicsState::default(),
+            &mut BTreeSet::new(),
+            0,
+        )
+        .ok()?;
+        if !changed || report.filtered != edits.len() || !report.notes.is_empty() {
+            continue;
+        }
+        let stream = draft
+            .try_add_object(Stream::new(Dictionary::new(), content.encode().ok()?))
+            .ok()?;
+        let view = draft.get_dictionary_mut(id).ok()?;
+        view.set("Contents", stream);
+        view.set("Resources", resources);
+        let slot = u32::try_from(views.len()).ok()?.checked_add(1)?;
+        views.insert(slot, id);
+        labels.push((number, slot, frame));
     }
+    let bytes = probe_bytes(draft?, input_bytes, &views)?;
+    let mut background = super::Background::new(&bytes);
+    let mut means = BTreeMap::new();
+    for (number, slot, frame) in labels {
+        for &index in &probed[&number].form_labels {
+            let mut item = runs.get(&number)?.get(&index)?.clone();
+            item.page = slot;
+            if let Some(mean) = background.under(&item, &frame) {
+                means.insert((number, index), mean);
+            }
+        }
+        background.pages.remove(&slot);
+    }
+    Some(means)
+}
+
+type ProbeRuns = BTreeMap<u32, BTreeMap<usize, pdf_inspector::TextItem>>;
+
+fn probe_bytes(
+    mut probe: Document,
+    input_bytes: usize,
+    ids: &BTreeMap<u32, ObjectId>,
+) -> Option<Vec<u8>> {
     let root = probe
         .catalog()
         .ok()?
@@ -687,8 +829,6 @@ fn probe_runs(
         .ok()?
         .as_reference()
         .ok()?;
-    // Page numbers in the probe, in page order, to the original numbers.
-    let original: Vec<u32> = ids.keys().copied().collect();
     for &id in ids.values() {
         // What the page inherits from the nodes it leaves behind.
         let mut inherited = Vec::new();
@@ -736,34 +876,104 @@ fn probe_runs(
         limit: input_bytes.saturating_add(MAX_REWRITE_BYTES),
     };
     probe.save_to(&mut buffer).ok()?;
-    let loaded = pdf_inspector::LoadedPdf::load_mem(&buffer.bytes).ok()?;
+    Some(buffer.bytes)
+}
+
+/// Each probed page's suspicious runs as the positioned reader reads them,
+/// by their index: the first item painted in a run's colour. A run merged
+/// into another item has no entry. `None` when the probe cannot be read.
+/// Only the probed pages are written and read: the probe document's page
+/// tree holds just them, so a long document is not read twice for a page.
+fn probe_runs(
+    probe: Document,
+    input_bytes: usize,
+    probed: &mut BTreeMap<u32, ProbedPage>,
+    ids: &BTreeMap<u32, ObjectId>,
+) -> Option<ProbeRuns> {
+    if probed.is_empty() {
+        return None;
+    }
+    let original: Vec<u32> = ids.keys().copied().collect();
+    let bytes = probe_bytes(probe, input_bytes, ids)?;
+    let loaded = pdf_inspector::LoadedPdf::load_mem(&bytes).ok()?;
     let (items, rotations) = loaded
         .text_with_positions_and_rotations(None, pdf_inspector::PositionOptions::new())
         .ok()?;
-    let mut runs: BTreeMap<u32, BTreeMap<usize, pdf_inspector::TextItem>> = BTreeMap::new();
+    let mut runs = ProbeRuns::new();
+    let mut rows = BTreeMap::<u32, Vec<_>>::new();
     for mut item in items {
-        // A turned page's items are not in the frame its render is sampled in.
         if rotations.contains_key(&item.page) {
             continue;
         }
         let Some(&number) = original.get((item.page as usize).wrapping_sub(1)) else {
             continue;
         };
-        let Some([r, g, b]) = item.fill_color else {
-            continue;
-        };
-        let value = (usize::from(r) << 16) | (usize::from(g) << 8) | usize::from(b);
         let Some(page) = probed.get(&number) else {
             continue;
         };
-        if value == 0 || value > page.kinds.len() {
+        let index = item.fill_color.and_then(|[r, g, b]| {
+            let value = (usize::from(r) << 16) | (usize::from(g) << 8) | usize::from(b);
+            value.checked_sub(1).filter(|&i| i < page.kinds.len())
+        });
+        if !page.form_labels.is_empty() && item.font_size > 0. && !item.text.trim().is_empty() {
+            rows.entry(number).or_default().push((
+                item.y,
+                item.y + item.height,
+                item.font_size,
+                index,
+            ));
+        }
+        if let Some(index) = index {
+            item.page = number;
+            runs.entry(number).or_default().entry(index).or_insert(item);
+        }
+    }
+    for (number, page) in probed {
+        if page.form_labels.is_empty() {
             continue;
         }
-        item.page = number;
-        runs.entry(number)
-            .or_default()
-            .entry(value - 1)
-            .or_insert(item);
+        // A merged run only carries its first operator's colour. If
+        // any Form label lacks its own position we cannot safely unmask
+        // its neighbours: doing so could restore just the first letter.
+        if !runs
+            .get(number)
+            .is_some_and(|positions| page.form_labels.iter().all(|i| positions.contains_key(i)))
+        {
+            page.form_labels.clear();
+            continue;
+        }
+        let Some(lines) = rows.get_mut(number) else {
+            page.form_labels.clear();
+            continue;
+        };
+        // Small icon captions and diagram nodes are not body paragraphs.
+        // A candidate must be at least as large as a typical text run
+        // and occupy a line on its own. Compare in rendered pixel rows.
+        let mut sizes: Vec<_> = lines.iter().map(|row| row.2).collect();
+        let mid = sizes.len() / 2;
+        let typical = *sizes.select_nth_unstable_by(mid, f32::total_cmp).1;
+        lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let gap = (72. / super::Background::DPI) as f32;
+        let mut previous = f32::NEG_INFINITY;
+        let mut alone = BTreeSet::new();
+        for (i, &(start, end, size, index)) in lines.iter().enumerate() {
+            let stop = end + gap;
+            if let Some(index) = index
+                && size >= typical
+                && start >= previous
+                && lines.get(i + 1).is_none_or(|next| next.0 >= stop)
+                && runs[number][&index]
+                    .text
+                    .chars()
+                    .filter(|ch| ch.is_alphabetic())
+                    .nth(1)
+                    .is_some()
+            {
+                alone.insert(index);
+            }
+            previous = previous.max(stop);
+        }
+        page.form_labels.retain(|index| alone.contains(index));
     }
     Some(runs)
 }
@@ -861,21 +1071,15 @@ pub(super) fn normalize_inherited_resources(
 /// Whiteness alone proves nothing on a page with a painted background.
 /// Abstain for any path/image/shading/pattern paint, including Forms. This is
 /// intentionally conservative rather than approximating coverage rectangles.
-fn has_background(pdf: &Document, id: ObjectId, bytes: &[u8]) -> bool {
-    let Ok(resources) = page_resources(pdf, id) else {
-        return true;
-    };
+fn has_background(pdf: &Document, resources: &Dictionary, page: &super::PageContent) -> bool {
+    // Page inspection has already checked the root stream and operation
+    // bounds. Charge those bytes before resolving any nested forms.
     Background {
         pdf,
-        bytes: 0,
-        streams: 0,
+        bytes: page.streams.bytes().len(),
+        streams: 1,
     }
-    .content(
-        bytes,
-        &resources.into_iter().collect::<Vec<_>>(),
-        &mut BTreeSet::new(),
-        0,
-    )
+    .painted(&page.operations, &[resources], &mut BTreeSet::new(), 0)
 }
 
 struct Background<'a> {
@@ -902,10 +1106,20 @@ impl Background<'_> {
         let Ok(content) = Content::decode(bytes) else {
             return true;
         };
+        self.painted(&content, resources, seen, depth)
+    }
+
+    fn painted(
+        &mut self,
+        content: &Content,
+        resources: &[&Dictionary],
+        seen: &mut BTreeSet<ObjectId>,
+        depth: usize,
+    ) -> bool {
         if content.operations.len() > MAX_CONTENT_OPERATIONS {
             return true;
         }
-        for op in content.operations {
+        for op in &content.operations {
             if matches!(
                 op.operator.as_str(),
                 "S" | "s"
@@ -966,14 +1180,20 @@ impl Background<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Edit {
+    Hide,
+    FormLabel,
+}
+
 /// What a [`Rewriter`] pass does with the page's show operators.
 #[derive(Clone, Copy)]
 enum Pass<'a> {
     /// Paints each suspicious run in its [`probe_color`] (visible, so the
     /// positioned reader reads it) and every other run black.
     Probe,
-    /// Makes the suspicious runs with these indices invisible.
-    Filter(&'a BTreeSet<usize>),
+    /// Apply the visibility decisions for individual show operators.
+    Filter(&'a BTreeMap<usize, Edit>),
 }
 
 struct Rewriter<'a> {
@@ -988,6 +1208,7 @@ struct Rewriter<'a> {
     /// Why each suspicious run met so far is suspicious, by its index in
     /// content order (Forms walked per invocation), the same in both passes.
     kinds: Vec<&'static str>,
+    form_labels: Vec<usize>,
 }
 
 impl<'a> Rewriter<'a> {
@@ -1008,6 +1229,7 @@ impl<'a> Rewriter<'a> {
             report,
             pass,
             kinds: Vec::new(),
+            form_labels: Vec::new(),
         }
     }
 
@@ -1075,6 +1297,13 @@ impl<'a> Rewriter<'a> {
                     self.kinds.push(reason);
                     match self.pass {
                         Pass::Probe => {
+                            if depth > 0
+                                && reason == "white text"
+                                && state.unknown().is_none()
+                                && matches!(state.render_mode, 0 | 4)
+                            {
+                                self.form_labels.push(index);
+                            }
                             let color = probe_color(index)
                                 .map_or([0.0; 3], |c| c.map(|v| f32::from(v) / 255.0));
                             operations.push(Operation::new(
@@ -1092,20 +1321,37 @@ impl<'a> Rewriter<'a> {
                             changed = true;
                             continue;
                         }
-                        Pass::Filter(hidden) => {
+                        Pass::Filter(edits) => {
                             if matches!(state.render_mode, 3 | 7) {
                                 // Already omitted by the native reader.
                             } else if reason == "white text" && state.unknown().is_some() {
                                 self.report
                                     .notes
                                     .insert("white text in an unknown paint was retained");
-                            } else if hidden.contains(&index) {
-                                let mode = if state.render_mode >= 4 { 7 } else { 3 };
+                            } else if let Some(edit) = edits.get(&index) {
+                                let mode = match edit {
+                                    Edit::Hide => {
+                                        self.report.filtered += 1;
+                                        if state.render_mode >= 4 { 7 } else { 3 }
+                                    }
+                                    // The native Form reader discards white fills
+                                    // regardless of the background. For this verified
+                                    // label only, read the stroke equivalent in the
+                                    // private text pass, preserving clips and advances.
+                                    Edit::FormLabel
+                                        if depth > 0 && matches!(state.render_mode, 0 | 4) =>
+                                    {
+                                        state.render_mode + 1
+                                    }
+                                    Edit::FormLabel => {
+                                        operations.push(op);
+                                        continue;
+                                    }
+                                };
                                 operations.push(Operation::new("Tr", vec![mode.into()]));
                                 operations.push(op);
                                 operations
                                     .push(Operation::new("Tr", vec![state.render_mode.into()]));
-                                self.report.filtered += 1;
                                 changed = true;
                                 continue;
                             }
@@ -1238,7 +1484,7 @@ mod position_tests {
         let mut resources = page_resources(&source, page).unwrap().unwrap().clone();
         let mut total = 0;
         let mut report = Report::default();
-        let hidden = BTreeSet::from([0, 1]);
+        let hidden = BTreeMap::from([(0, Edit::Hide), (1, Edit::Hide)]);
         let (rewritten, changed) = Rewriter::new(
             &source,
             &mut output,

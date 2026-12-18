@@ -1,4 +1,4 @@
-//! Tables continued across page breaks, joined in the assembled Markdown.
+//! Tables continued across page breaks, joined unless page provenance is requested.
 //!
 //! A table that a page break cuts is read page by page, so each page's part
 //! comes out as a table of its own. The part opening the next page continues
@@ -177,14 +177,16 @@ fn ending_table(page: usize, text: &str, furniture: &Furniture) -> Option<Open> 
 /// `next` when that continues it, and removes them from `next`. A repeated
 /// header row is dropped; otherwise the continuation's first row is a body
 /// row. `geometric` (layout found the same column borders) counts only when
-/// no running header or footer stands between the two. Returns whether
-/// `next` holds nothing but running headers and footers afterwards.
+/// no running header or footer stands between the two. With page provenance
+/// the rows stay in place. Returns whether the continuation is the last
+/// block of `next` apart from running headers and footers.
 fn join(
     open: &mut Open,
     owner: &mut String,
     next: &mut String,
     geometric: bool,
     furniture: &Furniture,
+    keep_table_pages: bool,
 ) -> Option<bool> {
     let ranges = blocks(next);
     let headers = ranges
@@ -192,7 +194,8 @@ fn join(
         .take_while(|range| furniture.head(&next[(*range).clone()]))
         .count();
     let opening = ranges.get(headers)?.clone();
-    let table = rows(&next[opening.clone()])?;
+    let block = &next[opening.clone()];
+    let table = rows(block)?;
     let first = cells(table[0])?;
     let header = &open.header;
     let repeated = header.len() == first.len()
@@ -201,6 +204,21 @@ fn join(
     let geometric = geometric && !open.footed && headers == 0;
     if header.len() != first.len() || header.len() < 2 || !(repeated || geometric) {
         return None;
+    }
+    if keep_table_pages {
+        let ends_page = ranges[headers + 1..]
+            .iter()
+            .all(|r| furniture.foot(&next[r.clone()]));
+        if !repeated {
+            // A continuation with no printed heading starts with data.
+            // Give it an empty Markdown header instead of promoting the
+            // first record or copying links and anchors from another page.
+            let empty = "|".repeat(header.len() + 1);
+            let prefix = format!("{empty}\n{}\n{}", table[1], table[0]);
+            let end = opening.start + block.find('\n')? + 1 + table[1].len();
+            next.replace_range(opening.start..end, &prefix);
+        }
+        return Some(ends_page);
     }
     let mut appended = String::new();
     for row in std::iter::once(table[0])
@@ -222,11 +240,11 @@ fn join(
     }))
 }
 
-/// Joins tables continued across page breaks: the rows of a page's opening
-/// table move to the table ending the previous page, or the page before it
+/// Handles tables continued across page breaks. By default the rows of a page's
+/// opening table move to the table ending the previous page, or the page before it
 /// when the pages between gave all their table rows to it. The open table's
 /// end is kept, so a table over many pages is not read again for each.
-pub(super) fn join_tables(pages: &mut [PdfPage]) {
+pub(super) fn assemble_tables(pages: &mut [PdfPage], keep_table_pages: bool) {
     let furniture = Furniture::new(pages);
     let mut open: Option<Open> = None;
     for index in 0..pages.len() {
@@ -244,6 +262,7 @@ pub(super) fn join_tables(pages: &mut [PdfPage]) {
                 &mut page.markdown,
                 geometric,
                 &furniture,
+                keep_table_pages,
             ) == Some(true)
             {
                 continue;
@@ -285,6 +304,7 @@ mod tests {
     fn assemble(pages: Vec<PdfPage>) -> Document {
         PdfPages {
             pages,
+            keep_table_pages: false,
             separators: Default::default(),
             document: Document::default(),
             comments: Default::default(),

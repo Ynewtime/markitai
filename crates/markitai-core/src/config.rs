@@ -68,10 +68,14 @@ pub fn schema() -> &'static Value {
 }
 
 pub fn defaults() -> Value {
+    normalized_defaults().clone()
+}
+
+fn normalized_defaults() -> &'static Value {
     static DEFAULTS: OnceLock<Value> = OnceLock::new();
-    DEFAULTS
-        .get_or_init(|| normalize(&json!({})).expect("embedded defaults satisfy their contract"))
-        .clone()
+    DEFAULTS.get_or_init(|| {
+        normalize_config(&json!({}), None).expect("embedded defaults satisfy their contract")
+    })
 }
 
 /// Recursively merge objects; arrays and scalar values replace the previous value.
@@ -344,7 +348,11 @@ pub fn normalize(value: &Value) -> Result<Value> {
     for note in crate::llm::sampling_notes(value) {
         warn_once(note);
     }
-    let value = normalize_node(value, schema(), "")?;
+    normalize_config(value, Some(normalized_defaults()))
+}
+
+fn normalize_config(value: &Value, defaults: Option<&Value>) -> Result<Value> {
+    let value = normalize_with_defaults(value, schema(), "", defaults)?;
     validate_fetch(&value["fetch"])?;
     log_policy::validate(&value["log"])?;
     Ok(value)
@@ -675,6 +683,15 @@ fn dereference(node: &Value) -> &Value {
 }
 
 fn normalize_node(value: &Value, node: &Value, path: &str) -> Result<Value> {
+    normalize_with_defaults(value, node, path, None)
+}
+
+fn normalize_with_defaults(
+    value: &Value,
+    node: &Value,
+    path: &str,
+    defaults: Option<&Value>,
+) -> Result<Value> {
     let node = dereference(node);
     if let Some(alternatives) = node.get("anyOf").and_then(Value::as_array) {
         let mut first_error = None;
@@ -739,13 +756,39 @@ fn normalize_node(value: &Value, node: &Value, path: &str) -> Result<Value> {
                 .ok_or_else(|| invalid(path, "must be an object"))?;
             let mut result = Map::new();
             if let Some(properties) = node.get("properties").and_then(Value::as_object) {
+                // The template contains only validated schema defaults, never
+                // a previous request. Keep schema order and validate every
+                // explicit value (including null) just as on the cold path.
+                if values.is_empty()
+                    && let Some(defaults) = defaults
+                {
+                    return Ok(defaults.clone());
+                }
                 for (key, field) in properties {
+                    let provided = values.get(key);
+                    let prepared = defaults.and_then(|d| d.get(key));
+                    if provided.is_none()
+                        && let Some(ready) = prepared
+                    {
+                        result.insert(key.clone(), ready.clone());
+                        continue;
+                    }
                     let path = child_path(path, key);
-                    let value = values
-                        .get(key)
+                    let value = provided
                         .or_else(|| field.get("default"))
                         .ok_or_else(|| invalid(&path, "is required"))?;
-                    result.insert(key.clone(), normalize_node(value, field, &path)?);
+                    // Explicit objects replace, rather than merge with, a
+                    // nonempty object default. Only {} is a safe template.
+                    let child = prepared.filter(|_| {
+                        field
+                            .get("default")
+                            .and_then(Value::as_object)
+                            .is_some_and(Map::is_empty)
+                    });
+                    result.insert(
+                        key.clone(),
+                        normalize_with_defaults(value, field, &path, child)?,
+                    );
                 }
                 // Internal: a service hides where this model is served from
                 // the failures it reports (see `llm::Deployment`). Like any
@@ -1212,6 +1255,12 @@ pub fn enabled(config: &Value, path: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Rows must stay with their source page whenever the output names that page.
+/// RAG carries its own page markers even if the normal comments are disabled.
+pub(crate) fn keeps_page_markers(config: &Value) -> bool {
+    config["output"]["page_markers"] == true || config["output"]["profile"] == "rag"
+}
+
 /// Translate the public dotted/indexed key syntax into an escaped JSON pointer.
 pub fn key_pointer(key: &str) -> Result<String> {
     let mut tokens = Vec::new();
@@ -1620,6 +1669,34 @@ mod tests {
             .is_err()
         );
         assert!(normalize_model("MissingConfig", &json!({})).is_err());
+    }
+
+    #[test]
+    fn prevalidated_defaults_match_fresh_normalization_for_values_and_errors() {
+        let check = |raw: &Value| {
+            let cold = normalize_config(raw, None).map_err(|e| e.to_string());
+            let warm = normalize(raw).map_err(|e| e.to_string());
+            assert_eq!(warm, cold, "{raw}");
+        };
+        check(&json!({}));
+        check(&defaults());
+        for section in schema()["properties"].as_object().unwrap().keys() {
+            for value in [json!(null), json!({}), json!({"unknown": true}), json!(0)] {
+                check(&json!({section: value}));
+            }
+        }
+        for raw in [
+            json!({"cache":{"enabled":"no"}, "output":{"filename":"a.md", "reserved_stem":"a"}}),
+            json!({"output":{"filename":0}, "image":false}),
+            json!({"fetch":{"policy":{"local_only_patterns":["bad/cidr"]}}}),
+            json!({"presets":{"test":{"ocr":true}}, "batch":{"workers":"2"}}),
+            json!({"log":{"level":null}, "office":{"macos_fallback":false}}),
+        ] {
+            check(&raw);
+        }
+        let mut private = defaults();
+        private["cache"]["enabled"] = Value::Null;
+        assert_ne!(private, normalize(&json!({})).unwrap());
     }
 
     #[test]

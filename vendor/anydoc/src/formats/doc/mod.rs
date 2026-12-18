@@ -406,6 +406,14 @@ struct TextStream {
 }
 
 impl TextStream {
+    // markitai: keep the character's byte, CP and piece positions together.
+    fn push(&mut self, c: char, fc: usize, cp: usize, piece: usize) {
+        self.chars.push(c);
+        self.fcs.push(fc as u32);
+        self.cps.push(cp as u32);
+        self.piece_of.push(piece as u32);
+    }
+
     /// First char index at or after the given CP (`chars.len()` when the CP
     /// is past the end).
     fn index_of_cp(&self, cp: usize) -> usize {
@@ -455,8 +463,14 @@ fn extract_text(
     total_cp: usize,
     encoding: &'static encoding_rs::Encoding,
 ) -> TextStream {
-    let mut text =
-        TextStream { chars: Vec::new(), fcs: Vec::new(), cps: Vec::new(), piece_of: Vec::new() };
+    // markitai: a small bounded hint. CP counts are supplied by the file.
+    let capacity = total_cp.min(word_doc.len()).min(16_384);
+    let mut text = TextStream {
+        chars: Vec::with_capacity(capacity),
+        fcs: Vec::with_capacity(capacity),
+        cps: Vec::with_capacity(capacity),
+        piece_of: Vec::with_capacity(capacity),
+    };
     let mut cp = 0usize;
     for (piece_idx, piece) in pieces.iter().enumerate() {
         if cp >= total_cp {
@@ -472,14 +486,20 @@ fn extract_text(
             // the lead byte's.
             let mut i = 0usize;
             while i < bytes.len() {
+                // markitai: all code pages from lid_encoding preserve ASCII.
+                // A double-byte trail byte belongs to the preceding iteration,
+                // even if the trail itself is in the ASCII range.
+                if bytes[i].is_ascii() {
+                    text.push(char::from(bytes[i]), piece.fc + i, cp, piece_idx);
+                    i += 1;
+                    cp += 1;
+                    continue;
+                }
                 let seq =
                     if is_lead_byte(encoding, bytes[i]) && i + 1 < bytes.len() { 2 } else { 1 };
                 let (s, _) = encoding.decode_without_bom_handling(&bytes[i..i + seq]);
                 for c in s.chars() {
-                    text.chars.push(c);
-                    text.fcs.push((piece.fc + i) as u32);
-                    text.cps.push(cp as u32);
-                    text.piece_of.push(piece_idx as u32);
+                    text.push(c, piece.fc + i, cp, piece_idx);
                 }
                 cp += seq;
                 i += seq;
@@ -495,10 +515,7 @@ fn extract_text(
             let mut unit_idx = 0usize;
             for r in char::decode_utf16(units.iter().copied()) {
                 let c = r.unwrap_or('\u{fffd}');
-                text.chars.push(c);
-                text.fcs.push((piece.fc + unit_idx * 2) as u32);
-                text.cps.push(cp as u32);
-                text.piece_of.push(piece_idx as u32);
+                text.push(c, piece.fc + unit_idx * 2, cp, piece_idx);
                 unit_idx += c.len_utf16();
                 cp += c.len_utf16();
             }
@@ -1550,6 +1567,46 @@ mod tests {
     use super::*;
     use crate::shared::numbering::NumberText;
     use lists::LevelDef;
+
+    #[test]
+    fn compressed_ascii_preserves_every_code_page_and_position() {
+        let bytes: Vec<_> = (0u8..=127).collect();
+        for lid in (0..=0x3ff).chain([0x0404, 0x0c04, 0x1404, 0x7c04]) {
+            let enc = lid_encoding(lid);
+            let pieces = [Piece {
+                cp_start: 0,
+                cp_end: bytes.len(),
+                fc: 0,
+                compressed: true,
+                prm_prc: None,
+            }];
+            let text = extract_text(&bytes, &pieces, bytes.len(), enc);
+            let (expected, errors) = enc.decode_without_bom_handling(&bytes);
+            assert!(!errors);
+            assert!(text.chars.iter().copied().eq(expected.chars()));
+            assert!(text.fcs.iter().copied().eq(0..128));
+            assert!(text.cps.iter().copied().eq(0..128));
+            assert_eq!(text.piece_of, [0; 128]);
+        }
+    }
+
+    #[test]
+    fn mixed_word_pieces_keep_lead_byte_and_surrogate_positions() {
+        // A Shift-JIS trail byte can itself look like ASCII (0x40).
+        let bytes = [
+            0, b'X', 0x81, 0x40, b'Y', 0x81, // compressed, ends with a truncated lead
+            0x3d, 0xd8, 0x00, 0xde, b'Z', 0, 0, 0xd8, // pair, BMP letter, lone surrogate
+        ];
+        let pieces = [
+            Piece { cp_start: 0, cp_end: 5, fc: 1, compressed: true, prm_prc: None },
+            Piece { cp_start: 5, cp_end: 9, fc: 6, compressed: false, prm_prc: None },
+        ];
+        let text = extract_text(&bytes, &pieces, 9, lid_encoding(0x11));
+        assert_eq!(text.chars, ['X', '\u{3000}', 'Y', '\u{fffd}', '\u{1f600}', 'Z', '\u{fffd}']);
+        assert_eq!(text.fcs, [1, 2, 4, 5, 6, 10, 12]);
+        assert_eq!(text.cps, [0, 1, 3, 4, 5, 7, 8]);
+        assert_eq!(text.piece_of, [0, 0, 0, 0, 1, 1, 1]);
+    }
 
     fn list(lsid: u32) -> ListDef {
         let mut levels: [LevelDef; LEVELS] = std::array::from_fn(|_| LevelDef::default());

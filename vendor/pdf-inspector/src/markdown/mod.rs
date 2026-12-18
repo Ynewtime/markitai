@@ -82,15 +82,21 @@ pub(crate) fn item_is_in_chart_region(item: &TextItem, regions: &[(f32, f32, f32
     })
 }
 
-fn items_outside_chart_regions(
-    items: &[TextItem],
+// markitai: reuse the page's items when there are no chart masks.
+fn items_outside_chart_regions<'a>(
+    items: &'a [TextItem],
     regions: &[(f32, f32, f32, f32)],
-) -> Vec<TextItem> {
-    items
-        .iter()
-        .filter(|item| !item_is_in_chart_region(item, regions))
-        .cloned()
-        .collect()
+) -> std::borrow::Cow<'a, [TextItem]> {
+    if regions.is_empty() {
+        return std::borrow::Cow::Borrowed(items);
+    }
+    std::borrow::Cow::Owned(
+        items
+            .iter()
+            .filter(|item| !item_is_in_chart_region(item, regions))
+            .cloned()
+            .collect(),
+    )
 }
 
 pub(crate) fn merge_chart_regions(
@@ -1641,7 +1647,7 @@ fn convert_items_with_rects_lines_and_table_output(
     // isolation. Table and band detection already saw the full page.
     for page in pages.into_iter().filter(|_| !prose_column) {
         let group = page_groups.get(&page).unwrap();
-        let page_items: Vec<TextItem> = group.iter().map(|(_, item)| (*item).clone()).collect();
+        let mut page_items: Vec<TextItem> = group.iter().map(|(_, item)| (*item).clone()).collect();
         let page_content_width = content_width(&page_items);
 
         // Chart-bar regions: bar charts drawn as filled rects read as cell
@@ -1730,7 +1736,7 @@ fn convert_items_with_rects_lines_and_table_output(
             // Single-region page — use all items/rects/lines as-is
             let identity: Vec<usize> = (0..page_items.len()).collect();
             vec![(
-                page_items.clone(),
+                std::mem::take(&mut page_items),
                 identity,
                 rects.iter().filter(|r| r.page == page).cloned().collect(),
                 pdf_lines
@@ -1771,7 +1777,7 @@ fn convert_items_with_rects_lines_and_table_output(
         let merged_band: BandSpec = if was_split {
             let identity: Vec<usize> = (0..page_items.len()).collect();
             (
-                page_items.clone(),
+                page_items,
                 identity,
                 rects.iter().filter(|r| r.page == page).cloned().collect(),
                 pdf_lines

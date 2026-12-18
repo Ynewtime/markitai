@@ -27,7 +27,7 @@ use super::text_paint::{PaintResources, TextPaint};
 use super::underline::UnderlineLine;
 use super::word_gaps::{
     PenHighWater, PendingWordGaps, WordGapCandidate, is_dependent_sign, offset_takes_spacing_back,
-    tj_gap_thresholds, tj_tracking, word_gap_candidate, word_gap_threshold,
+    tj_gap_thresholds, tj_tracking, trim_cjk_tracking, word_gap_candidate, word_gap_threshold,
 };
 use super::xobjects::{FormWalkBudget, XObjectType, extract_form_xobject_text, get_page_xobjects};
 use super::{get_number, image_bbox_from_ctm, multiply_matrices};
@@ -1225,13 +1225,8 @@ pub(crate) fn read_page_runs(
             }
             "T*" => {
                 // Move to start of next line: equivalent to 0 -TL Td
-                let tl = if text_leading != 0.0 {
-                    text_leading
-                } else {
-                    current_font_size * 1.2
-                };
-                line_matrix[4] += (-tl) * line_matrix[2]; // Usually 0 for non-rotated text
-                line_matrix[5] += (-tl) * line_matrix[3];
+                line_matrix[4] -= text_leading * line_matrix[2];
+                line_matrix[5] -= text_leading * line_matrix[3];
                 text_matrix = line_matrix;
             }
             "Tj" => {
@@ -1626,7 +1621,7 @@ pub(crate) fn read_page_runs(
                         let mut deferred_word_gaps: Option<(String, WordGapCandidate)> = None;
                         // markitai: the current text ends with a space an
                         // offset wrote, not a glyph.
-                        let mut gap_space = false;
+                        let mut gap_space = None;
                         // Only positioning may follow the array's last string;
                         // the next run decides for a candidate there.
                         let last_string_index = array.iter().rposition(|el| {
@@ -1691,7 +1686,7 @@ pub(crate) fn read_page_runs(
                                             && !current_text.ends_with(' ')
                                         {
                                             current_text.push(' ');
-                                            gap_space = true;
+                                            gap_space = Some((index, -judged));
                                         }
                                     }
                                     continue;
@@ -1752,7 +1747,7 @@ pub(crate) fn read_page_runs(
                                             && !current_text.ends_with(' ')
                                         {
                                             current_text.push(' ');
-                                            gap_space = true;
+                                            gap_space = Some((index, -judged));
                                         }
                                     }
                                     continue;
@@ -1916,6 +1911,7 @@ pub(crate) fn read_page_runs(
                                         &font_kinds,
                                     )
                                 {
+                                    trim_cjk_tracking(&mut current_text, &text, index, gap_space);
                                     // A short string with word-gap character
                                     // spacing shows its spaces once the spacing
                                     // after it is taken back: by the positive
@@ -1976,12 +1972,14 @@ pub(crate) fn read_page_runs(
                                     // glyph (`<73> -130 <20>`); that glyph is
                                     // the break the offset already wrote.
                                     match text.strip_prefix(' ') {
-                                        Some(rest) if gap_space && current_text.ends_with(' ') => {
+                                        Some(rest)
+                                            if gap_space.is_some() && current_text.ends_with(' ') =>
+                                        {
                                             current_text.push_str(rest)
                                         }
                                         _ => current_text.push_str(&text),
                                     }
-                                    gap_space = false;
+                                    gap_space = None;
                                     current_symbol_rewrite |= legacy_symbol_rewrite;
                                 }
                             }
@@ -2194,13 +2192,8 @@ pub(crate) fn read_page_runs(
                     char_spacing = get_number(&op.operands[1]).unwrap_or(char_spacing);
                 }
                 let show_operand = op.operands.last();
-                let tl = if text_leading != 0.0 {
-                    text_leading
-                } else {
-                    current_font_size * 1.2
-                };
-                line_matrix[4] += (-tl) * line_matrix[2];
-                line_matrix[5] += (-tl) * line_matrix[3];
+                line_matrix[4] -= text_leading * line_matrix[2];
+                line_matrix[5] -= text_leading * line_matrix[3];
                 text_matrix = line_matrix;
                 // A new line never continues a wide-spaced boundary string;
                 // the geometry says so. An empty show decides nothing.
@@ -2542,6 +2535,7 @@ pub(crate) fn read_page_runs(
                                         text_rendering_mode,
                                         text_rise,
                                         horizontal_scale,
+                                        text_leading,
                                         text_paint.clone(),
                                         fill_is_white,
                                         &mut cmap_decisions,
@@ -4159,6 +4153,19 @@ BT /F1 12 Tf 0 1 -1 0 240 100 Tm (WORLD) Tj ET
         assert!((struck.y - 500.0).abs() < 0.1);
         assert!(struck.is_strikeout);
         assert!(!struck.is_underline);
+    }
+
+    #[test]
+    fn zero_leading_returns_to_line_start_without_moving_down() {
+        // ISO 32000-1 tables 105 and 108: TL starts at zero and T* uses
+        // the current leading, even when a font size has been set.
+        let items = extract_simple_items(
+            b"BT /F1 12 Tf 100 700 Td T* (first) Tj 15 TL 0 TL 0 -50 Td (second) ' ET",
+        );
+        for (word, y) in [("first", 700.0), ("second", 650.0)] {
+            let item = items.iter().find(|i| i.text == word).unwrap();
+            assert!((item.x - 100.0).abs() < 0.1 && (item.y - y).abs() < 0.1);
+        }
     }
 
     #[test]

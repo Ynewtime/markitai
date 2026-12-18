@@ -110,6 +110,40 @@ struct CipherGarbleStats {
 
 impl CipherGarbleStats {
     fn add_text(&mut self, text: &str) {
+        // markitai: long encoded fields (e.g. wrapped Base64) are not words.
+        // Their case changes can swamp a page of perfectly readable prose.
+        // Only exclude the token from this histogram. All decoding checks
+        // still see the original text, including adjacent malformed runs.
+        if text.len() >= 48 && text.as_bytes().iter().any(u8::is_ascii_digit) {
+            for word in text.split_ascii_whitespace() {
+                if !Self::encoded_field(word) {
+                    self.add_prose(word);
+                }
+            }
+        } else {
+            self.add_prose(text);
+        }
+    }
+
+    fn encoded_field(word: &str) -> bool {
+        if word.len() < 48 {
+            return false;
+        }
+        let data = word.trim_matches([':', ',', '`']).trim_end_matches('=');
+        let (mut lower, mut upper, mut digits) = (0usize, 0usize, 0usize);
+        for byte in data.bytes() {
+            match byte {
+                b'a'..=b'z' => lower += 1,
+                b'A'..=b'Z' => upper += 1,
+                b'0'..=b'9' => digits += 1,
+                b'+' | b'/' | b'-' | b'_' => (),
+                _ => return false,
+            }
+        }
+        data.len() >= 48 && lower >= 4 && upper >= 4 && digits > 0
+    }
+
+    fn add_prose(&mut self, text: &str) {
         let mut prev: Option<char> = None;
         for ch in text.chars() {
             if ch.is_ascii_alphabetic() {
@@ -724,6 +758,23 @@ mod run_tests {
             ..ample
         }
         .loss_dominates());
+    }
+
+    #[test]
+    fn encoded_data_is_not_prose_but_does_not_mask_bad_text() {
+        let line = "cBxG7vPQwrUThmZ2".repeat(4);
+        let block = format!("Example:\n:{}", format!("{line}\n ").repeat(8));
+        assert!(!detect_encoding_issues_beyond_replacement(&block));
+        assert!(!analyze_text_quality(&vec![item(1, &line); 8]).has_encoding_issues);
+        let bad_words = "cBxG7vPQwrUThmZ2 ".repeat(30);
+        assert!(detect_encoding_issues_beyond_replacement(&format!(
+            "{block}\n{bad_words}"
+        )));
+        assert!(
+            analyze_text_quality(&[item(1, &block), item(1, "word\u{80}\u{91}")])
+                .has_encoding_issues
+        );
+        assert!(detect_encoding_issues(&format!("{block}\n\u{FFFD}")));
     }
 
     #[test]

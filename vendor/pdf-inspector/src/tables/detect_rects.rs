@@ -442,6 +442,19 @@ pub struct RectHintRegion {
     pub cluster_rects: Vec<(f32, f32, f32, f32)>,
 }
 
+// markitai: ignore image placeholders when looking for grid edges or bar labels.
+// The common case is a page of text with no placeholders to remove.
+fn layout_text(items: &[TextItem]) -> std::borrow::Cow<'_, [TextItem]> {
+    use crate::extractor::is_text_layout_item;
+    if items.iter().all(is_text_layout_item) {
+        std::borrow::Cow::Borrowed(items)
+    } else {
+        std::borrow::Cow::Owned(
+            items.iter().filter(|i| is_text_layout_item(i)).cloned().collect(),
+        )
+    }
+}
+
 /// Detect tables from explicit rectangle (`re`) operators in the PDF.
 ///
 /// Many PDFs draw cell borders using `re` (rectangle) operators.  Table pages
@@ -460,14 +473,6 @@ pub fn detect_chart_regions(
     rects: &[PdfRect],
     page: u32,
 ) -> Vec<(f32, f32, f32, f32)> {
-    // Match detect_tables_from_rects: image placeholders are not text and
-    // would defeat the bar-content check.
-    let items_owned: Vec<TextItem> = items
-        .iter()
-        .filter(|i| crate::extractor::is_text_layout_item(i))
-        .cloned()
-        .collect();
-    let items = items_owned.as_slice();
     let page_rects: Vec<(f32, f32, f32, f32)> = rects
         .iter()
         .filter(|r| r.page == page)
@@ -492,6 +497,8 @@ pub fn detect_chart_regions(
     if page_rects.len() < 6 {
         return Vec::new();
     }
+    let text = layout_text(items);
+    let items = text.as_ref();
     let mut regions = Vec::new();
     for cluster in &cluster_rects(&page_rects, 3.0, 6) {
         let group: Vec<(f32, f32, f32, f32)> = cluster.iter().map(|&i| page_rects[i]).collect();
@@ -528,15 +535,6 @@ pub fn detect_tables_from_rects(
     rects: &[PdfRect],
     page: u32,
 ) -> (Vec<Table>, Vec<RectHintRegion>) {
-    // Strip Image placeholders before column/row clustering — an image's bbox
-    // would otherwise show up as a spurious column edge. See `is_text_layout_item`.
-    let items_owned: Vec<TextItem> = items
-        .iter()
-        .filter(|i| crate::extractor::is_text_layout_item(i))
-        .cloned()
-        .collect();
-    let items = items_owned.as_slice();
-
     // Filter rects on this page; normalize negative widths/heights; skip tiny rects.
     let mut page_rects: Vec<(f32, f32, f32, f32)> = Vec::new(); // (x, y, w, h) normalized
     for r in rects {
@@ -562,14 +560,13 @@ pub fn detect_tables_from_rects(
     // Some generators repeat a page-sized clipping/fill rectangle for nearly
     // every content operation. When those duplicates overwhelmingly dominate
     // the drawing geometry, they manufacture full-page X/Y edges and make
-    // every synthetic grid cell appear covered. Remove only that strong
-    // duplicate-background shape; a minority of page fills can coexist with
-    // genuine cell geometry and must remain available to the detectors.
-    let normalized_rects =
-        without_page_backgrounds(&page_rects, PageBackgroundRemoval::Overwhelming);
+    // every synthetic grid cell appear covered. markitai: once half the rects
+    // are page fills, the upper median below is the page size. That defeats
+    // both the width filter and the exclusion of fills from clustering.
+    let normalized_rects = without_page_backgrounds(&page_rects, PageBackgroundRemoval::Median);
     if normalized_rects.len() < page_rects.len() {
         debug!(
-            "page {}: removed {} overwhelming page-background rects",
+            "page {}: removed {} median-distorting page-background rects",
             page,
             page_rects.len() - normalized_rects.len()
         );
@@ -650,6 +647,13 @@ pub fn detect_tables_from_rects(
         rects.iter().filter(|r| r.page == page).count(),
     );
 
+    // Even a sparse hint needs four rectangles. Avoid copying and scanning
+    // the page text on pages without suitable geometry.
+    if page_rects.len() < 4 {
+        return (Vec::new(), Vec::new());
+    }
+    let text = layout_text(items);
+    let items = text.as_ref();
     let mut tables = Vec::new();
     let mut hint_regions = Vec::new();
     let mut failed_clusters: Vec<Vec<(f32, f32, f32, f32)>> = Vec::new();
@@ -2296,9 +2300,8 @@ enum PageBackgroundRemoval {
     /// Repeated page fills interfere with chart-vs-grid classification even
     /// when real cell geometry remains the majority.
     Repeated,
-    /// Top-level normalization is more conservative: page fills must comprise
-    /// at least 75% of all useful drawing rectangles.
-    Overwhelming,
+    /// Only when repeated fills can determine the upper median cell size.
+    Median,
 }
 
 /// Apply the shared page-scale classification and removal policy used by the
@@ -2322,7 +2325,7 @@ fn without_page_backgrounds(
 
     let meets_policy = match policy {
         PageBackgroundRemoval::Repeated => true,
-        PageBackgroundRemoval::Overwhelming => page_scale_count * 4 >= rects.len() * 3,
+        PageBackgroundRemoval::Median => page_scale_count * 2 >= rects.len(),
     };
     if page_scale_count < DOMINANT_PAGE_BACKGROUND_MIN_REPETITIONS || !meets_policy {
         return rects.to_vec();
@@ -3694,6 +3697,23 @@ mod tests {
         assert_eq!(
             without_page_backgrounds(&incidental, PageBackgroundRemoval::Repeated),
             incidental
+        );
+    }
+
+    #[test]
+    fn repeated_page_fills_must_not_define_the_median_cell_size() {
+        let fill = (0.0, 0.0, 600.0, 800.0);
+        let cells = vec![(60.0, 130.0, 150.0, 28.0); DOMINANT_PAGE_BACKGROUND_MIN_REPETITIONS];
+        let mut rects = vec![fill; cells.len()];
+        rects.extend_from_slice(&cells);
+        assert_eq!(
+            without_page_backgrounds(&rects, PageBackgroundRemoval::Median),
+            cells
+        );
+        rects.push((210.0, 130.0, 150.0, 28.0));
+        assert_eq!(
+            without_page_backgrounds(&rects, PageBackgroundRemoval::Median),
+            rects
         );
     }
 

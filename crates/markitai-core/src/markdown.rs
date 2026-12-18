@@ -5,6 +5,17 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+/// CJK unified ideographs, extension A and compatibility ideographs.
+pub(crate) fn han(character: char) -> bool {
+    matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+}
+
+// These guards scan whole documents, often repeatedly. Search for the
+// ASCII bytes directly before invoking the slower Markdown repairs.
+fn contains(text: &str, needle: &[u8]) -> bool {
+    memchr::memmem::find(text.as_bytes(), needle).is_some()
+}
+
 fn pattern(source: &str) -> Regex {
     Regex::new(source).expect("static Markdown pattern")
 }
@@ -28,7 +39,6 @@ static PAGE: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"<!-- (?:Page|Slide) (?:number: ?)?\d+ -->"));
 static SLIDE: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^<!--\s*Slide\s+(number:\s*)?\d+\s*-->"));
-static BLANKS: LazyLock<Regex> = LazyLock::new(|| pattern(r"\n{3,}"));
 static DELIMITER_ROW: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$"));
 
@@ -36,7 +46,7 @@ static DELIMITER_ROW: LazyLock<Regex> =
 /// pipe table has one, right after its header; a model rewriting a table
 /// sometimes repeats it, and the repeat would show as a row of dashes.
 fn without_stray_delimiters<'a>(text: &'a str) -> Cow<'a, str> {
-    if !text.contains("---") || !text.contains('|') {
+    if !contains(text, b"---") || !text.contains('|') {
         return Cow::Borrowed(text);
     }
     // The current line's place in its run of table lines.
@@ -98,8 +108,7 @@ fn without_dangling_breaks(mut lines: Vec<&str>) -> Vec<&str> {
 /// last line of a paragraph, of the document, or before a heading or a fenced
 /// block. A line of blanks only is empty, as Markdown reads it, and a line
 /// ending in a backslash hard break or an escape gains no spaces.
-fn trimmed_lines(text: &str) -> Vec<&str> {
-    let lines: Vec<&str> = text.split('\n').collect();
+fn trimmed_lines(text: &str) -> impl Iterator<Item = &str> {
     let continues = |next: &str| {
         let next = next.trim_start();
         !next.is_empty()
@@ -107,25 +116,25 @@ fn trimmed_lines(text: &str) -> Vec<&str> {
             && !next.starts_with('#')
             && !(next.starts_with("<!--") && SLIDE.is_match(next))
     };
-    lines
-        .iter()
-        .enumerate()
-        .map(|(index, line)| {
-            let content = line.trim_end();
-            let line = line.strip_suffix('\r').unwrap_or(line);
+
+    let mut lines = text.split('\n').peekable();
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        let content = line.trim_end();
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = if line.ends_with("  ") && !content.is_empty() {
             // What stands before the spaces (a no-break space is text) stays.
             let before = line.trim_end_matches(' ');
-            let kept = !content.is_empty()
-                && line.len() - before.len() >= 2
-                && !ends_escaped(before)
-                && lines.get(index + 1).is_some_and(|next| continues(next));
-            if kept {
+            if !ends_escaped(before) && lines.peek().is_some_and(|next| continues(next)) {
                 &line[..before.len() + 2]
             } else {
                 content
             }
-        })
-        .collect()
+        } else {
+            content
+        };
+        Some(trimmed)
+    })
 }
 
 /// Whether the character at byte `at` follows an odd number of backslashes,
@@ -254,7 +263,7 @@ fn edge_indices(lines: &[&str]) -> Vec<usize> {
 /// [`RUNNING_MIN_PAGES`] pages, are left alone; nothing elsewhere in a page
 /// is removed.
 fn clean_running_lines<'a>(source: Cow<'a, str>) -> Cow<'a, str> {
-    if !source.contains("<!-- ") {
+    if !contains(&source, b"<!-- ") {
         return source;
     }
     let markers: Vec<_> = PAGE.find_iter(&source).collect();
@@ -496,7 +505,7 @@ impl<'a> Literals<'a> {
         let mut ranges = Vec::new();
         let mut opened: Option<(usize, Fence)> = None;
         let mut offset = 0;
-        if source.contains("```") || source.contains("~~~") {
+        if contains(source, b"```") || contains(source, b"~~~") {
             for line in source.split_inclusive('\n') {
                 let content = line.strip_suffix('\n').unwrap_or(line);
                 if let Some((start, fence)) = opened {
@@ -599,7 +608,7 @@ impl<'a> Literals<'a> {
 pub(crate) fn normalize(source: &str) -> String {
     let (literals, masked) = Literals::protect(source);
     let mut text = literals.prose(masked, |part| {
-        if !part.contains("](") {
+        if !contains(part, b"](") {
             return Cow::Borrowed(part);
         }
         BROKEN_LINK.replace_all(part, |captures: &regex::Captures<'_>| {
@@ -633,12 +642,12 @@ pub(crate) fn normalize(source: &str) -> String {
     text = clean_running_lines(text);
     text = literals.prose(text, |part| {
         let mut text = Cow::Borrowed(part);
-        if text.contains("__MARKITAI_") {
+        if contains(&text, b"__MARKITAI_") {
             text = Cow::Owned(PLACEHOLDER_LINE.replace_all(&text, "").into_owned());
             text = Cow::Owned(PLACEHOLDER_IMAGE.replace_all(&text, "").into_owned());
             text = Cow::Owned(PLACEHOLDER.replace_all(&text, "").into_owned());
         }
-        if text.contains("![") {
+        if contains(&text, b"![") {
             text = Cow::Owned(DOUBLE_ALT.replace_all(&text, "$1").into_owned());
             text = Cow::Owned(EMPTY_IMAGE.replace_all(&text, "").into_owned());
             text = Cow::Owned(EXTRA_PAREN.replace_all(&text, "$1").into_owned());
@@ -648,48 +657,46 @@ pub(crate) fn normalize(source: &str) -> String {
             Cow::Owned(changed) => Cow::Owned(changed),
         }
     });
-    let lines = without_dangling_breaks(trimmed_lines(&text));
-    let mut output: Vec<&str> = Vec::with_capacity(lines.len());
-    for (index, line) in lines.iter().enumerate() {
+    // Emit at most one empty line between blocks. Defer the separator
+    // until the next nonempty line, so trailing hard breaks are removed
+    // only at the end of a paragraph, as in the rendered document.
+    let lines = trimmed_lines(&text);
+    let mut joined = String::with_capacity(text.len() + 1);
+    let mut gap = false;
+    let write_line = |line: &str| {
+        if line.is_empty() {
+            gap = true;
+            return;
+        }
         let hashes = line.as_bytes().iter().take_while(|&&ch| ch == b'#').count();
         let heading = (1..=6).contains(&hashes)
             && line[hashes..]
                 .chars()
                 .next()
-                .is_none_or(char::is_whitespace);
-        if heading || (line.starts_with("<!--") && SLIDE.is_match(line)) {
-            if output.last().is_some_and(|line| !line.is_empty()) {
-                output.push("");
-            }
-            output.push(*line);
-            if lines.get(index + 1).is_some_and(|line| !line.is_empty()) {
-                output.push("");
-            }
+                .is_none_or(char::is_whitespace)
+            || (line.starts_with("<!--") && SLIDE.is_match(line));
+        if joined.is_empty() {
+            joined.push_str(line.trim_start());
         } else {
-            output.push(*line);
+            if gap || heading {
+                joined.truncate(joined.trim_end().len());
+                joined.push('\n');
+            }
+            joined.push('\n');
+            joined.push_str(line);
         }
-    }
-    // A hard break left at a paragraph's end (before a heading's blank line,
-    // or a dropped dangling break) shows nothing.
-    for index in 0..output.len() {
-        if output.get(index + 1).is_none_or(|next| next.is_empty()) {
-            output[index] = output[index].trim_end();
-        }
-    }
-    let mut joined = output.join("\n");
-    let trimmed = joined.trim();
-    let final_text = if trimmed.contains("\n\n\n") {
-        format!("{}\n", BLANKS.replace_all(trimmed, "\n\n"))
-    } else if trimmed.len() == joined.len() {
-        joined.push('\n');
-        joined
-    } else {
-        let mut s = String::with_capacity(trimmed.len() + 1);
-        s.push_str(trimmed);
-        s.push('\n');
-        s
+        gap = heading;
     };
-    literals.restore(final_text)
+    if text.contains('\\') {
+        without_dangling_breaks(lines.collect())
+            .into_iter()
+            .for_each(write_line);
+    } else {
+        lines.for_each(write_line);
+    }
+    joined.truncate(joined.trim_end().len());
+    joined.push('\n');
+    literals.restore(joined)
 }
 
 #[cfg(test)]

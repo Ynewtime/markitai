@@ -401,6 +401,22 @@ impl<'a> Background<'a> {
         }
     }
 
+    // Keep only small, successful previews after checking the title.
+    // Release the raster session before processing any further assets.
+    fn finish_title(&mut self) {
+        const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+        self.session = None;
+        let mut remaining = MAX_PREVIEW_BYTES;
+        self.pages.retain(|_, image| {
+            let Some(image) = image else { return false };
+            if image.as_raw().len() > remaining {
+                return false;
+            }
+            remaining -= image.as_raw().len();
+            true
+        });
+    }
+
     fn hides(&mut self, item: &pdf_inspector::TextItem, frame: &geometry::Frame) -> bool {
         if item.font_size < 2.
             || item.x + item.width < 0.
@@ -424,14 +440,14 @@ impl<'a> Background<'a> {
     /// The mean luminance of what the page shows under the item's box.
     fn under(&mut self, item: &pdf_inspector::TextItem, frame: &geometry::Frame) -> Option<f32> {
         let bytes = self.bytes;
-        let session = self
-            .session
-            .get_or_insert_with(|| crate::pdf_raster::PdfRasterSession::open(bytes).ok())
-            .as_ref()?;
         let image = self
             .pages
             .entry(item.page)
             .or_insert_with(|| {
+                let session = self
+                    .session
+                    .get_or_insert_with(|| crate::pdf_raster::PdfRasterSession::open(bytes).ok())
+                    .as_ref()?;
                 // Item boxes are in the unrotated visible page box.
                 let (width, height) = session.page_size(item.page as usize).ok()?;
                 ((width as f32 - frame.width).abs() < 1.
@@ -852,6 +868,9 @@ impl PdfPage {
 pub(crate) struct PdfPages {
     pub pages: Vec<PdfPage>,
     pub document: Document,
+    /// Moving rows into a table on an earlier page would mislabel them
+    /// when the caller asks for page provenance.
+    keep_table_pages: bool,
     /// Each page's "Comments" section, by page number (see
     /// `annotations`): it follows the page, whatever reads the page.
     comments: BTreeMap<usize, String>,
@@ -880,6 +899,7 @@ impl PdfPages {
         let Self {
             mut pages,
             mut document,
+            keep_table_pages,
             mut comments,
             separators,
             ocr_layer_producer,
@@ -905,7 +925,7 @@ impl PdfPages {
                 serde_json::json!({"page": page.number, "source": source, "reason": reason})
             })
             .collect();
-        continued::join_tables(&mut pages);
+        continued::assemble_tables(&mut pages, keep_table_pages);
         dehyphenate_pages(&mut pages);
         let mut sections = Vec::with_capacity(pages.len());
         let mut readable_pages = 0;
@@ -1367,91 +1387,88 @@ fn collect_page_vocab(md: &str, words: &mut HashSet<String>, hyphenated: &mut Ha
             fence = Some(delim);
             continue;
         }
-        let chars: Vec<char> = line.chars().collect();
-        let mut i = 0;
-        let mut in_code = false;
-        while i < chars.len() {
-            if chars[i] == '`' {
-                in_code = !in_code;
-                i += 1;
-                continue;
-            }
-            if in_code {
-                i += 1;
-                continue;
-            }
-            // Skip link/image destinations `](...)`.
-            if chars[i] == ']' && i + 1 < chars.len() && chars[i + 1] == '(' {
-                i += 2;
-                let mut depth = 1usize;
-                while i < chars.len() && depth > 0 {
-                    match chars[i] {
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                    i += 1;
+        observe_words(line, true, words, hyphenated);
+    }
+}
+
+/// The layout pass sees raw text runs. The second pass sees Markdown
+/// lines, where code, link targets and either half of an already broken
+/// word cannot supply evidence to join that word. Borrow the source
+/// slices until we actually need a dictionary entry.
+fn observe_words(
+    text: &str,
+    markdown: bool,
+    words: &mut HashSet<String>,
+    hyphenated: &mut HashSet<String>,
+) {
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if markdown && ch == '`' {
+            chars.by_ref().find(|&(_, c)| c == '`');
+            continue;
+        }
+        if markdown && text[start..].starts_with("](") {
+            let mut depth = 0;
+            for (_, c) in chars.by_ref() {
+                match c {
+                    '(' => depth += 1,
+                    ')' if depth == 1 => break,
+                    ')' => depth -= 1,
+                    _ => {}
                 }
-                continue;
             }
-            if !chars[i].is_alphabetic() {
-                i += 1;
-                continue;
+            continue;
+        }
+        if !ch.is_alphabetic() {
+            continue;
+        }
+        let mut len = 1;
+        while chars.next_if(|&(_, c)| c.is_alphabetic()).is_some() {
+            len += 1;
+        }
+        let end = chars.peek().map_or(text.len(), |&(i, _)| i);
+        let rest = &text[end..];
+        if markdown && rest.starts_with("://") {
+            chars.by_ref().find(|&(_, c)| c.is_whitespace());
+            continue;
+        }
+        let word = &text[start..end];
+        let after = rest.strip_prefix(['-', '\u{2010}']);
+        let prefix = after.is_some_and(|s| {
+            if markdown {
+                s.is_empty() || s.starts_with(' ')
+            } else {
+                s.trim_start().is_empty()
             }
-            let start = i;
-            while i < chars.len() && chars[i].is_alphabetic() {
-                i += 1;
-            }
-            // Skip bare URLs (`http://...`, `https://...`).
-            if i + 2 < chars.len() && chars[i] == ':' && chars[i + 1] == '/' && chars[i + 2] == '/'
-            {
-                while i < chars.len() && !chars[i].is_whitespace() {
-                    i += 1;
-                }
-                continue;
-            }
-            let first_len = i - start;
-            let broken_prefix = i < chars.len()
-                && matches!(chars[i], '-' | '\u{2010}')
-                && (i + 1 == chars.len() || chars[i + 1] == ' ');
-            // Don't treat the suffix of `<prefix>- <suffix>` as a standalone
-            // word so an unattested break never self-attests.
-            let broken_suffix = start >= 2
-                && chars[start - 1] == ' '
-                && matches!(chars[start - 2], '-' | '\u{2010}')
-                && start >= 3
-                && chars[start - 3].is_alphabetic();
-            if (3..=40).contains(&first_len) && !broken_prefix && !broken_suffix {
-                let word: String = chars[start..i]
-                    .iter()
-                    .flat_map(|c| c.to_lowercase())
-                    .collect();
-                words.insert(word);
-            }
-            if i + 1 < chars.len()
-                && matches!(chars[i], '-' | '\u{2010}')
-                && chars[i + 1].is_alphabetic()
-            {
-                let mut j = i + 1;
-                while j < chars.len() && chars[j].is_alphabetic() {
-                    j += 1;
-                }
-                let second_len = j - (i + 1);
-                if first_len >= 2 && second_len >= 2 && first_len + second_len <= 40 {
-                    let mut compound = String::with_capacity(first_len + second_len + 1);
-                    for c in &chars[start..i] {
-                        for lc in c.to_lowercase() {
-                            compound.push(lc);
-                        }
-                    }
-                    compound.push('-');
-                    for c in &chars[i + 1..j] {
-                        for lc in c.to_lowercase() {
-                            compound.push(lc);
-                        }
-                    }
-                    hyphenated.insert(compound);
-                }
+        });
+        let suffix = markdown
+            && text[..start]
+                .strip_suffix(' ')
+                .and_then(|s| s.strip_suffix(['-', '\u{2010}']))
+                .is_some_and(|s| s.ends_with(char::is_alphabetic));
+        if (3..=40).contains(&len) && !prefix && !suffix && !words.contains(word) {
+            // Preserve the original per-character mapping (including Greek sigma).
+            words.insert(if word.is_ascii() {
+                word.to_ascii_lowercase()
+            } else {
+                word.chars().flat_map(char::to_lowercase).collect()
+            });
+        }
+        if let Some(tail) = after
+            && (2..=38).contains(&len)
+        {
+            let second = tail
+                .chars()
+                .take_while(|c| c.is_alphabetic())
+                .take(41 - len);
+            let other_len = second.clone().count();
+            if other_len >= 2 && len + other_len <= 40 {
+                let compound = word
+                    .chars()
+                    .chain(['-'])
+                    .chain(second)
+                    .flat_map(char::to_lowercase);
+                hyphenated.insert(compound.collect());
             }
         }
     }
@@ -2516,13 +2533,7 @@ pub(crate) fn extract_pages(bytes: &[u8]) -> Result<PdfPages> {
 }
 
 pub(crate) fn extract_with_config(bytes: &[u8], cfg: &serde_json::Value) -> Result<Document> {
-    extract_pages_policy(
-        bytes,
-        None,
-        sanitize::Mode::from_config(cfg)?,
-        &Trust::from_config(cfg),
-    )?
-    .finish()
+    configured_pages(bytes, None, cfg)?.finish()
 }
 
 pub(crate) fn extract_pages_bounded_with_config(
@@ -2530,12 +2541,22 @@ pub(crate) fn extract_pages_bounded_with_config(
     max_pages: usize,
     cfg: &serde_json::Value,
 ) -> Result<PdfPages> {
-    extract_pages_policy(
+    configured_pages(bytes, Some(max_pages), cfg)
+}
+
+fn configured_pages(
+    bytes: &[u8],
+    max_pages: Option<usize>,
+    cfg: &serde_json::Value,
+) -> Result<PdfPages> {
+    let mut pages = extract_pages_policy(
         bytes,
-        Some(max_pages),
+        max_pages,
         sanitize::Mode::from_config(cfg)?,
         &Trust::from_config(cfg),
-    )
+    )?;
+    pages.keep_table_pages = crate::config::keeps_page_markers(cfg);
+    Ok(pages)
 }
 
 /// What the text-layer check ([`text_trust`]) needs of the configuration:
@@ -2624,8 +2645,10 @@ fn extract_pages_policy(
         // Charts are cropped only on pages with no hidden-text signal and
         // nothing unknown, which no policy filters, so `remove` keeps them:
         // a page with nothing to leave out reads as under `warn`.
-        let (mut pages, source) = extract_pages_inner(bytes, max_pages, true, trust)?;
-        sanitize::apply(bytes, max_pages, mode, &mut pages, trust, source)?;
+        let mut background = Background::new(bytes);
+        let (mut pages, source) =
+            extract_pages_inner(bytes, max_pages, Some(&mut background), trust)?;
+        sanitize::apply(background, max_pages, mode, &mut pages, trust, source)?;
         Ok(pages)
     })
 }
@@ -2644,22 +2667,18 @@ pub(crate) fn extract_pages_bounded(bytes: &[u8], max_pages: usize) -> Result<Pd
 /// [`extract_pages`] with the configuration's text-layer check settings.
 #[cfg(test)]
 pub(crate) fn extract_pages_with_config(bytes: &[u8], cfg: &serde_json::Value) -> Result<PdfPages> {
-    extract_pages_policy(
-        bytes,
-        None,
-        sanitize::Mode::from_config(cfg)?,
-        &Trust::from_config(cfg),
-    )
+    configured_pages(bytes, None, cfg)
 }
 
-/// Read the pages. `first_read` is false only for the hidden-text
-/// policy's second reading of filtered pages, whose assets are not kept.
+/// The first read checks the title against the original page. The second
+/// read of filtered pages uses neither its background nor its assets.
 fn extract_pages_inner(
     bytes: &[u8],
     max_pages: Option<usize>,
-    first_read: bool,
+    title_background: Option<&mut Background<'_>>,
     trust: &Trust,
 ) -> Result<(PdfPages, Option<lopdf::Document>)> {
+    let first_read = title_background.is_some();
     // One parse of the file serves the page reader, the layout reader and,
     // when the reader's document is what lopdf alone makes of the bytes,
     // this module's own inspection; otherwise that inspection loads the
@@ -3089,7 +3108,9 @@ fn extract_pages_inner(
                 .collect();
             image_places = placement::places(pdf, &page_ids, &image_items);
         }
-        if first_read && !title_pages.is_empty() {
+        if let Some(background) = title_background
+            && !title_pages.is_empty()
+        {
             let title_items: Vec<pdf_inspector::TextItem> = all_items
                 .iter()
                 .filter(|item| {
@@ -3097,12 +3118,12 @@ fn extract_pages_inner(
                 })
                 .cloned()
                 .collect();
-            let mut background = Background::new(bytes);
             prominent_title = layout::title(title_items, &mut |item| {
                 title_frames
                     .get(&item.page)
                     .is_some_and(|frame| !background.hides(item, frame))
             });
+            background.finish_title();
         }
         if !layout_pages.is_empty() {
             let mut layout_items = if layout_pages.len() == positioned_pages.len() {
@@ -3461,6 +3482,7 @@ fn extract_pages_inner(
     });
     let pages = PdfPages {
         pages: extracted_pages,
+        keep_table_pages: false,
         separators,
         document,
         comments,
@@ -4117,6 +4139,25 @@ mod tests {
         let info = reader.next_frame(&mut decoded).unwrap();
         decoded.truncate(info.buffer_size());
         (reader.info().color_type, decoded)
+    }
+
+    #[test]
+    fn word_evidence_distinguishes_raw_runs_from_markdown() {
+        let mut words = HashSet::new();
+        let mut compounds = HashSet::new();
+        collect_page_vocab(
+            "high‐level ΣΟΣ [text](file(inside)) `code` https://example.test split- ting\n\n~~~\nverbatim\n~~~",
+            &mut words,
+            &mut compounds,
+        );
+        assert_eq!(
+            words,
+            ["high", "level", "σοσ", "text"].map(String::from).into()
+        );
+        assert_eq!(compounds, ["high-level".to_owned()].into());
+        words.clear();
+        observe_words("split- ting café‐  ", false, &mut words, &mut compounds);
+        assert_eq!(words, ["split", "ting"].map(String::from).into());
     }
 
     #[test]

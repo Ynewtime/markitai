@@ -545,7 +545,8 @@ pub(crate) fn apply_profiles(result: &mut ConversionOutput, cfg: &Value) {
             result.paged_markdown = Some(result.markdown.clone());
         }
         if base_has_markers {
-            let filtered = crate::output_profiles::remove_page_markers(&result.markdown);
+            let filtered =
+                crate::output_profiles::without_markers(&result.markdown, &result.page_sources);
             if filtered != result.markdown {
                 let original = std::mem::replace(&mut result.markdown, filtered);
                 result.enhancement_source.get_or_insert(original);
@@ -1815,6 +1816,31 @@ mod tests {
                 assert_eq!(persisted.as_str().replace("REDACTED", "[REDACTED]"), logged);
             }
         }
+    }
+
+    #[test]
+    fn native_pdf_page_breaks_do_not_split_tight_lists_or_han_prose() {
+        let pages = "<!-- Page number: 1 -->\n\n這一段介紹學生如何運用已經學\n\n<!-- Page number: 2 -->\n\n習的知識解決生活中的問題。\n\n- 第一項\n- 第二項\n\n<!-- Page number: 3 -->\n\n- 第三項\n- 第四項\n";
+        let mut result = ConversionOutput {
+            markdown: pages.into(),
+            page_sources: (1..=3)
+                .map(|page| crate::PageSource {
+                    page,
+                    source: "text".into(),
+                    reason: "text layer trusted".into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        apply_profiles(&mut result, &json!({"output":{"page_markers":true}}));
+        assert_eq!(result.markdown, pages);
+        apply_profiles(&mut result, &json!({}));
+        assert_eq!(
+            result.markdown,
+            "這一段介紹學生如何運用已經學習的知識解決生活中的問題。\n\n- 第一項\n- 第二項\n- 第三項\n- 第四項\n"
+        );
+        assert_eq!(result.paged_markdown.as_deref(), Some(pages));
+        assert_eq!(result.enhancement_source(), pages);
     }
 
     #[test]

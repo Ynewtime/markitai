@@ -701,6 +701,18 @@ struct DestTarget {
     y: Option<f32>,
 }
 
+// A bookmark and a link to the same spot may differ by a fraction of a
+// point after serialization. Keep the column as well as the page and height.
+type BookmarkSpot = (u32, Option<i32>, i32);
+
+impl DestTarget {
+    fn spot(self) -> Option<BookmarkSpot> {
+        let y = self.y.filter(|y| y.is_finite())?;
+        let x = self.x.filter(|x| x.is_finite()).map(|x| x.round() as i32);
+        Some((self.page, x, y.round() as i32))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum DestIdentity {
     Named(Vec<u8>),
@@ -1041,6 +1053,48 @@ fn page_text_lines(items: &[TextItem]) -> BTreeMap<u32, Vec<PageLine>> {
     result
 }
 
+/// Some producers target the whitespace above a heading, or the first line
+/// of an illustration (often verbatim code). Prefer a unique matching visible
+/// title or numbered caption. Never insert anything into the code itself.
+fn labelled_target_line(
+    dest: DestTarget,
+    frame: Option<&Frame>,
+    lines: &[PageLine],
+    title: Option<&str>,
+    name: Option<&[u8]>,
+) -> Option<usize> {
+    let figure = name
+        .and_then(|n| n.strip_prefix(b"figure-"))
+        .filter(|n| !n.is_empty() && n.len() <= 9 && n.iter().all(u8::is_ascii_digit));
+    if title.is_none() && figure.is_none() {
+        return None;
+    }
+    let y = dest.y.filter(|y| y.is_finite())? - frame.map_or(0., |f| f.y);
+    let x = dest
+        .x
+        .filter(|x| x.is_finite())
+        .map(|x| x - frame.map_or(0., |f| f.x));
+    let start = lines.partition_point(|l| l.y > y + 1.);
+    let mut matches = lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take_while(|(_, l)| figure.is_some() || l.y >= y - 48.)
+        .filter(|(_, l)| x.is_none_or(|x| x >= l.x0 - 36. && x <= l.x1 + 24.))
+        .filter(|(_, l)| {
+            if let Some(number) = figure {
+                return l
+                    .prefix
+                    .strip_prefix("Figure ")
+                    .and_then(|s| s.split_once(':'))
+                    .is_some_and(|(s, _)| s.trim().as_bytes() == number);
+            }
+            title.is_some_and(|t| super::heading_key(l.prefix.chars()) == t)
+        });
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
 fn resolve_target_line(
     dest: DestTarget,
     dest_frame: Option<&Frame>,
@@ -1074,10 +1128,13 @@ fn resolve_target_line(
     // hyperref places `top` ~10-16pt above the target baseline, often just a
     // few points below the preceding entry's last baseline). Restrict strictly
     // to baselines at or below `ty + 1.0` so we never jump to a prior entry.
+    // page_text_lines orders baselines from top to bottom.
+    let start = dest_lines.partition_point(|l| l.y > ty + 1.0);
     let mut vertical_hits: Vec<(usize, &PageLine)> = dest_lines
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.y <= ty + 1.0 && l.y >= ty - 28.0)
+        .skip(start)
+        .take_while(|(_, l)| l.y >= ty - 28.0)
         .collect();
     if vertical_hits.is_empty() {
         return None;
@@ -1222,6 +1279,7 @@ fn outline(
     doc: &Document,
     pages: &HashMap<ObjectId, u32>,
     names: &HashMap<Vec<u8>, DestTarget>,
+    titles: &mut HashMap<BookmarkSpot, String>,
 ) -> super::Outline {
     let mut out = super::Outline::default();
     let Some(root) = doc
@@ -1280,6 +1338,19 @@ fn outline(
             && let Ok(text) = lopdf::decode_text_string(title)
         {
             out.add(target.page, &text, level);
+            if let Some(spot) = target.spot() {
+                let key = super::heading_key(text.chars());
+                if key.chars().any(char::is_alphabetic) {
+                    titles
+                        .entry(spot)
+                        .and_modify(|old| {
+                            if *old != key {
+                                old.clear();
+                            }
+                        })
+                        .or_insert(key);
+                }
+            }
         }
     }
     out
@@ -1296,7 +1367,8 @@ pub(in super::super) fn extract_internal_links(
     let mut out = InternalLinks::default();
     let page_by_id: HashMap<ObjectId, u32> = page_ids.iter().map(|(&num, &id)| (id, num)).collect();
     let named_dests = collect_named_dests(doc, &page_by_id);
-    out.outline = outline(doc, &page_by_id, &named_dests);
+    let mut titles = HashMap::new();
+    out.outline = outline(doc, &page_by_id, &named_dests, &mut titles);
     // Most PDFs have no internal links. Group and sort their positioned
     // text only if we have a local destination to resolve.
     let lines_by_page = std::cell::OnceCell::new();
@@ -1402,8 +1474,15 @@ pub(in super::super) fn extract_internal_links(
             else {
                 continue;
             };
+            let dest_frame = page_frames.get(&dest.page);
+            let title = dest
+                .spot()
+                .and_then(|spot| titles.get(&spot))
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
             let Some(target_idx) =
-                resolve_target_line(dest, page_frames.get(&dest.page), dest_lines)
+                labelled_target_line(dest, dest_frame, dest_lines, title, dest_name.as_deref())
+                    .or_else(|| resolve_target_line(dest, dest_frame, dest_lines))
             else {
                 continue;
             };
@@ -1762,6 +1841,22 @@ fn unwrap_dangling_pdf_links(markdown: &str, placed: &HashSet<String>) -> String
     }
     let mut replacements: Vec<(usize, usize, &str)> = Vec::new();
     for (event, range) in Parser::new_ext(markdown, Options::ENABLE_TABLES).into_offset_iter() {
+        // A linked label can split one italic caption in two. Removing just
+        // the link in [*Figure 1*](...)*: text* would expose a literal "**".
+        // Join only adjacent emphasis spans confirmed by the Markdown parser.
+        if matches!(event, Event::Start(Tag::Emphasis))
+            && let Some((_, end, label)) = replacements.last_mut()
+            && *end == range.start
+            && markdown[range.clone()].starts_with('*')
+            && let Some(inner) = label.strip_prefix('*').and_then(|s| s.strip_suffix('*'))
+            && !inner.is_empty()
+            && !inner.contains(['*', '\\', '\n', '`'])
+            && !inner.starts_with(char::is_whitespace)
+            && !inner.ends_with(char::is_whitespace)
+        {
+            *label = &label[..label.len() - 1];
+            *end += 1;
+        }
         if let Event::Start(Tag::Link {
             link_type: LinkType::Inline,
             dest_url,
@@ -1837,6 +1932,9 @@ pub(in super::super) fn inject_anchors_and_clean(
                 placed.insert(slug.to_owned());
             }
         }
+    }
+    if placed.len() == referenced.len() {
+        return;
     }
     for (_, markdown) in pages.iter_mut() {
         if markdown.contains("](#pdf-") {
@@ -2256,6 +2354,61 @@ mod tests {
         assert_eq!(s2, "pdf-a-b-2");
         assert_eq!(s1_again, s1);
         assert!(is_internal_anchor(&format!("#{s2}")));
+    }
+
+    #[test]
+    fn removing_a_missing_target_joins_the_two_halves_of_an_italic_caption() {
+        let src = "[*Figure 7*](#pdf-f7)*: output*";
+        let mut placed = HashSet::new();
+        assert_eq!(
+            unwrap_dangling_pdf_links(src, &placed),
+            "*Figure 7: output*"
+        );
+        assert_eq!(
+            unwrap_dangling_pdf_links("[*A*](#pdf-f7)* 2", &placed),
+            "*A** 2"
+        );
+        assert_eq!(
+            unwrap_dangling_pdf_links("[**B**](#pdf-f7) *C*", &placed),
+            "**B** *C*"
+        );
+        placed.insert("pdf-f7".to_owned());
+        assert_eq!(unwrap_dangling_pdf_links(src, &placed), src);
+    }
+
+    #[test]
+    fn bookmarks_and_numbered_captions_disambiguate_whitespace_and_code_targets() {
+        let line = |y, text: &str| PageLine {
+            x0: 60.,
+            x1: 255.,
+            y,
+            prefix: text.to_owned(),
+        };
+        let target = DestTarget {
+            page: 2,
+            x: Some(60.),
+            y: Some(600.5),
+        };
+        let mut lines = vec![
+            line(621., "1.2. Test cases"),
+            line(600., "End of preceding paragraph."),
+            line(565., "1.2. Test cases"),
+            line(475., "Figure 11: a distinct example"),
+            line(320., "Figure 1: the matching example"),
+        ];
+        let title = super::super::heading_key("1.2. Test cases".chars());
+        let find = |lines: &[PageLine], title, name| {
+            labelled_target_line(target, None, lines, title, name)
+        };
+        assert_eq!(find(&lines, Some(&title), None), Some(2));
+        assert_eq!(find(&lines, Some("unrelated"), None), None);
+        assert_eq!(find(&lines, None, Some(b"figure-1")), Some(4));
+        assert_eq!(find(&lines, None, Some(b"figure-2")), None);
+        lines.push(line(255., "Figure 1: ambiguous"));
+        assert_eq!(find(&lines, None, Some(b"figure-1")), None);
+        lines[2].x0 = 300.;
+        lines[2].x1 = 495.;
+        assert_eq!(find(&lines, Some(&title), None), None);
     }
 
     #[test]

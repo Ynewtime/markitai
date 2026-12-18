@@ -46,6 +46,32 @@ fn deferred_static_and_auto_capture_each_download_extensionless_pdf_once() {
 }
 
 #[test]
+fn page_aware_downloads_reach_the_configured_reader_without_media() {
+    for strategy in ["static", "auto"] {
+        for (markers, profile, deferred) in [
+            (false, None, false),
+            (false, Some("obsidian"), false),
+            (true, None, true),
+            (false, Some("rag"), true),
+        ] {
+            let (_directory, mut cfg) = settings();
+            cfg["fetch"]["strategy"] = json!(strategy);
+            cfg["output"]["page_markers"] = json!(markers);
+            cfg["output"]["profile"] = json!(profile);
+            let server = Server::new(vec![Reply::bytes("application/pdf", PDF)]);
+            let source = server.url("/download");
+            let result = fetch_with_context(&source, &cfg, None, false).unwrap();
+            if deferred {
+                assert_eq!(received(result).bytes, PDF);
+            } else {
+                assert!(!result.document().markdown.is_empty());
+            }
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+}
+
+#[test]
 fn redirect_handoff_keeps_final_url_and_original_request_identity() {
     let (_directory, mut cfg) = settings();
     cfg["ocr"]["enabled"] = json!(true);

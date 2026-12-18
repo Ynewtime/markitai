@@ -207,8 +207,24 @@ fn resample_bytes<const N: usize>(
                 let source = &pixels[(tap.left + i) * stride..][..stride];
                 if channels == N {
                     // Packed channels: the whole scan line is one contiguous sum.
-                    for (sum, &byte) in column.iter_mut().zip(source) {
-                        *sum += f32::from(byte) * weight;
+                    let column = &mut column[..stride];
+                    for j in 0..stride {
+                        column[j] += f32::from(source[j]) * weight;
+                    }
+                    continue;
+                }
+                // An opaque RGBA input can be read with a fixed stride,
+                // dropping alpha without allocating a separate RGB image.
+                if N == 3 && channels == 4 {
+                    for (sum, pixel) in column
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(source.as_chunks::<4>().0)
+                    {
+                        for n in 0..3 {
+                            sum[n] += f32::from(pixel[n]) * weight;
+                        }
                     }
                     continue;
                 }
@@ -225,15 +241,30 @@ fn resample_bytes<const N: usize>(
             }
             let pixels = column.as_chunks::<N>().0;
             for (out, tap) in row.as_chunks_mut::<N>().0.iter_mut().zip(horizontal) {
-                let mut t = [0f32; N];
-                let src = &pixels[tap.left..tap.left + tap.weights.len()];
-                for (pixel, &weight) in src.iter().zip(&tap.weights) {
-                    for (sum, &channel) in t.iter_mut().zip(pixel) {
-                        *sum += channel * weight;
+                let weights = &tap.weights;
+                let src = &pixels[tap.left..tap.left + weights.len()];
+                let dot = |len: usize| {
+                    let mut t = [0f32; N];
+                    for i in 0..len {
+                        for c in 0..N {
+                            t[c] += src[i][c] * weights[i];
+                        }
                     }
-                }
-                for (byte, value) in out.iter_mut().zip(t) {
-                    *byte = value.clamp(0.0, 255.0).round() as u8;
+                    t
+                };
+                // Give the compiler fixed bounds for common triangle and
+                // Lanczos3 footprints without changing the addition order.
+                let t = match weights.len() {
+                    2 => dot(2),
+                    3 => dot(3),
+                    6 => dot(6),
+                    7 => dot(7),
+                    8 => dot(8),
+                    n => dot(n),
+                };
+                // Rust float-to-integer casts saturate at the u8 limits.
+                for c in 0..N {
+                    out[c] = t[c].round() as u8;
                 }
             }
         }

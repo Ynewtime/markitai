@@ -2518,6 +2518,7 @@ fn defer_pdf(cfg: &Value) -> bool {
     ) || config::enabled(cfg, "/ocr/enabled")
         || config::enabled(cfg, "/screenshot/enabled")
         || config::enabled(cfg, "/screenshot/screenshot_only")
+        || config::keeps_page_markers(cfg)
 }
 
 struct StaticResponse {
@@ -2563,18 +2564,22 @@ impl StaticResponse {
         {
             return StaticKind::Pdf;
         }
-        let prefix = self.bytes.trim_ascii_start();
+        let prefix = self
+            .bytes
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(&self.bytes)
+            .trim_ascii_start();
         // Explicit text keeps literal HTML/PDF examples; actual HTML remains
         // authoritative even when a download URL or PDF MIME says otherwise.
         let explicit_text = self.mime.starts_with("text/") && !self.mime.contains("html");
+        let html_start = prefix
+            .get(..14)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"<!doctype html"))
+            || prefix
+                .get(..5)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"<html"));
         if self.mime.contains("html")
-            || (!explicit_text
-                && (prefix
-                    .get(..14)
-                    .is_some_and(|b| b.eq_ignore_ascii_case(b"<!doctype html"))
-                    || prefix
-                        .get(..5)
-                        .is_some_and(|b| b.eq_ignore_ascii_case(b"<html"))))
+            || (html_start && (!explicit_text || self.raw_html_file(prefix)))
         {
             StaticKind::Html
         } else if let Some(extension) = self.text_format() {
@@ -2586,6 +2591,26 @@ impl StaticResponse {
         } else {
             StaticKind::Other
         }
+    }
+
+    /// Raw-file hosts can serve complete HTML files as plain text. Require
+    /// both the filename and closing tag before interpreting literal markup.
+    fn raw_html_file(&self, prefix: &[u8]) -> bool {
+        let tag_len = if prefix.starts_with(b"<!") { 14 } else { 5 };
+        self.mime == "text/plain"
+            && prefix
+                .get(tag_len)
+                .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
+            && std::path::Path::new(self.effective_url.path())
+                .extension()
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("htm") || ext.eq_ignore_ascii_case("html")
+                })
+            && self
+                .bytes
+                .trim_ascii_end()
+                .last_chunk::<7>()
+                .is_some_and(|end| end.eq_ignore_ascii_case(b"</html>"))
     }
 
     /// The local reader a text response is read with, as a file of that
@@ -3552,6 +3577,11 @@ mod cache_tests {
                         request.extend_from_slice(&chunk[..size]);
                         assert!(request.len() <= 64 * 1024);
                     }
+                    // Chromium can close a speculative connection without sending
+                    // an HTTP request. Only a request consumes a scripted reply.
+                    if request.is_empty() {
+                        continue;
+                    }
                     let index = {
                         let mut log = log.lock().unwrap();
                         let index = log.len();
@@ -3625,6 +3655,23 @@ mod cache_tests {
             .filter_map(|line| line.split_once(':'))
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.trim().into())
+    }
+
+    #[test]
+    fn idle_connection_does_not_consume_a_fixture_reply() {
+        let (_directory, cfg) = settings();
+        let server = Server::new(vec![Reply::text("expected")]);
+        let address = server.origin.strip_prefix("http://").unwrap();
+        let idle = std::net::TcpStream::connect(address).unwrap();
+        idle.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reader = bounded_fixture_io::Reader::new(
+            &idle,
+            std::time::Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        assert!(server.requests().is_empty());
+        assert_eq!(run(&server, &cfg).document().markdown, "expected");
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[test]
@@ -4134,6 +4181,52 @@ mod cache_tests {
             let (_directory, cfg) = settings();
             let server = Server::new(vec![Reply::html(page)]);
             assert!(!run(&server, &cfg).document().markdown.is_empty(), "{page}");
+        }
+    }
+
+    #[test]
+    fn raw_html_downloads_require_an_html_path_and_a_complete_document() {
+        let doc =
+            "<!DOCTYPE HTML><HTML><body><h1>Instructions</h1><p>First step.</p></body></HTML>";
+        for (path, mime, text, html) in [
+            ("/example.HTM?raw=1", "text/plain", doc, true),
+            ("/guide.html", "text/plain; charset=utf-8", doc, true),
+            ("/guide.txt", "text/plain", doc, false),
+            ("/guide.html", "text/markdown", doc, false),
+            ("/guide.html", "text/plain", "<html>printed example", false),
+            (
+                "/guide.html",
+                "text/plain",
+                "<htmlish>example</html>",
+                false,
+            ),
+            (
+                "/guide.html",
+                "text/plain",
+                "<!doctype html5>example</html>",
+                false,
+            ),
+            (
+                "/guide.html",
+                "text/plain",
+                "\u{feff} <html lang='sk'><body><h1>Instructions</h1><p>First step.</p></body></html>\n",
+                true,
+            ),
+        ] {
+            let (_directory, cfg) = settings();
+            let server = Server::new(vec![Reply::text(text).header("Content-Type", mime)]);
+            let outcome = fetch_with_context(&server.url(path), &cfg, None, true).unwrap();
+            let md = outcome.document().markdown.trim();
+            if html {
+                assert!(
+                    md.contains("# Instructions")
+                        && md.contains("First step.")
+                        && !md.contains("<HTML>"),
+                    "{path}: {md}"
+                );
+            } else {
+                assert_eq!(md, text, "{path}");
+            }
         }
     }
 

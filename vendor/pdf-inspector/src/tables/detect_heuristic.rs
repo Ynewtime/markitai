@@ -1659,7 +1659,58 @@ fn detect_table_in_region(
         item_indices.len()
     );
 
-    Some(Table::new(columns, rows, cells, item_indices))
+    let mut table = Table::new(columns, rows, cells, item_indices);
+    if first_table_row > 0
+        && table.cells.len() == 2
+        && super::format::byline_header(&table.cells[0])
+    {
+        recover_byline_column(&mut table, items, is_script);
+    }
+    Some(table)
+}
+
+// markitai: a name with no affiliation has just one X observation, so
+// column clustering can leave it outside an otherwise complete byline.
+// Require a lone unassigned run on the same baseline with a clear gutter
+// on both sides, including the space below it in the affiliation row.
+fn recover_byline_column(
+    table: &mut Table,
+    items: &[(usize, &TextItem)],
+    is_script: &dyn Fn(usize) -> bool,
+) {
+    if !table.cells[1][0].is_empty() || table.columns.len() >= 25 {
+        return;
+    }
+    let mut free = items.iter().filter(|(_, item)| {
+        (item.line_y() - table.rows[0]).abs() < item.font_size * 0.25
+            && find_column_index(&table.columns, item.x).is_none()
+    });
+    let (Some(&(index, item)), None) = (free.next(), free.next()) else {
+        return;
+    };
+    let col = table.columns.partition_point(|x| *x < item.x);
+    if !(1..table.columns.len()).contains(&col)
+        || is_script(index)
+        || !item.text.chars().any(char::is_alphabetic)
+        || !item.width.is_finite()
+        || item.width <= 0.0
+    {
+        return;
+    }
+    let gap = item.font_size * 0.5;
+    if items.iter().any(|&(other, run)| {
+        other != index
+            && find_row_index(&table.rows, run.line_y()).is_some()
+            && run.x < item.x + item.width + gap
+            && run.x + run.width + gap > item.x
+    }) {
+        return;
+    }
+    table.columns.insert(col, item.x);
+    table.cells[0].insert(col, join_cell_items(&[item]));
+    table.cells[1].insert(col, String::new());
+    table.item_indices.push(index);
+    table.item_indices.sort_unstable();
 }
 
 /// markitai: Reject 2-6 row borderless heuristic tables that are actually
@@ -2746,7 +2797,19 @@ pub(crate) fn find_first_table_row(
     // Collect item indices from excluded rows
     if first_table_row > 0 {
         let y_tolerance = 15.0;
+        // markitai: the first retained row can be a label with several
+        // values directly below the metadata. Use the same row assignment
+        // as the grid for that header: the 15pt margin above would otherwise
+        // print it twice at a 12pt line pitch. Keep the margin for ambiguous
+        // prose, e.g. a footnote crossing a column boundary.
+        let header = &cells[first_table_row];
+        let labeled = header.first().is_some_and(|s| {
+            s.trim_end().ends_with([':', '：']) && s.chars().any(char::is_alphabetic)
+        }) && header.iter().filter(|s| !s.is_empty()).count() >= 3;
         for (idx, item) in original_items {
+            if labeled && find_row_index(rows, item.line_y()) == Some(first_table_row) {
+                continue;
+            }
             // Check if this item is in one of the excluded rows
             for row_y in rows.iter().take(first_table_row) {
                 if (item.y - *row_y).abs() < y_tolerance {
@@ -3246,6 +3309,79 @@ mod tests {
             mcid: None,
             baseline_shift: 0.0,
         }
+    }
+
+    #[test]
+    fn closely_spaced_metadata_does_not_unclaim_the_table_header() {
+        let mut items = Vec::new();
+        for (row, cells) in [
+            ["Series:", "Letters", ""],
+            ["Issue:", "Monthly", ""],
+            ["Author:", "Alice", "Bob"],
+            ["", "East", "West"],
+            ["", "North", "South"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (col, text) in cells.iter().enumerate() {
+                if !text.is_empty() {
+                    items.push(make_item(
+                        text,
+                        60. + col as f32 * 90.,
+                        700. - row as f32 * 12.,
+                        9.,
+                        36.,
+                    ));
+                }
+            }
+        }
+        let indexed: Vec<_> = items.iter().enumerate().collect();
+        let table = detect_table_in_region(&indexed, TableDetectionMode::SmallFont, &|_| false)
+            .expect("three-column table below two metadata rows");
+        assert_eq!(table.cells[0], ["Author:", "Alice", "Bob"]);
+        assert_eq!(table.item_indices, (4..items.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn byline_keeps_the_name_over_an_empty_affiliation() {
+        let mut items = Vec::new();
+        for (row, cells) in [
+            ["Series:", "Letters", "", ""],
+            ["Issue:", "Monthly", "", ""],
+            ["Editors:", "Alice", "Ben", "Carol"],
+            ["", "East", "", "West"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (col, text) in cells.iter().enumerate() {
+                if !text.is_empty() {
+                    items.push(make_item(
+                        text,
+                        60. + col as f32 * 90.,
+                        700. - row as f32 * 12.,
+                        9.,
+                        36.,
+                    ));
+                }
+            }
+        }
+        let detect = |runs: &[TextItem]| {
+            let indexed: Vec<_> = runs.iter().enumerate().collect();
+            detect_table_in_region(&indexed, TableDetectionMode::SmallFont, &|_| false)
+                .expect("labeled table")
+        };
+        let table = detect(&items);
+        assert_eq!(table.cells[0], ["Editors:", "Alice", "Ben", "Carol"]);
+        assert_eq!(table.cells[1], ["", "East", "", "West"]);
+        assert_eq!(table.columns.len(), 4);
+        assert_eq!(table.item_indices, (4..items.len()).collect::<Vec<_>>());
+        items[6].width = 100.;
+        assert!(!detect(&items).item_indices.contains(&6), "overlaps Carol");
+        items[6].width = 36.;
+        items[4].text = "Metrics:".into();
+        assert!(!detect(&items).item_indices.contains(&6), "ordinary table");
     }
 
     #[test]

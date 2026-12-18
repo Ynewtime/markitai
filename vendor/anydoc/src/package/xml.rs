@@ -492,7 +492,7 @@ impl Names {
         // Most starts have no namespace declarations. Avoid reading their
         // attributes twice. A possible declaration (even in a value) still
         // takes quick-xml's checked path, including its binding limit.
-        if tag.attributes_raw().contains("xmlns") {
+        if tag.attributes_raw().len() >= 5 && tag.attributes_raw().contains("xmlns") {
             self.resolver
                 .push(tag)
                 .map_err(|e| ConvertError::malformed(format!("unparseable xml: {e}")))?;
@@ -550,6 +550,9 @@ fn start_to_element(e: &BytesStart, names: &mut Names) -> Element {
     // markitai: only a capacity hint. An equals sign inside a value can overcount,
     // so cap it and leave parsing, errors and namespace handling to quick-xml.
     let raw = e.attributes_raw();
+    if raw.is_empty() {
+        return Element { ns, local, attrs: Vec::new(), children: Vec::new() };
+    }
     let hint = raw.as_bytes().iter().filter(|&&b| b == b'=').take(8).count();
     let mut attrs = Vec::with_capacity(hint);
     for attr in e.attributes() {
@@ -572,10 +575,18 @@ fn start_to_element(e: &BytesStart, names: &mut Names) -> Element {
             continue;
         }
         let (ans, alocal) = names.resolve(attr.key, false);
-        let value = attr
-            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-            .map(|v| v.into_owned())
-            .unwrap_or_else(|_| attr.value.clone().into_owned());
+        // markitai: a short literal without entities or XML whitespace
+        // has nothing to normalize. Attribute parsing and validation still
+        // go through quick-xml, including duplicate names.
+        let value = if attr.value.len() <= 64
+            && attr.value.bytes().all(|b| b.is_ascii_graphic() && b != b'&')
+        {
+            attr.value.into_owned()
+        } else {
+            attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(|v| v.into_owned())
+                .unwrap_or_else(|_| attr.value.clone().into_owned())
+        };
         attrs.push(Attr { ns: ans, local: names.local(alocal), value });
     }
     // `mc:Choice/@Requires` holds namespace *prefixes* evaluated in the
@@ -778,6 +789,21 @@ mod tests {
         assert_eq!(kid.attr("urn:a", "id"), Some("1"));
         assert_eq!(kid.attr("urn:whatever", "plain"), Some("p"));
         assert!(r.find("urn:b", "root").is_none());
+    }
+
+    #[test]
+    fn short_literals_preserve_attribute_normalization_and_scoped_names() {
+        let root = parse_xml(
+            b"<r xmlns:p='urn:p'><p:empty/><p:v p:id='a=b' \
+              text='a\tb\nc&amp;d&#x9;e' xmlns:q='urn:q' q:id='42'/></r>",
+        )
+        .unwrap();
+        let empty = root.first_descendant("urn:p", "empty").unwrap();
+        assert!(empty.attrs.is_empty());
+        let v = root.first_descendant("urn:p", "v").unwrap();
+        assert_eq!(v.attr_qualified("urn:p", "id"), Some("a=b"));
+        assert_eq!(v.attr_qualified("urn:q", "id"), Some("42"));
+        assert_eq!(v.attr_unqualified("text"), Some("a b c&d\te"));
     }
 
     #[test]

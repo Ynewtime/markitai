@@ -790,11 +790,45 @@ impl PenHighWater {
     }
 }
 
+/// markitai: Justified CJK text can add a tenth of an em at each
+/// junction. Remove only the synthetic space for one such TJ offset,
+/// never a space painted by the document or the gap for a missing glyph.
+pub(super) fn trim_cjk_tracking(
+    current: &mut String,
+    next: &str,
+    index: usize,
+    inserted: Option<(usize, f32)>,
+) {
+    if inserted.is_some_and(|(at, width)| at + 1 == index && width <= 130.0)
+        && next.starts_with(is_spaceless_cjk)
+        && current.strip_suffix(' ').is_some_and(|s| s.ends_with(is_spaceless_cjk))
+    {
+        current.pop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::ItemType;
     use std::collections::HashMap;
+
+    #[test]
+    fn only_a_small_inferred_gap_immediately_between_cjk_glyphs_is_tracking() {
+        for (left, right, inserted, want) in [
+            ("「 ", "言", Some((1, 102.4)), "「"),
+            ("論 ", "文", Some((1, 130.0)), "論"),
+            ("論 ", "文", Some((1, 200.0)), "論 "),
+            ("論 ", "文", Some((0, 102.4)), "論 "),
+            ("論 ", "文", None, "論 "),
+            ("A ", "文", Some((1, 102.4)), "A "),
+            ("論 ", "7", Some((1, 102.4)), "論 "),
+        ] {
+            let mut current = left.to_owned();
+            trim_cjk_tracking(&mut current, right, 2, inserted);
+            assert_eq!(current, want);
+        }
+    }
 
     /// 600-unit glyphs; the space is 300 units wide, so the word-gap
     /// threshold is 120 thousandths.

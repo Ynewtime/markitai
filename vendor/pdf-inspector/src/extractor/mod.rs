@@ -2933,6 +2933,11 @@ fn merge_page_text_items(
                     {
                         // Lowercase→lowercase: likely mid-word, use wider threshold
                         first.font_size * 0.13
+                    } else if prev_last.is_some_and(is_spaceless_cjk)
+                        && next_first.is_some_and(is_spaceless_cjk)
+                    {
+                        // markitai: allow modest justification across font changes.
+                        group[j - 1].font_size.min(next.font_size) * 0.13
                     } else if prev_last.is_some_and(crate::text_utils::is_rtl_char)
                         && next_first.is_some_and(crate::text_utils::is_rtl_char)
                     {

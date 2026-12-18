@@ -47,6 +47,7 @@ fn faces() -> Faces {
     Faces {
         outline: Outline::default(),
         side_folios: HashSet::new(),
+        split_margins: HashSet::new(),
         headings: vec![18.],
         body: 12.,
         body_font: Some("Body".into()),
@@ -447,6 +448,36 @@ fn chart_pixels_replace_only_the_validated_band_and_preserve_repeated_prose() {
 }
 
 #[test]
+fn a_single_space_at_a_font_change_does_not_open_a_table_column() {
+    let band = HorizontalBand {
+        left: 10.,
+        right: 250.,
+        ys: vec![55., 100., 125.],
+        verticals: vec![],
+    };
+    let mut items = vec![
+        run("ID", 16., 107., 15., 10., "Normal"),
+        run("Status", 90., 107., 36., 10., "Normal"),
+        run("A", 16., 80., 9., 10., "Normal"),
+        run("In stock ", 90., 80., 54., 10., "Normal"),
+        run("0", 144., 80., 6., 10., "Courier"),
+        run(" remaining", 150., 80., 51., 10., "Normal"),
+        run("units", 90., 66., 24., 10., "Normal"),
+    ];
+    let grid = resolve_horizontal_band(&band, &items).unwrap();
+    assert_eq!(grid.xs.len(), 3);
+    let rendered = table(&grid, &mut items.clone(), &Vocab::default(), true)
+        .unwrap()
+        .markdown;
+    let positions = ["In stock", "0", "remaining", "units"].map(|s| rendered.find(s).unwrap());
+    assert!(positions.is_sorted(), "{rendered}");
+    for item in &mut items[4..=5] {
+        item.x += 15.;
+    }
+    assert_eq!(resolve_horizontal_band(&band, &items).unwrap().xs.len(), 4);
+}
+
+#[test]
 fn horizontally_ruled_tables_group_wrapped_lines_and_use_equal_column_widths() {
     let band = HorizontalBand {
         left: 10.,
@@ -639,11 +670,11 @@ fn repeated_title_opens_the_first_bookmarked_section_only() {
     assert_eq!(read(1, &[title]), "# 學習與教學");
     assert_eq!(
         read(5, &[title, section, ("研究背景", 12.)]),
-        "# 學習與教學\n\n## 摘 要\n\n### 研究背景"
+        "# 學習與教學\n\n## 摘要\n\n### 研究背景"
     );
     assert_eq!(
         read(5, &[("學習與", 18.), ("教學", 18.), section]),
-        "# 學習與教學\n\n## 摘 要"
+        "# 學習與教學\n\n## 摘要"
     );
     // A running title, a reference in the text or a coincidental match
     // without a visible top-level section must not start another article.
@@ -658,6 +689,90 @@ fn repeated_title_opens_the_first_bookmarked_section_only() {
     ] {
         assert!(!md.lines().any(|l| l.starts_with("# ")), "{md}");
     }
+}
+
+#[test]
+fn typographic_spacing_is_removed_only_within_short_han_headings() {
+    let mut f = faces();
+    f.outline.cover = Some("研究報告".into());
+    for section in ["引言", "摘要", "資料 分析", "Part A"] {
+        f.outline.add(4, section, 1);
+    }
+    let mut items = vec![
+        body("引", 50., 400.),
+        body("言", 65., 400.),
+        body("摘　要", 50., 370.),
+        body("資料 分析", 50., 340.),
+        body("Part A", 50., 310.),
+        body("甲 乙", 50., 280.),
+    ];
+    for item in &mut items {
+        item.page = 4;
+    }
+    let md = flow(
+        &lines(items),
+        &[],
+        &f,
+        &Bullets(Vec::new()),
+        &Vocab::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        md,
+        "## 引言\n\n## 摘要\n\n## 資料 分析\n\n## Part A\n\n甲 乙"
+    );
+}
+
+#[test]
+fn repeated_margin_fields_do_not_force_a_table_back_into_prose() {
+    let frame = Frame {
+        x: 0.,
+        y: 0.,
+        width: 600.,
+        height: 800.,
+    };
+    let mut geometry = BTreeMap::new();
+    let mut items = Vec::new();
+    for page in 1..=3 {
+        geometry.insert(page, (frame, vec![], vec![], vec![]));
+        let mut runs = vec![
+            body("Journal", 40., 762.),
+            body(if page == 3 { "Sidebar" } else { "Notes" }, 240., 762.),
+            body("July", 480., 762.),
+            body("Heading A", 60., 500.),
+            body("Heading B", 300., 500.),
+            body("Reading", 60., 460.),
+            body("Example", 300., 460.),
+            body("Team", 40., 50.),
+            body("Series", 240., 50.),
+            body(&format!("Page {page}"), 480., 50.),
+        ];
+        for i in &mut runs {
+            i.page = page;
+        }
+        items.extend(runs);
+    }
+    let mut layout = Layout::from_items(items, &Default::default(), &geometry).unwrap();
+    let read = |layout: &mut Layout, page, name| {
+        let grid = Grid {
+            xs: vec![40., 240., 490.],
+            ys: vec![440., 485., 525.],
+        };
+        let source = format!(
+            "Journal {name} July\n\nHeading A Heading B\n\nReading Example\n\nTeam Series Page {page}"
+        );
+        layout.page(page, frame, vec![grid], vec![], &[], &source, &|| false)
+    };
+    let (md, _) = read(&mut layout, 1, "Notes").unwrap();
+    assert!(
+        md.contains("|Heading A|Heading B|\n|---|---|\n|Reading|Example|"),
+        "{md}"
+    );
+    assert!(
+        md.contains("Journal Notes July") && md.contains("Team Series Page 1"),
+        "{md}"
+    );
+    assert!(read(&mut layout, 3, "Sidebar").is_none());
 }
 
 #[test]

@@ -69,10 +69,7 @@ impl Script {
     }
 }
 
-/// CJK unified ideographs, extension A and compatibility ideographs.
-pub(super) fn han(character: char) -> bool {
-    matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
-}
+pub(super) use crate::markdown::han;
 
 /// Full-width hiragana and katakana, small kana, the prolonged sound mark,
 /// the kana iteration marks and the ideographic iteration mark 々; not the

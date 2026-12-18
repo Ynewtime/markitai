@@ -164,21 +164,12 @@ fn rgb_on_white(image: &DynamicImage) -> RgbImage {
         .iter()
         .zip(out.as_chunks_mut::<3>().0.iter_mut())
     {
-        let alpha = src[3];
-        if alpha == 255 {
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
-        } else if alpha == 0 {
-            dst[0] = 255;
-            dst[1] = 255;
-            dst[2] = 255;
-        } else {
-            let a = u32::from(alpha);
-            let inv = 255 * (255 - a) + 127;
-            dst[0] = ((u32::from(src[0]) * a + inv) / 255) as u8;
-            dst[1] = ((u32::from(src[1]) * a + inv) / 255) as u8;
-            dst[2] = ((u32::from(src[2]) * a + inv) / 255) as u8;
+        // The numerator is at most 255 * 255 + 127, including the
+        // completely opaque and transparent cases. Keep the lanes narrow.
+        let alpha = u16::from(src[3]);
+        let white = 255 * (255 - alpha) + 127;
+        for i in 0..3 {
+            dst[i] = ((u16::from(src[i]) * alpha + white) / 255) as u8;
         }
     }
     RgbImage::from_raw(width, height, out).expect("pixels fill the buffer")
@@ -628,6 +619,11 @@ fn convert_ahead(
     let workers = budget.min(todo.len());
     if workers < 2 {
         return (HashMap::new(), digests);
+    }
+    if todo.len() > workers {
+        // Give the larger images a head start. Decisions about duplicates
+        // and the order of emitted assets both follow the original indices.
+        todo.sort_unstable_by_key(|&i| std::cmp::Reverse(assets[i].bytes.len()));
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(HashMap::with_capacity(todo.len()));
@@ -1302,6 +1298,18 @@ fn image_document(path: &Path, asset_name: &str, bytes: Vec<u8>) -> Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compositing_on_white_preserves_every_channel_and_alpha_pair() {
+        let image = image::RgbaImage::from_fn(256, 256, |x, y| {
+            image::Rgba([x as u8, 255 - x as u8, 128, y as u8])
+        });
+        let rgb = rgb_on_white(&DynamicImage::ImageRgba8(image));
+        for (x, y, pixel) in rgb.enumerate_pixels() {
+            let expected = [x, 255 - x, 128].map(|c| ((c * y + 255 * (255 - y) + 127) / 255) as u8);
+            assert_eq!(pixel.0, expected);
+        }
+    }
 
     #[test]
     fn a_picture_too_large_for_a_model_is_sent_smaller() {

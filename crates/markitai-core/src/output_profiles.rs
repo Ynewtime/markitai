@@ -30,6 +30,12 @@ pub(crate) fn apply(markdown: &mut String, metadata: &mut Map<String, Value>, cf
 /// the blank lines that only separated a removed marker. Run after LLM page
 /// alignment and profiles (RAG has already rewritten its page provenance).
 pub(crate) fn remove_page_markers(source: &str) -> String {
+    without_markers(source, &[])
+}
+
+/// For the PDF reader's own text, a removed page comment may interrupt a
+/// single block. Enhanced documents and slides keep their paragraph breaks.
+pub(crate) fn without_markers(source: &str, pages: &[crate::PageSource]) -> String {
     let mut output = String::with_capacity(source.len());
     let mut context = LiteralContext::default();
     let (_, body) = crate::output::split_frontmatter(source);
@@ -40,23 +46,36 @@ pub(crate) fn remove_page_markers(source: &str) -> String {
         output.len() == start || output.ends_with("\n\n") || output.ends_with("\n\r\n")
     };
     let (mut removed, mut skip_blank) = (false, false);
+    let mut previous_page = None;
+    let mut across_page = false;
     while let Some((line, literal)) = next_content(source, &mut cursor, &mut context) {
-        let marker = !literal
-            && line
+        if !literal
+            && let Some(number) = line
                 .trim()
                 .strip_prefix("<!-- Slide number:")
                 .or_else(|| line.trim().strip_prefix("<!-- Page number:"))
                 .and_then(|rest| rest.strip_suffix("-->"))
                 .map(str::trim)
-                .is_some_and(|number| {
-                    !number.is_empty()
-                        && number.bytes().all(|byte| byte.is_ascii_digit())
-                        && number.bytes().any(|byte| byte != b'0')
-                });
-        if marker {
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && number.bytes().any(|byte| byte != b'0')
+        {
             removed = true;
+            let page = number.parse::<usize>().ok().filter(|&n| {
+                line.starts_with("<!-- Page number:")
+                    && pages
+                        .binary_search_by_key(&n, |p| p.page)
+                        .is_ok_and(|i| pages[i].source == "text")
+            });
+            // A slide, an OCR page, a gap in a selection or a blank page is
+            // not evidence that two adjacent blocks belong together.
+            across_page = !skip_blank && page.is_some_and(|n| previous_page == Some(n - 1));
+            previous_page = page;
             skip_blank = at_break(&output);
         } else if !(skip_blank && !literal && line.trim().is_empty()) {
+            if across_page && skip_blank && !literal {
+                join_pdf_break(&mut output, line, &source[cursor..]);
+            }
+            across_page = false;
             skip_blank = false;
             output.push_str(line);
         }
@@ -74,6 +93,66 @@ pub(crate) fn remove_page_markers(source: &str) -> String {
         }
     }
     output
+}
+
+fn join_pdf_break(output: &mut String, next: &str, rest: &str) {
+    let before = output.trim_end_matches(['\r', '\n']);
+    let mut lines = before.lines().rev();
+    let Some(last) = lines.next() else {
+        return;
+    };
+    if last.starts_with("- ")
+        && next.starts_with("- ")
+        && (lines.next().is_some_and(|s| s.starts_with("- ")) || rest.starts_with("- "))
+    {
+        // The same marker on both sides and a tight list on at least one.
+        let newline = if output.ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        output.truncate(before.len());
+        output.push_str(newline);
+        return;
+    }
+    // A citation or a quoted phrase can begin the paragraph even when the
+    // page ends halfway through a Han word. Require substantial prose on
+    // both sides and keep captions, headings and hard breaks separate.
+    let starts_prose =
+        |s: &str| s.starts_with(crate::markdown::han) || s.starts_with(['「', '『', '“', '（']);
+    let prose = |s: &str| {
+        !s.strip_prefix(['图', '圖', '表'])
+            .is_some_and(|rest| rest.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+            && s.chars()
+                .filter(|&c| crate::markdown::han(c))
+                .take(10)
+                .count()
+                == 10
+    };
+    let author_year = || {
+        last.starts_with(|c: char| c.is_ascii_alphabetic())
+            && last.split_once('（').is_some_and(|(author, rest)| {
+                author.len() <= 80
+                    && rest.split_once('）').is_some_and(|(year, _)| {
+                        year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+    };
+    let numbered = || {
+        last.split_once("\\. ").is_some_and(|(n, s)| {
+            (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) && starts_prose(s)
+        })
+    };
+    if (last.ends_with(crate::markdown::han) || last.ends_with('，'))
+        && (starts_prose(last) || author_year() || numbered())
+        && starts_prose(next)
+        && prose(last)
+        && prose(next)
+        && (last.contains(['，', '。', '；', '？', '！'])
+            || next.contains(['，', '。', '；', '？', '！']))
+    {
+        output.truncate(before.len());
+    }
 }
 
 /// Replace a complete asset destination, retaining link titles and wiki aliases.
@@ -2247,6 +2326,84 @@ mod tests {
         let mut source = "先<!-->中<!--->后 <!----> <!-- Page number: 4 -->".to_string();
         apply(&mut source, &mut Map::new(), &cfg);
         assert_eq!(source, "先<!-->中<!--->后 <!----> <!-- page: 4 -->");
+    }
+
+    #[test]
+    fn native_pdf_page_breaks_need_continuity_and_a_matching_block() {
+        let mut pages: Vec<_> = (1..=3)
+            .map(|page| crate::PageSource {
+                page,
+                source: "text".into(),
+                reason: String::new(),
+            })
+            .collect();
+        let first = "<!-- Page number: 1 -->\n\n";
+        let second = "<!-- Page number: 2 -->\n\n";
+        let third = "<!-- Page number: 3 -->\n\n";
+        for (left, right) in [
+            (
+                "Lin（2001）分析了學生如何解決實際問題",
+                "（見附錄），並說明學生的解題方法。",
+            ),
+            (
+                "「問題解決」是這一教學單元的重點，",
+                "「合作」則是學生共同訂立的學習目標。",
+            ),
+            (
+                "1\\. 本章討論學生如何理解教師所提的問",
+                "題，並說明他們如何應用知識。",
+            ),
+        ] {
+            let text = format!("{first}{left}\n\n{second}{right}\n");
+            assert_eq!(without_markers(&text, &pages), format!("{left}{right}\n"));
+        }
+        for (left, right) in [
+            ("- A", "- B"),
+            ("- A\n- B", "    - literal"),
+            ("- A\n- B", "### Heading\n\n- C"),
+            ("- A\n- B", "<!-- note -->\n\n- C"),
+            ("截然不同的兩段正文之間。", "保留原來的分段以及標點。"),
+            ("前一段有明確的強制換行  ", "保留原來的分段以及標點。"),
+            ("短標籤", "保留原來的分段以及標點。"),
+            (
+                "Section 1 這一段是跨欄顯示的圖表標題",
+                "下一部分是另外一段獨立的正文。",
+            ),
+            (
+                "图 6: 简化后的词频与模型估计概率的因果关系图",
+                "基于词频统计的模型估计概率方法。",
+            ),
+            ("表一展示这份报告的各项细节", "下一部分关于数值的各项说明"),
+            (
+                "這一段有標點，但末行沒有結束",
+                "表 1：下一頁的數據標題和樣本說明",
+            ),
+        ] {
+            let text = format!("{first}{left}\n\n{second}{right}\n");
+            assert_eq!(
+                without_markers(&text, &pages),
+                format!("{left}\n\n{right}\n")
+            );
+        }
+        let separate = "- A\n- B\n\n- C\n";
+        for turn in [
+            third.to_string(),
+            format!("{second}{third}"),
+            "<!-- Slide number: 2 -->\n\n".into(),
+        ] {
+            let text = format!("{first}- A\n- B\n\n{turn}- C\n");
+            assert_eq!(without_markers(&text, &pages), separate);
+        }
+        let text = format!("{first}- A\n- B\n\n{second}- C\n");
+        assert_eq!(
+            without_markers(&text.replace('\n', "\r\n"), &pages),
+            "- A\r\n- B\r\n- C\r\n"
+        );
+        assert_eq!(without_markers(&text[first.len()..], &pages), separate);
+        let literal = format!("```md\n{text}```\n");
+        assert_eq!(without_markers(&literal, &pages), literal);
+        pages[1].source = "ocr".into();
+        assert_eq!(without_markers(&text, &pages), separate);
     }
 
     #[test]

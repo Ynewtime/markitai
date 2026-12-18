@@ -11,6 +11,19 @@ The workspace coordinator owns the path patch and lockfile.
 The local changes, each marked `markitai` (or, for sorts, made through
 `crate::sort`), are limited to the files listed here:
 
+- `src/extractor/{mod,word_gaps,content_stream,xobjects}.rs` distinguish
+  modest CJK justification offsets from printed spaces in page and form
+  text. Page and Form text operators use the actual leading, including
+  zero, and nested Forms inherit it from the caller (ISO 32000-1,
+  tables 105 and 108). `src/extractor/layout.rs` keeps numeric values in adjacent,
+  aligned label and value rows near a page edge.
+- `src/markdown/mod.rs` and `src/tables/{detect_rects,detect_heuristic}.rs`
+  reuse unfiltered runs when possible, skip grids without enough rectangles,
+  exclude dominant page backgrounds from cell sizing, and assign metadata
+  rows once. `src/tables/{detect_heuristic,format}.rs` retain a name above
+  a blank affiliation and keep a wrapped name with its institution in
+  labeled bylines. `src/text_quality.rs` excludes long encoded tokens from the
+  word case histogram while checking their original text for decoding errors.
 - `src/glyph_fallback.rs`, `src/glyph_fallback/{shape.rs,index.dat}`,
   `src/{detector,tounicode,lib}.rs` and `tools/glyph_index.rs` add
   [outline verification](#outline-index) for missing glyph maps.

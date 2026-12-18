@@ -42,6 +42,7 @@ Remote services (`defuddle`, `jina`, `cloudflare`) that return a site's verifica
 - **Retries:** Only transient peer-cutoff connection/TLS drops retry (twice). HTTP status codes (`401`, `403`, `404`, `410`, `429`, `5xx`) report immediately; `404`/`410` never trigger remote fallback.
 - **Redirects & redaction:** Follows bounded HTTP redirects; logs and errors redact credentials and secret-looking query/path tokens.
 - **Character encodings:** Honors HTTP `Content-Type` charset, HTML `<meta charset>`, valid UTF-8 override, then East Asian / Windows-1252 detection ([formats](formats.md#text-encodings)).
+- **Raw HTML downloads** — A `text/plain` response is read as HTML when the final URL path ends in `.htm` or `.html`, the file starts with an HTML doctype or root element, and it ends with `</html>`. Literal examples in plain-text files stay readable as text.
 
 An HTTP success status can accompany an error page. The static and local browser readers check for a matching error title, heading and short standard message. Pages with their own article text or code examples are excluded from this check. Static downloads also check for binary data mislabeled as text. See [downloaded PDFs](pdf.md#downloaded-pdfs) for PDF detection.
 

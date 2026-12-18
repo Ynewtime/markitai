@@ -143,6 +143,85 @@ fn warn_and_remove_leave_hidden_text_out_without_deleting_visible_duplicates() {
 }
 
 #[test]
+fn title_previews_keep_only_successful_renders_within_budget() {
+    let mut background = Background::new(&[]);
+    background
+        .pages
+        .insert(1, Some(image::RgbImage::new(1024, 1024)));
+    background
+        .pages
+        .insert(2, Some(image::RgbImage::new(1024, 1024)));
+    background.pages.insert(3, None);
+    background.finish_title();
+    assert_eq!(background.pages.keys().copied().collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn a_painted_form_does_not_hide_its_label_or_expose_white_text_outside_it() {
+    let form = format!(
+        "q 0 g 30 600 540 80 re f Q q 1 g {}Q",
+        text(640, "VISIBLE PANEL LABEL")
+    );
+    let content = format!(
+        "{}q /Panel Do Q q 1 g {}Q {}",
+        text(740, INTRO),
+        text(420, "HIDDEN PAPER LABEL"),
+        text(
+            230,
+            "The final visible paragraph remains outside the panel."
+        )
+    );
+    let bytes = fixture(
+        &[content.into_bytes()],
+        &[("Panel", form.into_bytes(), None)],
+    );
+    for mode in ["warn", "remove"] {
+        let document = convert(&bytes, mode);
+        assert!(
+            document.markdown.contains("VISIBLE PANEL LABEL"),
+            "{mode}: {} {:?}",
+            document.markdown,
+            document.warnings
+        );
+        assert!(!document.markdown.contains("HIDDEN PAPER LABEL"), "{mode}");
+        assert!(
+            document.markdown.contains("final visible paragraph"),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn a_grid_line_does_not_unmask_clipped_or_covered_form_text() {
+    for (clip, cover) in [("1 1 8 8 re W n", ""), ("", "0 g 30 600 540 80 re f")] {
+        let form = format!(
+            "q 0 g 30 600 540 80 re f Q q {clip} 1 g {}Q {cover} 1 g 82 601 5 78 re f",
+            text(640, "OBSCURED PANEL TEXT")
+        );
+        let content = format!("{}q /Panel Do Q", text(740, INTRO));
+        let bytes = fixture(
+            &[content.into_bytes()],
+            &[("Panel", form.into_bytes(), None)],
+        );
+        for mode in ["warn", "remove"] {
+            let doc = convert(&bytes, mode);
+            assert!(doc.markdown.contains(INTRO), "{mode}");
+            assert!(!doc.markdown.contains("OBSCURED"), "{mode}");
+        }
+    }
+}
+
+#[test]
+fn a_form_label_split_across_operators_never_leaves_a_partial_word() {
+    let form = b"q 0 g 30 600 540 80 re f Q 1 g BT /F1 14 Tf 40 640 Td (BEGIN) Tj (NING) Tj ET";
+    let content = format!("{}q /Tag Do Q", text(740, INTRO));
+    let bytes = fixture(&[content.into_bytes()], &[("Tag", form.to_vec(), None)]);
+    let doc = convert(&bytes, "warn");
+    assert!(doc.markdown.contains(INTRO));
+    assert!(!doc.markdown.contains("BEGIN") || doc.markdown.contains("BEGINNING"));
+}
+
+#[test]
 fn black_background_white_text_is_actually_preserved_in_all_policies() {
     let content = format!(
         "{}q 0 g 30 600 540 80 re f 1 g {}Q {}",

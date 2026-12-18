@@ -189,6 +189,10 @@ impl Process {
             "--disable-component-update",
             "--disable-default-apps",
             "--disable-extensions",
+            // Recent Chrome builds still start component extension workers
+            // in a persistent profile. Keep them out of the owned context
+            // so any surviving page worker still prevents session reuse.
+            "--disable-component-extensions-with-background-pages",
             "--disable-sync",
             "--disable-client-side-phishing-detection",
             "--metrics-recording-only",

@@ -1691,6 +1691,7 @@ fn page_number_context_masks(
             }
         }
 
+        let mut previous_field: Option<(usize, usize)> = None;
         for mut row in rows {
             crate::sort::stable(&mut row, &mut |&left, &right| items[left].x.total_cmp(&items[right].x));
             let mut start = 0;
@@ -1902,6 +1903,32 @@ fn page_number_context_masks(
                 }
                 start = end;
             }
+            // markitai: a value in an aligned series of label/value fields
+            // can be far from its label. A lone number on the same baseline
+            // as a running header still needs the usual folio checks.
+            let field = match row.as_slice() {
+                &[label, value]
+                    if items[label].text.trim_end().ends_with([':', '：'])
+                        && items[label].text.chars().any(char::is_alphabetic) =>
+                {
+                    Some((label, value))
+                }
+                _ => None,
+            };
+            if let (Some((a, b)), Some((c, d))) = (previous_field, field) {
+                if (items[a].x - items[c].x).abs() <= 2.0
+                    && (items[b].x - items[d].x).abs() <= 2.0
+                    && (items[a].y - items[c].y).abs() <= 2.0 * items[a].font_size
+                {
+                    for (label, value) in [(a, b), (c, d)] {
+                        let key = items[label].text.trim().trim_end_matches([':', '：']).trim_end();
+                        if candidate_values[value].is_some() && !key.eq_ignore_ascii_case("page") {
+                            contextual[value] = true;
+                        }
+                    }
+                }
+            }
+            previous_field = field;
         }
     }
 
@@ -3489,6 +3516,24 @@ mod tests {
             mcid: None,
             baseline_shift: 0.0,
         }
+    }
+
+    #[test]
+    fn aligned_key_value_fields_keep_a_detached_identifier_at_the_page_edge() {
+        let items = [
+            make_item(1, 70., 783., "Series:"),
+            make_item(1, 165., 783., "Proceedings"),
+            make_item(1, 70., 769., "ID:"),
+            make_item(1, 165., 769., "5271"),
+            make_item(1, 70., 755., "Status:"),
+            make_item(1, 165., 755., "Published"),
+            make_item(1, 70., 40., "Report"),
+            make_item(1, 395., 40., "2"),
+        ];
+        assert_eq!(
+            page_number_removal_mask(&items, 1),
+            [false, false, false, false, false, false, false, true]
+        );
     }
 
     /// Markitai: LibreOffice raises a footnote's number in a smaller size

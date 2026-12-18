@@ -21,6 +21,9 @@ upstream files:
   shares short local names independently of namespace bindings. RTF's
   synthesized math elements use the same local-name type. Tests cover
   nested, empty and unbound prefixes and default namespace changes.
+  Empty tags without attributes skip the attribute loop. Short printable
+  ASCII literals without whitespace or ampersands need no normalization.
+  Escapes, whitespace and other values still use quick-xml normalization.
 - `src/package/archive.rs` bounds the initial ZIP read reservation at
   256 KiB plus one byte. The per-entry and combined read caps still apply.
   XML children start with a single slot and attribute counts serve as
@@ -44,6 +47,10 @@ upstream files:
   byte-swapped or padded UTF-8 signature at the start of XLSB cell values,
   shortcut exact decimal integers and normalize cell line breaks in one pass.
 
+- `src/formats/doc/mod.rs` reserves space for at most 16,384 character
+  positions initially. ASCII at a character boundary in a compressed
+  piece maps directly to its scalar. The original code page decoder still
+  handles non-ASCII bytes, including double-byte sequences and truncated leads.
 - `src/formats/doc/{mod,objects,objects_tests}.rs`: the final spare
   textbox sentinel may extend past the story. All real ranges stay bounded
   and require a unique live shape. Empty templates can supply ordinary text

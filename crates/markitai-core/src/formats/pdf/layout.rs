@@ -42,56 +42,7 @@ impl Vocab {
         self.stems = super::collect_doc_stems(&self.words);
     }
     fn observe(&mut self, text: &str) {
-        let chars: Vec<char> = text.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            if !chars[i].is_alphabetic() {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < chars.len() && chars[i].is_alphabetic() {
-                i += 1;
-            }
-            let first_len = i - start;
-            let trailing_hyphen = i < chars.len()
-                && matches!(chars[i], '-' | '\u{2010}')
-                && chars[i + 1..].iter().all(|c| c.is_whitespace());
-            if (3..=40).contains(&first_len) && !trailing_hyphen {
-                let word: String = chars[start..i]
-                    .iter()
-                    .flat_map(|c| c.to_lowercase())
-                    .collect();
-                self.words.insert(word);
-            }
-            // Record inline hyphenated compounds (e.g. "pre-training", "high-level")
-            // where both halves sit on the same run without a line break.
-            if i + 1 < chars.len()
-                && matches!(chars[i], '-' | '\u{2010}')
-                && chars[i + 1].is_alphabetic()
-            {
-                let mut j = i + 1;
-                while j < chars.len() && chars[j].is_alphabetic() {
-                    j += 1;
-                }
-                let second_len = j - (i + 1);
-                if first_len >= 2 && second_len >= 2 && first_len + second_len <= 40 {
-                    let mut compound = String::with_capacity(first_len + second_len + 1);
-                    for c in &chars[start..i] {
-                        for lc in c.to_lowercase() {
-                            compound.push(lc);
-                        }
-                    }
-                    compound.push('-');
-                    for c in &chars[i + 1..j] {
-                        for lc in c.to_lowercase() {
-                            compound.push(lc);
-                        }
-                    }
-                    self.hyphenated.insert(compound);
-                }
-            }
-        }
+        super::observe_words(text, false, &mut self.words, &mut self.hyphenated);
     }
 }
 
@@ -103,6 +54,7 @@ impl Vocab {
 #[derive(Default)]
 struct Faces {
     side_folios: HashSet<(u32, u32, u32)>,
+    split_margins: HashSet<(u32, u32, u32)>,
     outline: Outline,
     /// Heading sizes, largest first.
     headings: Vec<f32>,
@@ -292,10 +244,15 @@ impl Layout {
             heading_fonts.remove(body_font);
         }
         let side_folios = side_folios(&pages, geometry);
+        let split_margins = super::running::split_margins(&pages, geometry)
+            .into_iter()
+            .map(folio_id)
+            .collect();
         Ok(Self {
             pages,
             faces: Faces {
                 side_folios,
+                split_margins,
                 outline: Outline::default(),
                 headings,
                 body,
@@ -2394,6 +2351,22 @@ fn flow(
                     level
                 })
         };
+        // A short section name is often centred with extra space between
+        // its two ideographs. Keep the original glyphs and inline styles.
+        if section.is_some_and(|level| level >= 2) {
+            let mut letters = current
+                .iter()
+                .flat_map(|run| run.text.chars())
+                .filter(|c| !c.is_whitespace());
+            if let (Some(a), Some(b), None) = (letters.next(), letters.next(), letters.next())
+                && crate::markdown::han(a)
+                && crate::markdown::han(b)
+            {
+                for run in &mut current {
+                    run.text.retain(|c| !c.is_whitespace());
+                }
+            }
+        }
         let code_line = if section.is_some() {
             for span in &mut current {
                 span.style.code = false;
@@ -2541,6 +2514,7 @@ fn flow(
             .windows(2)
             .skip(usize::from(marker_item || footer))
             .any(|p| p[1].x - (p[0].x + p[0].width) > line.size * 3.)
+            && !faces.split_margins.contains(&folio_id(&line.items[0]))
         {
             return None;
         }
@@ -2865,8 +2839,14 @@ fn resolve_horizontal_band(band: &HorizontalBand, items: &[TextItem]) -> Option<
                 } else {
                     1.0
                 };
-                let right = (item.x + item.width * ratio).min(hi);
-                (item.x.max(lo), right.max(item.x.max(lo)))
+                let mut right = item.x + item.width * ratio;
+                // An average glyph can be wider than a word space. A single
+                // space before a change of typeface must not create a gutter
+                // between runs whose printed extents actually touch.
+                if !trimmed.is_empty() && &item.text[trimmed.len()..] == " " {
+                    right = right.max(item.x + item.width - min_gap);
+                }
+                (item.x.max(lo), right.min(hi).max(item.x.max(lo)))
             })
             .collect();
         intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -5942,6 +5922,44 @@ mod tests {
                     rows_markdown(1..24)
                 )
             );
+        }
+    }
+
+    #[test]
+    fn explicit_page_provenance_keeps_table_rows_on_their_printed_page() {
+        for header in [Some(HEADER), None] {
+            let bytes = pdf(
+                vec![
+                    ruled_table(750, Some(HEADER), 1..20),
+                    ruled_table(770, header, 20..24),
+                ],
+                None,
+            );
+            let read = |cfg| {
+                super::super::extract_with_config(&bytes, &cfg)
+                    .unwrap()
+                    .markdown
+            };
+            let joined = read(serde_json::json!({}));
+            assert!(joined.contains(&rows_markdown(1..24)));
+            let marked = serde_json::json!({"output":{"page_markers":true}});
+            let rag = serde_json::json!({"output":{"profile":"rag","page_markers":false}});
+            let media = super::super::extract_pages_bounded_with_config(&bytes, 2, &marked)
+                .unwrap()
+                .finish_with_media()
+                .unwrap();
+            for md in [read(marked), read(rag), media.markdown] {
+                let (first, second) = md.split_once("<!-- Page number: 2 -->").unwrap();
+                assert!(first.contains(&rows_markdown(1..20)));
+                assert!(!first.contains("Row 20"));
+                assert!(second.contains(&rows_markdown(20..24)), "{second}");
+                let titles = if header.is_some() {
+                    "|**Name**|**Square**|**Notes**|"
+                } else {
+                    "||||"
+                };
+                assert!(second.contains(&format!("{titles}\n|---|---|---|\n|Row 20|")));
+            }
         }
     }
 

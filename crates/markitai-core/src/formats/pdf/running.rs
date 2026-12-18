@@ -151,8 +151,7 @@ pub(super) fn marked(
     }
     // A page that holds little besides the line (a page of pictures) is
     // measured against the body text of the other pages.
-    let all: Vec<pdf_inspector::TextItem> = items_by_page.values().flatten().cloned().collect();
-    let document_body = body_size(&all);
+    let document_body = body_size(items_by_page.values().flatten());
     let mut stripped = HashSet::new();
     for (line, numbers) in by_key {
         // Each page's printed line: its height and whether it is set smaller
@@ -205,8 +204,12 @@ fn extreme_line<'a>(
     Vec<&'a pdf_inspector::TextItem>,
     Vec<&'a pdf_inspector::TextItem>,
 )> {
-    let at = items
-        .iter()
+    let text = items.iter().filter(|item| {
+        matches!(item.item_type, pdf_inspector::types::ItemType::Text)
+            && !item.text.trim().is_empty()
+    });
+    let at = text
+        .clone()
         .map(|item| item.y)
         .fold(None, |at: Option<f32>, y| {
             Some(at.map_or(y, |at| match edge {
@@ -221,11 +224,57 @@ fn extreme_line<'a>(
     if !at.is_finite() || !inside {
         return None;
     }
-    let (mut line, rest): (Vec<_>, Vec<_>) = items
-        .iter()
-        .partition(|item| (item.y - at).abs() <= item.font_size.max(1.) * 0.2);
+    let (mut line, rest): (Vec<_>, Vec<_>) =
+        text.partition(|item| (item.y - at).abs() <= item.font_size.max(1.) * 0.2);
     line.sort_by(|a, b| a.x.total_cmp(&b.x));
     Some((line, rest))
+}
+
+/// A running line can look like three prose columns separated by large
+/// gaps. Identify the first run of such lines for the layout pass. This
+/// does not remove any text: the final Markdown still goes through `marked`.
+pub(super) fn split_margins<'a>(
+    pages: &'a BTreeMap<u32, Vec<pdf_inspector::TextItem>>,
+    geometry: &BTreeMap<u32, geometry::PageGeometry>,
+) -> Vec<&'a pdf_inspector::TextItem> {
+    let mut found = Vec::new();
+    if pages.len() < 2 {
+        return found;
+    }
+    for edge in [Edge::Top, Edge::Bottom] {
+        let mut groups = HashMap::<String, Vec<&pdf_inspector::TextItem>>::new();
+        for (page, items) in pages {
+            let Some((frame, ..)) = geometry.get(page) else {
+                continue;
+            };
+            let Some((line, rest)) = extreme_line(edge, items, frame) else {
+                continue;
+            };
+            if line.len() < 3 || rest.is_empty() {
+                continue;
+            }
+            let size = line.iter().map(|i| i.font_size).fold(1., f32::max);
+            if line
+                .windows(2)
+                .filter(|p| p[1].x - p[0].x - p[0].width > 3. * size)
+                .count()
+                >= 2
+                && rest.iter().all(|i| (i.y - line[0].y).abs() > 1.5 * size)
+                && let Some(k) = key(&line_text(&line))
+            {
+                groups.entry(k).or_default().push(line[0]);
+            }
+        }
+        for mut runs in groups.into_values() {
+            runs.sort_by(|a, b| a.y.total_cmp(&b.y));
+            for pair in runs.windows(2) {
+                if pair[1].y - pair[0].y <= SAME_HEIGHT {
+                    found.extend_from_slice(pair);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// A line's text, its items in reading order.
@@ -237,7 +286,7 @@ fn line_text(line: &[&pdf_inspector::TextItem]) -> String {
 }
 
 /// The size most of a page's characters are set in.
-fn body_size(items: &[pdf_inspector::TextItem]) -> f32 {
+fn body_size<'a>(items: impl IntoIterator<Item = &'a pdf_inspector::TextItem>) -> f32 {
     let mut sizes: BTreeMap<i32, usize> = BTreeMap::new();
     for item in items {
         *sizes

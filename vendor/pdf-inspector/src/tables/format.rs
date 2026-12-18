@@ -2,6 +2,21 @@
 
 use super::{Table, TableKind};
 
+// markitai: a byline can be a row of names over a row of affiliations.
+// Only a labeled group of names qualifies, not a normal table of records.
+pub(super) fn byline_header(row: &[String]) -> bool {
+    if row.len() < 3 || row[1..].iter().any(|s| s.trim().is_empty()) {
+        return false;
+    }
+    let Some(label) = row[0].trim().strip_suffix([':', '：']) else {
+        return false;
+    };
+    let label = label.trim_end();
+    ["Author", "Authors", "Editor", "Editors", "作者", "編者", "编者"]
+        .iter()
+        .any(|key| label.eq_ignore_ascii_case(key))
+}
+
 pub fn table_to_markdown(table: &Table) -> String {
     if table.cells.is_empty() || table.cells[0].is_empty() {
         return String::new();
@@ -334,6 +349,32 @@ fn clean_table_cells(cells: &[Vec<String>]) -> (Vec<Vec<String>>, Vec<String>) {
     let mut cleaned: Vec<Vec<String>> = Vec::new();
     let mut footnotes: Vec<String> = Vec::new();
 
+    // markitai: when the last name and its affiliation wrapped together,
+    // restore that pair before the ordinary continuation heuristic folds
+    // the name into the preceding row of affiliations.
+    if let [names, affiliations, extra, organization] = cells {
+        let single = |row: &[String]| {
+            row.len() == names.len()
+                && row[1..].iter().all(String::is_empty)
+                && row[0].starts_with(char::is_alphabetic)
+                && !row[0].contains([':', '：'])
+                && !is_footnote_row(&row[0])
+        };
+        if byline_header(names)
+            && affiliations.len() == names.len()
+            && affiliations[0].is_empty()
+            && affiliations[1..].iter().filter(|s| !s.is_empty()).count() >= 2
+            && single(extra)
+            && single(organization)
+        {
+            let mut top = names.clone();
+            let mut bottom = affiliations.clone();
+            top.push(extra[0].clone());
+            bottom.push(organization[0].clone());
+            return (vec![top, bottom], footnotes);
+        }
+    }
+
     for row in cells {
         // Check if this row is empty
         if row.iter().all(|c| c.trim().is_empty()) {
@@ -617,6 +658,29 @@ mod tests {
     }
 
     // --- clean_table_cells ---
+
+    #[test]
+    fn wrapped_byline_keeps_the_last_name_and_institution_together() {
+        let mut rows = vec![
+            vec!["作者：".to_string(), "甲".into(), "乙".into()],
+            vec![String::new(), "甲校".into(), "乙校".into()],
+            vec!["丙".into(), String::new(), String::new()],
+            vec!["丙校".into(), String::new(), String::new()],
+        ];
+        let (clean, notes) = clean_table_cells(&rows);
+        assert!(notes.is_empty());
+        assert_eq!(clean.len(), 2);
+        assert_eq!(clean[0], ["作者：", "甲", "乙", "丙"]);
+        assert_eq!(clean[1], ["", "甲校", "乙校", "丙校"]);
+        rows[3][1] = "Other field".into();
+        assert_eq!(clean_table_cells(&rows).0[0].len(), 3);
+        rows[3][1].clear();
+        rows[2][0] = "Note: draft".into();
+        assert_eq!(clean_table_cells(&rows).0[0].len(), 3);
+        rows[2][0] = "丙".into();
+        rows[0][0] = "城市：".into();
+        assert_eq!(clean_table_cells(&rows).0[0].len(), 3);
+    }
 
     #[test]
     fn test_clean_table_cells_empty_rows_removed() {

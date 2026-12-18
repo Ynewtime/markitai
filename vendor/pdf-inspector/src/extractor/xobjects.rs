@@ -22,7 +22,7 @@ use super::geometry::{
 };
 use super::word_gaps::{
     PenHighWater, PendingWordGaps, WordGapCandidate, is_dependent_sign, offset_takes_spacing_back,
-    tj_gap_thresholds, tj_tracking, word_gap_candidate, word_gap_threshold,
+    tj_gap_thresholds, tj_tracking, trim_cjk_tracking, word_gap_candidate, word_gap_threshold,
 };
 use super::{get_number, image_bbox_from_ctm, multiply_matrices};
 
@@ -360,6 +360,7 @@ pub(crate) fn extract_form_xobject_text(
     inherited_render_mode: i32,
     inherited_text_rise: f32,
     inherited_horizontal_scale: f32,
+    inherited_text_leading: f32,
     inherited_text_paint: TextPaint,
     inherited_fill_is_white: bool,
     cmap_decisions: &mut CMapDecisionCache,
@@ -376,6 +377,7 @@ pub(crate) fn extract_form_xobject_text(
         inherited_render_mode,
         inherited_text_rise,
         inherited_horizontal_scale,
+        inherited_text_leading,
         inherited_text_paint,
         inherited_fill_is_white,
         cmap_decisions,
@@ -396,6 +398,7 @@ fn extract_form_xobject_text_inner(
     inherited_render_mode: i32,
     inherited_text_rise: f32,
     inherited_horizontal_scale: f32,
+    inherited_text_leading: f32,
     inherited_text_paint: TextPaint,
     inherited_fill_is_white: bool,
     cmap_decisions: &mut CMapDecisionCache,
@@ -537,7 +540,7 @@ fn extract_form_xobject_text_inner(
     // Text line matrix (TLM) — Td/TD/T* move relative to the start of the
     // current line, not to the position left by the last show operator.
     let mut line_matrix = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut text_leading: f32 = 0.0; // TL parameter (text-space units)
+    let mut text_leading = inherited_text_leading;
     let mut char_spacing: f32 = 0.0; // Tc parameter
     let mut word_spacing: f32 = 0.0; // Tw parameter
     // Ts parameter (baseline shift, unscaled). Text state is graphics state,
@@ -645,6 +648,7 @@ fn extract_form_xobject_text_inner(
                                         text_rendering_mode,
                                         text_rise,
                                         horizontal_scale,
+                                        text_leading,
                                         text_paint.clone(),
                                         fill_is_white,
                                         cmap_decisions,
@@ -787,13 +791,8 @@ fn extract_form_xobject_text_inner(
             }
             "T*" => {
                 // Move to start of next line: equivalent to `0 -TL Td`
-                let tl = if text_leading != 0.0 {
-                    text_leading
-                } else {
-                    current_font_size * 1.2
-                };
-                line_matrix[4] += (-tl) * line_matrix[2];
-                line_matrix[5] += (-tl) * line_matrix[3];
+                line_matrix[4] -= text_leading * line_matrix[2];
+                line_matrix[5] -= text_leading * line_matrix[3];
                 text_matrix = line_matrix;
             }
             "g" => {
@@ -839,13 +838,8 @@ fn extract_form_xobject_text_inner(
                         word_spacing = get_number(&op.operands[0]).unwrap_or(word_spacing);
                         char_spacing = get_number(&op.operands[1]).unwrap_or(char_spacing);
                     }
-                    let tl = if text_leading != 0.0 {
-                        text_leading
-                    } else {
-                        current_font_size * 1.2
-                    };
-                    line_matrix[4] += (-tl) * line_matrix[2];
-                    line_matrix[5] += (-tl) * line_matrix[3];
+                    line_matrix[4] -= text_leading * line_matrix[2];
+                    line_matrix[5] -= text_leading * line_matrix[3];
                     text_matrix = line_matrix;
                 }
                 if let (true, Some(show_operand)) = (in_text_block, op.operands.last()) {
@@ -1161,6 +1155,7 @@ fn extract_form_xobject_text_inner(
                         // The array's last string, when it is a wide-spaced
                         // boundary string, and the sub-run text before it.
                         let mut deferred_word_gaps: Option<(String, WordGapCandidate)> = None;
+                        let mut gap_space = None;
                         // Only positioning may follow the array's last string;
                         // the next run decides for a candidate there.
                         let last_string_index = array.iter().rposition(|el| {
@@ -1209,6 +1204,7 @@ fn extract_form_xobject_text_inner(
                                             && !current_text.ends_with(' ')
                                         {
                                             current_text.push(' ');
+                                            gap_space = Some((index, -judged));
                                         }
                                     }
                                     continue;
@@ -1254,6 +1250,7 @@ fn extract_form_xobject_text_inner(
                                             && !current_text.ends_with(' ')
                                         {
                                             current_text.push(' ');
+                                            gap_space = Some((index, -judged));
                                         }
                                     }
                                     continue;
@@ -1323,6 +1320,12 @@ fn extract_form_xobject_text_inner(
                                         &font_kinds,
                                     )
                                 {
+                                    trim_cjk_tracking(
+                                        &mut current_text,
+                                        &text,
+                                        index,
+                                        gap_space.take(),
+                                    );
                                     // A short string with word-gap character
                                     // spacing shows its spaces once the spacing
                                     // after it is taken back: by the positive
@@ -1727,6 +1730,7 @@ mod tests {
             0,
             0.0,
             1.0,
+            0.0,
             TextPaint::default(),
             false,
             &mut CMapDecisionCache::new(),
@@ -2044,6 +2048,15 @@ mod tests {
         let three = find(&items, "three");
         assert!((three.y - 670.0).abs() < 0.1, "three y = {}", three.y);
         assert!((three.x - 100.0).abs() < 0.1, "three x = {}", three.x);
+    }
+
+    #[test]
+    fn a_form_with_zero_leading_keeps_quoted_text_on_the_current_baseline() {
+        let items = form_items(
+            b"BT /F1 12 Tf 1 0 0 1 100 700 Tm (one) ' 14 TL 0 TL 1 0 0 1 100 650 Tm 0 0 (two) \" ET",
+        );
+        assert!((find(&items, "one").y - 700.0).abs() < 0.1);
+        assert!((find(&items, "two").y - 650.0).abs() < 0.1);
     }
 
     #[test]
