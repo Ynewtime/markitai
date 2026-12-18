@@ -25,7 +25,7 @@ pub(super) struct Decoded {
 
 /// Inspect only a bounded ISO BMFF file-type box. Compatible brands matter:
 /// generic `mif1` files can carry either HEVC or AV1 image items.
-pub(super) fn signature(bytes: &[u8]) -> bool {
+pub(crate) fn signature(bytes: &[u8]) -> bool {
     if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
         return false;
     }

@@ -3,7 +3,7 @@ use encoding_rs::{BIG5, EUC_JP, EUC_KR, Encoding, GB18030, SHIFT_JIS};
 use serde_json::Value;
 
 pub(super) fn decode(bytes: &[u8]) -> Result<String> {
-    decode_with(bytes, |_| None).map(|(text, _)| text)
+    decode_with(bytes, |_| None, false).map(|(text, _)| text)
 }
 
 /// Decode plain text or a delimited table, which carry no encoding label.
@@ -12,9 +12,9 @@ pub(super) fn decode(bytes: &[u8]) -> Result<String> {
 /// [`decode`]. Other bytes are offered to the East Asian legacy encodings that
 /// local tools still write (Chinese and Japanese Excel and Notepad exports);
 /// see [`guess_legacy`]. The second value is a warning when the encoding
-/// could not be told apart.
+/// could not be told apart or a BOM-marked final character was incomplete.
 pub(super) fn decode_legacy(bytes: &[u8]) -> Result<(String, Option<String>)> {
-    decode_with(bytes, guess_legacy)
+    decode_with(bytes, guess_legacy, true)
 }
 
 /// Plain text or Markdown bytes as a document.
@@ -230,9 +230,69 @@ fn is_decimal_comma_number(field: &str) -> bool {
         && fraction.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Prose markup follows the plain Unicode policy but keeps its original
+/// Western fallback for unlabeled input.
+pub(super) fn decode_markup(bytes: &[u8]) -> Result<(String, Option<String>)> {
+    decode_with(bytes, |_| None, true)
+}
+
+/// A BOM establishes the encoding. Retain only a complete, clean prefix
+/// followed by one unfinished character. An invalid middle, a stray low
+/// surrogate or an illegal lead byte is not an incomplete character.
+fn incomplete_tail(bytes: &[u8], encoding: &'static Encoding) -> Option<(String, Option<String>)> {
+    let end = if encoding == encoding_rs::UTF_8 {
+        let error = std::str::from_utf8(bytes).err()?;
+        if error.error_len().is_some() {
+            return None;
+        }
+        error.valid_up_to()
+    } else if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+        let mut end = bytes.len() / 2 * 2;
+        if end >= 2 {
+            let pair = [bytes[end - 2], bytes[end - 1]];
+            let unit = if encoding == encoding_rs::UTF_16LE {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            };
+            if (0xd800..=0xdbff).contains(&unit) {
+                // A surviving high byte in big-endian input must still
+                // be a possible low surrogate. Otherwise this is corruption.
+                if encoding == encoding_rs::UTF_16BE
+                    && bytes.get(end).is_some_and(|b| !(0xdc..=0xdf).contains(b))
+                {
+                    return None;
+                }
+                end -= 2;
+            } else if encoding == encoding_rs::UTF_16BE
+                && bytes.get(end).is_some_and(|b| (0xdc..=0xdf).contains(b))
+            {
+                return None;
+            }
+        }
+        end
+    } else {
+        return None;
+    };
+    if end == 0 || end >= bytes.len() {
+        return None;
+    }
+    let prefix = encoding.decode_without_bom_handling_and_without_replacement(&bytes[..end])?;
+    if prefix.trim().is_empty() {
+        return None;
+    }
+    let warning = format!(
+        "Incomplete {} character at end of input. Kept the readable prefix and omitted {} trailing byte(s).",
+        encoding.name(),
+        bytes.len() - end
+    );
+    Some((prefix.into_owned(), Some(warning)))
+}
+
 fn decode_with(
     bytes: &[u8],
     legacy: impl FnOnce(&[u8]) -> Option<(String, Option<String>)>,
+    recover_tail: bool,
 ) -> Result<(String, Option<String>)> {
     let (encoding, offset) = Encoding::for_bom(bytes).unwrap_or((encoding_rs::UTF_8, 0));
     let bytes = &bytes[offset..];
@@ -241,6 +301,9 @@ fn decode_with(
         return Ok((decoded.into_owned(), None));
     }
     if offset != 0 {
+        if recover_tail && let Some(prefix) = incomplete_tail(bytes, encoding) {
+            return Ok(prefix);
+        }
         return Err(Error::Conversion(
             "Invalid Unicode text after byte-order mark".into(),
         ));
@@ -846,6 +909,35 @@ fn write_record(out: &mut String, record: &csv::StringRecord, width: usize) {
     }
 }
 
+/// The CSV reader accepts EOF as the end of a quoted field. Only the
+/// last logical record can end that way. Rescan just that slice to detect
+/// the unmatched opener, keeping escaped quotes, newlines and literal
+/// inch marks in bare fields distinct.
+fn unfinished_field(record: &str, delimiter: u8) -> bool {
+    let bytes = record.as_bytes();
+    let mut at = 0;
+    let mut start = true;
+    let mut quoted = false;
+    while let Some(&b) = bytes.get(at) {
+        at += 1;
+        if quoted {
+            if b == b'"' {
+                if bytes.get(at) == Some(&b'"') {
+                    at += 1;
+                } else {
+                    quoted = false;
+                }
+            }
+        } else if start && b == b'"' {
+            quoted = true;
+            start = false;
+        } else {
+            start = b == delimiter || b == b'\r' || b == b'\n';
+        }
+    }
+    quoted
+}
+
 fn general_table(source: &str, delimiter: u8) -> Result<Document> {
     // Quoted tables are often rectangular too. Render as we go, and
     // replay only if a ragged row requires the final padding policy.
@@ -864,7 +956,9 @@ fn general_table(source: &str, delimiter: u8) -> Result<Document> {
     let mut row_count = 0usize;
     let mut total_cells = 0usize;
     let mut ragged = false;
+    let mut last = None;
     while reader.read_record(&mut record).map_err(invalid)? {
+        last = record.position().map(|p| p.byte() as usize);
         let len = record.len();
         ragged |= row_count != 0 && len != width;
         width = width.max(len);
@@ -891,8 +985,20 @@ fn general_table(source: &str, delimiter: u8) -> Result<Document> {
             write_record(&mut markdown, &record, target_width);
         }
     }
+    let mut warnings = Vec::new();
+    if let Some(start) = last
+        && let Some(tail) = source.get(start..)
+        && unfinished_field(tail, delimiter)
+    {
+        // The parser can position us on the LF half of CRLF or on
+        // skipped blank lines. Count only when reporting a malformed row.
+        let offset = source.len() - tail.trim_start_matches(['\r', '\n']).len();
+        let line = line_number(&source.as_bytes()[..offset]);
+        warnings.push(format!("Unclosed quoted field in the final record starting near line {line}. Text through end of input was kept in one field. Check the closing quote and row breaks."));
+    }
     Ok(Document {
         markdown,
+        warnings,
         ..Document::default()
     })
 }
@@ -1028,6 +1134,16 @@ fn layout_json(source: &str, limit: Option<usize>) -> Result<Option<String>> {
     Ok(Some(out))
 }
 
+/// Physical line at the end of a byte prefix, with LF, CRLF or CR.
+/// Called only on a damaged record or a parse error.
+fn line_number(prefix: &[u8]) -> usize {
+    1 + prefix
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| c == b'\n' || (c == b'\r' && prefix.get(i + 1) != Some(&b'\n')))
+        .count()
+}
+
 pub(super) fn xml(source: &str) -> Result<Document> {
     xml_within(source, output_limit(source.len()))
 }
@@ -1044,18 +1160,20 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
     // attributes between runs of mixed character data and references.
     let mut markdown = String::with_capacity(source.len().min(1 << 20));
     let mut pending = String::new();
-    let malformed =
-        |error: &dyn std::fmt::Display| Error::Conversion(format!("Malformed XML: {error}"));
+    // Avoid echoing unbounded (or sensitive) names and values from
+    // parser diagnostics. Positions are relative to the decoded source.
+    let malformed = |offset: usize, reason: &str| {
+        let line = line_number(&source.as_bytes()[..offset.min(source.len())]);
+        Error::Conversion(format!("Malformed XML near line {line}. {reason}"))
+    };
     loop {
-        let event = reader.read_event().map_err(|e| malformed(&e))?;
+        let at = reader.buffer_position() as usize;
+        let event = reader
+            .read_event()
+            .map_err(|_| malformed(at, "Check tag names, closing tags and escaping."))?;
         match &event {
             Event::Start(_) | Event::Empty(_) | Event::End(_) | Event::Eof => {
                 if !pending.trim().is_empty() {
-                    if depth == 0 {
-                        return Err(Error::Conversion(
-                            "XML text outside document element".into(),
-                        ));
-                    }
                     markdown.push_str("\n\n");
                     super::native::push_literal_paragraph(&mut markdown, pending.trim());
                 }
@@ -1068,6 +1186,12 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
             Event::Start(element) | Event::Empty(element) => {
                 if depth == 0 {
                     roots += 1;
+                    if roots > 1 {
+                        return Err(malformed(
+                            at,
+                            "Expected a single root element. Check for concatenated documents.",
+                        ));
+                    }
                 }
                 let level = depth + 1;
                 if level > 256 {
@@ -1096,7 +1220,9 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
                     markdown.push_str("**");
                 }
                 for attr in element.attributes() {
-                    let attr = attr.map_err(|e| malformed(&e))?;
+                    let attr = attr.map_err(|_| {
+                        malformed(at, "Check for duplicate attributes or missing quotes.")
+                    })?;
                     if attr.key.into_inner() == "xmlns"
                         || attr.key.into_inner().starts_with("xmlns:")
                     {
@@ -1106,7 +1232,7 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
                     let key = key.into_inner();
                     let value = attr
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                        .map_err(|e| malformed(&e))?;
+                        .map_err(|_| malformed(at, "Invalid attribute value. Check escaping."))?;
                     pending.push_str(key);
                     pending.push_str(": ");
                     pending.push_str(&value);
@@ -1129,8 +1255,10 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
             }
             Event::GeneralRef(reference) => {
                 let encoded = format!("&{};", &*reference);
-                pending
-                    .push_str(&quick_xml::escape::unescape(&encoded).map_err(|e| malformed(&e))?);
+                pending.push_str(
+                    &quick_xml::escape::unescape(&encoded)
+                        .map_err(|_| malformed(at, "Invalid character or entity reference."))?,
+                );
             }
             Event::Eof => break,
             Event::DocType(_) => {
@@ -1140,10 +1268,17 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
             }
             _ => (),
         }
+        if depth == 0 && !pending.is_empty() {
+            if !pending.trim().is_empty() {
+                return Err(malformed(at, "Move text inside the document element."));
+            }
+            pending.clear();
+        }
     }
     if depth != 0 || roots != 1 {
-        return Err(Error::Conversion(
-            "XML must contain one complete document element".into(),
+        return Err(malformed(
+            source.len(),
+            "Expected one complete document element. Check for missing closing tags.",
         ));
     }
     let source = source.trim();
@@ -1203,6 +1338,35 @@ mod tests {
     }
 
     #[test]
+    fn a_bom_allows_only_an_unfinished_last_character_to_be_omitted() {
+        for input in [
+            b"\xef\xbb\xbfok\xe6\xb5".as_slice(),
+            b"\xff\xfeo\0k\0\xab",
+            b"\xfe\xff\0o\0k\xd8\x01",
+            b"\xff\xfeo\0k\0\x3d\xd8\x80",
+        ] {
+            let doc = plain(input.to_vec()).unwrap();
+            assert_eq!(doc.markdown, "ok");
+            assert!(doc.warnings.iter().any(|w| w.contains("Incomplete")));
+            assert!(
+                decode(input).is_err(),
+                "structured input must remain strict"
+            );
+        }
+        for invalid in [
+            b"\xef\xbb\xbfx\xe6x".as_slice(),
+            b"\xfe\xff\0a\xdc\0",
+            b"\xff\xfe\0\xd8a\0\xab",
+            b"\xef\xbb\xbfx\xff",
+            b"\xef\xbb\xbf\xe6",
+            b"\xfe\xff\0a\xd8\x00\x41",
+            b"\xfe\xff\0a\xdc",
+        ] {
+            assert!(decode_legacy(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
     fn owned_text_keeps_encoding_fallback_and_bom_checks() {
         let mut western = vec![b'x'; 2048];
         western.extend_from_slice(b"caf\xe9");
@@ -1220,6 +1384,30 @@ mod tests {
         }
         assert!(plain(b"\xef\xbb\xbf\xff".to_vec()).is_err());
         assert!(delimited_bytes(b"\xef\xbb\xbf\xff", b',').is_err());
+    }
+
+    #[test]
+    fn only_unclosed_csv_fields_warn_and_the_recovered_text_stays_in_the_table() {
+        for text in [
+            "a,b\n1,5\"",
+            "a,b\r\n1,\"a\r\nb\"",
+            "a,b\n2,\"he said \"\"yes\"\"\"",
+            "a,b\n1,\"\"",
+            "a,b\n1, \"literal",
+        ] {
+            assert!(delimited(text, b',').unwrap().warnings.is_empty(), "{text}");
+        }
+        for text in [
+            "a,b\n1,\"more",
+            "a,b\r1,\"more",
+            "a,b\r\n1,\"more\nnext,2",
+            "a,b\n1,\"more\"\"",
+        ] {
+            let doc = delimited(text, b',').unwrap();
+            assert!(doc.markdown.contains("more") && doc.markdown.contains("| a | b |"));
+            assert_eq!(doc.warnings.len(), 1, "{text}");
+            assert!(doc.warnings[0].contains("line 2"), "{:?}", doc.warnings);
+        }
     }
 
     #[test]
@@ -1591,6 +1779,23 @@ mod tests {
         assert_eq!(doc.metadata["title"], "Notebook");
         assert!(notebook(r#"{"cells":null}"#).is_err());
     }
+    #[test]
+    fn xml_diagnostics_identify_the_line_without_echoing_unbounded_input() {
+        for (text, number) in [
+            ("<root>\r\n<unit a=>\r\n</root>", 2),
+            ("<x/>\r<y/>", 2),
+            ("<x>\n漢字\n&unknown;</x>", 3),
+            ("<a>\n<b>\n</a>", 3),
+            ("<a>\n<b/>\n", 3),
+        ] {
+            let msg = xml(text).unwrap_err().to_string();
+            assert!(msg.contains(&format!("line {number}.")), "{msg}");
+        }
+        let s = format!("<x></{}>", "private".repeat(10000));
+        let msg = xml(&s).unwrap_err().to_string();
+        assert!(msg.len() < 256 && !msg.contains("private"), "{}", msg.len());
+    }
+
     #[test]
     fn xml_rejects_broken_or_external_entity_input() {
         assert!(

@@ -22,6 +22,14 @@ The Rust engine parses documents locally and returns a `Document` (Markdown, met
 | `EPUB` | `anydoc` + OPF | Spine content, OPF metadata to frontmatter, cover image, ruby `base(reading)`, numbered book-wide footnotes, clean anchor placement (`<a id="..."></a>`) |
 | `PDF` | `pdf-inspector` + `lopdf` | Per-page layout, hidden-text sanitization, links, embedded images, chart crops, CoreGraphics/hayro rendering & OCR ([PDF](pdf.md)) |
 
+### Recovery and warnings
+
+- Conversion checks the contents of Word, Excel, PowerPoint, OpenDocument and EPUB packages. If the root parts identify a different format unambiguously, it selects that reader and reports the mismatch. A damaged or ambiguous package may still fail.
+- Common binary signatures and dense runs of control bytes can identify a mislabeled text file before decoding. For local text, Markdown, delimited tables, RST, Org, TeX and undeclared HTML, the reader can keep a valid BOM-marked prefix when only the final Unicode character is incomplete. A warning gives the number of omitted bytes. Structured JSON, XML and notebook inputs require a complete encoding.
+- An unclosed quoted CSV or TSV field can contain the rest of the file. Check the starting line in the warning before relying on row boundaries.
+- In a notebook, an invalid cell does not discard valid neighbours. Missing or unreadable source is skipped. Unknown cell types with readable source are quoted as literal text and their outputs ignored. Warnings identify up to five affected cells and count the rest. A nonempty array with no valid cells fails.
+- EML needs a header field before the first blank line. The body may be empty. XML syntax errors identify the approximate line in the decoded source.
+
 ### Text encodings
 
 - **TXT/MD/CSV/TSV:** BOM (UTF-8, UTF-16LE/BE) → valid UTF-8 → scored East Asian candidates (GB18030, Big5, Shift_JIS, EUC-JP, EUC-KR requiring score `>= 0.7` and lead `>= 0.2`) → Windows-1252 fallback (warns if East Asian was plausible). No manual encoding flag.
@@ -65,4 +73,4 @@ Implemented in `crates/markitai-core/src/formats/markup.rs` with zero external r
 ## Explicit remaining limits and principles
 
 - **Remaining limits:** Office page screenshots require external LibreOffice (spreads export every sheet including hidden/empty, not print pagination; Numbers has no screenshots/OCR). HEIF inter-predicted sequences, 16-bit HEIF, and AVIF `iovl` overlays error explicitly. Older non-Windows-1252 XLS code pages, complex PDF tables, and unlocated PDF images remain open fidelity gaps.
-- **Principles:** Malformed/unsupported inputs return explicit errors (never written as Markdown). Native readers never call remote OCR or download remote images. HTML relative URLs resolve against the source URL (or `<base href>`/canonical for saved pages); `javascript:` links drop their destination while keeping visible text.
+- **Principles:** Unrecoverable inputs and unsupported formats return errors. Review warnings on partially recovered documents. Native readers never call remote OCR or download remote images. HTML relative URLs resolve against the source URL (or `<base href>`/canonical for saved pages); `javascript:` links drop their destination while keeping visible text.

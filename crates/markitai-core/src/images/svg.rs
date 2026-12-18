@@ -115,6 +115,34 @@ fn xml(bytes: &[u8]) -> Result<usvg::roxmltree::Document<'_>> {
     .map_err(|cause| error(format!("Invalid SVG XML: {cause}")))
 }
 
+/// Check the source of a small SVG that would otherwise be skipped.
+/// Parsing markup here does not render pixels or read any linked assets.
+pub(crate) fn check_extent(bytes: &[u8]) -> Result<()> {
+    let raw = static_xml(bytes);
+    let doc = xml(&raw)?;
+    let root = doc.root_element().tag_name();
+    if root.name() != "svg"
+        || !matches!(
+            root.namespace(),
+            None | Some("" | "http://www.w3.org/2000/svg")
+        )
+    {
+        return Err(error("Expected an SVG root element"));
+    }
+    for axis in ["width", "height"] {
+        let Some(size) = doc.root_element().attribute(axis) else {
+            continue;
+        };
+        let value = size.trim().trim_end_matches("px");
+        if value.parse::<f64>().is_ok_and(|n| n <= 0.) {
+            return Err(error(format!(
+                "SVG has no visible area. Set a positive {axis} before rendering."
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn is_svg(bytes: &[u8]) -> bool {
     // This branch is only consulted after raster magic detection fails.
     bytes

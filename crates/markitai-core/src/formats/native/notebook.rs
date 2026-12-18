@@ -322,7 +322,30 @@ impl Notebook {
         }
         match data.get("text/plain").and_then(lenient_text) {
             Some(plain) => blocks.extend(self.text_block(&plain, OUTPUT_LINES, OUTPUT_HEAD)),
-            None => self.skipped.extend(data.keys().cloned()),
+            None => {
+                // Unrecognized data keys are untrusted. Keep only a
+                // small set of plausible media types in diagnostics.
+                for name in data.keys() {
+                    if self.skipped.len() >= 8 {
+                        self.skipped.insert("other formats".into());
+                        break;
+                    }
+                    let token = |s: &str| {
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+                    };
+                    if name.len() <= 96
+                        && name
+                            .split_once('/')
+                            .is_some_and(|(a, b)| token(a) && token(b))
+                    {
+                        self.skipped.insert(name.clone());
+                    } else {
+                        self.skipped.insert("invalid media type".into());
+                    }
+                }
+            }
         }
     }
 
@@ -382,7 +405,11 @@ fn read_within(source: &str, text_budget: usize, image_budget: usize) -> Result<
     let cells = value
         .get("cells")
         .and_then(Value::as_array)
-        .ok_or_else(|| Error::Conversion("Notebook cells must be an array".into()))?;
+        .ok_or_else(|| {
+            Error::Conversion(
+                "Invalid notebook. Expected a top-level cells array in the .ipynb file".into(),
+            )
+        })?;
     let language = value
         .pointer("/metadata/language_info/name")
         .and_then(Value::as_str)
@@ -397,11 +424,28 @@ fn read_within(source: &str, text_budget: usize, image_budget: usize) -> Result<
         ..Notebook::default()
     };
     let mut blocks = Vec::new();
-    for item in cells {
-        let content = source_text(
-            item.get("source")
-                .ok_or_else(|| Error::Conversion("Notebook cell has no source".into()))?,
-        )?;
+    let mut warnings = Vec::new();
+    let mut invalid = 0usize;
+    // A cell cannot invalidate already decoded siblings. Keep diagnostics
+    // bounded and never include arbitrary source or metadata in a warning.
+    let mut report = |index: usize, reason: &str| {
+        if invalid < 5 {
+            warnings.push(format!("Invalid notebook cell {}. {reason}", index + 1));
+        }
+        invalid += 1;
+    };
+    for (index, item) in cells.iter().enumerate() {
+        let Some(source) = item.get("source") else {
+            report(index, "Missing source. This cell was omitted.");
+            continue;
+        };
+        let Ok(content) = source_text(source) else {
+            report(
+                index,
+                "Expected a source string or an array of strings. This cell was omitted.",
+            );
+            continue;
+        };
         match item.get("cell_type").and_then(Value::as_str) {
             Some("code") => {
                 blocks.push(fence(&content, &language));
@@ -411,10 +455,26 @@ fn read_within(source: &str, text_budget: usize, image_budget: usize) -> Result<
                 blocks.push(notebook.markdown_cell(&content, item.get("attachments")));
             }
             Some("raw") => blocks.push(fence(&content, "")),
-            _ => return Err(Error::Conversion("Unknown notebook cell_type".into())),
+            _ => {
+                // An unknown dialect must not acquire executable meaning,
+                // a Markdown interpretation or unverified output images.
+                report(
+                    index,
+                    "Unknown cell_type. Its source was kept as literal text.",
+                );
+                blocks.push(fence(&content, ""));
+            }
         }
     }
-    let mut warnings = Vec::new();
+    if invalid > 0 && invalid == cells.len() {
+        return Err(Error::Conversion("Notebook has no valid cells. Expected a code, markdown or raw cell with string source or an array of strings.".into()));
+    }
+    if invalid > warnings.len() {
+        warnings.push(format!(
+            "{} other notebook cells were invalid. Check their cell_type and source.",
+            invalid - warnings.len()
+        ));
+    }
     if notebook.text_exhausted {
         blocks.push("*[Further notebook output omitted: the output limit was reached.]*".into());
         warnings.push(format!(
@@ -640,6 +700,49 @@ mod tests {
         assert_eq!(doc.assets.len(), 1);
         assert!(doc.markdown.contains("*[Image output omitted]*"));
         assert!(doc.warnings.iter().any(|w| w.contains("images beyond")));
+    }
+
+    #[test]
+    fn a_bad_cell_does_not_hide_valid_siblings_or_inject_output() {
+        let input = notebook(json!([
+            {"cell_type":"markdown","source":"# Before"},
+            null,
+            {"cell_type":"untrusted","source":"<script>plain</script>","outputs":[{"output_type":"stream","text":"bogus"}]},
+            {"cell_type":"code","source":[4]},
+            {"cell_type":"markdown","source":["After."]}
+        ]));
+        let doc = read(&input).unwrap();
+        assert!(doc.markdown.starts_with("# Before") && doc.markdown.ends_with("After."));
+        assert!(
+            doc.markdown.contains("```\n<script>plain</script>\n```"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("bogus"));
+        assert_eq!(doc.warnings.len(), 3);
+        assert!(doc.warnings[0].contains("cell 2"));
+        assert!(read(&notebook(json!([null,{"source":"unknown"}]))).is_err());
+        let mut cells = vec![Value::Null; 500];
+        cells.push(json!({"cell_type":"markdown","source":"ok"}));
+        let many = read(&notebook(Value::Array(cells))).unwrap();
+        assert_eq!(many.warnings.len(), 6);
+        assert_eq!(many.markdown, "ok");
+    }
+
+    #[test]
+    fn unknown_notebook_output_names_cannot_flood_the_warning() {
+        let mut types = serde_json::Map::new();
+        types.insert("\nUntrusted\x1b[1mName".to_owned(), Value::Null);
+        types.insert("a".repeat(8192), Value::Null);
+        for k in 0..1000 {
+            types.insert(format!("application/example-{k}"), Value::Null);
+        }
+        let outputs = json!([{"output_type":"display_data","data":types}]);
+        let doc = read(&notebook(json!([code("42", outputs)]))).unwrap();
+        assert!(doc.markdown.contains("42"));
+        let note = doc.warnings.join(" ");
+        assert!(!note.contains("Untrusted") && !note.contains(char::is_control));
+        assert!(note.contains("other formats") && note.len() < 1024);
     }
 
     #[test]

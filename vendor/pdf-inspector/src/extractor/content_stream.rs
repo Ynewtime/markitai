@@ -241,6 +241,34 @@ fn takes_word_space(c: char) -> bool {
     c.is_alphanumeric() && !crate::text_utils::is_rtl_char(c)
 }
 
+/// A large positive Tc on a blank and one mark can position the mark in
+/// the *next* column. Use the blank's advance, not its origin, for the box.
+/// Keep the cursor calculation on the full string. Only infer the boundary
+/// for two fixed-width character codes decoded to exactly two scalars.
+fn shown_extent(
+    raw: &[u8],
+    text: &str,
+    font: &FontWidthInfo,
+    size: f32,
+    spacing: f32,
+    word: f32,
+) -> Option<(f32, f32)> {
+    let step = if font.is_cid { 2 } else { 1 };
+    if spacing >= WIDE_CHAR_SPACING_EM * size
+        && raw.len() == 2 * step
+        && font.cid_codes.is_none()
+        && text.strip_prefix(' ').is_some_and(|rest| {
+            rest.chars().count() == 1 && !rest.trim().is_empty()
+        })
+    {
+        let (blank, mark) = raw.split_at(step);
+        let dx = compute_string_width_ts(blank, font, size, spacing, word);
+        return glyph_extent(mark, font, size, spacing, word)
+            .map(|(left, right)| (dx + left, dx + right));
+    }
+    glyph_extent(raw, font, size, spacing, word)
+}
+
 /// The extent of a shown string's glyphs, in text space from where the
 /// string starts (markitai). Character spacing far from nothing moves each
 /// glyph away from where the one before ends: taken back past the glyphs'
@@ -1336,7 +1364,7 @@ pub(crate) fn read_page_runs(
                                         || char_spacing.abs()
                                             >= WIDE_CHAR_SPACING_EM * current_font_size) =>
                             {
-                                glyph_extent(raw, fi, current_font_size, char_spacing, word_spacing)
+                                shown_extent(raw, &text, fi, current_font_size, char_spacing, word_spacing)
                             }
                             _ => None,
                         };
@@ -2299,7 +2327,7 @@ pub(crate) fn read_page_runs(
                                         || char_spacing.abs()
                                             >= WIDE_CHAR_SPACING_EM * current_font_size) =>
                             {
-                                glyph_extent(raw, fi, current_font_size, char_spacing, word_spacing)
+                                shown_extent(raw, &text, fi, current_font_size, char_spacing, word_spacing)
                             }
                             _ => None,
                         };
@@ -4765,6 +4793,24 @@ end"#;
             .iter()
             .map(|i| (i.text.clone(), i.x, i.width))
             .collect()
+    }
+
+    #[test]
+    fn a_blank_with_large_tracking_positions_the_mark_in_the_next_column() {
+        let font = FontWidthInfo {
+            widths: Default::default(),
+            default_width: 500,
+            default_width_written: false,
+            space_width: 500,
+            is_cid: true,
+            units_scale: 0.001,
+            wmode: 0,
+            cid_codes: None,
+        };
+        let place = |s: &str| shown_extent(&[0, 3, 0, 99], s, &font, 8., 96., 0.).unwrap();
+        assert_eq!(place(" •"), (100., 104.));
+        assert_eq!(place("a•"), (0., 104.));
+        assert_eq!(place(" fi"), (0., 104.));
     }
 
     #[test]

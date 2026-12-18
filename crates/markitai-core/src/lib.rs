@@ -800,7 +800,8 @@ fn convert_inner(
                     // Config-only screenshot_only does not turn on PDF capture.
                     formats::extract_pdf_with_config(&downloaded.bytes, &cfg)
                         .map(|document| (document, None))
-                };
+                }
+                .map_err(|error| formats::pdf_response_error(&downloaded.bytes, error));
                 if let Some(capture) = capture
                     && downloaded.bytes.len() <= page_capture::MAX_CAPTURED_PDF_BYTES
                 {
@@ -929,6 +930,9 @@ fn convert_inner(
         .unwrap_or("");
     if format == "PDF" {
         pdf_input = true;
+        if is_url {
+            formats::link_figure_captions(&mut doc.markdown, source);
+        }
         if config::enabled(&cfg, "/ocr/enabled") && !pdf_media_requested {
             return Err(Error::Unsupported(
                 "PDF OCR is not implemented in this development build".into(),

@@ -1,5 +1,5 @@
 //! The certificate authorities markitai's HTTPS clients trust. Every client
-//! starts from [`client_builder`]: the Mozilla roots built into markitai,
+//! starts from [`with_roots`]: the Mozilla roots built into markitai,
 //! plus the operating system's store (the Windows and macOS stores, or the
 //! OpenSSL bundle and directory on Linux and other Unix systems). When
 //! `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, the PEM certificates they name
@@ -7,7 +7,9 @@
 //! proxy that re-signs HTTPS with its own authority is then trusted wherever
 //! that authority is installed, while every site the built-in roots verify
 //! keeps working when the system store cannot be read.
-use rustls::pki_types::CertificateDer;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use std::sync::{Arc, OnceLock};
 
 /// A blocking client builder trusting the built-in roots and, beside them,
@@ -30,17 +32,119 @@ fn with_roots(config: rustls::ClientConfig) -> reqwest::blocking::ClientBuilder 
         .referer(false)
 }
 
-/// TLS 1.2 and 1.3 on ring, trusting the built-in Mozilla roots and `extra`.
-fn tls_config(extra: &[CertificateDer<'static>]) -> rustls::ClientConfig {
+fn root_store(extra: &[CertificateDer<'static>]) -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
     roots.add_parsable_certificates(extra.iter().cloned());
+    roots
+}
+
+/// TLS on ring, trusting the built-in Mozilla roots and `extra`.
+fn tls_config(extra: &[CertificateDer<'static>]) -> rustls::ClientConfig {
     rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .expect("ring supports TLS 1.2 and 1.3")
-        .with_root_certificates(roots)
+        .with_root_certificates(root_store(extra))
         .with_no_client_auth()
+}
+
+fn named_store() -> bool {
+    ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Page downloads (including redirects and proxies) use the same WebPKI
+/// policy as `client_builder`. Most need only the bundled roots. Avoid an
+/// expensive OS store read at process startup for those and plain HTTP.
+/// Explicitly named stores are loaded eagerly as before, with diagnostics.
+pub(crate) fn page_builder() -> reqwest::blocking::ClientBuilder {
+    static CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
+    if named_store() {
+        return client_builder();
+    }
+    with_roots(CONFIG.get_or_init(|| page_tls(PageRoots::new())).clone())
+}
+
+fn page_tls(roots: PageRoots) -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports TLS")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(roots))
+        .with_no_client_auth()
+}
+
+fn verifier(extra: &[CertificateDer<'static>]) -> Arc<WebPkiServerVerifier> {
+    WebPkiServerVerifier::builder_with_provider(
+        Arc::new(root_store(extra)),
+        Arc::new(rustls::crypto::ring::default_provider()),
+    )
+    .build()
+    .expect("the bundled root store is not empty")
+}
+
+#[derive(Debug)]
+struct PageRoots {
+    bundled: Arc<WebPkiServerVerifier>,
+    combined: OnceLock<Arc<WebPkiServerVerifier>>,
+    load: fn() -> &'static [CertificateDer<'static>],
+}
+
+impl PageRoots {
+    fn new() -> Self {
+        Self {
+            bundled: verifier(&[]),
+            combined: OnceLock::new(),
+            load: added,
+        }
+    }
+}
+
+// Delegate all checks, including the name, time, chain and handshake
+// signature. A chain that fails against the subset must still pass the
+// complete WebPKI verification in the same handshake, before any HTTP data
+// may be sent. Both verifiers have identical signature schemes.
+impl ServerCertVerifier for PageRoots {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let verify =
+            |roots: &WebPkiServerVerifier| roots.verify_server_cert(leaf, chain, name, ocsp, now);
+        if let Some(all) = self.combined.get() {
+            return verify(all);
+        }
+        verify(&self.bundled)
+            .or_else(|_| verify(self.combined.get_or_init(|| verifier((self.load)()))))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.bundled.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.bundled.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.bundled.supported_verify_schemes()
+    }
 }
 
 /// The roots added to the built-in ones, read once per process.
@@ -50,10 +154,7 @@ fn added() -> &'static [CertificateDer<'static>] {
         let loaded = rustls_native_certs::load_native_certs();
         // An unreadable system store is no failure (the built-in roots
         // remain); one the user named is worth a line.
-        let named = ["SSL_CERT_FILE", "SSL_CERT_DIR"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-        if named {
+        if named_store() {
             for error in &loaded.errors {
                 crate::console::line(&format!(
                     "Warning: Certificates in SSL_CERT_FILE/SSL_CERT_DIR not read: {error}"
@@ -251,6 +352,49 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn page_verification_needs_a_trusted_chain_and_the_correct_name() {
+        let (ca, leaf, key) = authority();
+        let (port, server) = serve(leaf, key, 3);
+        let download = |trust, host: &str| {
+            with_roots(page_tls(trust))
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap()
+                .get(format!("https://{host}:{port}/"))
+                .send()
+        };
+        let failure = download(
+            PageRoots {
+                load: || &[],
+                ..PageRoots::new()
+            },
+            "localhost",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{failure:?}").contains("UnknownIssuer"),
+            "{failure:?}"
+        );
+        static TEST_CA: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
+        TEST_CA.set(vec![ca.into()]).unwrap();
+        let trusted = || PageRoots {
+            load: || TEST_CA.get().unwrap(),
+            ..PageRoots::new()
+        };
+        let failure = download(trusted(), "127.0.0.1").unwrap_err();
+        assert!(
+            format!("{failure:?}").contains("NotValidForName"),
+            "{failure:?}"
+        );
+        assert_eq!(
+            download(trusted(), "localhost").unwrap().text().unwrap(),
+            "ok"
+        );
+        server.join().unwrap();
+    }
+
     /// `SSL_CERT_FILE` naming the authority makes [`client_builder`]'s
     /// clients trust it, in a child process whose environment has it from
     /// the start (the roots are read once per process).
@@ -304,7 +448,7 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Every HTTP client is built through [`client_builder`], so none of them
+    /// Every HTTP client is built through [`with_roots`], so none of them
     /// trusts the built-in roots alone.
     #[test]
     fn every_client_starts_from_the_shared_builder() {

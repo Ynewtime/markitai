@@ -9,6 +9,7 @@ mod numbers;
 mod sniff;
 mod text;
 
+pub(crate) use html::checked_html;
 pub(crate) use html::count_words as word_count;
 pub(crate) use html::decode_fetched as decode_fetched_html;
 pub use html::extract_html;
@@ -21,10 +22,11 @@ pub(crate) use native::pdf::{
     FIGURES as PDF_FIGURES, OCR_FORCED as PDF_OCR_FORCED, PAGE_SOURCES as PDF_PAGE_SOURCES,
     PdfPages, UNREAD_PAGES, check_glyphs as check_pdf_glyphs,
     extract_pages_bounded_with_config as extract_pdf_pages_bounded_with_config,
-    is_unrecovered_warning, screenshot_reference as pdf_screenshot_reference,
+    is_unrecovered_warning, link_figure_captions, screenshot_reference as pdf_screenshot_reference,
 };
 pub(crate) use sniff::{
-    check_image, check_not_empty, explain_damage, not_a_package, real_extension, retyped_warning,
+    binary_signature, check_image, check_not_empty, check_text, explain_damage, not_a_package,
+    pdf_envelope, pdf_response_error, real_extension, retyped_warning,
 };
 
 use crate::{Document, Error, Result};
@@ -90,6 +92,10 @@ fn destination(value: &str, escapes: bool) -> String {
         }
     }
     out
+}
+
+pub(crate) fn extract_pdf_bytes(bytes: &[u8]) -> Result<Document> {
+    native::extract(bytes, "pdf")
 }
 
 pub(crate) fn extract_pdf_with_config(bytes: &[u8], cfg: &serde_json::Value) -> Result<Document> {
@@ -281,6 +287,7 @@ fn extract_as_inner(
         } else {
             std::fs::read(path)?
         };
+        check_text(&bytes, extension)?;
         match extension {
             "txt" | "md" | "markdown" => text::plain(bytes)?,
             "html" | "htm" | "xhtml" => html::extract_html_bytes(&bytes)?,
@@ -307,7 +314,12 @@ fn extract_as_inner(
                 None => msg::extract(&bytes)?,
             },
             "numbers" => numbers::extract(&bytes)?,
-            "rst" | "org" | "tex" | "latex" => markup::extract(&text::decode(&bytes)?, extension)?,
+            "rst" | "org" | "tex" | "latex" => {
+                let (source, warning) = text::decode_markup(&bytes)?;
+                let mut doc = markup::extract(&source, extension)?;
+                doc.warnings.extend(warning);
+                doc
+            }
             _ => native::extract(&bytes, extension)?,
         }
     };

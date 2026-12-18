@@ -11,6 +11,7 @@ mod hacker_news;
 mod mail;
 pub(crate) mod parse;
 mod raw_math;
+mod semantic;
 mod sites;
 mod social;
 mod srcset;
@@ -2077,6 +2078,8 @@ struct Footnotes<'a> {
     block_links: HashSet<usize>,
     /// ... with the link on the block that names them: target → link.
     link_targets: HashMap<usize, ElementRef<'a>>,
+    /// Heading ids actually used by retained in-page links.
+    anchors: HashMap<usize, &'a str>,
 }
 
 impl<'a> Footnotes<'a> {
@@ -2185,13 +2188,34 @@ impl<'a> Footnotes<'a> {
             link_base: None,
             block_links: HashSet::new(),
             link_targets: HashMap::new(),
+            anchors: HashMap::new(),
         };
         notes.link_base = saved;
         // Links around blocks, reference candidates and inline popovers, in
         // one walk over the region.
         let mut references = Vec::new();
         let mut inline = Vec::new();
+        let mut targets = Vec::new();
+        let mut fragments = HashSet::new();
         for element in inside(root) {
+            if article::heading(element)
+                && let Some(id) = element.value().attribute("id")
+            {
+                targets.push((id, element));
+            } else if prune_chrome && let Some(id) = semantic::legacy_target(element) {
+                targets.push((id, element));
+            } else if element.value().name() == "a"
+                && let Some(id) = element
+                    .value()
+                    .attribute("href")
+                    .and_then(semantic::fragment)
+                && !heading_permalink(element)
+                && !fragments.contains(id)
+                && !notes.inside_left_out(element)
+                && visible_reference(facts, element, prune_chrome)
+            {
+                fragments.insert(id);
+            }
             if link(element)
                 && let Some(target) = block_link_target(element)
             {
@@ -2212,6 +2236,11 @@ impl<'a> Footnotes<'a> {
                 ],
             ) {
                 inline.push(element);
+            }
+        }
+        for (id, target) in targets {
+            if fragments.remove(id) && !id.eq_ignore_ascii_case(&plain(target).replace(' ', "-")) {
+                notes.anchors.insert(element_key(target), id);
             }
         }
         // Definitions only move when a reference or inline popover resolves.
@@ -2894,6 +2923,9 @@ fn serialize_clean(
     }
     // A spacer, tracking pixel or icon carries no content on a page; an
     // emoji drawn as an image keeps its character.
+    if notes.prune_chrome && semantic::header_padding(element) {
+        return Ok(());
+    }
     if notes.prune_chrome
         && let Some(kept) = small_image(element)
     {
@@ -3111,6 +3143,20 @@ fn serialize_clean(
             };
         }
     }
+    if !in_code && let Some(id) = notes.anchors.get(&key) {
+        semantic::anchor(id, output);
+    }
+    if name == "dl"
+        && !in_code
+        && !definition
+        && !element
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|a| matches!(a.value().name(), "table" | "li" | "blockquote" | "dl"))
+        && semantic::definitions(element, base, notes, output).is_some()
+    {
+        return Ok(());
+    }
     if name == "table" && serialize_table(element, base, output, depth, notes, definition)? {
         return Ok(());
     }
@@ -3156,6 +3202,11 @@ fn serialize_clean(
         name
     };
     output.start(serialized_name);
+    if name == "time"
+        && let Some(date) = value.attribute("datetime")
+    {
+        output.attribute("datetime", date);
+    }
     if name == "br" {
         // The break is the line's end: a source line break right after it
         // adds no second one (which would end the paragraph).
@@ -3211,6 +3262,12 @@ fn serialize_clean(
     )?;
     if link.is_some() {
         output.end("a");
+    }
+    if name == "blockquote"
+        && !in_code
+        && let Some(raw) = value.attribute("cite")
+    {
+        semantic::quote_source(raw, base, notes, output);
     }
     if styled_code {
         output.end("pre");
@@ -3693,6 +3750,16 @@ fn serialize_table(
 ) -> Result<bool> {
     const MAX_COLUMNS: usize = 256;
     let (caption, mut rows) = table_rows(table);
+    if notes.prune_chrome
+        && !definition
+        && !table
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|p| matches!(p.value().name(), "table" | "pre" | "li" | "blockquote"))
+        && semantic::grouped_table(table, &rows, base, notes, output).is_some()
+    {
+        return Ok(true);
+    }
     if rows.is_empty() {
         return Ok(false);
     }
@@ -4542,6 +4609,13 @@ fn sanitized_converter() -> htmd::HtmlToMarkdown {
             },
         )
         .add_handler(
+            vec![semantic::BLOCK],
+            |_: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
+                let markup = element.attr("data-markup")?;
+                Some(format!("\n\n{markup}\n\n").into())
+            },
+        )
+        .add_handler(
             vec![SVG],
             |_: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
                 // Markup rebuilt by `svg::markup`, never the page's own. A line
@@ -4592,6 +4666,53 @@ fn sanitized_converter() -> htmd::HtmlToMarkdown {
             },
         )
         .add_handler(
+            vec!["abbr", "time"],
+            |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
+                let body = handlers.walk_children(element.node);
+                let attr = if element.tag == "time" {
+                    "datetime"
+                } else {
+                    "title"
+                };
+                match semantic::annotated(element.tag, element.attr(attr), &body.content) {
+                    Some(md) => Some(md.into()),
+                    None => Some(body),
+                }
+            },
+        )
+        .add_handler(
+            vec!["del", "ins", "s", "strike"],
+            |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
+                let body = handlers.walk_children(element.node);
+                let value = body.content.trim();
+                if value.is_empty() {
+                    return Some(body);
+                }
+                let tag = match element.tag {
+                    "strike" => "s",
+                    other => other,
+                };
+                // A change can contain a complete block. Keep the
+                // annotation on its own lines so it cannot swallow the
+                // first list marker or turn a heading into prose.
+                let block = element
+                    .node
+                    .children()
+                    .filter_map(ElementRef::wrap)
+                    .any(|child| {
+                        block_tag(child.value().name()) || child.value().name() == semantic::BLOCK
+                    });
+                let md = if block {
+                    format!("\n\n<{tag}>\n\n{value}\n\n</{tag}>\n\n")
+                } else if tag == "del" && !value.contains(['~', '\n']) {
+                    format!("~~{value}~~")
+                } else {
+                    format!("<{tag}>{value}</{tag}>")
+                };
+                Some(md.into())
+            },
+        )
+        .add_handler(
             vec!["sub", "sup"],
             |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
                 Some(
@@ -4629,7 +4750,7 @@ fn sanitized_converter() -> htmd::HtmlToMarkdown {
             },
         )
         .add_handler(
-            vec!["dt"],
+            vec!["dt", "summary"],
             |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
                 let content = handlers.walk_children(element.node).content;
                 Some(format!("\n\n{}\n\n", defined_term(content.trim())).into())
@@ -5237,12 +5358,12 @@ pub(crate) use charset::{decode_fetched, legacy_encoding};
 pub(super) fn extract_html_bytes(bytes: &[u8]) -> Result<Document> {
     let Some(encoding) = legacy_encoding(bytes) else {
         let (source, warning) = super::text::decode_legacy(bytes)?;
-        let mut document = extract_html(&source, None)?;
+        let mut document = local_html(&source)?;
         document.warnings.extend(warning);
         return Ok(document);
     };
     let (source, malformed) = encoding.decode_without_bom_handling(bytes);
-    let mut document = extract_html(&source, None)?;
+    let mut document = local_html(&source)?;
     if malformed {
         document.warnings.push(format!(
             "HTML declared as {} contains invalid byte sequences; they were replaced with U+FFFD.",
@@ -5335,10 +5456,53 @@ fn without_repeated_blocks(markdown: String) -> String {
     out
 }
 
+/// A saved fragment can have a heading or the last words of a sentence
+/// outside its only block. Full pages have a separate chrome policy.
+fn local_html(source: &str) -> Result<Document> {
+    let bare = source
+        .split_once('<')
+        .and_then(|(_, start)| start.split(['>', ' ', '\t', '\n', '\r']).next())
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("article") || tag.eq_ignore_ascii_case("main"));
+    from_tree(parse::document(&flatten_shadow_roots(source)), None, bare)
+}
+
 pub fn extract_html(source: &str, base_url: Option<&str>) -> Result<Document> {
+    from_tree(
+        parse::document(&flatten_shadow_roots(source)),
+        base_url,
+        false,
+    )
+}
+
+/// The static reader already parsed this markup to detect refusals. A
+/// declarative shadow root needs a second parse only if flattening rewrote
+/// the markup. Refusal checks always see the original unmodified page.
+pub(crate) fn checked_html(source: &str, base: &str, tree: Html) -> Result<Document> {
+    let document = match flatten_shadow_roots(source) {
+        std::borrow::Cow::Borrowed(_) => tree,
+        std::borrow::Cow::Owned(flat) => parse::document(&flat),
+    };
+    from_tree(document, Some(base), false)
+}
+
+/// Only unwrapped, nonempty text adjacent to a single top-level content
+/// element qualifies. Other blocks, navigation and footers are not evidence
+/// of a premature closing tag.
+fn fragment_with_text(root: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    if !matches!(root.value().name(), "article" | "main") {
+        return None;
+    }
+    let body = root.parent().and_then(ElementRef::wrap)?;
+    if body.value().name() != "body" || body.child_elements().nth(1).is_some() {
+        return None;
+    }
+    body.children()
+        .any(|n| matches!(n.value(),scraper::Node::Text(t) if !t.trim().is_empty()))
+        .then_some(body)
+}
+
+fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<Document> {
     FLATTENED.with(|flattened| flattened.set(false));
-    let source = flatten_shadow_roots(source);
-    let mut document = parse::document(&source);
     stream::restore(&mut document)?;
     fallbacks::recover(&mut document);
     let base = base_url.and_then(|value| Url::parse(value).ok());
@@ -5365,7 +5529,12 @@ pub fn extract_html(source: &str, base_url: Option<&str>) -> Result<Document> {
         }
     }
     let facts = Facts::new(document.root_element());
-    let root = article::select(&document, &facts);
+    let selected = article::select(&document, &facts);
+    let root = if bare {
+        fragment_with_text(selected).unwrap_or(selected)
+    } else {
+        selected
+    };
     let landmarks = Landmarks::read(&document);
     let mut metadata = Map::new();
     let jsonld = jsonld_documents(&landmarks.scripts);
@@ -5447,13 +5616,37 @@ pub fn extract_html(source: &str, base_url: Option<&str>) -> Result<Document> {
         metadata.extend(issue.metadata);
         issue.markdown
     } else {
-        without_repeated_blocks(render_with_footnotes(
+        let mut body = without_repeated_blocks(render_with_footnotes(
             root,
             document.root_element(),
             base.as_ref(),
             true,
             &facts,
-        )?)
+        )?);
+        // A CMS may place its h1 immediately before the article body or
+        // a thin wrapper. Match the *visible* heading against metadata,
+        // never synthesize a title from metadata alone.
+        if !body.trim().is_empty()
+            && let Some(h1) = landmarks.heading
+            && !contains_element(root, h1)
+            && std::iter::once(root)
+                .chain(root.ancestors().filter_map(ElementRef::wrap))
+                .take(3)
+                .any(|e| e.prev_siblings().find_map(ElementRef::wrap) == Some(h1))
+            && visible_reference(&facts, h1, true)
+            && let Some(title) = metadata.get("title").and_then(Value::as_str)
+            && !title.is_empty()
+            && title.len() <= 512
+            && comparable(&plain(h1)) == comparable(title)
+            && !body.lines().any(|l| l.starts_with("# "))
+            && let Ok(heading) =
+                render_with_footnotes(h1, document.root_element(), base.as_ref(), true, &facts)
+            && heading.trim().starts_with("# ")
+            && heading.trim().lines().count() == 1
+        {
+            body.insert_str(0, &format!("{}\n\n", heading.trim()));
+        }
+        body
     };
     if markdown.is_empty() {
         return Err(Error::Conversion(
@@ -5467,6 +5660,9 @@ pub fn extract_html(source: &str, base_url: Option<&str>) -> Result<Document> {
     metadata.insert("converter".into(), "native-html".into());
     metadata.extend(site_metadata);
     let mut warnings = Vec::new();
+    if selected != root {
+        warnings.push("Kept unwrapped text beside the only content block in this local HTML fragment. Check the article boundaries.".into());
+    }
     if FLATTENED.with(|flattened| flattened.replace(false)) {
         warnings.push(flattened_warning());
     }
@@ -5868,6 +6064,33 @@ mod tests {
         }
     }
     #[test]
+    fn grouped_headers_preserve_data_relationships_and_only_safe_html() {
+        let input = r#"<main><h1>Site results</h1>
+            <table onclick="anything"><caption>Summary &amp; notes</caption>
+            <tr><th scope="col" rowspan="2">Site</th><th colspan="2">Rain</th></tr>
+            <tr><th>May</th><th>June</th></tr>
+            <tr><th scope="row">East</th><td><code>x | y</code></td>
+            <td><a href="station" onfocus="anything">12</a><span hidden>private</span></td></tr>
+            <tr><th>West</th><td><a href="javascript:void(0)">21</a></td><td>&lt;5</td></tr>
+            </table><markitai-structure data-markup="anything"></markitai-structure></main>"#;
+        let md = extract_html(input, Some("https://example.org/weather/"))
+            .unwrap()
+            .markdown;
+        assert!(
+            md.contains(r#"<th rowspan="2" scope="col">Site</th>"#),
+            "{md}"
+        );
+        assert!(
+            md.contains(r#"<a href="https://example.org/weather/station">12</a>"#),
+            "{md}"
+        );
+        assert!(md.contains("<code>x | y</code>") && md.contains("&lt;5") && md.contains(">21<"));
+        for unwanted in ["private", "anything", "javascript", "onclick", "onfocus"] {
+            assert!(!md.contains(unwanted), "{md}");
+        }
+    }
+
+    #[test]
     fn article_keeps_code_table_unicode_and_safe_text() {
         let doc = extract_html(r#"<main><h1>中文</h1><pre><code class="language-rust">let n = 1 &lt; 2;</code></pre><table><tr><th>A</th><th>B</th></tr><tr><td>x</td><td>y</td></tr></table><a href="javascript:alert(1)">safe label</a></main>"#, None).unwrap();
         assert!(doc.markdown.contains("let n = 1 < 2;"));
@@ -6160,7 +6383,10 @@ mod tests {
             <div><span class="sr-only">By</span><span>Katya Adler</span> <span class="sr-only">Role</span> Editor</div>
             <p>Read <span class="sr-only">about us</span> now <span class="sr-only">last</span></p>"#,
         );
-        assert!(markdown.contains("Published 1 hour ago"), "{markdown}");
+        assert!(
+            markdown.contains(r#"Published <time datetime="2026-10-01">1 hour ago</time>"#),
+            "{markdown}"
+        );
         assert!(
             markdown.contains("By Katya Adler Role Editor"),
             "{markdown}"
@@ -6346,7 +6572,8 @@ map(callbackFn, thisArg)
              <tbody><tr><th>North</th><td rowspan=\"2\">1</td><td>2</td><td>3</td></tr><tr><th>South</th><td>4</td><td>5</td></tr></tbody></table></main>",
         );
         assert!(
-            spans.contains("| Region | Sales |  | Total |\n| --- | --- | --- | --- |\n|  | Q1 | Q2 |  |\n| North | 1 | 2 | 3 |\n| South |  | 4 | 5 |"),
+            spans.contains(r#"<thead><tr><th rowspan="2">Region</th><th colspan="2">Sales</th><th>Total</th></tr><tr><th>Q1</th><th>Q2</th></tr></thead>"#)
+                && spans.contains(r#"<tr><th>North</th><td rowspan="2">1</td><td>2</td><td>3</td></tr><tr><th>South</th><td>4</td><td>5</td></tr>"#),
             "{spans}"
         );
         let first_row = markdown(
@@ -8568,6 +8795,196 @@ map(callbackFn, thisArg)
             ),
             "**Term**\n\nDefinition text\n\n**`flag`**\n\nSecond\n\n**Bold** term\n\nThird"
         );
+    }
+
+    #[test]
+    fn revisions_keep_block_markers_separate_inside_quotations() {
+        let md = body(
+            "<blockquote><p>Prior</p><ins><ul><li>Keep one<li>Keep two</ul></ins><p>Later</p></blockquote>",
+        );
+        assert!(
+            md.contains("> <ins>\n>\n> * Keep one\n> * Keep two\n>\n> </ins>"),
+            "{md}"
+        );
+        let md = body("<del><h2>Old heading</h2><p>Old text</p></del><p>New text</p>");
+        assert!(
+            md.contains("<del>\n\n## Old heading\n\nOld text\n\n</del>"),
+            "{md}"
+        );
+        assert!(md.ends_with("New text"), "{md}");
+    }
+
+    #[test]
+    fn abbreviation_dates_and_revisions_keep_their_meaning() {
+        let md = body(
+            r#"<p><abbr title="Alpha &amp; &quot;Beta&quot;|Gamma" onclick="bad">AB</abbr>
+            <time datetime="2025-04-03">Thursday</time>
+            <del>thirty</del> <ins>thirteen</ins>.</p>"#,
+        );
+        assert!(
+            md.contains(r#"<abbr title="Alpha &amp; &quot;Beta&quot;&#124;Gamma">AB</abbr>"#),
+            "{md}"
+        );
+        assert!(
+            md.contains(r#"<time datetime="2025-04-03">Thursday</time>"#),
+            "{md}"
+        );
+        assert!(md.contains("~~thirty~~ <ins>thirteen</ins>"), "{md}");
+        assert!(!md.contains("onclick"));
+        assert_eq!(
+            body("<p><abbr>AB</abbr> <time datetime='invalid'>now</time></p>"),
+            "AB now"
+        );
+    }
+
+    #[test]
+    fn citations_resolve_inside_the_quote_and_do_not_introduce_active_links() {
+        let src = r#"<main><h1>Report</h1><blockquote cite="../study/1"><p>Quoted result.</p></blockquote>
+         <blockquote cite="javascript:bad()">Other.</blockquote>
+         <blockquote cite="https://person:pass@example.net/a">Third.</blockquote></main>"#;
+        let md = extract_html(src, Some("https://example.org/archive/index"))
+            .unwrap()
+            .markdown;
+        assert!(
+            md.lines()
+                .any(|s| s.starts_with("> ") && s.contains("https://example.org/study/1")),
+            "{md}"
+        );
+        assert!(md.contains("Quoted result.") && md.contains("Other.") && md.contains("Third."));
+        assert!(!md.contains("javascript:") && !md.contains("person:"));
+    }
+
+    #[test]
+    fn multi_value_definitions_fallbacks_and_disclosures() {
+        let md = body(
+            r#"<h2>Glossary</h2><dl><dt>Blue</dt><dd>Sky</dd><dd><em>Sea</em></dd></dl>
+            <details><summary>Examples</summary><p>Blue sky</p></details>"#,
+        );
+        assert!(
+            md.contains("<dl><dt>Blue</dt><dd>Sky</dd><dd><em>Sea</em></dd></dl>"),
+            "{md}"
+        );
+        assert!(
+            md.contains("**Examples**") && md.contains("Blue sky"),
+            "{md}"
+        );
+        let md =
+            body(r#"<dl><dt>Cats</dt><dd>Small</dd><dd><img src="cat.png" alt="cat"></dd></dl>"#);
+        assert!(md.contains("cat.png") && md.contains("Small"), "{md}");
+    }
+
+    #[test]
+    fn named_table_targets_and_header_labels_survive_legacy_layout_images() {
+        let src = r##"<main><h1>Records</h1><p>See <a href="#record-1">readings</a>.</p>
+          <a name="record-1"></a><table><caption>Mean temperatures</caption>
+          <tr><th rowspan="2"><img src="art/space.gif" alt=""><br>Month</th>
+              <th colspan="2">Temperature</th></tr>
+          <tr><th><img src="spacer.gif" alt="blank space"><br>Max</th><th>Min</th></tr>
+          <tr><td>April</td><td>27</td><td>18</td></tr></table>
+          <a name="unused"></a><ol><li>Footing</li></ol>
+          <table><tr><th><img src="space.gif" alt="Galaxy"><br>Stars</th>
+          <th><img src="space.gif" data-src="cloud.png" alt=""><br>Cloud</th></tr>
+          <tr><td>1</td><td>2</td></tr></table></main>"##;
+        let md = extract_html(src, Some("https://example.org/survey"))
+            .unwrap()
+            .markdown;
+        assert_eq!(md.matches("<a id=").count(), 1, "{md}");
+        for expected in [
+            r#"<a id="record-1"></a>"#,
+            "[readings](#record-1)",
+            r#"<th rowspan="2">Month</th>"#,
+            "<th>Max</th>",
+            "<td>April</td>",
+            "Galaxy",
+            "cloud.png",
+        ] {
+            assert!(md.contains(expected), "{expected} in {md}");
+        }
+        assert!(
+            !md.contains("spacer.gif") && !md.contains("art/space.gif"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn a_custom_section_target_survives_once_and_only_promotional_dialogs_drop() {
+        let src = r##"<main><h1>Research</h1><p>See <a href="#field-2">the figures</a>.</p>
+            <h2 id="field-2">Totals</h2><p>Forty three.</p>
+            <div role="dialog"><p>Notifications</p><button>Subscribe</button></div>
+            <div role="dialog"><p>Use SI units</p><button>OK</button></div>
+            <h2 id="unused">Appendix</h2>
+            <a href="#fake&quot;bad">Other</a><h3 id="fake&quot;bad">Details</h3></main>"##;
+        let md = extract_html(src, Some("https://example.org/survey"))
+            .unwrap()
+            .markdown;
+        assert_eq!(md.matches("<a id=").count(), 1, "{md}");
+        for kept in [
+            r#"<a id="field-2"></a>"#,
+            "[the figures](#field-2)",
+            "## Totals",
+            "Use SI units",
+        ] {
+            assert!(md.contains(kept), "{md}");
+        }
+        assert!(!md.contains("Notifications"), "{md}");
+    }
+
+    #[test]
+    fn a_static_page_reuses_the_same_bounded_tree_without_skipping_shadow_content() {
+        for source in [
+            "<main><h1>Library</h1><p>Available now</p></main>",
+            "<main><template shadowrootmode='open'><h2>Shadow</h2><p>Read inside</p></template></main>",
+            "<p>ShadoWRoot is a literal word here.</p><p><a href='../day'>Archive</a></p>",
+            "<main><h2>Part <b>one</h2><p>not closed",
+        ] {
+            let base = "https://example.org/a/";
+            let a = extract_html(source, Some(base)).unwrap();
+            let b = checked_html(source, base, parse::document(source)).unwrap();
+            assert_eq!(a.markdown, b.markdown);
+            assert_eq!(a.metadata, b.metadata);
+            assert_eq!(a.warnings, b.warnings);
+        }
+    }
+
+    #[test]
+    fn local_fragment_preserves_unwrapped_text_without_widening_page_selection() {
+        for markup in [
+            "<article><p>Measured minimum</p></article> −12 °C",
+            "測量結果<MAIN><p>Station 39</p></MAIN> −12 °C",
+        ] {
+            let result = extract_html_bytes(markup.as_bytes()).unwrap();
+            assert!(result.markdown.contains("−12 °C"), "{result:?}");
+            if markup.starts_with('測') {
+                assert!(result.markdown.contains("測量結果"));
+            }
+            assert!(result.warnings.iter().any(|s| s.contains("unwrapped text")));
+            let page = extract_html(markup, Some("https://example.org/")).unwrap();
+            assert!(!page.markdown.contains("−12 °C"), "{page:?}");
+        }
+        for page in [
+            "<html><body><article><p>Weather</p></article> Outside</body></html>",
+            "<article><p>Weather</p></article> Outside<footer>More</footer>",
+            "<article><p>Weather</p></article>\n  <!-- Outside -->",
+        ] {
+            let result = extract_html_bytes(page.as_bytes()).unwrap();
+            assert!(
+                !result.markdown.contains("Outside") && result.warnings.is_empty(),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_title_just_outside_the_article_is_content() {
+        let text="<p>The full report sets out how measurements were taken, what each of the values means, and the limits of the comparison. No extrapolation was made.</p>".repeat(6);
+        let page = |heading: &str| {
+            extract_html(&format!("<title>Survey</title><main><h1>{heading}</h1><div class='content'><div class='article-body'>{text}<h2>Results</h2>{text}</div></div><aside>Directory</aside></main>"),
+            Some("https://example.org/reports/")).unwrap().markdown
+        };
+        let md = page("Survey");
+        assert!(md.starts_with("# Survey\n\n"), "{md}");
+        assert_eq!(md.matches("# Survey").count(), 1);
+        assert!(!page("Widgets").contains("# Survey"));
     }
 
     #[test]

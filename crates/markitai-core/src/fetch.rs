@@ -17,7 +17,9 @@ mod remote;
 mod shortlinks;
 mod sites;
 
-pub(crate) use policy::{secret_parameter, secret_path_segments, secret_value};
+pub(crate) use policy::{
+    credential_material, secret_parameter, secret_path_segments, secret_value,
+};
 use remote::{Service, Services};
 
 /// A fetched response body at most: the limit of a local input file
@@ -49,7 +51,15 @@ const BROWSER_HEADERS: [(reqwest::header::HeaderName, &str); 3] = [
 ];
 
 pub(crate) fn client(timeout: u64) -> Result<Client> {
-    let builder = crate::trust::client_builder()
+    build_client(crate::trust::client_builder(), timeout)
+}
+
+fn page_client() -> Result<Client> {
+    build_client(crate::trust::page_builder(), 30)
+}
+
+fn build_client(builder: reqwest::blocking::ClientBuilder, timeout: u64) -> Result<Client> {
+    let builder = builder
         .timeout(Duration::from_secs(timeout))
         .connect_timeout(Duration::from_secs(15))
         .user_agent(USER_AGENT);
@@ -1627,6 +1637,7 @@ fn browser_refusal(page: &browser::BrowserPage) -> Option<String> {
     }
     matches!(shown.notice(), Some(sites::Refusal::Challenge))
         .then(|| sites::challenge_message(&url))
+        .or_else(|| shown.error_page())
 }
 
 fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutcome> {
@@ -2337,7 +2348,7 @@ fn fetch_static(
         entry => entry,
     };
 
-    let client = client(30)?;
+    let client = page_client()?;
     let mut fresh = None;
     if let Some(entry) = entry {
         let mut request = client
@@ -2432,6 +2443,15 @@ fn header_text(response: &Response, name: reqwest::header::HeaderName) -> Option
         .map(str::to_owned)
 }
 
+fn response_charset(content_type: &str) -> Option<&str> {
+    content_type.split(';').find_map(|parameter| {
+        let (key, value) = parameter.trim().split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("charset")
+            .then_some(value.trim())
+    })
+}
+
 /// The text of a response body and an optional warning about its encoding.
 ///
 /// HTML follows a BOM, then the declarations its bytes fit and, failing them,
@@ -2443,12 +2463,7 @@ fn decode_text<'a>(
     content_type: &str,
     html: bool,
 ) -> (std::borrow::Cow<'a, str>, Option<String>) {
-    let charset = content_type.split(';').find_map(|parameter| {
-        let (key, value) = parameter.trim().split_once('=')?;
-        key.trim()
-            .eq_ignore_ascii_case("charset")
-            .then_some(value.trim())
-    });
+    let charset = response_charset(content_type);
     if html {
         return formats::decode_fetched_html(bytes, charset);
     }
@@ -2539,26 +2554,35 @@ impl StaticResponse {
     }
 
     fn kind(&self) -> StaticKind {
-        let prefix = self
-            .bytes
-            .iter()
-            .copied()
-            .skip_while(u8::is_ascii_whitespace)
-            .take(32)
-            .map(|byte| byte.to_ascii_lowercase())
-            .collect::<Vec<_>>();
+        // A few download servers use a default text type even for a PDF.
+        // Preserve literal examples unless the complete envelope is present.
+        if matches!(
+            self.mime.as_str(),
+            "text/html" | "text/plain" | "application/xhtml+xml"
+        ) && formats::pdf_envelope(&self.bytes)
+        {
+            return StaticKind::Pdf;
+        }
+        let prefix = self.bytes.trim_ascii_start();
         // Explicit text keeps literal HTML/PDF examples; actual HTML remains
         // authoritative even when a download URL or PDF MIME says otherwise.
         let explicit_text = self.mime.starts_with("text/") && !self.mime.contains("html");
         if self.mime.contains("html")
             || (!explicit_text
-                && (prefix.starts_with(b"<!doctype html") || prefix.starts_with(b"<html")))
+                && (prefix
+                    .get(..14)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"<!doctype html"))
+                    || prefix
+                        .get(..5)
+                        .is_some_and(|b| b.eq_ignore_ascii_case(b"<html"))))
         {
             StaticKind::Html
         } else if let Some(extension) = self.text_format() {
             StaticKind::Format(extension)
         } else if self.mime.starts_with("text/") && !self.mime.contains("xml") {
             StaticKind::Text
+        } else if !self.mime.starts_with("text/") && self.binary_pdf() {
+            StaticKind::Pdf
         } else {
             StaticKind::Other
         }
@@ -2630,9 +2654,29 @@ impl StaticResponse {
     }
 
     fn is_pdf(&self) -> bool {
-        if self.kind() != StaticKind::Other || self.mime.starts_with("text/") {
-            return false;
+        self.kind() == StaticKind::Pdf
+    }
+
+    /// Check bytes before HTML decoding or a raw-text fallback could mask
+    /// a corrupt response. A declared UTF-16 can legitimately contain NULs.
+    fn check_text_body(&self) -> Result<()> {
+        if let Err(error) = formats::check_text(&self.bytes, "txt") {
+            let wide = response_charset(&self.content_type)
+                .and_then(|label| {
+                    encoding_rs::Encoding::for_label(label.trim_matches(['"', '\'']).as_bytes())
+                })
+                .is_some_and(|e| e == encoding_rs::UTF_16LE || e == encoding_rs::UTF_16BE);
+            if !wide || formats::binary_signature(&self.bytes).is_some() {
+                return Err(Error::Fetch(format!("Invalid text response. {error}")));
+            }
+            let (decoded, _) = decode_text(&self.bytes, &self.content_type, false);
+            formats::check_text(decoded.as_bytes(), "txt")
+                .map_err(|e| Error::Fetch(e.to_string()))?;
         }
+        Ok(())
+    }
+
+    fn binary_pdf(&self) -> bool {
         // An authoritative MIME is a representation change even when its bytes
         // are malformed. Its later reader failure must not replay cached HTML
         // or cause another download of the same accepted response.
@@ -2660,18 +2704,33 @@ impl StaticResponse {
                 })
     }
 
+    fn corrected_pdf_type(&self) -> Option<String> {
+        matches!(
+            self.mime.as_str(),
+            "text/html" | "text/plain" | "application/xhtml+xml"
+        )
+        .then(|| {
+            format!(
+                "The server labeled this document {}. Its contents were read as PDF.",
+                self.mime
+            )
+        })
+    }
+
     fn into_pdf(self) -> DownloadedPdf {
+        let warnings = self.corrected_pdf_type().into_iter().collect();
         DownloadedPdf {
             strategy: "static",
             bytes: self.bytes,
             final_url: self.effective_url.into(),
-            warnings: Vec::new(),
+            warnings,
         }
     }
 }
 
 #[derive(PartialEq, Eq)]
 enum StaticKind {
+    Pdf,
     Html,
     /// Text in a format a local reader converts (its extension).
     Format(&'static str),
@@ -2709,7 +2768,7 @@ fn probe_pdf(
     explicit_strategy: Option<&str>,
     inspect_learning: bool,
 ) -> Result<(Option<FetchOutcome>, bool)> {
-    let response = StaticResponse::read(get_page(&client(30)?, url)?)?;
+    let response = StaticResponse::read(get_page(&page_client()?, url)?)?;
     if !response.is_pdf() {
         let needs_javascript = inspect_learning
             && response.kind() == StaticKind::Html
@@ -2742,7 +2801,8 @@ fn probe_pdf(
 
 fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
     let response = StaticResponse::read(response)?;
-    if defer_pdf && response.is_pdf() {
+    let kind = response.kind();
+    if defer_pdf && kind == StaticKind::Pdf {
         let final_url = response.effective_url.to_string();
         return Ok(StaticPage {
             content: FetchContent::Pdf(response.into_pdf()),
@@ -2755,8 +2815,13 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
             pdf: None,
         });
     }
-    let kind = response.kind();
-    let cache_eligible = kind != StaticKind::Other;
+    let cache_eligible = matches!(
+        kind,
+        StaticKind::Html | StaticKind::Text | StaticKind::Format(_)
+    );
+    if cache_eligible {
+        response.check_text_body()?;
+    }
     let mut converted_html = None;
     let mut converted_pdf = None;
     let mut doc = match kind {
@@ -2764,17 +2829,27 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
             let (html, decode_warning) = decode_text(&response.bytes, &response.content_type, true);
             // A site's verification or login page, a challenge or a notice
             // that asks for JavaScript is a failure, not the page.
-            if let Some(refusal) = sites::Shown::html(&response.effective_url, &html).refusal() {
+            let tree = formats::parse_html(&html);
+            let shown = sites::Shown::from_tree(&response.effective_url, &html, &tree);
+            if let Some(refusal) = shown.refusal() {
                 return Err(Error::Fetch(match refusal.message() {
                     Some(message) => message,
                     None => notice_failure(refusal).unwrap_or(CHALLENGE_PAGE).into(),
                 }));
             }
-            let extracted = formats::extract_html(&html, Some(response.effective_url.as_str()));
-            let words = extracted
-                .as_ref()
-                .ok()
-                .map(|document| text_words(&document.markdown));
+            if let Some(message) = shown.error_page() {
+                return Err(Error::Fetch(message));
+            }
+            drop(shown);
+            let extracted = formats::checked_html(&html, response.effective_url.as_str(), tree);
+            let words = extracted.as_ref().ok().map(|document| {
+                if !document.markdown.contains("](")
+                    && let Some(words) = document.metadata.get("word_count").and_then(Value::as_u64)
+                {
+                    return words as usize;
+                }
+                text_words(&document.markdown)
+            });
             let empty =
                 matches!(&extracted, Err(Error::Conversion(message)) if message == NO_CONTENT);
             let short = words.is_some_and(|words| words < SHORT_PAGE_WORDS);
@@ -2814,8 +2889,8 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                 .into_owned(),
             ..Default::default()
         },
-        StaticKind::Other => {
-            let is_pdf = response.is_pdf();
+        StaticKind::Pdf | StaticKind::Other => {
+            let is_pdf = kind == StaticKind::Pdf;
             let extension = if is_pdf || response.mime.contains("pdf") {
                 "pdf"
             } else {
@@ -2830,12 +2905,23 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                     response.mime
                 )));
             }
-            let mut file = tempfile::Builder::new()
-                .prefix("markitai-fetch-")
-                .suffix(&format!(".{extension}"))
-                .tempfile()?;
-            file.write_all(&response.bytes)?;
-            let doc = formats::extract(file.path())?;
+            let doc = if is_pdf {
+                // The response is already bounded and in memory. Apply the
+                // same native reader as local .pdf extraction without a
+                // second copy on disk or temporary source path in metadata.
+                let mut doc = formats::extract_pdf_bytes(&response.bytes)
+                    .map_err(|e| formats::pdf_response_error(&response.bytes, e))?;
+                doc.warnings.extend(response.corrected_pdf_type());
+                doc.metadata.insert("format".into(), "PDF".into());
+                doc
+            } else {
+                let mut file = tempfile::Builder::new()
+                    .prefix("markitai-fetch-")
+                    .suffix(&format!(".{extension}"))
+                    .tempfile()?;
+                file.write_all(&response.bytes)?;
+                formats::extract(file.path())?
+            };
             if is_pdf && response.bytes.len() <= crate::page_capture::MAX_CAPTURED_PDF_BYTES {
                 converted_pdf = Some(response.bytes);
             }
@@ -2881,6 +2967,13 @@ fn text_words(markdown: &str) -> usize {
 /// script, or beside any script an empty mount point for a front-end
 /// framework or a `<noscript>` text about JavaScript.
 fn script_rendered(html: &str) -> bool {
+    // A tag name cannot be entity encoded. Most short, static pages
+    // contain no script at all and don't need another DOM construction.
+    static SCRIPT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new("(?i-u)script").unwrap());
+    if !SCRIPT.is_match(html) {
+        return false;
+    }
     const MOUNTS: [&str; 9] = [
         "root",
         "app",
@@ -2954,6 +3047,11 @@ fn has_page_text(element: scraper::ElementRef<'_>) -> bool {
 /// within [`MAX_REFRESH_SECONDS`], when it is another http(s) URL.
 fn meta_refresh(html: &str, base: &Url) -> Option<Url> {
     use std::sync::LazyLock;
+    static EQUIV: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new("(?i-u)http-equiv").unwrap());
+    if !EQUIV.is_match(html) {
+        return None;
+    }
     static META: LazyLock<scraper::Selector> =
         LazyLock::new(|| scraper::Selector::parse("meta[http-equiv][content]").unwrap());
     let tree = crate::formats::parse_html(html);

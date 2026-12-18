@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: &str = "local-convert-v1";
+const SCHEMA_VERSION: &str = "local-convert-v2";
 const MAGIC: &[u8; 4] = b"MKC1";
 const DEFAULT_CAPACITY: i64 = 512 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;

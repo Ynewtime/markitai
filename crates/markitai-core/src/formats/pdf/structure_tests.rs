@@ -45,6 +45,8 @@ fn body(text: &str, x: f32, y: f32) -> TextItem {
 
 fn faces() -> Faces {
     Faces {
+        outline: Outline::default(),
+        side_folios: HashSet::new(),
         headings: vec![18.],
         body: 12.,
         body_font: Some("Body".into()),
@@ -572,4 +574,142 @@ fn a_tight_cell_wrap_allows_for_the_estimated_advance_but_a_short_line_keeps_its
         "Check the<br>local edition"
     );
     assert!(!wraps_in_cell(&cell[0], &cell[1], 86., false));
+}
+
+#[test]
+fn only_bookmarks_matching_visible_lines_on_the_target_page_are_headings() {
+    let mut f = faces();
+    f.outline.add(3, "摘 要\r", 1);
+    f.outline.add(3, "方法", 2);
+    f.outline.add(3, "結語", 1);
+    f.outline.add(4, "後記", 1);
+    f.outline.cover = Some("研究報告".into());
+    let texts = ["摘要", "方法", "結語中的一段", "後記"];
+    let items = texts
+        .iter()
+        .enumerate()
+        .map(|(n, text)| {
+            let mut i = body(text, 65., 400. - n as f32 * 24.);
+            i.page = 3;
+            i.fixed_pitch = Some(n == 0);
+            i
+        })
+        .collect();
+    let md = flow(
+        &lines(items),
+        &[],
+        &f,
+        &Bullets(Vec::new()),
+        &Vocab::default(),
+    )
+    .unwrap();
+    assert!(md.starts_with("## 摘要\n\n### 方法\n\n"), "{md}");
+    assert_eq!(md.lines().filter(|l| l.starts_with('#')).count(), 2);
+    assert!(!md.contains("研究報告"));
+}
+
+#[test]
+fn side_folios_need_a_sequence_and_clear_margin() {
+    let mut pages = BTreeMap::new();
+    let mut geometry = BTreeMap::new();
+    for page in 1..=5 {
+        let mut n = body(
+            &page.to_string(),
+            if page % 2 == 0 { 20. } else { 374. },
+            510.,
+        );
+        n.page = page;
+        let mut article = body(
+            "A paragraph of text drawn well inside both exterior margins.",
+            65.,
+            510.,
+        );
+        article.width = if page == 5 { 300. } else { 270. };
+        article.page = page;
+        pages.insert(page, vec![n, article]);
+        geometry.insert(
+            page,
+            (
+                Frame {
+                    x: 0.,
+                    y: 0.,
+                    width: 400.,
+                    height: 600.,
+                },
+                vec![],
+                vec![],
+                vec![],
+            ),
+        );
+    }
+    let found = side_folios(&pages, &geometry);
+    assert_eq!(found.len(), 4);
+    assert!(!found.iter().any(|id| id.0 == 5));
+    pages.get_mut(&2).unwrap()[0].text = "240".into();
+    pages.get_mut(&3).unwrap()[0].text = "198".into();
+    assert!(side_folios(&pages, &geometry).is_empty());
+}
+#[test]
+fn cjk_print_width_does_not_define_code() {
+    let mut han = body("學習的歷程", 70., 430.);
+    han.font = "ABC+Face-ETen-B5-H".into();
+    assert!(cjk_print_run(&han));
+    han.font = "Code Mono".into();
+    assert!(!cjk_print_run(&han));
+    han.font = "MingLiU".into();
+    han.text = "if (x==1) { // 測試".into();
+    assert!(!cjk_print_run(&han));
+}
+
+#[test]
+fn copyright_lines_and_an_abstract_byline_are_not_chapters() {
+    let mut f = faces();
+    f.outline.add(4, "Contents", 1);
+    f.outline.cover = Some("Research".into());
+    let page = |number, data: &[(&str, f32, &str)]| {
+        lines(
+            data.iter()
+                .enumerate()
+                .map(|(j, (text, size, font))| {
+                    let mut item = run(text, 40., 400. - j as f32 * 26., 100., *size, font);
+                    item.page = number;
+                    item
+                })
+                .collect(),
+        )
+    };
+    let imprint = page(
+        2,
+        &[
+            ("About the authors", 14., "Book"),
+            ("Jo", 18., "Bold"),
+            ("© 2007", 18., "Book"),
+            ("ISBN 000", 18., "Book"),
+        ],
+    );
+    let read = |l: &[Line]| flow(l, &[], &f, &Bullets(Vec::new()), &Vocab::default()).unwrap();
+    let md = read(&imprint);
+    assert_eq!(
+        md.lines()
+            .filter(|l| l.starts_with('#'))
+            .collect::<Vec<_>>(),
+        ["## About the authors"]
+    );
+    assert!(md.contains("© 2007\n\nISBN 000"));
+    let translated = page(
+        12,
+        &[
+            ("Research", 20., "Bold"),
+            ("Jo", 18., "Book"),
+            ("Abstract", 14., "Bold"),
+            ("Results.", 12., "Book"),
+        ],
+    );
+    let md = read(&translated);
+    assert!(
+        md.starts_with("## **Research**\n\nJo\n\n### **Abstract**"),
+        "{md}"
+    );
+    assert!(f.outline.matter(&imprint[0..3]).is_none());
+    assert!(f.outline.matter(&translated[1..]).is_none());
 }

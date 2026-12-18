@@ -285,6 +285,7 @@ mod tests {
     fn assemble(pages: Vec<PdfPage>) -> Document {
         PdfPages {
             pages,
+            separators: Default::default(),
             document: Document::default(),
             comments: Default::default(),
             ocr_layer_producer: None,

@@ -7,6 +7,10 @@ mod svg;
 mod tiff;
 pub(crate) mod webp;
 
+pub(crate) use heif::signature as heif_signature;
+pub(crate) use svg::check_extent as check_svg_extent;
+pub(crate) use tiff::{check_extent as check_tiff_extent, signature as tiff_signature};
+
 use crate::{Asset, Document, Error, Result, config, output_profiles};
 #[cfg(test)]
 use image::Rgb;

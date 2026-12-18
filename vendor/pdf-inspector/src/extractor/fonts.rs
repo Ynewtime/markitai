@@ -3781,6 +3781,7 @@ fn symbol_font_char(family: SymbolFamily, byte: u8) -> Option<char> {
             0x71 => Some('❑'),
             0x75 => Some('◆'),
             0x76 => Some('❖'),
+            0x9F => Some('•'),
             0xA7 => Some('▪'),
             0xA8 => Some('☐'),
             0xD8 => Some('➢'),
@@ -7471,6 +7472,7 @@ mod tests {
         for (font, source, expected) in [
             ("Wingdings2", "\u{f043}\u{f020}", "☞ "),
             ("ABCDEF+Wingdings-Regular", "\u{f076}x", "❖x"),
+            ("ABCDEF+Wingdings-Regular", "\u{f09f}\u{f020}", "• "),
             ("Wingdings", "\u{f0fc}\u{f021}", "✓"),
             ("SymbolMT", "a \u{f02d} \u{f061}\u{f0a3}", "a − α≤"),
             ("Symbol", "\u{f060}\u{f0be}", ""),

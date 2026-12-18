@@ -1767,16 +1767,29 @@ pub(crate) fn assign_items_to_grid(
             if rtl {
                 crate::text_utils::sort_rtl_cell_items(col_items, |(_, i)| *i);
             } else {
+                // Bullets and changes of face often move the baseline by a
+                // fraction of a point. Band against a fixed anchor, then
+                // sort each band by x. A fuzzy comparator is not transitive.
                 crate::sort::stable(col_items, &mut |a, b| {
-                    b.1.line_y()
-                        .partial_cmp(&a.1.line_y())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| {
-                            a.1.x
-                                .partial_cmp(&b.1.x)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
+                    b.1.line_y().total_cmp(&a.1.line_y())
                 });
+                let mut start = 0;
+                while start < col_items.len() {
+                    let first = col_items[start].1;
+                    let tolerance = (first.font_size.abs() * 0.12).min(1.0);
+                    let mut end = start + 1;
+                    while end < col_items.len()
+                        && (col_items[end].1.line_y() - first.line_y()).abs() <= tolerance
+                    {
+                        end += 1;
+                    }
+                    if end > start + 1 {
+                        crate::sort::stable(&mut col_items[start..end], &mut |a, b| {
+                            a.1.x.total_cmp(&b.1.x)
+                        });
+                    }
+                    start = end;
+                }
             }
             // A cell holding a super/subscript run goes through the shared
             // cell joiner so the run keeps its markup and edge spacing
@@ -4464,6 +4477,18 @@ mod tests {
     }
 
     // --- assign_items_to_grid ---
+
+    #[test]
+    fn a_lowered_bullet_stays_at_the_start_of_its_own_line_and_column() {
+        let items = vec![
+            make_item("first", 90., 55., 8.),
+            make_item("next", 70., 45., 8.),
+            make_item("• At", 65., 54.68, 8.),
+            make_item("Task", 20., 55., 8.),
+        ];
+        let (cells, _) = assign_items_to_grid(&items, &[10., 60., 130.], &[65., 35.], 1);
+        assert_eq!(cells[0], ["Task", "• At first next"]);
+    }
 
     #[test]
     fn long_vertical_runs_never_fill_a_cell() {

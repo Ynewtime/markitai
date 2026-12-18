@@ -10,10 +10,41 @@ pub(super) const MAX_TOTAL_PIXELS: u64 = 2_000_000_000;
 pub(super) const MAX_INPUT: usize = 100 * 1024 * 1024;
 pub(super) const MAX_ENCODED: usize = 256 * 1024 * 1024;
 
-pub(super) fn signature(bytes: &[u8]) -> bool {
+pub(crate) fn signature(bytes: &[u8]) -> bool {
     [b"II*\0".as_slice(), b"MM\0*", b"II+\0", b"MM\0+"]
         .iter()
         .any(|magic| bytes.starts_with(magic))
+}
+
+/// A small, complete TIFF can have an intact directory but only part
+/// of a strip or tile. Check declared ranges without decoding any pixels.
+/// Unsupported features alone are not evidence of truncation.
+pub(crate) fn check_extent(bytes: &[u8]) -> bool {
+    use ::tiff::{TiffError, tags::Tag};
+    let mut dir = match Decoder::new(ImageBytes::new(bytes)) {
+        Ok(d) => d,
+        Err(TiffError::IoError(_) | TiffError::FormatError(_)) => return false,
+        Err(_) => return true,
+    };
+    for (offsets, counts) in [
+        (Tag::StripOffsets, Tag::StripByteCounts),
+        (Tag::TileOffsets, Tag::TileByteCounts),
+    ] {
+        let (Ok(starts), Ok(sizes)) = (dir.get_tag_u64_vec(offsets), dir.get_tag_u64_vec(counts))
+        else {
+            continue;
+        };
+        if starts.len() != sizes.len()
+            || starts.into_iter().zip(sizes).any(|(offset, size)| {
+                offset
+                    .checked_add(size)
+                    .is_none_or(|end| end > bytes.len() as u64)
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn multiple(bytes: &[u8]) -> Result<bool> {

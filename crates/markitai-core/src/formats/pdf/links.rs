@@ -113,6 +113,78 @@ pub(super) fn target(uri: &str) -> Option<Arc<str>> {
     Some(crate::formats::link_destination(uri).into())
 }
 
+/// A printed address broken at a line boundary, without a PDF link
+/// annotation. Require a path, a filename or a query on the next line,
+/// and never append the next sentence to a bare domain. Do not guess
+/// credentials, literal whitespace, or punctuation within a URL.
+pub(super) fn wrapped_address(above: &str, below: &str) -> Option<(usize, usize, Arc<str>)> {
+    let above = above.trim_end();
+    if !above.ends_with(['/', '?', '&']) {
+        return None;
+    }
+    // Bound reverse scans even for many short lines in a huge paragraph.
+    let offset = above.ceil_char_boundary(above.len().saturating_sub(2048));
+    let suffix = &above[offset..];
+    let at = offset + suffix.rfind("https://").max(suffix.rfind("http://"))?;
+    let left = &above[at..];
+    if left.len() > 2048
+        || left.contains(char::is_whitespace)
+        || above[..at].ends_with(|c: char| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '=' | '"' | '\'' | '<' | '/' | '_' | '\\' | '@' | '`')
+        })
+    {
+        return None;
+    }
+    let raw = below.trim_start();
+    let tail = raw
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(['.', ',', ';', ':', '。', '，', '、', '；']);
+    if tail.is_empty()
+        || tail.len() > 2048
+        || tail.ends_with(['-', '/', '?', '&', '=', '%', '#'])
+        || tail.contains("://")
+        || tail.split('/').any(|s| matches!(s, "." | ".."))
+        || !tail.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !tail
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._~/&?=%#+".contains(&c))
+    {
+        return None;
+    }
+    let file = tail.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (2..=8).contains(&ext.len())
+            && ext.bytes().all(|c| c.is_ascii_alphanumeric())
+    });
+    let query = tail
+        .split_once('=')
+        .is_some_and(|(name, val)| !name.is_empty() && !val.is_empty());
+    let valid = if left.ends_with(['?', '&']) {
+        query
+    } else if left.ends_with("://") {
+        tail.contains('/')
+    } else {
+        file || (tail.contains('/') && query)
+    };
+    if !valid {
+        return None;
+    }
+    let url = format!("{left}{tail}");
+    if url.contains(['\\', '<', '>', '(', ')', '[', ']', '"', '\'', '`', '@']) {
+        return None;
+    }
+    let parsed = url::Url::parse(&url).ok()?;
+    if !parsed.has_host()
+        || !parsed.host_str()?.contains('.')
+        || crate::fetch::credential_material(&parsed)
+    {
+        return None;
+    }
+    Some((at, below.len() - raw.len() + tail.len(), target(&url)?))
+}
+
 /// Mark the runs `links` cover. A run belongs to a link when the middle of
 /// its height is inside the link's box and four fifths of its width overlap
 /// it; punctuation ending the run outside the box (`see the [manual].`)
@@ -619,6 +691,7 @@ pub(in super::super) struct DestAnchor {
 pub(in super::super) struct InternalLinks {
     pub(in super::super) link_items: Vec<TextItem>,
     pub(in super::super) anchors: BTreeMap<u32, Vec<DestAnchor>>,
+    pub(in super::super) outline: super::Outline,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1141,6 +1214,77 @@ fn is_same_page_footnote_mark(
     saw_contained
 }
 
+/// Read local, page-addressed bookmarks using the same bounded destination
+/// index as links. Walk sibling chains iteratively: a broken child or a cycle
+/// must not prevent the other chapters from being read. Only the layout pass
+/// can decide if the line to which a bookmark refers is actually visible.
+fn outline(
+    doc: &Document,
+    pages: &HashMap<ObjectId, u32>,
+    names: &HashMap<Vec<u8>, DestTarget>,
+) -> super::Outline {
+    let mut out = super::Outline::default();
+    let Some(root) = doc
+        .catalog()
+        .ok()
+        .and_then(|catalog| doc.get_dict_in_dict(catalog, b"Outlines").ok())
+        .and_then(|tree| tree.get(b"First").ok())
+    else {
+        return out;
+    };
+    let mut stack = vec![(root, 1usize)];
+    let mut seen = HashSet::new();
+    while let Some((obj, level)) = stack.pop() {
+        if seen.len() >= MAX_DEST_NODES {
+            break;
+        }
+        let Ok(id) = obj.as_reference() else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        let Ok(node) = doc.get_dictionary(id) else {
+            continue;
+        };
+        if let Ok(next) = node.get(b"Next") {
+            stack.push((next, level));
+        }
+        if level < 16
+            && let Ok(first) = node.get(b"First")
+        {
+            stack.push((first, level + 1));
+        }
+        let dest = if let Ok(action) = doc.get_dict_in_dict(node, b"A") {
+            if action.get(b"S").and_then(Object::as_name).ok() != Some(b"GoTo".as_slice()) {
+                continue;
+            }
+            action.get(b"D")
+        } else {
+            node.get(b"Dest")
+        };
+        let Some(dest) = dest.ok().and_then(|obj| resolve_obj(doc, obj)) else {
+            continue;
+        };
+        let Some(target) =
+            parse_dest(doc, dest, pages).or_else(|| names.get(&pdf_raw_key(dest)?).copied())
+        else {
+            continue;
+        };
+        let Some(title) = node
+            .get(b"Title")
+            .ok()
+            .and_then(|obj| resolve_obj(doc, obj))
+        else {
+            continue;
+        };
+        if title.as_str().is_ok_and(|s| s.len() <= MAX_DEST_KEY_BYTES)
+            && let Ok(text) = lopdf::decode_text_string(title)
+        {
+            out.add(target.page, &text, level);
+        }
+    }
+    out
+}
+
 /// Extract internal PDF `/Link` annotations (`/GoTo` and `/Dest`) across the
 /// document and resolve each destination to its target page's text line.
 pub(in super::super) fn extract_internal_links(
@@ -1152,19 +1296,25 @@ pub(in super::super) fn extract_internal_links(
     let mut out = InternalLinks::default();
     let page_by_id: HashMap<ObjectId, u32> = page_ids.iter().map(|(&num, &id)| (id, num)).collect();
     let named_dests = collect_named_dests(doc, &page_by_id);
-    let lines_by_page = page_text_lines(items);
-    let mut text_by_page: HashMap<u32, Vec<&TextItem>> = HashMap::new();
-    for item in items {
-        if matches!(item.item_type, ItemType::Text)
-            && !item.text.trim().is_empty()
-            && item.x.is_finite()
-            && item.y.is_finite()
-            && item.width.is_finite()
-            && item.height.is_finite()
-        {
-            text_by_page.entry(item.page).or_default().push(item);
+    out.outline = outline(doc, &page_by_id, &named_dests);
+    // Most PDFs have no internal links. Group and sort their positioned
+    // text only if we have a local destination to resolve.
+    let lines_by_page = std::cell::OnceCell::new();
+    let text_by_page = std::cell::LazyCell::new(|| {
+        let mut text_by_page: HashMap<u32, Vec<&TextItem>> = HashMap::new();
+        for item in items {
+            if matches!(item.item_type, ItemType::Text)
+                && !item.text.trim().is_empty()
+                && item.x.is_finite()
+                && item.y.is_finite()
+                && item.width.is_finite()
+                && item.height.is_finite()
+            {
+                text_by_page.entry(item.page).or_default().push(item);
+            }
         }
-    }
+        text_by_page
+    });
     let mut slug_by_identity: HashMap<DestIdentity, String> = HashMap::new();
     let mut used_slugs: HashSet<String> = HashSet::new();
     let mut annot_visits = 0usize;
@@ -1246,7 +1396,10 @@ pub(in super::super) fn extract_internal_links(
             let Some(dest) = dest_target else {
                 continue;
             };
-            let Some(dest_lines) = lines_by_page.get(&dest.page) else {
+            let Some(dest_lines) = lines_by_page
+                .get_or_init(|| page_text_lines(items))
+                .get(&dest.page)
+            else {
                 continue;
             };
             let Some(target_idx) =

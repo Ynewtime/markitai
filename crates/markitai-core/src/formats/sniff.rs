@@ -3,8 +3,8 @@
 //! Parsers report what they could not parse, in their own terms (an EOCD
 //! record, a cross reference table). This module answers the questions a user
 //! has first: is the file empty, is it really the type its name says, and is it
-//! damaged. It reads at most a few kilobytes, apart from a bounded decode of an
-//! image that would otherwise be skipped.
+//! damaged. It checks a small prefix and, when needed, ZIP part names or a
+//! bounded decode of an image that would otherwise be skipped.
 
 use crate::{Error, Result};
 use std::io::Read;
@@ -27,6 +27,128 @@ const PDF: &[u8] = b"%PDF-";
 const ZIP: &[u8] = b"PK\x03\x04";
 const OLE: &[u8] = &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 
+/// A literal signature in a text file, manual or code block is not
+/// evidence of a PDF. Look for a complete header line, an object and
+/// the cross-reference trailer. The PDF reader still validates the file.
+pub(crate) fn pdf_envelope(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(PDF)
+        || !matches!(
+            bytes.get(5..9),
+            Some([b'1' | b'2', b'.', b'0'..=b'9', b'\r' | b'\n'])
+        )
+    {
+        return false;
+    }
+    let end = &bytes[bytes.len().saturating_sub(4096)..];
+    let Some(at) = memchr::memmem::rfind(end, b"%%EOF") else {
+        return false;
+    };
+    end[at + 5..].iter().all(u8::is_ascii_whitespace)
+        && memchr::memmem::find(&end[..at], b"startxref").is_some()
+        && memchr::memmem::find(&bytes[..bytes.len().min(8192)], b" obj").is_some()
+}
+
+/// Magic with independent evidence of a binary file. Unlike control
+/// density, these signatures still matter when a server declares UTF-16.
+pub(crate) fn binary_signature(input: &[u8]) -> Option<&'static str> {
+    Some(
+        if input.starts_with(ZIP) || input.starts_with(b"PK\x05\x06") {
+            "ZIP archive"
+        } else if input.starts_with(OLE) {
+            "OLE document"
+        } else if input.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "PNG image"
+        } else if input.starts_with(b"\xff\xd8\xff") {
+            "JPEG image"
+        } else if crate::images::tiff_signature(input) {
+            "TIFF image"
+        } else if input.starts_with(b"BM")
+            && input.len() >= 18
+            && matches!(
+                &input[14..18],
+                [12 | 16 | 40 | 52 | 56 | 64 | 108 | 124, 0, 0, 0]
+            )
+        {
+            // "BM" alone commonly starts ordinary text. Require a DIB header.
+            "BMP image"
+        } else if input.starts_with(b"RIFF") && input.get(8..12) == Some(b"WEBP") {
+            "WebP image"
+        } else if (input.starts_with(b"GIF87a") || input.starts_with(b"GIF89a"))
+            && input.get(6..13).is_some_and(|b| b.contains(&0))
+        {
+            "GIF image"
+        } else if crate::images::heif_signature(input) {
+            "HEIF/AVIF image"
+        } else if input.starts_with(b"\x1f\x8b\x08") {
+            "gzip stream"
+        } else {
+            return None;
+        },
+    )
+}
+
+/// Keep extraction and captured previews on the same diagnostic path.
+/// A PDF parser error alone cannot distinguish damage from a response
+/// whose declared type did not match its payload.
+pub(crate) fn pdf_response_error(bytes: &[u8], error: Error) -> Error {
+    if matches!(&error,Error::Conversion(s) if s.contains("couldn't parse input") || s.contains("cross reference"))
+    {
+        if bytes.trim_ascii().is_empty() {
+            return Error::Conversion(
+                "The server returned an empty PDF. Check the download link and try again.".into(),
+            );
+        }
+        if let Some(kind) = binary_signature(bytes) {
+            return Error::Conversion(format!(
+                "Expected PDF data but received {kind} data. Check the link and the server response type."
+            ));
+        }
+    }
+    explain_damage(error)
+}
+
+/// Check raw input before a single-byte fallback can turn binary data
+/// into plausible-looking Markdown. A little control noise, ordinary
+/// whitespace, and escapes in a terminal transcript are not a file type.
+pub(crate) fn check_text(bytes: &[u8], extension: &str) -> Result<()> {
+    if !EMPTY_IS_A_DOCUMENT.contains(&extension) && !matches!(extension, "html" | "htm" | "xhtml") {
+        return Ok(());
+    }
+    if bytes.starts_with(&[0xfe, 0xff]) || bytes.starts_with(&[0xff, 0xfe]) {
+        // UTF-16 may contain many zero bytes even in valid prose.
+        return Ok(());
+    }
+    let input = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let kind = if let Some(kind) = binary_signature(input) {
+        kind
+    } else if pdf_envelope(input) {
+        "PDF document"
+    } else {
+        let mut sample = &input[..input.len().min(4096)];
+        if extension == "eml" {
+            // A MIME part can hold a binary attachment. Only test the
+            // header block for control density.
+            for sep in [b"\r\n\r\n".as_slice(), b"\n\n"] {
+                if let Some(end) = memchr::memmem::find(sample, sep) {
+                    sample = &sample[..end];
+                }
+            }
+        }
+        let controls = sample
+            .iter()
+            .filter(|&&b| matches!(b,0..=8|14..=26|28..=31|127))
+            .count();
+        if controls == 0 || controls * 8 < sample.len() || (controls < 4 && controls < sample.len())
+        {
+            return Ok(());
+        }
+        "binary data"
+    };
+    Err(Error::InvalidInput(format!(
+        "Expected text but found {kind}. Check the file type or export the original as UTF-8 text."
+    )))
+}
+
 /// A file with no content at all cannot be a document of a binary format.
 pub(crate) fn check_not_empty(path: &Path, extension: &str) -> Result<()> {
     if EMPTY_IS_A_DOCUMENT.contains(&extension) {
@@ -41,7 +163,7 @@ pub(crate) fn check_not_empty(path: &Path, extension: &str) -> Result<()> {
 }
 
 fn head(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(limit.min(8192) as usize);
     std::fs::File::open(path)
         .ok()?
         .take(limit)
@@ -58,17 +180,30 @@ pub(crate) fn real_extension(path: &Path, extension: &str) -> Option<&'static st
     if !packaged && extension != "pdf" {
         return None;
     }
-    let head = head(path, 1024)?;
+    let expected = package_family(extension);
+    let limit = match expected {
+        Some("docx" | "xlsx" | "xlsb" | "pptx") => 8192,
+        _ => 1024,
+    };
+    let head = head(path, limit)?;
     // A PDF may be preceded by a little junk, but never by another container.
     if extension != "pdf"
         && !head.starts_with(ZIP)
         && !head.starts_with(OLE)
-        && head.windows(PDF.len()).any(|window| window == PDF)
+        && memchr::memmem::find(&head[..head.len().min(1024)], PDF).is_some()
     {
         return Some("pdf");
     }
-    if head.starts_with(ZIP) && (extension == "pdf" || is_legacy(extension)) {
-        return zip_kind(path);
+    if head.starts_with(ZIP) {
+        // A correctly named package remains in its original reader,
+        // including its template/macro variant. A signature in the prefix
+        // can only save work here, never select another format.
+        if let Some(family) = expected
+            && expected_marker(&head, family)
+        {
+            return None;
+        }
+        return zip_kind(path).filter(|kind| Some(*kind) != expected);
     }
     if head.starts_with(OLE) {
         // An old binary document saved under the name of its modern successor.
@@ -82,26 +217,65 @@ pub(crate) fn real_extension(path: &Path, extension: &str) -> Option<&'static st
     None
 }
 
-fn is_legacy(extension: &str) -> bool {
-    matches!(
-        extension,
-        "doc" | "dot" | "xls" | "xlt" | "ppt" | "pps" | "pot"
-    )
+fn package_family(extension: &str) -> Option<&'static str> {
+    Some(match extension {
+        "docx" | "docm" | "dotx" | "dotm" => "docx",
+        "xlsx" | "xlsm" | "xltx" | "xltm" => "xlsx",
+        "xlsb" => "xlsb",
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => "pptx",
+        "odt" | "ott" => "odt",
+        "ods" | "ots" => "ods",
+        "odp" | "otp" => "odp",
+        "epub" => "epub",
+        _ => return None,
+    })
 }
 
-/// The document type of a ZIP package, from the parts that define each type.
+fn expected_marker(prefix: &[u8], expected: &str) -> bool {
+    let marker = match expected {
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "epub" => "application/epub+zip",
+        "docx" => "word/document.xml",
+        "xlsx" => "xl/workbook.xml",
+        "xlsb" => "xl/workbook.bin",
+        "pptx" => "ppt/presentation.xml",
+        _ => return false,
+    };
+    let Some(start) = memchr::memmem::find(prefix, marker.as_bytes()) else {
+        return false;
+    };
+    if marker.starts_with("application/") {
+        return true;
+    }
+    // Match a root part name, not a reference from another file, an
+    // embedded package or a prefix of a longer name.
+    start >= 30
+        && &prefix[start - 30..start - 26] == ZIP
+        && u16::from_le_bytes([prefix[start - 4], prefix[start - 3]]) as usize == marker.len()
+}
+
+/// Require one unambiguous root part, not a filename substring in a
+/// compressed stream or an unrelated part embedded under another directory.
 fn zip_kind(path: &Path) -> Option<&'static str> {
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
-    let has =
-        |archive: &mut zip::ZipArchive<std::fs::File>, name: &str| archive.by_name(name).is_ok();
-    if has(&mut archive, "word/document.xml") {
-        return Some("docx");
+    let reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut archive = zip::ZipArchive::new(reader).ok()?;
+    let mut candidates = [
+        ("word/document.xml", "docx"),
+        ("xl/workbook.xml", "xlsx"),
+        ("xl/workbook.bin", "xlsb"),
+        ("ppt/presentation.xml", "pptx"),
+        ("mimetype", "mimetype"),
+    ]
+    .into_iter()
+    .filter(|(part, _)| archive.index_for_name(part).is_some());
+    let (part, kind) = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
     }
-    if has(&mut archive, "xl/workbook.xml") {
-        return Some("xlsx");
-    }
-    if has(&mut archive, "ppt/presentation.xml") {
-        return Some("pptx");
+    if kind != "mimetype" {
+        return archive.by_name(part).ok().map(|_| kind);
     }
     let mut mimetype = String::new();
     archive
@@ -294,9 +468,12 @@ pub(crate) fn check_image(path: &Path, extension: &str) -> Result<()> {
     match extension {
         "svg" => {
             // A long prolog or DOCTYPE may come before the root element.
-            let text =
-                String::from_utf8_lossy(&head(path, 64 * 1024).unwrap_or_default()).into_owned();
-            if !text.contains("<svg") {
+            let source = head(path, 64 * 1024).unwrap_or_default();
+            if source.len() as u64 == meta.len() {
+                return crate::images::check_svg_extent(&source)
+                    .map_err(|e| invalid(e.to_string()));
+            }
+            if memchr::memmem::find(&source, b"<svg").is_none() {
                 return Err(invalid("it does not look like SVG markup".into()));
             }
             return Ok(());
@@ -305,11 +482,24 @@ pub(crate) fn check_image(path: &Path, extension: &str) -> Result<()> {
             if start.get(4..8) != Some(b"ftyp") {
                 return Err(invalid("it is not a HEIF or AVIF container".into()));
             }
+            if !crate::images::heif_signature(&head(path, 4096).unwrap_or_default()) {
+                return Err(invalid(
+                    "missing or incomplete HEIF/AVIF file type box. Check the original download."
+                        .into(),
+                ));
+            }
             return Ok(());
         }
         "tif" | "tiff" => {
-            if !(start.starts_with(b"II*\0") || start.starts_with(b"MM\0*")) {
+            if !crate::images::tiff_signature(&start) {
                 return Err(invalid("it is not a TIFF file".into()));
+            }
+            if meta.len() <= HEADER_LIMIT
+                && !crate::images::check_tiff_extent(
+                    &head(path, HEADER_LIMIT).ok_or_else(|| invalid("it cannot be read".into()))?,
+                )
+            {
+                return Err(damaged("incomplete TIFF directory, strip or tile"));
             }
             return Ok(());
         }
@@ -388,6 +578,31 @@ mod tests {
     }
 
     #[test]
+    fn binary_text_checks_require_evidence_and_respect_encoding_and_mail() {
+        for input in [
+            b"\x89PNG\r\n\x1a\n".as_slice(),
+            b"\x1f\x8b\x08",
+            b"PK\x03\x04",
+            &[0u8; 32],
+            b"%PDF-2.0\n1 0 obj\nendobj\nstartxref\n10\n%%EOF\n",
+        ] {
+            assert!(check_text(input, "md").is_err());
+            assert!(check_text(input, "docx").is_ok());
+        }
+        for input in [
+            b"".as_slice(),
+            b"PK file notes",
+            b"%PDF-1.7\nused in the example",
+            b"\xff\xfeA\0B\0C\0D\0",
+            b"\x1b[1mHeader\x1b[0m\nA\tB\x0c",
+            b"a single \0 in a log",
+        ] {
+            check_text(input, "txt").unwrap();
+        }
+        check_text(b"Subject: log\r\n\r\n\0\0\0\0\0\0\0", "eml").unwrap();
+    }
+
+    #[test]
     fn an_empty_file_is_named_empty_unless_empty_text_is_a_document() {
         let dir = tempfile::tempdir().unwrap();
         for extension in ["docx", "pdf", "xlsx", "html", "png"] {
@@ -453,6 +668,40 @@ mod tests {
         );
         assert_eq!(real_extension(&genuine_docx, "docx"), None);
         assert!(retyped_warning("docx", "pdf").contains("content is a PDF document"));
+    }
+
+    #[test]
+    fn packaged_files_are_distinguished_without_retyping_templates_or_ambiguous_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let slides = file(
+            &dir,
+            "deck.docx",
+            &zip_with(&[("ppt/presentation.xml", "<slides/>")]),
+        );
+        for ext in ["pptx", "pptm", "ppsx", "potm"] {
+            assert_eq!(real_extension(&slides, ext), None);
+        }
+        for ext in ["docx", "xlsx", "odt", "odp", "epub"] {
+            assert_eq!(real_extension(&slides, ext), Some("pptx"));
+        }
+        let wrong = file(
+            &dir,
+            "file.odt",
+            &zip_with(&[("mimetype", "application/epub+zip")]),
+        );
+        assert_eq!(real_extension(&wrong, "odt"), Some("epub"));
+        let mixed = file(
+            &dir,
+            "mixed.ods",
+            &zip_with(&[("xl/workbook.xml", ""), ("word/document.xml", "")]),
+        );
+        assert_eq!(real_extension(&mixed, "ods"), None);
+        let nested = file(
+            &dir,
+            "data.docx",
+            &zip_with(&[("embedded/xl/workbook.xml", "")]),
+        );
+        assert_eq!(real_extension(&nested, "docx"), None);
     }
 
     #[test]
@@ -532,6 +781,71 @@ mod tests {
         assert_eq!(message("f.epub", b"PK\x03\x04truncated"), None);
         assert_eq!(message("g.epub", b"plain words"), None);
         assert_eq!(message("h.doc", &gzip(None)), None);
+    }
+
+    #[test]
+    fn downloaded_pdfs_report_the_condition_and_keep_unrelated_errors() {
+        for (bytes, expected) in [
+            (b"\r\n ".as_slice(), "empty PDF"),
+            (b"\x89PNG\r\n\x1a\n", "PNG image"),
+            (b"%PDF-1.7\n", "truncated"),
+        ] {
+            let err =
+                Error::Conversion("Native PDF conversion failed: couldn't parse input".into());
+            let out = pdf_response_error(bytes, err).to_string();
+            assert!(out.contains(expected), "{out}");
+        }
+        let err = Error::Conversion("password required".into());
+        assert_eq!(
+            pdf_response_error(b"", err).to_string(),
+            "password required"
+        );
+    }
+
+    #[test]
+    fn incomplete_image_headers_or_declared_extents_are_not_an_ocr_skip() {
+        use std::io::Cursor;
+        let dir = tempfile::tempdir().unwrap();
+        for (extension, bytes) in [
+            ("avif", b"\0\0\0\x20ftypavif".as_slice()),
+            ("heif", b"\0\0\0\x1cftypheic"),
+            ("tiff", b"II*\0\x08\0\0\0\x01\0"),
+            ("svg", b"<svg><path>"),
+            ("svg", b"<svg width='0px' height='20'/>"),
+            ("svg", b"<p><!-- <svg/> --></p>"),
+        ] {
+            let err = check_image(&file(&dir, &format!("test.{extension}"), bytes), extension)
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        }
+        for fmt in [
+            image::ImageFormat::Tiff,
+            image::ImageFormat::Bmp,
+            image::ImageFormat::Gif,
+            image::ImageFormat::WebP,
+        ] {
+            let mut encoded = Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(64, 32)
+                .write_to(&mut encoded, fmt)
+                .unwrap();
+            let bytes = encoded.into_inner();
+            assert!(check_text(&bytes, "txt").is_err(), "{fmt:?}");
+            if fmt == image::ImageFormat::Tiff {
+                check_image(&file(&dir, "ok.tif", &bytes), "tif").unwrap();
+                assert!(
+                    check_image(&file(&dir, "cut.tif", &bytes[..bytes.len() / 2]), "tif").is_err()
+                );
+            }
+        }
+        for line in [
+            b"BMP image".as_slice(),
+            b"BM in prose is not an image",
+            b"GIF89a: an explanation",
+            b"RIFF: reference",
+            b"II* - example",
+        ] {
+            check_text(line, "txt").unwrap();
+        }
     }
 
     #[test]

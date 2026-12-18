@@ -2985,6 +2985,29 @@ impl Place {
     }
 }
 
+/// Validate uploaded and local lists before an invalid item can enter a
+/// batch. The URL parser repairs missing slashes and strips ASCII controls,
+/// neither of which should silently change the host of a list entry.
+pub(crate) fn list_url(mut value: String) -> Option<String> {
+    if value.trim().len() != value.len() {
+        value = value.trim().to_owned();
+    }
+    if !markitai_core::is_url(&value) || value.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, rest) = value.split_once("://")?;
+    let n = scheme.len();
+    if rest.starts_with('/')
+        || rest.split(['/', '?', '#']).next()?.contains('\\')
+        || url::Url::parse(&value).ok()?.host_str()?.is_empty()
+    {
+        return None;
+    }
+    // Downstream CLI display and output planning use lowercase prefixes.
+    value[..n].make_ascii_lowercase();
+    Some(value)
+}
+
 fn parse_urls(path: &Path, output: &Path) -> CliResult<Vec<Task>> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| runtime(format!("Cannot read {}: {error}", path.display())))?;
@@ -2995,7 +3018,9 @@ fn parse_urls(path: &Path, output: &Path) -> CliResult<Vec<Task>> {
             path.display()
         ))
     })?;
-    for place in parsed.skipped {
+    const NOTICE_LIMIT: usize = 20;
+    let mut invalid = parsed.skipped.len();
+    for place in parsed.skipped.into_iter().take(NOTICE_LIMIT) {
         let (location, place) = Place::from(place).names();
         let path = path.display();
         say!(
@@ -3003,18 +3028,25 @@ fn parse_urls(path: &Path, output: &Path) -> CliResult<Vec<Task>> {
             "Warning: 跳过 {path} 的{place}：应为 URL 字符串，或带有 \"url\" 字段的对象"
         );
     }
+    // Only membership goes in the set. The first occurrence of each
+    // complete report key still determines order, display and file name.
+    let mut seen = std::collections::HashSet::with_capacity(parsed.entries.len());
     let mut tasks = Vec::new();
+    let source_file = path.to_string_lossy();
     for entry in parsed.entries {
-        let (location, place) = Place::from(entry.place).names();
-        let shown = path.display();
-        let url = entry.url.trim();
-        if !is_url(url) {
+        let Some(url) = list_url(entry.url) else {
+            invalid += 1;
+            if invalid > NOTICE_LIMIT {
+                continue;
+            }
+            let (location, place) = Place::from(entry.place).names();
+            let shown = path.display();
             say!(
                 "Warning: Skipping {location} in {shown}: not an HTTP(S) URL",
                 "Warning: 跳过 {shown} 的{place}：不是 HTTP(S) URL"
             );
             continue;
-        }
+        };
         let name = entry
             .output_name
             .map(|name| name.trim().to_owned())
@@ -3025,7 +3057,11 @@ fn parse_urls(path: &Path, output: &Path) -> CliResult<Vec<Task>> {
             .unwrap_or_else(|| url.to_string());
         let filename = match name {
             Some(name) => {
-                if name.contains(['/', '\\']) || name == "." || name == ".." {
+                if name.contains(['/', '\\'])
+                    || name.chars().any(char::is_control)
+                    || name == "."
+                    || name == ".."
+                {
                     return Err((
                         1,
                         "URL output_name must be a filename without directory components".into(),
@@ -3039,18 +3075,28 @@ fn parse_urls(path: &Path, output: &Path) -> CliResult<Vec<Task>> {
             }
             None => None,
         };
-        if tasks.iter().any(|t: &Task| t.report_key == report_key) {
+        if !seen.insert(report_key.clone()) {
             continue;
         }
+        let display = shown_url(&url);
+        let source = url;
         tasks.push(Task {
-            source: url.into(),
-            display: shown_url(url),
+            source,
+            display,
             report_key,
             output: Some(output.to_owned()),
             filename,
             reserved_stem: None,
-            source_file: Some(path.to_string_lossy().into_owned()),
+            source_file: Some(source_file.as_ref().to_owned()),
         });
+    }
+    if invalid > NOTICE_LIMIT {
+        let more = invalid - NOTICE_LIMIT;
+        let shown = path.display();
+        say!(
+            "Warning: Skipped {more} more invalid entries in {shown}.",
+            "Warning: 另跳过 {shown} 中的 {more} 个无效条目。"
+        );
     }
     Ok(tasks)
 }
@@ -3578,6 +3624,79 @@ fn write_config(path: &Path, value: &Value) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_check_host_and_port_before_scheduling_without_rewriting_the_path() {
+        for bad in [
+            "https://",
+            "https:///",
+            "http://[broken",
+            "http://localhost:65536",
+            "ftp://example.org",
+            "https:///example.org",
+            "https://a\tb",
+            r"http://example.org\@other.test/post",
+        ] {
+            assert!(list_url(bad.into()).is_none(), "{bad}");
+        }
+        for (input, expected) in [
+            (
+                "  HTTPS://Example.org/Case?q=Y#h  ",
+                "https://Example.org/Case?q=Y#h",
+            ),
+            ("http://[::1]:8080/a", "http://[::1]:8080/a"),
+            ("https://例子.test/資料", "https://例子.test/資料"),
+        ] {
+            assert_eq!(list_url(input.to_owned()).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn lists_rescue_valid_siblings_and_keep_filename_checks_before_scheduling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.urls");
+        std::fs::write(&path,r#"["https://","http://[bad","HTTPS://example.org/A","https://example.org/A",{"url":"https://example.org/A","output_name":"second"}]"#).unwrap();
+        let jobs = parse_urls(&path, dir.path()).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].source, "https://example.org/A");
+        assert_eq!(jobs[1].filename.as_deref(), Some("second.md"));
+        for name in [
+            "../../outside",
+            "folder/note",
+            "file\0name",
+            "line\nbreak",
+            "..",
+        ] {
+            let items = serde_json::json!([{"url":"https://example.org","output_name":name}]);
+            std::fs::write(&path, items.to_string()).unwrap();
+            assert!(parse_urls(&path, dir.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn list_membership_preserves_order_aliases_and_separate_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reports.urls");
+        let mut input = String::new();
+        for _ in 0..1000 {
+            input.push_str("https://example.org/b\nhttps://example.org/a report\nhttps://example.org/a summary\nhttps://example.org/a report\n");
+        }
+        std::fs::write(&path, input).unwrap();
+        let tasks = parse_urls(&path, dir.path()).unwrap();
+        assert_eq!(
+            tasks
+                .iter()
+                .map(|t| t.report_key.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "https://example.org/b",
+                "https://example.org/a report",
+                "https://example.org/a summary"
+            ]
+        );
+        assert_eq!(tasks[1].filename.as_deref(), Some("report.md"));
+        assert_eq!(tasks[2].filename.as_deref(), Some("summary.md"));
+    }
 
     #[test]
     fn in_the_wheel_only_conversions_start_the_check_thread() {

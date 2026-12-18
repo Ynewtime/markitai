@@ -6,7 +6,7 @@ Markitai decodes raster and vector images natively in Rust, compresses/deduplica
 
 Supported standalone image formats: `JPEG`, `PNG`, `GIF`, `BMP`, `TIFF` (multi-page), `WebP`, `SVG`, `HEIC`/`HEIF`, `AVIF`.
 
-- Without `--ocr` or `--llm`, a valid standalone image has no text to extract and is skipped cleanly (`exit 0`, `--json` `skip_reason: "image_only"`, no output or ownership files written). Empty or corrupt files error.
+- Without `--ocr` or `--llm`, a valid standalone image has no text to extract and is skipped cleanly (`exit 0`, `--json` `skip_reason: "image_only"`, no output or ownership files written). Empty files or detected damage produce an error. This check reads bounded headers and trailers, including HEIF/AVIF type boxes, the first directory and data ranges of TIFF files up to 1 MiB, and SVG structure up to 64 KiB. It does not decode pixels, so a later decode can still fail.
 - With `--ocr`, local OCR extracts text (or VLM OCR with `--llm` unless `MARKITAI_NO_VLM_OCR=1`).
 - With `--llm`, the image is sent to a vision-capable model (see [LLM](llm.md)).
 

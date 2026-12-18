@@ -535,7 +535,11 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     if any_token(element, "role", &["doc-toc", "navigation"]) || poll(facts, element) {
         return true;
     }
-    if language_switcher(element) || share_bar(element) || promo_box(element) {
+    if language_switcher(element)
+        || share_bar(element)
+        || promo_box(element)
+        || subscription_dialog(element)
+    {
         return true;
     }
     if named(
@@ -781,6 +785,29 @@ fn promo_box(element: ElementRef<'_>) -> bool {
             .descendants()
             .filter_map(ElementRef::wrap)
             .any(heading)
+}
+
+/// Dialogs can be the content (examples, notices, transcripts). Only
+/// discard a short one with an explicit subscription action.
+fn subscription_dialog(element: ElementRef<'_>) -> bool {
+    (element.value().name() == "dialog" || token(element, "role", "dialog"))
+        && words(element) < 30
+        && element.text().map(str::len).sum::<usize>() < 512
+        && !element
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|e| matches!(e.value().name(), "table" | "pre" | "blockquote" | "article"))
+        && element.descendants().filter_map(ElementRef::wrap).any(|e| {
+            e.value().name() == "button"
+                && e.text().any(|t| {
+                    let action = t.trim();
+                    matches!(
+                        action,
+                        "订阅" | "訂閱" | "订阅简报" | "訂閱電子報" | "購読する"
+                    ) || action.eq_ignore_ascii_case("subscribe")
+                        || action.eq_ignore_ascii_case("subscribe now")
+                })
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

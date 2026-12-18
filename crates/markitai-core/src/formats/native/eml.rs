@@ -694,11 +694,34 @@ pub(super) fn extract(bytes: &[u8]) -> Result<Document> {
     extract_with_attachments(bytes).map(|(document, _)| document)
 }
 
+/// Some byte strings parse as an empty MIME tree even though they carry
+/// no header at all. Require a field in the header block, without assuming
+/// a Subject, a From, or a nonempty body. Arbitrary extension fields and
+/// folded headers are allowed. A colon in the body cannot supply a field.
+fn has_header(bytes: &[u8]) -> bool {
+    bytes
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .take_while(|line| !line.is_empty())
+        .any(|line| {
+            let Some(colon) = memchr::memchr(b':', line) else {
+                return false;
+            };
+            colon > 0 && line[..colon].iter().all(u8::is_ascii_graphic)
+        })
+}
+
 /// Original downloads are identified by MIME/body provenance, before Markdown
 /// can contain literal or author-supplied references to an attachment path.
 pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSet<String>)> {
     if bytes.len() > MAX_INPUT {
         return Err(error("input exceeds 100 MiB"));
+    }
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if !has_header(bytes) {
+        return Err(error(
+            "missing message headers. Export the original email with its headers as an .eml file.",
+        ));
     }
     check_nesting(bytes, ENCODED_LAYERS, 0)?;
     let mut message = mail_parser::MessageParser::default()
@@ -902,6 +925,23 @@ mod tests {
     }
     fn refs(doc: &Document) -> Vec<String> {
         output_profiles::image_references(&doc.markdown)
+    }
+
+    #[test]
+    fn a_headerless_text_file_is_not_an_empty_email() {
+        for invalid in [
+            b"just text".as_slice(),
+            b"\n\nSubject: in the body",
+            b"not a field: value",
+            b":\r\n",
+        ] {
+            assert!(extract(invalid).is_err());
+        }
+        assert!(has_header(b"X-Local: one\r\n two\r\n\r\n"));
+        let draft = extract(b"Subject: Draft\r\n\r\n").unwrap();
+        assert!(draft.markdown.contains("Draft"));
+        let bom = extract(b"\xef\xbb\xbfSubject: A note\n\nA body.").unwrap();
+        assert!(bom.markdown.contains("A note") && bom.markdown.contains("A body."));
     }
 
     #[test]

@@ -51,30 +51,52 @@ pub fn parse(text: &str) -> Result<Parsed, String> {
 }
 
 fn parse_json(raw: &str) -> Result<Parsed, String> {
-    let values: Vec<serde_json::Value> =
-        serde_json::from_str(raw).map_err(|error| error.to_string())?;
-    let mut parsed = Parsed::default();
-    for (index, value) in values.into_iter().enumerate() {
-        let place = Place::Entry(index + 1);
-        let pair = if let Some(url) = value.as_str() {
-            Some((url.to_owned(), None))
-        } else {
-            value["url"].as_str().map(|url| {
-                (
-                    url.to_owned(),
-                    value["output_name"].as_str().map(str::to_owned),
-                )
-            })
-        };
-        match pair {
-            Some((url, output_name)) => parsed.entries.push(Entry {
-                place,
-                url,
-                output_name,
-            }),
-            None => parsed.skipped.push(place),
+    use serde::de::{Deserializer, SeqAccess, Visitor};
+    use serde_json::Value;
+
+    // A single entry at a time. Keep serde_json's number, escape and depth
+    // checks even for fields we ignore, and preserve last-key-wins objects.
+    struct Entries;
+    impl<'de> Visitor<'de> for Entries {
+        type Value = Parsed;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a URL array")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Parsed, A::Error> {
+            let mut parsed = Parsed::default();
+            while let Some(value) = seq.next_element::<Value>()? {
+                let place = Place::Entry(parsed.entries.len() + parsed.skipped.len() + 1);
+                let (url, output_name) = match value {
+                    Value::String(url) => (url, None),
+                    Value::Object(mut fields) => {
+                        let Some(Value::String(url)) = fields.remove("url") else {
+                            parsed.skipped.push(place);
+                            continue;
+                        };
+                        let name = match fields.remove("output_name") {
+                            Some(Value::String(name)) => Some(name),
+                            _ => None,
+                        };
+                        (url, name)
+                    }
+                    _ => {
+                        parsed.skipped.push(place);
+                        continue;
+                    }
+                };
+                parsed.entries.push(Entry {
+                    place,
+                    url,
+                    output_name,
+                });
+            }
+            Ok(parsed)
         }
     }
+
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let parsed = de.deserialize_seq(Entries).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
     Ok(parsed)
 }
 
@@ -167,6 +189,32 @@ mod tests {
     }
 
     /// An empty list is not an error here; the caller decides what to say.
+    #[test]
+    fn reading_one_entry_at_a_time_preserves_fields_and_rejects_trailing_data() {
+        let parsed=parse(r#"[{},false,["bad"],{"url":"a","url":"b","output_name":7,"extra":{"x":"y"}},null,"c"]"#).unwrap();
+        assert_eq!(parsed.skipped, [1, 2, 3, 5].map(Place::Entry));
+        assert_eq!(
+            parsed
+                .entries
+                .iter()
+                .map(|e| (e.place, e.url.as_str(), e.output_name.as_deref()))
+                .collect::<Vec<_>>(),
+            [(Place::Entry(4), "b", None), (Place::Entry(6), "c", None)]
+        );
+        for broken in [
+            r#"["ok"] true"#,
+            r#"[{"url":"a","extra":1e9999}]"#,
+            r#"[{"url":"x","extra":"\ud800"}]"#,
+        ] {
+            assert_eq!(
+                parse(broken).unwrap_err(),
+                serde_json::from_str::<Vec<serde_json::Value>>(broken)
+                    .unwrap_err()
+                    .to_string()
+            );
+        }
+    }
+
     #[test]
     fn an_empty_list_holds_nothing() {
         assert_eq!(parse("   \n\n").unwrap(), Parsed::default());

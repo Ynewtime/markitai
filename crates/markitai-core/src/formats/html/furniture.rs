@@ -282,6 +282,31 @@ impl<'a> Region<'a> {
             })
         });
         let introduced = next.is_some() && introduces(facts, self.nodes[last].element);
+        // A list indexing multiple named destinations inside the body
+        // belongs with its data. Resolve it against the selected region
+        // only, and build the target set once if a list needs it.
+        let targets = std::cell::OnceCell::new();
+        let index_of_data = |node: &Mass<'a>| {
+            if node.links < 2 || !matches!(node.element.value().name(), "ol" | "ul") {
+                return false;
+            }
+            let body_targets = targets.get_or_init(|| {
+                self.nodes[last..self.nodes[last].end]
+                    .iter()
+                    .filter_map(|n| super::semantic::legacy_target(n.element))
+                    .collect::<std::collections::HashSet<_>>()
+            });
+            node.element
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .filter(|e| e.value().name() == "a")
+                .all(|e| {
+                    e.value()
+                        .attribute("href")
+                        .and_then(super::semantic::fragment)
+                        .is_some_and(|id| body_targets.contains(id))
+                })
+        };
         for pair in chain.windows(2) {
             let siblings: Vec<usize> = self.children(pair[0]).collect();
             let at = siblings
@@ -298,6 +323,7 @@ impl<'a> Region<'a> {
                             && !node.keep
                             && !node.title
                             && !node.media
+                            && !index_of_data(node)
                     })
                     .map(|node| node.element),
             );
@@ -1166,6 +1192,18 @@ mod tests {
             body()
         ));
         assert_eq!(ids, ["rest"]);
+    }
+
+    #[test]
+    fn local_lists_resolving_to_the_data_stay_beside_the_report() {
+        let ids = left_out(&format!(
+            r##"<body><div><ol id="labels"><li><a href="#day">Day</a></li><li><a href="#night">Night</a></li></ol>
+            <ol id="other"><li><a href="#day">Day</a></li><li><a href="/news">News</a></li></ol>
+            <div class="post">{}<a name="day"></a><table><tr><td>5</td></tr></table>
+            <a id="night"></a><table><tr><td>6</td></tr></table></div></div></body>"##,
+            body()
+        ));
+        assert_eq!(ids, ["other"]);
     }
 
     #[test]

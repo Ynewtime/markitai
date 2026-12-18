@@ -102,6 +102,8 @@ impl Vocab {
 /// bold.
 #[derive(Default)]
 struct Faces {
+    side_folios: HashSet<(u32, u32, u32)>,
+    outline: Outline,
     /// Heading sizes, largest first.
     headings: Vec<f32>,
     /// The body text's size.
@@ -195,7 +197,11 @@ impl Layout {
         let mut fonts = BTreeMap::<(i32, String), usize>::new();
         let mut bold_fonts = HashSet::new();
         let mut vocab = Vocab::default();
-        for item in items {
+        // Only a wrapped run ending in a hyphen can consult this dictionary.
+        let may_wrap = items
+            .iter()
+            .any(|i| i.text.trim_end().ends_with(['-', '\u{2010}']));
+        for mut item in items {
             if rotations.contains_key(&item.page) {
                 continue;
             }
@@ -217,12 +223,18 @@ impl Layout {
                             && y <= band.ys[band.ys.len() - 1]
                     })
                 });
+            // CJK publishing faces often mark every ideograph as one em
+            // wide. This is ordinary prose, not evidence of source code.
+            if item.fixed_pitch == Some(true) && cjk_print_run(&item) {
+                item.fixed_pitch = Some(false);
+            }
             // Fixed-pitch code blocks do not define the body size either.
             let code = item.fixed_pitch == Some(true);
-            if matches!(item.item_type, ItemType::Text) && valid(&item) && !code {
+            let prose = !code && matches!(item.item_type, ItemType::Text) && valid(&item);
+            if may_wrap && prose {
                 vocab.observe(&item.text);
             }
-            if matches!(item.item_type, ItemType::Text) && valid(&item) && !in_table && !code {
+            if prose && !in_table {
                 let key = (item.font_size * 10.).round() as i32;
                 // Letters and digits: a large icon (a dingbat before a
                 // section's title) sets no heading size.
@@ -279,9 +291,12 @@ impl Layout {
         if let Some(body_font) = &body_font {
             heading_fonts.remove(body_font);
         }
+        let side_folios = side_folios(&pages, geometry);
         Ok(Self {
             pages,
             faces: Faces {
+                side_folios,
+                outline: Outline::default(),
                 headings,
                 body,
                 body_font,
@@ -291,6 +306,18 @@ impl Layout {
             carry: Carry::default(),
             figures: Vec::new(),
         })
+    }
+
+    pub(super) fn set_outline(&mut self, mut outline: Outline, title: Option<&str>) {
+        // A separate cover precedes the first bookmarked chapter. A bookmark
+        // for the first page may itself name the document, so keep its level.
+        if let Some((&first, _)) = outline.pages.first_key_value()
+            && first > 1
+            && let Some(title) = title
+        {
+            outline.cover = Some(heading_key(title.chars()));
+        }
+        self.faces.outline = outline;
     }
 
     pub(super) fn chart_regions(
@@ -1368,6 +1395,292 @@ fn list_prefix(text: &str) -> Option<&str> {
     None
 }
 
+/// A bookmark is a formatting hint only. Match an entire line on the
+/// destination page and render its visible runs, never the bookmark text.
+#[derive(Default)]
+pub(super) struct Outline {
+    pages: BTreeMap<u32, BTreeMap<String, usize>>,
+    cover: Option<String>,
+}
+
+enum Matter {
+    Imprint { heading: bool },
+    Abstract(usize),
+}
+impl Matter {
+    fn section(&self, index: usize) -> Option<(usize, usize)> {
+        match *self {
+            Self::Imprint { heading } => Some((if heading && index == 0 { 2 } else { 0 }, 0)),
+            Self::Abstract(at) if index == 0 => Some((2, at - 2)),
+            Self::Abstract(at) if index + 1 == at => Some((0, 0)),
+            Self::Abstract(at) if index == at => Some((3, 0)),
+            _ => None,
+        }
+    }
+}
+
+fn heading_key(chars: impl Iterator<Item = char>) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    chars.filter(|c| !c.is_whitespace()).nfc().collect()
+}
+
+impl Outline {
+    fn add(&mut self, page: u32, title: &str, level: usize) {
+        let key = heading_key(title.chars());
+        if key.chars().take(2).count() == 2 && key.chars().any(char::is_alphabetic) {
+            self.pages
+                .entry(page)
+                .or_default()
+                .entry(key)
+                .or_insert(level);
+        }
+    }
+
+    /// Unbookmarked publication details and a translated abstract are
+    /// frequently printed larger than the body. A fully identified page
+    /// should not give the author, copyright or ISBN a section level.
+    fn matter(&self, lines: &[Line]) -> Option<Matter> {
+        let page = lines.first()?.items.first()?.page;
+        if page == 1 || self.cover.is_none() || self.pages.contains_key(&page) {
+            return None;
+        }
+        let text = |line: &Line| heading_key(line.items.iter().flat_map(|i| i.text.chars()));
+        if page < *self.pages.first_key_value()?.0 && lines.len() <= 36 {
+            let copyright = lines
+                .iter()
+                .any(|line| line.items.iter().any(|i| i.text.contains('©')));
+            if copyright && lines.iter().any(|line| text(line).starts_with("ISBN")) {
+                let heading = matches!(
+                    text(&lines[0]).as_str(),
+                    "作者簡介"
+                        | "作者简介"
+                        | "作者介紹"
+                        | "作者介绍"
+                        | "Abouttheauthors"
+                        | "Abouttheauthor"
+                );
+                return Some(Matter::Imprint { heading });
+            }
+        }
+        if page > *self.pages.last_key_value()?.0 {
+            // Require a short, oversized bold title, a distinct byline
+            // and a bold Abstract label followed by actual text.
+            let at = lines
+                .iter()
+                .take(6)
+                .position(|l| text(l).eq_ignore_ascii_case("abstract"))?;
+            if at >= 2
+                && at + 1 < lines.len()
+                && lines[at].items.iter().all(|i| i.is_bold)
+                && lines[at - 1].items.iter().all(|i| !i.is_bold)
+                && text(&lines[at - 1]).len() <= 140
+                && lines[..at - 1].iter().all(|l| {
+                    l.size > lines[at - 1].size
+                        && (l.size - lines[0].size).abs() < 0.5
+                        && l.items.iter().all(|i| i.is_bold)
+                })
+            {
+                return Some(Matter::Abstract(at));
+            }
+        }
+        None
+    }
+
+    /// Matching consecutive lines permits a long printed title to wrap.
+    /// No match may cross a column, change type size or span a paragraph gap.
+    fn section(&self, lines: &[Line]) -> Option<(usize, usize)> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let first = lines.first()?;
+        let page = first.items.first()?.page;
+        let titles = self.pages.get(&page);
+        let cover = self.cover.as_ref().filter(|_| page == 1);
+        if titles.is_none() && cover.is_none() {
+            return None;
+        }
+        let mut key = String::new();
+        for (n, line) in lines.iter().take(4).enumerate() {
+            if (line.size - first.size).abs() > 0.5
+                || (n > 0 && !(0.0..=line.size * 1.9).contains(&(lines[n - 1].y - line.y)))
+                || line.items.iter().map(|i| i.text.len()).sum::<usize>() > 1024
+            {
+                break;
+            }
+            key.push_str(&heading_key(line.items.iter().flat_map(|i| i.text.chars())));
+            if cover == Some(&key) {
+                return Some((1, n));
+            }
+            if let Some(&level) = titles.and_then(|set| set.get(&key)) {
+                return Some(((level + usize::from(self.cover.is_some())).min(6), n));
+            }
+            if !cover.is_some_and(|title| title.starts_with(&key))
+                && !titles.is_some_and(|set| {
+                    set.range::<str, _>((
+                        std::ops::Bound::Included(key.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next()
+                    .is_some_and(|(s, _)| s.starts_with(&key))
+                })
+            {
+                break;
+            }
+        }
+        None
+    }
+}
+
+/// Some diagrams use a distinct display face for a caption and the
+/// short labels inside it. Preserve the boundary between a label and its
+/// explanation even when both have the same point size.
+fn emphasize_figure_labels(items: &mut [TextItem]) {
+    let Some(caption) = items
+        .iter()
+        .find(|i| i.text.starts_with(['圖', '图']) && super::figure_caption(i.text.trim()))
+    else {
+        return;
+    };
+    let (y, size, font) = (caption.y, caption.font_size, caption.font.clone());
+    let label = |i: &TextItem| {
+        i.y < y
+            && i.font == font
+            && (i.font_size - size).abs() < 0.5
+            && i.text.len() <= 72
+            && i.text.chars().any(is_cjk)
+            && !i.text.contains(['。', '，', '；', '：', '？'])
+    };
+    // The caption typeface must differ from the explanatory text. A
+    // short final line of a regular paragraph is not a diagram label.
+    if items.iter().any(|i| {
+        i.font == font && i.y < y && (i.text.len() > 72 || i.text.contains(['。', '，', '；']))
+    }) || !items.iter().any(|i| {
+        i.y < y && i.font != font && (i.font_size - size).abs() < 0.5 && i.text.chars().any(is_cjk)
+    }) || items.iter().filter(|i| label(i)).take(2).count() < 2
+    {
+        return;
+    }
+    for i in items.iter_mut().filter(|i| label(i)) {
+        i.is_bold = true;
+    }
+}
+
+fn is_compatibility_ideograph(c: char) -> bool {
+    matches!(c, '\u{f900}'..='\u{faff}')
+}
+
+fn cjk_print_run(i: &TextItem) -> bool {
+    // Bound this exception to printing faces: code containing CJK comments
+    // in a programming font still belongs inside its fence.
+    (i.font.contains("-ETen-")
+        || i.font.contains("-UniCNS-")
+        || i.font.contains("-GB-EUC-")
+        || i.font.ends_with("MingLiU"))
+        && i.text
+            .chars()
+            .any(|c| cjk_text(c) || is_compatibility_ideograph(c))
+        && !i.text.contains(['{', '}', '=', '`', '<', '>'])
+}
+
+fn folio_id(i: &TextItem) -> (u32, u32, u32) {
+    (i.page, i.x.to_bits(), i.y.to_bits())
+}
+
+/// A detached number in a side margin needs a document-wide sequence.
+/// Repeated offsets, matching type and placement on at least three pages,
+/// plus clear separation from the body, distinguish folios from measurements
+/// or a numbered list. Outside edges may alternate on facing pages.
+fn side_folios(
+    pages: &BTreeMap<u32, Vec<TextItem>>,
+    geometry: &BTreeMap<u32, PageGeometry>,
+) -> HashSet<(u32, u32, u32)> {
+    if pages.len() < 3 {
+        return HashSet::new();
+    }
+    let mut sequences = BTreeMap::new();
+    for (&page, items) in pages {
+        let Some((frame, grids, bands, _)) = geometry.get(&page) else {
+            continue;
+        };
+        let mut candidates = items.iter().filter(|i| {
+            if !matches!(i.item_type, ItemType::Text)
+                || i.text.len() > 7
+                || i.text.trim().is_empty()
+                || i.font_size > 16.
+                || !valid(i)
+            {
+                return false;
+            }
+            let outside = i.x.min(frame.width - i.x - i.width);
+            outside >= 0.
+                && outside <= frame.width * 0.10
+                && i.y.min(frame.height - i.y) <= frame.height * 0.18
+                && i.text.trim().bytes().all(|b| b.is_ascii_digit())
+        });
+        let Some(i) = candidates.next() else { continue };
+        if candidates.next().is_some() {
+            continue;
+        }
+        let Ok(num) = i.text.trim().parse::<i64>() else {
+            continue;
+        };
+        if num == 0
+            || grids.iter().any(|g| {
+                i.x >= g.xs[0]
+                    && i.x <= g.xs[g.xs.len() - 1]
+                    && i.y >= g.ys[0]
+                    && i.y <= g.ys[g.ys.len() - 1]
+            })
+            || bands.iter().any(|b| {
+                i.x >= b.left && i.x <= b.right && i.y >= b.ys[0] && i.y <= b.ys[b.ys.len() - 1]
+            })
+        {
+            continue;
+        }
+        let left = i.x < frame.width / 2.;
+        let margin = if left {
+            i.x
+        } else {
+            frame.width - i.x - i.width
+        };
+        let mut letters = 0;
+        let detached = items
+            .iter()
+            .filter(|x| {
+                matches!(x.item_type, ItemType::Text)
+                    && !std::ptr::eq(*x, i)
+                    && !x.text.trim().is_empty()
+            })
+            .all(|x| {
+                letters += x.text.len();
+                if left {
+                    x.x - i.x - i.width >= 2. * i.font_size
+                } else {
+                    i.x - x.x - x.width >= 2. * i.font_size
+                }
+            });
+        if !detached || letters < 60 {
+            continue;
+        }
+        let key = (
+            i64::from(page) - num,
+            i.font.as_str(),
+            i.font_size.round() as i32,
+            i.y.round() as i32,
+            margin.round() as i32,
+        );
+        sequences
+            .entry(key)
+            .or_insert_with(Vec::new)
+            .push(folio_id(i));
+    }
+    sequences
+        .into_values()
+        .filter(|rows| rows.len() >= 3 && rows.windows(3).any(|w| w[2].0 - w[0].0 <= 4))
+        .flatten()
+        .collect()
+}
+
 fn heading_level(line: &Line, sizes: &[f32]) -> usize {
     // A large initial does not turn its entire paragraph into a heading.
     let large = line
@@ -2016,6 +2329,8 @@ fn flow(
         blocks.push((format!("{prefix}{content}"), item.is_some()));
         paragraph.clear();
     };
+    let matter = faces.outline.matter(lines);
+    let mut section_end = None;
     // Lines up to this index were set as a table of rows divided by `|`.
     let mut ruled_until = 0;
     for (index, line) in lines.iter().enumerate() {
@@ -2051,7 +2366,25 @@ fn flow(
         // at ordinary leading continues its paragraph — an inline literal
         // wrapped onto a line of its own — but a run of two or more is a
         // block set without margins (AppKit prints `<pre>` that way).
-        let code_line = if code.lines.is_empty() {
+        let continuing_title = section_end.is_some_and(|end| index <= end);
+        let section = if continuing_title {
+            Some(previous_level)
+        } else {
+            faces
+                .outline
+                .section(&lines[index..])
+                .or_else(|| matter.as_ref()?.section(index))
+                .map(|(level, more)| {
+                    section_end = Some(index + more);
+                    level
+                })
+        };
+        let code_line = if section.is_some() {
+            for span in &mut current {
+                span.style.code = false;
+            }
+            false
+        } else if code.lines.is_empty() {
             is_code(line, false)
                 && (previous.is_none_or(|prev| {
                     previous_level > 0 || prev.y - line.y > prev.size.max(line.size) * SET_OFF
@@ -2082,10 +2415,24 @@ fn flow(
         let first_x = line.items[0].x;
         // A numbered or painted marker never turns a heading into an item
         // ("## 1. Start Here" keeps its level).
-        let heading = match heading_level(line, headings) {
+        let cover = faces
+            .outline
+            .cover
+            .as_ref()
+            .filter(|key| key.chars().any(is_cjk));
+        let on_cover = cover.is_some() && line.items[0].page == 1;
+        let heading = section.unwrap_or_else(|| match heading_level(line, headings) {
+            _ if on_cover => 0,
+            1 if cover.is_some_and(|title| {
+                heading_key(line.items.iter().flat_map(|i| i.text.chars())) == *title
+            }) =>
+            {
+                0
+            }
+            1 if cover.is_some() => 2,
             0 if same_size[index] => (headings.len() + 1).min(6),
             level => level,
-        };
+        });
         let marker = if heading == 0
             && let Some(marker) = pending.take()
         {
@@ -2194,20 +2541,27 @@ fn flow(
                 .first()
                 .is_some_and(|first| first.text.trim_start().starts_with(char::is_lowercase))
         });
-        let new_block = previous.is_some_and(|prev| {
-            let gap = prev.y - line.y;
-            let wrapped = cjk_wrap(prev, line, flow_right);
-            level != previous_level
-                || is_list
-                || (gap > prev.size.max(line.size) * NEW_BLOCK && !wrapped)
-                || ended_early(lines, previous_index, index, rights[previous_index], pitch)
-                || (in_list && line.items[0].x + 2. < prev.items[0].x)
-                || (level == 0
-                    && !in_list
-                    && !wrapped
-                    && !hyphen_wrap
-                    && (line.items[0].x - prev.items[0].x).abs() > line.size * 2.5)
-        });
+        let new_block = !continuing_title
+            && previous.is_some_and(|prev| {
+                let gap = prev.y - line.y;
+                let wrapped = cjk_wrap(prev, line, flow_right);
+                section.is_some()
+                    || section_end == index.checked_sub(1)
+                    || (on_cover
+                        && line.size > faces.body
+                        && line.items.len() == 1
+                        && line.items[0].text.chars().count() <= 6)
+                    || level != previous_level
+                    || is_list
+                    || (gap > prev.size.max(line.size) * NEW_BLOCK && !wrapped)
+                    || ended_early(lines, previous_index, index, rights[previous_index], pitch)
+                    || (in_list && line.items[0].x + 2. < prev.items[0].x)
+                    || (level == 0
+                        && !in_list
+                        && !wrapped
+                        && !hyphen_wrap
+                        && (line.items[0].x - prev.items[0].x).abs() > line.size * 2.5)
+            });
         if new_block {
             flush(&mut blocks, &mut paragraph, previous_level, item.as_deref());
             item = None;
@@ -2891,6 +3245,32 @@ fn append_wrapped_with_vocab(
         return;
     };
     let last_trimmed = last.text.trim_end();
+    if !last.style.code
+        && !first.style.code
+        && last.link.is_none()
+        && first.link.is_none()
+        && let Some((at, end, link)) = links::wrapped_address(last_trimmed, &first.text)
+    {
+        let style = last.style;
+        let mut remaining = source.into_iter();
+        let mut next = remaining.next().expect("a wrapped line has a first run");
+        next.text.drain(..end);
+        let last = output.last_mut().expect("a preceding line exists");
+        last.text.truncate(at);
+        if last.text.is_empty() {
+            output.pop();
+        }
+        output.push(Run {
+            text: link.to_string(),
+            style,
+            link: Some(link),
+        });
+        if !next.text.is_empty() {
+            output.push(next);
+        }
+        output.extend(remaining);
+        return;
+    }
     let Some(hyphen) = last_trimmed
         .chars()
         .last()
@@ -3150,7 +3530,28 @@ fn render(
     if all_text.chars().any(is_right_to_left) {
         return None;
     }
-    let (all, read) = (character_counts(&all_text), character_counts(baseline));
+    let (mut all, read) = (character_counts(&all_text), character_counts(baseline));
+    // The first reader may already have removed a marginal folio. Reconcile
+    // that exact difference, never discard other unmatched glyphs.
+    if all != read
+        && !faces.side_folios.is_empty()
+        && let Some(item) = items
+            .iter()
+            .find(|i| faces.side_folios.contains(&folio_id(i)))
+    {
+        let mut without = all.clone();
+        for c in item.text.trim().chars() {
+            if let Some(n) = without.get_mut(&c) {
+                *n -= 1;
+                if *n == 0 {
+                    without.remove(&c);
+                }
+            }
+        }
+        if without == read {
+            all = without;
+        }
+    }
     let mut dropped_indices: HashSet<usize> = margin_stamps.clone();
     if all != read {
         // First check if removing isolated page-edge folios/running furniture
@@ -3211,6 +3612,26 @@ fn render(
         }
         items = kept;
     }
+    // Only after reconciling all visible characters with the page reader.
+    if !faces.side_folios.is_empty() {
+        items.retain(|i| !faces.side_folios.contains(&folio_id(i)));
+    }
+    for i in &mut items {
+        if i.fixed_pitch != Some(true)
+            && i.text.as_bytes().contains(&0xef)
+            && i.text.chars().any(is_compatibility_ideograph)
+        {
+            let mut plain = String::with_capacity(i.text.len());
+            for c in i.text.chars() {
+                if is_compatibility_ideograph(c) {
+                    unicode_normalization::char::decompose_canonical(c, |u| plain.push(u));
+                } else {
+                    plain.push(c);
+                }
+            }
+            i.text = plain;
+        }
+    }
     // A large icon (a symbol font's pointing hand before a section's title)
     // decorates the text beside it and is left out, as Python markitai
     // 1.3.0 drops a heading of glyphs only.
@@ -3222,6 +3643,7 @@ fn render(
         items.extend(annotations);
         return render_figures(items, faces, frame, grids, bands, marks, context);
     }
+    emphasize_figure_labels(&mut items);
     let bullets = Bullets::new(&items, marks);
     // After the bullets, which are read from text items only.
     links::apply(&mut items, &links);
@@ -5003,6 +5425,57 @@ mod tests {
             "{markdown}"
         );
         assert!(!markdown.contains("**Plain text"), "{markdown}");
+    }
+
+    #[test]
+    fn broken_printed_citations_retain_the_entire_web_address() {
+        let plain = Style {
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            code: false,
+            script: 0,
+        };
+        let run = |s: &str| Run {
+            text: s.into(),
+            style: plain,
+            link: None,
+        };
+        for (a, b, expected) in [
+            (
+                "來源：http://example.org/Ref_52/",
+                "reviews/a_b.pdf Next",
+                "來源：<http://example.org/Ref_52/reviews/a_b.pdf> Next",
+            ),
+            (
+                "View https://example.org/read?",
+                "ArticleID=923",
+                "View <https://example.org/read?ArticleID=923>",
+            ),
+            (
+                "來源：https://",
+                "docs.example.org/notes.html。",
+                "來源：<https://docs.example.org/notes.html>。",
+            ),
+        ] {
+            let mut lines = vec![run(a)];
+            append_wrapped(&mut lines, vec![run(b)]);
+            assert_eq!(markdown(&lines), expected);
+        }
+        for (left, right) in [
+            ("http://example.org/", "New section"),
+            ("http://example.org/", "../secret.txt"),
+            ("https://", "someone@example.org/path"),
+            ("https://a.test/", "https://b.test/name.pdf"),
+            ("https://a.test/action?", "token=example"),
+            ("https://", "example.org/verify/123456"),
+            ("https://", "example.org/a/continued-"),
+            ("https://a.test/q?", "Introduction"),
+            ("base=https://a.test/", "report.pdf"),
+        ] {
+            assert!(links::wrapped_address(left, right).is_none());
+        }
     }
 
     #[test]

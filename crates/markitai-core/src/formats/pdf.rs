@@ -858,6 +858,9 @@ pub(crate) struct PdfPages {
     /// The document's producer, as the warning for pages read from their
     /// OCR layer names it.
     ocr_layer_producer: Option<String>,
+    /// Interior leaves with no content stream or annotations, between
+    /// readable pages. They keep their page markers.
+    separators: BTreeSet<usize>,
     /// Pages whose visibility inspection went unread or encountered unknown paint.
     unverified_visibility: BTreeSet<u32>,
 }
@@ -878,9 +881,13 @@ impl PdfPages {
             mut pages,
             mut document,
             mut comments,
+            separators,
             ocr_layer_producer,
             ..
         } = self;
+        // A scan, an empty *extraction*, and an absent content stream
+        // have different meanings. Never hide a real recognition outcome.
+        let separator = |page: &PdfPage| !allow_empty && separators.contains(&page.number);
         let readable: Vec<bool> = pages
             .iter()
             .map(|page| !page.needs_ocr && !page.markdown.trim().is_empty())
@@ -890,7 +897,11 @@ impl PdfPages {
         let sources: Vec<serde_json::Value> = pages
             .iter()
             .map(|page| {
-                let (source, reason) = page.source();
+                let (source, reason) = if separator(page) {
+                    ("text", "blank separator page (no content stream)".into())
+                } else {
+                    page.source()
+                };
                 serde_json::json!({"page": page.number, "source": source, "reason": reason})
             })
             .collect();
@@ -994,7 +1005,9 @@ impl PdfPages {
                 warning.extend(omitted_text_warning(&page));
                 format!("<!-- Page number: {} -->", page.number)
             } else {
-                if let Some(reason) = unrecovered_reason(&page) {
+                if !separator(&page)
+                    && let Some(reason) = unrecovered_reason(&page)
+                {
                     unrecovered.push((page.number, reason.to_owned()));
                     unrecovered_index.get_or_insert(page.warning_index);
                 }
@@ -1154,7 +1167,14 @@ impl PdfPages {
 /// hyphens (`short- and`), spaced dashes (`Monday - Friday`) and unattested
 /// breaks (`conver- sion`) are left untouched.
 fn dehyphenate_pages(pages: &mut [PdfPage]) {
-    if pages.is_empty() {
+    // Without a word-ending hyphen the dictionary and all its inflected
+    // stems cannot affect a single page. In particular, skip list markers.
+    if !pages.iter().any(|page| {
+        let s = &page.markdown;
+        s.match_indices(['-', '\u{2010}']).any(|(i, mark)| {
+            s[i + mark.len()..].starts_with([' ', '\n']) && s[..i].ends_with(char::is_alphabetic)
+        })
+    }) {
         return;
     }
     let mut words = HashSet::<String>::new();
@@ -2114,6 +2134,98 @@ fn join_bold_runs(markdown: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(output)
 }
 
+/// An isolated, numbered figure caption. A reference in running text
+/// ("see Fig. 2") or a label with a qualifier is not a caption.
+fn figure_caption(s: &str) -> bool {
+    if s.len() > 640 || s.contains(['[', ']', '<', '>', '`', '\\']) {
+        return false;
+    }
+    let Some((label, rest)) = s.split_once([':', '：']) else {
+        return false;
+    };
+    let Some(number) = ["圖", "图", "Figure ", "Fig. "]
+        .into_iter()
+        .find_map(|prefix| label.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    let number = number.trim();
+    !rest.trim().is_empty()
+        && !number.is_empty()
+        && number.len() <= 18
+        && number
+            .chars()
+            .all(|c| c.is_ascii_digit() || "一二三四五六七八九十百〇零".contains(c))
+}
+
+/// A text representation of a diagram cannot reconstruct every edge.
+/// Let readers open the actual figure on its original page. Only reuse a
+/// simple input URL, never a redirect destination, query or credentials.
+pub(crate) fn link_figure_captions(md: &mut String, source: &str) {
+    if !md.contains("<!-- Page number: ") || source.len() > 2048 {
+        return;
+    }
+    let Ok(mut url) = reqwest::Url::parse(source) else {
+        return;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || crate::fetch::credential_material(&url)
+        || url.query().is_some()
+    {
+        return;
+    }
+    url.set_fragment(None);
+    let mut output = String::new();
+    let mut cursor = 0;
+    let mut page = None;
+    let mut fence = None;
+    let mut offset = 0;
+    let mut budget = 128;
+    for raw in md.split_inclusive('\n') {
+        let s = raw.trim_end_matches('\n');
+        let start = offset;
+        offset += raw.len();
+        if let Some((ch, n)) = fence_delimiter(s) {
+            match fence {
+                None => fence = Some((ch, n)),
+                Some((prev, len)) if ch == prev && n >= len => fence = None,
+                _ => {}
+            }
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        if let Some(n) = s
+            .strip_prefix("<!-- Page number: ")
+            .and_then(|s| s.strip_suffix(" -->"))
+        {
+            page = n.parse::<u32>().ok().filter(|n| *n != 0);
+            continue;
+        }
+        let Some(n) = page else { continue };
+        if !s.starts_with(['圖', '图', 'F'])
+            || !figure_caption(s)
+            || !md[..start].ends_with("\n\n")
+            || !(offset == md.len() || md[offset..].starts_with('\n'))
+        {
+            continue;
+        }
+        let target = crate::formats::link_destination(url.as_str());
+        output.push_str(&md[cursor..start]);
+        output.push_str(&format!("[{s}]({target}#page={n})"));
+        cursor = start + s.len();
+        budget -= 1;
+        if budget == 0 {
+            break;
+        }
+    }
+    if cursor != 0 {
+        output.push_str(&md[cursor..]);
+        *md = output;
+    }
+}
+
 /// The length of the page-number marker that opens a page's section.
 fn marker_len(section: &str) -> usize {
     if section.starts_with("<!-- Page number: ") {
@@ -3008,7 +3120,13 @@ fn extract_pages_inner(
                     .filter(|item| layout_pages.contains(&item.page)),
             );
             match layout::Layout::from_items(layout_items, &rotations, &page_geometry) {
-                Ok(built) => layout = Some(built),
+                Ok(mut built) => {
+                    built.set_outline(
+                        internal.outline,
+                        prominent_title.as_deref().or(info_title.as_deref()),
+                    );
+                    layout = Some(built);
+                }
                 Err(reason) => {
                     document.warnings.push(format!(
                         "PDF layout refinement was skipped ({reason}); the original page reader's output is retained."
@@ -3308,6 +3426,30 @@ fn extract_pages_inner(
         .any(|page| page.ocr_layer.is_some())
         .then(|| ocr_layer::producer(pdf))
         .flatten();
+    // Only classify a missing stream on an intact, otherwise readable
+    // interior leaf. A missing last page can also indicate a truncated file.
+    let separators = extracted_pages
+        .windows(3)
+        .filter_map(|chunk| {
+            let [left, page, right] = chunk else {
+                return None;
+            };
+            if !first_read
+                || !page.markdown.is_empty()
+                || !page.asset_names.is_empty()
+                || page.omitted_text.is_some()
+                || page.visibility_suspect
+                || [left, right]
+                    .iter()
+                    .any(|p| p.needs_ocr || p.markdown.trim().is_empty())
+            {
+                return None;
+            }
+            let obj = page_ids.get(&(page.number as u32))?;
+            let dict = pdf.get_dictionary(*obj).ok()?;
+            (!dict.has(b"Contents") && !dict.has(b"Annots")).then_some(page.number)
+        })
+        .collect();
     // The operator filter must see the original document. Never hand
     // over a normalization, a repair, or a decrypted object graph.
     let source = unrepaired.or_else(|| {
@@ -3319,6 +3461,7 @@ fn extract_pages_inner(
     });
     let pages = PdfPages {
         pages: extracted_pages,
+        separators,
         document,
         comments,
         ocr_layer_producer,
@@ -3733,6 +3876,67 @@ mod tests {
             result.warnings
         );
     }
+    #[test]
+    fn a_leaf_without_contents_between_text_pages_does_not_request_ocr() {
+        let mut pdf = lopdf::Document::with_version("1.7");
+        let parent = pdf.new_object_id();
+        let font =
+            pdf.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"});
+        let resources = pdf.add_object(dictionary! {"Font"=>dictionary!{"F"=>font}});
+        let text = pdf.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F 12 Tf 20 450 Td (A readable passage on the printed page of a document.) Tj ET"
+                .to_vec(),
+        ));
+        let mut kids = Vec::<Object>::new();
+        for n in 1..=3 {
+            let mut page = dictionary! {"Type"=>"Page","Parent"=>parent,"Resources"=>resources};
+            if n != 2 {
+                page.set("Contents", text);
+            }
+            kids.push(pdf.add_object(page).into());
+        }
+        pdf.objects.insert(parent,dictionary!{"Type"=>"Pages","Count"=>3,"Kids"=>kids,"MediaBox"=>vec![0.into(),0.into(),612.into(),792.into()]}.into());
+        let doc = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>parent});
+        pdf.trailer.set("Root", doc);
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        let result = extract(&bytes).unwrap();
+        assert!(result.markdown.contains("<!-- Page number: 2 -->"));
+        assert!(result.metadata.get(UNREAD_PAGES).is_none());
+        assert!(
+            result.metadata[PAGE_SOURCES][1]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("blank separator")
+        );
+    }
+
+    #[test]
+    fn captions_refer_to_the_original_page_without_exposing_url_parameters() {
+        let input = "<!-- Page number: 7 -->\n\n圖二：學習歷程\n\n```\n\nFigure 3: example\n\n```\n\nSee Figure 4: explanatory text";
+        let mut md = input.to_owned();
+        for source in [
+            "https://example.org/paper?temporary",
+            "https://example.org/password=example/book",
+            "https://example.org/verify/123456",
+            "https://example.org/token%3Dexample/secret",
+            "https://someone@example.org/menu",
+        ] {
+            link_figure_captions(&mut md, source);
+            assert_eq!(md, input);
+        }
+        link_figure_captions(&mut md, "https://example.org/book(2)#page=1");
+        assert_eq!(
+            md,
+            input.replacen(
+                "圖二：學習歷程",
+                "[圖二：學習歷程](https://example.org/book%282%29#page=7)",
+                1
+            )
+        );
+    }
+
     #[test]
     fn partial_text_keeps_page_markers_and_precise_ocr_warning() {
         let mut warnings = Vec::new();

@@ -556,10 +556,13 @@ fn collapsed(text: &str) -> String {
 impl<'a> Shown<'a> {
     /// Markup from the static client, the local browser or Cloudflare.
     pub(super) fn html(url: &'a Url, html: &'a str) -> Self {
+        Self::from_tree(url, html, &crate::formats::parse_html(html))
+    }
+
+    pub(super) fn from_tree(url: &'a Url, html: &'a str, tree: &scraper::Html) -> Self {
         // Vendor names in an article, literal code examples or a plain-text
         // document are not challenge evidence: only visible, non-code text
         // and the markup's own attributes are read.
-        let tree = crate::formats::parse_html(html);
         let mut text = String::new();
         // Preformatted and code text, kept only while it can be a JSON refusal.
         let mut code = String::new();
@@ -581,9 +584,21 @@ impl<'a> Shown<'a> {
                     let code = element.text().collect::<String>().to_ascii_lowercase();
                     interstitial |= INTERSTITIALS.iter().any(|marker| code.contains(marker));
                 }
-                for attr in ["id", "class", "src", "action"] {
-                    if let Some(value) = element.value().attr(attr) {
-                        let value = value.to_ascii_lowercase();
+                // One pass over the attributes. The shortest marker is
+                // "awswaf". Ignore namespaced and prefixed lookalikes.
+                for (key, value) in &element.value().attrs {
+                    if value.len() >= 6
+                        && key.prefix.is_none()
+                        && key.ns.is_empty()
+                        && matches!(&*key.local, "id" | "class" | "src" | "action")
+                    {
+                        let lower;
+                        let value = if value.bytes().any(|b| b.is_ascii_uppercase()) {
+                            lower = value.to_ascii_lowercase();
+                            lower.as_str()
+                        } else {
+                            &**value
+                        };
                         interstitial |= INTERSTITIALS.iter().any(|marker| value.contains(marker));
                         widget |= [
                             "cf-browser-verification",
@@ -609,7 +624,10 @@ impl<'a> Shown<'a> {
                 let (mut hidden, mut literal) = (false, false);
                 for element in node.ancestors().filter_map(scraper::ElementRef::wrap) {
                     match element.value().name() {
-                        "head" | "script" | "style" | "template" => hidden = true,
+                        "head" | "script" | "style" | "template" => {
+                            hidden = true;
+                            break;
+                        }
                         "pre" | "code" => literal = true,
                         _ => {}
                     }
@@ -703,6 +721,74 @@ impl<'a> Shown<'a> {
     /// challenge or a JavaScript notice.
     pub(super) fn refusal(&self) -> Option<Refusal> {
         self.site_refusal().or_else(|| self.notice())
+    }
+
+    /// A server can deliver an error document with a successful transport
+    /// status. Require the same status heading in the title and body plus
+    /// a complete stock notice. Do not reject tutorials, quotations,
+    /// articles, or pages merely mentioning a status number.
+    pub(super) fn error_page(&self) -> Option<String> {
+        let html = self.markup?;
+        if self.article || self.title.len() > 64 || self.text.len() > 480 || self.title.is_empty() {
+            return None;
+        }
+        let title = self.title.to_ascii_lowercase();
+        let digits = title.strip_prefix("error ").unwrap_or(&title).get(..3)?;
+        let code = digits.parse::<u16>().ok()?;
+        let status = reqwest::StatusCode::from_u16(code).ok()?;
+        if !status.is_client_error() && !status.is_server_error() {
+            return None;
+        }
+        let reason = status.canonical_reason()?.to_ascii_lowercase();
+        if title != format!("{code} error")
+            && title != format!("error {code}")
+            && title != format!("{code} {reason}")
+            && title != format!("{code} page not found")
+            && title != digits
+        {
+            return None;
+        }
+        let body = self.text.to_ascii_lowercase();
+        let notice = body
+            .strip_prefix(&title)?
+            .strip_prefix(' ')?
+            .trim_end_matches(['.', '。', '!', '！']);
+        if !matches!(
+            notice,
+            "the requested page was not found"
+                | "the page you requested could not be found"
+                | "the requested url was not found on this server"
+                | "page not found"
+                | "service unavailable"
+                | "service temporarily unavailable"
+                | "service unavailable. please try again later"
+                | "please try again later"
+                | "页面不存在"
+                | "找不到網頁"
+                | "服务暂时不可用"
+                | "服務暫時無法使用"
+                | "nginx"
+                | "apache"
+        ) && notice != reason
+        {
+            return None;
+        }
+        // A literal example may be invisible to the notice text extractor.
+        let markup = html.to_ascii_lowercase();
+        if ["<pre", "<code", "<table", "<blockquote", "<form"]
+            .iter()
+            .any(|tag| markup.contains(tag))
+        {
+            return None;
+        }
+        let action = if status.is_server_error() || code == 429 {
+            "Try again later."
+        } else {
+            "Check the URL or request a new link."
+        };
+        Some(format!(
+            "The server returned an HTTP success response containing a {code} error page. {action}"
+        ))
     }
 
     /// A known site's verification page or login page.
@@ -1083,6 +1169,38 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn error_notices_must_occupy_the_whole_page_and_agree_with_the_title() {
+        let url = Url::parse("https://example.test/paper").unwrap();
+        for (title, answer) in [
+            ("404 Not Found", "nginx"),
+            ("Error 410", "The requested page was not found."),
+            ("503 Error", "Service unavailable. Please try again later."),
+            ("404", "页面不存在。"),
+            ("502 Bad Gateway", "服務暫時無法使用！"),
+        ] {
+            let markup = format!("<title>{title}</title><h1>{title}</h1><p>{answer}</p>");
+            assert!(Shown::html(&url, &markup).error_page().is_some(), "{title}");
+            for extra in [
+                "<pre>fn example()</pre>",
+                "<article>Notes</article>",
+                "<p>A guide to HTTP responses</p>",
+            ] {
+                let story = format!("{markup}{extra}");
+                assert!(Shown::html(&url, &story).error_page().is_none());
+            }
+        }
+        for page in [
+            "<title>Error 404</title><h1>Error 400</h1><p>Page not found</p>",
+            "<title>404 Error</title><h1>404 Error</h1><p>Page not found. Causes and fixes.</p>",
+            "<title>404 Error</title><article>404 Error Page not found.</article>",
+            "<title>200 OK</title><h1>200 OK</h1><p>nginx</p>",
+            "<title>Error 404</title><p>This sculpture was named for missing web pages.</p>",
+        ] {
+            assert!(Shown::html(&url, page).error_page().is_none(), "{page}");
+        }
     }
 
     #[test]

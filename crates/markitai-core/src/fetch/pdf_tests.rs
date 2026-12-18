@@ -73,6 +73,64 @@ fn redirect_handoff_keeps_final_url_and_original_request_identity() {
 }
 
 #[test]
+fn mislabeled_complete_pdf_uses_the_pdf_reader_and_the_same_policy_path() {
+    for mime in ["text/html", "text/plain", "application/xhtml+xml"] {
+        for defer in [false, true] {
+            let (_directory, mut cfg) = settings();
+            cfg["ocr"]["enabled"] = json!(defer);
+            let server = Server::new(vec![Reply::bytes(mime, PDF)]);
+            let outcome = fetch_with_context(&server.url("/paper"), &cfg, None, true).unwrap();
+            if defer {
+                let pdf = received(outcome);
+                assert_eq!(pdf.bytes, PDF);
+                assert!(pdf.warnings.iter().any(|w| w.contains(mime)));
+            } else {
+                assert_eq!(outcome.document().metadata["format"], "PDF");
+                assert!(
+                    outcome
+                        .document()
+                        .markdown
+                        .contains("Native page retains its structured text.")
+                );
+                assert!(outcome.document().warnings.iter().any(|w| w.contains(mime)));
+            }
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_misleading_text_type_cannot_turn_binary_data_into_a_document() {
+    for mime in [
+        "text/plain",
+        "text/html",
+        "text/csv",
+        "text/plain; charset=utf-16le",
+        "text/html; charset=utf-16be",
+    ] {
+        for bytes in [
+            b"\x89PNG\r\n\x1a\n".as_slice(),
+            b"\x1f\x8b\x08\x00",
+            &[0; 40],
+        ] {
+            let (_directory, cfg) = settings();
+            let server = Server::new(vec![Reply::bytes(mime, bytes)]);
+            let error = fetch_with_context(&server.url("/opaque"), &cfg, None, true)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("Expected text"), "{error}");
+        }
+    }
+    let (_directory, cfg) = settings();
+    let server = Server::new(vec![Reply::bytes(
+        "text/plain; charset=UTF-16LE",
+        b"R\0a\0i\0n\0",
+    )]);
+    let outcome = fetch_with_context(&server.url("/paper"), &cfg, None, true).unwrap();
+    assert_eq!(outcome.document().markdown, "Rain");
+}
+
+#[test]
 fn text_and_html_remain_documents_even_with_pdf_labels_or_paths() {
     for (mime, body, expected) in [
         (

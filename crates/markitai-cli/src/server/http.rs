@@ -296,19 +296,19 @@ async fn read_url_list(
     })?;
     let mut entries = Vec::new();
     for entry in parsed.entries {
-        let url = entry.url.trim().to_owned();
-        let usable = url::Url::parse(&url).is_ok_and(|parsed| {
-            ["http", "https"].contains(&parsed.scheme()) && parsed.host_str().is_some()
-        });
-        if !usable {
+        let Some(url) = crate::app::list_url(entry.url) else {
             continue;
-        }
+        };
         let name = match entry.output_name.map(|name| name.trim().to_owned()) {
             None => None,
             Some(name) if name.is_empty() => None,
             Some(name) => {
                 let base = name.strip_suffix(".md").unwrap_or(&name).to_owned();
-                if name.contains(['/', '\\']) || base == "." || base == ".." {
+                if name.contains(['/', '\\'])
+                    || name.chars().any(char::is_control)
+                    || base == "."
+                    || base == ".."
+                {
                     return Err(ApiError::new(
                         422,
                         "invalid_output_name",

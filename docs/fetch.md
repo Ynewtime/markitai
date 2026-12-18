@@ -43,6 +43,8 @@ Remote services (`defuddle`, `jina`, `cloudflare`) that return a site's verifica
 - **Redirects & redaction:** Follows bounded HTTP redirects; logs and errors redact credentials and secret-looking query/path tokens.
 - **Character encodings:** Honors HTTP `Content-Type` charset, HTML `<meta charset>`, valid UTF-8 override, then East Asian / Windows-1252 detection ([formats](formats.md#text-encodings)).
 
+An HTTP success status can accompany an error page. The static and local browser readers check for a matching error title, heading and short standard message. Pages with their own article text or code examples are excluded from this check. Static downloads also check for binary data mislabeled as text. See [downloaded PDFs](pdf.md#downloaded-pdfs) for PDF detection.
+
 ## Pages that need JavaScript
 
 `-s static` detects empty/JS-shell pages and fails with a hint to use `-s playwright` or `-s auto` (which automatically switches to the local browser).

@@ -6,6 +6,8 @@ For eligible searchable scans, the reader uses the gap between two dense prose c
 
 For embedded fonts with missing character maps, the reader can identify some Latin Modern and AR PL UKai subsets and some Roboto ligatures by glyph shape. It can also correct stale character names in some older Polish Type 1 fonts when the letter shapes match within the font. Unrecognised fonts and incorrect text behind scans can still yield errors.
 
+The reader can recover heading levels from page bookmarks that match visible headings. For some CJK publications it also separates cover titles from author lines, suppresses page numbers and joins wrapped prose and printed web addresses. A missing character or a label overprinted by another label may still be ambiguous. Check the original page for graph geometry and spatial relationships.
+
 ## Hidden text policy
 
 `security.pdf_sanitize` guards extracted text for both local and downloaded PDFs (including text passed to OCR, screenshots, and LLM enhancement) without altering original PDF bytes or screenshots:
@@ -21,7 +23,9 @@ For embedded fonts with missing character maps, the reader can identify some Lat
 
 ## Downloaded PDFs
 
-Static and `auto` URL fetches stream PDF responses directly into the native PDF pipeline (detected via PDF MIME type or bounded magic-header check on generic/PDF URLs) without a temp file or second download. Browser (`-s playwright`) PDFs stream through the same authenticated CDP session. Redirected final URLs are redacted; PDFs are never cached as HTML text entries. Downloaded PDFs support `--ocr` and `--screenshot` (unlike webpage `--screenshot-only`, PDF `--screenshot-only` keeps extracted Markdown; URL `--pure` sends text only to LLMs).
+Static and `auto` URL fetches stream PDF responses directly into the native PDF pipeline (identified by the PDF type or a bounded header check on generic responses or PDF paths) without a temp file or second download. Browser (`-s playwright`) PDFs stream through the same authenticated CDP session. Redirected final URLs are redacted; PDFs are never cached as HTML text entries. Downloaded PDFs support `--ocr` and `--screenshot` (unlike webpage `--screenshot-only`, PDF `--screenshot-only` keeps extracted Markdown; URL `--pure` sends text only to LLMs).
+
+A download served as plain text or HTML can still be read as a PDF when the bytes contain a PDF header, an object, a cross-reference marker and an end marker. A literal header alone does not trigger this conversion. A warning identifies the conflicting response type. Failed downloads can report an empty PDF, the binary type received or signs of truncation. Some figure captions link back to the source page with `#page=N`. These links use the supplied URL and omit addresses with credentials, sensitive path components or a query.
 
 ## Searchable scans and where each page's text came from
 

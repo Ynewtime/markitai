@@ -18,11 +18,14 @@ Early-closed stdout pipes (`markitai big.txt | head -1`) exit cleanly; real writ
 
 | Symptom / Message | Cause & Fix |
 |---|---|
-| Image produces no output (`! Skipped ... image_only`) | Standalone images have no text; exits `0`. Add `--ocr` or `--llm`. Empty/corrupt images error instead. |
+| Image produces no output (`! Skipped ... image_only`) | Standalone images have no text; exits `0`. Add `--ocr` or `--llm`. Empty images and detected corruption produce errors. See [image checks](images.md#standalone-inputs). |
 | `✗ File is empty (0 bytes)` | Non-text formats need bytes (empty `.txt`/`.md`/`.csv`/`.tsv` still convert). |
 | `✗ The file appears to be damaged or truncated` | Incomplete ZIP container (`.docx`/`.xlsx`/`.pptx`/`.epub`) or broken PDF xref; re-download or re-save. |
 | `✗ This is not an <FMT> ...` | File extension disagrees with magic bytes (e.g. gzip, RAR, HTML saved as `.epub`); decompress or rename. |
 | `! The content is a PDF document although ...` | Extension/content mismatch between document types; converted by real type, but rename for OCR/screenshots. |
+| `Expected text but found …` | Check the actual file type. Decompress an archive or export the source as text. |
+| `Incomplete … character at end of input` | The readable prefix was kept. Get a complete copy to restore the end of the file. |
+| `Unclosed quoted field` | Check the reported record and its closing quote. Following lines may belong to the same field. |
 | `✗ Unsupported file format: '.xyz'` | Extension unrecognized; error lists all 61 supported extensions. |
 | `! ... need LibreOffice (soffice on PATH)` | Office screenshots/VLM OCR require LibreOffice (`brew install --cask libreoffice` / `winget install --id TheDocumentFoundation.LibreOffice --exact`). Text still converts with warning unless `--screenshot-only` (which fails). See [Office rendering](pdf-rendering.md#office-page-rendering). |
 
