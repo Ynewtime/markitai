@@ -573,7 +573,7 @@ fn write_cell(out: &mut String, value: &str) {
 }
 
 #[inline]
-fn needs_escape(byte: u8) -> bool {
+const fn needs_escape(byte: u8) -> bool {
     matches!(
         byte,
         b'\\'
@@ -849,17 +849,50 @@ fn rectangular(source: &str, delimiter: u8) -> Option<String> {
     let mut width = 0;
     let mut count = 1;
     let mut start = 0;
-    let mut escape = false;
+    // Classify ordinary bytes once. Keep delimiters distinct from
+    // escaping: a literal pipe is special except as the active delimiter.
+    const PLAIN: u8 = 0;
+    const ESCAPE: u8 = 1;
+    const CHECK: u8 = 2;
+    const END: u8 = 3;
+    const CLASSES: [u8; 256] = {
+        let mut classes = [PLAIN; 256];
+        let mut i = 0;
+        while i < 256 {
+            classes[i] = match i as u8 {
+                b'\n' => END,
+                b'\r' | b'"' => CHECK,
+                c if needs_escape(c) => ESCAPE,
+                _ => PLAIN,
+            };
+            i += 1;
+        }
+        classes
+    };
+    let mut classes = CLASSES;
+    classes[usize::from(delimiter)] = END;
     // Terminate the last row in the scanner, without copying it. The
     // delimiter is ASCII and cannot cut through a UTF-8 character.
-    for (i, byte) in source.bytes().chain(std::iter::once(b'\n')).enumerate() {
-        if byte != delimiter && byte != b'\n' {
-            if (byte == b'\r' && bytes.get(i + 1) != Some(&b'\n')) || (byte == b'"' && i == start) {
-                return None;
+    loop {
+        let mut i = start;
+        let mut escape = false;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            let class = classes[usize::from(byte)];
+            if class >= CHECK {
+                if class == END {
+                    break;
+                }
+                if (byte == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+                    || (byte == b'"' && i == start)
+                {
+                    return None;
+                }
             }
-            escape |= needs_escape(byte);
-            continue;
+            escape |= class == ESCAPE;
+            i += 1;
         }
+        let byte = bytes.get(i).copied().unwrap_or(b'\n');
         let end = if byte == b'\n' && i > start && bytes[i - 1] == b'\r' {
             i - 1
         } else {
@@ -888,8 +921,10 @@ fn rectangular(source: &str, delimiter: u8) -> Option<String> {
                 count = 1;
             }
         }
+        if i == bytes.len() {
+            break;
+        }
         start = i + 1;
-        escape = false;
     }
     Some(out)
 }
@@ -1881,5 +1916,20 @@ mod tests {
             .markdown;
         assert!(got.contains("A  &   B  <"), "{got}");
         assert!(xml("<e>&unknown;</e>").is_err());
+    }
+
+    #[test]
+    fn literal_quotes_and_crlf_do_not_hide_field_boundaries() {
+        for delimiter in DELIMITERS {
+            let d = char::from(delimiter);
+            for middle in ["a\"b", "c\\d", "_e_", "ü⚡", "a\r", "<tag>"] {
+                let input = format!("head{d}value\r\n1{d}{middle}\r\n2{d}last");
+                assert_eq!(
+                    delimited(&input, delimiter).unwrap().markdown,
+                    general_table(&input, delimiter).unwrap().markdown
+                );
+            }
+            assert!(rectangular(&format!("left{d}\"right\""), delimiter).is_none());
+        }
     }
 }

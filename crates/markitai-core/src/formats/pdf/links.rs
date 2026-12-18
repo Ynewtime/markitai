@@ -561,7 +561,20 @@ fn words(item: &TextItem, links: &[&LinkBox]) -> Option<Vec<Option<usize>>> {
         });
         let subdivide = match owner {
             None => true,
-            Some(o) => links[o].is_internal() && (links[o].x1 - links[o].x0) <= 28.0,
+            Some(o) => {
+                let link = links[o];
+                // Some authors omit the space after a comma before a
+                // citation. Only split a long internal label when the
+                // annotation itself starts on this boundary.
+                link.is_internal()
+                    && (link.x1 - link.x0 <= 28.0
+                        || (start + 2..index.saturating_sub(1)).any(|k| {
+                            chars[k] == ','
+                                && chars[k - 1].is_alphabetic()
+                                && chars[k + 1].is_uppercase()
+                                && (at[k] - 1.0..=at[k + 1] + 1.0).contains(&link.x0)
+                        }))
+            }
         };
         if subdivide && chars[start..index].iter().any(|&c| is_delim(c)) {
             // Subdivide bracketed/delimited tokens such as `[5].`, `[1,2]`,
@@ -3958,6 +3971,30 @@ mod tests {
             let mut text = source.clone();
             assert!(split_notes(&mut text, &[&a, &b], &hints).is_empty());
             assert_eq!(text, source);
+        }
+    }
+
+    #[test]
+    fn long_internal_citation_can_begin_at_an_unspaced_comma() {
+        let item = run(
+            "We rely on this idea,Robinson and Ferris as explained below.",
+            20.,
+            315.,
+        );
+        let at = positions(&item);
+        let before = item.text.find("idea").unwrap();
+        let start = item.text.find("Robinson").unwrap();
+        let end = item.text.find(" as explained").unwrap();
+        for left in [start - 1, start, before] {
+            let link = LinkBox {
+                target: Some("#pdf-study".into()),
+                ..link(at[left], at[end], "https://example.org")
+            };
+            let owners = words(&item, &[&link]).unwrap();
+            let a = if left == before { before } else { start };
+            assert!(owners[..a].iter().all(Option::is_none));
+            assert!(owners[a..end].iter().all(Option::is_some));
+            assert!(owners[end..].iter().all(Option::is_none));
         }
     }
 }

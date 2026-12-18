@@ -2712,7 +2712,7 @@ fn extract_pages_policy(
         let mut background = Background::new(bytes);
         background.ink_enabled = mode != sanitize::Mode::Off;
         let (mut pages, source) =
-            extract_pages_inner(bytes, max_pages, Some(&mut background), true, trust)?;
+            extract_pages_inner(bytes, max_pages, Some(&mut background), None, trust)?;
         sanitize::apply(background, max_pages, mode, &mut pages, trust, source)?;
         if !pages.anchors.is_empty() {
             let mut page_refs: Vec<(u32, &mut String)> = pages
@@ -2750,19 +2750,30 @@ pub(crate) fn extract_pages_with_config(bytes: &[u8], cfg: &serde_json::Value) -
 /// Each worker owns its font cache and shares the caller's decompression
 /// budget. Results are installed in physical page order, so thread timing
 /// cannot decide which pages fit in the reader's cache. Allow at most
-/// twelve jobs across active workers and channel slots.
+/// twelve jobs across active workers and channel slots. Use a zero
+/// length queue for expanded operations. Dropping the receivers on
+/// error cancels pending pages and joins every worker before returning.
 fn prepare_in_order<T: Send, W: FnMut(u32, ObjectId) -> T + Send>(
     pages: &BTreeMap<u32, ObjectId>,
     workers: usize,
+    buffer: usize,
     setup: impl Fn() -> W,
-    mut accept: impl FnMut(T),
-) {
+    mut accept: impl FnMut(T) -> Result<()>,
+) -> Result<()> {
+    debug_assert!(workers.saturating_mul(buffer + 1) <= 12);
+    if workers <= 1 {
+        let mut work = setup();
+        for (&n, &id) in pages {
+            accept(work(n, id))?;
+        }
+        return Ok(());
+    }
     let entries: Vec<_> = pages.iter().map(|(&n, &id)| (n, id)).collect();
     let budget = lopdf::current_decompress_budget();
     std::thread::scope(|scope| {
         let mut receivers = Vec::with_capacity(workers);
         for worker in 0..workers {
-            let (tx, rx) = std::sync::mpsc::sync_channel(if workers > 4 { 1 } else { 2 });
+            let (tx, rx) = std::sync::mpsc::sync_channel(buffer);
             receivers.push(rx);
             let budget = budget.clone();
             let entries = &entries;
@@ -2782,24 +2793,27 @@ fn prepare_in_order<T: Send, W: FnMut(u32, ObjectId) -> T + Send>(
                 receivers[index % workers]
                     .recv()
                     .expect("page inspection worker"),
-            );
+            )?;
         }
-    });
+        Ok(())
+    })
 }
 
 /// The first read checks the title against the original page. The second
 /// read of filtered pages uses neither its background nor its assets.
+/// Keep the whole book as context for titles, folios and table carry.
 fn extract_pages_inner(
     bytes: &[u8],
     max_pages: Option<usize>,
     mut title_background: Option<&mut Background<'_>>,
-    first_read: bool,
+    filtered: Option<&BTreeSet<u32>>,
     trust: &Trust,
 ) -> Result<(PdfPages, Option<lopdf::Document>)> {
     // One parse of the file serves the page reader, the layout reader and,
     // when the reader's document is what lopdf alone makes of the bytes,
     // this module's own inspection; otherwise that inspection loads the
     // bytes itself, unrepaired, as it always has.
+    let first_read = filtered.is_none();
     let mut loaded = pdf_inspector::LoadedPdf::load_mem(bytes);
     // lopdf's resource helper misses direct Resources dictionaries on Pages.
     // Normalize only that valid inherited case, into the page's nearest entry.
@@ -2966,6 +2980,7 @@ fn extract_pages_inner(
         prepare_in_order(
             &page_ids,
             parallel_workers,
+            2.min(12 / parallel_workers - 1),
             || {
                 let mut reader = shared.map(pdf_inspector::LoadedPdf::page_run_reader);
                 let inspect = &inspect_one;
@@ -2985,8 +3000,9 @@ fn extract_pages_inner(
                     loaded.keep_prepared_runs(runs);
                 }
                 consume(page);
+                Ok(())
             },
-        );
+        )?;
     } else {
         for (&number, &id) in &page_ids {
             consume(inspect_one(number, id));
@@ -3645,15 +3661,27 @@ fn extract_pages_inner(
     }
     if let Some(layout) = layout.as_ref() {
         for page in &mut extracted_pages {
-            if !page.needs_ocr && page.ocr_layer.is_none() {
+            // Folios above need all pages, but this final pass only
+            // touches a single page. Discarded pages need no rewriting.
+            if !page.needs_ocr
+                && page.ocr_layer.is_none()
+                && filtered.is_none_or(|ids| ids.contains(&(page.number as u32)))
+            {
+                let n = page.number as u32;
                 layout.publication(
-                    page.number as u32,
+                    n,
                     &mut page.markdown,
-                    imprint_candidates
-                        .get(&(page.number as u32))
-                        .map(String::as_str),
+                    imprint_candidates.get(&n).map(String::as_str),
+                    || {
+                        let frame = geometry::frame(pdf, *page_ids.get(&n)?)?;
+                        let items = match layout.page_items(n) {
+                            Some(cached) => std::borrow::Cow::Borrowed(cached),
+                            None => std::borrow::Cow::Owned(position(&HashSet::from([n]))),
+                        };
+                        Some((frame, items))
+                    },
                 );
-                if let Some(items) = layout.page_items(page.number as u32) {
+                if let Some(items) = layout.page_items(n) {
                     layout::paired_tables::decimal_rows(&mut page.markdown, items);
                     layout::links::external::restore(&mut page.markdown, items);
                 }

@@ -8,7 +8,7 @@ use lopdf::{
 
 /// A positioned run as the extractor reports one: `width` in points from
 /// `x`, the baseline at `y`.
-fn run(text: &str, x: f32, y: f32, width: f32, size: f32, font: &str) -> TextItem {
+pub(super) fn run(text: &str, x: f32, y: f32, width: f32, size: f32, font: &str) -> TextItem {
     TextItem {
         text: text.into(),
         x,

@@ -346,117 +346,151 @@ pub(super) fn apply(
     let mut probe_document = source.clone();
     let mut probed = BTreeMap::new();
     let mut ids = BTreeMap::new();
-    for (number, id) in source
+    let selected_pages: BTreeMap<_, _> = source
         .get_pages()
         .into_iter()
         .filter(|(number, _)| selected.contains(number))
-    {
-        let (inspection, inspected) = super::inspect_page(&source, id);
-        let mut report = Report::default();
-        if inspection.incomplete {
-            report
-                .notes
-                .insert("content inspection is incomplete; this page's original body is retained");
-            reports.insert(number, report);
-            continue;
-        }
-        let resources = match page_resources(&source, id) {
-            Ok(Some(resources)) => resources.clone(),
-            Ok(None) => Dictionary::new(),
-            Err(_) => {
-                report.notes.insert("page resources could not be resolved");
-                reports.insert(number, report);
-                continue;
-            }
-        };
-        // Inspection decoded the same bounded streams and parsed their
-        // operators. Move the operators into the probe, retaining only the
-        // original bytes for the independent filtering pass.
-        let Some(content) = inspected else {
-            report.notes.insert("page content could not be decoded");
-            reports.insert(number, report);
-            continue;
-        };
-        // Check for paint while the original, bounded operations are still
-        // available. The probe inserts colour operators of its own.
-        let painted = inspection
-            .signals
-            .contains("white text")
-            .then(|| has_background(&source, &resources, &content));
-        let check_ink = background.ink_pages.contains(&number);
-        let mut probe_resources = resources.clone();
-        let mut rewriter = Rewriter::new(
-            &source,
-            &mut probe_document,
-            &mut global_bytes,
-            &mut report,
-            Pass::Probe,
-        )
-        .with_ink(check_ink);
-        let outcome = rewriter.content(
-            content.streams.bytes(),
-            Some(content.operations),
-            &mut probe_resources,
-            GraphicsState::default(),
-            &mut BTreeSet::new(),
-            0,
-        );
-        let page_only = rewriter.streams == 1;
-        let form_labels = std::mem::take(&mut rewriter.form_labels);
-        let inks = std::mem::take(&mut rewriter.inks);
-        let kinds = std::mem::take(&mut rewriter.kinds);
-        match outcome {
-            Ok((probe, _)) => {
-                let probe = probe.encode().map_err(super::conversion)?;
-                let stream = probe_document
-                    .try_add_object(Stream::new(Dictionary::new(), probe))
-                    .map_err(super::conversion)?;
-                if let Ok(page) = probe_document.get_dictionary_mut(id) {
-                    page.set("Contents", stream);
-                    if super::geometry::rotation(&source, id).is_some() {
-                        page.set("Rotate", 0i64);
-                    }
-                    page.set("Resources", probe_resources);
-                }
-                // If the probe found white text that inspection did not,
-                // use the original bounded walk rather than assuming white paper.
-                let painted = painted.unwrap_or_else(|| {
-                    kinds.contains(&"white text")
-                        && Background {
-                            pdf: &source,
-                            bytes: 0,
-                            streams: 0,
-                        }
-                        .content(
-                            content.streams.bytes(),
-                            &[&resources],
-                            &mut BTreeSet::new(),
-                            0,
-                        )
-                });
-                probed.insert(
-                    number,
-                    ProbedPage {
-                        panels: inspection.panels,
-                        inks,
-                        check_ink,
-                        streams: content.streams,
-                        resources,
-                        kinds,
-                        painted,
-                        page_only,
-                        form_labels,
-                    },
+        .collect();
+    // Decode independently. Install probes sequentially so that resource
+    // allocation and document-wide limits remain in physical page order.
+    // Pass expanded pages directly to the consumer, without buffering.
+    let workers = if selected_pages.len() >= 4 {
+        crate::available_parallelism().min(3)
+    } else {
+        1
+    };
+    let original = &source;
+    super::prepare_in_order(
+        &selected_pages,
+        workers,
+        0,
+        || move |number, id| (number, id, super::inspect_page(original, id)),
+        |(number, id, (inspection, inspected))| {
+            let mut report = Report::default();
+            if inspection.incomplete {
+                report.notes.insert(
+                    "content inspection is incomplete; this page's original body is retained",
                 );
-                ids.insert(number, id);
+                reports.insert(number, report);
+                return Ok(());
             }
-            Err(why) => {
-                report.notes.insert(why);
+            let resources = match page_resources(&source, id) {
+                Ok(Some(resources)) => resources.clone(),
+                Ok(None) => Dictionary::new(),
+                Err(_) => {
+                    report.notes.insert("page resources could not be resolved");
+                    reports.insert(number, report);
+                    return Ok(());
+                }
+            };
+            // Inspection decoded the same bounded streams and parsed their
+            // operators. Move the operators into the probe, retaining only the
+            // original bytes for the independent filtering pass.
+            let Some(content) = inspected else {
+                report.notes.insert("page content could not be decoded");
+                reports.insert(number, report);
+                return Ok(());
+            };
+            // Check for paint while the original, bounded operations are still
+            // available. The probe inserts colour operators of its own.
+            let painted = inspection
+                .signals
+                .contains("white text")
+                .then(|| has_background(&source, &resources, &content));
+            let check_ink = background.ink_pages.contains(&number);
+            let mut probe_resources = resources.clone();
+            let mut rewriter = Rewriter::new(
+                &source,
+                &mut probe_document,
+                &mut global_bytes,
+                &mut report,
+                Pass::Probe,
+            )
+            .with_ink(check_ink);
+            let outcome = rewriter.content(
+                content.streams.bytes(),
+                Some(content.operations),
+                &mut probe_resources,
+                GraphicsState::default(),
+                &mut BTreeSet::new(),
+                0,
+            );
+            let page_only = rewriter.streams == 1;
+            let form_labels = std::mem::take(&mut rewriter.form_labels);
+            let inks = std::mem::take(&mut rewriter.inks);
+            let kinds = std::mem::take(&mut rewriter.kinds);
+            match outcome {
+                Ok((probe, _)) => {
+                    let probe = probe.encode().map_err(super::conversion)?;
+                    let stream = probe_document
+                        .try_add_object(Stream::new(Dictionary::new(), probe))
+                        .map_err(super::conversion)?;
+                    if let Ok(page) = probe_document.get_dictionary_mut(id) {
+                        page.set("Contents", stream);
+                        if super::geometry::rotation(&source, id).is_some() {
+                            page.set("Rotate", 0i64);
+                        }
+                        page.set("Resources", probe_resources);
+                    }
+                    // If the probe found white text that inspection did not,
+                    // use the original bounded walk rather than assuming white paper.
+                    let painted = painted.unwrap_or_else(|| {
+                        kinds.contains(&"white text")
+                            && Background {
+                                pdf: &source,
+                                bytes: 0,
+                                streams: 0,
+                            }
+                            .content(
+                                content.streams.bytes(),
+                                &[&resources],
+                                &mut BTreeSet::new(),
+                                0,
+                            )
+                    });
+                    probed.insert(
+                        number,
+                        ProbedPage {
+                            panels: inspection.panels,
+                            inks,
+                            check_ink,
+                            streams: content.streams,
+                            resources,
+                            kinds,
+                            painted,
+                            page_only,
+                            form_labels,
+                            captions: BTreeSet::new(),
+                        },
+                    );
+                    ids.insert(number, id);
+                }
+                Err(why) => {
+                    report.notes.insert(why);
+                }
             }
-        }
-        reports.insert(number, report);
-    }
-    let runs = probe_runs(probe_document, bytes.len(), &mut probed, &ids);
+            reports.insert(number, report);
+            Ok(())
+        },
+    )?;
+    let callouts: BTreeMap<_, _> = pages
+        .pages
+        .iter()
+        .filter_map(|page| {
+            let number = page.number as u32;
+            if page.needs_ocr || probed.get(&number)?.form_labels.is_empty() {
+                return None;
+            }
+            let count = page
+                .markdown
+                .lines()
+                .filter(|l| l.starts_with(CALLOUT))
+                .take(33)
+                .count();
+            (1..=32).contains(&count).then_some((number, count))
+        })
+        .collect();
+    let runs = probe_runs(probe_document, bytes.len(), &mut probed, &ids, &callouts);
     let confirmed = runs
         .as_ref()
         .map(|r| contrast::verify(&source, bytes.len(), &probed, &ids, r, &mut reports))
@@ -478,6 +512,7 @@ pub(super) fn apply(
     // nothing to filter (white text that is visible where it is drawn). A
     // page whose only suspicious runs are invisible ones keeps its signal.
     let mut checked = BTreeSet::new();
+    let mut captions_by_page = BTreeMap::<u32, Vec<&str>>::new();
     let mut quoted: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     // A page that goes to OCR is not read from its text layer: its
     // invisible text (a rejected scan layer) is not quoted.
@@ -490,6 +525,7 @@ pub(super) fn apply(
     for (
         number,
         ProbedPage {
+            captions,
             streams,
             mut resources,
             kinds,
@@ -522,9 +558,15 @@ pub(super) fn apply(
                 super::INVISIBLE_RENDERING => true,
                 "white text" if !painted => true,
                 "white text" => {
-                    let under = run
-                        .zip(frame.as_ref())
-                        .and_then(|(run, frame)| background.under_rotated(run, frame, angle));
+                    let under = run.zip(frame.as_ref()).and_then(|(run, frame)| {
+                        if angle == 0
+                            && captions.contains(&index)
+                            && let Some(mean) = caption_luminance(&mut background, run, frame)
+                        {
+                            return Some(mean);
+                        }
+                        background.under_rotated(run, frame, angle)
+                    });
                     match under {
                         Some(under) if under > super::Background::WHITE => true,
                         Some(under) => {
@@ -534,7 +576,19 @@ pub(super) fn apply(
                                 .get(&(number, index))
                                 .is_some_and(|without| under - without > 1.0 / 255.0)
                             {
-                                edits.insert(index, Edit::FormLabel);
+                                if captions.contains(&index) {
+                                    // Rereading a tiny icon as a full line puts its
+                                    // caption inside the prose. Supply its verified
+                                    // label to the existing callout instead.
+                                    if let Some(item) = run {
+                                        captions_by_page
+                                            .entry(number)
+                                            .or_default()
+                                            .push(&item.text);
+                                    }
+                                } else {
+                                    edits.insert(index, Edit::FormLabel);
+                                }
                             }
                             false
                         }
@@ -644,8 +698,14 @@ pub(super) fn apply(
             .any(|n| (*n as usize) <= super::layout::TITLE_PAGES);
         let reread = rewritten.save_to(&mut buffer).ok().and_then(|_| {
             let mut preview = recheck_title.then(|| super::Background::new(&buffer.bytes));
-            super::extract_pages_inner(&buffer.bytes, max_pages, preview.as_mut(), false, trust)
-                .ok()
+            super::extract_pages_inner(
+                &buffer.bytes,
+                max_pages,
+                preview.as_mut(),
+                Some(&changed),
+                trust,
+            )
+            .ok()
         });
         if let Some((mut reread, _)) = reread {
             if recheck_title {
@@ -713,6 +773,12 @@ pub(super) fn apply(
     for page in &mut pages.pages {
         if complete.contains(&(page.number as u32)) {
             page.visibility_suspect = false;
+            if !page.needs_ocr
+                && page.ocr_layer.is_none()
+                && let Some(labels) = captions_by_page.get(&(page.number as u32))
+            {
+                caption_callouts(&mut page.markdown, labels);
+            }
         }
     }
     remove_warnings(pages, |warning| {
@@ -794,6 +860,49 @@ struct ProbedPage {
     painted: bool,
     page_only: bool,
     form_labels: Vec<usize>,
+    captions: BTreeSet<usize>,
+}
+
+/// Sample a small, isolated caption on the same grid in both
+/// renderings. If the mapping is uncertain, retain the page check.
+fn caption_luminance(
+    background: &mut super::Background<'_>,
+    item: &pdf_inspector::TextItem,
+    frame: &super::geometry::Frame,
+) -> Option<f32> {
+    if !item.width.is_finite()
+        || !item.height.is_finite()
+        || item.width > 256.
+        || item.height > 64.
+        || item.width <= 0.
+        || item.height <= 0.
+    {
+        return None;
+    }
+    let bytes = background.bytes;
+    let session = background
+        .session
+        .get_or_insert_with(|| crate::pdf_raster::PdfRasterSession::open(bytes).ok())
+        .as_ref()?;
+    let n = item.page as usize;
+    let (width, height) = session.page_size(n).ok()?;
+    if (width as f32 - frame.width).abs() >= 1. || (height as f32 - frame.height).abs() >= 1. {
+        return None;
+    }
+    let region = [
+        item.x,
+        frame.height - item.y - item.height,
+        item.x + item.width,
+        frame.height - item.y,
+    ];
+    let rgb = session
+        .render_region(n, super::Background::DPI, region.map(f64::from))
+        .ok()?;
+    let sum = rgb
+        .pixels()
+        .map(|pixel| super::luminance(pixel.0))
+        .sum::<f32>();
+    Some(sum / (rgb.width() * rgb.height()) as f32)
 }
 
 /// Compare whole lines with their own ink removed. Only vertically
@@ -875,7 +984,14 @@ fn muted_form_labels(
         for &index in &probed[&number].form_labels {
             let mut item = runs.get(&number)?.get(&index)?.clone();
             item.page = slot;
-            if let Some(mean) = background.under(&item, &frame) {
+            let value = if probed[&number].captions.contains(&index)
+                && super::geometry::rotation(source, ids[&number]).unwrap_or(0) == 0
+            {
+                caption_luminance(&mut background, &item, &frame)
+            } else {
+                None
+            };
+            if let Some(mean) = value.or_else(|| background.under(&item, &frame)) {
                 means.insert((number, index), mean);
             }
         }
@@ -939,6 +1055,29 @@ fn probe_bytes(
     );
     pages.set("Count", ids.len() as i64);
     pages.remove(b"Parent");
+    // These private copies are used for painted marks and glyph
+    // coordinates only. Navigation and structure references may
+    // otherwise retain every unselected page of a tagged book.
+    let names = probe
+        .get_dict_in_dict(probe.catalog().ok()?, b"Names")
+        .ok()
+        .filter(|n| n.has(b"Dests"))
+        .cloned();
+    let catalog = probe.catalog_mut().ok()?;
+    for key in [
+        b"Outlines".as_slice(),
+        b"Dests",
+        b"StructTreeRoot",
+        b"OpenAction",
+        b"PageLabels",
+        b"Threads",
+    ] {
+        catalog.remove(key);
+    }
+    if let Some(mut names) = names {
+        names.remove(b"Dests");
+        catalog.set("Names", names);
+    }
     probe.prune_objects();
     let mut buffer = BoundedBuffer {
         bytes: Vec::new(),
@@ -954,21 +1093,21 @@ fn probe_bytes(
 // Unlike the source PDF, each rewritten probe page has exactly one
 // short, uncompressed stream. Walk these pages in parallel into the same
 // bounded, page-ordered cache that serves the ordinary reader.
-fn prepare_probe(loaded: &pdf_inspector::LoadedPdf) {
+fn prepare_probe(loaded: &pdf_inspector::LoadedPdf) -> Result<()> {
     let Some(doc) = loaded.as_loaded_by_lopdf() else {
-        return;
+        return Ok(());
     };
     let pages = doc.get_pages();
     let workers = crate::available_parallelism()
         .min(4)
         .min(pages.len().div_ceil(2));
     if workers < 2 || pages.len() > 128 {
-        return;
+        return Ok(());
     }
     let mut total = 0usize;
     for id in pages.values() {
         let Ok(page) = doc.get_dictionary(*id) else {
-            return;
+            return Ok(());
         };
         let Ok(stream) = page
             .get(b"Contents")
@@ -976,22 +1115,23 @@ fn prepare_probe(loaded: &pdf_inspector::LoadedPdf) {
             .and_then(|id| doc.get_object(id))
             .and_then(Object::as_stream)
         else {
-            return;
+            return Ok(());
         };
         total = total.saturating_add(stream.content.len());
         if stream.dict.has(b"Filter")
             || stream.content.len() > 1024 * 1024
             || total > 16 * 1024 * 1024
         {
-            return;
+            return Ok(());
         }
     }
     if total < 64 * 1024 {
-        return;
+        return Ok(());
     }
     super::prepare_in_order(
         &pages,
         workers,
+        2,
         || {
             let mut reader = loaded.page_run_reader();
             move |number, id| {
@@ -1004,8 +1144,36 @@ fn prepare_probe(loaded: &pdf_inspector::LoadedPdf) {
             if let Some(runs) = runs {
                 loaded.keep_prepared_runs(runs);
             }
+            Ok(())
         },
-    );
+    )
+}
+
+const CALLOUT: &str = "> **!** *";
+
+/// A sign and a caption are one icon. Require a single unambiguous
+/// label for all callouts on this page. Never generate label text.
+fn caption_callouts(md: &mut String, labels: &[&str]) {
+    let Some(&first) = labels.first() else { return };
+    if !(3..=14).contains(&first.len())
+        || !first.bytes().all(|b| b.is_ascii_uppercase())
+        || labels.iter().any(|l| *l != first)
+        || md.lines().filter(|l| l.starts_with(CALLOUT)).count() != labels.len()
+    {
+        return;
+    }
+    let mut out = String::with_capacity(md.len());
+    for line in md.split_inclusive('\n') {
+        if let Some(tail) = line.strip_prefix(CALLOUT) {
+            out.push_str("> **! ");
+            out.push_str(first);
+            out.push_str("** *");
+            out.push_str(tail);
+        } else {
+            out.push_str(line);
+        }
+    }
+    *md = out;
 }
 
 /// Only the probed pages are written and read: the probe document's page
@@ -1015,6 +1183,7 @@ fn probe_runs(
     input_bytes: usize,
     probed: &mut BTreeMap<u32, ProbedPage>,
     ids: &BTreeMap<u32, ObjectId>,
+    callouts: &BTreeMap<u32, usize>,
 ) -> Option<ProbeRuns> {
     if probed.is_empty() {
         return None;
@@ -1022,12 +1191,13 @@ fn probe_runs(
     let original: Vec<u32> = ids.keys().copied().collect();
     let bytes = probe_bytes(probe, input_bytes, ids)?;
     let loaded = pdf_inspector::LoadedPdf::load_mem(&bytes).ok()?;
-    prepare_probe(&loaded);
+    prepare_probe(&loaded).ok()?;
     let (items, rotations) = loaded
         .text_with_positions_and_rotations(None, pdf_inspector::PositionOptions::new())
         .ok()?;
     let mut runs = ProbeRuns::new();
     let mut rows = BTreeMap::<u32, Vec<_>>::new();
+    let mut icons = BTreeMap::<u32, Vec<(f32, f32, f32)>>::new();
     for mut item in items {
         if rotations.contains_key(&item.page) {
             continue;
@@ -1043,6 +1213,16 @@ fn probe_runs(
             value.checked_sub(1).filter(|&i| i < page.kinds.len())
         });
         if !page.form_labels.is_empty() && item.font_size > 0. && !item.text.trim().is_empty() {
+            if item.text.trim() == "!"
+                && item.is_bold
+                && item.font_size >= 10.0
+                && callouts.contains_key(&number)
+            {
+                let found = icons.entry(number).or_default();
+                if found.len() < 33 {
+                    found.push((item.x + item.width * 0.5, item.y, item.font_size));
+                }
+            }
             rows.entry(number).or_default().push((
                 item.y,
                 item.y + item.height,
@@ -1105,6 +1285,38 @@ fn probe_runs(
                     .is_some()
             {
                 alone.insert(index);
+            }
+            // The caption below a warning sign may be smaller than
+            // body text. Require the word to be centered, isolated
+            // and already part of the Form. The contrast check still
+            // has to show that removing the word changes the pixels.
+            if let Some(index) = index
+                && let Some(marks) = icons.get(number)
+                && callouts[number] == marks.len()
+                && lines.len() <= 2048
+            {
+                let run = &runs[number][&index];
+                if run.is_bold
+                    && size >= 4.
+                    && size < typical
+                    && (3..=14).contains(&run.text.len())
+                    && run.text.bytes().all(|b| b.is_ascii_uppercase())
+                    && marks.iter().any(|&(x, y, h)| {
+                        (x - (left + right) * 0.5).abs() < size * 0.5
+                            && (size..=size * 2.).contains(&(y - start))
+                            && h >= size * 2.
+                    })
+                    && lines.iter().enumerate().all(|(j, other)| {
+                        j == i
+                            || other.0 >= end
+                            || other.1 <= start
+                            || other.4 > right + gap
+                            || other.5 + gap < left
+                    })
+                {
+                    alone.insert(index);
+                    page.captions.insert(index);
+                }
             }
             previous = previous.max(stop);
         }
@@ -1716,5 +1928,110 @@ mod position_tests {
         );
         assert_eq!(before.font, after.font);
         assert!(after.font.contains("Bold"));
+    }
+
+    #[test]
+    fn only_verified_identical_icon_captions_extend_a_callout() {
+        let note = "> **!** *Confirm the amount.*";
+        let md = format!("{note}\n\n{note}\n\nKeep **!** in prose.");
+        for labels in [
+            vec!["ATTENTION"],
+            vec!["ATTENTION", "NOTICE"],
+            vec!["*tag*", "*tag*"],
+        ] {
+            let mut out = md.clone();
+            caption_callouts(&mut out, &labels);
+            assert_eq!(out, md);
+        }
+        let mut out = md.clone();
+        caption_callouts(&mut out, &["NOTICE", "NOTICE"]);
+        assert_eq!(out, md.replace("> **!**", "> **! NOTICE**"));
+    }
+
+    #[test]
+    fn the_original_catalog_survives_a_probe_without_navigation() {
+        use lopdf::dictionary;
+        let bytes = super::super::sanitize_tests::fixture(
+            &[b"BT /F1 12 Tf 32 640 Td (Reading order) Tj ET".to_vec()],
+            &[],
+        );
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        let ids = doc.get_pages();
+        let other = doc.add_object(dictionary! {"Type"=>"Page"});
+        let names = doc.add_object(dictionary! {"Dests"=>other,"EmbeddedFiles"=>dictionary!{}});
+        let catalog = doc.catalog_mut().unwrap();
+        catalog.set("Outlines", other);
+        catalog.set("StructTreeRoot", other);
+        catalog.set("Names", names);
+        catalog.set("OCProperties", dictionary! {});
+        let probe = probe_bytes(doc.clone(), bytes.len(), &ids).unwrap();
+        let loaded = Document::load_mem(&probe).unwrap();
+        let view = loaded.catalog().unwrap();
+        assert!(!view.has(b"Outlines") && !view.has(b"StructTreeRoot"));
+        assert!(view.has(b"OCProperties"));
+        let left = loaded.get_dict_in_dict(view, b"Names").unwrap();
+        assert!(left.has(b"EmbeddedFiles") && !left.has(b"Dests"));
+        assert!(!loaded.objects.contains_key(&other));
+        assert!(doc.catalog().unwrap().has(b"Outlines"));
+        assert!(doc.get_dictionary(names).unwrap().has(b"Dests"));
+        assert_eq!(loaded.get_pages().len(), 1);
+    }
+
+    #[test]
+    fn page_preparation_stops_on_the_first_consumer_error() {
+        let pages = (1..=15).map(|n| (n, (n, 0))).collect();
+        for workers in [1, 3] {
+            let mut seen = Vec::new();
+            let result = super::super::prepare_in_order(
+                &pages,
+                workers,
+                0,
+                || |n, id| (n, id),
+                |(n, id)| {
+                    assert_eq!(n, id.0);
+                    if n == 5 {
+                        return Err(Error::Config("fixture failure".into()));
+                    }
+                    seen.push(n);
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(seen, vec![1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn a_covered_caption_cannot_leak_through_a_visible_warning_sign() {
+        use super::super::{Background, Trust, extract_pages_inner};
+        let line = "> **!** *Observe the printed instructions.*";
+        for (mask, visible) in [("", true), ("0 g 70 575 45 12 re f", false)] {
+            let form = format!(
+                "q 0 g 70 575 45 40 re f 1 g BT /F2 18 Tf 88 588 Td (!) Tj ET BT /F2 5 Tf 81.4 581 Td (NOTICE) Tj ET {mask} Q"
+            );
+            let body=b"BT /F1 12 Tf 30 720 Td (First ordinary line containing instructions.) Tj 0 -20 Td (Read the following carefully.) Tj 0 -20 Td (Another text item beside an icon.) Tj 0 -20 Td (The label below is a rendering test.) Tj ET /Panel Do";
+            let bytes = super::super::sanitize_tests::fixture(
+                &[body.to_vec()],
+                &[("Panel", form.into_bytes(), None)],
+            );
+            let trust = Trust::default();
+            let mut background = Background::new(&bytes);
+            let (mut pages, source) =
+                extract_pages_inner(&bytes, None, Some(&mut background), None, &trust).unwrap();
+            assert!(pages.pages[0].visibility_suspect);
+            // Supply just the output of the book layout step. The actual
+            // icon text still has to be verified from the rendered Form.
+            pages.pages[0].markdown = line.to_owned();
+            apply(background, None, Mode::Warn, &mut pages, &trust, source).unwrap();
+            assert_eq!(
+                pages.pages[0].markdown.contains("! NOTICE"),
+                visible,
+                "{:?}",
+                pages.pages[0].markdown
+            );
+            if !visible {
+                assert!(!pages.pages[0].markdown.contains("NOTICE"));
+            }
+        }
     }
 }

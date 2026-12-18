@@ -4,6 +4,8 @@ PDF extraction runs natively in Rust (`pdf-inspector` for text/layout and reliab
 
 For eligible searchable scans, the reader uses the gap between two dense prose columns to recover reading order. For individually positioned words, this requires a continuous gap through the body of the page. When it recognises a regular sequence of marginal line numbers in the gap, the Markdown source retains their labels and vertical positions in a `<!-- Source lines (number@PDF-y): … -->` comment. Positions use the PDF page coordinate system. Labels may have gaps or misread digits. Check the page image when citing by line number. Wide elements spanning the gap and complex tables can still make the reading order ambiguous.
 
+In bookmarked books with two distinct columns, the reader can restore column order when the letters of every block match the printed columns. A table moves as one block. Separate bullet markers can restore list boundaries, and a bold margin label beside an italic note can become a block quote. Check the original when a table spans both columns or the text layer has gaps.
+
 For embedded fonts with missing character maps, the reader can identify some Latin Modern and AR PL UKai subsets and some Roboto ligatures by glyph shape. It can also correct stale character names in some older Polish Type 1 fonts when the letter shapes match within the font. Unrecognised fonts and incorrect text behind scans can still yield errors.
 
 The reader can recover heading levels from bookmarks that match visible headings. If a prominent cover title appears again on the first bookmarked page, directly above a smaller top-level section heading, both copies can appear as level-one headings (`#`). The section below starts at level two (`##`).
@@ -23,7 +25,7 @@ For some CJK publications the reader also separates cover titles from author lin
 | `remove` | Same as `warn`, plus strips unverifiable white text and inspects ambiguous paint (soft masks, blending, unsupported color spaces), reporting filtered run counts per page. |
 
 - On a solid panel, even opaque black text can disappear. In `warn` and `remove`, the reader compares the page with the candidate text muted and with contrasting ink. It only drops a matching run when muting it leaves the rendering unchanged and a control shows the glyphs in the expected position. This check can miss complex backgrounds, unusual colors, and pages that exceed the rendering budget.
-- The reader can recover a visibly bright label in a PDF Form XObject when it is at least as large as typical text and stands on its own line or clearly apart from other text on the same line. Small markers and uncertain positions keep the native reader's behavior.
+- The reader can recover a visibly bright label in a PDF Form XObject when it is at least as large as typical text and stands on its own line or clearly apart from other text on the same line. For warning icons, a smaller uppercase caption may join the exclamation mark at the start of the note if its position is unambiguous and removing the caption changes the rendered pixels. Unverified captions may be omitted.
 - Visible duplicates of the same words are retained; text show advances/clipping stay intact so visible text alignment is preserved.
 - Accepted searchable-scan OCR layers are not stripped by `pdf_sanitize`. Bounded text filtering is not a full PDF sanitizer (does not inspect attachments, annotations, links, or visible prompt injections); use `--ocr` when pixels must be the sole text source.
 

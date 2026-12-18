@@ -362,17 +362,53 @@ fn trailing_imprint(md: &mut String, outline: &super::Outline, page: u32, physic
     }
 }
 
+/// An index entry can be appended to a question in a bookmark. Use
+/// only its depth and only for a separately typeset question already
+/// present as a heading on this page.
+fn question_level(
+    titles: &std::collections::BTreeMap<String, usize>,
+    key: &str,
+    items: &[TextItem],
+    body: f32,
+) -> Option<usize> {
+    if !key.ends_with(['?', '？'])
+        || key.chars().take(6).count() < 6
+        || key.len() > 512
+        || items.len() > 2048
+    {
+        return None;
+    }
+    let mut labels = titles
+        .range(key.to_owned()..)
+        .take_while(|(s, _)| s.starts_with(key));
+    let (label, &level) = labels.next()?;
+    if labels.next().is_some() || level < 2 || !label[key.len()..].starts_with(char::is_uppercase) {
+        return None;
+    }
+    items
+        .iter()
+        .any(|i| {
+            i.is_bold
+                && i.font_size > body * 1.2
+                && i.text.len() <= 1024
+                && super::valid(i)
+                && heading_key(i.text.chars()) == key
+        })
+        .then_some(level)
+}
+
 impl Layout {
     pub(in super::super) fn numbered_targets(&self, items: &[TextItem], md: &mut String) {
         if self.faces.outline.pages.is_empty() && !md.contains("```") && !md.contains("~~~") {
             section_prefixes(items, &self.faces, md);
         }
     }
-    pub(in super::super) fn publication(
+    pub(in super::super) fn publication<'a>(
         &self,
         number: u32,
         md: &mut String,
         physical: Option<&str>,
+        positioned: impl FnOnce() -> Option<(super::Frame, std::borrow::Cow<'a, [TextItem]>)>,
     ) {
         let outline = &self.faces.outline;
         if md.len() > 512 * 1024 || md.contains("```") || md.contains("~~~") {
@@ -408,6 +444,20 @@ impl Layout {
             super::links::underlined(md, items, outline);
         }
         list_lines(md);
+        let evidence = if number > 1
+            && md.len() <= 64 * 1024
+            && (!md.contains('|')
+                || md.contains(" • ")
+                || md.contains("** *")
+                || md.contains("**\n\n*"))
+        {
+            positioned()
+        } else {
+            None
+        };
+        if let Some((frame, items)) = &evidence {
+            super::book_flow::restore(md, items, *frame);
+        }
         let mut out = String::with_capacity(md.len());
         for line in md.split('\n') {
             if line.is_empty() && out.ends_with('\n') {
@@ -419,7 +469,12 @@ impl Layout {
             if let Some(titles) = sections
                 && let Some(printed) = name(line)
                 && (heading(line).is_some() || line.starts_with("**"))
-                && let Some(level) = titles.get(&heading_key(printed.chars()))
+                && let Some(level) = {
+                    let key = heading_key(printed.chars());
+                    titles.get(&key).copied().or_else(|| {
+                        question_level(titles, &key, &evidence.as_ref()?.1, self.faces.body)
+                    })
+                }
             {
                 out.push_str(&"#".repeat((level + 1).min(6)));
                 out.push(' ');
@@ -722,5 +777,19 @@ mod tests {
         let before = mismatch.clone();
         coalesce(&mut mismatch, &titles, &[]);
         assert_eq!(mismatch, before);
+    }
+
+    #[test]
+    fn index_suffix_cannot_add_text_or_promote_ambiguous_questions() {
+        use super::super::structure_tests::run;
+        let mut titles =
+            std::collections::BTreeMap::from([("WhoMayJoin?Indexentry".to_owned(), 2)]);
+        let mut items = [run("Who May Join?", 50., 680., 120., 17., "BodyBold")];
+        assert_eq!(question_level(&titles, "WhoMayJoin?", &items, 11.), Some(2));
+        items[0].is_bold = false;
+        assert_eq!(question_level(&titles, "WhoMayJoin?", &items, 11.), None);
+        items[0].is_bold = true;
+        titles.insert("WhoMayJoin?Other".to_owned(), 3);
+        assert_eq!(question_level(&titles, "WhoMayJoin?", &items, 11.), None);
     }
 }

@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 
 #[path = "book.rs"]
 pub(super) mod book;
+#[path = "book_flow.rs"]
+mod book_flow;
 #[path = "contents.rs"]
 mod contents;
 #[path = "fields.rs"]
