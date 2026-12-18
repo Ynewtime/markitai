@@ -129,6 +129,20 @@ fn a_title_over_two_lines_is_joined() {
 }
 
 #[test]
+fn a_four_line_cover_title_ends_before_the_byline() {
+    let cover = "BT /F1 16 Tf 72 720 Td (Learning Together) Tj ET\n\
+                 BT /F1 16 Tf 72 696 Td (Across Classrooms) Tj ET\n\
+                 BT /F1 16 Tf 72 672 Td (and Communities) Tj ET\n\
+                 BT /F1 16 Tf 72 648 Td (in Coastal Towns) Tj ET\n\
+                 BT /F1 12 Tf 72 590 Td (A. Researcher) Tj ET\n"
+        .to_owned();
+    assert_eq!(
+        title(&[cover, body(740)], None).as_deref(),
+        Some("Learning Together Across Classrooms and Communities in Coastal Towns")
+    );
+}
+
+#[test]
 fn a_year_on_the_cover_is_no_name() {
     let cover = "BT /F1 48 Tf 72 700 Td (2025) Tj ET\n\
                  BT /F1 28 Tf 72 640 Td (Sustainability Highlights) Tj ET\n"

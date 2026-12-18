@@ -37,7 +37,7 @@ No Python, Node.js, or Go runtime is needed for the CLI. CLI release archives (`
 | `--llm`, `--ocr`, `--screenshot` | Enable LLM enhancement, local/VLM OCR, page images (each has `--no-*` inverse) |
 | `--alt`, `--desc`, `--keep-base` | Image alt text, descriptions (`images.json`), keep base `.md` (require `--llm`) |
 | `--profile rag\|obsidian\|okf` | Select [output profile](output.md) |
-| `--text-only` / `--no-text-only` | Images/PDFs: recognized text only (no frontmatter, headings, links, fences; [images](images.md#text-only)) |
+| `--text-only` / `--no-text-only` | For [images and PDFs](images.md#text-only), omit frontmatter, generated image titles, picture links and descriptions. Keep PDF headings and tables. |
 | `--page-markers` / `--no-page-markers` | Keep/omit PDF page & slide comments (default off; overrides `output.page_markers`) |
 | `-s, --strategy` | URL strategy (`auto\|static\|playwright\|defuddle\|jina\|cloudflare`; [fetch](fetch.md)) |
 | `-b, --backend native\|cloudflare` | File conversion backend; `cloudflare` uploads supported files to your account |

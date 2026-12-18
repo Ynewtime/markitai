@@ -20,7 +20,7 @@ markitai <input> [options]
 | `--screenshot-only` | 以截图作为内容来源 |
 | `--ocr` | 识别扫描版 PDF 和图片 |
 | `--pure` | 不写生成的 frontmatter；带 `--llm` 时模型只清洗文本 |
-| `--text-only` | 图片和 PDF：只要识别出的文字，不要 frontmatter、标题、图片链接或描述 |
+| `--text-only` | 省略图片和 PDF 的 frontmatter、自动生成的图片标题、图片链接和描述，保留 PDF 原文中的标题和表格。 |
 | `--no-compress` | 图片保持原始尺寸和格式 |
 
 每个开关都有反向写法，用来撤销预设或配置文件打开的功能：`--no-llm`、`--no-alt`、`--no-desc`、`--no-screenshot`、`--no-screenshot-only`、`--no-ocr`、`--no-pure`、`--no-text-only`、`--compress`（`--preset rich --no-desc`）。同一对开关以最后一个为准。

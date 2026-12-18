@@ -6,7 +6,9 @@ For eligible searchable scans, the reader uses the gap between two dense prose c
 
 For embedded fonts with missing character maps, the reader can identify some Latin Modern and AR PL UKai subsets and some Roboto ligatures by glyph shape. It can also correct stale character names in some older Polish Type 1 fonts when the letter shapes match within the font. Unrecognised fonts and incorrect text behind scans can still yield errors.
 
-The reader can recover heading levels from page bookmarks that match visible headings. For some CJK publications it also separates cover titles from author lines, suppresses page numbers and joins wrapped prose and printed web addresses. A missing character or a label overprinted by another label may still be ambiguous. Check the original page for graph geometry and spatial relationships.
+The reader can recover heading levels from bookmarks that match visible headings. If a prominent cover title appears again on the first bookmarked page, directly above a smaller top-level section heading, both copies can appear as level-one headings (`#`). The section below starts at level two (`##`).
+
+For some CJK publications the reader also separates cover titles from author lines, suppresses page numbers and joins wrapped prose and printed web addresses. A missing character or a label overprinted by another label may still be ambiguous. Check the original page for graph geometry and spatial relationships.
 
 ## Hidden text policy
 
@@ -59,5 +61,5 @@ In `--json` and `-f json` output, PDF items report per-page `page_sources`:
 
 - **Routing:** Under default `ocr.per_page_routing=true`, `--ocr` runs only on pages lacking usable native text (scanned, image-only, garbled, or rejected OCR layers), preserving clean digital pages with their headings, links, and tables. Set `ocr.per_page_routing=false` to OCR every page.
 - **Local vs VLM:** Without `--llm`, pages use [local OCR](ocr.md) (Paddle or macOS Vision). With `--llm`, scanned pages go to the vision model unless `MARKITAI_NO_VLM_OCR=1` forces local OCR text first.
-- **Text only:** `--text-only` omits frontmatter, page headings, and image links, emitting only page text ([images](images.md#text-only)).
+- **Text only** — [`--text-only`](images.md#text-only) keeps headings and tables recovered from the PDF text. It omits frontmatter, picture links and image descriptions.
 - **Rendering & budgets:** Renders at 150 DPI via [PDF rendering](pdf-rendering.md) (auto-scales down via `fitting_dpi` for oversized posters up to 200×200 in. so they fit the 32 MP per-page cap). Screenshots save under `.markitai/screenshots/<file>.pageNNNN.jpg` and pass through configured `image.*` compression. Missing/unreadable pages keep their slot with an explicit warning.

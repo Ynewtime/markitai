@@ -17,7 +17,7 @@ markitai scan.png --ocr --text-only
 markitai scanned.pdf --ocr --text-only -o out/
 ```
 
-`--text-only` (`output.text_only=true`, inverse `--no-text-only`) writes **only** recognized text for standalone images and PDFs: no YAML frontmatter, no generated headings, no image links, no descriptions, and no code fences.
+`--text-only` (`output.text_only=true`, inverse `--no-text-only`) omits YAML frontmatter, generated image titles, picture links and descriptions for standalone images and PDFs. The text retains structure recovered from the document, including PDF headings and tables.
 
 ## Format specifics
 

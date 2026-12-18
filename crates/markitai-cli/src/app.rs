@@ -241,7 +241,7 @@ struct Cli {
     /// Disable pure mode.
     no_pure: bool,
     #[arg(long, overrides_with = "no_text_only", help_heading = ENHANCE_HELP)]
-    /// Images and PDFs: write only the recognised text, without frontmatter, title, picture links or description (--no-text-only disables).
+    /// For images and PDFs, omit frontmatter, generated image titles, picture links and descriptions. Keep PDF headings (--no-text-only disables).
     text_only: bool,
     #[arg(long, overrides_with = "text_only", hide = true)]
     /// Disable text-only output.

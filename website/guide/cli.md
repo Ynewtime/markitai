@@ -20,7 +20,7 @@ The input is a file, a directory, a `.urls` list, a URL or a `.numbers` package.
 | `--screenshot-only` | Screenshots as the content source |
 | `--ocr` | Read scanned PDFs and images |
 | `--pure` | No generated frontmatter; with `--llm` the model only cleans the text |
-| `--text-only` | Pictures and PDFs: only the recognised text, without frontmatter, title, picture links or descriptions |
+| `--text-only` | For images and PDFs, omit frontmatter, generated image titles, picture links and descriptions. Keep PDF headings and tables. |
 | `--no-compress` | Keep images at their original size and format |
 
 Each switch has an opposite that undoes a preset or config file: `--no-llm`, `--no-alt`, `--no-desc`, `--no-screenshot`, `--no-screenshot-only`, `--no-ocr`, `--no-pure`, `--no-text-only`, `--compress` (`--preset rich --no-desc`). The last of a pair wins.

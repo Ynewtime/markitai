@@ -609,6 +609,58 @@ fn only_bookmarks_matching_visible_lines_on_the_target_page_are_headings() {
 }
 
 #[test]
+fn repeated_title_opens_the_first_bookmarked_section_only() {
+    let mut f = faces();
+    f.outline.cover = Some("學習與教學".into());
+    f.outline.add(5, "摘要", 1);
+    f.outline.add(5, "研究背景", 2);
+    f.outline.add(6, "方法", 1);
+    let read = |page, rows: &[(&str, f32)]| {
+        let items = rows
+            .iter()
+            .enumerate()
+            .map(|(n, (text, size))| {
+                let mut item = run(text, 60., 500. - n as f32 * 24., 90., *size, "Book");
+                item.page = page;
+                item
+            })
+            .collect();
+        flow(
+            &lines(items),
+            &[18.],
+            &f,
+            &Bullets(Vec::new()),
+            &Vocab::default(),
+        )
+        .unwrap()
+    };
+    let title = ("學習與教學", 18.);
+    let section = ("摘 要", 12.);
+    assert_eq!(read(1, &[title]), "# 學習與教學");
+    assert_eq!(
+        read(5, &[title, section, ("研究背景", 12.)]),
+        "# 學習與教學\n\n## 摘 要\n\n### 研究背景"
+    );
+    assert_eq!(
+        read(5, &[("學習與", 18.), ("教學", 18.), section]),
+        "# 學習與教學\n\n## 摘 要"
+    );
+    // A running title, a reference in the text or a coincidental match
+    // without a visible top-level section must not start another article.
+    for md in [
+        read(6, &[title, ("方法", 12.)]),
+        read(5, &[("前文", 12.), title, section]),
+        read(5, &[("學習與教學", 12.), section]),
+        read(5, &[title, ("摘要", 18.)]),
+        read(5, &[("學習與教學研究", 18.), section]),
+        read(5, &[title, ("摘要中的一段", 12.)]),
+        read(5, &[title, ("研究背景", 12.)]),
+    ] {
+        assert!(!md.lines().any(|l| l.starts_with("# ")), "{md}");
+    }
+}
+
+#[test]
 fn side_folios_need_a_sequence_and_clear_margin() {
     let mut pages = BTreeMap::new();
     let mut geometry = BTreeMap::new();

@@ -409,7 +409,7 @@ pub(super) const TITLE_PAGES: usize = 3;
 /// How much larger than the body text a title is, at least.
 const TITLE_RATIO: f32 = 1.2;
 /// A title's lines at most, and its characters: more is a paragraph.
-const TITLE_LINES: usize = 3;
+const TITLE_LINES: usize = 4;
 const TITLE_CHARS: usize = 200;
 
 /// A superscript digit or sign, as the extractor fuses a footnote mark
@@ -438,8 +438,8 @@ fn join_title(parts: &[&str]) -> String {
 /// [`TITLE_PAGES`] pages, that names the document (`titles::usable_title`), the title a reader
 /// sees: the largest text at least [`TITLE_RATIO`] times the body size
 /// (the size most of those pages' characters have), on the earliest page
-/// that has such text, with the lines right under it at its size (a
-/// title over two or three lines). Raised footnote marks, text `visible`
+/// that has such text, including up to [`TITLE_LINES`] consecutive lines
+/// at that size. Raised footnote marks, text `visible`
 /// rejects (white on white, outside the page) and a candidate that is
 /// no name (`2025`, a page number, an id) are passed over for the next
 /// one. Text repeated atop every page is not: a policy prints its title
@@ -1488,27 +1488,39 @@ impl Outline {
 
     /// Matching consecutive lines permits a long printed title to wrap.
     /// No match may cross a column, change type size or span a paragraph gap.
-    fn section(&self, lines: &[Line]) -> Option<(usize, usize)> {
+    fn section(&self, lines: &[Line], prominent_start: bool) -> Option<(usize, usize)> {
         if self.pages.is_empty() {
             return None;
         }
         let first = lines.first()?;
         let page = first.items.first()?.page;
         let titles = self.pages.get(&page);
-        let cover = self.cover.as_ref().filter(|_| page == 1);
+        let cover = self
+            .cover
+            .as_ref()
+            .filter(|_| page == 1 || (prominent_start && self.pages.keys().next() == Some(&page)));
         if titles.is_none() && cover.is_none() {
             return None;
         }
+        let line_key = |line: &Line| {
+            (line.items.iter().map(|i| i.text.len()).sum::<usize>() <= 1024)
+                .then(|| heading_key(line.items.iter().flat_map(|i| i.text.chars())))
+        };
+        // The cover title may reappear at the start of the main text.
+        // Distinguish it from a running header by requiring a smaller
+        // top-level section heading immediately below the printed title.
+        let starts_body = |next: &Line| {
+            next.size < first.size && line_key(next).and_then(|key| titles?.get(&key)) == Some(&1)
+        };
         let mut key = String::new();
-        for (n, line) in lines.iter().take(4).enumerate() {
+        for (n, line) in lines.iter().take(TITLE_LINES).enumerate() {
             if (line.size - first.size).abs() > 0.5
                 || (n > 0 && !(0.0..=line.size * 1.9).contains(&(lines[n - 1].y - line.y)))
-                || line.items.iter().map(|i| i.text.len()).sum::<usize>() > 1024
             {
                 break;
             }
-            key.push_str(&heading_key(line.items.iter().flat_map(|i| i.text.chars())));
-            if cover == Some(&key) {
+            key.push_str(&line_key(line)?);
+            if cover == Some(&key) && (page == 1 || lines.get(n + 1).is_some_and(starts_body)) {
                 return Some((1, n));
             }
             if let Some(&level) = titles.and_then(|set| set.get(&key)) {
@@ -2372,7 +2384,10 @@ fn flow(
         } else {
             faces
                 .outline
-                .section(&lines[index..])
+                .section(
+                    &lines[index..],
+                    index == 0 && line.size >= faces.body * TITLE_RATIO,
+                )
                 .or_else(|| matter.as_ref()?.section(index))
                 .map(|(level, more)| {
                     section_end = Some(index + more);

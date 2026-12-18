@@ -534,7 +534,7 @@ const ARGUMENTS: &[(&str, &str, &str)] = &[
     (
         ROOT,
         "text_only",
-        "图片和 PDF：只写出识别到的文字，不含 frontmatter、标题、图片链接和描述（--no-text-only 关闭）",
+        "省略图片和 PDF 的 frontmatter、自动生成的图片标题、图片链接和描述，保留 PDF 原文标题（--no-text-only 关闭）",
     ),
     (ROOT, "keep_base", "增强输出之外，同时保留基础 Markdown"),
     (ROOT, "llm_concurrency", "本次转换共享的最大并发模型请求数"),
