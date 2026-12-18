@@ -28,6 +28,7 @@ pub(crate) use sniff::{
 };
 
 use crate::{Document, Error, Result};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -129,8 +130,15 @@ pub(crate) fn document_extension(extension: &str) -> &str {
 }
 
 pub fn supports_extension(extension: &str) -> bool {
-    let extension = extension.trim_start_matches('.').to_ascii_lowercase();
-    DOCUMENT_EXTENSIONS.contains(&extension.as_str())
+    DOCUMENT_EXTENSIONS.contains(&lower_extension(extension.trim_start_matches('.')).as_ref())
+}
+
+fn lower_extension(extension: &str) -> Cow<'_, str> {
+    if extension.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(extension.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(extension)
+    }
 }
 
 /// One actionable line for a file whose extension cannot be converted: the
@@ -227,12 +235,8 @@ pub fn is_numbers_package_path(path: &Path) -> bool {
 
 /// Extract a local document without modifying the input or writing assets.
 pub fn extract(path: &Path) -> Result<Document> {
-    let extension = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    extract_as(path, &extension)
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    extract_as(path, &lower_extension(extension))
 }
 
 /// `extract`, reading the file as the format `extension` names (lowercase,
@@ -257,9 +261,8 @@ fn extract_as_inner(
     extension: &str,
     mut originals: Option<&mut HashSet<String>>,
 ) -> Result<Document> {
-    let extension = extension.to_owned();
-    if !supports_extension(&extension) {
-        return Err(Error::Unsupported(unsupported_format_message(&extension)));
+    if !supports_extension(extension) {
+        return Err(Error::Unsupported(unsupported_format_message(extension)));
     }
     let mut result = if is_numbers_package_path(path) {
         numbers::extract_directory(path)?
@@ -278,8 +281,8 @@ fn extract_as_inner(
         } else {
             std::fs::read(path)?
         };
-        match extension.as_str() {
-            "txt" | "md" | "markdown" => text::plain(&bytes)?,
+        match extension {
+            "txt" | "md" | "markdown" => text::plain(bytes)?,
             "html" | "htm" | "xhtml" => html::extract_html_bytes(&bytes)?,
             "csv" | "tsv" => {
                 text::delimited_bytes(&bytes, if extension == "tsv" { b'\t' } else { b',' })?
@@ -304,8 +307,8 @@ fn extract_as_inner(
                 None => msg::extract(&bytes)?,
             },
             "numbers" => numbers::extract(&bytes)?,
-            "rst" | "org" | "tex" | "latex" => markup::extract(&text::decode(&bytes)?, &extension)?,
-            _ => native::extract(&bytes, &extension)?,
+            "rst" | "org" | "tex" | "latex" => markup::extract(&text::decode(&bytes)?, extension)?,
+            _ => native::extract(&bytes, extension)?,
         }
     };
     result

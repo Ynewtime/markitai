@@ -916,22 +916,46 @@ fn extract_positioned_text_impl(
     let page_id_to_num: HashMap<ObjectId, u32> =
         pages.iter().map(|(num, &id)| (id, *num)).collect();
 
-    for (page_num, &page_id) in pages.iter() {
-        if let Some(filter) = page_filter {
-            if !filter.contains(page_num) {
-                continue;
+    // markitai: after the stream walk, positioning cached runs is a
+    // per-page computation. Only borrow a complete cache. Falling back
+    // may grow it, read streams, or request invisible text and coverage.
+    let selected = pages
+        .iter()
+        .filter(|(n, _)| page_filter.is_none_or(|set| set.contains(n)));
+    let cached = runs
+        .filter(|_| pages.len() >= 6 && PageRunCache::serves(options))
+        .filter(|_| INVISIBLE_TEXT_PAGES.with(|set| set.borrow().is_empty()))
+        .map(|cache| cache.pages.borrow())
+        .filter(|cache| selected.clone().all(|(n, _)| cache.contains_key(n)));
+    let cells = TABLE_CELL_MCIDS.with(|c| c.borrow().clone());
+    let work = selected.map(|(n, &id)| (n, id, cached.as_ref().map(|cache| &cache[n])));
+    let finish = |(n, id, text): (&u32, ObjectId, Option<&content_stream::PageRunText>)| {
+        let finished = text.map(|text| {
+            with_shared_table_cells(cells.clone(), || {
+                let (items, gid, rotation, invisible, coverage) =
+                    content_stream::PageRuns::cached(text.clone()).finish(options);
+                debug_assert!(coverage.is_empty());
+                (items, gid, rotation, invisible)
+            })
+        });
+        (*n, id, finished)
+    };
+    for (ref page_num, page_id, finished) in crate::render_in_order(work, finish, cached.is_some())
+    {
+        let page_result = match finished {
+            Some((items, gid, rotation, invisible)) => {
+                Ok((items, gid, rotation, invisible, Vec::new()))
             }
-        }
-        // markitai: through the page-run cache when the reading has one.
-        let page_result = read_page_text(
-            doc,
-            page_id,
-            *page_num,
-            font_cmaps,
-            options,
-            &mut style_cache,
-            runs,
-        );
+            None => read_page_text(
+                doc,
+                page_id,
+                *page_num,
+                font_cmaps,
+                options,
+                &mut style_cache,
+                runs,
+            ),
+        };
         let (
             (mut items, mut rects, mut lines),
             has_gid_fonts,
@@ -1608,12 +1632,24 @@ impl FragmentLine {
 /// it fixes agrees with the lines made here.
 fn group_indices_into_lines(items: &[TextItem]) -> Vec<Vec<usize>> {
     let mut lines: Vec<FragmentLine> = Vec::new();
+    // markitai: In an invisible transcript with explicit word boxes,
+    // the line in one column can be within the baseline window of
+    // two lines in the other. Don't bridge their equal-sized words.
+    // Keep the normal grouping for glyph runs and raised/lowered type.
+    let boxed = items.iter().all(|i| {
+        !matches!(i.item_type, ItemType::Text)
+            || (i.render_mode == Some(3) && i.text.ends_with(' '))
+    });
     for (index, item) in items.iter().enumerate() {
         let em = line_em(item);
-        match lines
-            .iter_mut()
-            .find(|line| line.admits(item.page, item.y, em))
-        {
+        match lines.iter_mut().find(|line| {
+            line.admits(item.page, item.y, em)
+                && (!boxed
+                    || line.baselines.iter().all(|&(y, size)| {
+                        (em - size).abs() > LINE_BASELINE_RECORD_SPACING
+                            || (item.y - y).abs() < baseline_tolerance(em, size)
+                    }))
+        }) {
             Some(line) => line.push(index, item, em),
             None => lines.push(FragmentLine {
                 page: item.page,
@@ -2404,8 +2440,7 @@ fn glyph_gap_floor(sorted: &mut [f32]) -> Option<f32> {
 thread_local! {
     /// markitai: the `(page, MCID)` pairs of a tagged PDF's table cells while
     /// per-page Markdown extracts its text (see `with_table_cells`).
-    static TABLE_CELL_MCIDS: std::cell::RefCell<HashSet<(u32, i64)>> =
-        std::cell::RefCell::new(HashSet::new());
+    static TABLE_CELL_MCIDS: std::cell::RefCell<TableCells> = Default::default();
 }
 
 /// Run a text extraction knowing the structure tree's table cells
@@ -2413,10 +2448,22 @@ thread_local! {
 /// item: a merged item keeps only the first run's MCID, and the structure
 /// tree would find the next cell empty.
 pub(crate) fn with_table_cells<T>(cells: HashSet<(u32, i64)>, run: impl FnOnce() -> T) -> T {
-    let previous = TABLE_CELL_MCIDS.with(|set| set.replace(cells));
-    let result = run();
-    TABLE_CELL_MCIDS.with(|set| set.replace(previous));
-    result
+    with_shared_table_cells(std::sync::Arc::new(cells), run)
+}
+
+type TableCells = std::sync::Arc<HashSet<(u32, i64)>>;
+
+// Parallel page merges need the calling extraction's MCID boundaries
+// even when the worker is handling a nested task for another document.
+fn with_shared_table_cells<T>(cells: TableCells, run: impl FnOnce() -> T) -> T {
+    struct Restore(TableCells);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TABLE_CELL_MCIDS.with(|set| std::mem::swap(&mut *set.borrow_mut(), &mut self.0));
+        }
+    }
+    let _restore = Restore(TABLE_CELL_MCIDS.with(|set| set.replace(cells)));
+    run()
 }
 
 /// Whether two runs belong to two different table cells of the structure
@@ -2933,8 +2980,16 @@ fn merge_page_text_items(
                         (Some('+' | '-'), Some(c)) => c.is_ascii_digit(),
                         _ => false,
                     };
+                // markitai: a pair exactly at the tracking threshold
+                // must not change spelling when translated on the page.
+                // Subtracting two large coordinates loses low bits. Only
+                // allow a few ulps and cap that tolerance in font units.
+                let clear_gap = gap > effective_threshold
+                    && gap - effective_threshold
+                        > (next.x.abs().max(end_x.abs()) * (2.0 * f32::EPSILON))
+                            .min(first.font_size.abs() * 0.0001);
                 if !small_caps_join
-                    && (needs_bullet_space || (gap > effective_threshold && !numeric_boundary))
+                    && (needs_bullet_space || (clear_gap && !numeric_boundary))
                     && !explicit_bold_space
                     && !text.ends_with(char::is_whitespace)
                 {
@@ -3179,6 +3234,58 @@ mod tests {
     }
 
     #[test]
+    fn translating_a_word_cannot_turn_tracking_into_a_space() {
+        for x in [0., 103., 301., 756., 1200.] {
+            let combine = |gap: f32| {
+                let left = make_merge_item("F", x, 7.);
+                let right = make_merge_item("orms", x + 7. + gap, 25.);
+                let merged = merge_text_items(vec![left, right]);
+                assert_eq!(merged.len(), 1);
+                merged[0].text.clone()
+            };
+            assert_eq!(combine(12. * 0.08), "Forms", "x={x}");
+            assert_eq!(combine(12. * 0.08 + 0.01), "F orms", "x={x}");
+            assert_eq!(combine(4.), "F orms", "x={x}");
+        }
+    }
+
+    #[test]
+    fn table_boundaries_are_scoped_to_the_job_even_after_unwind() {
+        let mut left = make_merge_item("one", 20., 20.);
+        let mut right = make_merge_item("two", 42., 20.);
+        left.mcid = Some(1);
+        right.mcid = Some(2);
+        let cells = std::sync::Arc::new(HashSet::from([(1, 1), (1, 2)]));
+        assert!(!separate_cells(&left, &right));
+        with_shared_table_cells(cells.clone(), || {
+            assert!(separate_cells(&left, &right));
+            let caught = std::panic::catch_unwind(|| {
+                with_table_cells(HashSet::new(), || {
+                    assert!(!separate_cells(&left, &right));
+                    panic!("test nested failure");
+                });
+            });
+            assert!(caught.is_err());
+            assert!(separate_cells(&left, &right));
+            let boundaries = crate::render_in_order(
+                0..65,
+                |n| {
+                    let table = if n % 2 == 0 {
+                        cells.clone()
+                    } else {
+                        Default::default()
+                    };
+                    with_shared_table_cells(table, || separate_cells(&left, &right))
+                },
+                true,
+            );
+            assert!(boundaries.eq((0..65).map(|n| n % 2 == 0)));
+            assert!(separate_cells(&left, &right));
+        });
+        assert!(!separate_cells(&left, &right));
+    }
+
+    #[test]
     fn tracked_caps_run_collapses_to_word() {
         // Display tracking: every letter gap (0.19 em) clears the fixed
         // space threshold — without the run-local floor this reads "H O W".
@@ -3266,6 +3373,36 @@ mod tests {
         let merged = merge_text_items(items);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "北京时事");
+    }
+
+    #[test]
+    fn transcript_word_boxes_dont_bridge_adjacent_lines() {
+        let mut items = vec![];
+        for (x, y) in [
+            (30., 100.),
+            (300., 104.),
+            (300., 96.),
+            (340., 104.),
+            (340., 96.),
+        ] {
+            let mut item = make_merge_item("word ", x, 32.);
+            item.y = y;
+            item.render_mode = Some(3);
+            items.push(item);
+        }
+        let lines = group_indices_into_lines(&items);
+        assert_eq!(lines, vec![vec![0, 1, 3], vec![2, 4]]);
+        // Visible runs can be sub- and superscripts.
+        for item in &mut items {
+            item.render_mode = None;
+        }
+        assert_eq!(group_indices_into_lines(&items), vec![vec![0, 1, 2, 3, 4]]);
+        // Individual glyphs do not identify word positions.
+        for item in &mut items {
+            item.render_mode = Some(3);
+            item.text = "x".into();
+        }
+        assert_eq!(group_indices_into_lines(&items), vec![vec![0, 1, 2, 3, 4]]);
     }
 
     fn make_merge_item(text: &str, x: f32, width: f32) -> TextItem {

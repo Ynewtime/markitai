@@ -88,6 +88,9 @@ enum Capture {
 struct CharState {
     style: Style,
     font: Option<i32>,
+    /// markitai: `\cchsN` selects the current run's byte encoding, even
+    /// when that differs from its font or the document's code page.
+    run_encoding: Option<&'static encoding_rs::Encoding>,
     uc_skip: u32,
     in_table: bool,
     itap: usize,
@@ -135,6 +138,7 @@ impl Default for CharState {
         CharState {
             style: Style::PLAIN,
             font: None,
+            run_encoding: None,
             uc_skip: 1,
             in_table: false,
             itap: 1,
@@ -402,7 +406,7 @@ impl MathState {
     fn word(&mut self, name: &str, param: Option<i32>) {
         let Some((_, elem)) = self.open.last_mut() else { return };
         if elem.local.is_empty() {
-            elem.local = name.to_string();
+            elem.local = name.into();
             return;
         }
         let mut prop = math_elem(name);
@@ -433,7 +437,7 @@ impl MathState {
 fn math_elem(local: &str) -> Element {
     Element {
         ns: Some(Rc::from(ns::M)),
-        local: local.to_string(),
+        local: local.into(),
         attrs: Vec::new(),
         children: Vec::new(),
     }
@@ -978,6 +982,19 @@ impl<'a> Parser<'a> {
                 }
             }
             "uc" => self.state.uc_skip = param.unwrap_or(1).max(0) as u32,
+            "cchs" => {
+                // DEFAULT_CHARSET returns to the current font, which
+                // can have a more specific code page than the document.
+                if param == Some(1) {
+                    self.flush_pending();
+                    self.state.run_encoding = None;
+                } else if let Some(encoding) =
+                    param.and_then(|cs| tables::run_encoding(cs, self.decoder.default_encoding))
+                {
+                    self.flush_pending();
+                    self.state.run_encoding = Some(encoding);
+                }
+            }
             "f" => {
                 self.flush_pending();
                 self.state.font = param;
@@ -995,6 +1012,7 @@ impl<'a> Parser<'a> {
                 let font = self.state.font;
                 self.state.style = Style::PLAIN;
                 self.state.font = font;
+                self.state.run_encoding = None;
                 self.state.script = None;
                 self.state.size = 24;
                 self.state.hidden = false;
@@ -1632,7 +1650,10 @@ impl<'a> Parser<'a> {
     }
 
     fn flush_pending(&mut self) {
-        let encoding = self.state.font.and_then(|f| self.prelude.fonts.get(&f).copied());
+        let encoding = self
+            .state
+            .run_encoding
+            .or_else(|| self.state.font.and_then(|f| self.prelude.fonts.get(&f).copied()));
         // markitai: a symbol font's bytes are its glyphs (Word writes a
         // Wingdings square bullet as `\'a7`, not `§`); those the DOCX
         // reader's table maps become their characters, the rest decode as
@@ -2145,6 +2166,25 @@ mod tests {
             panic!("expected an origin cell")
         };
         &cell.blocks
+    }
+
+    #[test]
+    fn explicit_run_charset_follows_groups_and_plain_resets_the_override() {
+        let src = r"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0\fnil\fcharset0 Arial;}}\f0 \'f8{\cchs186 \'f8{\cchs204 \'f8}\'f8}\'f8\cchs186 \'fb\plain \'fb\par}";
+        assert_eq!(markdown(src), "øųшųøūû\n");
+        let src = r"{\rtf1\ansi\ansicpg1252\cchs134 \'d6\'d0\'ce\'c4{\cchs0 \'bd}\'d6\'d0\par}";
+        assert_eq!(markdown(src), "中文½中\n");
+    }
+
+    #[test]
+    fn a_font_codepage_wins_in_either_order_and_stays_local_to_the_font() {
+        let src = r"{\rtf1\ansi\ansicpg1252{\fonttbl
+{\f0\fnil\cpg1257\fcharset0 A;}
+{\f1\fnil\fcharset0\cpg1257 B;}
+{\f2\fnil\cpg0\fcharset0{\*\fontfile\cpg1257 Alt;} C;}
+{\f3\fnil\cpg99999\fcharset204 D;}}
+\f0 \'f8\f1 \'f8\cchs0 \'f8\cchs1 \'f8\f2 \'f8\f3 \'f8\par}";
+        assert_eq!(markdown(src), "ųųøųøш\n");
     }
 
     // markitai: charset 0 is Windows-1252 under any `\ansicpg`.

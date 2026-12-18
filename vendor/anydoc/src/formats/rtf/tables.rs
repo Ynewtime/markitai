@@ -113,7 +113,7 @@ pub struct StyleDef {
 
 #[derive(Debug, Default)]
 pub struct Prelude {
-    /// Font number -> encoding, from `\fcharsetN`.
+    /// Font number -> encoding, from `\cpgN` or `\fcharsetN`.
     pub fonts: HashMap<i32, &'static encoding_rs::Encoding>,
     /// markitai: the numbers of the monospaced fonts (see
     /// [`crate::shared::code`]).
@@ -131,8 +131,7 @@ pub fn parse_prelude(bytes: &[u8], default_encoding: &'static encoding_rs::Encod
     let mut prelude = Prelude::default();
 
     for group in destination_groups(bytes, "fonttbl") {
-        parse_fonttbl(group, &mut prelude.fonts, default_encoding);
-        mono_fonts(group, &mut prelude.mono_fonts, &mut prelude.symbol_fonts, default_encoding);
+        parse_fonttbl(group, &mut prelude, default_encoding);
     }
     for group in destination_groups(bytes, "stylesheet") {
         parse_stylesheet(group, &mut prelude.styles, default_encoding);
@@ -184,28 +183,6 @@ impl LevelTextCollector {
     }
 }
 
-fn parse_fonttbl(
-    group: &[u8],
-    fonts: &mut HashMap<i32, &'static encoding_rs::Encoding>,
-    default_encoding: &'static encoding_rs::Encoding,
-) {
-    let mut lexer = Lexer::new(group);
-    let mut current: Option<i32> = None;
-    while let Some(token) = lexer.next_token() {
-        if let Token::Word { name, param } = token {
-            match name {
-                "f" => current = param,
-                "fcharset" => {
-                    if let (Some(f), Some(cs)) = (current, param) {
-                        fonts.insert(f, charset_encoding(cs, default_encoding));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 /// markitai: a font the font table is declaring.
 struct FontDecl {
     id: i32,
@@ -215,6 +192,7 @@ struct FontDecl {
     /// The name ended at its `;`.
     named: bool,
     charset: Option<i32>,
+    codepage: Option<&'static encoding_rs::Encoding>,
     /// Declared fixed-pitch: `\fmodern` or `\fprq1`.
     fixed: bool,
 }
@@ -228,27 +206,33 @@ struct FontDecl {
 ///
 /// It also notes the symbol fonts whose bytes the DOCX reader's table maps
 /// to Unicode (`Symbol`, `Wingdings`), by the font's lowercase name.
-fn mono_fonts(
+fn parse_fonttbl(
     group: &[u8],
-    mono: &mut HashSet<i32>,
-    symbols: &mut HashMap<i32, &'static str>,
+    prelude: &mut Prelude,
     default_encoding: &'static encoding_rs::Encoding,
 ) {
-    let mut finish = |font: FontDecl, mono: &mut HashSet<i32>| {
+    // markitai: only a code page at the depth of this font counts.
+    // An embedded font file may have its own `\cpgN`. An explicit
+    // supported font code page takes precedence over `\fcharsetN`.
+    let mut finish = |font: FontDecl| {
         let encoding = font
-            .charset
-            .map_or(default_encoding, |charset| charset_encoding(charset, default_encoding));
+            .codepage
+            .or_else(|| font.charset.and_then(|cs| run_encoding(cs, default_encoding)));
+        if let Some(encoding) = encoding {
+            prelude.fonts.insert(font.id, encoding);
+        }
+        let encoding = encoding.unwrap_or(default_encoding);
         let (name, _, _) = encoding.decode(&font.name);
         let name = name.trim();
         let cjk =
             font.charset.is_some_and(|charset| matches!(charset, 128 | 129 | 130 | 134 | 136));
         if is_monospace(name) || (font.fixed && !cjk && is_fixed_pitch_code_face(name)) {
-            mono.insert(font.id);
+            prelude.mono_fonts.insert(font.id);
         }
         if let Some(symbol) =
             ["symbol", "wingdings"].into_iter().find(|symbol| name.eq_ignore_ascii_case(symbol))
         {
-            symbols.insert(font.id, symbol);
+            prelude.symbol_fonts.insert(font.id, symbol);
         }
     };
     let mut lexer = Lexer::new(group);
@@ -262,12 +246,12 @@ fn mono_fonts(
                 if current.as_ref().is_some_and(|font| font.depth > depth)
                     && let Some(font) = current.take()
                 {
-                    finish(font, mono);
+                    finish(font);
                 }
             }
             Token::Word { name: "f", param: Some(id) } => {
                 if let Some(font) = current.take() {
-                    finish(font, mono);
+                    finish(font);
                 }
                 current = Some(FontDecl {
                     id,
@@ -275,6 +259,7 @@ fn mono_fonts(
                     name: Vec::new(),
                     named: false,
                     charset: None,
+                    codepage: None,
                     fixed: false,
                 });
             }
@@ -284,6 +269,9 @@ fn mono_fonts(
                         "fmodern" => font.fixed = true,
                         "fprq" => font.fixed |= param == Some(1),
                         "fcharset" => font.charset = param,
+                        "cpg" => {
+                            font.codepage = param.and_then(|n| known_codepage(n as u32));
+                        }
                         _ => {}
                     }
                 }
@@ -303,7 +291,7 @@ fn mono_fonts(
         }
     }
     if let Some(font) = current {
-        finish(font, mono);
+        finish(font);
     }
 }
 
@@ -613,11 +601,14 @@ fn marker_for_nfc(nfc: i32) -> Option<MarkerKind> {
 /// the bytes of its charset-0 fonts in 1252 (`Apple\'92s`, `\'bd` for ½),
 /// and the code page turned them into CJK characters. Charset 77 is Mac
 /// Roman.
-fn charset_encoding(
+///
+/// markitai: `\cchsN` uses the `\fcharsetN` numbers. Ignore an unrecognised
+/// override instead of losing the encoding of a valid font or enclosing run.
+pub(super) fn run_encoding(
     charset: i32,
     default_encoding: &'static encoding_rs::Encoding,
-) -> &'static encoding_rs::Encoding {
-    match charset {
+) -> Option<&'static encoding_rs::Encoding> {
+    Some(match charset {
         0 => encoding_rs::WINDOWS_1252,
         1 => default_encoding,
         77 => encoding_rs::MACINTOSH,
@@ -634,18 +625,23 @@ fn charset_encoding(
         204 => encoding_rs::WINDOWS_1251,
         222 => encoding_rs::WINDOWS_874,
         238 => encoding_rs::WINDOWS_1250,
-        _ => default_encoding,
-    }
+        _ => return None,
+    })
 }
 
 pub fn codepage_encoding(cp: u32) -> &'static encoding_rs::Encoding {
-    match cp {
+    known_codepage(cp).unwrap_or(encoding_rs::WINDOWS_1252)
+}
+
+fn known_codepage(cp: u32) -> Option<&'static encoding_rs::Encoding> {
+    Some(match cp {
         932 => encoding_rs::SHIFT_JIS,
         936 => encoding_rs::GBK,
         949 => encoding_rs::EUC_KR,
         950 => encoding_rs::BIG5,
         1250 => encoding_rs::WINDOWS_1250,
         1251 => encoding_rs::WINDOWS_1251,
+        1252 => encoding_rs::WINDOWS_1252,
         1253 => encoding_rs::WINDOWS_1253,
         1254 => encoding_rs::WINDOWS_1254,
         1255 => encoding_rs::WINDOWS_1255,
@@ -653,8 +649,8 @@ pub fn codepage_encoding(cp: u32) -> &'static encoding_rs::Encoding {
         1257 => encoding_rs::WINDOWS_1257,
         1258 => encoding_rs::WINDOWS_1258,
         874 => encoding_rs::WINDOWS_874,
-        _ => encoding_rs::WINDOWS_1252,
-    }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -663,9 +659,9 @@ mod tests {
 
     /// markitai: the monospaced fonts of a font table.
     fn mono(table: &str) -> Vec<i32> {
-        let mut found = HashSet::new();
-        mono_fonts(table.as_bytes(), &mut found, &mut HashMap::new(), encoding_rs::WINDOWS_1252);
-        let mut found: Vec<i32> = found.into_iter().collect();
+        let mut prelude = Prelude::default();
+        parse_fonttbl(table.as_bytes(), &mut prelude, encoding_rs::WINDOWS_1252);
+        let mut found: Vec<i32> = prelude.mono_fonts.into_iter().collect();
         found.sort_unstable();
         found
     }
@@ -698,15 +694,14 @@ mod tests {
 
     #[test]
     fn symbol_fonts_are_noted_by_name() {
-        let mut symbols = HashMap::new();
-        mono_fonts(
+        let mut prelude = Prelude::default();
+        parse_fonttbl(
             br"{\f1\froman\fcharset2\fprq2{\*\panose 05050102010706020507}Symbol;}
             {\f2\fnil\fcharset2 Wingdings;}{\f3\fswiss\fcharset0 Arial;}",
-            &mut HashSet::new(),
-            &mut symbols,
+            &mut prelude,
             encoding_rs::WINDOWS_1252,
         );
-        assert_eq!(symbols, HashMap::from([(1, "symbol"), (2, "wingdings")]));
+        assert_eq!(prelude.symbol_fonts, HashMap::from([(1, "symbol"), (2, "wingdings")]));
     }
 
     #[test]

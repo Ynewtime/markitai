@@ -92,7 +92,10 @@ impl<'a> Package<'a> {
         // remains of the whole-archive total.
         let remaining_total = limits::MAX_TOTAL_BYTES.saturating_sub(self.total_read);
         let cap = limits::MAX_ENTRY_BYTES.min(remaining_total);
-        let mut bytes = Vec::new();
+        // markitai: one buffer for small parts and the final EOF check.
+        // A large size claim cannot reserve a large buffer by itself.
+        let hint = file.size().min(cap).min(256 * 1024);
+        let mut bytes = Vec::with_capacity(hint as usize + 1);
         let read = (&mut file).take(cap + 1).read_to_end(&mut bytes).map_err(|e| {
             ConvertError::Malformed {
                 part: Some(name.to_string()),

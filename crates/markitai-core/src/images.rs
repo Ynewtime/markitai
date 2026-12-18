@@ -143,7 +143,14 @@ fn rgb_on_white(image: &DynamicImage) -> RgbImage {
     if !image.color().has_alpha() {
         return image.to_rgb8();
     }
-    let rgba = image.to_rgba8();
+    let converted;
+    let rgba = match image.as_rgba8() {
+        Some(rgba) => rgba,
+        None => {
+            converted = image.to_rgba8();
+            &converted
+        }
+    };
     let (width, height) = rgba.dimensions();
     let mut out = vec![0u8; (width as usize) * (height as usize) * 3];
     for (src, dst) in rgba
@@ -178,7 +185,13 @@ fn encode(
     cfg: &Value,
     force_png: bool,
 ) -> Result<(Vec<u8>, &'static str, &'static str)> {
-    encode_with_threads(image, cfg, force_png, tiff::MAX_ENCODED, 4)
+    encode_with_threads(
+        image,
+        cfg,
+        force_png,
+        tiff::MAX_ENCODED,
+        resize::Workers::Scoped(4),
+    )
 }
 
 fn encode_limited(
@@ -187,7 +200,7 @@ fn encode_limited(
     force_png: bool,
     limit: usize,
 ) -> Result<(Vec<u8>, &'static str, &'static str)> {
-    encode_with_threads(image, cfg, force_png, limit, 4)
+    encode_with_threads(image, cfg, force_png, limit, resize::Workers::Scoped(4))
 }
 
 fn encode_with_threads(
@@ -195,7 +208,7 @@ fn encode_with_threads(
     cfg: &Value,
     force_png: bool,
     limit: usize,
-    resize_threads: usize,
+    resize_threads: resize::Workers,
 ) -> Result<(Vec<u8>, &'static str, &'static str)> {
     let width = dimension(cfg, "/image/max_width", 1920).max(1);
     let height = dimension(cfg, "/image/max_height", 99999).max(1);
@@ -238,6 +251,15 @@ fn encode_with_threads(
                     resize_threads,
                 ))
             }
+            DynamicImage::ImageRgba8(rgba) if lossy => DynamicImage::ImageRgba8(
+                resize::lanczos3_packed::<4, _>(rgba, new_width, new_height, resize_threads),
+            ),
+            DynamicImage::ImageLuma8(gray) if lossy => DynamicImage::ImageLuma8(
+                resize::lanczos3_packed::<1, _>(gray, new_width, new_height, resize_threads),
+            ),
+            DynamicImage::ImageLumaA8(gray) if lossy => DynamicImage::ImageLumaA8(
+                resize::lanczos3_packed::<2, _>(gray, new_width, new_height, resize_threads),
+            ),
             _ => image.resize(width, height, image::imageops::FilterType::Lanczos3),
         };
         &resized
@@ -528,10 +550,14 @@ enum Outcome {
 
 /// `None` when the image cannot be decoded within the native limits.
 fn convert(bytes: &[u8], cfg: &Value) -> Option<Converted> {
-    convert_with_threads(bytes, cfg, 4)
+    convert_with_threads(bytes, cfg, resize::Workers::Scoped(4))
 }
 
-fn convert_with_threads(bytes: &[u8], cfg: &Value, resize_threads: usize) -> Option<Converted> {
+fn convert_with_threads(
+    bytes: &[u8],
+    cfg: &Value,
+    resize_threads: resize::Workers,
+) -> Option<Converted> {
     let (image, format) = decode(bytes).ok()?;
     let (heif, raster) = match format {
         DecodedFormat::Heif(info) => (Some(info), None),
@@ -555,9 +581,8 @@ fn convert_with_threads(bytes: &[u8], cfg: &Value, resize_threads: usize) -> Opt
 }
 
 /// Images decoded at once: each holds its decoded pixels (up to
-/// `MAX_DECODED`) while it is converted. Flattened with single-threaded resize
-/// inside each worker so multi-image documents scale cleanly without nested
-/// thread-pool contention.
+/// `MAX_DECODED`) while it is converted. Image conversion and the
+/// resampling of individual rows share this budget.
 const CONVERT_THREADS: usize = 8;
 
 /// The conversions of the assets that will reach [`convert`], by index, made
@@ -595,29 +620,47 @@ fn convert_ahead(
     if todo.len() < 2 {
         return (HashMap::new(), digests);
     }
-    let workers = crate::available_parallelism()
-        .min(CONVERT_THREADS)
-        .min(todo.len());
+    let budget = crate::available_parallelism().min(CONVERT_THREADS);
+    let workers = budget.min(todo.len());
     if workers < 2 {
         return (HashMap::new(), digests);
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(HashMap::with_capacity(todo.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                while let Some(&index) =
-                    todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
-                    // One resize thread per worker avoids nested 4x8 oversubscription.
-                    let converted = convert_with_threads(&assets[index].bytes, cfg, 1);
-                    done.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(index, converted);
-                }
-            });
+    let work = |resize_threads: resize::Workers| {
+        while let Some(&index) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let converted = convert_with_threads(&assets[index].bytes, cfg, resize_threads.clone());
+            done.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(index, converted);
         }
-    });
+    };
+    // Keep the number of live decoded images bounded even when a resize
+    // yields its thread. Workers that run out of images can pick up bands
+    // of a larger image instead. Never borrow the global Rayon pool.
+    let fallback = || {
+        let limit = (budget / workers).clamp(1, 4);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| work(resize::Workers::Scoped(limit)));
+            }
+        });
+    };
+    #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+    if config::enabled(cfg, "/image/compress")
+        && let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(budget).build()
+    {
+        let pool = std::sync::Arc::new(pool);
+        pool.scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|_| work(resize::Workers::Pool(pool.clone())));
+            }
+        });
+    } else {
+        fallback();
+    }
+    #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
+    fallback();
     (
         done.into_inner().unwrap_or_else(|e| e.into_inner()),
         digests,

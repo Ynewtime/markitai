@@ -77,7 +77,9 @@ impl<'a> Zip<'a> {
         if file.is_dir() || size > limit {
             return Err(format!("part {name} exceeds its size limit"));
         }
-        let mut bytes = Vec::new();
+        // Reserve room for the EOF check without trusting a large header.
+        // A single buffer lets the inflater write directly through short parts.
+        let mut bytes = Vec::with_capacity(size.min(256 * 1024) as usize + 1);
         file.take(size.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|e| format!("part {name} cannot be read: {e}"))?;

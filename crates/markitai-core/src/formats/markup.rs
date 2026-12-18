@@ -7,12 +7,18 @@ use std::collections::HashMap;
 const MAX_DEPTH: usize = 64;
 
 pub(super) fn extract(source: &str, extension: &str) -> Result<Document> {
-    let source = source.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized;
+    let source = if source.contains('\r') {
+        normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        source
+    };
     let mut doc = Document::default();
     doc.markdown = match extension {
-        "rst" => rst(&source, &mut doc.warnings, 0, None),
-        "org" => org(&source, &mut doc.metadata, &mut doc.warnings, 0),
-        "tex" | "latex" => tex(&source, &mut doc.metadata, &mut doc.warnings),
+        "rst" => rst(source, &mut doc.warnings, 0, None),
+        "org" => org(source, &mut doc.metadata, &mut doc.warnings, 0),
+        "tex" | "latex" => tex(source, &mut doc.metadata, &mut doc.warnings),
         _ => {
             return Err(Error::Unsupported(format!(
                 "Unsupported markup format: {extension}"
@@ -38,12 +44,16 @@ fn warn(warnings: &mut Vec<String>, message: impl Into<String>) {
     }
 }
 
-fn finish(value: String) -> String {
+fn finish(mut value: String) -> String {
     if value.trim().is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", value.trim_matches('\n'))
+        return String::new();
     }
+    value.truncate(value.trim_end_matches('\n').len());
+    if value.starts_with('\n') {
+        value.drain(..value.len() - value.trim_start_matches('\n').len());
+    }
+    value.push('\n');
+    value
 }
 
 /// Joins a reader's lines and blocks; blank lines never run on (a block ends
@@ -69,7 +79,17 @@ fn push_block(out: &mut Vec<String>, block: String) {
 }
 
 fn tick_run(text: &str) -> usize {
-    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+    let mut longest = 0;
+    let mut run = 0;
+    for byte in text.bytes() {
+        if byte == b'`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest
 }
 
 fn fence(text: &str, language: &str) -> String {
@@ -98,15 +118,25 @@ fn fence_lines(lines: &[&str], language: &str) -> String {
 }
 
 fn code(text: &str) -> String {
-    let marker = "`".repeat(tick_run(text) + 1);
     let padded = text.starts_with('`')
         || text.ends_with('`')
         || (text.starts_with(' ') && text.ends_with(' '));
-    if padded {
-        format!("{marker} {text} {marker}")
+    let count = if text.contains('`') {
+        tick_run(text) + 1
     } else {
-        format!("{marker}{text}{marker}")
+        1
+    };
+    let mut out = String::with_capacity(text.len() + 2 * (count + usize::from(padded)));
+    out.extend(std::iter::repeat_n('`', count));
+    if padded {
+        out.push(' ');
     }
+    out.push_str(text);
+    if padded {
+        out.push(' ');
+    }
+    out.extend(std::iter::repeat_n('`', count));
+    out
 }
 
 fn label(value: &str) -> String {
@@ -161,29 +191,38 @@ fn table(rows: &[Vec<String>], header: bool) -> String {
 }
 
 fn indent(line: &str) -> usize {
-    line.len() - line.trim_start_matches([' ', '\t']).len()
+    line.bytes()
+        .take_while(|&b| matches!(b, b' ' | b'\t'))
+        .count()
 }
 
 fn dedent(lines: &[&str]) -> String {
-    let width = lines
+    let Some(first) = lines.iter().position(|line| !line.trim().is_empty()) else {
+        return String::new();
+    };
+    let last = lines
         .iter()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| indent(line))
-        .min()
-        .unwrap_or(0);
-    lines
-        .iter()
-        .map(|line| {
-            if line.trim().is_empty() {
-                ""
-            } else {
-                &line[width..]
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim_matches('\n')
-        .to_owned()
+        .rposition(|line| !line.trim().is_empty())
+        .unwrap();
+    let lines = &lines[first..=last];
+    let mut width = indent(lines[0]);
+    let mut capacity = 0;
+    for line in lines {
+        capacity += line.len() + 1;
+        if width > 0 && !line.trim().is_empty() {
+            width = width.min(indent(line));
+        }
+    }
+    let mut out = String::with_capacity(capacity);
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if !line.trim().is_empty() {
+            out.push_str(&line[width..]);
+        }
+    }
+    out
 }
 
 fn indented_end(lines: &[&str], start: usize, base: usize) -> usize {
@@ -195,12 +234,12 @@ fn indented_end(lines: &[&str], start: usize, base: usize) -> usize {
 }
 
 fn adornment(line: &str) -> Option<char> {
-    if line.starts_with(char::is_whitespace) {
+    let &first = line.as_bytes().first()?;
+    if !first.is_ascii_punctuation() {
         return None;
     }
     let value = line.trim_end();
-    let ch = value.chars().next()?;
-    (value.len() >= 3 && ch.is_ascii_punctuation() && value.chars().all(|c| c == ch)).then_some(ch)
+    (value.len() >= 3 && value.bytes().all(|byte| byte == first)).then_some(char::from(first))
 }
 
 #[derive(Default)]
@@ -217,6 +256,10 @@ struct RstRefs<'a> {
 const MAX_RST_EXPANSION: usize = 32 * 1024 * 1024;
 
 impl RstRefs<'_> {
+    fn has_targets(&self) -> bool {
+        !self.targets.is_empty() || self.parent.is_some_and(Self::has_targets)
+    }
+
     fn lookup(&self, key: &str, target: bool) -> Option<&str> {
         let name = reference_name(key);
         let mut scope = self;
@@ -311,24 +354,38 @@ fn rst_role(text: &str) -> Option<(&str, usize)> {
 }
 
 fn rst_inline(text: &str, refs: &RstRefs<'_>) -> String {
-    // All supported inline constructs contain at least one of these
-    // delimiters. Pass ordinary prose through without scanning each word.
-    let references = text.contains('_');
-    if !references && !text.contains(['`', '|']) {
-        return text.to_owned();
-    }
+    let references = refs.has_targets()
+        && text.match_indices('_').any(|(pos, _)| {
+            !text[pos + 1..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-')
+        });
+    let mut code_end = 0;
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     while pos < text.len() {
+        // Without a bare reference to recognize, plain prose can be
+        // copied up to the next ASCII construct in a single slice.
+        if !references {
+            let n = text.as_bytes()[pos..]
+                .iter()
+                .position(|b| matches!(b, b'`' | b'|' | b':' | b'[' | b'<' | b'&'))
+                .unwrap_or(text.len() - pos);
+            out.push_str(&text[pos..pos + n]);
+            pos += n;
+            if pos == text.len() {
+                break;
+            }
+        }
         let tail = &text[pos..];
-        if let Some(rest) = tail.strip_prefix("``")
+        let first = tail.as_bytes()[0];
+        if first == b'`'
+            && let Some(rest) = tail.strip_prefix("``")
             && let Some(end) = rest.find("``")
         {
             out.push_str(&code(&rest[..end]));
             pos += end + 4;
             continue;
         }
-        if tail.starts_with('`')
+        if first == b'`'
             && let Some(end) = tail[1..].find('`')
         {
             let body = &tail[1..end + 1];
@@ -347,8 +404,14 @@ fn rst_inline(text: &str, refs: &RstRefs<'_>) -> String {
                 pos += end + 3 + usize::from(after.starts_with("__"));
                 continue;
             }
+            // Leave single-backtick spans untouched as well. Markdown
+            // displays a backslash inside a code span literally.
+            if !body.starts_with(char::is_whitespace) && pos >= code_end {
+                code_end = pos + end + 2;
+            }
         }
-        if let Some(rest) = tail.strip_prefix(":math:`")
+        if first == b':'
+            && let Some(rest) = tail.strip_prefix(":math:`")
             && let Some(end) = rest.find('`')
         {
             out.push('$');
@@ -357,7 +420,7 @@ fn rst_inline(text: &str, refs: &RstRefs<'_>) -> String {
             pos += end + 8;
             continue;
         }
-        if tail.starts_with(':')
+        if first == b':'
             && (pos == 0 || !text[..pos].ends_with(char::is_alphanumeric))
             && let Some((value, len)) = rst_role(tail)
         {
@@ -365,7 +428,7 @@ fn rst_inline(text: &str, refs: &RstRefs<'_>) -> String {
             pos += len;
             continue;
         }
-        if tail.starts_with('|')
+        if first == b'|'
             && let Some(end) = tail[1..].find('|')
             && let Some(value) = refs.lookup(&tail[1..end + 1], false)
         {
@@ -373,7 +436,7 @@ fn rst_inline(text: &str, refs: &RstRefs<'_>) -> String {
             pos += end + 2;
             continue;
         }
-        if tail.starts_with('[')
+        if first == b'['
             && let Some(end) = tail.find("]_")
         {
             let name = &tail[1..end];
@@ -401,11 +464,56 @@ fn rst_inline(text: &str, refs: &RstRefs<'_>) -> String {
                 pos += end;
                 continue;
             }
+            // A suffix after a hyphen or underscore may itself be a target.
+            // No inline construct can start inside the alphanumeric span.
+            let n = word.find(['-', '_']).unwrap_or(word.len());
+            out.push_str(&word[..n]);
+            pos += n;
+            continue;
+        }
+        if matches!(ch, '<' | '&') && pos >= code_end && rst_literal_needs_escape(text, pos) {
+            out.push('\\');
         }
         out.push(ch);
         pos += ch.len_utf8();
     }
     out
+}
+
+/// Literal event names such as <<Changed>>, generic types and entity
+/// names are otherwise hidden or changed by a Markdown renderer. Leave
+/// autolinks, indented code and already escaped text alone.
+fn rst_literal_needs_escape(text: &str, pos: usize) -> bool {
+    let ch = char::from(text.as_bytes()[pos]);
+    let rest = &text[pos + 1..];
+    if !super::native::opens_html(ch, rest)
+        || text.starts_with("    ")
+        || text.starts_with('\t')
+        || text.as_bytes()[..pos]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count()
+            & 1
+            != 0
+    {
+        return false;
+    }
+    if ch == '&' || rest.starts_with(['!', '?']) {
+        return true;
+    }
+    let name = rest.strip_prefix('/').unwrap_or(rest);
+    let n = name
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    // A multiline role ending with <target>` also closes a code span.
+    let suffix = &name[n..];
+    n > 0
+        && !suffix.starts_with(">`")
+        && (suffix.starts_with('>')
+            || suffix.starts_with("/>")
+            || (suffix.starts_with(char::is_whitespace) && suffix.contains('>')))
 }
 
 fn rst(
@@ -421,12 +529,25 @@ fn rst(
         );
         return fence(source, "rst");
     }
-    let lines: Vec<_> = source.lines().collect();
+    // Line endings have already been normalized by extract. Directives
+    // recursively split their bodies, often with many short lines.
+    let mut lines = Vec::with_capacity((source.len() / 64).min(4096));
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', source.as_bytes()) {
+        lines.push(&source[start..end]);
+        start = end + 1;
+    }
+    if start < source.len() {
+        lines.push(&source[start..]);
+    }
     let mut refs = RstRefs {
         parent,
         ..Default::default()
     };
     for (index, line) in lines.iter().enumerate() {
+        if !line.starts_with('.') {
+            continue;
+        }
         if let Some(def) = line.strip_prefix(".. _")
             && let Some((name, target)) = def
                 .split_once(": ")
@@ -458,10 +579,15 @@ fn rst(
         }
     }
     let mut levels: HashMap<(char, bool), usize> = HashMap::new();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
+        if line.is_empty() {
+            out.push(String::new());
+            i += 1;
+            continue;
+        }
         if let Some(ch) = adornment(line)
             && i + 2 < lines.len()
             && !lines[i + 1].trim().is_empty()
@@ -481,9 +607,9 @@ fn rst(
             i += 3;
             continue;
         }
-        if !line.trim().is_empty()
-            && i + 1 < lines.len()
+        if i + 1 < lines.len()
             && let Some(ch) = adornment(lines[i + 1])
+            && !line.trim().is_empty()
             && lines[i + 1].trim().chars().count() >= line.trim().chars().count()
         {
             let next = levels.len() + 1;
@@ -804,11 +930,11 @@ fn opens_other_construct(text: &str) -> bool {
 fn definition_end(lines: &[&str], i: usize) -> Option<usize> {
     let line = lines[i];
     let next = lines.get(i + 1)?;
-    (!line.trim().is_empty()
+    (indent(next) > 0
         && indent(line) == 0
+        && !line.trim().is_empty()
         && (i == 0 || lines[i - 1].trim().is_empty())
         && !next.trim().is_empty()
-        && indent(next) > 0
         && !opens_other_construct(line.trim_end()))
     .then(|| indented_end(lines, i + 1, 0))
 }
@@ -1258,10 +1384,11 @@ fn command(text: &str, pos: usize) -> (&str, usize) {
     };
     let mut end = start + first.len_utf8();
     if first.is_ascii_alphabetic() {
-        while let Some(ch) = text[end..].chars().next() {
-            if !ch.is_ascii_alphabetic() {
-                break;
-            }
+        while text
+            .as_bytes()
+            .get(end)
+            .is_some_and(u8::is_ascii_alphabetic)
+        {
             end += 1;
         }
         if text[end..].starts_with('*') {
@@ -1288,21 +1415,22 @@ fn verb(text: &str, pos: usize) -> Option<(&str, usize)> {
 fn group(
     text: &str,
     pos: usize,
-    open: char,
-    close: char,
+    open: u8,
+    close: u8,
     comments: bool,
 ) -> Option<(&str, usize, bool)> {
     let start = skip_space(text, pos);
-    if !text[start..].starts_with(open) {
+    if text.as_bytes().get(start) != Some(&open) {
         return None;
     }
-    let content = start + open.len_utf8();
+    let content = start + 1;
     let mut at = content;
     let mut depth = 1;
     let mut braces = 0;
     while at < text.len() {
-        let ch = text[at..].chars().next().unwrap();
-        if ch == '\\' {
+        // Only slice at ASCII delimiters, all of which are UTF-8 boundaries.
+        let ch = text.as_bytes()[at];
+        if ch == b'\\' {
             if text[at..].starts_with("\\verb") {
                 let (name, end) = command(text, at);
                 if matches!(name, "verb" | "verb*")
@@ -1318,18 +1446,18 @@ fn group(
             }
             continue;
         }
-        if ch == '%' && comments {
+        if ch == b'%' && comments {
             at = text[at..]
                 .find('\n')
                 .map(|end| at + end + 1)
                 .unwrap_or(text.len());
             continue;
         }
-        if open == '[' {
-            if ch == '{' {
+        if open == b'[' {
+            if ch == b'{' {
                 braces += 1;
             }
-            if ch == '}' && braces > 0 {
+            if ch == b'}' && braces > 0 {
                 braces -= 1;
             }
         }
@@ -1340,17 +1468,17 @@ fn group(
             if ch == close {
                 depth -= 1;
                 if depth == 0 {
-                    return Some((&text[content..at], at + ch.len_utf8(), true));
+                    return Some((&text[content..at], at + 1, true));
                 }
             }
         }
-        at += ch.len_utf8();
+        at += 1;
     }
     Some((&text[content..], text.len(), false))
 }
 
 fn argument(text: &str, pos: usize) -> Option<(&str, usize, bool)> {
-    group(text, pos, '{', '}', true)
+    group(text, pos, b'{', b'}', true)
 }
 
 fn environment_end<'a>(text: &'a str, start: usize, name: &str) -> (&'a str, usize, bool) {
@@ -1364,15 +1492,15 @@ fn environment_end<'a>(text: &'a str, start: usize, name: &str) -> (&'a str, usi
     let mut at = start;
     let mut level = 1;
     while at < text.len() {
-        let ch = text[at..].chars().next().unwrap();
-        if ch == '%' {
+        let ch = text.as_bytes()[at];
+        if ch == b'%' {
             at = text[at..]
                 .find('\n')
                 .map(|n| at + n + 1)
                 .unwrap_or(text.len());
             continue;
         }
-        if ch == '\\' {
+        if ch == b'\\' {
             let command_start = at;
             let (cmd, next) = command(text, at);
             at = next;
@@ -1401,9 +1529,75 @@ fn environment_end<'a>(text: &'a str, start: usize, name: &str) -> (&'a str, usi
             }
             continue;
         }
-        at += ch.len_utf8();
+        at += 1;
     }
     (&text[start..], text.len(), false)
+}
+
+/// Standard LaTeX declarations can be in the preamble or in the
+/// document itself. Only an explicit top-level title request emits the
+/// block. Do not expand macros, supply a clock date, or repeat the block.
+#[derive(Default)]
+struct TexTitle {
+    title: String,
+    author: String,
+    date: String,
+    shown: bool,
+}
+
+impl TexTitle {
+    fn declare(&mut self, name: &str, value: &str, warnings: &mut Vec<String>) {
+        if name == "date" && value.trim() == "\\today" {
+            self.date.clear();
+            return;
+        }
+        let field = match name {
+            "title" => &mut self.title,
+            "author" => &mut self.author,
+            "date" => &mut self.date,
+            _ => return,
+        };
+        let mut state = TexState {
+            warnings,
+            notes: Vec::new(),
+            collect_notes: false,
+            front: Self::default(),
+        };
+        *field = tex_fragment(value, &mut state, 0, None, 0)
+            .trim()
+            .to_owned();
+    }
+
+    fn emit(&mut self, out: &mut String) {
+        if self.shown || self.title.is_empty() {
+            return;
+        }
+        self.shown = true;
+        if out.trim().is_empty() {
+            out.clear();
+        } else {
+            out.push_str("\n\n");
+        }
+        out.push_str("# ");
+        for (i, line) in self.title.lines().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(line.trim());
+        }
+        for value in [&self.author, &self.date] {
+            if !value.is_empty() {
+                out.push_str("\n\n");
+                for (i, line) in value.lines().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(line.trim_start());
+                }
+            }
+        }
+        out.push_str("\n\n");
+    }
 }
 
 fn tex(
@@ -1412,17 +1606,18 @@ fn tex(
     warnings: &mut Vec<String>,
 ) -> String {
     let mut at = 0;
+    let mut front = TexTitle::default();
     let mut body = source;
     while at < source.len() {
-        let ch = source[at..].chars().next().unwrap();
-        if ch == '%' {
+        let ch = source.as_bytes()[at];
+        if ch == b'%' {
             at = source[at..]
                 .find('\n')
                 .map(|n| at + n + 1)
                 .unwrap_or(source.len());
             continue;
         }
-        if ch == '\\' {
+        if ch == b'\\' {
             let (name, next) = command(source, at);
             at = next;
             if matches!(name, "verb" | "verb*")
@@ -1431,15 +1626,20 @@ fn tex(
                 at = end;
                 continue;
             }
-            if let Some((_, next, _)) = group(source, at, '[', ']', true) {
+            if let Some((_, next, _)) = group(source, at, b'[', b']', true) {
                 at = next;
             }
             if let Some((value, next, _)) = argument(source, at) {
                 at = next;
-                if name == "title" || name == "author" {
-                    let value = tex_render(value, warnings, 0, None, 0).trim().to_owned();
+                if matches!(name, "title" | "author" | "date") {
+                    front.declare(name, value, warnings);
+                    let value = match name {
+                        "title" => &front.title,
+                        "author" => &front.author,
+                        _ => continue,
+                    };
                     if !value.is_empty() {
-                        metadata.insert(name.into(), value.into());
+                        metadata.insert(name.into(), value.as_str().into());
                     }
                 }
                 if name == "begin" && value == "document" {
@@ -1461,34 +1661,133 @@ fn tex(
             }
             continue;
         }
-        at += ch.len_utf8();
+        at += 1;
     }
-    finish(
-        tex_render(body, warnings, 0, None, 0)
-            .trim_matches('\n')
-            .to_owned(),
+    // For a fragment the following pass starts at the beginning again.
+    // Never carry a later declaration back to an earlier title request.
+    if body.len() == source.len() {
+        front = TexTitle::default();
+    }
+    let mut state = TexState {
+        warnings,
+        notes: Vec::new(),
+        collect_notes: true,
+        front,
+    };
+    let text = render_tex_body(body, &mut state);
+    if state.front.shown {
+        for (name, value) in [("title", state.front.title), ("author", state.front.author)] {
+            if !value.is_empty() {
+                metadata.insert(name.into(), value.into());
+            }
+        }
+    }
+    finish(text)
+}
+
+/// Indent continuation paragraphs, fenced code and nested lists by
+/// their actual parent's marker width. Each nested list has already
+/// indented its own items relative to its first column.
+fn finish_tex_item(out: &mut String, item: Option<(usize, usize)>) {
+    let Some((start, width)) = item else {
+        return;
+    };
+    let Some(offset) = out[start..].find('\n') else {
+        return;
+    };
+    let tail = start + offset + 1;
+    if tail == out.len() {
+        return;
+    }
+    let rest = out.split_off(tail);
+    let spaces = " ".repeat(width);
+    for line in rest.split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            out.push_str(&spaces);
+            out.push_str(line);
+        } else if line.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+}
+
+struct TexState<'a> {
+    warnings: &'a mut Vec<String>,
+    notes: Vec<String>,
+    collect_notes: bool,
+    front: TexTitle,
+}
+
+#[cfg(test)]
+fn tex_render(source: &str, warnings: &mut Vec<String>) -> String {
+    render_tex_body(
+        source,
+        &mut TexState {
+            warnings,
+            notes: Vec::new(),
+            collect_notes: true,
+            front: TexTitle::default(),
+        },
     )
 }
 
-fn tex_render(
+fn render_tex_body(source: &str, state: &mut TexState<'_>) -> String {
+    let mut body = tex_fragment(source, state, 0, None, 0);
+    for (index, note) in state.notes.iter().enumerate() {
+        body.push_str(&format!("\n\n[^{}]: ", index + 1));
+        for (i, line) in note.trim().lines().enumerate() {
+            if i != 0 {
+                body.push('\n');
+                if !line.is_empty() {
+                    body.push_str("    ");
+                }
+            }
+            body.push_str(line);
+        }
+    }
+    body
+}
+
+fn tex_fragment(
     source: &str,
-    warnings: &mut Vec<String>,
+    state: &mut TexState<'_>,
     depth: usize,
     list: Option<&str>,
-    list_depth: usize,
+    enum_depth: usize,
 ) -> String {
     if depth > MAX_DEPTH {
         warn(
-            warnings,
+            state.warnings,
             "TeX nesting limit reached; remaining source preserved.",
         );
         return fence(source, "tex");
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(source.len());
     let mut pos = 0;
+    let mut item_number = 1usize;
+    let mut item = None;
+    let counter_name = match enum_depth {
+        1 => "enumi",
+        2 => "enumii",
+        3 => "enumiii",
+        4 => "enumiv",
+        _ => "",
+    };
     while pos < source.len() {
+        let start = pos;
+        while pos < source.len()
+            && !matches!(source.as_bytes()[pos], b'%' | b'$' | b'{' | b'\\' | b'~')
+        {
+            pos += 1;
+        }
+        if pos > start {
+            out.push_str(&source[start..pos]);
+        }
+        if pos == source.len() {
+            break;
+        }
         let tail = &source[pos..];
-        let ch = tail.chars().next().unwrap();
+        let ch = char::from(tail.as_bytes()[0]);
         if ch == '%' {
             while out.ends_with([' ', '\t']) {
                 out.pop();
@@ -1522,7 +1821,10 @@ fn tex_render(
                 pos += end;
                 continue;
             }
-            warn(warnings, "Unclosed TeX math delimiter; source preserved.");
+            warn(
+                state.warnings,
+                "Unclosed TeX math delimiter; source preserved.",
+            );
             out.push_str(tail);
             break;
         }
@@ -1530,21 +1832,17 @@ fn tex_render(
             let (value, next, closed) = argument(source, pos).unwrap();
             if !closed {
                 warn(
-                    warnings,
+                    state.warnings,
                     "Unbalanced TeX braces; available content preserved.",
                 );
             }
-            out.push_str(&tex_render(value, warnings, depth + 1, list, list_depth));
+            out.push_str(&tex_fragment(value, state, depth + 1, list, enum_depth));
             pos = next;
             continue;
         }
-        if ch != '\\' {
-            if ch == '~' {
-                out.push(' ');
-            } else {
-                out.push(ch);
-            }
-            pos += ch.len_utf8();
+        if ch == '~' {
+            out.push(' ');
+            pos += 1;
             continue;
         }
         let begin = pos;
@@ -1560,7 +1858,10 @@ fn tex_render(
                 out.push_str(marker);
                 pos += end + close.len();
             } else {
-                warn(warnings, "Unclosed TeX math delimiter; source preserved.");
+                warn(
+                    state.warnings,
+                    "Unclosed TeX math delimiter; source preserved.",
+                );
                 out.push_str(&source[begin..]);
                 break;
             }
@@ -1572,6 +1873,12 @@ fn tex_render(
         }
         if name == "\\" {
             out.push_str("  \n");
+            // A source line ending immediately after TeX's hard
+            // break is one break, not a new paragraph or a code block.
+            let rest = source[pos..].trim_start_matches([' ', '\t']);
+            if let Some(rest) = rest.strip_prefix('\n') {
+                pos = source.len() - rest.len();
+            }
             continue;
         }
         if name == "verb" {
@@ -1580,7 +1887,10 @@ fn tex_render(
                 pos = next;
                 continue;
             }
-            warn(warnings, "Unclosed TeX verbatim command; source preserved.");
+            warn(
+                state.warnings,
+                "Unclosed TeX verbatim command; source preserved.",
+            );
             out.push_str(&source[begin..]);
             break;
         }
@@ -1592,14 +1902,14 @@ fn tex_render(
             pos = next;
             if !closed {
                 warn(
-                    warnings,
+                    state.warnings,
                     "Unbalanced TeX environment name; source preserved.",
                 );
                 out.push_str(&source[begin..]);
                 break;
             }
             let mut options = "";
-            if let Some((value, next, _)) = group(source, pos, '[', ']', true) {
+            if let Some((value, next, _)) = group(source, pos, b'[', b']', true) {
                 options = value;
                 pos = next;
             }
@@ -1633,7 +1943,7 @@ fn tex_render(
             pos = next;
             if !closed {
                 warn(
-                    warnings,
+                    state.warnings,
                     format!("Unclosed TeX {environment} environment; available content preserved."),
                 );
             }
@@ -1647,43 +1957,46 @@ fn tex_render(
                     "$$\n\\begin{{aligned}}\n{}\n\\end{{aligned}}\n$$",
                     body.trim()
                 ),
-                "itemize" | "enumerate" | "description" => {
-                    tex_render(body, warnings, depth + 1, Some(environment), list_depth + 1)
-                        .trim_matches('\n')
-                        .to_owned()
-                }
-                "quote" | "quotation" => tex_render(body, warnings, depth + 1, list, list_depth)
+                "itemize" | "enumerate" | "description" => tex_fragment(
+                    body,
+                    state,
+                    depth + 1,
+                    Some(environment),
+                    enum_depth + usize::from(environment == "enumerate"),
+                )
+                .trim_matches('\n')
+                .to_owned(),
+                "quote" | "quotation" => tex_fragment(body, state, depth + 1, list, enum_depth)
                     .lines()
                     .map(|line| format!("> {line}"))
                     .collect::<Vec<_>>()
                     .join("\n"),
-                "tabular" | "tabular*" | "tabularx" | "longtable" => tex_table(
-                    body,
-                    warnings,
-                    depth + 1,
-                    environment == "longtable",
-                )
-                .unwrap_or_else(|| {
-                    warn(
-                        warnings,
-                        "TeX table with spans or unsupported structure preserved as source.",
-                    );
-                    fence(&source[begin..pos], "tex")
-                }),
+                "tabular" | "tabular*" | "tabularx" | "longtable" => {
+                    let first_note = state.notes.len();
+                    tex_table(body, state, depth + 1, environment == "longtable").unwrap_or_else(|| {
+                        // A failed table is preserved verbatim, with its
+                        // original notes. Do not append speculative ones.
+                        state.notes.truncate(first_note);
+                        warn(state.warnings,
+                            "TeX table with spans or unsupported structure preserved as source.",
+                        );
+                        fence(&source[begin..pos], "tex")
+                    })
+                }
                 "document" | "center" | "flushleft" | "flushright" | "figure" | "figure*"
                 | "table" | "table*" | "minipage" => {
-                    tex_render(body, warnings, depth + 1, list, list_depth)
+                    tex_fragment(body, state, depth + 1, list, enum_depth)
                         .trim_matches('\n')
                         .to_owned()
                 }
                 "abstract" => format!(
                     "## Abstract\n\n{}",
-                    tex_render(body, warnings, depth + 1, list, list_depth).trim()
+                    tex_fragment(body, state, depth + 1, list, enum_depth).trim()
                 ),
                 "comment" => String::new(),
                 _ => {
                     warn(
-                        warnings,
+                        state.warnings,
                         format!("TeX environment '{environment}' preserved without execution."),
                     );
                     fence(&source[begin..pos], "tex")
@@ -1702,6 +2015,9 @@ fn tex_render(
                     }
                     out.push_str(&rendered);
                     out.push('\n');
+                    if source[pos..].starts_with('\n') {
+                        pos += 1;
+                    }
                 } else {
                     if !out.is_empty() && !out.ends_with("\n\n") {
                         out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
@@ -1715,38 +2031,95 @@ fn tex_render(
             }
             continue;
         }
+        if matches!(name, "LaTeXe" | "copyright") {
+            out.push_str(if name == "LaTeXe" { "LaTeX2e" } else { "©" });
+            continue;
+        }
         let mut optional = None;
-        while let Some((value, next, _)) = group(source, pos, '[', ']', true) {
+        while let Some((value, next, _)) = group(source, pos, b'[', b']', true) {
             optional = Some(value);
             pos = next;
         }
+        // A spacing directive in exported lists has no visible text.
+        if name == "tightlist" && list.is_some() && !source[pos..].starts_with('{') {
+            pos = skip_space(source, pos);
+            continue;
+        }
+        // A standard \def\labelenumi{\arabic{enumi}.} and its
+        // alphabetic/roman variants specify marker appearance, not
+        // item text. Other definitions stay on the source-preserving path.
+        if name == "def"
+            && list == Some("enumerate")
+            && !counter_name.is_empty()
+            && source[pos..].starts_with("\\labelenum")
+            && let (label, next) = command(source, pos)
+            && label.strip_prefix("label") == Some(counter_name)
+            && let Some((style, end, true)) = argument(source, next)
+        {
+            let marker = style
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches(['.', ')']);
+            if marker.starts_with('\\')
+                && let (format, start) = command(marker, 0)
+                && matches!(format, "arabic" | "alph" | "Alph" | "roman" | "Roman")
+                && let Some((key, last, true)) = argument(marker, start)
+                && last == marker.len()
+                && key == counter_name
+            {
+                if format != "arabic" {
+                    warn(
+                        state.warnings,
+                        "TeX letter and Roman list labels are rendered as decimal ordinals.",
+                    );
+                }
+                pos = skip_space(source, end);
+                continue;
+            }
+        }
+        if name == "setcounter"
+            && list == Some("enumerate")
+            && let Some((counter, next, true)) = argument(source, pos)
+            && !counter_name.is_empty()
+            && counter == counter_name
+            && let Some((value, end, true)) = argument(source, next)
+            && let Ok(value) = value.trim().parse::<usize>()
+            && value < 999_999_999
+        {
+            item_number = value + 1;
+            pos = skip_space(source, end);
+            continue;
+        }
         if name == "item" {
+            finish_tex_item(&mut out, item);
             if !out.ends_with('\n') {
                 out.push('\n');
             }
-            out.push_str(&"  ".repeat(list_depth.saturating_sub(1)));
-            out.push_str(if list == Some("enumerate") {
-                "1. "
+            let start = out.len();
+            if list == Some("enumerate") {
+                out.push_str(&format!("{item_number}. "));
+                item_number += 1;
             } else {
-                "- "
-            });
+                out.push_str("- ");
+            }
+            item = Some((out.len(), out.len() - start));
             if let Some(title) = optional {
                 out.push_str(&format!(
                     "**{}** ",
-                    tex_render(title, warnings, depth + 1, None, 0)
+                    tex_fragment(title, state, depth + 1, None, 0)
                 ));
             }
             pos = skip_space(source, pos);
             continue;
         }
         if matches!(name, "href" | "url" | "path" | "includegraphics")
-            && let Some((target, next, _)) = group(source, pos, '{', '}', false)
+            && let Some((target, next, _)) = group(source, pos, b'{', b'}', false)
         {
             pos = next;
             if name == "href" {
                 if let Some((description, next, _)) = argument(source, pos) {
                     out.push_str(&link(
-                        &tex_render(description, warnings, depth + 1, None, 0),
+                        &tex_fragment(description, state, depth + 1, None, 0),
                         target,
                     ));
                     pos = next;
@@ -1767,13 +2140,50 @@ fn tex_render(
             pos = next;
             if !closed {
                 warn(
-                    warnings,
+                    state.warnings,
                     "Unbalanced TeX braces; available content preserved.",
                 );
             }
         }
+        // hyperref supplies a typeset string and a PDF bookmark
+        // alternative. Only the first belongs in the page text. Use
+        // the bookmark if the typeset string yields no text. Leave
+        // incomplete commands on the ordinary recovery path.
+        if name == "texorpdfstring"
+            && let Some((body, _, true)) = arg
+            && let Some((bookmark, end, true)) = argument(source, pos)
+        {
+            let rendered = tex_fragment(body, state, depth + 1, None, 0);
+            if rendered.trim().is_empty() && !bookmark.is_empty() {
+                out.push_str(&tex_fragment(bookmark, state, depth + 1, None, 0));
+            } else {
+                out.push_str(&rendered);
+            }
+            pos = end;
+            continue;
+        }
         let raw = arg.map(|(value, _, _)| value);
         match name {
+            "title" | "author" | "date"
+                if depth == 0 && state.collect_notes && !state.front.shown =>
+            {
+                if let Some((value, _, true)) = arg {
+                    state.front.declare(name, value, state.warnings);
+                }
+            }
+            "maketitle" if depth == 0 && state.collect_notes && arg.is_none() => {
+                state.front.emit(&mut out);
+            }
+            "pagenumbering"
+                if matches!(
+                    raw,
+                    Some("arabic" | "roman" | "Roman" | "alph" | "Alph" | "gobble")
+                ) => {}
+            "and" if !state.collect_notes => out.push_str("  \n"),
+            "thanks" if !state.collect_notes && raw.is_some() => {
+                let text = tex_fragment(raw.unwrap_or_default(), state, depth + 1, None, 0);
+                out.push_str(&format!(" ({})", text.trim()));
+            }
             "documentclass" | "usepackage" | "title" | "author" | "date" | "maketitle"
             | "label" | "index" | "centering" | "newpage" | "clearpage" | "pagebreak"
             | "tableofcontents" | "hline" | "toprule" | "midrule" | "bottomrule" | "cline" => {}
@@ -1786,15 +2196,30 @@ fn tex_render(
                     "subparagraph" => 5,
                     _ => 1,
                 };
-                let body = tex_render(raw.unwrap_or(""), warnings, depth + 1, None, 0);
+                let body = tex_fragment(raw.unwrap_or(""), state, depth + 1, None, 0);
                 if !out.is_empty() && !out.ends_with("\n\n") {
                     out.push_str("\n\n");
                 }
-                out.push_str(&format!("{} {}\n\n", "#".repeat(level), body.trim()));
+                // Markdown headings occupy one physical line. Keep
+                // blocks intact if a malformed title produced one.
+                out.push_str(&"#".repeat(level));
+                out.push(' ');
+                let title = body.trim();
+                if title.contains('\n') && !title.contains("\n\n") && !title.contains("```") {
+                    for (i, part) in title.lines().enumerate() {
+                        if i != 0 {
+                            out.push(' ');
+                        }
+                        out.push_str(part.trim());
+                    }
+                } else {
+                    out.push_str(title);
+                }
+                out.push_str("\n\n");
             }
             "textbf" | "emph" | "textit" | "texttt" | "underline" | "sout" | "textsc"
             | "textrm" | "textnormal" | "textsf" | "mbox" => {
-                let body = tex_render(raw.unwrap_or(""), warnings, depth + 1, None, 0);
+                let body = tex_fragment(raw.unwrap_or(""), state, depth + 1, None, 0);
                 out.push_str(&match name {
                     "textbf" => format!("**{body}**"),
                     "emph" | "textit" => format!("*{body}*"),
@@ -1804,26 +2229,62 @@ fn tex_render(
                     _ => body,
                 });
             }
+            "textsuperscript" | "textsubscript" if raw.is_some() => {
+                let tag = if name == "textsuperscript" {
+                    "sup"
+                } else {
+                    "sub"
+                };
+                let body = tex_fragment(raw.unwrap_or_default(), state, depth + 1, None, 0);
+                out.push_str(&format!("<{tag}>{body}</{tag}>"));
+            }
             "caption" => out.push_str(&format!(
                 "\n\n*{}*\n\n",
-                tex_render(raw.unwrap_or(""), warnings, depth + 1, None, 0).trim()
+                tex_fragment(raw.unwrap_or(""), state, depth + 1, None, 0).trim()
             )),
+            "footnote"
+                if arg.is_some_and(|(_, _, closed)| closed)
+                    && optional.is_none()
+                    && state.collect_notes =>
+            {
+                let index = state.notes.len();
+                state.notes.push(String::new());
+                let note = tex_fragment(raw.unwrap_or_default(), state, depth + 1, None, 0);
+                // Without a footnote extension, a one-token first
+                // line can become an ordinary reference definition.
+                // Keep short notes and bare URLs readable in either mode.
+                if state.notes.len() == index + 1
+                    && note
+                        .trim()
+                        .lines()
+                        .next()
+                        .is_none_or(|line| line.split_whitespace().take(2).count() < 2)
+                {
+                    state.notes.pop();
+                    if !note.trim().is_empty() {
+                        out.push_str(&format!(" ({})", note.trim()));
+                    }
+                } else {
+                    state.notes[index] = note;
+                    out.push_str(&format!("[^{}]", index + 1));
+                }
+            }
             "footnote" => out.push_str(&format!(
                 " ({})",
-                tex_render(raw.unwrap_or(""), warnings, depth + 1, None, 0).trim()
+                tex_fragment(raw.unwrap_or(""), state, depth + 1, None, 0).trim()
             )),
             "ref" | "autoref" | "eqref" | "pageref" => {
                 let key = raw.unwrap_or("");
                 out.push_str(&link(key, &format!("#{}", slug(key))));
                 warn(
-                    warnings,
+                    state.warnings,
                     "TeX cross-references preserve labels; numbering is not evaluated.",
                 );
             }
             "cite" | "citep" | "citet" => {
                 out.push_str(&format!("[{}]", raw.unwrap_or("")));
                 warn(
-                    warnings,
+                    state.warnings,
                     "TeX citations preserve keys; bibliography resolution is not executed.",
                 );
             }
@@ -1831,7 +2292,7 @@ fn tex_render(
             | "addbibresource" | "newcommand" | "renewcommand" | "def" => {
                 out.push_str(&code(&source[begin..pos]));
                 warn(
-                    warnings,
+                    state.warnings,
                     format!(
                         "TeX command '\\{name}' preserved without execution or external file access."
                     ),
@@ -1848,7 +2309,7 @@ fn tex_render(
             "par" => out.push_str("\n\n"),
             "'" | "`" | "^" | "\"" | "~" | "c" | "v" | "H" => {
                 let body = if let Some(raw) = raw {
-                    tex_render(raw, warnings, depth + 1, None, 0)
+                    tex_fragment(raw, state, depth + 1, None, 0)
                 } else if let Some(ch) = source[pos..].chars().next() {
                     pos += ch.len_utf8();
                     ch.to_string()
@@ -1869,21 +2330,22 @@ fn tex_render(
             }
             _ => {
                 warn(
-                    warnings,
+                    state.warnings,
                     format!("TeX command '\\{name}' is not evaluated; its content is preserved."),
                 );
                 if let Some(raw) = raw {
-                    out.push_str(&tex_render(raw, warnings, depth + 1, None, 0));
+                    out.push_str(&tex_fragment(raw, state, depth + 1, None, 0));
                 } else {
                     out.push_str(&source[begin..pos]);
                 }
             }
         }
     }
+    finish_tex_item(&mut out, item);
     out
 }
 
-fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize, long: bool) -> Option<String> {
+fn tex_table(source: &str, state: &mut TexState<'_>, depth: usize, long: bool) -> Option<String> {
     if source.contains("\\multicolumn")
         || source.contains("\\multirow")
         || !long && source.contains("\\begin")
@@ -1923,7 +2385,7 @@ fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize, long: bool)
                         let ("minipage", end, true) = argument(source, next)? else {
                             return None;
                         };
-                        let start = group(source, end, '[', ']', true).map_or(end, |(_, n, _)| n);
+                        let start = group(source, end, b'[', b']', true).map_or(end, |(_, n, _)| n);
                         let (_, start, true) = argument(source, start)? else {
                             return None;
                         };
@@ -1957,7 +2419,7 @@ fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize, long: bool)
                         let (text, end, true) = argument(source, next)? else {
                             return None;
                         };
-                        caption = Some(tex_render(text, warnings, depth + 1, None, 0));
+                        caption = Some(tex_fragment(text, state, depth + 1, None, 0));
                         pos = end;
                         continue;
                     }
@@ -2013,7 +2475,7 @@ fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize, long: bool)
                 continue;
             }
             if matches!(name, "\\" | "tabularnewline") && braces == 0 && !math {
-                row.push(tex_render(cell.trim(), warnings, depth + 1, None, 0));
+                row.push(tex_fragment(cell.trim(), state, depth + 1, None, 0));
                 cell.clear();
                 if row.iter().any(|v| !v.is_empty()) {
                     rows.push(std::mem::take(&mut row));
@@ -2021,7 +2483,7 @@ fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize, long: bool)
                     row.clear();
                 }
                 pos = next;
-                if let Some((_, next, _)) = group(source, pos, '[', ']', true) {
+                if let Some((_, next, _)) = group(source, pos, b'[', b']', true) {
                     pos = next;
                 }
                 continue;
@@ -2040,7 +2502,7 @@ fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize, long: bool)
             braces -= 1;
         }
         if ch == '&' && braces == 0 && !math {
-            row.push(tex_render(cell.trim(), warnings, depth + 1, None, 0));
+            row.push(tex_fragment(cell.trim(), state, depth + 1, None, 0));
             cell.clear();
         } else {
             cell.push(ch);
@@ -2048,7 +2510,7 @@ fn tex_table(source: &str, warnings: &mut Vec<String>, depth: usize, long: bool)
         pos += ch.len_utf8();
     }
     if !cell.trim().is_empty() || !row.is_empty() {
-        row.push(tex_render(cell.trim(), warnings, depth + 1, None, 0));
+        row.push(tex_fragment(cell.trim(), state, depth + 1, None, 0));
         rows.push(row);
     }
     if first_head.is_some() || rows.is_empty() || rows.iter().any(|row| row.len() != rows[0].len())
@@ -2069,6 +2531,51 @@ mod tests {
 
     fn read(source: &str, extension: &str) -> Document {
         extract(source, extension).unwrap()
+    }
+
+    #[test]
+    fn rst_literal_tags_are_visible_and_links_and_code_stay_literal() {
+        let input = r"**<<Changed>>** <Up> &copy; List<T> <https://example.org> <me@example.org> \<Old> ``<tt>`` :math:`x<y` `<u>`";
+        let md = rst_inline(input, &RstRefs::default());
+        assert_eq!(
+            md,
+            r"**<\<Changed>>** \<Up> \&copy; List\<T> <https://example.org> <me@example.org> \<Old> `<tt>` $x<y$ `<u>`"
+        );
+        use pulldown_cmark::{Event, Parser, Tag};
+        let mut visible = String::new();
+        let mut links = Vec::new();
+        for event in Parser::new(&md) {
+            match event {
+                Event::Text(s) => visible.push_str(&s),
+                Event::Start(Tag::Link { dest_url, .. }) => links.push(dest_url.to_string()),
+                Event::Html(s) | Event::InlineHtml(s) => panic!("hidden text: {s}"),
+                _ => {}
+            }
+        }
+        assert!(
+            visible.contains("<<Changed>> <Up> &copy; List<T>"),
+            "{visible}"
+        );
+        assert_eq!(links, ["https://example.org", "me@example.org"]);
+        assert_eq!(
+            rst_inline("    <tag> &copy;", &RstRefs::default()),
+            "    <tag> &copy;"
+        );
+    }
+
+    #[test]
+    fn markup_bulk_scans_preserve_multibyte_boundaries() {
+        let source =
+            "\\begin{document}\r\nπ~🔎\\textbf{测试é} 炉\\%\\verb!文}%!尾\r\n\\end{document}";
+        assert_eq!(
+            extract(source, "tex").unwrap().markdown,
+            "π 🔎**测试é** 炉%`文}%`尾\n"
+        );
+        assert_eq!(dedent(&["", "  名", " ", "    Å", ""]), "名\n\n  Å");
+        assert_eq!(
+            finish("\n\n first \n下一行\n\n".into()),
+            " first \n下一行\n"
+        );
     }
 
     #[test]
@@ -2398,6 +2905,145 @@ Text after.
         assert_eq!(
             read("#+BEGIN_SRC bash\n#+END_SRC\n", "org").markdown,
             "```bash\n```\n"
+        );
+    }
+
+    #[test]
+    fn tex_notes_preserve_prose_and_structured_blocks() {
+        let doc = read(
+            r"\begin{document}A\footnote{A note.
+
+A second paragraph.} and \emph{B\footnote{A note with \textbf{bold}.}}.\end{document}",
+            "tex",
+        );
+        assert_eq!(
+            doc.markdown,
+            "A[^1] and *B[^2]*.\n\n[^1]: A note.\n\n    A second paragraph.\n\n[^2]: A note with **bold**.\n"
+        );
+        use pulldown_cmark::{Event, Options, Parser, Tag};
+        let mut references = Vec::new();
+        let mut definitions = Vec::new();
+        for event in Parser::new_ext(&doc.markdown, Options::ENABLE_FOOTNOTES) {
+            match event {
+                Event::FootnoteReference(key) => references.push(key.to_string()),
+                Event::Start(Tag::FootnoteDefinition(key)) => definitions.push(key.to_string()),
+                _ => {}
+            }
+        }
+        assert_eq!(references, ["1", "2"]);
+        assert_eq!(definitions, references);
+        let wrapped = read("Line\\\\\nnext", "tex");
+        assert_eq!(wrapped.markdown, "Line  \nnext\n");
+        let link = read(r"Source\footnote{\url{https://example.invalid/}}", "tex");
+        assert!(link.markdown.contains("(<https://example.invalid/>)"));
+        let unsupported = read(
+            r"\begin{tabular}{ll}A\footnote{A note.} & B\\ C\end{tabular}",
+            "tex",
+        );
+        assert!(!unsupported.markdown.contains("[^1]:"));
+    }
+
+    #[test]
+    fn tex_nested_lists_indent_after_wide_markers() {
+        let doc = read(
+            r"\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\setcounter{enumi}{9}
+\item first
+
+continuation
+\begin{itemize}\item nested\end{itemize}
+\item second\end{enumerate}",
+            "tex",
+        );
+        assert_eq!(
+            doc.markdown,
+            "10. first\n\n    continuation\n    - nested\n11. second\n"
+        );
+        assert!(doc.warnings.is_empty());
+    }
+
+    #[test]
+    fn tex_scripts_and_enumeration_keep_values_and_scope() {
+        let mut warnings = Vec::new();
+        let text = tex_render(
+            r"H\textsubscript{2}O and a\textsuperscript{bc}d
+\begin{enumerate}
+\tightlist
+\setcounter{enumi}{3}
+\item first
+\begin{enumerate}\item inside\end{enumerate}
+\item next
+\end{enumerate}",
+            &mut warnings,
+        );
+        assert!(text.contains("H<sub>2</sub>O and a<sup>bc</sup>d"));
+        assert!(text.contains("4. first\n   1. inside\n5. next"), "{text}");
+        assert!(!text.contains("tightlist") && !text.contains("enumi"));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn tex_wrapped_titles_keep_their_markup_without_appending_the_bookmark() {
+        let mut warnings = Vec::new();
+        let title = "\\subsection{\\texorpdfstring{A \\href{/x}{wrapped\nlabel} and\n\\emph{emphasis}}{A wrapped label and emphasis}}";
+        assert_eq!(
+            tex_render(title, &mut warnings),
+            "## A [wrapped label](/x) and *emphasis*\n\n"
+        );
+        assert_eq!(
+            tex_render(r"\texorpdfstring{}{Fallback}", &mut warnings),
+            "Fallback"
+        );
+        assert!(warnings.is_empty());
+        let partial = tex_render(r"\texorpdfstring{Visible}{unfinished", &mut warnings);
+        assert!(partial.contains("Visible") && partial.contains("unfinished"));
+        assert!(!warnings.is_empty());
+    }
+
+    #[test]
+    fn tex_maketitle_uses_current_declarations_exactly_once() {
+        let doc = read(
+            r"\title{Earlier}
+\begin{document}
+\title{Notes on
+  \LaTeXe{} and \emph{fonts}}
+\author{Ada\and Bea\thanks{Team B}}
+\date{Spring}
+\pagenumbering{roman}
+\maketitle
+\maketitle
+Text\footnote{Body note.}
+\end{document}",
+            "tex",
+        );
+        assert!(
+            doc.markdown
+                .contains("# Notes on LaTeX2e and *fonts*\n\nAda  \nBea (Team B)\n\nSpring"),
+            "{}",
+            doc.markdown
+        );
+        assert_eq!(doc.markdown.matches("Notes on").count(), 1);
+        assert!(!doc.markdown.contains("Earlier"));
+        assert!(!doc.markdown.contains("roman"));
+        assert!(doc.markdown.contains("[^1]: Body note."));
+        assert_eq!(doc.metadata["author"], "Ada  \n Bea (Team B)");
+        let doc = read(
+            r"\title{Quiet}\begin{document}\verb|\maketitle| text\end{document}",
+            "tex",
+        );
+        assert_eq!(doc.metadata["title"], "Quiet");
+        assert!(!doc.markdown.contains("Quiet"));
+        let doc = read(r"\maketitle\title{Later}text", "tex");
+        assert!(!doc.markdown.contains("Later"));
+        let doc = read(
+            r"\title{T}\date{\today}\begin{document}\maketitle\end{document}",
+            "tex",
+        );
+        assert_eq!(doc.markdown, "# T\n");
+        assert_eq!(
+            read(r"\LaTeXe{ text} \copyright{ 2026}", "tex").markdown,
+            "LaTeX2e text © 2026\n"
         );
     }
 

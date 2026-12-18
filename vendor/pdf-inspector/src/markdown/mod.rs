@@ -1428,6 +1428,7 @@ pub fn to_markdown_from_items_with_rects_and_page_count(
         rects,
         &[],
         MarkdownDocumentContext {
+            prose_column: false,
             page_thresholds: &HashMap::new(),
             struct_roles: None,
             struct_tables: &[],
@@ -1440,6 +1441,8 @@ pub fn to_markdown_from_items_with_rects_and_page_count(
 }
 
 pub(crate) struct MarkdownDocumentContext<'a> {
+    /// A single prose column on a page already rendered without tables.
+    pub(crate) prose_column: bool,
     pub(crate) page_thresholds: &'a HashMap<u32, f32>,
     pub(crate) struct_roles:
         Option<&'a HashMap<u32, HashMap<i64, crate::structure_tree::StructRole>>>,
@@ -1494,6 +1497,7 @@ pub(crate) fn complete_table_markdown_from_items(
         &[],
         &[],
         MarkdownDocumentContext {
+            prose_column: false,
             page_thresholds: &HashMap::new(),
             struct_roles: None,
             struct_tables: &[],
@@ -1533,6 +1537,7 @@ fn convert_items_with_rects_lines_and_table_output(
     use crate::types::ItemType;
 
     let MarkdownDocumentContext {
+        prose_column,
         page_thresholds,
         struct_roles,
         struct_tables,
@@ -1632,7 +1637,9 @@ fn convert_items_with_rects_lines_and_table_output(
     let mut page_chart_prose_splits: HashMap<u32, f32> = HashMap::new();
     let mut page_chart_prose_orders: HashMap<u32, ChartProseOrder> = HashMap::new();
 
-    for page in pages {
+    // A dense prose column can look like a small grid when viewed in
+    // isolation. Table and band detection already saw the full page.
+    for page in pages.into_iter().filter(|_| !prose_column) {
         let group = page_groups.get(&page).unwrap();
         let page_items: Vec<TextItem> = group.iter().map(|(_, item)| (*item).clone()).collect();
         let page_content_width = content_width(&page_items);
@@ -2782,6 +2789,7 @@ mod tests {
             &rects,
             &[],
             MarkdownDocumentContext {
+                prose_column: false,
                 page_thresholds: &HashMap::new(),
                 struct_roles: None,
                 struct_tables: &[],

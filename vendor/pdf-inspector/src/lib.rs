@@ -38,6 +38,7 @@ mod bidi_mirroring;
 pub mod detector;
 pub mod extractor;
 mod form_bbox_repair;
+mod glyph_fallback; // markitai: verified glyphs in subsets
 pub mod glyph_names;
 mod mac_glyph_order;
 pub mod markdown;
@@ -616,6 +617,17 @@ pub struct PagesExtractionResult {
     pub is_complex: bool,
 }
 
+/// markitai: a full native reading without the optional report counting
+/// pages with columns and tables. The layout inside the Markdown, omitted
+/// text and all page-level OCR decisions are the same as for a full report.
+#[derive(Debug)]
+pub struct PageReadings {
+    pub pages: Vec<PageMarkdown>,
+    pub omitted_text_by_page: Vec<PageOmittedText>,
+    pub ocr_layer_by_page: Vec<PageOcrLayer>,
+    pub off_page_text_by_page: Vec<(u32, u32)>,
+}
+
 pub(crate) struct InternalPagesExtraction {
     pub(crate) result: PagesExtractionResult,
     #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
@@ -721,6 +733,12 @@ impl LoadedPdf {
         &self.doc
     }
 
+    /// Transfer the original objects to another pass after the last
+    /// reading. A repaired or decrypted document is never handed off.
+    pub fn into_lopdf_document(self) -> Option<Document> {
+        self.as_lopdf_loads.then_some(self.doc)
+    }
+
     /// The document when it is exactly what `lopdf::Document::load_mem`
     /// makes of the same bytes, so a caller need not load them again for
     /// its own look at the objects. `None` when the loader read other
@@ -759,9 +777,38 @@ impl LoadedPdf {
             &MarkdownOptions::default(),
             false,
             false,
+            true,
             marks,
         )
         .map(|extraction| extraction.result)
+    }
+
+    /// Read the full Markdown and diagnostics used by markitai's layout
+    /// pass. The general-purpose classification API also supplies a separate
+    /// table and column inventory, requiring a second table detection pass.
+    pub fn read_pages_with_marks(
+        &self,
+        marks: &dyn Fn(u32) -> Vec<painted_bullets::PaintedMark>,
+    ) -> Result<PageReadings, PdfError> {
+        let reading = extract_pages_markdown_from_doc(
+            &self.doc,
+            self.page_count,
+            self.font_cmaps(),
+            Some(&self.runs),
+            None,
+            &MarkdownOptions::default(),
+            false,
+            false,
+            false,
+            marks,
+        )?
+        .result;
+        Ok(PageReadings {
+            pages: reading.pages,
+            omitted_text_by_page: reading.omitted_text_by_page,
+            ocr_layer_by_page: reading.ocr_layer_by_page,
+            off_page_text_by_page: reading.off_page_text_by_page,
+        })
     }
 
     /// [`extract_text_with_positions_and_rotations_mem_with_options`] of
@@ -1047,6 +1094,10 @@ mod loaded_pdf_tests {
     /// descriptor weight of 600: bold only for a reading that reads bold
     /// from the weight class.
     fn two_pages() -> Vec<u8> {
+        text_pages(2)
+    }
+
+    fn text_pages(count: usize) -> Vec<u8> {
         let mut doc = Document::with_version("1.5");
         let pages = doc.new_object_id();
         let regular = doc.add_object(
@@ -1067,7 +1118,11 @@ mod loaded_pdf_tests {
         for (font, words) in [
             ("F1", "The first page holds a sentence of ordinary words."),
             ("F2", "The second page sets its words in a heavier weight."),
-        ] {
+        ]
+        .into_iter()
+        .cycle()
+        .take(count)
+        {
             let content = format!("BT /{font} 12 Tf 72 700 Td ({words}) Tj ET");
             let contents = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
             kids.push(Object::Reference(doc.add_object(dictionary! {
@@ -1078,7 +1133,7 @@ mod loaded_pdf_tests {
         doc.objects.insert(
             pages,
             dictionary! {
-                "Type" => "Pages", "Count" => 2, "Kids" => kids,
+                "Type" => "Pages", "Count" => count as i64, "Kids" => kids,
                 "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()]
             }
             .into(),
@@ -1088,6 +1143,49 @@ mod loaded_pdf_tests {
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn native_readings_match_full_report_over_multiple_windows() {
+        let bytes = text_pages(67);
+        let pdf = LoadedPdf::load_mem(&bytes).unwrap();
+        let full = pdf.pages_markdown(None).unwrap();
+        let visited = std::cell::RefCell::new(Vec::new());
+        let native = pdf
+            .read_pages_with_marks(&|n| {
+                visited.borrow_mut().push(n);
+                Vec::new()
+            })
+            .unwrap();
+        assert_eq!(visited.into_inner(), (1..=67).collect::<Vec<_>>());
+        assert_eq!(native.pages.len(), 67);
+        for (a, b) in native.pages.iter().zip(&full.pages) {
+            assert_eq!(a.page, b.page);
+            assert_eq!(a.markdown, b.markdown);
+            assert_eq!(a.needs_ocr, b.needs_ocr);
+            assert_eq!(a.ocr_reason, b.ocr_reason);
+        }
+        assert_eq!(native.omitted_text_by_page, full.omitted_text_by_page);
+        assert_eq!(native.ocr_layer_by_page, full.ocr_layer_by_page);
+        assert_eq!(native.off_page_text_by_page, full.off_page_text_by_page);
+        assert!(pdf.into_lopdf_document().is_some());
+    }
+
+    #[test]
+    fn rendering_preserves_order_and_limits_read_ahead() {
+        for parallel in [true, false] {
+            let n = std::cell::Cell::new(0);
+            let input = (0..257).inspect(|_| n.set(n.get() + 1));
+            let pages = render_in_order(input, |i| i * i, parallel);
+            assert_eq!(n.get(), 0);
+            let mut count = 0;
+            for (index, page) in pages.enumerate() {
+                assert_eq!(page, index * index);
+                assert!(n.get() <= index + if parallel { 32 } else { 1 });
+                count += 1;
+            }
+            assert_eq!(count, 257);
+        }
     }
 
     /// A one-page file written by hand with a cross-reference stream: with
@@ -1581,6 +1679,7 @@ fn extract_pages_markdown_mem_impl(
         markdown_options,
         strip_repeated_headers_footers,
         preserve_ocr_candidates,
+        true,
         &|_| Vec::new(),
     )?;
     // A renderer reading the original bytes would clip a repaired form
@@ -1605,6 +1704,44 @@ fn extract_pages_markdown_mem_impl(
     Ok(extraction)
 }
 
+// markitai: After all document-wide decisions, page layout is a pure
+// operation over owned text, masks and already decoded geometry. Do not
+// read the PDF, call external code, or update shared results on workers.
+// Cap concurrency even on large hosts. Keep repeated selections lazy.
+fn render_in_order<T: Send, R: Send>(
+    mut jobs: impl Iterator<Item = T>,
+    emit: impl Fn(T) -> R + Sync + Send,
+    parallel: bool,
+) -> impl Iterator<Item = R> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut ready = Vec::<R>::new().into_iter();
+    #[cfg(target_arch = "wasm32")]
+    let _ = parallel;
+    std::iter::from_fn(move || {
+        #[cfg(not(target_arch = "wasm32"))]
+        if parallel {
+            use rayon::prelude::*;
+            if let Some(page) = ready.next() {
+                return Some(page);
+            }
+            // Do not stage a document's worth of marks or OCR grids.
+            let tasks: Vec<_> = jobs.by_ref().take(32).collect();
+            if tasks.is_empty() {
+                return None;
+            }
+            let min = tasks.len().div_ceil(8);
+            ready = tasks
+                .into_par_iter()
+                .with_min_len(min)
+                .map(&emit)
+                .collect::<Vec<_>>()
+                .into_iter();
+            return ready.next();
+        }
+        jobs.next().map(&emit)
+    })
+}
+
 /// The per-page Markdown of a loaded document (markitai: split from
 /// `extract_pages_markdown_mem_impl` so a [`LoadedPdf`] reads it without
 /// loading again). `runs` keeps each page's runs for later readings.
@@ -1618,6 +1755,7 @@ fn extract_pages_markdown_from_doc(
     markdown_options: &MarkdownOptions,
     strip_repeated_headers_footers: bool,
     preserve_ocr_candidates: bool,
+    classify_layout: bool,
     painted_marks: &dyn Fn(u32) -> Vec<painted_bullets::PaintedMark>,
 ) -> Result<InternalPagesExtraction, PdfError> {
     // Extract ALL pages to get accurate, document-wide font stats. A malformed
@@ -1715,13 +1853,17 @@ fn extract_pages_markdown_from_doc(
     // Tables need the original numeric cells; columns use folio-cleaned
     // evidence so removed page numbers cannot create false layout metadata.
     let chart_regions = markdown::chart_regions_by_page(&all_items, &all_rects, &all_lines);
-    let complexity = compute_layout_complexity_with_chart_regions(
-        &all_items,
-        &filtered_items,
-        &all_rects,
-        &all_lines,
-        &chart_regions,
-    );
+    let complexity = if classify_layout {
+        compute_layout_complexity_with_chart_regions(
+            &all_items,
+            &filtered_items,
+            &all_rects,
+            &all_lines,
+            &chart_regions,
+        )
+    } else {
+        LayoutComplexity::default()
+    };
 
     // Compute font stats from full document (cross-page consistency).
     // markitai: an OCR layer's sizes are line heights, not typography, and
@@ -1785,50 +1927,42 @@ fn extract_pages_markdown_from_doc(
         }
     }
 
-    let mut results = Vec::with_capacity(pages_slice.len());
-    let mut pages_needing_ocr = Vec::new();
-    let mut ocr_reasons_by_page = BTreeMap::new();
-    let mut omitted_text_by_page = Vec::new();
-    let mut ocr_layer_by_page = Vec::new();
-    let mut off_page_text_by_page = Vec::new();
-    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
-    let mut supplemental_ocr_regions = BTreeMap::new();
-
-    for &page_0idx in pages_slice {
-        // Out-of-range pages → empty + needs_ocr
-        if page_0idx >= page_count {
-            pages_needing_ocr.push(page_0idx + 1);
-            results.push(PageMarkdown {
-                page: page_0idx,
-                markdown: String::new(),
-                needs_ocr: true,
-                ocr_reason: None,
-            });
-            continue;
-        }
-
-        let page_1idx = page_0idx + 1;
-        if let Some(&items) = off_page_text.get(&page_1idx) {
-            off_page_text_by_page.push((page_1idx, items));
-        }
-
-        let page = inputs.get_mut(&page_1idx).expect("in-range page");
-        page.uses -= 1;
+    // Read marks and take inputs on this thread. A repeated request
+    // still clones its page on demand and preserves the caller's order.
+    let jobs = pages_slice
+        .iter()
+        .copied()
+        .filter(|&p| p < page_count)
+        .map(|index| {
+            let page_1idx = index + 1;
+            let page = inputs.get_mut(&page_1idx).expect("in-range page");
+            page.uses -= 1;
+            let input = if page.uses == 0 {
+                std::mem::take(page)
+            } else {
+                page.clone()
+            };
+            (page_1idx, input, painted_marks(page_1idx))
+        });
+    struct Rendered {
+        md: String,
+        has_decoding_issue: bool,
+        layer: Option<PageOcrLayer>,
+        source_lines: Vec<(u16, f32)>,
+        #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+        image_regions: Vec<PdfRect>,
+    }
+    let emit = |(page_1idx, input, marks): (u32, PageInput, Vec<painted_bullets::PaintedMark>)| {
         let PageInput {
             items: page_items,
             mask: page_number_removal_mask,
             rects: page_rects,
             lines: page_lines,
             ..
-        } = if page.uses == 0 {
-            std::mem::take(page)
-        } else {
-            page.clone()
-        };
+        } = input;
         // markitai: list bullets painted as shapes, each before the first
         // item of its line. Font statistics and folio decisions above were
         // made without them; a bullet is no page number.
-        let marks = painted_marks(page_1idx);
         let (page_items, page_number_removal_mask) = match marks.as_slice() {
             [] => (page_items, page_number_removal_mask),
             marks => {
@@ -1853,15 +1987,10 @@ fn extract_pages_markdown_from_doc(
         };
 
         #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
-        {
-            let image_regions: Vec<PdfRect> = page_items
-                .iter()
-                .filter_map(supplemental_ocr_image_region)
-                .collect();
-            if !image_regions.is_empty() {
-                supplemental_ocr_regions.insert(page_1idx, image_regions);
-            }
-        }
+        let image_regions = page_items
+            .iter()
+            .filter_map(supplemental_ocr_image_region)
+            .collect();
 
         let tally = text_tallies.get(&page_1idx).copied().unwrap_or_default();
         // markitai: a font that names its glyphs by index only reads as
@@ -1930,19 +2059,21 @@ fn extract_pages_markdown_from_doc(
             options.detect_underline = false;
         }
 
+        let mut source_lines = Vec::new();
         let md = if has_text_quality_issue || (signals.ocr_layer.is_some() && layer.is_none()) {
             String::new()
         } else {
             let columns = layer.and_then(|l| {
                 transcript_columns::partition(&page_items, &page_number_removal_mask, l.page_box)
             });
-            let render = |page_items: Vec<TextItem>, mask: &[bool]| {
+            let render = |page_items: Vec<TextItem>, mask: &[bool], prose_column: bool| {
                 markdown::to_markdown_from_items_with_rects_and_lines(
                     page_items,
                     options.clone(),
                     &page_rects,
                     &page_lines,
                     markdown::MarkdownDocumentContext {
+                        prose_column,
                         page_thresholds: &page_thresholds,
                         struct_roles: None,
                         struct_tables: &struct_tables,
@@ -1953,13 +2084,13 @@ fn extract_pages_markdown_from_doc(
                     },
                 )
             };
-            let original = render(page_items, &page_number_removal_mask);
-            if let Some(groups) = columns {
+            let original = render(page_items, &page_number_removal_mask, false);
+            if let Some(groups) = columns.filter(|_| !original.contains('|')) {
                 let ordered = groups
                     .parts
                     .into_iter()
                     .filter(|(items, _)| !items.is_empty())
-                    .map(|(items, mask)| render(items, &mask))
+                    .map(|(items, mask)| render(items, &mask, true))
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 if transcript_columns::same_text(
@@ -1968,6 +2099,7 @@ fn extract_pages_markdown_from_doc(
                     &groups.removed,
                     groups.hyphens,
                 ) {
+                    source_lines = groups.labels;
                     ordered
                 } else {
                     original
@@ -1991,6 +2123,68 @@ fn extract_pages_markdown_from_doc(
         } else {
             (md, has_decoding_issue)
         };
+        Rendered {
+            md,
+            has_decoding_issue,
+            layer: layer.map(|layer| PageOcrLayer {
+                page: page_1idx,
+                page_box: layer.page_box,
+                text_cells: layer.text_cells,
+                reach_cells: layer.reach_cells,
+                image: layer.image.map(|image| (image.id, image.matrix)),
+            }),
+            source_lines,
+            #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+            image_regions,
+        }
+    };
+    // Only the native full reading has one owned job per page and no
+    // externally visible mark callbacks interleaved with rendering.
+    let parallel = !classify_layout && pages.is_none() && pages_slice.len() >= 6;
+    let mut readings = render_in_order(jobs, emit, parallel);
+    let mut results = Vec::with_capacity(pages_slice.len());
+    let mut pages_needing_ocr = Vec::new();
+    let mut ocr_reasons_by_page = BTreeMap::new();
+    let mut omitted_text_by_page = Vec::new();
+    let mut ocr_layer_by_page = Vec::new();
+    let mut off_page_text_by_page = Vec::new();
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    let mut supplemental_ocr_regions = BTreeMap::new();
+
+    for &page_0idx in pages_slice {
+        // Out-of-range pages → empty + needs_ocr
+        if page_0idx >= page_count {
+            pages_needing_ocr.push(page_0idx + 1);
+            results.push(PageMarkdown {
+                page: page_0idx,
+                markdown: String::new(),
+                needs_ocr: true,
+                ocr_reason: None,
+            });
+            continue;
+        }
+
+        let page_1idx = page_0idx + 1;
+        if let Some(&items) = off_page_text.get(&page_1idx) {
+            off_page_text_by_page.push((page_1idx, items));
+        }
+
+        let Rendered {
+            mut md,
+            has_decoding_issue,
+            layer,
+            source_lines,
+            #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+            image_regions,
+        } = readings.next().expect("one reading per in-range page");
+        #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+        if !image_regions.is_empty() {
+            supplemental_ocr_regions.insert(page_1idx, image_regions);
+        }
+        let tally = text_tallies.get(&page_1idx).copied().unwrap_or_default();
+        let has_gid = gid_pages.contains(&page_1idx);
+        let gid_dominates = has_gid && tally.readable < MIN_READABLE_CHARS;
+        let signals = page_signals.get(&page_1idx).copied().unwrap_or_default();
         let has_template_image = signals.template_image_needs_ocr && layer.is_none();
         let has_vector_text = signals.has_vector_text;
         let has_invisible_text_layer = signals.has_invisible_text_layer && layer.is_none();
@@ -2030,13 +2224,9 @@ fn extract_pages_markdown_from_doc(
             || has_invisible_text_layer;
 
         if let Some(layer) = layer.filter(|_| !needs_ocr) {
-            ocr_layer_by_page.push(PageOcrLayer {
-                page: page_1idx,
-                page_box: layer.page_box,
-                text_cells: layer.text_cells,
-                reach_cells: layer.reach_cells,
-                image: layer.image.map(|image| (image.id, image.matrix)),
-            });
+            // Source markers never participate in the text quality checks.
+            transcript_columns::append_labels(&mut md, &source_lines);
+            ocr_layer_by_page.push(layer);
         }
         if needs_ocr {
             pages_needing_ocr.push(page_1idx);
@@ -6122,6 +6312,7 @@ fn process_document(
                     &rects,
                     &lines,
                     markdown::MarkdownDocumentContext {
+                        prose_column: false,
                         page_thresholds: &page_thresholds,
                         struct_roles: struct_roles.as_ref(),
                         struct_tables: &struct_tables,

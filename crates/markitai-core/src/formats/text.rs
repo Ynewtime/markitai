@@ -18,8 +18,16 @@ pub(super) fn decode_legacy(bytes: &[u8]) -> Result<(String, Option<String>)> {
 }
 
 /// Plain text or Markdown bytes as a document.
-pub(super) fn plain(bytes: &[u8]) -> Result<Document> {
-    let (markdown, warning) = decode_legacy(bytes)?;
+pub(super) fn plain(bytes: Vec<u8>) -> Result<Document> {
+    // The SIMD validator also handles mixed ASCII and multibyte prose
+    // without decoding the whole buffer into a second allocation.
+    let (markdown, warning) =
+        if Encoding::for_bom(&bytes).is_none() && simdutf8::basic::from_utf8(&bytes).is_ok() {
+            // SAFETY: the entire, unchanged buffer passed UTF-8 validation above.
+            (unsafe { String::from_utf8_unchecked(bytes) }, None)
+        } else {
+            decode_legacy(&bytes)?
+        };
     Ok(Document {
         markdown,
         warnings: warning.into_iter().collect(),
@@ -30,6 +38,10 @@ pub(super) fn plain(bytes: &[u8]) -> Result<Document> {
 /// CSV or TSV bytes as a table document. `default` is the delimiter the
 /// extension names; the decoded text may show another (see [`sniff_delimiter`]).
 pub(super) fn delimited_bytes(bytes: &[u8], default: u8) -> Result<Document> {
+    if let Ok(valid) = simdutf8::basic::from_utf8(bytes) {
+        let text = valid.strip_prefix('\u{feff}').unwrap_or(valid);
+        return delimited(text, sniff_delimiter(text, default));
+    }
     let (source, warning) = decode_legacy(bytes)?;
     let mut document = delimited(&source, sniff_delimiter(&source, default))?;
     document.warnings.extend(warning);
@@ -80,8 +92,15 @@ struct Reading {
 pub(super) fn sniff_delimiter(source: &str, default: u8) -> u8 {
     let sample = sniff_sample(source);
     let truncated = sample.len() < source.len();
+    // A delimiter absent from the sample cannot split a field. With
+    // no competitor, even a non-qualifying default wins by fallback.
+    let possible = |d: u8| sample.as_bytes().contains(&d);
+    if !DELIMITERS.iter().any(|&d| d != default && possible(d)) {
+        return default;
+    }
     let readings: Vec<Reading> = DELIMITERS
         .iter()
+        .filter(|&&d| possible(d))
         .filter_map(|&delimiter| reading(sample, delimiter, truncated))
         .collect();
     let decimal_commas = readings
@@ -150,13 +169,14 @@ fn reading(sample: &str, delimiter: u8, truncated: bool) -> Option<Reading> {
         .has_headers(false)
         .flexible(true)
         .from_reader(sample.as_bytes());
-    let mut widths = Vec::new();
+    let mut widths = Vec::with_capacity(SNIFF_RECORDS);
     let mut commas = 0usize;
     let mut decimal = true;
-    for record in reader.records().take(SNIFF_RECORDS) {
-        let Ok(record) = record else {
+    let mut record = csv::StringRecord::new();
+    for _ in 0..SNIFF_RECORDS {
+        if !matches!(reader.read_record(&mut record), Ok(true)) {
             break;
-        };
+        }
         // A blank line is no record of the table.
         if record.len() == 1 && record[0].trim().is_empty() {
             continue;
@@ -471,29 +491,47 @@ fn is_plain_cell(value: &str) -> bool {
 /// CSV and TSV contain literal fields. Markdown links in other table sources
 /// may be intentional, but here e.g. `[C@H](N)` is a molecular structure.
 fn write_cell(out: &mut String, value: &str) {
-    let value = value.trim();
-    if !value.as_bytes().iter().any(|&b| {
-        matches!(
-            b,
-            b'\\'
-                | b'|'
-                | b'<'
-                | b'&'
-                | b'['
-                | b'`'
-                | b'*'
-                | b'_'
-                | b'~'
-                | b'\n'
-                | b'\r'
-                | 0x0b
-                | 0xc2
-                | 0xe2
-        )
-    }) {
+    write_scanned_cell(out, value, value.bytes().any(needs_escape))
+}
+
+#[inline]
+fn needs_escape(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'\\'
+            | b'|'
+            | b'<'
+            | b'&'
+            | b'['
+            | b'`'
+            | b'*'
+            | b'_'
+            | b'~'
+            | b'\n'
+            | b'\r'
+            | 0x0b
+            | 0xc2
+            | 0xe2
+    )
+}
+
+#[inline]
+fn write_scanned_cell(out: &mut String, value: &str, escape: bool) {
+    let edge = |b: &u8| !b.is_ascii() || *b <= b' ';
+    let bytes = value.as_bytes();
+    let value = if bytes.first().is_some_and(edge) || bytes.last().is_some_and(edge) {
+        value.trim()
+    } else {
+        value
+    };
+    if !escape {
         out.push_str(value);
         return;
     }
+    write_escaped_cell(out, value)
+}
+
+fn write_escaped_cell(out: &mut String, value: &str) {
     let mut first = true;
     for line in value
         .split(LINE_BREAKS)
@@ -710,86 +748,148 @@ pub(super) fn table(rows: &[Vec<String>], header: bool) -> String {
     output
 }
 
+fn separator(out: &mut String, width: usize) {
+    out.push_str("\n| ");
+    for i in 0..width {
+        if i > 0 {
+            out.push_str(" | ");
+        }
+        out.push_str("---");
+    }
+    out.push_str(" |");
+}
+
+/// Unquoted rectangular tables can be rendered from borrowed UTF-8
+/// slices in a single pass. The general reader handles escaped quotes,
+/// CR separators, a second BOM and the padding policy for uneven rows.
+fn rectangular(source: &str, delimiter: u8) -> Option<String> {
+    if !DELIMITERS.contains(&delimiter) || source.starts_with('\u{feff}') {
+        return None;
+    }
+    let mut out = String::with_capacity(source.len().saturating_add(source.len() / 2));
+    let bytes = source.as_bytes();
+    let mut width = 0;
+    let mut count = 1;
+    let mut start = 0;
+    let mut escape = false;
+    // Terminate the last row in the scanner, without copying it. The
+    // delimiter is ASCII and cannot cut through a UTF-8 character.
+    for (i, byte) in source.bytes().chain(std::iter::once(b'\n')).enumerate() {
+        if byte != delimiter && byte != b'\n' {
+            if (byte == b'\r' && bytes.get(i + 1) != Some(&b'\n')) || (byte == b'"' && i == start) {
+                return None;
+            }
+            escape |= needs_escape(byte);
+            continue;
+        }
+        let end = if byte == b'\n' && i > start && bytes[i - 1] == b'\r' {
+            i - 1
+        } else {
+            i
+        };
+        if start != end || byte == delimiter || count != 1 {
+            if count == 1 {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str("| ");
+            } else {
+                out.push_str(" | ");
+            }
+            write_scanned_cell(&mut out, &source[start..end], escape);
+            if byte == delimiter {
+                count += 1;
+            } else {
+                out.push_str(" |");
+                if width == 0 {
+                    width = count;
+                    separator(&mut out, width);
+                } else if count != width {
+                    return None;
+                }
+                count = 1;
+            }
+        }
+        start = i + 1;
+        escape = false;
+    }
+    Some(out)
+}
+
 pub(super) fn delimited(source: &str, delimiter: u8) -> Result<Document> {
-    // Pass 1: zero-allocation scan with one reused ByteRecord to compute table
-    // width and total cell count (needed for ragged-table padding policy).
-    let mut record = csv::ByteRecord::new();
-    let mut width = 0usize;
-    let mut row_count = 0usize;
-    let mut total_cells = 0usize;
-    {
-        let mut reader = csv::ReaderBuilder::new()
+    if let Some(markdown) = rectangular(source, delimiter) {
+        return Ok(Document {
+            markdown,
+            ..Document::default()
+        });
+    }
+    general_table(source, delimiter)
+}
+
+fn write_record(out: &mut String, record: &csv::StringRecord, width: usize) {
+    let header = out.is_empty();
+    if !header {
+        out.push('\n');
+    }
+    out.push_str("| ");
+    for col in 0..width {
+        if col > 0 {
+            out.push_str(" | ");
+        }
+        if let Some(value) = record.get(col) {
+            write_cell(out, value);
+        }
+    }
+    out.push_str(" |");
+    if header {
+        separator(out, width);
+    }
+}
+
+fn general_table(source: &str, delimiter: u8) -> Result<Document> {
+    // Quoted tables are often rectangular too. Render as we go, and
+    // replay only if a ragged row requires the final padding policy.
+    let open = || {
+        csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .has_headers(false)
             .flexible(true)
-            .from_reader(source.as_bytes());
-        while reader
-            .read_byte_record(&mut record)
-            .map_err(|e| Error::Conversion(format!("Invalid delimited text: {e}")))?
-        {
-            row_count += 1;
-            let len = record.len();
-            if len > width {
-                width = len;
-            }
-            total_cells = total_cells.saturating_add(len);
+            .from_reader(source.as_bytes())
+    };
+    let invalid = |e| Error::Conversion(format!("Invalid delimited text: {e}"));
+    let mut markdown = String::with_capacity(source.len().saturating_add(source.len() / 2));
+    let mut reader = open();
+    let mut record = csv::StringRecord::new();
+    let mut width = 0;
+    let mut row_count = 0usize;
+    let mut total_cells = 0usize;
+    let mut ragged = false;
+    while reader.read_record(&mut record).map_err(invalid)? {
+        let len = record.len();
+        ragged |= row_count != 0 && len != width;
+        width = width.max(len);
+        row_count += 1;
+        total_cells = total_cells.saturating_add(len);
+        if !ragged {
+            write_record(&mut markdown, &record, width);
         }
     }
-    if width == 0 || row_count == 0 {
+    if width == 0 {
         return Ok(Document::default());
     }
-    let padding = row_count.saturating_mul(width).saturating_sub(total_cells);
-    let pad = padding <= total_cells.saturating_mul(4).max(PADDING_FLOOR);
-
-    // Pass 2: stream records directly into one pre-sized Markdown buffer with
-    // zero per-cell String allocations on the common path.
-    let estimated = source
-        .len()
-        .saturating_add(total_cells.saturating_mul(3))
-        .saturating_add(row_count.saturating_mul(5))
-        .saturating_add(width.saturating_mul(6));
-    let mut markdown = String::with_capacity(estimated);
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(source.as_bytes());
-    let mut index = 0usize;
-    while reader
-        .read_byte_record(&mut record)
-        .map_err(|e| Error::Conversion(format!("Invalid delimited text: {e}")))?
-    {
-        if index > 0 {
-            markdown.push('\n');
+    if ragged {
+        let padding = row_count.saturating_mul(width).saturating_sub(total_cells);
+        let pad = padding <= total_cells.saturating_mul(4).max(PADDING_FLOOR);
+        markdown.clear();
+        let mut reader = open();
+        while reader.read_record(&mut record).map_err(invalid)? {
+            let target_width = if markdown.is_empty() || pad {
+                width
+            } else {
+                record.len().max(1)
+            };
+            write_record(&mut markdown, &record, target_width);
         }
-        let target_width = if index == 0 || pad {
-            width
-        } else {
-            record.len().max(1)
-        };
-        markdown.push_str("| ");
-        for col in 0..target_width {
-            if col > 0 {
-                markdown.push_str(" | ");
-            }
-            if let Some(bytes) = record.get(col) {
-                let value = std::str::from_utf8(bytes)
-                    .map_err(|e| Error::Conversion(format!("Invalid delimited text: {e}")))?;
-                write_cell(&mut markdown, value);
-            }
-        }
-        markdown.push_str(" |");
-        if index == 0 {
-            markdown.push_str("\n| ");
-            for col in 0..width {
-                if col > 0 {
-                    markdown.push_str(" | ");
-                }
-                markdown.push_str("---");
-            }
-            markdown.push_str(" |");
-        }
-        index += 1;
     }
     Ok(Document {
         markdown,
@@ -1080,6 +1180,96 @@ mod tests {
         assert_eq!(decode(b"\xef\xbb\xbfhello").unwrap(), "hello");
         assert!(decode(&[0xff, 0xfe, 0x00]).is_err());
     }
+    #[test]
+    fn owned_multilingual_text_and_invalid_utf8_keep_the_decoder_contract() {
+        let text = "序文 café שלום Ελληνικά 👩‍🏭".repeat(1024);
+        for suffix in ["", "文", "\u{feff}", "\u{fffd}"] {
+            let input = format!("{text}{suffix}");
+            assert_eq!(plain(input.clone().into_bytes()).unwrap().markdown, input);
+        }
+        for bad in [
+            b"\xf0\x9f".as_slice(),
+            b"\xc0\x80",
+            b"\xed\xa0\x80",
+            b"\xff",
+        ] {
+            let mut data = text.as_bytes().to_vec();
+            data.extend_from_slice(bad);
+            let expected = decode_legacy(&data).unwrap();
+            let got = plain(data).unwrap();
+            assert_eq!(got.markdown, expected.0);
+            assert_eq!(got.warnings, expected.1.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn owned_text_keeps_encoding_fallback_and_bom_checks() {
+        let mut western = vec![b'x'; 2048];
+        western.extend_from_slice(b"caf\xe9");
+        for bytes in [
+            western,
+            b"\xef\xbb\xbfhi".to_vec(),
+            b"\xff\xfea\x00".to_vec(),
+            "abc文字".as_bytes().to_vec(),
+            b"plain".to_vec(),
+        ] {
+            let expected = decode_legacy(&bytes).unwrap();
+            let got = plain(bytes).unwrap();
+            assert_eq!(got.markdown, expected.0);
+            assert_eq!(got.warnings, expected.1.into_iter().collect::<Vec<_>>());
+        }
+        assert!(plain(b"\xef\xbb\xbf\xff".to_vec()).is_err());
+        assert!(delimited_bytes(b"\xef\xbb\xbf\xff", b',').is_err());
+    }
+
+    #[test]
+    fn stream_handles_empty_rows_final_empty_fields_and_ragged_quoted_rows() {
+        for end in ["\n", "\r\n"] {
+            for row in ["a,b,", ",,", ",x,", "é,文,💬", "one,two,three"] {
+                for tail in ["", end] {
+                    let input = format!("{end}{row}{end}{end}{row}{tail}");
+                    assert_eq!(
+                        rectangular(&input, b',').unwrap(),
+                        general_table(&input, b',').unwrap().markdown,
+                        "{input:?}"
+                    );
+                }
+            }
+        }
+        let input = "a,b\n1,\"a,b\"\n2,\"quote \"\"it\"\"\",3\n4\n";
+        let expected = "| a | b |  |\n| --- | --- | --- |\n| 1 | a,b |  |\n| 2 | quote \"it\" | 3 |\n| 4 |  |  |";
+        assert_eq!(delimited(input, b',').unwrap().markdown, expected);
+    }
+
+    #[test]
+    fn unquoted_tables_match_the_csv_reader_including_cell_escapes() {
+        for delimiter in DELIMITERS {
+            let d = delimiter as char;
+            for end in ["\n", "\r\n"] {
+                let entity = if delimiter == b';' { "<i>" } else { "&copy;" };
+                let src = format!(
+                    "{end}h{d}{d}k{end}{end}\u{a0}甲{d}a\"b{d} {entity}\u{3000}{end}{d}a_b{d}x\u{2028}y{end}*v*{d}\\[link](#){d}a|b{end}"
+                );
+                let src = if delimiter == b'|' {
+                    src.replace("a|b", "<b>")
+                } else {
+                    src
+                };
+                assert_eq!(
+                    rectangular(&src, delimiter).unwrap(),
+                    general_table(&src, delimiter).unwrap().markdown
+                );
+            }
+        }
+        for input in ["a,b\nx", "a,b\n\"x,\ny\",z", "a,b\rc,d", "\u{feff}x,y"] {
+            assert!(rectangular(input, b',').is_none());
+            assert_eq!(
+                delimited(input, b',').unwrap().markdown,
+                general_table(input, b',').unwrap().markdown
+            );
+        }
+    }
+
     fn legacy(text: &str, encoding: &'static Encoding) -> (String, Option<String>) {
         let (bytes, _, unmappable) = encoding.encode(text);
         assert!(!unmappable, "{text}");
@@ -1178,9 +1368,14 @@ mod tests {
         let (bytes, ..) = EUC_KR.encode("한국");
         let csv = delimited_bytes(&[b"a,b\n", &bytes[..], b",x\n"].concat(), b',').unwrap();
         assert_eq!(csv.warnings.len(), 1);
-        let txt = plain(&bytes).unwrap();
+        let txt = plain(bytes.into_owned()).unwrap();
         assert_eq!(txt.warnings.len(), 1);
-        assert!(plain("中文".as_bytes()).unwrap().warnings.is_empty());
+        assert!(
+            plain("中文".as_bytes().to_vec())
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
     }
 
     #[test]

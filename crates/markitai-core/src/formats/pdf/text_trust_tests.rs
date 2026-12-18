@@ -95,6 +95,19 @@ fn a_broken_font_map_is_private_use_replacement_or_control_codes() {
 }
 
 #[test]
+fn ascii_still_checks_c0_del_and_raw_glyphs_before_returning() {
+    for control in ['\0', '\u{001f}', '\u{007f}', '\u{009f}'] {
+        let text = format!("ab{control}{control} ").repeat(30);
+        assert_eq!(fails(&text).kind, "a broken font map");
+    }
+    assert_eq!(
+        fails(&"(cid:0) ".repeat(60)).kind,
+        "raw glyph codes instead of text"
+    );
+    assert!(text_trust::judge(&"Plain\ttext\n".repeat(30)).is_none());
+}
+
+#[test]
 fn symbol_font_bullets_and_a_few_icons_are_no_broken_map() {
     // Wingdings and Symbol bytes (U+F0xx) are bullets, not letters.
     let bullets = format!("\u{F0B7} {LATIN}\n").repeat(10);

@@ -282,6 +282,14 @@ fn repair_control_destinations<'p>(
             for (code, text) in blank_cid_glyph_spaces(font_dict, doc, program, &codes) {
                 target.char_map.insert(code, text);
             }
+            // markitai: only unmapped controls, never replace a valid entry.
+            if identity_type0_descendant(font_dict, doc)
+                .is_some_and(|cid| crate::mac_glyph_order::cid_to_gid_is_identity(cid, doc))
+            {
+                for (code, text) in crate::glyph_fallback::ligatures(program, &left(target)) {
+                    target.char_map.insert(code, text);
+                }
+            }
         }
     }
     // The entries changed: the gaps between them are read afresh, once.
@@ -734,6 +742,13 @@ fn font_cmap_entry(
     let (mut primary, mut remapped) = try_remap_subset_cmap(cmap, font_dict, doc, obj_num, || {
         program.bytes_within(crate::MAX_STREAM_DECOMPRESSED_BYTES)
     });
+    // markitai: Some older Polish Type 1 programs used Latin glyph
+    // names for unrelated letters, propagated into /ToUnicode.
+    if build.program_repair && remapped.is_none() && font_subtype(font_dict) == Some(b"Type1") {
+        crate::glyph_fallback::legacy_pl::repair(&mut primary, font_dict, doc, || {
+            program.bytes_within(1024 * 1024)
+        });
+    }
     let primary_entries = primary.char_map.len() + primary.ranges.len();
     let sparse = primary_entries < 10;
     let encoding_fallback = build_fallback_tounicode_from_encoding(font_dict, doc);
@@ -4278,6 +4293,8 @@ impl FontCMaps {
                 }
             }
 
+            // markitai: Try verified outline signatures before the
+            // statistical Macintosh-order fallback.
             // A subset stripped of both its cmap and its glyph names leaves
             // only the glyph order; fonts that keep the standard Macintosh
             // ordering still decode, when their metrics corroborate it. A
@@ -4288,12 +4305,12 @@ impl FontCMaps {
             // declines it, while a Mac-order subset's letter GIDs (68-93)
             // would push the median past the passthrough threshold.
             if !resolved && crate::mac_glyph_order::cid_to_gid_is_identity(cid_font_dict, doc) {
-                if let Some(cmap) = font_data
-                    .as_deref()
-                    .and_then(crate::mac_glyph_order::build_cmap_from_mac_glyph_order)
-                {
+                if let Some(cmap) = font_data.as_deref().and_then(|data| {
+                    crate::glyph_fallback::from_program(cid_font_dict, data)
+                        .or_else(|| crate::mac_glyph_order::build_cmap_from_mac_glyph_order(data))
+                }) {
                     debug!(
-                        "Standard Macintosh glyph order obj={:<6} (embedded font without cmap) char_map={}",
+                        "Verified glyph order obj={:<6} (embedded font without cmap) char_map={}",
                         lookup_key,
                         cmap.char_map.len()
                     );

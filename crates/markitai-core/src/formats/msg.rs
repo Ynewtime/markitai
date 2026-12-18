@@ -146,34 +146,28 @@ impl<'a> Reader<'a> {
     }
 
     fn read(&mut self, path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
-        let entry = match self.compound.entry(path) {
-            Ok(entry) => entry,
+        let mut stream = match self.compound.open_stream(path) {
+            Ok(stream) => stream,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                return Err(error(format!("{} is not a stream", path.display())));
+            }
             Err(e) => return Err(error(e)),
         };
-        if !entry.is_stream() {
-            return Err(error(format!("{} is not a stream", path.display())));
-        }
-        if entry.len() > limit {
+        if stream.len() > limit {
             return Err(error(format!(
                 "{} exceeds its {limit}-byte limit",
                 path.display()
             )));
         }
         let remaining = MAX_TOTAL_READ.saturating_sub(self.total_read);
-        if entry.len() > remaining {
+        if stream.len() > remaining {
             return Err(error("message exceeds the total decoded-stream budget"));
         }
+        // CFB limits the direct read to the stream length just checked,
+        // reserving at most the space backed by the chain.
         let mut bytes = Vec::new();
-        self.compound
-            .open_stream(path)
-            .map_err(error)?
-            .take(limit.min(remaining) + 1)
-            .read_to_end(&mut bytes)
-            .map_err(error)?;
-        if bytes.len() as u64 > limit.min(remaining) {
-            return Err(error("stream exceeds the permitted read size"));
-        }
+        stream.read_to_end(&mut bytes).map_err(error)?;
         self.total_read += bytes.len() as u64;
         Ok(Some(bytes))
     }
@@ -242,20 +236,18 @@ fn unicode(bytes: &[u8]) -> Result<String> {
     if !bytes.len().is_multiple_of(2) {
         return Err(error("UTF-16 property has an odd byte length"));
     }
-    let units = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect::<Vec<_>>();
-    String::from_utf16(&units)
-        .map(|text| {
-            text.trim_start_matches('\u{feff}')
-                .trim_end_matches('\0')
-                .trim()
-                .to_owned()
-        })
-        .map_err(|_| error("invalid UTF-16 property"))
+    let text = encoding_rs::UTF_16LE
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .ok_or_else(|| error("invalid UTF-16 property"))?;
+    let trimmed = text
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches('\0')
+        .trim();
+    if trimmed.len() == text.len() {
+        Ok(text.into_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
 }
 
 fn codepage_encoding(codepage: u32) -> Option<&'static encoding_rs::Encoding> {
@@ -1429,6 +1421,33 @@ mod tests {
         );
         assert!(document.assets.is_empty());
         assert!(document.markdown.contains("Headers survive"));
+    }
+
+    #[test]
+    fn utf16_properties_keep_valid_surrogate_pairs_and_interior_nuls() {
+        let bytes = utf16("\u{feff}\u{feff}  a\0😀文  \0");
+        assert_eq!(unicode(&bytes).unwrap(), "a\0😀文");
+        assert_eq!(unicode(&[]).unwrap(), "");
+        assert!(unicode(&[0x00, 0xdc]).is_err());
+    }
+
+    #[test]
+    fn direct_reads_preserve_per_stream_and_total_limits() {
+        let bytes = message(vec![
+            ("/__properties_version1.0", property_stream(32, &[])),
+            ("/large", vec![0x73; 70_000]),
+            ("/small", vec![1; 4]),
+        ]);
+        let mut reader = Reader::new(&bytes).unwrap();
+        reader.total_read = MAX_TOTAL_READ - 70_000;
+        assert!(reader.read(Path::new("/absent"), 1).unwrap().is_none());
+        assert!(reader.read(Path::new("/"), MAX_TOTAL_READ).is_err());
+        assert_eq!(
+            reader.read(Path::new("/large"), 70_000).unwrap().unwrap(),
+            vec![0x73; 70_000]
+        );
+        assert!(reader.read(Path::new("/small"), 4).is_err());
+        assert_eq!(reader.total_read, MAX_TOTAL_READ);
     }
 
     #[test]

@@ -500,3 +500,76 @@ fn layout_counts_ascii_and_unicode_text_but_not_inserted_markup() {
     );
     assert_ne!(character_counts("a2"), character_counts("a3"));
 }
+
+#[test]
+fn two_similar_tables_need_independent_rows_and_a_real_gutter() {
+    let mut items = Vec::new();
+    for (offset, count) in [(0., 4), (280., 5)] {
+        for row in 0..count {
+            let columns = if row == 0 {
+                ["Group", "Min", "Max"]
+            } else {
+                ["East", "17", "30"]
+            };
+            for (x, label) in [70., 150., 220.].into_iter().zip(columns) {
+                items.push(run(
+                    label,
+                    offset + x - 18.,
+                    700. - row as f32 * 16.,
+                    36.,
+                    12.,
+                    "Body",
+                ));
+            }
+        }
+    }
+    let grids = paired_tables::grids(&items).unwrap();
+    assert_eq!((grids[0].ys.len(), grids[1].ys.len()), (5, 6));
+    let mut pitch = None;
+    let mut context = Tables {
+        continued: None,
+        pitch: &mut pitch,
+        tagged: &|| false,
+        figures: &[],
+        vocab: &Vocab::default(),
+    };
+    let before = items.iter().map(|i| i.text.as_str()).collect::<String>();
+    let page = render(
+        items.clone(),
+        &faces(),
+        Frame {
+            x: 0.,
+            y: 0.,
+            width: 612.,
+            height: 792.,
+        },
+        vec![],
+        vec![],
+        &[],
+        &format!("|{before}||"),
+        &mut context,
+    )
+    .unwrap();
+    assert_eq!(page.markdown.matches("|Group|Min|Max|").count(), 2);
+    assert_eq!(page.markdown.matches("|East|17|30|").count(), 7);
+    items[1].text = "Median".into();
+    assert!(paired_tables::grids(&items).is_none());
+    items[1].text = "Min".into();
+    items[5].text = "Missing".into();
+    assert!(paired_tables::grids(&items).is_none());
+}
+
+#[test]
+fn a_tight_cell_wrap_allows_for_the_estimated_advance_but_a_short_line_keeps_its_break() {
+    let cell = lines(vec![
+        run("Check the", 40., 740., 52., 12., "Body"),
+        run("local edition", 40., 724., 78., 12., "Body"),
+    ]);
+    let word = ruled_cell(&cell, 86., &Vocab::default()).0;
+    assert_eq!(word, "Check the local edition");
+    assert_eq!(
+        ruled_cell(&cell, 110., &Vocab::default()).0,
+        "Check the<br>local edition"
+    );
+    assert!(!wraps_in_cell(&cell[0], &cell[1], 86., false));
+}

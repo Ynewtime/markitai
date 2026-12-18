@@ -481,8 +481,12 @@ impl<'a> Extractor<'a> {
             *pos += 8 + body.len();
             let inherited_hidden = *inherited_hidden;
             self.charge_record()?;
-            if rec_type == 0xF004 && !inherited_hidden && !self.recovering {
-                self.figure(body)?;
+            // Read the shape's picture index and visibility together.
+            let shape = (rec_type == 0xF004 && !inherited_hidden).then(|| pictures::shape(body));
+            if !self.recovering
+                && let Some(ref shape) = shape
+            {
+                self.figure(shape)?;
             }
             // markitai: ExObjRefAtom, in a shape's client data: the shape
             // shows an embedded object, read as its data where the shape is.
@@ -533,7 +537,7 @@ impl<'a> Extractor<'a> {
                     }
                     let hidden = inherited_hidden
                         || (rec_type == 0xF003 && pictures::group_hidden(body))
-                        || (rec_type == 0xF004 && pictures::shape(body).hidden);
+                        || shape.is_some_and(|s| s.hidden);
                     stack.push((body, 0, hidden));
                 }
             }
@@ -631,8 +635,8 @@ impl<'a> Extractor<'a> {
     /// its own text box, read like any other text shape; the cells' anchors
     /// draw the grid. A group whose cells cannot be placed keeps their text
     /// as the blocks it had before tables were read.
-    fn figure(&mut self, body: &[u8]) -> Result<(), ConvertError> {
-        if let Some(pib) = pictures::shape(body).pib
+    fn figure(&mut self, shape: &pictures::Shape) -> Result<(), ConvertError> {
+        if let Some(pib) = shape.pib
             && let Some(image) = self.pictures.image(pib)?
         {
             self.flush_shape();
@@ -659,10 +663,11 @@ impl<'a> Extractor<'a> {
                 let edge = |at| get_u32(body, at).map(|v| v as i32);
                 Some([edge(0)?, edge(4)?, edge(8)?, edge(12)?])
             });
+            let properties = pictures::shape(shape);
             if !hidden && !self.recovering {
-                self.figure(shape)?;
+                self.figure(&properties)?;
             }
-            self.walk_hidden(shape, hidden || pictures::shape(shape).hidden)?;
+            self.walk_hidden(shape, hidden || properties.hidden)?;
             self.flush_shape();
             flush_list(&mut self.current, &mut self.list_run);
             let blocks = std::mem::take(&mut self.current);
@@ -694,6 +699,7 @@ impl<'a> Extractor<'a> {
 
     fn push_text(&mut self, text: String) {
         match &mut self.pending {
+            Some(pending) if pending.text.is_empty() => pending.text = text,
             Some(pending) => pending.text.push_str(&text),
             None => {
                 self.pending = Some(PendingShape { tx_type: 1, text, styles: None });
@@ -716,11 +722,11 @@ impl<'a> Extractor<'a> {
         let styles = shape.styles.unwrap_or_default();
         // The active master's per-level defaults for this text type; local
         // exceptions are tri-state and resolve over these.
-        let master_levels: Vec<MasterLevel> = self
+        let master_levels: &[MasterLevel] = self
             .masters
             .get(self.active_master)
             .and_then(|(_, m)| m.get(&(shape.tx_type as u16)))
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         let level_default =
             |depth: u16| master_levels.get(depth as usize).copied().unwrap_or_default();
@@ -735,22 +741,32 @@ impl<'a> Extractor<'a> {
 
         let mut paragraphs: Vec<(Vec<Inline>, u16, Option<bool>)> = Vec::new();
         let mut inlines: Vec<Inline> = Vec::new();
-        let mut run_text = String::new();
+        let mut run_text = String::with_capacity(shape.text.len().min(1024));
         let mut run_style = Style::PLAIN;
         let para_props = |r: Option<&styletext::ParaProps>| match r {
             Some(p) => (p.depth, p.bullet),
             None => (0, None),
         };
 
-        for c in shape.text.chars() {
-            let d = level_default(para_props(para_run).0);
+        // Master defaults and font names are constant between run
+        // boundaries, even for characters using two UTF-16 units.
+        let resolve = |character: Option<&CharProps>, paragraph| {
+            let d = level_default(para_props(paragraph).0);
             let style = Style {
-                bold: char_run.and_then(|r| r.bold).or(d.bold).unwrap_or(false),
-                italic: char_run.and_then(|r| r.italic).or(d.italic).unwrap_or(false),
-                strike: false,
-                underline: false,
-                code: false,
+                bold: character.and_then(|r| r.bold).or(d.bold).unwrap_or(false),
+                italic: character.and_then(|r| r.italic).or(d.italic).unwrap_or(false),
+                ..Style::PLAIN
             };
+            let symbols = SymbolFonts::resolve(
+                character.and_then(|r| r.symbol_font_ref).or(d.symbol_font_ref),
+                character.and_then(|r| r.font_ref).or(d.font_ref),
+                &self.fonts,
+            );
+            (style, symbols)
+        };
+        let mut resolved = resolve(char_run, para_run);
+        for c in shape.text.chars() {
+            let (style, symbols) = resolved;
             if c == '\r' {
                 if !run_text.is_empty() {
                     let text = clean_text(&std::mem::take(&mut run_text));
@@ -776,25 +792,22 @@ impl<'a> Extractor<'a> {
                     }
                 }
                 run_style = style;
-                let mapped = map_symbol_char(
-                    c,
-                    char_run.and_then(|r| r.symbol_font_ref).or(d.symbol_font_ref),
-                    char_run.and_then(|r| r.font_ref).or(d.font_ref),
-                    &self.fonts,
-                );
-                run_text.push(mapped);
+                run_text.push(symbols.map(c));
             }
             // Advance run cursors by the character's UTF-16 width.
             let width = c.len_utf16();
             char_left = char_left.saturating_sub(width);
-            if char_left == 0 {
-                char_run = char_runs.next();
-                char_left = char_run.map(|r| r.count).unwrap_or(usize::MAX);
-            }
             para_left = para_left.saturating_sub(width);
-            if para_left == 0 {
-                para_run = para_runs.next();
-                para_left = para_run.map(|r| r.count).unwrap_or(usize::MAX);
+            if char_left == 0 || para_left == 0 {
+                if char_left == 0 {
+                    char_run = char_runs.next();
+                    char_left = char_run.map(|r| r.count).unwrap_or(usize::MAX);
+                }
+                if para_left == 0 {
+                    para_run = para_runs.next();
+                    para_left = para_run.map(|r| r.count).unwrap_or(usize::MAX);
+                }
+                resolved = resolve(char_run, para_run);
             }
         }
         if !run_text.is_empty() {
@@ -960,34 +973,38 @@ fn table_grid(cells: &mut [([i32; 4], Vec<Block>)]) -> Option<Result<Table, Conv
 /// private-use block `U+F020..=U+F0FF` (pointing `symbolFontRef` or `fontRef`
 /// at the symbol face) or as raw `U+0020..=U+00FF` code points when the whole
 /// run uses a symbol `fontRef`.
-fn map_symbol_char(
-    c: char,
-    symbol_font_ref: Option<u16>,
-    font_ref: Option<u16>,
-    fonts: &[String],
-) -> char {
-    let code = c as u32;
-    let face_of = |idx: Option<u16>| -> Option<&'static str> {
-        let name = fonts.get(idx? as usize)?;
-        symbol_face(name)
-    };
-    if c == '\u{F020}'
-        && symbol_font_ref
-            .and_then(|n| fonts.get(n as usize))
-            .is_some_and(|font| font.trim().eq_ignore_ascii_case("Greek Symbols"))
-    {
-        return ' ';
-    }
-    if (0xF020..=0xF0FF).contains(&code) {
-        if let Some(face) = face_of(symbol_font_ref).or_else(|| face_of(font_ref)) {
-            return presentation_symbol(face, code as u8).unwrap_or(c);
+#[derive(Clone, Copy)]
+struct SymbolFonts {
+    symbol: Option<&'static str>,
+    regular: Option<&'static str>,
+    greek_space: bool,
+}
+
+impl SymbolFonts {
+    fn resolve(symbol: Option<u16>, regular: Option<u16>, fonts: &[String]) -> Self {
+        let name = |index: u16| fonts.get(index as usize).map(String::as_str);
+        let special = symbol.and_then(name);
+        Self {
+            symbol: special.and_then(symbol_face),
+            regular: regular.and_then(name).and_then(symbol_face),
+            greek_space: special.is_some_and(|s| s.trim().eq_ignore_ascii_case("Greek Symbols")),
         }
-    } else if (0x20..=0xFF).contains(&code)
-        && let Some(face) = face_of(font_ref)
-    {
-        return presentation_symbol(face, code as u8).unwrap_or(c);
     }
-    c
+
+    fn map(self, c: char) -> char {
+        let face = match c {
+            '\u{f020}' if self.greek_space => return ' ',
+            '\u{f020}'..='\u{f0ff}' => self.symbol.or(self.regular),
+            ' '..='\u{ff}' => self.regular,
+            _ => None,
+        };
+        face.and_then(|face| presentation_symbol(face, c as u8)).unwrap_or(c)
+    }
+}
+
+#[cfg(test)]
+fn map_symbol_char(c: char, symbol: Option<u16>, regular: Option<u16>, fonts: &[String]) -> char {
+    SymbolFonts::resolve(symbol, regular, fonts).map(c)
 }
 
 // markitai: tests for the slide boundaries recorded in `Document::slide_starts`.
@@ -1302,6 +1319,33 @@ mod tests {
         assert_eq!(map_symbol_char('A', Some(2), Some(0), &fonts), 'A');
         // Direct Symbol fontRef decodes ASCII byte values as Greek letters.
         assert_eq!(map_symbol_char('a', None, Some(2), &fonts), 'α');
+    }
+
+    #[test]
+    fn run_fonts_follow_utf16_units_and_paragraph_defaults() {
+        let mut ex = Extractor::default();
+        ex.fonts.extend(["Arial".to_owned(), "Symbol".to_owned()]);
+        let defaults = vec![
+            MasterLevel { font_ref: Some(0), ..MasterLevel::default() },
+            MasterLevel { font_ref: Some(1), ..MasterLevel::default() },
+        ];
+        ex.masters.push((0, HashMap::from([(1, defaults)])));
+        ex.pending = Some(PendingShape {
+            tx_type: 1,
+            text: "🦋aa\raa".into(),
+            styles: Some(StyleRuns {
+                chars: vec![
+                    CharProps { count: 2, ..CharProps::default() },
+                    CharProps { count: 1, font_ref: Some(1), ..CharProps::default() },
+                ],
+                paragraphs: vec![
+                    styletext::ParaProps { count: 5, ..Default::default() },
+                    styletext::ParaProps { count: 2, depth: 1, ..Default::default() },
+                ],
+            }),
+        });
+        ex.flush_shape();
+        assert_eq!(plain(&ex.current), "🦋αa/αα");
     }
 
     #[test]

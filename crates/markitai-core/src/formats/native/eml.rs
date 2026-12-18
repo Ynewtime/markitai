@@ -16,6 +16,67 @@ fn error(message: &str) -> Error {
     Error::Conversion(format!("EML: {message}"))
 }
 
+/// Preserve the octets of a damaged, single RFC 2231 filename instead of
+/// inventing a different charset. Never reinterpret a literal U+FFFD or
+/// guess the boundaries of quoted, continued or competing parameters.
+fn escaped_filename(header: &[u8], key: &str, parsed: &str) -> Option<String> {
+    if header.len() > 64 * 1024 || !header.is_ascii() {
+        return None;
+    }
+    let (_, fields) = std::str::from_utf8(header).ok()?.split_once(';')?;
+    let (param, value) = fields.trim().split_once('=')?;
+    if !param.trim().strip_suffix('*')?.eq_ignore_ascii_case(key)
+        || value.contains([';', '"', '\r', '\n'])
+    {
+        return None;
+    }
+    let (charset, value) = value.trim().split_once('\'')?;
+    let (_, payload) = value.split_once('\'')?;
+    let encoding = encoding_rs::Encoding::for_label(charset.as_bytes())?;
+    if payload.rsplit_once('%')?.1.len() < 2 {
+        return None;
+    }
+    let (valid, bytes) = mail_parser::decoders::hex::decode_hex(payload.as_bytes());
+    let (text, errors) = encoding.decode_without_bom_handling(&bytes);
+    if !valid || !errors || text != parsed {
+        return None;
+    }
+    // Keep the wire spelling of non-ASCII bytes. Spaces are label text;
+    // escapes for separators and control bytes stay escaped.
+    Some(payload.replace("%20", " "))
+}
+
+fn preserve_filename(part: &mut MessagePart<'_>, bytes: &[u8]) -> Option<()> {
+    if !part.attachment_name()?.contains('\u{fffd}') {
+        return None;
+    }
+    let (field, key) = if part
+        .content_disposition()
+        .and_then(|cd| cd.attribute("filename"))
+        .is_some()
+    {
+        (HeaderName::ContentDisposition, "filename")
+    } else {
+        (HeaderName::ContentType, "name")
+    };
+    let mut fields = part.headers.iter_mut().filter(|h| h.name == field);
+    let header = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let raw = bytes.get(header.offset_start as usize..header.offset_end as usize)?;
+    let HeaderValue::ContentType(ct) = &mut header.value else {
+        return None;
+    };
+    let attr = ct
+        .attributes
+        .as_mut()?
+        .iter_mut()
+        .find(|a| a.name.eq_ignore_ascii_case(key))?;
+    attr.value = escaped_filename(raw, key, &attr.value)?.into();
+    Some(())
+}
+
 fn attachment_name(part: &MessagePart<'_>, index: usize) -> String {
     let original = part.attachment_name().unwrap_or("attachment.bin");
     // Filename headers are labels, never source paths. Both mail readers use
@@ -492,7 +553,7 @@ fn recover_header(raw: &[u8], warnings: &mut Vec<String>) -> Option<String> {
     unlabeled(raw, warnings)
 }
 
-/// The reference's header block, §## Content§ and body; an empty body leaves
+/// The reference's header block, `## Content` and body; an empty body leaves
 /// the bare heading. Keep a recovered subject for the metadata too.
 fn message_head(
     message: &Message<'_>,
@@ -640,12 +701,18 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
         return Err(error("input exceeds 100 MiB"));
     }
     check_nesting(bytes, ENCODED_LAYERS, 0)?;
-    let message = mail_parser::MessageParser::default()
+    let mut message = mail_parser::MessageParser::default()
         .parse(bytes)
         .map(Parsed)
         .ok_or_else(|| error("malformed message"))?;
     let parents = validate(&message)?;
     let mut warnings = Vec::new();
+    // Use one label for listings, safe output names and CID previews.
+    for (index, part) in message.0.parts.iter_mut().enumerate() {
+        if preserve_filename(part, bytes).is_some() {
+            warnings.push(format!("EML part {}: filename bytes are invalid in the declared charset. Kept percent escapes in the label.", index + 1));
+        }
+    }
     let selected = body_part(&message, &mut warnings);
     let mut assets = Vec::new();
     let mut names = HashMap::new();
@@ -1358,6 +1425,52 @@ mod tests {
         );
         assert!(!doc.markdown.contains("## Attachments"));
         assert!(!doc.markdown.contains("const sample"));
+    }
+
+    #[test]
+    fn damaged_extended_filenames_preserve_bytes_and_safe_downloads() {
+        let doc = extract(&message(multipart("mixed","outer",&[
+            part("Content-Type: text/plain", b"hello"),
+            part("Content-Type: application/octet-stream; name*=iso-2022-jp'ja'report%20%8aQ.csv\r\nContent-Disposition: attachment", b"unchanged"),
+            part("Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=utf-8''bad%FF.pdf", b"original"),
+        ]))).unwrap();
+        assert!(doc.markdown.contains("report %8aQ.csv"));
+        assert!(doc.markdown.contains("bad%FF.pdf"));
+        assert!(!doc.markdown.contains('\u{fffd}'));
+        assert_eq!(doc.assets.len(), 2);
+        for (asset, expected) in doc
+            .assets
+            .iter()
+            .zip([b"unchanged".as_slice(), b"original"])
+        {
+            assert_eq!(asset.bytes, expected);
+            assert!(
+                doc.markdown
+                    .contains(&format!("(.markitai/assets/{})", asset.name))
+            );
+            assert!(!asset.name.contains(['%', '/', '\\', ' ']));
+        }
+        assert_eq!(
+            doc.warnings
+                .iter()
+                .filter(|w| w.contains("percent escapes"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn literal_replacement_and_ambiguous_extended_names_are_not_reinterpreted() {
+        for header in [
+            "attachment; filename*=utf-8''%EF%BF%BD",
+            "attachment; filename*=utf-8''%FF; filename=b",
+            "attachment; filename*0*=utf-8''%FF",
+            "attachment; filename*=utf-8''%FF%3",
+            "attachment; filename*=utf-8''%FF%Q1",
+            "attachment; filename*=utf-8''other%FF",
+        ] {
+            assert!(escaped_filename(header.as_bytes(), "filename", "\u{fffd}").is_none());
+        }
     }
 
     #[test]

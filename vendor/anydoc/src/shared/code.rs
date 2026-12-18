@@ -55,8 +55,12 @@ pub fn is_monospace(font: &str) -> bool {
         .iter()
         .find_map(|suffix| family.strip_suffix(suffix))
         .unwrap_or(family);
-    FAMILIES.iter().any(|known| known.replace(' ', "") == family)
-        || (family.len() > 4 && family.ends_with("mono"))
+    // markitai: compare the space-free spelling without allocating a temporary
+    // string per family, per text run.
+    FAMILIES.iter().any(|known| {
+        known.as_bytes().first() == family.as_bytes().first()
+            && known.bytes().filter(|&b| b != b' ').eq(family.bytes())
+    }) || (family.len() > 4 && family.ends_with("mono"))
 }
 
 /// CJK faces whose Latin letters are fixed-width: the format may call them

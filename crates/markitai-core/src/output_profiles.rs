@@ -278,6 +278,15 @@ fn has_image_references(markdown: &str) -> bool {
     !image_references(markdown).is_empty()
 }
 
+// Only ASCII punctuation can open a protected span or a reference.
+// A run of ordinary bytes ends on a character boundary, including in
+// non-ASCII text. Backslashes must be visited before the following byte.
+fn plain_prefix<const LINKS: bool>(text: &str) -> usize {
+    text.bytes()
+        .position(|b| matches!(b, b'\\' | b'`' | b'<') || LINKS && matches!(b, b'!' | b'['))
+        .unwrap_or(text.len())
+}
+
 // Keep multiline HTML tags together without allocating or treating Markdown
 // fences and literal examples as HTML attributes.
 fn next_content<'a>(
@@ -299,6 +308,10 @@ fn next_content<'a>(
     if !literal {
         let mut index = start;
         while index < end {
+            index += plain_prefix::<false>(&source[index..end]);
+            if index == end {
+                break;
+            }
             let tail = &source[index..end];
             if let Some(rest) = tail.strip_prefix('\\') {
                 index += 1 + rest.chars().next().map_or(0, char::len_utf8);
@@ -1974,6 +1987,12 @@ fn inline_nested(
     let mut output = String::with_capacity(line.len());
     let mut index = 0;
     while index < line.len() {
+        let end = index + plain_prefix::<true>(&line[index..]);
+        output.push_str(&line[index..end]);
+        if end == line.len() {
+            break;
+        }
+        index = end;
         let tail = &line[index..];
         if let Some(rest) = tail.strip_prefix('\\') {
             let amount = 1 + rest.chars().next().map(char::len_utf8).unwrap_or(0);
@@ -2007,16 +2026,19 @@ fn inline_nested(
             continue;
         }
         if let Some(end) = html_literal_end(tail) {
-            if rag && tail.starts_with("<!--") && tail[..end].ends_with("-->") {
-                let comment = tail[4..end - 3].trim();
-                if let Some(number) = comment.strip_prefix("Page number:").map(str::trim)
-                    && !number.is_empty()
-                    && number.bytes().all(|byte| byte.is_ascii_digit())
-                {
-                    output.push_str(&format!("<!-- page: {number} -->"));
-                    index += end;
-                    continue;
-                }
+            // The delimiters of an incomplete comment may overlap.
+            // Only a full pair can enclose a page marker.
+            if rag
+                && let Some(comment) = tail[..end]
+                    .strip_prefix("<!--")
+                    .and_then(|s| s.strip_suffix("-->"))
+                && let Some(number) = comment.trim().strip_prefix("Page number:").map(str::trim)
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                output.push_str(&format!("<!-- page: {number} -->"));
+                index += end;
+                continue;
             }
             if let Some(opening) = html_reference(tail) {
                 output.push_str(&rewrite_html_reference(
@@ -2140,20 +2162,6 @@ fn inline_nested(
             index += reference.end;
             continue;
         }
-        if rag
-            && tail.starts_with("<!--")
-            && let Some(end) = tail.find("-->")
-        {
-            let comment = tail[4..end].trim();
-            if let Some(number) = comment.strip_prefix("Page number:").map(str::trim)
-                && !number.is_empty()
-                && number.bytes().all(|byte| byte.is_ascii_digit())
-            {
-                output.push_str(&format!("<!-- page: {number} -->"));
-                index += end + 3;
-                continue;
-            }
-        }
         let ch = tail.chars().next().unwrap();
         output.push(ch);
         index += ch.len_utf8();
@@ -2232,6 +2240,14 @@ fn table_cells(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rag_retains_short_comments_and_keeps_scanning() {
+        let cfg = json!({"output":{"profile":"rag"}});
+        let mut source = "先<!-->中<!--->后 <!----> <!-- Page number: 4 -->".to_string();
+        apply(&mut source, &mut Map::new(), &cfg);
+        assert_eq!(source, "先<!-->中<!--->后 <!----> <!-- page: 4 -->");
+    }
 
     #[test]
     fn page_markers_are_optional_without_erasing_literal_examples_or_other_comments() {

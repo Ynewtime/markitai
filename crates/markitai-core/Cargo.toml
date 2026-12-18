@@ -63,10 +63,13 @@ globset = "0.4"
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 anydoc = "0.2.4"
 iwork = "=0.2.1"
+snap = "1.1"
+memchr = "2"
 pdf-inspector = { version = "1.25.2", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 cfb = "0.15"
 encoding_rs = "0.8"
+simdutf8 = "0.1"
 chardetng = "1.0"
 csv = "1"
 cssparser = "0.38"
@@ -89,7 +92,6 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 # BSD-3-Clause, ~264 KB) and `embed-cmaps` the 61 predefined CJK CMaps
 # (Adobe, BSD-3-Clause, ~251 KB compressed).
 hayro = { version = "=0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"], optional = true }
-memchr = { version = "2", optional = true }
 
 [features]
 # Pure-Rust portable OCR (`qppocr`) and portable PDF page rendering (`hayro`).
@@ -99,12 +101,11 @@ memchr = { version = "2", optional = true }
 # with CoreGraphics by default. `portable-media` enables both for compatibility.
 default = ["portable-ocr"]
 portable-ocr = ["dep:qppocr-metal", "dep:qppocr", "dep:qppocr-core", "dep:qppocr-kernels", "dep:rayon"]
-portable-pdf-render = ["dep:hayro", "dep:memchr"]
+portable-pdf-render = ["dep:hayro"]
 portable-media = ["portable-ocr", "portable-pdf-render"]
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 hayro = { version = "=0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
-memchr = "2"
 rayon = "1.12"
 qppocr = { version = "=0.5.0", default-features = false, features = ["std", "parallel"] }
 qppocr-core = { version = "=0.5.0", default-features = false, features = ["parallel"] }

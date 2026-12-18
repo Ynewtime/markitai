@@ -55,6 +55,9 @@ pub(crate) fn detect_encoding_issues(markdown: &str) -> bool {
 }
 
 fn has_dollar_as_space_pattern(markdown: &str) -> bool {
+    if !markdown.contains('$') {
+        return false;
+    }
     let total_dollars = markdown.matches('$').count();
     if total_dollars > 10 {
         let bytes = markdown.as_bytes();
@@ -317,6 +320,12 @@ fn text_span_decoding_issue_kind(text: &str) -> Option<TextSpanIssueKind> {
         return None;
     }
 
+    // markitai: C1 controls, private-use characters, U+FFFD and
+    // high Latin-1 cannot occur in ASCII. Keep the two remaining tests.
+    if text.is_ascii() {
+        return (has_dollar_as_space_pattern(text) || is_garbage_text(text))
+            .then_some(TextSpanIssueKind::Strong);
+    }
     if has_dollar_as_space_pattern(text)
         || has_private_use_text_run(text)
         || is_cid_garbage(text)
@@ -333,6 +342,9 @@ fn text_span_decoding_issue_kind(text: &str) -> Option<TextSpanIssueKind> {
 }
 
 fn replacement_text_stats(text: &str) -> (usize, usize) {
+    if !text.contains('\u{FFFD}') {
+        return (0, 0);
+    }
     let mut replacement = 0usize;
     let mut current_run = 0usize;
     let mut longest_run = 0usize;
@@ -437,35 +449,27 @@ pub(crate) fn is_garbage_text(markdown: &str) -> bool {
     let mut alphanum = 0usize;
     let mut non_alphanum = 0usize;
 
-    let chars: Vec<char> = markdown.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        let mut run_end = i + 1;
-        while run_end < chars.len() && chars[run_end] == ch {
-            run_end += 1;
-        }
-
-        let is_decorative_leader = matches!(ch, '.' | '_' | '·') && run_end - i >= 3;
-        if !is_decorative_leader {
-            for &run_ch in &chars[i..run_end] {
-                if run_ch.is_whitespace() {
-                    continue;
-                }
-                // Skip markdown syntax chars that we add (not from the PDF)
-                if matches!(run_ch, '#' | '*' | '|' | '-' | '\n') {
-                    continue;
-                }
-                if run_ch.is_alphanumeric() {
-                    alphanum += 1;
-                } else {
-                    non_alphanum += 1;
-                }
-            }
-        }
-        i = run_end;
+    // A byte can contribute at most one character to the 50-character
+    // floor. Only decorative leaders need lookahead.
+    if markdown.len() < 50 {
+        return false;
     }
-
+    let mut chars = markdown.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '.' | '_' | '·') {
+            let mut n = 1;
+            while chars.next_if_eq(&ch).is_some() {
+                n += 1;
+            }
+            if n < 3 {
+                non_alphanum += n;
+            }
+        } else if ch.is_alphanumeric() {
+            alphanum += 1;
+        } else if !ch.is_whitespace() && !matches!(ch, '#' | '*' | '|' | '-') {
+            non_alphanum += 1;
+        }
+    }
     let total = alphanum + non_alphanum;
     total >= 50 && alphanum * 2 < total
 }
@@ -515,8 +519,9 @@ pub(crate) fn is_cid_garbage(text: &str) -> bool {
     // where CID values 0x80-0xFF become accented Latin characters).  Keep a
     // minimum length so short math tokens like "2×()×" do not route a clean
     // page to OCR.
-    let ascii_letters = text.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    total >= 20 && high_latin * 5 >= total * 2 && ascii_letters * 3 < total
+    total >= 20
+        && high_latin * 5 >= total * 2
+        && text.bytes().filter(u8::is_ascii_alphabetic).count() * 3 < total
 }
 
 /// Fewest readable characters — letters and digits of any script, CJK
@@ -583,11 +588,10 @@ pub(crate) fn drop_undecodable_runs(
 ) -> (Vec<TextItem>, BTreeMap<u32, PageTextTally>) {
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut tallies = BTreeMap::<u32, PageTextTally>::new();
-    let mut kept = Vec::with_capacity(items.len());
-    for item in items {
+    let mut items = items;
+    items.retain(|item| {
         if !matches!(item.item_type, crate::types::ItemType::Text) {
-            kept.push(item);
-            continue;
+            return true;
         }
         let tally = tallies.entry(item.page).or_default();
         let visible = count(item.text.chars().filter(|ch| !ch.is_whitespace()).count());
@@ -595,15 +599,15 @@ pub(crate) fn drop_undecodable_runs(
         if run_is_undecodable(&item.text) {
             tally.dropped_runs = tally.dropped_runs.saturating_add(1);
             tally.dropped_chars = tally.dropped_chars.saturating_add(visible);
-            continue;
+            return false;
         }
         let readable = count(item.text.chars().filter(|ch| ch.is_alphanumeric()).count());
-        let replaced = count(item.text.chars().filter(|&ch| ch == '\u{FFFD}').count());
+        let replaced = count(item.text.matches('\u{FFFD}').count());
         tally.readable = tally.readable.saturating_add(readable);
         tally.replacement_chars = tally.replacement_chars.saturating_add(replaced);
-        kept.push(item);
-    }
-    (kept, tallies)
+        true
+    });
+    (items, tallies)
 }
 
 /// [`detect_encoding_issues`] without its first heuristic (markitai): for
@@ -665,6 +669,22 @@ mod run_tests {
         assert!(!run_is_undecodable("吾\u{FFFD}輩は猫である"));
         assert!(!run_is_undecodable("Plain text"));
         assert!(!run_is_undecodable("   "));
+    }
+
+    #[test]
+    fn span_checks_keep_leaders_and_still_detect_ascii_and_c1_garbling() {
+        for leader in [".", "_", "·"] {
+            assert!(!run_is_undecodable(&format!(
+                "Part 4 {} 157",
+                leader.repeat(60)
+            )));
+        }
+        assert!(!is_garbage_text(&"!".repeat(49)));
+        assert!(run_is_undecodable(&"!".repeat(50)));
+        assert!(run_is_undecodable("a$bc$d$ef$g$h$i$j$k$l$m$n$o"));
+        assert!(run_is_undecodable("word\u{80}\u{91}"));
+        assert_eq!(replacement_text_stats("normal"), (0, 0));
+        assert_eq!(replacement_text_stats("a�b��c"), (3, 2));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::package::xml::{Element, Node};
 use crate::shared::delta::{StyleDelta, rebase_emphasis};
 use crate::shared::header::resolve_header_rows;
 use crate::shared::math::{mathml_is_display, mathml_to_tex};
-use crate::shared::text::{clean_text, collapse_ws};
+use crate::shared::text::{clean_char, clean_text, collapse_ws, needs_cleaning};
 use std::collections::HashMap;
 
 /// Frontend hooks: how hrefs, image sources, and anchor ids resolve in the
@@ -348,18 +348,13 @@ impl Builder<'_> {
     }
 
     fn push_text(&mut self, text: &str, delta: StyleDelta) {
-        let collapsed = collapse_html_ws(text);
-        if collapsed.is_empty() {
-            return;
+        let mut text = collapse_html_ws(text);
+        // markitai: cross-node whitespace can only remove the first (already
+        // collapsed) space. Reuse the buffer and avoid walking preceding
+        // anchors and links when this run starts with ordinary text.
+        if text.starts_with(' ') && at_space_boundary(&self.inlines, self.start_boundary) {
+            text.remove(0);
         }
-        // Collapse across node boundaries: leading whitespace vanishes at a
-        // block start and after already-emitted whitespace, no matter how
-        // the source split its text nodes and inline elements.
-        let text = if at_space_boundary(&self.inlines, self.start_boundary) {
-            collapsed.trim_start_matches(' ').to_string()
-        } else {
-            collapsed
-        };
         if text.is_empty() {
             return;
         }
@@ -867,31 +862,32 @@ fn collapse_html_ws(text: &str) -> String {
             | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFF)
     }
     let html_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}');
-    let mut joined = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if !html_space(c) {
-            joined.push(c);
-            continue;
-        }
-        let mut broken = matches!(c, '\n' | '\r');
-        while let Some(&next) = chars.peek().filter(|&&next| html_space(next)) {
-            broken |= matches!(next, '\n' | '\r');
-            chars.next();
-        }
-        let between_wide = joined.chars().next_back().is_some_and(wide)
-            && chars.peek().copied().is_some_and(wide);
-        if !(broken && between_wide) {
-            joined.push(' ');
-        }
+    if !needs_cleaning(text) && !text.contains("  ") {
+        return text.to_owned();
     }
-    let cleaned = clean_text(&joined);
-    let mut out = String::with_capacity(cleaned.len());
-    for c in cleaned.chars() {
-        if c == ' ' && out.ends_with(' ') {
-            continue;
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut previous_wide = false;
+    while let Some(c) = chars.next() {
+        let c = if html_space(c) {
+            let mut broken = matches!(c, '\n' | '\r');
+            while let Some(&next) = chars.peek().filter(|&&next| html_space(next)) {
+                broken |= matches!(next, '\n' | '\r');
+                chars.next();
+            }
+            if broken && previous_wide && chars.peek().copied().is_some_and(wide) {
+                continue;
+            }
+            ' '
+        } else {
+            // CSS sees the input neighbors before controls are removed.
+            previous_wide = wide(c);
+            let Some(c) = clean_char(c) else { continue };
+            c
+        };
+        if c != ' ' || !out.ends_with(' ') {
+            out.push(c);
         }
-        out.push(c);
     }
     out
 }
@@ -1184,10 +1180,19 @@ mod tests {
     }
 
     #[test]
+    fn text_joining_uses_original_neighbors_before_removing_controls() {
+        assert_eq!(super::collapse_html_ws("漢\r\n字\u{a0} \u{ad} 字"), "漢字 字");
+        assert_eq!(super::collapse_html_ws("漢\u{200b}\n字"), "漢 字");
+        assert_eq!(super::collapse_html_ws("X\t\u{c}\u{a0}\u{200c}Y\u{7f}"), "X \u{200c}Y");
+    }
+
+    #[test]
     fn hard_wrapped_cjk_joins_without_a_space_and_keeps_its_indent() {
         // markitai: a line break between two CJK characters is nothing, as
         // a browser shows it; between words, or beside one, it is a space.
-        let out = blocks("<body><p>\u{3000}\u{3000}虛構的文字在這裡\n  斷行，下一行接著寫。Latin\nwords, 中文\nmixed\r\n。</p></body>");
+        let out = blocks(
+            "<body><p>\u{3000}\u{3000}虛構的文字在這裡\n  斷行，下一行接著寫。Latin\nwords, 中文\nmixed\r\n。</p></body>",
+        );
         assert_eq!(
             para_text(&out[0]),
             "\u{3000}\u{3000}虛構的文字在這裡斷行，下一行接著寫。Latin words, 中文 mixed 。"

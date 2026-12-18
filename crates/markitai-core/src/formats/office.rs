@@ -2,7 +2,11 @@
 
 use crate::opc::{self, Relationship};
 use crate::{Asset, Document, Error, Result};
-use quick_xml::{events::Event, name::ResolveResult};
+use html5ever::tendril::StrTendril;
+use quick_xml::{
+    events::Event,
+    name::{NamespaceResolver, ResolveResult},
+};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -45,27 +49,43 @@ fn namespace(uri: &[u8]) -> Ns {
     }
 }
 
+// Most local names and attribute values in a drawing fit in a tendril
+// without a heap allocation. The tree stays local to this part.
 #[derive(Clone, Debug, Default)]
 struct Node {
     ns: Ns,
-    name: String,
-    attributes: BTreeMap<String, String>,
-    relations: BTreeMap<String, String>,
+    name: StrTendril,
+    attributes: Vec<Attribute>,
     text: String,
     children: Vec<Node>,
 }
 
+#[derive(Clone, Debug)]
+struct Attribute {
+    name: StrTendril,
+    value: StrTendril,
+    relation: bool,
+}
+
 impl Node {
     fn is(&self, ns: Ns, name: &str) -> bool {
-        self.ns == ns && self.name == name
+        self.ns == ns && &*self.name == name
     }
 
     fn attr(&self, name: &str) -> Option<&str> {
-        self.attributes.get(name).map(String::as_str)
+        self.attributes
+            .iter()
+            .rev()
+            .find(|a| !a.relation && &*a.name == name)
+            .map(|a| &*a.value)
     }
 
     fn relation(&self, name: &str) -> Option<&str> {
-        self.relations.get(name).map(String::as_str)
+        self.attributes
+            .iter()
+            .rev()
+            .find(|a| a.relation && &*a.name == name)
+            .map(|a| &*a.value)
     }
 
     fn child(&self, ns: Ns, name: &str) -> Option<&Self> {
@@ -97,7 +117,9 @@ impl Node {
 }
 
 fn xml(bytes: &[u8]) -> Result<Node> {
-    let mut reader = quick_xml::NsReader::from_reader(bytes);
+    let mut reader = quick_xml::Reader::from_reader(bytes);
+    let mut resolver = NamespaceResolver::default();
+    let mut scopes = Vec::new();
     let mut stack = vec![Node::default()];
     let mut nodes = 0usize;
     loop {
@@ -109,26 +131,31 @@ fn xml(bytes: &[u8]) -> Result<Node> {
                 if nodes > 200_000 || stack.len() >= 128 {
                     return Err(error("XML structure exceeds node/depth limits"));
                 }
-                let ns = match reader.resolver().resolve_element(event.name()).0 {
+                // Avoid a second walk over all attributes of the many small
+                // drawing elements that cannot introduce a namespace.
+                let local_scope = event.attributes_raw().contains("xmlns");
+                if local_scope {
+                    resolver.push(&event).map_err(error)?;
+                }
+                let (ns, local) = resolver.resolve_element(event.name());
+                let ns = match ns {
                     ResolveResult::Bound(uri) => namespace(uri.into_inner().as_bytes()),
                     _ => Ns::Other,
                 };
                 let mut node = Node {
                     ns,
-                    name: event.local_name().into_inner().to_owned(),
+                    attributes: Vec::with_capacity(usize::from(!event.attributes_raw().is_empty())),
+                    name: StrTendril::from_slice(local.into_inner()),
                     ..Node::default()
                 };
                 for attribute in event.attributes() {
                     let attribute = attribute.map_err(error)?;
-                    let name = attribute.key.local_name().into_inner().to_owned();
+                    let (resolved, local) = resolver.resolve_attribute(attribute.key);
                     let value = attribute
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                        .map_err(error)?
-                        .into_owned();
-                    match reader.resolver().resolve_attribute(attribute.key).0 {
-                        ResolveResult::Unbound => {
-                            node.attributes.insert(name, value);
-                        }
+                        .map_err(error)?;
+                    let relation = match resolved {
+                        ResolveResult::Unbound => false,
                         ResolveResult::Bound(uri)
                             if matches!(
                                 uri.into_inner(),
@@ -136,14 +163,25 @@ fn xml(bytes: &[u8]) -> Result<Node> {
                                     | "http://purl.oclc.org/ooxml/officeDocument/relationships"
                             ) =>
                         {
-                            node.relations.insert(name, value);
+                            true
                         }
-                        _ => {}
-                    }
+                        _ => continue,
+                    };
+                    node.attributes.push(Attribute {
+                        name: StrTendril::from_slice(local.into_inner()),
+                        value: StrTendril::from_slice(&value),
+                        relation,
+                    });
                 }
                 if empty {
+                    if local_scope {
+                        resolver.pop();
+                    }
                     stack.last_mut().unwrap().children.push(node);
                 } else {
+                    if local_scope {
+                        scopes.push(stack.len());
+                    }
                     stack.push(node);
                 }
             }
@@ -170,6 +208,10 @@ fn xml(bytes: &[u8]) -> Result<Node> {
                     return Err(error("unbalanced XML"));
                 }
                 let node = stack.pop().unwrap();
+                if scopes.last() == Some(&stack.len()) {
+                    resolver.pop();
+                    scopes.pop();
+                }
                 stack.last_mut().unwrap().children.push(node);
             }
             Event::DocType(_) => return Err(error("document types are not accepted")),
@@ -262,7 +304,7 @@ fn placeholder(shape: &Node) -> Option<&Node> {
         .filter(|node| {
             node.ns == Ns::Presentation
                 && matches!(
-                    node.name.as_str(),
+                    &*node.name,
                     "nvSpPr" | "nvPicPr" | "nvGraphicFramePr" | "nvCxnSpPr"
                 )
         })
@@ -405,7 +447,7 @@ fn paragraph(node: &Node, output: &mut String) {
 /// a match.
 fn collect_named<'a>(node: &'a Node, names: &[&str], out: &mut Vec<&'a Node>) {
     for child in &node.children {
-        if names.contains(&child.name.as_str()) {
+        if names.contains(&child.name.as_ref()) {
             out.push(child);
         } else {
             collect_named(child, names, out);
@@ -538,7 +580,7 @@ enum Bullet {
 
 fn bullet_of(properties: &Node) -> Bullet {
     for child in properties.children.iter().filter(|c| c.ns == Ns::Drawing) {
-        match child.name.as_str() {
+        match &*child.name {
             "buNone" => return Bullet::None,
             "buAutoNum" => {
                 let start = child.attr("startAt").and_then(|v| v.parse().ok());
@@ -942,14 +984,14 @@ impl Reader<'_> {
             collect_named(&tree, &["cm"], &mut nodes);
             for comment in nodes {
                 let mut replies = Vec::new();
-                if let Some(list) = comment.children.iter().find(|n| n.name == "replyLst") {
+                if let Some(list) = comment.children.iter().find(|n| &*n.name == "replyLst") {
                     collect_named(list, &["reply"], &mut replies);
                 }
                 for entry in std::iter::once(comment).chain(replies) {
                     let text = entry
                         .children
                         .iter()
-                        .find_map(|child| match child.name.as_str() {
+                        .find_map(|child| match &*child.name {
                             "text" => Some(child.text.clone()),
                             "txBody" => Some(text_body(child)),
                             _ => None,
@@ -1194,7 +1236,7 @@ impl Reader<'_> {
             if shape.ns != Ns::Presentation {
                 continue;
             }
-            match shape.name.as_str() {
+            match &*shape.name {
                 "sp" | "cxnSp" => {
                     if let Some(body) = shape.child(Ns::Presentation, "txBody") {
                         let is_title = title.is_some_and(|title| std::ptr::eq(title, shape));
@@ -1342,7 +1384,7 @@ impl Reader<'_> {
             if shape.ns != Ns::Presentation {
                 continue;
             }
-            match shape.name.as_str() {
+            match &*shape.name {
                 "sp" | "cxnSp" => {
                     if (placeholder(shape).is_none()
                         || placeholder(shape).is_some_and(|ph| ph.attr("type") == Some("body")))
@@ -1641,6 +1683,35 @@ mod tests {
     const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 
+    #[test]
+    fn presentation_scopes_and_relationship_attributes_are_independent() {
+        let root = xml(format!(
+            r#"<t:a xmlns:t="{P}" xmlns:r="{R}"><t:b id="plain" r:id="rel"/>
+            <t:c xmlns:t="{A}" xmlns:r="urn:other"><t:d r:id="ignored"/></t:c>
+            <t:e xmlns:t="{C}" id="xmlns"/><t:f r:id="next"/></t:a>"#
+        )
+        .as_bytes())
+        .unwrap();
+        let b = root.child(Ns::Presentation, "b").unwrap();
+        assert_eq!(b.attr("id"), Some("plain"));
+        assert_eq!(b.relation("id"), Some("rel"));
+        assert_eq!(
+            root.descendant(Ns::Drawing, "d").unwrap().relation("id"),
+            None
+        );
+        assert_eq!(
+            root.child(Ns::Chart, "e").unwrap().attr("id"),
+            Some("xmlns")
+        );
+        assert_eq!(
+            root.child(Ns::Presentation, "f").unwrap().relation("id"),
+            Some("next")
+        );
+        assert!(xml(br#"<a xmlns:xml="urn:invalid"/>"#).is_err());
+        assert!(xml(br#"<a id="one" id="two"/>"#).is_err());
+        assert!(xml(br#"<a b="&missing;"/>"#).is_err());
+    }
+
     fn slide(shapes: &str) -> String {
         format!(
             r#"<p:sld xmlns:p="{P}" xmlns:a="{A}" xmlns:r="{R}" xmlns:c="{C}"><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sld>"#
@@ -1832,7 +1903,7 @@ mod tests {
             inherited_nodes: 0,
         };
         let large = reader.inherited_tree("large.xml").unwrap();
-        assert_eq!(large.name, "layout");
+        assert_eq!(&*large.name, "layout");
         assert!(reader.inherited.is_empty());
         let small = reader.inherited_tree("small.xml").unwrap();
         let remaining = reader.package.remaining;

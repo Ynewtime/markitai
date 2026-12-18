@@ -60,13 +60,38 @@ opt-level = 3
 [profile.release.package.anydoc]
 opt-level = 3
 
+# CFB stream buffers and sector-chain walks are hot in DOC, PPT and MSG.
+[profile.release.package.cfb]
+opt-level = 3
+
+[profile.release.package.iwork]
+opt-level = 3
+
+[profile.release.package.snap]
+opt-level = 3
+
 [profile.release.package.quick-xml]
 opt-level = 3
 
 [profile.release.package.miniz_oxide]
 opt-level = 3
 
+[profile.release.package.zip]
+opt-level = 3
+
 [profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.ego-tree]
+opt-level = 3
+
+[profile.release.package.tendril]
+opt-level = 3
+
+[profile.release.package.string_cache]
+opt-level = 3
+
+[profile.release.package.web_atoms]
 opt-level = 3
 
 [profile.release.package.html5ever]

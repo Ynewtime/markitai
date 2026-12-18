@@ -1968,6 +1968,18 @@ pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
             | "itive"
             | "tive"
             | "sive"
+            | "nize"
+            | "nise"
+            | "nizes"
+            | "nises"
+            | "nizing"
+            | "nising"
+            | "nized"
+            | "nised"
+            | "nization"
+            | "nisation"
+            | "nizations"
+            | "nisations"
             | "izing"
             | "ising"
             | "ized"
@@ -2500,8 +2512,8 @@ fn extract_pages_policy(
         // Charts are cropped only on pages with no hidden-text signal and
         // nothing unknown, which no policy filters, so `remove` keeps them:
         // a page with nothing to leave out reads as under `warn`.
-        let mut pages = extract_pages_inner(bytes, max_pages, true, trust)?;
-        sanitize::apply(bytes, max_pages, mode, &mut pages, trust)?;
+        let (mut pages, source) = extract_pages_inner(bytes, max_pages, true, trust)?;
+        sanitize::apply(bytes, max_pages, mode, &mut pages, trust, source)?;
         Ok(pages)
     })
 }
@@ -2528,14 +2540,14 @@ pub(crate) fn extract_pages_with_config(bytes: &[u8], cfg: &serde_json::Value) -
     )
 }
 
-/// Read the pages. `preserve_charts` is false only for the hidden-text
+/// Read the pages. `first_read` is false only for the hidden-text
 /// policy's second reading of filtered pages, whose assets are not kept.
 fn extract_pages_inner(
     bytes: &[u8],
     max_pages: Option<usize>,
-    preserve_charts: bool,
+    first_read: bool,
     trust: &Trust,
-) -> Result<PdfPages> {
+) -> Result<(PdfPages, Option<lopdf::Document>)> {
     // One parse of the file serves the page reader, the layout reader and,
     // when the reader's document is what lopdf alone makes of the bytes,
     // this module's own inspection; otherwise that inspection loads the
@@ -2544,11 +2556,15 @@ fn extract_pages_inner(
     // lopdf's resource helper misses direct Resources dictionaries on Pages.
     // Normalize only that valid inherited case, into the page's nearest entry.
     // Ordinary documents reuse their first parse and every original asset byte.
+    let mut normalized_input = false;
     let mut normalization_warning = None;
     if let Ok(original) = &loaded {
         match sanitize::normalize_inherited_resources(original.document(), bytes.len()) {
             Ok(Some(normalized)) => match pdf_inspector::LoadedPdf::load_mem(&normalized) {
-                Ok(normalized) => loaded = Ok(normalized),
+                Ok(normalized) => {
+                    normalized_input = true;
+                    loaded = Ok(normalized);
+                }
                 Err(_) => {
                     normalization_warning = Some(
                         "Inherited direct PDF resources could not be normalized for the native reader; the original reading is retained.",
@@ -2563,7 +2579,7 @@ fn extract_pages_inner(
             }
         }
     }
-    let unrepaired;
+    let mut unrepaired = None;
     // The reader whose document this module inspects: it is then given each
     // page's content as inspection decoded it, and does not decode it again.
     let shared = loaded
@@ -2572,10 +2588,7 @@ fn extract_pages_inner(
         .filter(|loaded| loaded.as_loaded_by_lopdf().is_some());
     let pdf = match shared {
         Some(loaded) => loaded.document(),
-        None => {
-            unrepaired = lopdf::Document::load_mem(bytes).map_err(conversion)?;
-            &unrepaired
-        }
+        None => unrepaired.insert(lopdf::Document::load_mem(bytes).map_err(conversion)?),
     };
     // The reader opens a PDF that is only owner-password protected, trying the
     // empty user password, and drops its `/Encrypt` entry once decrypted. One
@@ -2624,8 +2637,7 @@ fn extract_pages_inner(
             let (mut grids, mut bands, marks, charts) =
                 geometry::page_shapes_and_bands(&content.operations, frame, &resources);
             let mut chart_rects = charts.clone();
-            if preserve_charts && !inspection.incomplete && inspection.visibility_unknown.is_empty()
-            {
+            if first_read && !inspection.incomplete && inspection.visibility_unknown.is_empty() {
                 let mut combined: Vec<figures::Candidate> = charts
                     .into_iter()
                     .map(figures::Candidate::from_chart)
@@ -2665,13 +2677,14 @@ fn extract_pages_inner(
             charts: page_charts,
         }
     };
-    let parallel_workers = if page_ids.len() >= 16 {
-        crate::available_parallelism()
-            .min(4)
-            .min(page_ids.len() / 8)
-    } else {
-        1
-    };
+    let parallel_workers =
+        if page_ids.len() >= 16 || (page_ids.len() >= 4 && bytes.len() >= 64 * 1024) {
+            crate::available_parallelism()
+                .min(4)
+                .min(page_ids.len().div_ceil(2))
+        } else {
+            1
+        };
     let mut consume = |page: InspectedPage| {
         if let (Some(loaded), Some(content)) = (shared, page.content.as_ref()) {
             loaded.keep_page_runs(page.number, page.id, &content.streams, &content.operations);
@@ -2751,7 +2764,7 @@ fn extract_pages_inner(
     // A file the reader cannot load fails each reading with the load's error.
     let whole = match &loaded {
         Ok(loaded) => loaded
-            .pages_markdown_with_marks(None, &painted)
+            .read_pages_with_marks(&painted)
             .map_err(|error| error.to_string()),
         Err(error) => Err(error.to_string()),
     };
@@ -2956,7 +2969,7 @@ fn extract_pages_inner(
         let internal =
             layout::links::extract_internal_links(pdf, &page_ids, &page_frames, &all_items);
         internal_anchors = internal.anchors;
-        if !image_pages.is_empty() {
+        if first_read && !image_pages.is_empty() {
             let image_items: Vec<pdf_inspector::TextItem> = all_items
                 .iter()
                 .filter(|item| image_pages.contains(&item.page))
@@ -2964,7 +2977,7 @@ fn extract_pages_inner(
                 .collect();
             image_places = placement::places(pdf, &page_ids, &image_items);
         }
-        if !title_pages.is_empty() {
+        if first_read && !title_pages.is_empty() {
             let title_items: Vec<pdf_inspector::TextItem> = all_items
                 .iter()
                 .filter(|item| {
@@ -3128,7 +3141,7 @@ fn extract_pages_inner(
                 &inspection.visibility_unknown,
             ));
         }
-        for image_id in inspection.images {
+        for image_id in inspection.images.into_iter().filter(|_| first_read) {
             if covered_masked_images.contains(&image_id) {
                 continue;
             }
@@ -3269,7 +3282,11 @@ fn extract_pages_inner(
         layout::links::inject_anchors_and_clean(&mut page_refs, &internal_anchors);
     }
     // Reviewers' comments follow their pages.
-    let comments = annotations::sections(pdf, &page_ids, &fetch_positioned);
+    let comments = if first_read {
+        annotations::sections(pdf, &page_ids, &fetch_positioned)
+    } else {
+        BTreeMap::new()
+    };
     // All positioned-text readers are finished; release cached decoded runs.
     if let Ok(loaded) = &loaded {
         loaded.forget_page_runs();
@@ -3291,13 +3308,23 @@ fn extract_pages_inner(
         .any(|page| page.ocr_layer.is_some())
         .then(|| ocr_layer::producer(pdf))
         .flatten();
-    Ok(PdfPages {
+    // The operator filter must see the original document. Never hand
+    // over a normalization, a repair, or a decrypted object graph.
+    let source = unrepaired.or_else(|| {
+        if first_read && !normalized_input {
+            loaded.ok()?.into_lopdf_document()
+        } else {
+            None
+        }
+    });
+    let pages = PdfPages {
         pages: extracted_pages,
         document,
         comments,
         ocr_layer_producer,
         unverified_visibility,
-    })
+    };
+    Ok((pages, source))
 }
 
 #[cfg(test)]

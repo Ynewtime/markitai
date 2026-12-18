@@ -281,6 +281,7 @@ pub(super) fn apply(
     mode: Mode,
     pages: &mut PdfPages,
     trust: &super::Trust,
+    source: Option<Document>,
 ) -> Result<()> {
     if mode == Mode::Off {
         remove_warnings(pages, visibility_warning);
@@ -304,7 +305,7 @@ pub(super) fn apply(
         Mode::Remove => "remove",
         _ => "warn",
     };
-    let source = match lopdf::Document::load_mem(bytes) {
+    let source = match source.map_or_else(|| lopdf::Document::load_mem(bytes), Ok) {
         Ok(source) => source,
         Err(_) => {
             pages.document.warnings.push(format!("PDF hidden-text removal (pdf_sanitize={name}) was not completed: the document could not be loaded for bounded operator filtering; the original reader output is retained."));
@@ -370,7 +371,9 @@ pub(super) fn apply(
         match outcome {
             Ok((probe, _)) => {
                 let probe = probe.encode().map_err(super::conversion)?;
-                let stream = probe_document.add_object(Stream::new(Dictionary::new(), probe));
+                let stream = probe_document
+                    .try_add_object(Stream::new(Dictionary::new(), probe))
+                    .map_err(super::conversion)?;
                 if let Ok(page) = probe_document.get_dictionary_mut(id) {
                     page.set("Contents", stream);
                     page.set("Resources", probe_resources);
@@ -394,7 +397,12 @@ pub(super) fn apply(
     let runs = probe_runs(probe_document, bytes.len(), &probed, &ids);
     // Second pass: the runs judged hidden become invisible (`Tr` 3 or 7, as
     // the reader leaves out), keeping every advance.
-    let mut rewritten = source.clone();
+    // Form and content streams are always new objects. Stage these
+    // separately, then patch the original graph once all readers are
+    // finished. Do not clone every image and font for the second pass.
+    let mut additions = Document::new();
+    additions.max_id = source.max_id;
+    let mut replacements = Vec::new();
     let mut changed = BTreeSet::new();
     // Pages read to the end with nothing left unknown: filtered, or with
     // nothing to filter (white text that is visible where it is drawn). A
@@ -468,7 +476,7 @@ pub(super) fn apply(
         }
         let outcome = Rewriter::new(
             &source,
-            &mut rewritten,
+            &mut additions,
             &mut global_bytes,
             report,
             Pass::Filter(&hidden),
@@ -484,10 +492,11 @@ pub(super) fn apply(
         match outcome {
             Ok((content, true)) => {
                 let content = content.encode().map_err(super::conversion)?;
-                let stream = rewritten.add_object(Stream::new(Dictionary::new(), content));
-                if let Ok(page) = rewritten.get_dictionary_mut(id) {
-                    page.set("Contents", stream);
-                    page.set("Resources", resources);
+                let stream = additions
+                    .try_add_object(Stream::new(Dictionary::new(), content))
+                    .map_err(super::conversion)?;
+                if source.get_dictionary(id).is_ok() {
+                    replacements.push((id, stream, resources));
                     changed.insert(number);
                     checked.insert(number);
                 }
@@ -508,6 +517,16 @@ pub(super) fn apply(
         }
     }
     if !changed.is_empty() {
+        let mut rewritten = source;
+        rewritten.max_id = additions.max_id;
+        rewritten.objects.extend(additions.objects);
+        for (id, stream, resources) in replacements {
+            let page = rewritten
+                .get_dictionary_mut(id)
+                .map_err(super::conversion)?;
+            page.set("Contents", stream);
+            page.set("Resources", resources);
+        }
         // The cap includes the original streams plus bounded additions. Stop
         // serialization before a malformed file can allocate an unbounded Vec.
         let mut buffer = BoundedBuffer {
@@ -518,7 +537,7 @@ pub(super) fn apply(
             .save_to(&mut buffer)
             .ok()
             .and_then(|_| super::extract_pages_inner(&buffer.bytes, max_pages, false, trust).ok());
-        if let Some(mut reread) = reread {
+        if let Some((mut reread, _)) = reread {
             let mut by_page: BTreeMap<_, _> = reread
                 .pages
                 .drain(..)
@@ -1145,7 +1164,10 @@ impl<'a> Rewriter<'a> {
                                     .encode()
                                     .map_err(|_| "a Form could not be encoded")?,
                             );
-                            let id = self.output.add_object(stream);
+                            let id = self
+                                .output
+                                .try_add_object(stream)
+                                .map_err(|_| "no object ID was available for a Form")?;
                             let mut xobjects = resources
                                 .get(b"XObject")
                                 .ok()

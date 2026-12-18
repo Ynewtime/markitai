@@ -229,3 +229,12 @@ page trees during Markitai's hidden-text inspection. The traversal still
 visits every reference occurrence, expands each target once, and reports
 unreachable objects in object-ID order. A test covers cycles, shared targets,
 missing objects and generations.
+
+### Content parsing
+
+`src/parser/mod.rs` selects the grammar from the leading byte of each operand
+and direct object. Only a direct object or a nested member can be a reference.
+Flat, unescaped literals copy a slice. Nested and escaped strings still use
+the bounded recursive reader. Hex strings consume whitespace between nibbles
+and pad an odd trailing digit. Comments need no intermediate list. The strict
+reader, the streaming reader and the tolerant reader share the same grammar.

@@ -433,10 +433,21 @@ fn cid_codes() -> &'static Regex {
 /// The verdict on a page's text: `None` when it passes, else why it fails.
 /// The caller judges only a page with at least [`MIN_CHARS`] of text.
 pub(crate) fn judge(text: &str) -> Option<Failure> {
-    let visible: Vec<char> = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let total = visible.len().max(1);
-
-    let bad = visible.iter().filter(|&&ch| unreadable(ch)).count();
+    let (mut total, mut bad) = (0usize, 0usize);
+    let (mut non_ascii, mut check_rtl) = (false, false);
+    for ch in text.chars().filter(|ch| !ch.is_whitespace()) {
+        total += 1;
+        if ch.is_ascii() {
+            bad += usize::from(ch.is_ascii_control());
+        } else {
+            non_ascii = true;
+            bad += usize::from(unreadable(ch));
+            // All letters consulted by reversed_rtl, including the
+            // presentation forms and lam-alef pairs in arabic_base.
+            check_rtl |= matches!(ch, '\u{05D0}'..='\u{05EA}' | '\u{0621}'..='\u{064A}' | '\u{FE80}'..='\u{FEFC}');
+        }
+    }
+    let total = total.max(1);
     if bad >= BAD_MIN_CHARS && bad as f64 >= BAD_MIN_SHARE * total as f64 {
         return Some(Failure::new(
             "a broken font map",
@@ -448,16 +459,23 @@ pub(crate) fn judge(text: &str) -> Option<Failure> {
         ));
     }
 
-    let cids: Vec<&str> = cid_codes().find_iter(text).map(|m| m.as_str()).collect();
-    let cid_chars: usize = cids.iter().map(|code| code.chars().count()).sum();
-    if cids.len() >= CID_MIN && cid_chars as f64 >= CID_MIN_SHARE * total as f64 {
+    let mut cid_count = 0usize;
+    let mut cid_chars = 0usize;
+    for code in cid_codes().find_iter(text) {
+        cid_count += 1;
+        cid_chars += code.as_str().chars().count();
+    }
+    if cid_count >= CID_MIN && cid_chars as f64 >= CID_MIN_SHARE * total as f64 {
         return Some(Failure::new(
             "raw glyph codes instead of text",
-            Some(format!("{} (cid:NN) codes", cids.len())),
+            Some(format!("{cid_count} (cid:NN) codes")),
             None,
         ));
     }
 
+    if !non_ascii {
+        return None;
+    }
     let (mut found, mut candidates) = (0, 0);
     let mut decoded = String::new();
     for word in text.split_whitespace().filter(|word| !word.is_ascii()) {
@@ -476,7 +494,13 @@ pub(crate) fn judge(text: &str) -> Option<Failure> {
         ));
     }
 
-    let letters = visible.iter().filter(|&&ch| is_letter(ch)).count();
+    if !check_rtl {
+        return None;
+    }
+    let letters = text
+        .chars()
+        .filter(|&ch| !ch.is_whitespace() && is_letter(ch))
+        .count();
     if let Some(script) = reversed_rtl(text, letters) {
         return Some(Failure::new(
             "right-to-left text in reverse order",

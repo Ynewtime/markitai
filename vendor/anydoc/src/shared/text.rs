@@ -8,15 +8,33 @@ pub fn clean_text(text: &str) -> String {
     clean_with_break(text, ' ')
 }
 
+/// markitai: C0, DEL, and the UTF-8 lead bytes of the C1 controls,
+/// NBSP, soft hyphen, zero-width space and BOM. False positives are fine.
+#[inline]
+pub(super) fn needs_cleaning(text: &str) -> bool {
+    text.bytes().any(|b| matches!(b, 0..=0x1f | 0x7f | 0xc2 | 0xe2 | 0xef))
+}
+
+#[inline]
+pub(super) fn clean_char(c: char) -> Option<char> {
+    match c {
+        '\u{a0}' => Some(' '),
+        '\u{ad}' | '\u{200b}' | '\u{feff}' => None,
+        '\t' => Some('\t'),
+        c if c.is_control() => None,
+        c => Some(c),
+    }
+}
+
 // markitai: normalize CR/LF pairs and layout controls in a single pass.
 fn clean_with_break(text: &str, line_break: char) -> String {
+    if !needs_cleaning(text) {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\u{a0}' => out.push(' '),
-            '\u{ad}' | '\u{200b}' | '\u{feff}' => {}
-            '\t' => out.push('\t'),
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
@@ -24,8 +42,11 @@ fn clean_with_break(text: &str, line_break: char) -> String {
                 out.push(line_break);
             }
             '\n' => out.push(line_break),
-            c if c.is_control() => {}
-            c => out.push(c),
+            c => {
+                if let Some(c) = clean_char(c) {
+                    out.push(c);
+                }
+            }
         }
     }
     out

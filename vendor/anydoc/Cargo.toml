@@ -43,8 +43,9 @@ repository = "https://github.com/firecrawl/anydoc"
 name = "anydoc"
 path = "src/lib.rs"
 
+# markitai: use the same bounded direct stream reader as the MSG parser.
 [dependencies.cfb]
-version = "0.14.0"
+version = "0.15.0"
 
 [dependencies.csv]
 version = "1.4.0"

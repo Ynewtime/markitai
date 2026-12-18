@@ -1,10 +1,10 @@
-//! Lanczos3 and triangle resampling of 8-bit RGB that gives the bytes `image`'s
+//! Lanczos3 and triangle resampling of 8-bit images that gives the bytes `image`'s
 //! `DynamicImage::resize` does, with the same arithmetic, on several threads
 //! and one row at a time. `image` resizes pixel by pixel through generic
 //! accessors and keeps a full-size `f32` RGBA intermediate (70 MB for a
 //! 2458 x 1766 picture); the tests below hold this to its output exactly.
 
-use image::RgbImage;
+use image::{ImageBuffer, Pixel, RgbImage};
 use std::f32::consts::PI;
 
 /// Most threads one resize uses.
@@ -95,9 +95,7 @@ pub(crate) fn lanczos3_rgb(
     )
 }
 
-/// Same as [`lanczos3_rgb`] with an explicit cap on worker threads (callers
-/// already running one image per thread pass `1` to avoid nested thread-pool
-/// oversubscription).
+/// Resize one image within the caller's worker budget.
 pub(crate) fn lanczos3_rgb_with_threads(
     pixels: &[u8],
     width: u32,
@@ -105,7 +103,7 @@ pub(crate) fn lanczos3_rgb_with_threads(
     channels: usize,
     new_width: u32,
     new_height: u32,
-    max_threads: usize,
+    workers: impl Into<Workers>,
 ) -> RgbImage {
     resample(
         pixels,
@@ -113,14 +111,44 @@ pub(crate) fn lanczos3_rgb_with_threads(
         channels,
         &taps(height, new_height, 3.0, lanczos3),
         &taps(width, new_width, 3.0, lanczos3),
-        Workers::Scoped(max_threads),
+        workers.into(),
     )
 }
 
-enum Workers {
+/// Resize each channel independently and retain the input color space.
+/// As in DynamicImage::resize, compositing happens *after* rounding.
+pub(super) fn lanczos3_packed<const N: usize, P: Pixel<Subpixel = u8>>(
+    input: &ImageBuffer<P, Vec<u8>>,
+    width: u32,
+    height: u32,
+    workers: Workers,
+) -> ImageBuffer<P, Vec<u8>> {
+    assert_eq!(N, usize::from(P::CHANNEL_COUNT));
+    let bytes = resample_bytes::<N>(
+        input.as_raw(),
+        input.width(),
+        N,
+        &taps(input.height(), height, 3.0, lanczos3),
+        &taps(input.width(), width, 3.0, lanczos3),
+        workers,
+    );
+    let mut out = ImageBuffer::from_raw(width, height, bytes).expect("rows fill the buffer");
+    out.set_color_space(input.color_space())
+        .expect("same pixel type");
+    out
+}
+
+#[derive(Clone)]
+pub(crate) enum Workers {
     Scoped(usize),
     #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
     Pool(std::sync::Arc<rayon::ThreadPool>),
+}
+
+impl From<usize> for Workers {
+    fn from(limit: usize) -> Self {
+        Self::Scoped(limit)
+    }
 }
 
 /// Use the OCR models' triangle kernel with the same row buffers. The
@@ -153,42 +181,56 @@ fn resample(
 ) -> RgbImage {
     let new_width = horizontal.len() as u32;
     let new_height = vertical.len() as u32;
+    let bytes = resample_bytes::<3>(pixels, width, channels, vertical, horizontal, workers);
+    RgbImage::from_raw(new_width, new_height, bytes).expect("rows fill the buffer")
+}
+
+fn resample_bytes<const N: usize>(
+    pixels: &[u8],
+    width: u32,
+    channels: usize,
+    vertical: &[Taps],
+    horizontal: &[Taps],
+    workers: Workers,
+) -> Vec<u8> {
+    debug_assert!(channels >= N);
+    let new_height = vertical.len();
     let stride = width as usize * channels;
-    let row_bytes = new_width as usize * 3;
-    let mut out = vec![0u8; row_bytes * new_height as usize];
+    let row_bytes = horizontal.len() * N;
+    let mut out = vec![0u8; row_bytes * new_height];
     let render_band = |band_start: usize, rows: &mut [u8]| {
-        let mut column = vec![0f32; width as usize * 3];
+        let mut column = vec![0f32; width as usize * N];
         for (n, row) in rows.chunks_mut(row_bytes).enumerate() {
             column.fill(0.0);
             let tap = &vertical[band_start + n];
             for (i, &weight) in tap.weights.iter().enumerate() {
                 let source = &pixels[(tap.left + i) * stride..][..stride];
-                if channels == 3 {
-                    // Packed RGB: the whole scan line is one contiguous sum.
+                if channels == N {
+                    // Packed channels: the whole scan line is one contiguous sum.
                     for (sum, &byte) in column.iter_mut().zip(source) {
                         *sum += f32::from(byte) * weight;
                     }
                     continue;
                 }
                 for (sum, pixel) in column
-                    .as_chunks_mut::<3>()
+                    .as_chunks_mut::<N>()
                     .0
                     .iter_mut()
                     .zip(source.chunks_exact(channels))
                 {
-                    sum[0] += f32::from(pixel[0]) * weight;
-                    sum[1] += f32::from(pixel[1]) * weight;
-                    sum[2] += f32::from(pixel[2]) * weight;
+                    for (value, &channel) in sum.iter_mut().zip(pixel) {
+                        *value += f32::from(channel) * weight;
+                    }
                 }
             }
-            let pixels = column.as_chunks::<3>().0;
-            for (out, tap) in row.as_chunks_mut::<3>().0.iter_mut().zip(horizontal) {
-                let mut t = [0f32; 3];
+            let pixels = column.as_chunks::<N>().0;
+            for (out, tap) in row.as_chunks_mut::<N>().0.iter_mut().zip(horizontal) {
+                let mut t = [0f32; N];
                 let src = &pixels[tap.left..tap.left + tap.weights.len()];
-                for (&[r, g, b], &weight) in src.iter().zip(&tap.weights) {
-                    t[0] += r * weight;
-                    t[1] += g * weight;
-                    t[2] += b * weight;
+                for (pixel, &weight) in src.iter().zip(&tap.weights) {
+                    for (sum, &channel) in t.iter_mut().zip(pixel) {
+                        *sum += channel * weight;
+                    }
                 }
                 for (byte, value) in out.iter_mut().zip(t) {
                     *byte = value.clamp(0.0, 255.0).round() as u8;
@@ -202,8 +244,8 @@ fn resample(
         #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
         Workers::Pool(pool) => pool.current_num_threads(),
     }
-    .min(new_height as usize / 16 + 1);
-    let rows_each = (new_height as usize).div_ceil(threads);
+    .min(new_height / 16 + 1);
+    let rows_each = new_height.div_ceil(threads);
     match workers {
         _ if threads == 1 => render_band(0, &mut out),
         Workers::Scoped(_) => std::thread::scope(|scope| {
@@ -223,14 +265,14 @@ fn resample(
             });
         }
     }
-    RgbImage::from_raw(new_width, new_height, out).expect("rows fill the buffer")
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::DynamicImage;
     use image::imageops::FilterType;
+    use image::{DynamicImage, RgbaImage};
 
     /// A busy picture: smooth ramps with hard edges and noise.
     fn picture(width: u32, height: u32, channels: usize) -> Vec<u8> {
@@ -281,6 +323,48 @@ mod tests {
             for workers in [None, Some(pool.clone())] {
                 let out = triangle_rgb(&image, nw, nh, workers);
                 assert!(out == expected, "{w}x{h} => {nw}x{nh}");
+            }
+        }
+    }
+
+    #[test]
+    fn gray_and_alpha_resampling_preserves_bytes_and_transfer_function() {
+        for (w, h, nw, nh) in [(1, 85, 1, 51), (111, 3, 33, 1), (321, 219, 163, 103)] {
+            let mut gray = image::GrayImage::from_raw(w, h, picture(w, h, 1)).unwrap();
+            gray.set_transfer_function(image::metadata::CicpTransferCharacteristics::Linear);
+            let alpha = image::GrayAlphaImage::from_raw(w, h, picture(w, h, 2)).unwrap();
+            let luma = image::imageops::resize(&gray, nw, nh, FilterType::Lanczos3);
+            let both = image::imageops::resize(&alpha, nw, nh, FilterType::Lanczos3);
+            for workers in [Workers::Scoped(1), Workers::Scoped(4)] {
+                let a = lanczos3_packed::<1, _>(&gray, nw, nh, workers.clone());
+                let b = lanczos3_packed::<2, _>(&alpha, nw, nh, workers);
+                assert_eq!(a.color_space(), luma.color_space());
+                assert_eq!(a.as_raw(), luma.as_raw());
+                assert_eq!(b.as_raw(), both.as_raw());
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_lanczos_matches_image_before_compositing() {
+        for (w, h, nw, nh) in [
+            (1, 100, 1, 37),
+            (121, 1, 47, 1),
+            (55, 61, 47, 53),
+            (18, 14, 1, 1),
+            (253, 151, 129, 73),
+            (999, 14, 257, 14),
+        ] {
+            let mut rgba = RgbaImage::from_raw(w, h, picture(w, h, 4)).unwrap();
+            for (i, pixel) in rgba.pixels_mut().enumerate() {
+                pixel[3] = (i * 113) as u8;
+            }
+            rgba.set_transfer_function(image::metadata::CicpTransferCharacteristics::Linear);
+            let expected = image::imageops::resize(&rgba, nw, nh, FilterType::Lanczos3);
+            for threads in [1, 4] {
+                let actual = lanczos3_packed::<4, _>(&rgba, nw, nh, Workers::Scoped(threads));
+                assert_eq!(actual.color_space(), expected.color_space());
+                assert!(actual.as_raw() == expected.as_raw(), "{w}x{h} => {nw}x{nh}");
             }
         }
     }

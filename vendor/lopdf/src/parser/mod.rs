@@ -76,10 +76,6 @@ fn is_direct_literal_string(c: u8) -> bool {
     !b"()\\\r\n".contains(&c)
 }
 
-fn white_space(input: ParserInput) -> NomResult<()> {
-    map(take_while(is_whitespace), |_| ()).parse(input)
-}
-
 /// White space and comments, as many as there are.
 fn space(mut input: ParserInput) -> NomResult<()> {
     loop {
@@ -270,6 +266,15 @@ fn nested_literal_string(depth: usize) -> impl Fn(ParserInput) -> NomResult<Vec<
 }
 
 fn literal_string(input: ParserInput) -> NomResult<Vec<u8>> {
+    // markitai: most text shows have one unescaped, non-nested
+    // literal. Keep line-end normalization, escapes and nesting limits
+    // on the general path.
+    if let Some(bytes) = input.strip_prefix(b"(")
+        && let Some(n) = bytes.iter().position(|&b| !is_direct_literal_string(b))
+        && bytes[n] == b')'
+    {
+        return Ok((&bytes[n + 1..], bytes[..n].to_vec()));
+    }
     delimited(
         tag(&b"("[..]),
         inner_literal_string(crate::reader::MAX_BRACKET),
@@ -278,37 +283,29 @@ fn literal_string(input: ParserInput) -> NomResult<Vec<u8>> {
     .parse(input)
 }
 
-#[inline]
-fn hex_digit(input: ParserInput) -> NomResult<u8> {
-    map_opt(take(1usize), |c: ParserInput| hex_value(c[0])).parse(input)
-}
-
+// markitai: decode each nibble once, skipping the same PDF white space
+// as the original grammar. A final unpaired digit is the high nibble.
 fn hexadecimal_string(input: ParserInput) -> NomResult<Object> {
-    map(
-        delimited(
-            tag(&b"<"[..]),
-            terminated(
-                fold_many0(
-                    preceded(white_space, hex_digit),
-                    || -> (Vec<u8>, bool) { (Vec::new(), false) },
-                    |state, c| match state {
-                        (mut out, false) => {
-                            out.push(c << 4);
-                            (out, true)
-                        }
-                        (mut out, true) => {
-                            *out.last_mut().unwrap() |= c;
-                            (out, false)
-                        }
-                    },
-                ),
-                white_space,
-            ),
-            tag(&b">"[..]),
-        ),
-        |(bytes, _)| Object::String(bytes, StringFormat::Hexadecimal),
-    )
-    .parse(input)
+    let (mut rest, _) = tag(&b"<"[..]).parse(input)?;
+    let mut out = Vec::new();
+    let mut high = None;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if let Some(nibble) = hex_value(byte) {
+            if let Some(previous) = high.take() {
+                out.push(previous | nibble);
+            } else {
+                high = Some(nibble << 4);
+            }
+        } else if !is_whitespace(byte) {
+            break;
+        }
+        rest = tail;
+    }
+    let (rest, _) = tag(&b">"[..]).parse(rest)?;
+    if let Some(last) = high {
+        out.push(last);
+    }
+    Ok((rest, Object::String(out, StringFormat::Hexadecimal)))
 }
 
 fn boolean(input: ParserInput) -> NomResult<Object> {
@@ -485,20 +482,38 @@ fn reference(input: ParserInput) -> NomResult<Object> {
     map(terminated(object_id, tag(&b"R"[..])), Object::Reference).parse(input)
 }
 
-fn _direct_objects(depth: usize) -> impl Fn(ParserInput) -> NomResult<Object> {
-    // The first byte tells the kinds of object apart, so it selects the parsers to try.
-    // An integer also matches the start of a reference or a real, so it is tried last.
-    move |input| match input.first() {
+// markitai: dispatch content operands and direct objects by the same
+// leading byte. Only direct objects can begin with an indirect reference.
+// A real can also start with an integer, so preserve their precedence.
+fn object_token(input: ParserInput, depth: usize, references: bool) -> NomResult<Object> {
+    match input.first() {
         Some(b'n') => null(input),
         Some(b't' | b'f') => boolean(input),
-        Some(b'0'..=b'9') => alt((reference, map(real, Object::Real), map(integer, Object::Integer))).parse(input),
-        Some(b'+' | b'-' | b'.') => alt((map(real, Object::Real), map(integer, Object::Integer))).parse(input),
+        Some(b'0'..=b'9' | b'+' | b'-' | b'.') => {
+            if references
+                && input[0].is_ascii_digit()
+                && let Ok(found) = reference(input)
+            {
+                return Ok(found);
+            }
+            if let Ok((rest, value)) = integer(input)
+                && !rest.starts_with(b".")
+            {
+                return Ok((rest, Object::Integer(value)));
+            }
+            alt((map(real, Object::Real), map(integer, Object::Integer))).parse(input)
+        }
         Some(b'/') => map(name, Object::Name).parse(input),
         Some(b'(') => map(literal_string, Object::string_literal).parse(input),
-        Some(b'<') => alt((hexadecimal_string, map(_dictionary(depth), Object::Dictionary))).parse(input),
+        Some(b'<') if input.starts_with(b"<<") => map(_dictionary(depth), Object::Dictionary).parse(input),
+        Some(b'<') => hexadecimal_string(input),
         Some(b'[') => map(array(depth), Object::Array).parse(input),
         _ => Err(nom::Err::Error(NomError::from_error_kind(input, ErrorKind::Alt))),
     }
+}
+
+fn _direct_objects(depth: usize) -> impl Fn(ParserInput) -> NomResult<Object> {
+    move |input| object_token(input, depth, true)
 }
 
 fn _direct_object(depth: usize) -> impl Fn(ParserInput) -> NomResult<Object> {
@@ -750,34 +765,25 @@ fn operator(input: ParserInput) -> NomResult<String> {
 }
 
 fn operand(input: ParserInput) -> NomResult<Object> {
-    terminated(
-        alt((
-            null,
-            boolean,
-            map(real, Object::Real),
-            map(integer, Object::Integer),
-            map(name, Object::Name),
-            map(literal_string, Object::string_literal),
-            hexadecimal_string,
-            map(array(crate::reader::MAX_NESTING_DEPTH), Object::Array),
-            map(dictionary, Object::Dictionary),
-        )),
-        content_space,
-    )
-    .parse(input)
+    let (rest, value) = object_token(input, crate::reader::MAX_NESTING_DEPTH, false)?;
+    let (rest, ()) = content_space(rest)?;
+    Ok((rest, value))
 }
 
 fn operation(input: ParserInput) -> NomResult<Operation> {
-    map(
-        preceded(
-            // A comment consumes its end-of-line marker, so also skip any
-            // white space that follows it (e.g. an indented next line).
-            many0(terminated(comment, content_space)),
-            alt((inline_image, terminated(pair(many0(operand), operator), content_space))),
-        ),
-        |(operands, operator)| Operation { operator, operands },
-    )
-    .parse(input)
+    // markitai: skip the allocation of a comment list per operator.
+    // A comment consumes its line ending. Also skip any spaces
+    // following it, as on an indented next line.
+    let mut rest = input;
+    while rest.starts_with(b"%") {
+        (rest, ()) = terminated(comment, content_space).parse(rest)?;
+    }
+    let (rest, (operands, operator)) = if rest.starts_with(b"BI") {
+        inline_image(rest)?
+    } else {
+        terminated(pair(many0(operand), operator), content_space).parse(rest)?
+    };
+    Ok((rest, Operation { operator, operands }))
 }
 
 fn inline_image(input: ParserInput) -> NomResult<(Vec<Object>, String)> {
@@ -984,6 +990,28 @@ mod tests {
 
     fn tstrip<O>(r: NomResult<O>) -> Option<O> {
         r.ok().and_then(|(i, o)| if !i.is_empty() { None } else { Some(o) })
+    }
+
+    #[test]
+    fn markitai_operands_distinguish_references_numbers_and_literal_strings() {
+        let data = b"12 0 R [(word) <4a 0> (a\\)b) 15 0 R] TJ %note\n-1.5 2 Td";
+        let ops = content_strict(data).unwrap().operations;
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].operator, "R");
+        assert_eq!(ops[0].operands, [Object::Integer(12), Object::Integer(0)]);
+        assert_eq!(ops[1].operator, "TJ");
+        assert_eq!(
+            ops[1].operands[0].as_array().unwrap(),
+            &[
+                Object::string_literal("word"),
+                Object::String(vec![0x4A, 0], StringFormat::Hexadecimal),
+                Object::string_literal("a)b"),
+                Object::Reference((15, 0)),
+            ]
+        );
+        assert_eq!(ops[2].operands, [Object::Real(-1.5), Object::Integer(2)]);
+        assert!(content_strict(b"<f1x> Tj").is_err());
+        assert!(content_strict(b"(truncated text").is_err());
     }
 
     #[test]

@@ -8,9 +8,9 @@
 
 use crate::error::ConvertError;
 use crate::package::limits;
-use quick_xml::NsReader;
+use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{QName, ResolveResult};
+use quick_xml::name::{NamespaceResolver, QName, ResolveResult};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -54,6 +54,42 @@ pub mod ns {
     pub const MATHML: &str = "http://www.w3.org/1998/Math/MathML";
 }
 
+// markitai: share short local names in one part. An element still
+// owns its namespace binding independently of this spelling.
+#[derive(Debug, Default)]
+pub struct Local(Rc<str>);
+
+impl Local {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Local {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<&str> for Local {
+    fn eq(&self, value: &&str) -> bool {
+        self.as_str() == *value
+    }
+}
+
+impl std::fmt::Display for Local {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for Local {
+    fn from(value: &str) -> Self {
+        Self(Rc::from(value))
+    }
+}
+
 #[derive(Debug)]
 pub enum Node {
     Elem(Element),
@@ -64,7 +100,7 @@ pub enum Node {
 pub struct Element {
     /// Resolved namespace URI (interned); `None` for unqualified names.
     pub ns: Option<Rc<str>>,
-    pub local: String,
+    pub local: Local,
     pub attrs: Vec<Attr>,
     pub children: Vec<Node>,
 }
@@ -72,7 +108,7 @@ pub struct Element {
 #[derive(Debug)]
 pub struct Attr {
     pub ns: Option<Rc<str>>,
-    pub local: String,
+    pub local: Local,
     pub value: String,
 }
 
@@ -216,12 +252,12 @@ pub fn parse_xml_with(
     detached: &mut dyn FnMut(Element),
 ) -> Result<Element, ConvertError> {
     let utf8 = to_utf8(bytes);
-    let mut reader = NsReader::from_reader(utf8.as_ref());
+    let mut reader = Reader::from_reader(utf8.as_ref());
     reader.config_mut().check_end_names = false;
 
-    let mut interner: HashMap<Vec<u8>, Rc<str>> = HashMap::new();
+    let mut names = Names::default();
     let mut root =
-        Element { ns: None, local: String::new(), attrs: Vec::new(), children: Vec::new() };
+        Element { ns: None, local: Local::default(), attrs: Vec::new(), children: Vec::new() };
     let mut stack: Vec<Element> = Vec::new();
     let mut nodes: usize = 0;
     let mut recovered = false;
@@ -239,11 +275,12 @@ pub fn parse_xml_with(
                     });
                 }
                 bump_nodes(&mut nodes)?;
-                stack.push(start_to_element(&e, &reader, &mut interner));
+                stack.push(names.start(&e, stack.len())?);
             }
             Event::Empty(e) => {
                 bump_nodes(&mut nodes)?;
-                let elem = start_to_element(&e, &reader, &mut interner);
+                let elem = names.start(&e, stack.len())?;
+                names.close(stack.len());
                 if detaches(detach, &stack, &elem) {
                     detached(elem);
                 } else {
@@ -252,6 +289,7 @@ pub fn parse_xml_with(
             }
             Event::End(end) => match stack.pop() {
                 Some(mut elem) => {
+                    names.close(stack.len());
                     if elem.local != end.local_name().into_inner() {
                         recovered = true;
                     }
@@ -357,11 +395,19 @@ fn detaches(detach: Option<(&str, &str)>, stack: &[Element], elem: &Element) -> 
     })
 }
 
-fn attach(stack: &mut [Element], root: &mut Element, node: Node) {
-    match stack.last_mut() {
-        Some(parent) => parent.children.push(node),
-        None => root.children.push(node),
+// markitai: A text run or cell often holds just one child. Vec::push
+// starts these large nodes with room for four and closing the parent
+// would immediately copy that child into a second allocation.
+fn push_child(target: &mut Vec<Node>, node: Node) {
+    if target.is_empty() {
+        target.reserve_exact(1);
     }
+    target.push(node);
+}
+
+fn attach(stack: &mut [Element], root: &mut Element, node: Node) {
+    let parent = stack.last_mut().unwrap_or(root);
+    push_child(&mut parent.children, node);
 }
 
 /// ISO/IEC 29500 *Strict* namespace and relationship-type URIs are the
@@ -407,18 +453,105 @@ fn intern(interner: &mut HashMap<Vec<u8>, Rc<str>>, uri: &[u8]) -> Rc<str> {
     rc
 }
 
-fn start_to_element(
-    e: &BytesStart,
-    reader: &NsReader<&[u8]>,
-    interner: &mut HashMap<Vec<u8>, Rc<str>>,
-) -> Element {
-    let (res, local) = reader.resolver().resolve_element(e.name());
-    let ns = match res {
-        ResolveResult::Bound(namespace) => Some(intern(interner, namespace.into_inner().as_bytes())),
-        _ => None,
-    };
-    let local = local.into_inner().to_owned();
-    let mut attrs = Vec::new();
+/// markitai: Within one scope, consecutive elements and qualified attributes often
+/// use the same prefix. Reuse its resolution until the binding set changes.
+/// The interner remains keyed by the full URI, never by the prefix.
+#[derive(Default)]
+struct Names {
+    resolver: NamespaceResolver,
+    scopes: Vec<usize>,
+    interned: HashMap<Vec<u8>, Rc<str>>,
+    locals: [Option<Rc<str>>; 32],
+    last_prefix: String,
+    last_uri: Option<Rc<str>>,
+    default_uri: Option<Rc<str>>,
+}
+
+impl Names {
+    fn local(&mut self, value: &str) -> Local {
+        // Bounded per-part cache, even for many distinct or very long names.
+        // The index is just a hint; collisions never affect name identity.
+        if value.is_empty() || value.len() > 64 {
+            return Local::from(value);
+        }
+        let bytes = value.as_bytes();
+        let i = (bytes[0] as usize + 5 * value.len() + 2 * bytes[bytes.len() - 1] as usize)
+            % self.locals.len();
+        let slot = &mut self.locals[i];
+        if let Some(name) = slot
+            && &**name == value
+        {
+            return Local(name.clone());
+        }
+        let fresh = Rc::<str>::from(value);
+        *slot = Some(fresh.clone());
+        Local(fresh)
+    }
+
+    fn start(&mut self, tag: &BytesStart, depth: usize) -> Result<Element, ConvertError> {
+        // Most starts have no namespace declarations. Avoid reading their
+        // attributes twice. A possible declaration (even in a value) still
+        // takes quick-xml's checked path, including its binding limit.
+        if tag.attributes_raw().contains("xmlns") {
+            self.resolver
+                .push(tag)
+                .map_err(|e| ConvertError::malformed(format!("unparseable xml: {e}")))?;
+            self.scopes.push(depth);
+            self.last_uri = None;
+            self.default_uri = None;
+        }
+        Ok(start_to_element(tag, self))
+    }
+
+    fn close(&mut self, depth: usize) {
+        if self.scopes.last() == Some(&depth) {
+            self.scopes.pop();
+            self.resolver.pop();
+            self.last_uri = None;
+            self.default_uri = None;
+        }
+    }
+
+    fn resolve<'a>(&mut self, name: QName<'a>, element: bool) -> (Option<Rc<str>>, &'a str) {
+        let (local, prefix) = name.decompose();
+        let local = local.into_inner();
+        if prefix.is_none() {
+            if !element {
+                return (None, local);
+            }
+            if let Some(uri) = &self.default_uri {
+                return (Some(uri.clone()), local);
+            }
+        }
+        if let Some(prefix) = prefix
+            && let Some(uri) = &self.last_uri
+            && prefix.into_inner() == self.last_prefix
+        {
+            return (Some(uri.clone()), local);
+        }
+        let ResolveResult::Bound(ns) = self.resolver.resolve_prefix(prefix, element) else {
+            return (None, local);
+        };
+        let uri = intern(&mut self.interned, ns.into_inner().as_bytes());
+        if let Some(prefix) = prefix {
+            self.last_prefix.clear();
+            self.last_prefix.push_str(prefix.into_inner());
+            self.last_uri = Some(uri.clone());
+        } else {
+            self.default_uri = Some(uri.clone());
+        }
+        (Some(uri), local)
+    }
+}
+
+fn start_to_element(e: &BytesStart, names: &mut Names) -> Element {
+    let (ns, local) = names.resolve(e.name(), true);
+    let local = names.local(local);
+    // markitai: only a capacity hint. An equals sign inside a value can overcount,
+    // so cap it and leave parsing, errors and namespace handling to quick-xml.
+    let raw = e.attributes_raw();
+    let hint = raw.as_bytes().iter().filter(|&&b| b == b'=').take(8).count();
+    let mut attrs = Vec::with_capacity(hint);
     for attr in e.attributes() {
         let attr = match attr {
             Ok(a) => a,
@@ -430,23 +563,20 @@ fn start_to_element(
         };
         // Namespace declarations are consumed by the reader's resolver; the
         // DOM stores only resolved names.
-        if attr.key.into_inner().strip_prefix("xmlns").is_some_and(|r| r.is_empty() || r.starts_with(':')) {
+        if attr
+            .key
+            .into_inner()
+            .strip_prefix("xmlns")
+            .is_some_and(|r| r.is_empty() || r.starts_with(':'))
+        {
             continue;
         }
-        let (res, alocal) = reader.resolver().resolve_attribute(attr.key);
-        let ans = match res {
-            ResolveResult::Bound(namespace) => Some(intern(interner, namespace.into_inner().as_bytes())),
-            _ => None,
-        };
+        let (ans, alocal) = names.resolve(attr.key, false);
         let value = attr
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map(|v| v.into_owned())
             .unwrap_or_else(|_| attr.value.clone().into_owned());
-        attrs.push(Attr {
-            ns: ans,
-            local: alocal.into_inner().to_owned(),
-            value,
-        });
+        attrs.push(Attr { ns: ans, local: names.local(alocal), value });
     }
     // `mc:Choice/@Requires` holds namespace *prefixes* evaluated in the
     // element's lexical scope (prefixes may be rebound locally). Resolve
@@ -462,7 +592,7 @@ fn start_to_element(
             .split_whitespace()
             .map(|prefix| {
                 let probe = format!("{prefix}:x");
-                match reader.resolver().resolve_element(QName(&probe)).0 {
+                match names.resolver.resolve_element(QName(&probe)).0 {
                     ResolveResult::Bound(namespace) => {
                         let raw = namespace.into_inner().to_owned();
                         normalize_ooxml_uri(&raw).unwrap_or(raw)
@@ -499,7 +629,7 @@ fn push_text(stack: &mut [Element], root: &mut Element, text: String) {
     if let Some(Node::Text(prev)) = target.last_mut() {
         prev.push_str(&text);
     } else {
-        target.push(Node::Text(text));
+        push_child(target, Node::Text(text));
     }
 }
 
@@ -612,6 +742,33 @@ mod tests {
     }
 
     #[test]
+    fn resolved_prefix_cannot_leak_across_a_rebinding() {
+        let root = parse_xml(
+            br#"<p:a xmlns:p="urn:1" xmlns="urn:d">
+          <p:b p:v="1"/><p:c xmlns:p="urn:2" p:v="2"><p:d/><e/></p:c>
+          <p:f p:v="1"/><p:g xmlns:p="urn:3" p:v="3"/><p:h p:v="1"/>
+          <p:i xmlns:p="" p:v="0"/><p:j v="xmlns:p" p:v="1"/>
+        </p:a>"#,
+        )
+        .unwrap();
+        for (local, ns) in [
+            ("b", "urn:1"),
+            ("c", "urn:2"),
+            ("f", "urn:1"),
+            ("g", "urn:3"),
+            ("h", "urn:1"),
+            ("j", "urn:1"),
+        ] {
+            let e = root.first_descendant(ns, local).unwrap();
+            assert_eq!(e.attr_qualified(ns, "v"), Some(&ns[4..]));
+        }
+        assert!(root.first_descendant("urn:2", "d").is_some());
+        assert!(root.first_descendant("urn:d", "e").is_some());
+        assert!(root.first_descendant("urn:1", "i").is_none());
+        assert!(parse_xml(br#"<a xmlns:xml="urn:invalid"/>"#).is_err());
+    }
+
+    #[test]
     fn resolves_namespaces_regardless_of_prefix() {
         let xml =
             br#"<x:root xmlns:x="urn:a" xmlns:y="urn:b"><y:kid x:id="1" plain="p"/></x:root>"#;
@@ -678,6 +835,22 @@ mod tests {
         let root = parse_xml(xml).unwrap();
         let doc = root.find(ns::W, "document").unwrap();
         assert!(doc.find(ns::W, "body").is_some());
+    }
+
+    #[test]
+    fn repeated_local_names_keep_their_bindings_after_rebinding_and_undeclaring() {
+        let root =
+            parse_xml(br#"<r xmlns="A"><x/><x xmlns="B"><x/></x><x xmlns=""/><x a="a=b"/></r>"#)
+                .unwrap();
+        let parent = root.find("A", "r").unwrap();
+        let kids: Vec<_> = parent.child_elems().collect();
+        assert_eq!(kids.len(), 4);
+        assert!(kids[0].is("A", "x"));
+        assert!(kids[1].is("B", "x"));
+        assert!(kids[1].child_elems().next().unwrap().is("B", "x"));
+        assert!(kids[2].ns.is_none());
+        assert!(kids[3].is("A", "x"));
+        assert_eq!(kids[3].attr_unqualified("a"), Some("a=b"));
     }
 
     #[test]

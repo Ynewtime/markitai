@@ -2,7 +2,6 @@
 
 use regex::Regex;
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -10,12 +9,11 @@ fn pattern(source: &str) -> Regex {
     Regex::new(source).expect("static Markdown pattern")
 }
 
-/// A link whose text a line break splits, with the `!` of an image when there
-/// is one (the first group): image syntax is never repaired, since the repair
-/// keeps only the first line of the text. The text holds no bracket, so the
-/// match opens at the link's own `[`, not at a stray one before it.
+/// A wrapped link label. The initial `!` protects image descriptions.
+/// No opening bracket inside the label, so a stray bracket preceding a
+/// link cannot swallow the intervening prose.
 static BROKEN_LINK: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(!?)\[([^\[\]]*?)\n+([^\[\]]*?)\]\(([^)]+)\)"));
+    LazyLock::new(|| pattern(r"(!?)\[([^\[\]\n]*\n[^\[\]]*)\]\(([^)]+)\)"));
 static PLACEHOLDER_LINE: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?m)^__MARKITAI_[A-Z_]+_?\d*__\s*$"));
 static PLACEHOLDER_IMAGE: LazyLock<Regex> =
@@ -161,7 +159,7 @@ const NUMBERED_RUNNING_MAX_WORDS: usize = 6;
 /// collapsed, lower case, each run of digits `#`. `None` when the line is
 /// no candidate: empty, longer than [`RUNNING_MAX_CHARS`], or Markdown
 /// structure that repeats across pages without being a header or footer:
-/// a heading, a table row, a picture (each page's scan or figure, its
+/// an equation, a heading, a table row, a picture (each page's scan or figure, its
 /// placeholder numbered), HTML or a comment, a quotation, fenced code or a
 /// protected literal block.
 fn running_key(line: &str) -> Option<String> {
@@ -169,6 +167,9 @@ fn running_key(line: &str) -> Option<String> {
     if line.is_empty()
         || line.starts_with(['#', '|', '<', '>', '`', '~'])
         || line.starts_with("![")
+        || line
+            .split_once(['=', '≤', '≥', '≠', '≈'])
+            .is_some_and(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty())
         || line.starts_with(|ch| ('\u{fdd0}'..='\u{fdef}').contains(&ch))
         || line.chars().count() > RUNNING_MAX_CHARS
     {
@@ -196,6 +197,35 @@ fn running_key(line: &str) -> Option<String> {
     Some(key)
 }
 
+/// A changing folio in "Page 3 of 10" occupies just one position.
+/// Two independently varying values (such as a category and its score)
+/// can carry the whole content of a slide even in a short repeated label.
+fn multiple_changing_numbers(spellings: &HashSet<String>) -> bool {
+    fn numbers(line: &str) -> impl Iterator<Item = &str> {
+        line.split(|c: char| !c.is_numeric())
+            .filter(|s| !s.is_empty())
+    }
+    let mut lines = spellings.iter();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let mut changed = None;
+    for other in lines {
+        if numbers(first).count() != numbers(other).count() {
+            return true;
+        }
+        for (index, (a, b)) in numbers(first).zip(numbers(other)).enumerate() {
+            if a != b {
+                if changed.is_some_and(|i| i != index) {
+                    return true;
+                }
+                changed = Some(index);
+            }
+        }
+    }
+    false
+}
+
 /// The indices of a page's first and last [`EDGE_LINES`] non-empty lines.
 fn edge_indices(lines: &[&str]) -> Vec<usize> {
     let filled: Vec<usize> = (0..lines.len())
@@ -216,7 +246,8 @@ fn edge_indices(lines: &[&str]) -> Vec<usize> {
 /// [`RUNNING_MIN_SHARE`] of the pages, and on [`RUNNING_MIN_COUNT`] or more,
 /// is removed from those edges, unless most of the pages showing it show it
 /// more than once (the shape of numbered body lines) or it differs in its
-/// numbers on longer lines ([`NUMBERED_RUNNING_MAX_WORDS`]). The third line
+/// numbers on longer lines ([`NUMBERED_RUNNING_MAX_WORDS`]) or in multiple
+/// numeric positions. The third line
 /// inside two removed ones is examined in the same pass (a slide footer of
 /// date, text and number), and nothing is looked at again after a removal.
 /// Text before the first marker, and documents of fewer than
@@ -289,7 +320,9 @@ fn clean_running_lines<'a>(source: Cow<'a, str>) -> Cow<'a, str> {
                     .count();
                 count >= threshold
                     && repeats.get(key).copied().unwrap_or(0) * 2 < count
-                    && !(numbered && words > NUMBERED_RUNNING_MAX_WORDS)
+                    && !(numbered
+                        && (words > NUMBERED_RUNNING_MAX_WORDS
+                            || multiple_changing_numbers(&spellings[key])))
             })
             .map(|(key, _)| key.to_owned())
             .collect()
@@ -569,29 +602,33 @@ pub(crate) fn normalize(source: &str) -> String {
         if !part.contains("](") {
             return Cow::Borrowed(part);
         }
-        let mut text = Cow::Borrowed(part);
-        loop {
-            let repaired = Cell::new(false);
-            let next = BROKEN_LINK.replace_all(&text, |captures: &regex::Captures<'_>| {
-                if !captures[1].is_empty() {
-                    return captures[0].to_owned();
-                }
-                // A bracket written as text (`\[`, `\]`) is no link: the
-                // repair would join a hard break's lines into one and drop
-                // the second.
-                let start = captures.get(0).map_or(0, |found| found.start());
-                if escaped_at(&text, start) || ends_escaped(&captures[3]) {
-                    return captures[0].to_owned();
-                }
-                repaired.set(true);
-                format!("[{}]({})", captures[2].trim(), &captures[4])
-            });
-            if !repaired.get() {
-                break;
+        BROKEN_LINK.replace_all(part, |captures: &regex::Captures<'_>| {
+            let start = captures.get(0).unwrap().start();
+            let label = &captures[2];
+            if !captures[1].is_empty()
+                || escaped_at(part, start)
+                || ends_escaped(label)
+                || label
+                    .lines()
+                    .any(|line| ends_escaped(line) || line.ends_with("  "))
+            {
+                return captures[0].to_owned();
             }
-            text = Cow::Owned(next.into_owned());
-        }
-        text
+            // A soft wrap is part of a legal label. A paragraph break
+            // makes it a broken link: keep the original title repair.
+            let mut lines = label.lines();
+            let mut title = lines.next().unwrap_or_default().trim().to_owned();
+            for line in lines.map(str::trim) {
+                if line.is_empty() {
+                    break;
+                }
+                if !title.is_empty() {
+                    title.push(' ');
+                }
+                title.push_str(line);
+            }
+            format!("[{title}]({})", &captures[3])
+        })
     });
     text = clean_running_lines(text);
     text = literals.prose(text, |part| {
@@ -692,6 +729,41 @@ mod tests {
     }
 
     const BODIES: [&str; 5] = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"];
+
+    #[test]
+    fn wrapped_links_retain_labels_destinations_and_hard_breaks() {
+        assert_eq!(
+            normalize("[First part\r\n of a\nlong label](doc(x).md) and [题\n目](doc)\n"),
+            "[First part of a long label](doc(x).md) and [题 目](doc)\n"
+        );
+        for source in [
+            "[One  \ntwo](doc)\n",
+            "[One\\\ntwo](doc)\n",
+            "![One\ntwo](img.png)\n",
+            "\\[start\nend](x)\n",
+        ] {
+            assert_eq!(normalize(source), source);
+        }
+    }
+
+    #[test]
+    fn slide_values_and_equations_survive_repeated_edge_cleanup() {
+        let bodies: Vec<_> = (1..=5)
+            .map(|i| {
+                format!(
+                    "Class {} — {} points\n\n(a + b)² = a² + 2ab + b²\n\nPage {i} of 5",
+                    i % 2,
+                    i * 10
+                )
+            })
+            .collect();
+        let text = normalize(&marker_pages(&bodies, "Slide number"));
+        for i in 1..=5 {
+            assert!(text.contains(&format!("Class {} — {} points", i % 2, i * 10)));
+        }
+        assert_eq!(text.matches("(a + b)²").count(), 5);
+        assert!(!text.contains("of 5"));
+    }
 
     #[test]
     fn running_headers_and_footers_leave_every_page() {
@@ -877,7 +949,7 @@ mod tests {
             assert_eq!(normalize(source), source);
         }
         // An escaped backslash before a real bracket leaves the repair on.
-        assert_eq!(normalize("\\\\[Title\nmore](/u)"), "\\\\[Title](/u)\n");
+        assert_eq!(normalize("\\\\[Title\nmore](/u)"), "\\\\[Title more](/u)\n");
     }
 
     #[test]
@@ -935,7 +1007,7 @@ mod tests {
 
     #[test]
     fn image_syntax_is_not_repaired_as_a_link_split_by_a_line_break() {
-        // The repair keeps a link's first line only; an image's text must
+        // A broken link keeps its title only; an image's text must
         // survive whole, and a link beside it is still repaired.
         assert_eq!(
             normalize("![first line\nsecond line](pic.png)\n\n[Title\n\nDescription](/url)\n"),
@@ -943,7 +1015,7 @@ mod tests {
         );
         assert_eq!(
             normalize("Wow! [A\nB](/a) ![C\n\nD](/c) [E\nF](/e)"),
-            "Wow! [A](/a) ![C\n\nD](/c) [E](/e)\n"
+            "Wow! [A B](/a) ![C\n\nD](/c) [E F](/e)\n"
         );
     }
 
@@ -1026,7 +1098,7 @@ mod tests {
         assert_eq!(normalize(source), source);
         assert_eq!(
             normalize("```not ` an opener\n[Title\nDescription](/url)"),
-            "```not ` an opener\n[Title](/url)\n"
+            "```not ` an opener\n[Title Description](/url)\n"
         );
     }
 

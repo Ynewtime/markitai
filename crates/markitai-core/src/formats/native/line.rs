@@ -100,8 +100,41 @@ impl Line {
     /// The Markdown of the line: markup as written, and each character of
     /// document text escaped where it would otherwise be syntax.
     pub(super) fn finish(self, place: Place) -> String {
-        let mut chars = Vec::new();
-        let mut kinds = Vec::new();
+        // Only literal punctuation can require an escape. Markup may
+        // affect *which* literals to escape but is itself always copied.
+        // Most cells and paragraphs therefore need no per-character
+        // vectors, even inside emphasis or a link.
+        let mut bytes = 0;
+        let mut needs_check = false;
+        for (text, kind) in &self.pieces {
+            bytes += text.len();
+            if kind.is_some() && !needs_check {
+                needs_check = text.bytes().any(|c| {
+                    matches!(
+                        c,
+                        b'*' | b'_' | b'~' | b'`' | b'\\' | b'<' | b'&' | b'!' | b'[' | b']'
+                    )
+                });
+            }
+        }
+        if !needs_check {
+            let mut pieces = self.pieces.into_iter();
+            let Some((mut output, _)) = pieces.next() else {
+                return String::new();
+            };
+            output.reserve(bytes - output.len());
+            for (text, _) in pieces {
+                output.push_str(&text);
+            }
+            return output;
+        }
+        let count = self
+            .pieces
+            .iter()
+            .map(|(text, _)| text.chars().count())
+            .sum();
+        let mut chars = Vec::with_capacity(count);
+        let mut kinds = Vec::with_capacity(count);
         for (text, kind) in &self.pieces {
             for c in text.chars() {
                 chars.push(c);
@@ -109,7 +142,7 @@ impl Line {
             }
         }
         let escaped = escapes(&chars, &kinds, place);
-        let mut output = String::with_capacity(chars.len() + 8);
+        let mut output = String::with_capacity(bytes + 8);
         for (c, escaped) in chars.into_iter().zip(escaped) {
             match escaped {
                 Escape::None => output.push(c),
@@ -422,4 +455,25 @@ fn footnote_label(rest: &[char]) -> bool {
     rest.iter()
         .position(|&c| c == ']')
         .is_some_and(|end| end > 0 && rest[..end].iter().all(|&c| !c.is_whitespace() && c != '['))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_boundaries_still_trigger_escapes_next_to_markup() {
+        let render = |left: &str, text: &str, right: &str| {
+            let mut line = Line::default();
+            line.markup(left);
+            line.text(text, Literal::default());
+            line.markup(right);
+            line.finish(Place::Text)
+        };
+        assert_eq!(render("**", "章一 🐙", "**"), "**章一 🐙**");
+        assert_eq!(render("", "text!", "[x](y)"), "text&#33;[x](y)");
+        assert_eq!(render("", "`", "`x`"), "&#96;`x`");
+        assert_eq!(render("", "x &", "amp;"), "x \\&amp;");
+        assert_eq!(render("", "x\\", ""), "x\\\\");
+    }
 }

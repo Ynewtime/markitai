@@ -1,6 +1,6 @@
 //! Filesystem container checks; semantic decoding is shared with ZIP packages.
 
-use super::{Budget, MAX_ENTRIES, MAX_PACKAGE, MAX_PART, Result, error, finish, validate_iwa};
+use super::{Budget, MAX_ENTRIES, MAX_PACKAGE, MAX_PART, Result, checked_entry, error, finish};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -27,9 +27,7 @@ pub(super) fn open(path: &Path) -> Result<(iwork::Document, usize)> {
             continue;
         }
         let data = read_entry(&inventory.root, entry)?;
-        if entry.name.ends_with(".iwa") {
-            validate_iwa(&data, &mut budget)?;
-        }
+        let data = checked_entry(&entry.name, data, &mut budget)?;
         entries.push((entry.name.clone(), data));
     }
     // Catch ordinary edits and replacements during a read. This is not an

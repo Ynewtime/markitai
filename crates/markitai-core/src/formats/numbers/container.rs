@@ -17,6 +17,7 @@ const MAX_TABLES: usize = 1024;
 
 #[derive(Default)]
 struct Budget {
+    retained: usize,
     expanded: usize,
     objects: HashSet<u64>,
     cells: usize,
@@ -47,9 +48,7 @@ pub(super) fn open(bytes: &[u8]) -> Result<(iwork::Document, usize)> {
             .read(&name, MAX_PART as u64)
             .map_err(error)?
             .ok_or_else(|| error("unreadable ZIP entry"))?;
-        if name.ends_with(".iwa") {
-            validate_iwa(&data, &mut budget)?;
-        }
+        let data = checked_entry(&name, data, &mut budget)?;
         entries.push((name, data));
     }
     finish(entries, iwork::package::Form::SingleFile, budget)
@@ -85,44 +84,76 @@ fn finish(
     Ok((doc, budget.infos))
 }
 
-fn validate_iwa(data: &[u8], budget: &mut Budget) -> Result<()> {
-    let mut pos = 0usize;
+fn checked_entry(name: &str, data: Vec<u8>, budget: &mut Budget) -> Result<Vec<u8>> {
+    let data = if name.ends_with(".iwa") {
+        validate_iwa(&data, budget)?.unwrap_or(data)
+    } else {
+        data
+    };
+    // Reframing can change the compressed size. Bound the retained package
+    // independently of the original ZIP/directory inventory.
+    if data.len() > MAX_PART || data.len() > MAX_PACKAGE.saturating_sub(budget.retained) {
+        return Err(error("normalized package exceeds the size limit"));
+    }
+    budget.retained += data.len();
+    Ok(data)
+}
+
+fn next_block<'a>(input: &mut &'a [u8]) -> Result<(&'a [u8], usize)> {
+    let (header, rest) = input
+        .split_first_chunk::<4>()
+        .ok_or_else(|| error("truncated IWA block header"))?;
+    if header[0] != 0 {
+        return Err(error("unsupported IWA block type"));
+    }
+    let length = u32::from_le_bytes([header[1], header[2], header[3], 0]) as usize;
+    let (block, tail) = rest
+        .split_at_checked(length)
+        .ok_or_else(|| error("truncated IWA block"))?;
+    let mut reader = Reader::new(block);
+    let size = reader
+        .varint()
+        .map_err(|_| error("invalid Snappy length"))?;
+    // A raw length takes at most five bytes. Even a copy tag can emit
+    // only 64 bytes, so an impossible claim need never reach allocation.
+    if reader.pos > 5 || size > MAX_PART as u64 || size > 64 * block.len() as u64 {
+        return Err(error("invalid Snappy block length or size limit exceeded"));
+    }
+    *input = tail;
+    Ok((block, size as usize))
+}
+
+fn validate_iwa(data: &[u8], budget: &mut Budget) -> Result<Option<Vec<u8>>> {
+    let mut input = data;
     let mut expanded = 0usize;
-    while pos < data.len() {
-        let header = data
-            .get(pos..pos.saturating_add(4))
-            .ok_or_else(|| error("truncated IWA block header"))?;
-        if header[0] != 0 {
-            return Err(error("unsupported IWA block type"));
-        }
-        let length = u32::from_le_bytes([header[1], header[2], header[3], 0]) as usize;
-        pos += 4;
-        let end = pos
-            .checked_add(length)
-            .ok_or_else(|| error("IWA block size overflow"))?;
-        let block = data
-            .get(pos..end)
-            .ok_or_else(|| error("truncated IWA block"))?;
-        let mut reader = Reader::new(block);
-        let size = reader
-            .varint()
-            .map_err(|_| error("invalid Snappy length"))?;
-        // Snappy raw lengths are uint32, encoded in at most five bytes.
-        if reader.pos > 5 || size > 65_536 {
-            return Err(error("Snappy block exceeds the 64 KiB limit"));
-        }
+    let mut reframe = false;
+    while !input.is_empty() {
+        let (_, size) = next_block(&mut input)?;
+        reframe |= size > iwork::iwa::BLOCK_SIZE;
         expanded = expanded
-            .checked_add(size as usize)
+            .checked_add(size)
             .ok_or_else(|| error("IWA size overflow"))?;
         if expanded > MAX_PART || expanded > MAX_IWA.saturating_sub(budget.expanded) {
             return Err(error("expanded IWA data exceeds the size limit"));
         }
-        pos = end;
     }
     budget.expanded += expanded;
-    let stream = iwork::iwa::decompress(data).map_err(|_| error("invalid Snappy data"))?;
-    if stream.len() != expanded {
-        return Err(error("inconsistent Snappy length"));
+    // Decode directly into slices of one preflighted stream. A large
+    // block never causes a separate allocation based on its own header.
+    let mut stream = vec![0; expanded];
+    let mut input = data;
+    let mut output = stream.as_mut_slice();
+    let mut decoder = snap::raw::Decoder::new();
+    while !input.is_empty() {
+        let (block, size) = next_block(&mut input)?;
+        let (dest, rest) = output.split_at_mut(size);
+        let written = decoder
+            .decompress(block, dest)
+            .map_err(|_| error("invalid Snappy data"))?;
+        if written != size {
+            return Err(error("inconsistent Snappy length"));
+        }
+        output = rest;
     }
     let mut reader = Reader::new(&stream);
     while !reader.done() {
@@ -220,7 +251,10 @@ fn validate_iwa(data: &[u8], budget: &mut Budget) -> Result<()> {
             }
         }
     }
-    Ok(())
+    // Some writers emit larger raw blocks than the downstream iWork
+    // reader accepts. Reframe only after validating every object. Ordinary
+    // streams keep their original bytes, including the block boundaries.
+    Ok(reframe.then(|| iwork::iwa::compress(&stream)))
 }
 
 fn text_budget(text: &[u8], budget: &mut Budget) -> Result<()> {
@@ -310,7 +344,7 @@ mod tests {
             )
             .unwrap_err()
             .to_string()
-            .contains("64 KiB")
+            .contains("Snappy block")
         );
         let mut budget = Budget {
             expanded: MAX_IWA,
@@ -322,6 +356,80 @@ mod tests {
                 .to_string()
                 .contains("size limit")
         );
+    }
+
+    fn frame(stream: &[u8]) -> Vec<u8> {
+        let packed = snap::raw::Encoder::new().compress_vec(stream).unwrap();
+        let mut out = vec![0];
+        out.extend_from_slice(&(packed.len() as u32).to_le_bytes()[..3]);
+        out.extend(packed);
+        out
+    }
+
+    #[test]
+    fn large_blocks_are_reframed_without_changing_the_object_stream() {
+        let stream = iwork::iwa::serialize_stream(&[iwork::iwa::ArchiveObject {
+            identifier: 17,
+            messages: vec![iwork::iwa::ArchiveMessage {
+                message_type: 2002,
+                version: vec![],
+                extra: vec![],
+                payload: vec![0x37; 90_000],
+            }],
+            extra: vec![],
+        }]);
+        // Object headers and payloads can both cross block boundaries.
+        let mut source = frame(&stream[..3]);
+        source.extend(frame(&stream[3..80_000]));
+        source.extend(frame(&stream[80_000..]));
+        let mut budget = Budget::default();
+        let normalized = checked_entry("Index/Data.iwa", source.clone(), &mut budget).unwrap();
+        assert_eq!(budget.expanded, stream.len());
+        assert_eq!(budget.retained, normalized.len());
+        assert_eq!(iwork::iwa::decompress(&normalized).unwrap(), stream);
+        assert!(
+            validate_iwa(&normalized, &mut Budget::default())
+                .unwrap()
+                .is_none()
+        );
+
+        let mut full = Budget {
+            expanded: MAX_IWA - stream.len() + 1,
+            ..Budget::default()
+        };
+        assert!(validate_iwa(&source, &mut full).is_err());
+        let mut full = Budget {
+            retained: MAX_PACKAGE - normalized.len() + 1,
+            ..Budget::default()
+        };
+        assert!(checked_entry("Index/Data.iwa", source, &mut full).is_err());
+        let mut truncated = frame(&stream);
+        truncated.pop();
+        let len = (truncated.len() - 4) as u32;
+        truncated[1..4].copy_from_slice(&len.to_le_bytes()[..3]);
+        assert!(validate_iwa(&truncated, &mut Budget::default()).is_err());
+    }
+
+    #[test]
+    fn large_frames_still_require_bounded_headers_and_complete_objects() {
+        let mut raw = vec![];
+        iwork::pb::write_varint(&mut raw, 65_537);
+        raw.resize(70_000, 0);
+        assert!(
+            validate_iwa(&frame(&raw), &mut Budget::default())
+                .unwrap_err()
+                .to_string()
+                .contains("object limit")
+        );
+        // Noncanonical six-byte length, even though its numerical value is small.
+        assert!(
+            validate_iwa(
+                &[0, 6, 0, 0, 128, 128, 128, 128, 128, 0],
+                &mut Budget::default()
+            )
+            .is_err()
+        );
+        assert!(validate_iwa(&[0, 3, 0, 0, 129, 128, 4], &mut Budget::default()).is_err());
     }
 
     #[test]

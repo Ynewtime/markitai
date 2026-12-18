@@ -530,18 +530,26 @@ pub(crate) fn apply_profiles(result: &mut ConversionOutput, cfg: &Value) {
     // results and screenshot alignment). This is a final-output preference,
     // off unless `output.page_markers` asks for the comments.
     if cfg.pointer("/output/page_markers").and_then(Value::as_bool) != Some(true) {
-        // The document JSON still divides the final text into pages.
-        let final_body = result.llm_markdown.as_ref().unwrap_or(&result.markdown);
-        if final_body.contains("<!-- Page number:") || final_body.contains("<!-- Slide number:") {
-            result.paged_markdown = Some(final_body.clone());
-        }
-        let filtered = crate::output_profiles::remove_page_markers(&result.markdown);
-        if filtered != result.markdown {
-            let original = std::mem::replace(&mut result.markdown, filtered);
-            result.enhancement_source.get_or_insert(original);
-        }
+        // Only documents with a possible marker need a full literal-aware
+        // scan. Preserve pagination from the final body, even if a prefix
+        // turns out to be an example and nothing is removed.
+        let has_markers =
+            |s: &str| s.contains("<!-- Page number:") || s.contains("<!-- Slide number:");
+        let base_has_markers = has_markers(&result.markdown);
         if let Some(markdown) = &mut result.llm_markdown {
-            *markdown = crate::output_profiles::remove_page_markers(markdown);
+            if has_markers(markdown) {
+                result.paged_markdown = Some(markdown.clone());
+                *markdown = crate::output_profiles::remove_page_markers(markdown);
+            }
+        } else if base_has_markers {
+            result.paged_markdown = Some(result.markdown.clone());
+        }
+        if base_has_markers {
+            let filtered = crate::output_profiles::remove_page_markers(&result.markdown);
+            if filtered != result.markdown {
+                let original = std::mem::replace(&mut result.markdown, filtered);
+                result.enhancement_source.get_or_insert(original);
+            }
         }
     }
 }

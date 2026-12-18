@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 
 #[path = "links.rs"]
 pub(super) mod links;
+#[path = "paired_tables.rs"]
+mod paired_tables;
 #[cfg(test)]
 #[path = "structure_tests.rs"]
 mod structure_tests;
@@ -2768,10 +2770,23 @@ fn ruled_cell(lines: &[Line], measure: f32, vocab: &Vocab) -> (String, bool) {
     let mut bold = true;
     let mut parts: Vec<Vec<Run>> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        let line_runs = runs(line);
+        let mut line_runs = runs(line);
+        // Mixed-script cells can switch fonts just for a pair of
+        // parentheses. Emphasising those alone breaks Markdown flanking.
+        if line_runs
+            .iter()
+            .any(|r| !r.style.bold && !r.style.italic && r.text.chars().any(char::is_alphanumeric))
+        {
+            for run in &mut line_runs {
+                if matches!(run.text.trim(), "(" | ")" | "[" | "]") {
+                    run.style.bold = false;
+                    run.style.italic = false;
+                }
+            }
+        }
         bold &= line_runs.iter().all(|run| run.style.bold);
         match parts.last_mut() {
-            Some(part) if wraps_in_cell(&lines[index - 1], line, measure) => {
+            Some(part) if wraps_in_cell(&lines[index - 1], line, measure, lines.len() == 2) => {
                 append_wrapped_with_vocab(part, line_runs, vocab, true);
             }
             _ => parts.push(line_runs),
@@ -2792,7 +2807,7 @@ fn ruled_cell(lines: &[Line], measure: f32, vocab: &Vocab) -> (String, bool) {
 /// it), at the size of `above`, at most [`NEW_BLOCK`] lines below it. A line
 /// that ends early is a line break of the cell's own, as is one followed by a
 /// list item or a numbered line, which starts a line where it falls.
-fn wraps_in_cell(above: &Line, below: &Line, measure: f32) -> bool {
+fn wraps_in_cell(above: &Line, below: &Line, measure: f32, two_lines: bool) -> bool {
     let (Some(start), Some(first)) = (above.items.first(), below.items.first()) else {
         return false;
     };
@@ -2822,7 +2837,25 @@ fn wraps_in_cell(above: &Line, below: &Line, measure: f32) -> bool {
     };
     let space = if cjk { 0. } else { below.size * 0.25 };
     let word_width = first.width * word as f32 / chars as f32;
-    end - start.x + space + word_width > measure
+    // A proportional run's average advance only estimates the width of
+    // the first word. Allow one narrow character at an otherwise full
+    // line ending in a word, followed by ordinary lowercase prose. Keep
+    // the exact test for stacked lists and longer cells.
+    let allowance = if two_lines
+        && word >= 4
+        && chars > word
+        && text.starts_with(char::is_lowercase)
+        && above
+            .items
+            .last()
+            .is_some_and(|i| i.text.trim_end().ends_with(char::is_alphabetic))
+        && first.fixed_pitch != Some(true)
+    {
+        below.size * 0.25
+    } else {
+        0.
+    };
+    end - start.x + space + word_width > measure - allowance
 }
 
 /// Short lowercase conjunctions/prepositions that follow a suspended hyphen
@@ -3193,6 +3226,21 @@ fn render(
     // After the bullets, which are read from text items only.
     links::apply(&mut items, &links);
     let mut tables = Vec::new();
+    // Adjacent numeric tables sometimes reach us as a single table
+    // containing an empty column where the page gutter was.
+    let paired = if grids.is_empty()
+        && bands.is_empty()
+        && baseline.contains("||")
+        && let Some(pair) = paired_tables::grids(&items)
+        && !(context.tagged)()
+    {
+        for grid in pair {
+            tables.push(table(&grid, &mut items, context.vocab, false)?);
+        }
+        true
+    } else {
+        false
+    };
     for grid in grids {
         if let Some(table) = table(&grid, &mut items, context.vocab, false) {
             tables.push(table);
@@ -3206,7 +3254,7 @@ fn render(
         }
     }
     tables.sort_by(|a, b| b.top.total_cmp(&a.top));
-    if tables.windows(2).any(|t| t[0].bottom < t[1].top) {
+    if !paired && tables.windows(2).any(|t| t[0].bottom < t[1].top) {
         return None;
     }
     let all_lines = lines(items);
@@ -3219,6 +3267,9 @@ fn render(
         context.vocab,
     );
     if parts.len() <= 1 {
+        if paired {
+            return None;
+        }
         if let Some(own) = own_pitch {
             *context.pitch = Some(own);
         }
@@ -3262,6 +3313,9 @@ fn render(
     let mut continues = false;
     let mut ending = None;
     for (index, (region_lines, region_tables)) in regions.into_iter().enumerate() {
+        if paired && region_tables.len() > 1 {
+            return None;
+        }
         let part = body(
             &region_lines,
             region_tables,
@@ -3997,7 +4051,7 @@ fn columns_of(elements: &[Element], set: &[usize], gutters: &[Gutter]) -> Vec<Ve
 /// below them when nothing stands beside them; otherwise they rule it out.
 /// The candidates that hold (see [`gutter_holds`]) divide it into columns.
 fn cut(elements: &[Element], band: &[usize], pitch: f32) -> Cut {
-    if band.len() < 6 {
+    if band.len() < 6 && band.iter().filter(|&&i| elements[i].rows > 0).count() < 2 {
         return Cut::Whole;
     }
     let em = em_of(elements, band);
@@ -4242,6 +4296,14 @@ fn gutter_holds(
     em: f32,
     pitch: f32,
 ) -> bool {
+    // Two side-by-side tables with coincident tops supply their own
+    // gutter evidence, independent of spaces in the nearby headings.
+    if let [Some(a), Some(b)] =
+        columns.map(|c| c.iter().map(|&i| &elements[i]).find(|e| e.rows >= 3))
+        && (a.top - b.top).abs() < em * 0.25
+    {
+        return true;
+    }
     if gutter.right - gutter.left < spacing * 1.5 {
         return false;
     }
@@ -6412,6 +6474,17 @@ mod tests {
             },
         ];
         assert_eq!(markdown(&runs), "*<u>e</u><sup>2</sup>*");
+    }
+
+    #[test]
+    fn bound_endings_repair_line_breaks_but_keep_compounds_and_short_fragments() {
+        let text = "A recog- nized claim and an orga- nisation. Keep self- nized and ab- nise.";
+        let vocabulary = HashSet::new();
+        let out = super::super::dehyphenate_markdown(text, &vocabulary, &vocabulary, &vocabulary);
+        assert_eq!(
+            out,
+            "A recognized claim and an organisation. Keep self- nized and ab- nise."
+        );
     }
 
     #[test]

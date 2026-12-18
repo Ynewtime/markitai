@@ -18,9 +18,11 @@ The native reader converts modern `.numbers` ZIP archives and directory packages
 | ZIP entries / directory descendants (incl. `.DS_Store`) | `4,096` (max path depth `8`) |
 | Single entry / file / IWA stream / rendered table body | `32 MiB` |
 | Combined expanded IWA streams / side-list payloads | `64 MiB` each |
-| Snappy block / single cell text | `64 KiB` / `1 MiB` |
+| Normalized Snappy block / single cell text | `64 KiB` / `1 MiB` |
 | IWA objects / sheets / tables | `100,000` / `1,024` / `1,024` |
 | Rows / cols per table / total declared positions | `100,000` / `1,024` / `2,000,000` |
 | Conservative decoded-cell estimate | `256 MiB` |
+
+Some writers store larger Snappy blocks. The reader checks all declared lengths against the IWA stream limits before decoding, validates the objects, then splits those streams into blocks of at most `64 KiB` in memory. The normalized entries and package must still fit the limits above. The original files are unchanged.
 
 ZIP archives reject duplicate names, path traversal, non-regular entries, and encryption without extracting to disk. Directory packages inventory entries first, reject internal symlinks/special files, open with `O_NOFOLLOW | O_NONBLOCK` on Unix, and re-verify file metadata before decoding (keep packages static during conversion).

@@ -11,6 +11,35 @@ patch and lockfile.
 The local changes, each marked `markitai` in its comment, are limited to these
 upstream files:
 
+- `src/formats/rtf/{mod,tables}.rs` reads the font table once. Use
+  supported font-level `\cpgN` values before `\fcharsetN`, ignoring
+  embedded font-file declarations. Scope `\cchsN` overrides to character
+  runs and restore the font encoding for `\plain` and the default charset.
+- `src/package/xml.rs` lets quick-xml resolve namespaces on elements
+  that can declare bindings. It reuses the last bound prefix and
+  default namespace only within the current scope. A bounded table
+  shares short local names independently of namespace bindings. RTF's
+  synthesized math elements use the same local-name type. Tests cover
+  nested, empty and unbound prefixes and default namespace changes.
+- `src/package/archive.rs` bounds the initial ZIP read reservation at
+  256 KiB plus one byte. The per-entry and combined read caps still apply.
+  XML children start with a single slot and attribute counts serve as
+  bounded capacity hints. The XML parser still reads every attribute.
+- `src/shared/html.rs` and `src/shared/text.rs` collapse whitespace and
+  remove controls in one pass, using the original neighbors for hard-wrapped
+  CJK. `src/shared/code.rs` compares PostScript families without allocating
+  a new spelling for every candidate on each run.
+
+- `Cargo.toml` and `src/shared/binary.rs` use the workspace's CFB 0.15
+  reader. DOC and PPT check the stream length against the same 128 MiB
+  limit before a direct read. The reservation also respects the physical
+  chain capacity. Tests cover short chains, the limit and both stream sizes.
+
+- `src/formats/ppt/mod.rs` reads a shape's visibility and picture index
+  together, borrows slide master defaults and resolves the style and symbol
+  faces once for each intersection of character and paragraph runs. The run
+  boundaries still count UTF-16 units.
+
 - `src/formats/sheet/{mod,xlsb}.rs`, `src/shared/text.rs` remove a
   byte-swapped or padded UTF-8 signature at the start of XLSB cell values,
   shortcut exact decimal integers and normalize cell line breaks in one pass.

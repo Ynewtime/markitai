@@ -2,7 +2,9 @@
 
 PDF extraction runs natively in Rust (`pdf-inspector` for text/layout and reliability verdicts, `lopdf` for bounded inspection and embedded images, CoreGraphics or `hayro` for page rendering) with zero Python or external binaries. Pages are delimited internally by `<!-- Page number: N -->`, omitted from final Markdown unless `--page-markers` (`output.page_markers=true`) is set.
 
-For eligible searchable scans, the reader uses the gap between two dense prose columns to recover reading order. It may omit a regularly spaced sequence of marginal line numbers inside that gap. Check the page image when citing by line number. Wide elements spanning the gap and complex tables can still make the reading order ambiguous.
+For eligible searchable scans, the reader uses the gap between two dense prose columns to recover reading order. For individually positioned words, this requires a continuous gap through the body of the page. When it recognises a regular sequence of marginal line numbers in the gap, the Markdown source retains their labels and vertical positions in a `<!-- Source lines (number@PDF-y): … -->` comment. Positions use the PDF page coordinate system. Labels may have gaps or misread digits. Check the page image when citing by line number. Wide elements spanning the gap and complex tables can still make the reading order ambiguous.
+
+For embedded fonts with missing character maps, the reader can identify some Latin Modern and AR PL UKai subsets and some Roboto ligatures by glyph shape. It can also correct stale character names in some older Polish Type 1 fonts when the letter shapes match within the font. Unrecognised fonts and incorrect text behind scans can still yield errors.
 
 ## Hidden text policy
 
