@@ -8,6 +8,11 @@ pub fn clean_text(text: &str) -> String {
     clean_with_break(text, ' ')
 }
 
+/// markitai: retain an already normalized, owned run as the output.
+pub(crate) fn clean_owned(text: String) -> String {
+    if needs_cleaning(&text) { clean_text(&text) } else { text }
+}
+
 /// markitai: C0, DEL, and the UTF-8 lead bytes of the C1 controls,
 /// NBSP, soft hyphen, zero-width space and BOM. False positives are fine.
 #[inline]
@@ -96,5 +101,14 @@ mod tests {
     #[test]
     fn layout_invisibles_stripped() {
         assert_eq!(clean_text("a\u{ad}b\u{200b}c\u{feff}d\u{a0}e"), "abcd e");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn owned_and_borrowed_normalization_agree() {
+    for text in ["", "文字", "a\r\nb", "a\u{a0}b", "👩‍🔬", "abc\u{ad}z", " \u{7f} \u{85} \u{feff}"]
+    {
+        assert_eq!(clean_owned(text.to_owned()), clean_text(text));
     }
 }

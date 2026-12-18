@@ -30,6 +30,45 @@ pub(super) enum Place {
     End,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct Placement {
+    pub(super) at: Option<Place>,
+    pub(super) link: Option<std::sync::Arc<str>>,
+}
+
+/// A small clickable badge can consist entirely of artwork. Never
+/// transfer an adjoining text link or one covering only a small part of
+/// a chart. If several rendered assets share the target, abstain.
+fn badge(image: &TextItem, items: &[&TextItem]) -> Option<std::sync::Arc<str>> {
+    let overlaps = |a: &TextItem, b: &TextItem| {
+        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+    };
+    let mut links = items
+        .iter()
+        .filter(|t| matches!(t.item_type, ItemType::Link(_)) && overlaps(image, t));
+    let link = links.next()?;
+    let ItemType::Link(uri) = &link.item_type else {
+        return None;
+    };
+    if links.next().is_some()
+        || uri.len() > 2048
+        || uri.contains(['[', ']', '|'])
+        || !(uri.starts_with("http://") || uri.starts_with("https://"))
+        || !(4.0..=200.).contains(&image.width)
+        || !(4.0..=200.).contains(&image.height)
+        || !(0.75..=1.25).contains(&(link.width / image.width))
+        || !(0.24..=1.25).contains(&(link.height / image.height))
+        || (link.x + link.width * 0.5 - image.x - image.width * 0.5).abs() > image.width * 0.15
+        || (link.y + link.height * 0.5 - image.y - image.height * 0.5).abs() > image.height * 0.3
+        || items.iter().any(|t| {
+            matches!(t.item_type, ItemType::Text) && !t.text.trim().is_empty() && overlaps(t, link)
+        })
+    {
+        return None;
+    }
+    super::layout::links::target(uri)
+}
+
 struct Line {
     y: f32,
     x0: f32,
@@ -92,7 +131,7 @@ pub(super) fn places(
     pdf: &Document,
     pages: &BTreeMap<u32, ObjectId>,
     items: &[TextItem],
-) -> BTreeMap<u32, BTreeMap<ObjectId, Place>> {
+) -> BTreeMap<u32, BTreeMap<ObjectId, Placement>> {
     let mut by_page: BTreeMap<u32, Vec<&TextItem>> = BTreeMap::new();
     for item in items {
         by_page.entry(item.page).or_default().push(item);
@@ -115,6 +154,15 @@ pub(super) fn places(
         }
         let mut seen = HashSet::new();
         let mut places = BTreeMap::new();
+        let check_badges = items
+            .iter()
+            .any(|t| matches!(t.item_type, ItemType::Link(_)))
+            && items
+                .iter()
+                .filter(|t| matches!(t.item_type, ItemType::Image))
+                .count()
+                .saturating_mul(items.len())
+                <= 500_000;
         for image in items
             .iter()
             .filter(|item| matches!(item.item_type, ItemType::Image))
@@ -149,8 +197,13 @@ pub(super) fn places(
                     .min_by(|a, b| a.y.total_cmp(&b.y))
                     .map(|line| Place::After(line.text.clone()))
             };
-            if let Some(place) = place {
-                places.insert(object, place);
+            let link = if check_badges {
+                badge(image, &items)
+            } else {
+                None
+            };
+            if place.is_some() || link.is_some() {
+                places.insert(object, Placement { at: place, link });
             }
         }
         if !places.is_empty() {

@@ -42,6 +42,9 @@ const MAX_FORM_XOBJECT_OPERATIONS: usize = 1_000_000;
 /// Shared budget for Form XObject expansion on a page. Bounds both nested DAG
 /// expansion and repeated sibling `/Do` invocations of the same form.
 pub(crate) struct FormWalkBudget {
+    // An inherited resource dictionary can include the caller itself.
+    // Only the active ancestors count, sibling invocations remain valid.
+    path: [ObjectId; MAX_FORM_XOBJECT_DEPTH as usize + 1],
     invocations: usize,
     operations: usize,
     max_invocations: usize,
@@ -56,6 +59,7 @@ impl FormWalkBudget {
 
     fn with_limits(max_invocations: usize, max_operations: usize) -> Self {
         Self {
+            path: [(0, 0); MAX_FORM_XOBJECT_DEPTH as usize + 1],
             invocations: 0,
             operations: 0,
             max_invocations,
@@ -363,6 +367,7 @@ pub(crate) fn extract_form_xobject_text(
     inherited_text_leading: f32,
     inherited_text_paint: TextPaint,
     inherited_fill_is_white: bool,
+    inherited_xobjects: &HashMap<String, XObjectType>,
     cmap_decisions: &mut CMapDecisionCache,
     style_cache: &mut FontStyleCache,
     budget: &mut FormWalkBudget,
@@ -380,6 +385,7 @@ pub(crate) fn extract_form_xobject_text(
         inherited_text_leading,
         inherited_text_paint,
         inherited_fill_is_white,
+        inherited_xobjects,
         cmap_decisions,
         style_cache,
         0,
@@ -401,6 +407,7 @@ fn extract_form_xobject_text_inner(
     inherited_text_leading: f32,
     inherited_text_paint: TextPaint,
     inherited_fill_is_white: bool,
+    inherited_xobjects: &HashMap<String, XObjectType>,
     cmap_decisions: &mut CMapDecisionCache,
     style_cache: &mut FontStyleCache,
     depth: u8,
@@ -408,9 +415,10 @@ fn extract_form_xobject_text_inner(
 ) -> ExtractedText {
     let mut extracted = ExtractedText::new();
 
-    if !budget.charge_invocation() {
+    if !budget.charge_invocation() || budget.path[..usize::from(depth)].contains(&form_id) {
         return extracted;
     }
+    budget.path[usize::from(depth)] = form_id;
 
     // Get the Form XObject stream
     let Ok(Object::Stream(stream)) = doc.get_object(form_id) else {
@@ -510,8 +518,14 @@ fn extract_form_xobject_text_inner(
     // markitai: each resolved when a string first needs it.
     let encoding_cache = LopdfEncodings::new(doc, &form_fonts);
 
-    // Build XObject map from the Form's own Resources for nested Do
-    let form_xobjects = get_form_xobjects(doc, &stream.dict);
+    // A Form without /Resources shares the invoking resource scope.
+    // A dictionary that is present, even if empty or malformed, must
+    // never pick up an unrelated object of the same name from outside.
+    let local = stream
+        .dict
+        .has(b"Resources")
+        .then(|| get_form_xobjects(doc, &stream.dict));
+    let form_xobjects = local.as_ref().unwrap_or(inherited_xobjects);
 
     // Apply the Form XObject's own Matrix (if any) to the parent CTM
     let form_matrix = if let Ok(matrix_obj) = stream.dict.get(b"Matrix") {
@@ -651,6 +665,7 @@ fn extract_form_xobject_text_inner(
                                         text_leading,
                                         text_paint.clone(),
                                         fill_is_white,
+                                        form_xobjects,
                                         cmap_decisions,
                                         style_cache,
                                         depth + 1,
@@ -1733,11 +1748,51 @@ mod tests {
             0.0,
             TextPaint::default(),
             false,
+            &HashMap::new(),
             &mut CMapDecisionCache::new(),
             &mut FontStyleCache::new(),
             budget,
         )
         .items
+    }
+
+    #[test]
+    fn inherited_names_do_not_escape_a_local_scope_or_reenter_ancestors() {
+        let (mut doc, root) = form_dag(1, 3);
+        let XObjectType::Form(mid) = get_form_xobjects(
+            &doc,
+            &doc.get_object(root).unwrap().as_stream().unwrap().dict,
+        )["Fm1"] else {
+            panic!()
+        };
+        let XObjectType::Form(leaf) = get_form_xobjects(
+            &doc,
+            &doc.get_object(mid).unwrap().as_stream().unwrap().dict,
+        )["Fm2"] else {
+            panic!()
+        };
+        let names = dictionary! { "Fm1" => mid, "Fm2" => leaf, "Self" => root };
+        doc.get_object_mut(root)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .set("Resources", dictionary! {"XObject"=>names});
+        let nested = doc.get_object_mut(mid).unwrap().as_stream_mut().unwrap();
+        nested.dict.remove(b"Resources");
+        nested.set_plain_content(b"/Self Do /Fm2 Do /Fm2 Do".to_vec());
+        let items = extract_form(&doc, root, &mut FormWalkBudget::new());
+        assert_eq!(
+            items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            ["X", "X"]
+        );
+        doc.get_object_mut(mid)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .set("Resources", Dictionary::new());
+        assert!(extract_form(&doc, root, &mut FormWalkBudget::new()).is_empty());
     }
 
     #[test]

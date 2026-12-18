@@ -108,17 +108,21 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Extract the balanced content of destination groups named `name`
-/// (`{\name ...}` or `{\*\name ...}`), bin-aware. Returns the byte ranges of
-/// the group bodies including the destination word.
-pub fn destination_groups<'a>(bytes: &'a [u8], name: &str) -> Vec<&'a [u8]> {
-    let mut out = Vec::new();
+/// markitai: find the first code page and all requested destinations
+/// in one bin-aware scan. As in separate scans, nesting is independent
+/// between names, and only the outermost match per name is returned.
+pub fn destination_groups<'a, const N: usize>(
+    bytes: &'a [u8],
+    names: [&str; N],
+) -> (Option<i32>, [Vec<&'a [u8]>; N]) {
+    let mut out = std::array::from_fn(|_| Vec::new());
+    let mut codepage = None;
     let mut lexer = Lexer::new(bytes);
     // Track group starts; when a group's first control word (skipping `\*`)
     // matches, remember its start depth and capture until it closes.
     let mut depth = 0usize;
     let mut expecting_word_at: Option<usize> = None;
-    let mut capture: Option<(usize, usize)> = None; // (depth, start_pos)
+    let mut captures: Vec<(usize, usize, usize)> = Vec::new(); // depth, start, name index
     loop {
         let before = lexer.pos;
         let Some(token) = lexer.next_token() else { break };
@@ -128,26 +132,32 @@ pub fn destination_groups<'a>(bytes: &'a [u8], name: &str) -> Vec<&'a [u8]> {
                 expecting_word_at = Some(depth);
             }
             Token::Close => {
-                if let Some((d, start)) = capture
+                if let Some(&(d, start, i)) = captures.last()
                     && depth == d
                 {
-                    out.push(&bytes[start..before]);
-                    capture = None;
+                    out[i].push(&bytes[start..before]);
+                    captures.pop();
                 }
                 depth = depth.saturating_sub(1);
                 expecting_word_at = None;
             }
             Token::Symbol(b'*') if expecting_word_at == Some(depth) => {}
-            Token::Word { name: w, .. } => {
-                if expecting_word_at == Some(depth) && w == name && capture.is_none() {
-                    capture = Some((depth, lexer.pos));
+            Token::Word { name, param } => {
+                if codepage.is_none() && name == "ansicpg" {
+                    codepage = param;
+                }
+                if expecting_word_at == Some(depth)
+                    && let Some(i) = names.iter().position(|&n| n == name)
+                    && !captures.iter().any(|&(_, _, n)| n == i)
+                {
+                    captures.push((depth, lexer.pos, i));
                 }
                 expecting_word_at = None;
             }
             _ => expecting_word_at = None,
         }
     }
-    out
+    (codepage, out)
 }
 
 #[cfg(test)]
@@ -194,10 +204,23 @@ mod tests {
     #[test]
     fn destination_extraction() {
         let src = br"{\rtf1{\*\listtable{\list\listid5}}{\fonttbl{\f0 Arial;}} body}";
-        let lists = destination_groups(src, "listtable");
+        let (_, [lists, fonts]) = destination_groups(src, ["listtable", "fonttbl"]);
         assert_eq!(lists.len(), 1);
         assert!(lists[0].starts_with(br"{\list"));
-        let fonts = destination_groups(src, "fonttbl");
         assert_eq!(fonts.len(), 1);
+    }
+
+    #[test]
+    fn prelude_destinations_nest_independently_and_ignore_binary_bytes() {
+        let src = br"{\rtf1\bin14 \ansicpg23{}xx{\fonttbl outer{\fonttbl inner}{\*\stylesheet style}}{\fonttbl end}\ansicpg932\ansicpg1252}";
+        let (cp, [fonts, styles]) = destination_groups(src, ["fonttbl", "stylesheet"]);
+        assert_eq!(cp, Some(932));
+        assert_eq!(fonts, [br"outer{\fonttbl inner}{\*\stylesheet style}".as_slice(), b"end"]);
+        assert_eq!(styles, [b"style"]);
+        let (cp, [fonts, styles]) =
+            destination_groups(br"{\fonttbl unfinished{\stylesheet ok}", ["fonttbl", "stylesheet"]);
+        assert_eq!(cp, None);
+        assert!(fonts.is_empty());
+        assert_eq!(styles, [b"ok"]);
     }
 }

@@ -17,6 +17,9 @@ use lopdf::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
+#[path = "contrast.rs"]
+pub(super) mod contrast;
+
 const MAX_REWRITE_BYTES: usize = 128 * 1024 * 1024;
 const UNKNOWN: &str = "hidden-text inspection could not determine";
 
@@ -102,19 +105,30 @@ impl ColorSpace {
     }
 
     pub(super) fn white(self, operands: &[Object]) -> bool {
-        let values: Option<Vec<_>> = operands
-            .iter()
-            .map(|v| v.as_float().ok().filter(|v| v.is_finite()))
-            .collect();
-        let Some(values) = values else {
-            return false;
+        self.paint(operands).0
+    }
+
+    fn paint(self, operands: &[Object]) -> (bool, Option<[u8; 3]>) {
+        let mut array = [0.; 4];
+        let Some(values) = array.get_mut(..operands.len()) else {
+            return (false, None);
         };
-        match self {
-            Self::Gray => values.len() == 1 && values[0] >= 0.98,
-            Self::Rgb => values.len() == 3 && values.iter().all(|v| *v >= 0.98),
-            Self::Cmyk => values.len() == 4 && values.iter().all(|v| *v <= 0.02),
-            Self::Unknown => false,
+        for (v, obj) in values.iter_mut().zip(operands) {
+            let Ok(n) = obj.as_float() else {
+                return (false, None);
+            };
+            if !n.is_finite() {
+                return (false, None);
+            }
+            *v = n;
         }
+        let white = match self {
+            Self::Gray if values.len() == 1 => values[0] >= 0.98,
+            Self::Rgb if values.len() == 3 => values.iter().all(|&v| v >= 0.98),
+            Self::Cmyk if values.len() == 4 => values.iter().all(|&v| v <= 0.02),
+            _ => return (false, None),
+        };
+        (white, super::geometry::srgb(values))
     }
 }
 
@@ -148,6 +162,7 @@ impl GraphicsState {
             }
             "cm" => {
                 if let Some(scale) = matrix_scale(&op.operands) {
+                    self.matrix = contrast::matrix(self.matrix, &op.operands);
                     self.ctm_scale *= scale;
                 }
             }
@@ -163,7 +178,7 @@ impl GraphicsState {
                     "rg" => ColorSpace::Rgb,
                     _ => ColorSpace::Cmyk,
                 };
-                self.white_fill = self.fill_space.white(&op.operands);
+                (self.white_fill, self.fill) = self.fill_space.paint(&op.operands);
             }
             "G" | "RG" | "K" => {
                 self.stroke_space = match op.operator.as_str() {
@@ -171,7 +186,7 @@ impl GraphicsState {
                     "RG" => ColorSpace::Rgb,
                     _ => ColorSpace::Cmyk,
                 };
-                self.white_stroke = self.stroke_space.white(&op.operands);
+                self.white_stroke = self.stroke_space.paint(&op.operands).0;
             }
             "cs" | "CS" => {
                 let space = last
@@ -179,6 +194,10 @@ impl GraphicsState {
                     .map(|name| ColorSpace::named(pdf, resources, name))
                     .unwrap_or(ColorSpace::Unknown);
                 if op.operator == "cs" {
+                    self.fill = match space {
+                        ColorSpace::Gray | ColorSpace::Rgb | ColorSpace::Cmyk => Some([0; 3]),
+                        ColorSpace::Unknown => None,
+                    };
                     self.fill_space = space;
                     self.white_fill = false;
                 } else {
@@ -186,8 +205,8 @@ impl GraphicsState {
                     self.white_stroke = false;
                 }
             }
-            "sc" | "scn" => self.white_fill = self.fill_space.white(&op.operands),
-            "SC" | "SCN" => self.white_stroke = self.stroke_space.white(&op.operands),
+            "sc" | "scn" => (self.white_fill, self.fill) = self.fill_space.paint(&op.operands),
+            "SC" | "SCN" => self.white_stroke = self.stroke_space.paint(&op.operands).0,
             "gs" => {
                 let state = last
                     .and_then(|v| v.as_name().ok())
@@ -292,6 +311,7 @@ pub(super) fn apply(
         .iter()
         .filter(|page| {
             (page.visibility_suspect
+                || background.ink_pages.contains(&(page.number as u32))
                 || (mode == Mode::Remove
                     && pages.unverified_visibility.contains(&(page.number as u32))))
                 && page.ocr_layer.is_none()
@@ -363,6 +383,7 @@ pub(super) fn apply(
             .signals
             .contains("white text")
             .then(|| has_background(&source, &resources, &content));
+        let check_ink = background.ink_pages.contains(&number);
         let mut probe_resources = resources.clone();
         let mut rewriter = Rewriter::new(
             &source,
@@ -370,7 +391,8 @@ pub(super) fn apply(
             &mut global_bytes,
             &mut report,
             Pass::Probe,
-        );
+        )
+        .with_ink(check_ink);
         let outcome = rewriter.content(
             content.streams.bytes(),
             Some(content.operations),
@@ -381,6 +403,7 @@ pub(super) fn apply(
         );
         let page_only = rewriter.streams == 1;
         let form_labels = std::mem::take(&mut rewriter.form_labels);
+        let inks = std::mem::take(&mut rewriter.inks);
         let kinds = std::mem::take(&mut rewriter.kinds);
         match outcome {
             Ok((probe, _)) => {
@@ -390,6 +413,9 @@ pub(super) fn apply(
                     .map_err(super::conversion)?;
                 if let Ok(page) = probe_document.get_dictionary_mut(id) {
                     page.set("Contents", stream);
+                    if super::geometry::rotation(&source, id).is_some() {
+                        page.set("Rotate", 0i64);
+                    }
                     page.set("Resources", probe_resources);
                 }
                 // If the probe found white text that inspection did not,
@@ -411,6 +437,9 @@ pub(super) fn apply(
                 probed.insert(
                     number,
                     ProbedPage {
+                        panels: inspection.panels,
+                        inks,
+                        check_ink,
                         streams: content.streams,
                         resources,
                         kinds,
@@ -428,6 +457,10 @@ pub(super) fn apply(
         reports.insert(number, report);
     }
     let runs = probe_runs(probe_document, bytes.len(), &mut probed, &ids);
+    let confirmed = runs
+        .as_ref()
+        .map(|r| contrast::verify(&source, bytes.len(), &probed, &ids, r, &mut reports))
+        .unwrap_or_default();
     let muted = runs
         .as_ref()
         .and_then(|runs| muted_form_labels(&source, bytes.len(), &probed, &ids, runs))
@@ -461,6 +494,7 @@ pub(super) fn apply(
             mut resources,
             kinds,
             painted,
+            check_ink,
             page_only,
             ..
         },
@@ -470,19 +504,27 @@ pub(super) fn apply(
         let report = reports
             .get_mut(&number)
             .expect("every probed page has a report");
-        let frame = super::geometry::frame(&source, id);
+        let angle = super::geometry::rotation(&source, id).unwrap_or(0);
+        let frame = if angle == 0 {
+            super::geometry::frame(&source, id)
+        } else {
+            super::geometry::unrotated_frame(&source, id)
+        };
         let page_runs = runs.as_ref().and_then(|runs| runs.get(&number));
         let mut edits = BTreeMap::new();
         let mut texts = Vec::new();
         for (index, kind) in kinds.iter().enumerate() {
             let run = page_runs.and_then(|runs| runs.get(&index));
             let hides = match *kind {
+                contrast::INK => confirmed
+                    .get(&number)
+                    .is_some_and(|page| page.contains(&index)),
                 super::INVISIBLE_RENDERING => true,
                 "white text" if !painted => true,
                 "white text" => {
                     let under = run
                         .zip(frame.as_ref())
-                        .and_then(|(run, frame)| background.under(run, frame));
+                        .and_then(|(run, frame)| background.under_rotated(run, frame, angle));
                     match under {
                         Some(under) if under > super::Background::WHITE => true,
                         Some(under) => {
@@ -541,6 +583,7 @@ pub(super) fn apply(
             report,
             Pass::Filter(&edits),
         )
+        .with_ink(check_ink)
         .content(
             streams.bytes(),
             None,
@@ -593,11 +636,27 @@ pub(super) fn apply(
             bytes: Vec::new(),
             limit: bytes.len().saturating_add(MAX_REWRITE_BYTES),
         };
-        let reread = rewritten
-            .save_to(&mut buffer)
-            .ok()
-            .and_then(|_| super::extract_pages_inner(&buffer.bytes, max_pages, None, trust).ok());
+        // A transparent or clipped run can win the font-size vote just as
+        // easily as text painted in the same colour as the background.
+        // Reconsider an inferred title only if a title page was rewritten.
+        let recheck_title = changed
+            .iter()
+            .any(|n| (*n as usize) <= super::layout::TITLE_PAGES);
+        let reread = rewritten.save_to(&mut buffer).ok().and_then(|_| {
+            let mut preview = recheck_title.then(|| super::Background::new(&buffer.bytes));
+            super::extract_pages_inner(&buffer.bytes, max_pages, preview.as_mut(), false, trust)
+                .ok()
+        });
         if let Some((mut reread, _)) = reread {
+            if recheck_title {
+                // Visible titles are selected from the first few pages.
+                // An explicit Info title is preserved by the same pass.
+                if let Some(title) = reread.document.metadata.remove("title") {
+                    pages.document.metadata.insert("title".into(), title);
+                } else {
+                    pages.document.metadata.remove("title");
+                }
+            }
             let mut by_page: BTreeMap<_, _> = reread
                 .pages
                 .drain(..)
@@ -615,6 +674,11 @@ pub(super) fn apply(
                         body.needs_ocr = true;
                         body.ocr_reason =
                             Some("filtered hidden text is not an accepted OCR layer".into());
+                    }
+                    if let Some(targets) = reread.anchors.remove(&number) {
+                        pages.anchors.insert(number, targets);
+                    } else {
+                        pages.anchors.remove(&number);
                     }
                     page.markdown = body.markdown;
                     page.needs_ocr = body.needs_ocr;
@@ -721,6 +785,9 @@ fn probe_color(index: usize) -> Option<[u8; 3]> {
 }
 
 struct ProbedPage {
+    check_ink: bool,
+    panels: contrast::Panels,
+    inks: Vec<(usize, [u8; 3])>,
     streams: pdf_inspector::PageContent,
     resources: Dictionary,
     kinds: Vec<&'static str>,
@@ -749,7 +816,7 @@ fn muted_form_labels(
             continue;
         }
         let id = ids[&number];
-        let Some(frame) = super::geometry::frame(source, id) else {
+        let Some(frame) = super::geometry::unrotated_frame(source, id) else {
             continue;
         };
         // Bound both the copies of the source page and their 36 dpi RGB
@@ -777,6 +844,7 @@ fn muted_form_labels(
             &mut report,
             Pass::Filter(&edits),
         )
+        .with_ink(page.check_ink)
         .content(
             page.streams.bytes(),
             None,
@@ -793,6 +861,7 @@ fn muted_form_labels(
             .try_add_object(Stream::new(Dictionary::new(), content.encode().ok()?))
             .ok()?;
         let view = draft.get_dictionary_mut(id).ok()?;
+        view.set("Rotate", 0i64);
         view.set("Contents", stream);
         view.set("Resources", resources);
         let slot = u32::try_from(views.len()).ok()?.checked_add(1)?;
@@ -882,6 +951,63 @@ fn probe_bytes(
 /// Each probed page's suspicious runs as the positioned reader reads them,
 /// by their index: the first item painted in a run's colour. A run merged
 /// into another item has no entry. `None` when the probe cannot be read.
+// Unlike the source PDF, each rewritten probe page has exactly one
+// short, uncompressed stream. Walk these pages in parallel into the same
+// bounded, page-ordered cache that serves the ordinary reader.
+fn prepare_probe(loaded: &pdf_inspector::LoadedPdf) {
+    let Some(doc) = loaded.as_loaded_by_lopdf() else {
+        return;
+    };
+    let pages = doc.get_pages();
+    let workers = crate::available_parallelism()
+        .min(4)
+        .min(pages.len().div_ceil(2));
+    if workers < 2 || pages.len() > 128 {
+        return;
+    }
+    let mut total = 0usize;
+    for id in pages.values() {
+        let Ok(page) = doc.get_dictionary(*id) else {
+            return;
+        };
+        let Ok(stream) = page
+            .get(b"Contents")
+            .and_then(Object::as_reference)
+            .and_then(|id| doc.get_object(id))
+            .and_then(Object::as_stream)
+        else {
+            return;
+        };
+        total = total.saturating_add(stream.content.len());
+        if stream.dict.has(b"Filter")
+            || stream.content.len() > 1024 * 1024
+            || total > 16 * 1024 * 1024
+        {
+            return;
+        }
+    }
+    if total < 64 * 1024 {
+        return;
+    }
+    super::prepare_in_order(
+        &pages,
+        workers,
+        || {
+            let mut reader = loaded.page_run_reader();
+            move |number, id| {
+                let content = pdf_inspector::PageContent::read(doc, id, MAX_STREAM_BYTES).ok()?;
+                let ops = Content::decode(content.bytes()).ok()?;
+                reader.read(number, id, &content, &ops)
+            }
+        },
+        |runs| {
+            if let Some(runs) = runs {
+                loaded.keep_prepared_runs(runs);
+            }
+        },
+    );
+}
+
 /// Only the probed pages are written and read: the probe document's page
 /// tree holds just them, so a long document is not read twice for a page.
 fn probe_runs(
@@ -896,6 +1022,7 @@ fn probe_runs(
     let original: Vec<u32> = ids.keys().copied().collect();
     let bytes = probe_bytes(probe, input_bytes, ids)?;
     let loaded = pdf_inspector::LoadedPdf::load_mem(&bytes).ok()?;
+    prepare_probe(&loaded);
     let (items, rotations) = loaded
         .text_with_positions_and_rotations(None, pdf_inspector::PositionOptions::new())
         .ok()?;
@@ -921,6 +1048,8 @@ fn probe_runs(
                 item.y + item.height,
                 item.font_size,
                 index,
+                item.x,
+                item.x + item.width,
             ));
         }
         if let Some(index) = index {
@@ -956,12 +1085,18 @@ fn probe_runs(
         let gap = (72. / super::Background::DPI) as f32;
         let mut previous = f32::NEG_INFINITY;
         let mut alone = BTreeSet::new();
-        for (i, &(start, end, size, index)) in lines.iter().enumerate() {
+        for (i, &(start, end, size, index, left, right)) in lines.iter().enumerate() {
             let stop = end + gap;
             if let Some(index) = index
                 && size >= typical
-                && start >= previous
-                && lines.get(i + 1).is_none_or(|next| next.0 >= stop)
+                && ((start >= previous && lines.get(i + 1).is_none_or(|next| next.0 >= stop))
+                // A filled panel may contain a visible label beside
+                // same-coloured text. Only consider spatially isolated
+                // labels, never adjacent letters of one word.
+                || (page.check_ink && lines.len()<=256 && lines.iter().enumerate().all(|(j,other)| {
+                        j==i || other.0>=stop || other.1+gap<=start ||
+                        other.4>right+size || other.5+size<left
+                    })))
                 && runs[number][&index]
                     .text
                     .chars()
@@ -1182,6 +1317,7 @@ impl Background<'_> {
 
 #[derive(Clone, Copy)]
 enum Edit {
+    Contrast(bool),
     Hide,
     FormLabel,
 }
@@ -1197,6 +1333,9 @@ enum Pass<'a> {
 }
 
 struct Rewriter<'a> {
+    isolate: bool,
+    check_ink: bool,
+    inks: Vec<(usize, [u8; 3])>,
     source: &'a Document,
     output: &'a mut Document,
     global_bytes: &'a mut usize,
@@ -1212,6 +1351,15 @@ struct Rewriter<'a> {
 }
 
 impl<'a> Rewriter<'a> {
+    fn isolate_glyphs(mut self, enabled: bool) -> Self {
+        self.isolate = enabled;
+        self
+    }
+    fn with_ink(mut self, enabled: bool) -> Self {
+        self.check_ink = enabled;
+        self
+    }
+
     fn new(
         source: &'a Document,
         output: &'a mut Document,
@@ -1228,6 +1376,9 @@ impl<'a> Rewriter<'a> {
             serial: 0,
             report,
             pass,
+            isolate: false,
+            check_ink: false,
+            inks: vec![],
             kinds: Vec::new(),
             form_labels: Vec::new(),
         }
@@ -1263,6 +1414,16 @@ impl<'a> Rewriter<'a> {
         let mut states = Vec::new();
         let mut changed = false;
         for mut op in content.operations {
+            if self.isolate
+                && matches!(
+                    op.operator.as_str(),
+                    "f" | "F" | "f*" | "B" | "B*" | "b" | "b*"
+                )
+            {
+                operations.push(Operation::new("n", vec![]));
+                changed = true;
+                continue;
+            }
             match op.operator.as_str() {
                 "q" => {
                     if states.len() >= 1024 {
@@ -1283,7 +1444,21 @@ impl<'a> Rewriter<'a> {
                     if let Some(unknown) = state.unknown() {
                         self.report.notes.insert(unknown);
                     }
-                    let Some(reason) = state.suspicious() else {
+                    let reason = state.suspicious().or_else(|| {
+                        if self.check_ink
+                            && state.render_mode == 0
+                            && state.unknown().is_none()
+                            && let Some(fill) = state.fill
+                        {
+                            if let Pass::Probe = self.pass {
+                                self.inks.push((self.kinds.len(), fill));
+                            }
+                            Some(contrast::INK)
+                        } else {
+                            None
+                        }
+                    });
+                    let Some(reason) = reason else {
                         if let Pass::Probe = self.pass {
                             operations.push(Operation::new("g", vec![0.into()]));
                             operations.push(op);
@@ -1330,6 +1505,24 @@ impl<'a> Rewriter<'a> {
                                     .insert("white text in an unknown paint was retained");
                             } else if let Some(edit) = edits.get(&index) {
                                 let mode = match edit {
+                                    Edit::Contrast(bright) => {
+                                        let previous =
+                                            state.fill.ok_or("unknown comparison color")?;
+                                        operations.push(Operation::new(
+                                            "g",
+                                            vec![i64::from(*bright).into()],
+                                        ));
+                                        operations.push(op);
+                                        operations.push(Operation::new(
+                                            "rg",
+                                            previous
+                                                .map(|v| Object::Real(f32::from(v) / 255.))
+                                                .to_vec(),
+                                        ));
+                                        self.report.filtered += 1;
+                                        changed = true;
+                                        continue;
+                                    }
                                     Edit::Hide => {
                                         self.report.filtered += 1;
                                         if state.render_mode >= 4 { 7 } else { 3 }

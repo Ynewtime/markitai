@@ -238,3 +238,9 @@ Flat, unescaped literals copy a slice. Nested and escaped strings still use
 the bounded recursive reader. Hex strings consume whitespace between nibbles
 and pad an odd trailing digit. Comments need no intermediate list. The strict
 reader, the streaming reader and the tolerant reader share the same grammar.
+
+Stream operations avoid allocating a vector for operators without operands.
+Short integers and conventional decimal operands use a single numeric
+prefix scan. Ambiguous signed fractions, oversized integers and non-numeric
+operands still go through the common object grammar. The direct object and
+indirect reference readers are unchanged.

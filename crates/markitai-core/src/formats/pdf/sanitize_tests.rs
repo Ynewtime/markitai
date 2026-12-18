@@ -776,3 +776,153 @@ fn remove_reads_a_document_with_nothing_hidden_exactly_as_warn() {
         assert_eq!(warn.assets.len(), removed.assets.len());
     }
 }
+
+#[test]
+fn black_text_on_a_black_panel_never_becomes_body_or_a_prominent_title() {
+    let bytes = fixture(
+        &[format!(
+            "q 0 g 30 590 480 85 re f BT /F2 24 Tf 40 640 Td (Unprinted heading) Tj ET Q {}",
+            text(420, INTRO)
+        )
+        .into_bytes()],
+        &[],
+    );
+    let off = convert(&bytes, "off");
+    assert!(off.markdown.contains("Unprinted heading"));
+    for mode in ["warn", "remove"] {
+        let d = convert(&bytes, mode);
+        assert!(d.markdown.contains(INTRO), "{d:?}");
+        assert!(!d.markdown.contains("Unprinted heading"), "{d:?}");
+        assert!(
+            !d.metadata
+                .get("title")
+                .is_some_and(|v| v.to_string().contains("Unprinted heading"))
+        );
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w.contains("left out") && w.contains("Unprinted heading"))
+        );
+    }
+    let mut file = lopdf::Document::load_mem(&bytes).unwrap();
+    let info =
+        file.add_object(dictionary! {"Title"=>Object::string_literal("A visible document title")});
+    file.trailer.set("Info", info);
+    let mut with_title = vec![];
+    file.save_to(&mut with_title).unwrap();
+    assert_eq!(
+        convert(&with_title, "warn").metadata["title"],
+        "A visible document title"
+    );
+}
+#[test]
+fn linked_form_invocations_are_filtered_independently_on_their_own_backgrounds() {
+    let inner = b"BT /F1 16 Tf 44 612 Td [(Repeated) -260 (sample)] TJ ET";
+    let input = format!(
+        "{} q 30 580 430 80 re f /Container Do Q q 1 0 0 1 0 -160 cm /Container Do Q {}",
+        text(740, INTRO),
+        text(225, "The last line is printed here.")
+    );
+    let bytes = fixture(
+        &[input.into_bytes()],
+        &[
+            ("Panel", inner.to_vec(), None),
+            ("Container", b"q /Panel Do Q".to_vec(), None),
+        ],
+    );
+    let raw = convert(&bytes, "off");
+    assert_eq!(raw.markdown.matches("Repeated").count(), 2, "{raw:?}");
+    for mode in ["warn", "remove"] {
+        let d = convert(&bytes, mode);
+        assert!(d.markdown.contains(INTRO) && d.markdown.contains("last line"));
+        assert_eq!(d.markdown.matches("Repeated").count(), 1, "{d:?}");
+    }
+}
+#[test]
+fn a_visible_light_label_survives_hidden_ink_on_the_same_line() {
+    let panel=b"q 0 g 30 570 490 82 re f Q BT /F1 18 Tf 0 g 44 612 Td (Ghost label) Tj ET BT 1 g /F1 18 Tf 245 612 Td (Bright label) Tj ET";
+    let content = format!(
+        "{}q /Panel Do Q {}",
+        text(740, INTRO),
+        text(340, "Later paragraphs are printed normally.")
+    );
+    let bytes = fixture(&[content.into_bytes()], &[("Panel", panel.to_vec(), None)]);
+    let d = convert(&bytes, "warn");
+    assert!(!d.markdown.contains("Ghost label"), "{d:?}");
+    assert!(d.markdown.contains("Bright label"), "{d:?}");
+}
+#[test]
+fn visible_ink_is_not_removed_on_a_partial_or_clipped_background() {
+    for paint in [
+        "30 570 105 80 re f",
+        "0.04 g 30 570 510 80 re f",
+        "40 30 20 30 re W n 30 570 510 80 re f",
+        "30 570 510 80 re S",
+    ] {
+        let content = format!(
+            "{}q 0 g {paint} Q {} {}",
+            text(730, INTRO),
+            text(610, "Partially visible information"),
+            text(450, "Following text stays readable.")
+        );
+        let bytes = fixture(&[content.into_bytes()], &[]);
+        let d = convert(&bytes, "remove");
+        assert!(
+            d.markdown.contains("Partially visible information"),
+            "{paint}: {d:?}"
+        );
+    }
+}
+#[test]
+fn rotated_pages_compare_white_ink_with_the_correct_patch_of_paper() {
+    let content = format!(
+        "{} q 0 g 30 560 510 90 re f Q q 1 g {}{}Q",
+        text(730, INTRO),
+        text(600, "Printed in reverse"),
+        text(455, "Not on paper")
+    );
+    let bytes = fixture(&[content.into_bytes()], &[]);
+    for angle in [90, 180, 270] {
+        let mut pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        let id = pdf.get_pages()[&1];
+        pdf.get_dictionary_mut(id).unwrap().set("Rotate", angle);
+        let mut out = vec![];
+        pdf.save_to(&mut out).unwrap();
+        for mode in ["warn", "remove"] {
+            let d = convert(&out, mode);
+            assert!(
+                !d.markdown.contains("Not on paper"),
+                "{angle} {mode}: {d:?}"
+            );
+            assert!(
+                d.markdown.contains("Printed in reverse"),
+                "{angle} {mode}: {d:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn transparent_display_line_does_not_survive_in_metadata() {
+    let bytes = fixture(
+        &[format!(
+            "q /Zero gs BT /F2 26 Tf 40 670 Td (Draft hidden heading) Tj ET Q {}",
+            text(400, INTRO)
+        )
+        .into_bytes()],
+        &[],
+    );
+    let off = convert(&bytes, "off");
+    assert!(off.markdown.contains("Draft hidden heading"), "{off:?}");
+    for mode in ["warn", "remove"] {
+        let visible = convert(&bytes, mode);
+        assert!(visible.markdown.contains(INTRO));
+        assert!(!visible.markdown.contains("Draft hidden heading"));
+        assert!(
+            !visible
+                .metadata
+                .get("title")
+                .is_some_and(|s| s.to_string().contains("Draft hidden heading"))
+        );
+    }
+}

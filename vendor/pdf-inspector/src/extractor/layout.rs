@@ -1662,14 +1662,29 @@ fn page_number_context_masks(
     let mut explicit_folio = vec![false; items.len()];
     let mut occurrences_by_signature: HashMap<String, Vec<ContextualCandidateOccurrence>> =
         HashMap::new();
+    // A folio decision needs the whole row, but only on pages that
+    // actually have a numeric candidate. Other pages cannot contribute
+    // a folio or a recurrence signature.
     let mut indices_by_page: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (item, candidate) in items.iter().zip(candidate_values) {
+        if candidate.is_some() {
+            indices_by_page.entry(item.page).or_default();
+        }
+    }
+    if indices_by_page.is_empty() {
+        return (contextual, explicit_folio);
+    }
     for (index, item) in items.iter().enumerate() {
+        let Some(indices) = indices_by_page.get_mut(&item.page) else {
+            continue;
+        };
         if matches!(
-            item.item_type,
-            crate::types::ItemType::Text | crate::types::ItemType::FormField
-        ) && !item.text.trim().is_empty()
+                item.item_type,
+                crate::types::ItemType::Text | crate::types::ItemType::FormField
+            )
+            && !item.text.trim().is_empty()
         {
-            indices_by_page.entry(item.page).or_default().push(index);
+            indices.push(index);
         }
     }
     for mut page_indices in indices_by_page.into_values() {
@@ -2150,21 +2165,27 @@ pub(crate) fn filter_markdown_page_numbers_with_removed_pages(
     items: Vec<TextItem>,
     document_page_count: u32,
 ) -> (Vec<TextItem>, HashSet<u32>, Vec<bool>) {
-    let remove = page_number_removal_mask(&items, document_page_count as usize);
-    let mut removed_pages = HashSet::new();
-    let items = items
+    let (removed_pages, remove) = markdown_folios(&items, document_page_count);
+    let kept = items
         .into_iter()
-        .zip(remove.iter().copied())
-        .filter_map(|(item, remove)| {
-            if remove {
-                removed_pages.insert(item.page);
-                None
-            } else {
-                Some(item)
-            }
-        })
+        .zip(&remove)
+        .filter_map(|(item, &remove)| (!remove).then_some(item))
         .collect();
-    (items, removed_pages, remove)
+    (kept, removed_pages, remove)
+}
+
+/// Measure folios on borrowed runs. Tables still receive all of the cells.
+pub(crate) fn markdown_folios(
+    items: &[TextItem],
+    document_page_count: u32,
+) -> (HashSet<u32>, Vec<bool>) {
+    let mask = page_number_removal_mask(items, document_page_count as usize);
+    let removed = items
+        .iter()
+        .zip(&mask)
+        .filter_map(|(item, &remove)| remove.then_some(item.page))
+        .collect();
+    (removed, mask)
 }
 
 /// Group text items into lines, with multi-column support

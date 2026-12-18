@@ -127,23 +127,27 @@ pub struct Prelude {
     pub lists: HashMap<i32, ListDef>,
 }
 
-pub fn parse_prelude(bytes: &[u8], default_encoding: &'static encoding_rs::Encoding) -> Prelude {
+pub fn parse_prelude(bytes: &[u8]) -> (Prelude, &'static encoding_rs::Encoding) {
+    let (cp, [fonts, styles, lists, overrides]) =
+        destination_groups(bytes, ["fonttbl", "stylesheet", "listtable", "listoverridetable"]);
+    let default_encoding =
+        cp.map_or(encoding_rs::WINDOWS_1252, |cp| codepage_encoding(cp.max(0) as u32));
     let mut prelude = Prelude::default();
 
-    for group in destination_groups(bytes, "fonttbl") {
+    for group in fonts {
         parse_fonttbl(group, &mut prelude, default_encoding);
     }
-    for group in destination_groups(bytes, "stylesheet") {
+    for group in styles {
         parse_stylesheet(group, &mut prelude.styles, default_encoding);
     }
     let mut by_list_id: HashMap<i32, ListDef> = HashMap::new();
-    for group in destination_groups(bytes, "listtable") {
+    for group in lists {
         parse_listtable(group, &mut by_list_id, default_encoding);
     }
-    for group in destination_groups(bytes, "listoverridetable") {
+    for group in overrides {
         parse_overrides(group, &by_list_id, &mut prelude.lists, default_encoding);
     }
-    prelude
+    (prelude, default_encoding)
 }
 
 /// Collector for the byte payloads of `\leveltext` / `\levelnumbers`

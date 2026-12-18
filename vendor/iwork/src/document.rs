@@ -1484,6 +1484,16 @@ impl Document {
     }
 
     pub fn from_package(package: Package) -> Result<Document, Error> {
+        Self::from_package_with_loader(package, |_, raw| iwa::parse(raw))
+    }
+
+    /// markitai: allow a caller that has already checked and decoded the
+    /// object streams to supply them without another decompression pass.
+    /// Encryption detection, stream enumeration and kind detection stay here.
+    pub fn from_package_with_loader(
+        package: Package,
+        mut load: impl FnMut(&str, &[u8]) -> Result<Vec<ArchiveObject>, String>,
+    ) -> Result<Document, Error> {
         // Before anything tries to Snappy-decompress a stream. A
         // password-protected package is a package whose `Index/*.iwa` are
         // ciphertext, and reporting that as "unexpected chunk marker 0x56" is
@@ -1496,7 +1506,7 @@ impl Document {
         let mut streams = BTreeMap::new();
         for name in package.iwa_names() {
             let raw = package.get(&name).expect("name came from the package");
-            let objects = iwa::parse(raw).map_err(|e| Error::Format(format!("{name}: {e}")))?;
+            let objects = load(&name, raw).map_err(|e| Error::Format(format!("{name}: {e}")))?;
             streams.insert(name, objects);
         }
         let kind = detect_kind(&package, &streams);

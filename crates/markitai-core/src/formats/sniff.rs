@@ -107,6 +107,28 @@ pub(crate) fn pdf_response_error(bytes: &[u8], error: Error) -> Error {
     explain_damage(error)
 }
 
+// Count a superset of the rejected characters eight bytes at a time.
+// C0 (including legal whitespace) and DEL each set the high bit of
+// their own byte. Clearing the original high bits before adding means
+// the sums cannot carry between bytes, on either endian architecture.
+fn sparse_controls(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 {
+        return false;
+    }
+    let (words, tail) = bytes.as_chunks::<8>();
+    let possible = words
+        .iter()
+        .map(|chunk| {
+            let raw = u64::from_ne_bytes(*chunk);
+            let lo = raw & 0x7f7f_7f7f_7f7f_7f7f;
+            let c0 = !(lo + 0x6060_6060_6060_6060);
+            let del = lo + 0x0101_0101_0101_0101;
+            ((c0 | del) & !raw & 0x8080_8080_8080_8080).count_ones()
+        })
+        .sum::<u32>() as usize;
+    (possible + tail.len()) * 8 < bytes.len()
+}
+
 /// Check raw input before a single-byte fallback can turn binary data
 /// into plausible-looking Markdown. A little control noise, ordinary
 /// whitespace, and escapes in a terminal transcript are not a file type.
@@ -133,6 +155,9 @@ pub(crate) fn check_text(bytes: &[u8], extension: &str) -> Result<()> {
                     sample = &sample[..end];
                 }
             }
+        }
+        if sparse_controls(sample) {
+            return Ok(());
         }
         let controls = sample
             .iter()
@@ -876,5 +901,36 @@ mod tests {
         // A long prolog before the root element is still SVG.
         let prolog = format!("<?xml version=\"1.0\"?><!-- {} --><svg/>", "x".repeat(3000));
         assert!(check_image(&file(&dir, "z.svg", prolog.as_bytes()), "svg").is_ok());
+    }
+
+    #[test]
+    fn coarse_control_count_never_waives_a_binary_sample() {
+        for len in [1usize, 3, 12, 63, 64, 65, 71, 72, 127, 128, 255, 4096] {
+            for c in 0..=255u8 {
+                // Every bit pattern adjacent to the threshold, at all byte positions.
+                for count in [len.div_ceil(8), len.div_ceil(8) - 1, len] {
+                    let mut bytes = vec![b'Q'; len];
+                    bytes[..count].fill(c);
+                    bytes.rotate_left(usize::from(c) % len);
+                    let controls = bytes
+                        .iter()
+                        .filter(|&&b| matches!(b,0..=8|14..=26|28..=31|127))
+                        .count();
+                    let reject =
+                        controls > 0 && controls * 8 >= len && (controls >= 4 || controls == len);
+                    assert_eq!(
+                        check_text(&bytes, "md").is_err(),
+                        reject,
+                        "{c} {count} of {len}"
+                    );
+                }
+            }
+        }
+        let mut block = vec![b'\n'; 4096];
+        block[..511].fill(0);
+        assert!(check_text(&block, "txt").is_ok());
+        block[511] = 0x7f;
+        assert!(check_text(&block, "txt").is_err());
+        assert!(check_text(b"Subject: Test\r\n\r\n\0\0\0\0", "eml").is_ok());
     }
 }

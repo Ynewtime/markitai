@@ -764,7 +764,45 @@ fn operator(input: ParserInput) -> NomResult<String> {
     .parse(input)
 }
 
+// markitai: ordinary decimal operands end before another sign or
+// an operator. Avoid parsing the integer prefix of a real twice. Leave
+// repaired fractions, overflows and ambiguous inputs to the full grammar.
+#[inline]
+fn decimal(input: ParserInput) -> Option<(ParserInput, Object)> {
+    let offset = usize::from(matches!(input.first(), Some(b'+' | b'-')));
+    let mut end = offset;
+    while input.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    if input.get(end) != Some(&b'.') {
+        if end == offset || end - offset > 18 {
+            return None;
+        }
+        let number = input[offset..end]
+            .iter()
+            .fold(0i64, |v, &c| v * 10 + i64::from(c - b'0'));
+        return Some((
+            &input[end..],
+            Object::Integer(if input[0] == b'-' { -number } else { number }),
+        ));
+    }
+    end += 1;
+    while input.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    if end == offset + 1 || input.get(end) == Some(&b'-') {
+        return None;
+    }
+    let number = f32::from_str(str::from_utf8(&input[..end]).ok()?).ok()?;
+    Some((&input[end..], Object::Real(number)))
+}
+
 fn operand(input: ParserInput) -> NomResult<Object> {
+    if matches!(input.first(), Some(b'+' | b'-' | b'.' | b'0'..=b'9'))
+        && let Some((rest, value)) = decimal(input)
+    {
+        return Ok((content_space(rest)?.0, value));
+    }
     let (rest, value) = object_token(input, crate::reader::MAX_NESTING_DEPTH, false)?;
     let (rest, ()) = content_space(rest)?;
     Ok((rest, value))
@@ -781,7 +819,29 @@ fn operation(input: ParserInput) -> NomResult<Operation> {
     let (rest, (operands, operator)) = if rest.starts_with(b"BI") {
         inline_image(rest)?
     } else {
-        terminated(pair(many0(operand), operator), content_space).parse(rest)?
+        // markitai: state, path and text boundary operators regularly
+        // have no operands. Avoid creating a vector with spare capacity
+        // (and a failed operand parse) for each one.
+        let mut operands = Vec::new();
+        loop {
+            match rest.first() {
+                Some(b'0'..=b'9' | b'+' | b'-' | b'.' | b'/' | b'(' | b'<' | b'[') => {}
+                Some(b'n') if rest.starts_with(b"null") => {}
+                Some(b't') if rest.starts_with(b"true") => {}
+                Some(b'f') if rest.starts_with(b"false") => {}
+                _ => break,
+            }
+            match operand(rest) {
+                Ok((tail, value)) => {
+                    operands.push(value);
+                    rest = tail;
+                }
+                Err(nom::Err::Error(_)) => break,
+                Err(other) => return Err(other),
+            }
+        }
+        let (tail, op) = terminated(operator, content_space).parse(rest)?;
+        (tail, (operands, op))
     };
     Ok((rest, Operation { operator, operands }))
 }
@@ -990,6 +1050,51 @@ mod tests {
 
     fn tstrip<O>(r: NomResult<O>) -> Option<O> {
         r.ok().and_then(|(i, o)| if !i.is_empty() { None } else { Some(o) })
+    }
+
+    #[test]
+    fn markitai_decimal_operands_agree_with_object_grammar() {
+        for bytes in [
+            "1 ",
+            "-0.0 ",
+            "+.50",
+            "-.5-23",
+            "1.2345e1",
+            "-17.5",
+            "1-3",
+            "2.4.5",
+            "-9223372036854775808",
+            "0.",
+            "123.00-5",
+            "0.002 Td",
+        ] {
+            let input = bytes.as_bytes();
+            let (rest, value) =
+                object_token(input, crate::reader::MAX_NESTING_DEPTH, false).unwrap();
+            assert_eq!(
+                operand(input).unwrap(),
+                (content_space(rest).unwrap().0, value),
+                "{bytes}"
+            );
+        }
+        for bytes in ["-", ".", "+.", "99999999999999999999", "1.2-3"] {
+            assert!(decimal(bytes.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn markitai_operators_preserve_supported_leading_bytes() {
+        let ops = content(b"q Q BT ET true false null /N (abc) [1] <41> BDC EMC")
+            .unwrap()
+            .operations;
+        assert_eq!(
+            ops.iter()
+                .map(|op| op.operator.as_str())
+                .collect::<Vec<_>>(),
+            ["q", "Q", "BT", "ET", "BDC", "EMC"]
+        );
+        assert_eq!(ops[4].operands.len(), 7);
+        assert!(ops[0].operands.is_empty());
     }
 
     #[test]

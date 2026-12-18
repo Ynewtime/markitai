@@ -23,7 +23,7 @@ use crate::shared::delta::{StyleDelta, rebase_emphasis};
 use crate::shared::header::resolve_header_rows;
 use crate::shared::list::{ListEntry, ListKey, MarkerKind, flush_list};
 use crate::shared::officeart::record_at;
-use crate::shared::text::clean_text;
+use crate::shared::text::clean_owned;
 use std::collections::HashMap;
 use std::io::Cursor;
 use styletext::{CharProps, MasterLevel, StyleRuns};
@@ -769,7 +769,7 @@ impl<'a> Extractor<'a> {
             let (style, symbols) = resolved;
             if c == '\r' {
                 if !run_text.is_empty() {
-                    let text = clean_text(&std::mem::take(&mut run_text));
+                    let text = clean_owned(std::mem::take(&mut run_text));
                     if !text.is_empty() {
                         inlines.push(Inline::Text { text, style: run_style });
                     }
@@ -778,7 +778,7 @@ impl<'a> Extractor<'a> {
                 paragraphs.push((std::mem::take(&mut inlines), depth, bullet));
             } else if c == '\u{b}' {
                 if !run_text.is_empty() {
-                    let text = clean_text(&std::mem::take(&mut run_text));
+                    let text = clean_owned(std::mem::take(&mut run_text));
                     if !text.is_empty() {
                         inlines.push(Inline::Text { text, style: run_style });
                     }
@@ -786,7 +786,7 @@ impl<'a> Extractor<'a> {
                 inlines.push(Inline::LineBreak);
             } else {
                 if style != run_style && !run_text.is_empty() {
-                    let text = clean_text(&std::mem::take(&mut run_text));
+                    let text = clean_owned(std::mem::take(&mut run_text));
                     if !text.is_empty() {
                         inlines.push(Inline::Text { text, style: run_style });
                     }
@@ -811,7 +811,7 @@ impl<'a> Extractor<'a> {
             }
         }
         if !run_text.is_empty() {
-            let text = clean_text(&run_text);
+            let text = clean_owned(run_text);
             if !text.is_empty() {
                 inlines.push(Inline::Text { text, style: run_style });
             }

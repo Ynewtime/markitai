@@ -647,7 +647,7 @@ markitai ./docs --no-cache-for "*.pdf"
 
 | 设置 | 默认值 | 说明 |
 |------|--------|------|
-| `security.pdf_sanitize` | `warn` | PDF 里读者看不见的文字（透明、1 pt 或更小、白底白字）可能进入 Markdown 和 LLM 提示词。`warn` 删除它并在提示里引用，`remove` 还会删除无法检查背景的白色文字，`off` 保留它且不提示 |
+| `security.pdf_sanitize` | `warn` | PDF 中看不见的文字可能进入 Markdown 和 LLM 提示词。`warn` 过滤透明文字、字号不超过 1 pt 的文字、白底白字和经渲染确认不可见的同色底板文字，并在提示中引用片段。`remove` 还过滤无法核实背景的白字。`off` 跳过额外检查和提示。复杂背景上的隐藏文字仍有可能漏检。 |
 
 可搜索扫描件的 OCR 层（盖在覆盖整页的图片上的隐形文字）不算。
 

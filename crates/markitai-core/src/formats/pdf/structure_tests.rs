@@ -734,7 +734,7 @@ fn repeated_margin_fields_do_not_force_a_table_back_into_prose() {
     let mut geometry = BTreeMap::new();
     let mut items = Vec::new();
     for page in 1..=3 {
-        geometry.insert(page, (frame, vec![], vec![], vec![]));
+        geometry.insert(page, (frame, vec![], vec![], Default::default()));
         let mut runs = vec![
             body("Journal", 40., 762.),
             body(if page == 3 { "Sidebar" } else { "Notes" }, 240., 762.),
@@ -755,13 +755,22 @@ fn repeated_margin_fields_do_not_force_a_table_back_into_prose() {
     let mut layout = Layout::from_items(items, &Default::default(), &geometry).unwrap();
     let read = |layout: &mut Layout, page, name| {
         let grid = Grid {
+            group_xs: Vec::new(),
             xs: vec![40., 240., 490.],
             ys: vec![440., 485., 525.],
         };
         let source = format!(
             "Journal {name} July\n\nHeading A Heading B\n\nReading Example\n\nTeam Series Page {page}"
         );
-        layout.page(page, frame, vec![grid], vec![], &[], &source, &|| false)
+        layout.page(
+            page,
+            frame,
+            vec![grid],
+            vec![],
+            &Default::default(),
+            &source,
+            &|| false,
+        )
     };
     let (md, _) = read(&mut layout, 1, "Notes").unwrap();
     assert!(
@@ -805,7 +814,7 @@ fn side_folios_need_a_sequence_and_clear_margin() {
                 },
                 vec![],
                 vec![],
-                vec![],
+                Default::default(),
             ),
         );
     }
@@ -879,4 +888,328 @@ fn copyright_lines_and_an_abstract_byline_are_not_chapters() {
     );
     assert!(f.outline.matter(&imprint[0..3]).is_none());
     assert!(f.outline.matter(&translated[1..]).is_none());
+}
+
+#[test]
+fn split_paths_only_join_complete_fixed_pitch_selectors() {
+    let column = |parts: &[&str], fixed| {
+        lines(
+            parts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let mut item = body(text, 120., 500. - 14. * i as f32);
+                    item.fixed_pitch = Some(fixed);
+                    item
+                })
+                .collect(),
+        )
+    };
+    let rows = ["$['abc']", "[4]", "$['xyz']", "['e']"];
+    assert_eq!(
+        path_cell(&column(&rows, true)).as_deref(),
+        Some("\x60$['abc'][4]\x60<br>\x60$['xyz']['e']\x60")
+    );
+    assert!(path_cell(&column(&rows, false)).is_none());
+    for bad in [
+        "[a]",
+        "[4,5]",
+        "[3] or [4]",
+        "['broken]",
+        "['a|b']",
+        "[",
+        "]",
+    ] {
+        assert!(path_cell(&column(&["$['abc']", bad], true)).is_none());
+    }
+}
+
+#[test]
+fn only_an_intact_rtl_literal_in_a_latin_example_allows_flow() {
+    let sample =
+        "The assignment below demonstrates a short title in a different script.\nNAME=שלום";
+    let mut example = vec![body("NAME=", 42., 620.), body("שלום", 72., 620.)];
+    assert!(inline_examples(&example, sample));
+    assert!(!inline_examples(&example, "NAME=שלום"));
+    assert!(!inline_examples(&example, &sample.replace("שלום", "םולש")));
+    example[1].x = 104.;
+    assert!(!inline_examples(&example, sample));
+    example[1].x = 72.;
+    example.push(body("שלום", 96., 620.));
+    assert!(!inline_examples(&example, sample));
+}
+
+#[test]
+fn only_a_large_inter_table_gap_with_outside_content_splits_aligned_rules() {
+    let group = || HorizontalBand {
+        left: 110.,
+        right: 395.,
+        ys: vec![150., 173., 196., 340., 363., 386.],
+        verticals: Vec::new(),
+    };
+    assert_eq!(
+        split_bands(group(), &[body("Tall row", 127., 255.)]).len(),
+        1
+    );
+    assert_eq!(
+        split_bands(group(), &[body("Outside but not between", 52., 170.)]).len(),
+        1
+    );
+    let bands = split_bands(group(), &[body("Appendix B", 45., 260.)]);
+    assert_eq!(bands.len(), 2);
+    assert_eq!(bands[0].ys, [150., 173., 196.]);
+    assert_eq!(bands[1].ys, [340., 363., 386.]);
+}
+#[test]
+fn alternating_folios_need_both_sides_and_recurring_interior_text() {
+    let f = Frame {
+        x: 0.,
+        y: 0.,
+        width: 600.,
+        height: 800.,
+    };
+    let geometry = (1..=5)
+        .map(|p| (p, (f, vec![], vec![], Default::default())))
+        .collect();
+    let pages = |both: bool| {
+        (1..=5)
+            .map(|p| {
+                let page = p.to_string();
+                let label = "Training manual";
+                let (left, right) = if both && p % 2 == 0 {
+                    (page.as_str(), label)
+                } else {
+                    (label, page.as_str())
+                };
+                let middle = if p == 4 { "Unique warning" } else { "Overview" };
+                (
+                    p,
+                    vec![
+                        body("Normal text.", 60., 500.),
+                        body(left, 30., 25.),
+                        body(middle, 252., 25.),
+                        body(right, 560. - right.len() as f32 * 6., 25.),
+                    ],
+                )
+            })
+            .collect::<BTreeMap<u32, _>>()
+    };
+    use super::super::running::facing_feet;
+    assert!(facing_feet(&pages(false), &geometry).is_empty());
+    let sheet = pages(true);
+    let feet = facing_feet(&sheet, &geometry);
+    assert_eq!(feet.len(), 12);
+    assert!(!feet.iter().any(|i| i.text.contains("Unique")));
+}
+
+#[test]
+fn fraction_bar_orders_aligned_scripts_and_needs_physical_evidence() {
+    let mut low = run("5", 24., 294., 5., 8., "F");
+    low.baseline_shift = -6.;
+    let mut high = run("3", 24., 303., 5., 8., "F");
+    high.baseline_shift = 3.;
+    let mut items = vec![low.clone(), high.clone()];
+    for bars in [&[][..], &[[24., 29., 325.]], &[[27., 32., 302.]]] {
+        stacked_fractions(&mut items, bars);
+        assert_eq!(items.len(), 2);
+    }
+    let rule = [[24., 29., 301.]];
+    stacked_fractions(&mut items, &rule);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "3/5");
+    assert_eq!(items[0].baseline_shift, 0.);
+    low.text = "0".into();
+    let mut zero = vec![high, low];
+    stacked_fractions(&mut zero, &rule);
+    assert_eq!(zero.len(), 2);
+}
+
+#[test]
+fn count_headings_require_multiple_aligned_rows() {
+    let band = HorizontalBand {
+        left: 15.,
+        right: 170.,
+        ys: vec![200., 229., 244.],
+        verticals: vec![],
+    };
+    let mut data = vec![run("#Logs #Queries", 20., 232., 54., 9., "F")];
+    let row = |y| {
+        [
+            run("28", 22., y, 10., 9., "F"),
+            run("100", 58., y, 15., 9., "F"),
+            run("3.5", 99., y, 12., 9., "F"),
+        ]
+    };
+    data.extend(row(215.));
+    separate_count_headings(&band, &mut data);
+    assert_eq!(data[0].text, "#Logs #Queries");
+    data.extend(row(204.));
+    separate_count_headings(&band, &mut data);
+    assert_eq!(data[0].text, "#Logs");
+    assert_eq!(data[1].text, "#Queries");
+    let grid = resolve_horizontal_band(&band, &data).unwrap();
+    assert_eq!(grid.xs.len(), 4);
+    assert_eq!(grid.ys.len(), 4);
+    data.pop();
+    assert!(aligned_data_rows(&band, &grid.xs, &data.iter().collect::<Vec<_>>(), 9.).is_none());
+}
+
+#[test]
+fn neighboring_rules_need_a_distinct_caption() {
+    let section = || HorizontalBand {
+        left: 26.,
+        right: 194.,
+        ys: vec![80., 94., 115., 137., 152., 177., 196.],
+        verticals: vec![],
+    };
+    let line = |s| run(s, 36., 122., 128., 9., "F");
+    assert_eq!(
+        split_bands(section(), &[line("Table changes: totals")]).len(),
+        1
+    );
+    let parts = split_bands(section(), &[line("Table 11: Added records")]);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].ys, [80., 94., 115.]);
+    assert_eq!(parts[1].ys, [137., 152., 177., 196.]);
+}
+
+#[test]
+fn repeated_reader_table_cell_must_explain_the_surplus_letters() {
+    let md = "Some duplicate words\n\n|Some duplicate words|Bench|\n|---|---|";
+    let exact = character_counts("Some duplicate words Bench");
+    let mut read = character_counts(md);
+    overlapping_rows(md, &exact, &mut read);
+    assert_eq!(read, exact);
+    let mut extra = character_counts(&format!("{md} Extra"));
+    let before = extra.clone();
+    overlapping_rows(md, &exact, &mut extra);
+    assert_eq!(before, extra);
+}
+
+#[test]
+fn recover_only_the_missing_copy_of_a_confirmed_repeated_exponent() {
+    let mut terms = vec![
+        run("-(3", 10., 20., 12., 10., "Body"),
+        run("42", 22., 24., 9., 9., "Body"),
+        run(")+1, (3", 31., 20., 28., 10., "Body"),
+        run("42", 59., 24., 9., 9., "Body"),
+        run(")-1", 68., 20., 10., 10., "Body"),
+    ];
+    let baseline = "-(3 )+1, (3 42)-1";
+    let all = character_counts("-(342)+1, (342)-1");
+    let check = |items: &[TextItem], raw: &str| {
+        let mut read = character_counts(raw);
+        repeated_power(items, raw, &all, &mut read);
+        read == all
+    };
+    assert!(check(&terms, baseline));
+    let rendered = lines(terms.clone());
+    assert_eq!(rendered.len(), 1);
+    assert_eq!(markdown(&runs(&rendered[0])), "-(3⁴²)+1, (3⁴²)-1");
+    assert!(!check(&terms, "-(3 )+1, (3 42)-"));
+    assert!(!check(&terms, "-(3 )+1, (3 )-1"));
+    terms[3].render_mode = Some(3);
+    assert!(!check(&terms, baseline));
+    terms[3].render_mode = None;
+    terms[3].x += 1.5;
+    assert!(!check(&terms, baseline));
+    terms[3].x -= 1.5;
+    terms[3].y = 20.;
+    assert!(!check(&terms, baseline));
+}
+
+#[test]
+fn parenthesized_superscripts_fill_a_tight_gap_but_ordinary_labels_do_not() {
+    let mut text = vec![
+        run("Divide by 3", 10., 20., 50., 10., "Body"),
+        run("(fitted value)", 60., 24., 55., 9., "Body"),
+        run(", then round", 115., 20., 50., 10., "Body"),
+    ];
+    let result = lines(text.clone());
+    assert_eq!(result.len(), 1);
+    assert_eq!(
+        markdown(&runs(&result[0])),
+        "Divide by 3<sup>(fitted value)</sup>, then round"
+    );
+    text[0].text = "Above text".into();
+    assert_eq!(lines(text).len(), 2);
+}
+
+#[test]
+fn grouped_numeric_subcolumns_require_complete_matching_rows() {
+    let band = HorizontalBand {
+        left: 10.,
+        right: 190.,
+        ys: vec![10., 60., 100.],
+        verticals: Vec::new(),
+    };
+    let mut items = vec![
+        run("Low", 80., 90., 10., 10., "Body"),
+        run("High", 140., 90., 10., 10., "Body"),
+        run("Type", 12., 80., 35., 10., "Body"),
+    ];
+    for x in [65., 125.] {
+        items.push(run("Min", x, 70., 10., 10., "Body"));
+        items.push(run("Max", x + 30., 70., 10., 10., "Body"));
+    }
+    for (label, y) in [("A", 50.), ("B", 35.), ("C", 20.)] {
+        items.push(run(label, 12., y, 10., 10., "Body"));
+        for (x, value) in [(65., "10"), (95., "12"), (125., "20"), (155., "32")] {
+            items.push(run(value, x, y, 10., 10., "Body"));
+        }
+    }
+    let mut invalid = items.clone();
+    invalid[3].text = "No match".into();
+    assert!(paired_tables::grouped(&band, &mut invalid).is_none());
+    assert_eq!(invalid.len(), items.len());
+    invalid = items[..items.len() - 1].to_vec();
+    assert!(paired_tables::grouped(&band, &mut invalid).is_none());
+    let table = paired_tables::grouped(&band, &mut items).unwrap();
+    assert_eq!(
+        table.header,
+        ["Type", "Low · Min", "Low · Max", "High · Min", "High · Max"]
+    );
+    assert!(table.markdown.contains("| B | 10 | 12 | 20 | 32 |"));
+    assert!(items.is_empty());
+}
+
+#[test]
+fn decimal_table_requires_intact_visible_digits_agreeing_with_the_surviving_suffixes() {
+    let mut items = vec![
+        run("Label", 5., 80., 30., 10., "Body"),
+        run("Min", 40., 80., 20., 10., "Body"),
+        run("Max", 70., 80., 20., 10., "Body"),
+    ];
+    for (label, y) in [("A", 60.), ("B", 40.)] {
+        items.push(run(label, 15., y, 10., 10., "Body"));
+        for (x, decimals) in [(42., "25"), (72., "45")] {
+            items.push(run("0", x, y, 5., 10., "Body"));
+            items.push(run(".", x + 5., y, 2., 10., "Body"));
+            items.push(run(decimals, x + 7., y, 9., 10., "Body"));
+        }
+    }
+    let source = "Intro\n\nLabel Min Max\n\nA*..*45\n\nB*.*25*.*45\n\nNote";
+    let mut md = source.to_owned();
+    paired_tables::decimal_rows(&mut md, &items);
+    assert_eq!(
+        md,
+        "Intro\n\n| Label | Min | Max |\n| --- | --- | --- |\n| A | 0.25 | 0.45 |\n| B | 0.25 | 0.45 |\n\nNote"
+    );
+    for original in [
+        source.replace("25", "99"),
+        source.replace("Label", "Other"),
+        source.replace("A*..*45", "Literal"),
+    ] {
+        let mut md = original.clone();
+        paired_tables::decimal_rows(&mut md, &items);
+        assert_eq!(md, original);
+    }
+    let mut md = source.to_owned();
+    items[6].render_mode = Some(3);
+    paired_tables::decimal_rows(&mut md, &items);
+    assert_eq!(md, source);
+    items[6].render_mode = None;
+    items[6].x += 7.;
+    paired_tables::decimal_rows(&mut md, &items);
+    assert_eq!(md, source);
 }

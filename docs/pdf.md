@@ -8,6 +8,8 @@ For embedded fonts with missing character maps, the reader can identify some Lat
 
 The reader can recover heading levels from bookmarks that match visible headings. If a prominent cover title appears again on the first bookmarked page, directly above a smaller top-level section heading, both copies can appear as level-one headings (`#`). The section below starts at level two (`##`).
 
+When the printed contents agree with the PDF bookmarks, entries can become nested Markdown links with one label for the number and title. Printed page numbers stay beside the links. For destinations attached to headings, the reader uses GitHub-style heading fragments so the title can display without a raw HTML anchor. Other Markdown viewers may assign different IDs. A destination without a clear heading can still use an HTML anchor or remain plain text.
+
 For some CJK publications the reader also separates cover titles from author lines, suppresses page numbers and joins wrapped prose and printed web addresses. A missing character or a label overprinted by another label may still be ambiguous. Check the original page for graph geometry and spatial relationships.
 
 ## Hidden text policy
@@ -17,10 +19,11 @@ For some CJK publications the reader also separates cover titles from author lin
 | Mode | Behavior |
 |---|---|
 | `off` | Keeps native reader visibility rules (`Tr 3`/`Tr 7` invisible text remains omitted) and suppresses hidden-text security notices. |
-| `warn` *(default)* | Strips transparent text (opacity `<= 0.01`), micro-text (`<= 1 pt` effective size after transform/Form matrices), and white text over white/near-white backgrounds (checked via low-res render). Emits one notice naming pages and quoting up to 80 chars of omitted text. Retains white text whose background could not be verified, with a notice. |
+| `warn` *(default)* | Strips transparent text (opacity `<= 0.01`), micro-text (`<= 1 pt` effective size after transform/Form matrices), white text over white or near-white backgrounds, and confirmed invisible text on matching solid fills. Emits one notice naming pages and quoting up to 80 chars of omitted text. Retains white text whose background could not be verified, with a notice. |
 | `remove` | Same as `warn`, plus strips unverifiable white text and inspects ambiguous paint (soft masks, blending, unsupported color spaces), reporting filtered run counts per page. |
 
-- In `warn` and `remove`, a white label inside a PDF Form XObject can be recovered when it occupies a line of its own, is at least as large as typical text on the page, and visibly brightens the rendered page. Small diagram markers, labels without reliable positions and cases beyond the rendering budget keep the native reader's behavior.
+- On a solid panel, even opaque black text can disappear. In `warn` and `remove`, the reader compares the page with the candidate text muted and with contrasting ink. It only drops a matching run when muting it leaves the rendering unchanged and a control shows the glyphs in the expected position. This check can miss complex backgrounds, unusual colors, and pages that exceed the rendering budget.
+- The reader can recover a visibly bright label in a PDF Form XObject when it is at least as large as typical text and stands on its own line or clearly apart from other text on the same line. Small markers and uncertain positions keep the native reader's behavior.
 - Visible duplicates of the same words are retained; text show advances/clipping stay intact so visible text alignment is preserved.
 - Accepted searchable-scan OCR layers are not stripped by `pdf_sanitize`. Bounded text filtering is not a full PDF sanitizer (does not inspect attachments, annotations, links, or visible prompt injections); use `--ocr` when pixels must be the sole text source.
 
@@ -53,7 +56,7 @@ The native reader closes typographic gaps in two-character Han section headings 
 
 By default, matching parts of a table can be joined across pages. With `--page-markers` or the `rag` profile, each part stays on its source page so the page number applies to the correct rows. This applies to local files, URLs and `.urls` lists. A continuation without a printed header gets an empty header to keep the first record in the table body.
 
-In labeled author or editor tables, the reader can keep an empty affiliation below a name and rejoin a final name and institution printed on a separate pair of lines.
+An aligned publication block can form one table with a column for each author or editor and the corresponding institution below, including empty cells. For ruled tables the reader can distinguish a grouped header from its subcolumns. Unclear alignment, merged cells, and text split across columns can still confuse the reading order. Check those tables against the source when the relationships matter.
 
 | Area | Native behavior & known limits |
 |---|---|

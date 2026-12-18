@@ -29,7 +29,9 @@ pub(crate) fn font_size_rarity(font_size: f32, stats: &FontStats) -> f32 {
 }
 
 /// Calculate font stats directly from items (before grouping into lines)
-pub(crate) fn calculate_font_stats_from_items(items: &[TextItem]) -> FontStats {
+pub(crate) fn calculate_font_stats_from_items<'a>(
+    items: impl IntoIterator<Item = &'a TextItem>,
+) -> FontStats {
     let mut size_counts: HashMap<i32, usize> = HashMap::new();
 
     for item in items {
@@ -777,9 +779,12 @@ fn heading_tiers_of<L>(
 /// character (a drop capital) start no heading. Per page, the reader groups
 /// lines more carefully; these lines only need to show which sizes start
 /// lines of text.
-pub(crate) fn document_heading_tiers(items: &[TextItem], base_size: f32) -> Vec<f32> {
+pub(crate) fn document_heading_tiers<'a>(
+    items: impl IntoIterator<Item = &'a TextItem>,
+    base_size: f32,
+) -> Vec<f32> {
     let mut runs: Vec<&TextItem> = items
-        .iter()
+        .into_iter()
         .filter(|item| {
             matches!(item.item_type, crate::types::ItemType::Text)
                 && item.text.trim().chars().count() > 1

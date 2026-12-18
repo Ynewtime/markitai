@@ -4,8 +4,9 @@
 mod directory;
 
 use super::{Result, error};
+use iwork::iwa::ArchiveObject;
 use iwork::pb::{Message, Reader, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_ENTRIES: usize = 4096;
 const MAX_PART: usize = 32 * 1024 * 1024;
@@ -17,6 +18,7 @@ const MAX_TABLES: usize = 1024;
 
 #[derive(Default)]
 struct Budget {
+    streams: BTreeMap<String, Vec<ArchiveObject>>,
     retained: usize,
     expanded: usize,
     objects: HashSet<u64>,
@@ -76,7 +78,13 @@ fn finish(
         return Err(error("table references a missing model"));
     }
     validate_decoded_budget(&budget)?;
-    let doc = iwork::Document::from_package(iwork::Package { entries, form })
+    let mut streams = budget.streams;
+    let doc =
+        iwork::Document::from_package_with_loader(iwork::Package { entries, form }, |name, _| {
+            streams
+                .remove(name)
+                .ok_or_else(|| "missing validated stream".into())
+        })
         .map_err(|_| error("invalid or unsupported IWA document"))?;
     if doc.kind() != iwork::Kind::Numbers {
         return Err(error("package is not a modern Numbers document"));
@@ -86,7 +94,14 @@ fn finish(
 
 fn checked_entry(name: &str, data: Vec<u8>, budget: &mut Budget) -> Result<Vec<u8>> {
     let data = if name.ends_with(".iwa") {
-        validate_iwa(&data, budget)?.unwrap_or(data)
+        let CheckedStream {
+            normalized,
+            objects,
+        } = decode_iwa(&data, budget)?;
+        if budget.streams.insert(name.to_owned(), objects).is_some() {
+            return Err(error("duplicate IWA stream name"));
+        }
+        normalized.unwrap_or(data)
     } else {
         data
     };
@@ -123,7 +138,17 @@ fn next_block<'a>(input: &mut &'a [u8]) -> Result<(&'a [u8], usize)> {
     Ok((block, size as usize))
 }
 
+#[cfg(test)]
 fn validate_iwa(data: &[u8], budget: &mut Budget) -> Result<Option<Vec<u8>>> {
+    decode_iwa(data, budget).map(|stream| stream.normalized)
+}
+
+struct CheckedStream {
+    normalized: Option<Vec<u8>>,
+    objects: Vec<ArchiveObject>,
+}
+
+fn decode_iwa(data: &[u8], budget: &mut Budget) -> Result<CheckedStream> {
     let mut input = data;
     let mut expanded = 0usize;
     let mut reframe = false;
@@ -155,6 +180,7 @@ fn validate_iwa(data: &[u8], budget: &mut Budget) -> Result<Option<Vec<u8>>> {
         }
         output = rest;
     }
+    let mut objects = Vec::new();
     let mut reader = Reader::new(&stream);
     while !reader.done() {
         let length = reader
@@ -175,26 +201,27 @@ fn validate_iwa(data: &[u8], budget: &mut Budget) -> Result<Option<Vec<u8>>> {
         if !budget.objects.insert(id) {
             return Err(error("duplicate IWA object identity"));
         }
-        let mut messages = Vec::new();
-        for value in info.all(2) {
-            let Value::Bytes(raw) = value else {
+        for (index, value) in info.all(2).enumerate() {
+            if !matches!(value, Value::Bytes(_)) {
                 return Err(error("invalid IWA message header"));
-            };
-            if messages.len() >= 64 {
+            }
+            if index >= 64 {
                 return Err(error("too many messages in one IWA object"));
             }
-            let message = Message::decode(raw).map_err(|_| error("invalid IWA message header"))?;
-            let length = message.varint(3).unwrap_or(0);
-            if length > MAX_PART as u64 {
-                return Err(error("IWA object payload exceeds the size limit"));
-            }
-            messages.push((message.varint(1).unwrap_or(0), length as usize));
         }
-        for (kind, length) in messages {
-            let payload = reader
-                .take(length)
-                .map_err(|_| error("truncated IWA object payload"))?;
-            budget.payload_sizes.insert(id, length);
+        // The decoder checks cumulative lengths against the remaining
+        // bytes (bounded by MAX_PART) before allocating each payload.
+        // Check exactly the messages the document will use, including
+        // protobuf's last-value semantics for repeated scalar fields.
+        let object = iwork::iwa::read_object(&mut reader, &info)
+            .map_err(|_| error("invalid or truncated IWA message"))?;
+        if object.identifier != id {
+            return Err(error("inconsistent IWA object identity"));
+        }
+        for message in &object.messages {
+            let kind = message.message_type;
+            let payload = &message.payload;
+            budget.payload_sizes.insert(id, payload.len());
             if kind == 6000 {
                 let info =
                     Message::decode(payload).map_err(|_| error("invalid table reference"))?;
@@ -250,11 +277,15 @@ fn validate_iwa(data: &[u8], budget: &mut Budget) -> Result<Option<Vec<u8>>> {
                 budget.max_text = budget.max_text.max(total);
             }
         }
+        objects.push(object);
     }
     // Some writers emit larger raw blocks than the downstream iWork
     // reader accepts. Reframe only after validating every object. Ordinary
     // streams keep their original bytes, including the block boundaries.
-    Ok(reframe.then(|| iwork::iwa::compress(&stream)))
+    Ok(CheckedStream {
+        normalized: reframe.then(|| iwork::iwa::compress(&stream)),
+        objects,
+    })
 }
 
 fn text_budget(text: &[u8], budget: &mut Budget) -> Result<()> {
@@ -477,6 +508,44 @@ mod tests {
                 .unwrap()
                 .to_string()
                 .contains("exceeds its size limit")
+        );
+    }
+
+    #[test]
+    fn checked_messages_match_package_reader_including_unknown_fields() {
+        let raw = [13, 8, 9, 18, 9, 8, 42, 18, 1, 3, 24, 2, 40, 7, 26, 4];
+        let packed = frame(&raw);
+        let mut budget = Budget::default();
+        let unchanged = checked_entry("Index/A.iwa", packed.clone(), &mut budget).unwrap();
+        assert_eq!(unchanged, packed);
+        assert_eq!(budget.payload_sizes[&9], 2);
+        let original = iwork::iwa::parse(&packed).unwrap();
+        let objects = &budget.streams["Index/A.iwa"];
+        assert_eq!(objects[0].messages[0].payload, [26, 4]);
+        assert_eq!(
+            iwork::iwa::serialize_stream(objects),
+            iwork::iwa::serialize_stream(&original)
+        );
+    }
+
+    #[test]
+    fn disagreeing_identities_and_invalid_object_frames_are_rejected() {
+        for bad in [
+            &[4, 8, 12, 8, 9][..],
+            &[8, 8, 12, 18, 4, 8, 42, 24, 3, 0],
+            &[4, 8, 1, 16, 1],
+        ] {
+            assert!(decode_iwa(&frame(bad), &mut Budget::default()).is_err());
+        }
+        let mut raw = vec![];
+        iwork::pb::write_varint(&mut raw, 132);
+        raw.extend([8, 9]);
+        raw.extend([18, 0].repeat(65));
+        assert!(
+            validate_iwa(&frame(&raw), &mut Budget::default())
+                .unwrap_err()
+                .to_string()
+                .contains("too many messages")
         );
     }
 }

@@ -21,23 +21,20 @@ use crate::shared::fields::{FormField, FormKind, field_result, form_field_result
 use crate::shared::list::{ListEntry, ListKey, MarkerKind, continuation_level, flush_list};
 use crate::shared::math::{math_lines, omath_para_to_tex};
 use crate::shared::tabs::{self, Stops, TabRows};
-use crate::shared::text::clean_text;
+use crate::shared::text::{clean_owned, clean_text};
 use crate::shared::typed_lists::{Indent, TypedLists, opens_with_bullet};
 use crate::shared::visual::{Looks, ParaSize, Size};
 use lexer::{Lexer, Token};
 use std::collections::HashMap;
 use std::rc::Rc;
 use table::TableState;
-use tables::{LIST_LEVELS, Prelude, codepage_encoding, parse_prelude};
+use tables::{LIST_LEVELS, Prelude, parse_prelude};
 
 pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     if !bytes.starts_with(b"{\\rtf") {
         return Err(ConvertError::malformed("not an RTF file"));
     }
-    // The code page must be known before the font table decodes; scan the
-    // header for \ansicpg first.
-    let default_encoding = scan_codepage(bytes);
-    let prelude = parse_prelude(bytes, default_encoding);
+    let (prelude, default_encoding) = parse_prelude(bytes);
     // markitai: text in a monospaced font is code, unless that font sets
     // most of the text; the document is then read again without code (see
     // `crate::shared::code`).
@@ -46,23 +43,10 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     parser.code_fonts = code_fonts;
     parser.run()?;
     if code_fonts && !parser.share.sets_code_apart() {
-        parser = Parser::new(bytes, parse_prelude(bytes, default_encoding), default_encoding);
+        parser = Parser::new(bytes, parser.prelude, default_encoding);
         parser.run()?;
     }
     parser.finish()
-}
-
-fn scan_codepage(bytes: &[u8]) -> &'static encoding_rs::Encoding {
-    // \ansicpg sits in the header, but generator comments and extra header
-    // words can push it past any fixed prefix; the lexer scan is linear and
-    // stops at the first match.
-    let mut lexer = Lexer::new(bytes);
-    while let Some(token) = lexer.next_token() {
-        if let Token::Word { name: "ansicpg", param: Some(cp) } = token {
-            return codepage_encoding(cp.max(0) as u32);
-        }
-    }
-    encoding_rs::WINDOWS_1252
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -277,9 +261,9 @@ impl TextDecoder {
         if self.pending.is_empty() {
             return None;
         }
-        let bytes = std::mem::take(&mut self.pending);
-        let (text, _, _) = encoding.unwrap_or(self.default_encoding).decode(&bytes);
-        Some(text.into_owned())
+        let text = encoding.unwrap_or(self.default_encoding).decode(&self.pending).0.into_owned();
+        self.pending.clear();
+        Some(text)
     }
 
     /// markitai: the buffered bytes of text in symbol font `font`: each its
@@ -1650,6 +1634,9 @@ impl<'a> Parser<'a> {
     }
 
     fn flush_pending(&mut self) {
+        if self.decoder.pending.is_empty() {
+            return;
+        }
         let encoding = self
             .state
             .run_encoding
@@ -1669,7 +1656,7 @@ impl<'a> Parser<'a> {
     }
 
     fn push_text(&mut self, text: String) {
-        let text = clean_text(&text);
+        let text = clean_owned(text);
         if text.is_empty() {
             return;
         }

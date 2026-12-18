@@ -1847,13 +1847,20 @@ fn extract_pages_markdown_from_doc(
     // Resolve page numbers with full-document context before partitioning.
     // Per-page Markdown receives the original items plus these decisions so
     // table detection can retain legitimate numeric cells.
-    let (filtered_items, removed_page_number_pages, page_number_removal_mask) =
-        extractor::filter_markdown_page_numbers_with_removed_pages(all_items.clone(), page_count);
+    let (removed_page_number_pages, page_number_removal_mask) =
+        extractor::markdown_folios(&all_items, page_count);
+    let kept = || {
+        all_items
+            .iter()
+            .zip(&page_number_removal_mask)
+            .filter_map(|(item, &remove)| (!remove).then_some(item))
+    };
 
     // Tables need the original numeric cells; columns use folio-cleaned
     // evidence so removed page numbers cannot create false layout metadata.
     let chart_regions = markdown::chart_regions_by_page(&all_items, &all_rects, &all_lines);
     let complexity = if classify_layout {
+        let filtered_items: Vec<_> = kept().cloned().collect();
         compute_layout_complexity_with_chart_regions(
             &all_items,
             &filtered_items,
@@ -1868,23 +1875,15 @@ fn extract_pages_markdown_from_doc(
     // Compute font stats from full document (cross-page consistency).
     // markitai: an OCR layer's sizes are line heights, not typography, and
     // do not set the size other pages' headings are judged against.
-    let typeset: Vec<TextItem>;
-    let typography: &[TextItem] = if transcript_pages.is_empty() {
-        &filtered_items
-    } else {
-        typeset = filtered_items
-            .iter()
-            .filter(|item| !transcript_pages.contains(&item.page))
-            .cloned()
-            .collect();
-        &typeset
-    };
-    let font_stats = markdown::analysis::calculate_font_stats_from_items(typography);
-    // markitai: and the heading ladder, when the text spans several pages.
-    let heading_tiers = typography
-        .iter()
-        .any(|item| item.page != typography[0].page)
-        .then(|| markdown::analysis::document_heading_tiers(typography, font_stats.most_common_size));
+    // The per-page reader still needs the original runs. Borrow the
+    // filtered ones here so we don't copy every text and font string.
+    let typography = || kept().filter(|item| !transcript_pages.contains(&item.page));
+    let font_stats = markdown::analysis::calculate_font_stats_from_items(typography());
+    let mut runs = typography();
+    let first_page = runs.next().map(|item| item.page);
+    let heading_tiers = runs
+        .any(|item| Some(item.page) != first_page)
+        .then(|| markdown::analysis::document_heading_tiers(typography(), font_stats.most_common_size));
     let repeated_header_footer_items = if strip_repeated_headers_footers {
         repeated_header_footer_item_keys(&all_items, &page_thresholds, &chart_regions, page_count)
     } else {

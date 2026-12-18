@@ -852,19 +852,24 @@ impl Browser {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let result = self.call_inner(method, params);
+        // A document can replace itself between navigation and this read.
+        // Never replay a caller's script, a download, or a navigation.
+        let ready = method == "Runtime.evaluate"
+            && params.get("expression").and_then(Value::as_str) == Some("document.readyState");
+        let result = self.call_inner(method, params, ready);
         if result.is_err() {
             self.healthy = false;
         }
         result
     }
 
-    fn call_inner(&mut self, method: &str, params: Value) -> Result<Value> {
+    fn call_inner(&mut self, method: &str, params: Value, ready: bool) -> Result<Value> {
         let remaining = self
             .deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(|| failure("Browser operation timed out"))?;
         self.socket.get_mut().set_write_timeout(Some(remaining))?;
+        let retry = ready.then(|| params.clone());
         let id = self.send(method, params)?;
         loop {
             let remaining = self
@@ -880,7 +885,25 @@ impl Browser {
                 Message::Text(text) => {
                     let value = decode(&text)?;
                     if value["id"].as_u64() == Some(id) {
-                        if value.get("error").is_some() {
+                        if let Some(error) = value.get("error") {
+                            if let Some(params) = retry
+                                && !self.navigation_failed
+                                && error["code"].as_i64() == Some(-32000)
+                                && matches!(
+                                    error["message"].as_str(),
+                                    Some(
+                                        "Inspected target navigated or closed"
+                                            | "Execution context was destroyed."
+                                    )
+                                )
+                            {
+                                // Pump pending response and crash events. The same
+                                // operation deadline bounds the single extra read.
+                                self.pause(Duration::from_millis(25))?;
+                                if !self.navigation_failed {
+                                    return self.call_inner(method, params, false);
+                                }
+                            }
                             return Err(failure(&format!("Chromium protocol rejected {method}")));
                         }
                         return Ok(value.get("result").cloned().unwrap_or_else(|| json!({})));
@@ -1239,6 +1262,69 @@ mod tests {
         assert!(browser.pause(Duration::from_millis(200)).is_err());
         drop(browser);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn ready_state_can_be_read_once_more_after_a_reload() {
+        let (mut browser, worker) = mock(4096, |mut socket| {
+            let read = receive(&mut socket);
+            assert_eq!(read["params"]["expression"], "document.readyState");
+            send(
+                &mut socket,
+                json!({"id":read["id"],"error":{"code":-32000,"message":"Inspected target navigated or closed"}}),
+            );
+            send(
+                &mut socket,
+                json!({"sessionId":"test-session","method":"Network.responseReceived","params":{"type":"Document","frameId":"main","response":{"status":200}}}),
+            );
+            let again = receive(&mut socket);
+            assert_ne!(again["id"], read["id"]);
+            assert_eq!(again["params"], read["params"]);
+            send(
+                &mut socket,
+                json!({"id":again["id"],"result":{"result":{"value":"complete"}}}),
+            );
+        });
+        browser.status = Some(503);
+        let deadline = browser.deadline;
+        assert_eq!(browser.evaluate("document.readyState").unwrap(), "complete");
+        assert_eq!(browser.deadline, deadline);
+        assert_eq!(browser.status, Some(200));
+        assert!(browser.healthy);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn readiness_retry_is_bounded_and_does_not_replay_scripts() {
+        for (expression, message, count) in [
+            ("document.readyState", "Execution context was destroyed.", 2),
+            ("document.readyState", "Other failure", 1),
+            (
+                "document.title = 'changed'",
+                "Inspected target navigated or closed",
+                1,
+            ),
+        ] {
+            let (mut browser, worker) = mock(4096, move |mut socket| {
+                for _ in 0..count {
+                    let read = receive(&mut socket);
+                    assert_eq!(read["params"]["expression"], expression);
+                    send(
+                        &mut socket,
+                        json!({"id":read["id"],"error":{"code":-32000,"message":message}}),
+                    );
+                }
+                assert_eq!(receive(&mut socket)["method"], "Browser.close");
+            });
+            let error = browser.evaluate(expression).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Chromium protocol rejected Runtime.evaluate"
+            );
+            assert!(!browser.healthy);
+            drop(browser);
+            worker.join().unwrap();
+        }
     }
 
     #[test]

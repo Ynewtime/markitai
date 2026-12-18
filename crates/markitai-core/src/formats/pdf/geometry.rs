@@ -106,6 +106,14 @@ fn rectangle(value: &Object) -> Option<[f32; 4]> {
         .then_some(result)
 }
 
+pub(super) fn rotation(pdf: &lopdf::Document, id: ObjectId) -> Option<i64> {
+    let angle = inherited(pdf, id, b"Rotate")?
+        .as_i64()
+        .ok()?
+        .rem_euclid(360);
+    matches!(angle, 90 | 180 | 270).then_some(angle)
+}
+
 pub(super) fn frame(pdf: &lopdf::Document, id: ObjectId) -> Option<Frame> {
     // Positioned items may be rotated into a synthetic frame. Pages whose
     // displayed orientation differs are kept on the original reader's path.
@@ -114,6 +122,11 @@ pub(super) fn frame(pdf: &lopdf::Document, id: ObjectId) -> Option<Frame> {
     {
         return None;
     }
+    unrotated_frame(pdf, id)
+}
+
+/// Coordinates of a private page copy with its display rotation cleared.
+pub(super) fn unrotated_frame(pdf: &lopdf::Document, id: ObjectId) -> Option<Frame> {
     let mut bounds = rectangle(inherited(pdf, id, b"MediaBox")?)?;
     if let Some(crop) = inherited(pdf, id, b"CropBox").and_then(rectangle) {
         let intersection = [
@@ -300,7 +313,7 @@ pub(super) use pdf_inspector::painted_bullets::PaintedMark as Mark;
 
 /// A device colour in sRGB, as the page reader converts it for text: gray,
 /// RGB, or each of red, green and blue `1 - min(1, c + k)` for CMYK.
-fn srgb(values: &[f32]) -> Option<[u8; 3]> {
+pub(super) fn srgb(values: &[f32]) -> Option<[u8; 3]> {
     let unit = |v: f32| v.clamp(0., 1.);
     let byte = |v: f32| (unit(v) * 255.).round() as u8;
     match *values {
@@ -736,6 +749,9 @@ fn merge(mut edges: Vec<Edge>) -> Vec<Edge> {
 
 #[derive(Debug)]
 pub(super) struct Grid {
+    /// Full-height borders for the top row only, if a second header
+    /// row introduces additional divisions that run through the body.
+    pub group_xs: Vec<f32>,
     pub xs: Vec<f32>,
     pub ys: Vec<f32>,
 }
@@ -751,9 +767,28 @@ pub(super) struct HorizontalBand {
     pub verticals: Vec<f32>,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct PageMarks {
+    pub bullets: Vec<Mark>,
+    /// Short, visible, horizontal rules in page coordinates (x0, x1, y).
+    pub short_rules: Vec<[f32; 3]>,
+}
+
+impl PageMarks {
+    fn add_rules(&mut self, edges: &[Edge]) {
+        self.short_rules.extend(
+            edges
+                .iter()
+                .filter(|e| e.horizontal && e.end - e.start <= 36.)
+                .take(256usize.saturating_sub(self.short_rules.len()))
+                .map(|e| [e.start, e.end, e.position]),
+        );
+    }
+}
+
 /// Geometry collected for one page: its visible frame, ruled table grids,
 /// horizontal-ruled table bands, and painted list marks.
-pub(super) type PageGeometry = (Frame, Vec<Grid>, Vec<HorizontalBand>, Vec<Mark>);
+pub(super) type PageGeometry = (Frame, Vec<Grid>, Vec<HorizontalBand>, PageMarks);
 
 #[cfg(test)]
 pub(super) fn grids(content: &Content, frame: Frame, resources: &RuleResources) -> Vec<Grid> {
@@ -820,9 +855,9 @@ pub(super) fn page_shapes_and_bands(
     content: &Content,
     frame: Frame,
     resources: &RuleResources,
-) -> (Vec<Grid>, Vec<HorizontalBand>, Vec<Mark>, Vec<Chart>) {
+) -> (Vec<Grid>, Vec<HorizontalBand>, PageMarks, Vec<Chart>) {
     let Some((edges, marks, bars, traces, boxes, fills)) = shapes(content, frame, resources) else {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), PageMarks::default(), Vec::new());
     };
     let edges = merge(edges);
     let mut charts = charts::detect(&edges, &bars, frame);
@@ -836,7 +871,12 @@ pub(super) fn page_shapes_and_bands(
     {
         bands.push(band);
     }
-    (grids, bands, marks, charts)
+    let mut found = PageMarks {
+        bullets: marks,
+        short_rules: Vec::new(),
+    };
+    found.add_rules(&edges);
+    (grids, bands, found, charts)
 }
 
 /// One bounded geometry walk supplies tables, bullet marks and chart candidates.
@@ -847,7 +887,7 @@ pub(super) fn page_shapes_with_charts(
     resources: &RuleResources,
 ) -> (Vec<Grid>, Vec<Mark>, Vec<Chart>) {
     let (grids, _, marks, charts) = page_shapes_and_bands(content, frame, resources);
-    (grids, marks, charts)
+    (grids, marks.bullets, charts)
 }
 
 #[cfg(test)]
@@ -869,7 +909,7 @@ pub(super) fn page_charts(
     page_shapes_with_charts(content, frame, resources).2
 }
 
-fn concat_matrix(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
+pub(super) fn concat_matrix(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
     let [g, h, i, j, k, l] = m;
     let [a, b, c, d, e, f] = n;
     [
@@ -882,7 +922,7 @@ fn concat_matrix(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
     ]
 }
 
-fn transform_point(m: [f32; 6], x: f32, y: f32) -> Option<[f32; 2]> {
+pub(super) fn transform_point(m: [f32; 6], x: f32, y: f32) -> Option<[f32; 2]> {
     let p = [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
     p.iter()
         .all(|v| v.is_finite() && v.abs() < 1_000_000.0)
@@ -1876,7 +1916,31 @@ fn detect_grids(edges: &[Edge]) -> Vec<Grid> {
             {
                 continue;
             }
-            grids.push(Grid { xs, ys });
+            // A shared group label above several fields stops the inner
+            // rules precisely one row short of the top. Do not mistake
+            // isolated ticks or dividers spanning a few rows for columns.
+            let mut group_xs = Vec::new();
+            if ys.len() >= 5 {
+                let mut extra = verticals
+                    .iter()
+                    .filter(|e| {
+                        e.start <= ys[0] + TOLERANCE
+                            && (e.end - ys[ys.len() - 2]).abs() <= TOLERANCE
+                    })
+                    .map(|e| e.position)
+                    .collect::<Vec<_>>();
+                if !extra.is_empty()
+                    && xs.len() + extra.len() <= 33
+                    && (xs.len() + extra.len() - 1) * (ys.len() - 1) <= 4096
+                {
+                    extra.extend_from_slice(&xs);
+                    extra.sort_by(f32::total_cmp);
+                    if extra.windows(2).all(|w| w[1] - w[0] >= 4.) {
+                        group_xs = std::mem::replace(&mut xs, extra);
+                    }
+                }
+            }
+            grids.push(Grid { xs, ys, group_xs });
             if grids.len() > 32 {
                 return Vec::new();
             }
@@ -1991,6 +2055,7 @@ pub(super) fn form_tables(
     content: &Content,
     frame: Frame,
     charts: &[Chart],
+    marks: &mut PageMarks,
 ) -> (Vec<Grid>, Vec<HorizontalBand>) {
     if content.operations.len() > 200_000 {
         return (Vec::new(), Vec::new());
@@ -2224,6 +2289,7 @@ pub(super) fn form_tables(
                     continue;
                 };
                 let merged = merge(raw_edges);
+                marks.add_rules(&merged);
                 let form_grids = detect_grids(&merged);
                 let form_bands = detect_horizontal_bands(&merged, &form_grids, charts);
                 grids.extend(form_grids);

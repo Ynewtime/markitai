@@ -48,6 +48,15 @@ pub(super) struct Line {
 }
 
 impl Line {
+    pub(super) fn needs_check(text: &str) -> bool {
+        text.bytes().any(|c| {
+            matches!(
+                c,
+                b'*' | b'_' | b'~' | b'`' | b'\\' | b'<' | b'&' | b'!' | b'[' | b']'
+            )
+        })
+    }
+
     pub(super) fn markup(&mut self, text: &str) {
         self.push(text, None);
     }
@@ -109,12 +118,7 @@ impl Line {
         for (text, kind) in &self.pieces {
             bytes += text.len();
             if kind.is_some() && !needs_check {
-                needs_check = text.bytes().any(|c| {
-                    matches!(
-                        c,
-                        b'*' | b'_' | b'~' | b'`' | b'\\' | b'<' | b'&' | b'!' | b'[' | b']'
-                    )
-                });
+                needs_check = Self::needs_check(text);
             }
         }
         if !needs_check {

@@ -2538,6 +2538,7 @@ pub(crate) fn read_page_runs(
                                         text_leading,
                                         text_paint.clone(),
                                         fill_is_white,
+                                        &xobjects,
                                         &mut cmap_decisions,
                                         style_cache,
                                         form_budget,

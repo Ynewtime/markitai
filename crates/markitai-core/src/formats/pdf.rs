@@ -20,6 +20,8 @@ mod geometry;
 pub(crate) mod glyph_check;
 #[path = "pdf/layout.rs"]
 mod layout;
+#[path = "pdf/navigation.rs"]
+mod navigation;
 #[path = "pdf/ocr_layer.rs"]
 mod ocr_layer;
 #[cfg(test)]
@@ -321,6 +323,8 @@ struct GraphicsState {
     /// scales with `Tm` (Quartz) or `cm` still prints at the product.
     ctm_scale: f32,
     text_scale: f32,
+    matrix: [f32; 6],
+    fill: Option<[u8; 3]>,
     white_fill: bool,
     white_stroke: bool,
     fill_alpha: f32,
@@ -337,6 +341,8 @@ impl Default for GraphicsState {
             font_size: 12.0,
             ctm_scale: 1.0,
             text_scale: 1.0,
+            matrix: sanitize::contrast::IDENTITY,
+            fill: Some([0; 3]),
             white_fill: false,
             white_stroke: false,
             fill_alpha: 1.0,
@@ -380,6 +386,8 @@ impl GraphicsState {
 struct Background<'a> {
     bytes: &'a [u8],
     session: Option<Option<crate::pdf_raster::PdfRasterSession>>,
+    ink_enabled: bool,
+    ink_pages: BTreeSet<u32>,
     pages: BTreeMap<u32, Option<image::RgbImage>>,
 }
 
@@ -390,12 +398,15 @@ fn luminance([r, g, b]: [u8; 3]) -> f32 {
 
 impl<'a> Background<'a> {
     const DPI: f64 = 36.;
+    const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
     /// Luminance above which text is near-white, and so is a page under it.
     const WHITE: f32 = 0.95;
 
     fn new(bytes: &'a [u8]) -> Self {
         Self {
             bytes,
+            ink_enabled: false,
+            ink_pages: BTreeSet::new(),
             session: None,
             pages: BTreeMap::new(),
         }
@@ -404,9 +415,8 @@ impl<'a> Background<'a> {
     // Keep only small, successful previews after checking the title.
     // Release the raster session before processing any further assets.
     fn finish_title(&mut self) {
-        const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
         self.session = None;
-        let mut remaining = MAX_PREVIEW_BYTES;
+        let mut remaining = Self::MAX_PREVIEW_BYTES;
         self.pages.retain(|_, image| {
             let Some(image) = image else { return false };
             if image.as_raw().len() > remaining {
@@ -439,6 +449,17 @@ impl<'a> Background<'a> {
 
     /// The mean luminance of what the page shows under the item's box.
     fn under(&mut self, item: &pdf_inspector::TextItem, frame: &geometry::Frame) -> Option<f32> {
+        self.under_rotated(item, frame, 0)
+    }
+
+    /// Text coordinates in a rotation-normalized probe are in
+    /// the unrotated frame. Undo the display rotation exactly once.
+    fn under_rotated(
+        &mut self,
+        item: &pdf_inspector::TextItem,
+        frame: &geometry::Frame,
+        angle: i64,
+    ) -> Option<f32> {
         let bytes = self.bytes;
         let image = self
             .pages
@@ -450,10 +471,22 @@ impl<'a> Background<'a> {
                     .as_ref()?;
                 // Item boxes are in the unrotated visible page box.
                 let (width, height) = session.page_size(item.page as usize).ok()?;
-                ((width as f32 - frame.width).abs() < 1.
-                    && (height as f32 - frame.height).abs() < 1.)
-                    .then(|| session.render(item.page as usize, Self::DPI).ok())
-                    .flatten()
+                let (w, h) = if matches!(angle, 90 | 270) {
+                    (height, width)
+                } else {
+                    (width, height)
+                };
+                if (w as f32 - frame.width).abs() >= 1. || (h as f32 - frame.height).abs() >= 1. {
+                    return None;
+                }
+                let rgb = session.render(item.page as usize, Self::DPI).ok()?;
+                Some(match angle {
+                    90 => image::imageops::rotate270(&rgb),
+                    180 => image::imageops::rotate180(&rgb),
+                    270 => image::imageops::rotate90(&rgb),
+                    0 => rgb,
+                    _ => return None,
+                })
             })
             .as_ref()?;
         let scale = (Self::DPI / 72.) as f32;
@@ -479,6 +512,7 @@ impl<'a> Background<'a> {
 #[derive(Default)]
 struct PageInspection {
     images: Vec<ObjectId>,
+    panels: sanitize::contrast::Panels,
     signals: BTreeSet<&'static str>,
     visibility_unknown: BTreeSet<&'static str>,
     warnings: Vec<String>,
@@ -559,6 +593,7 @@ fn inspect_operations(
     depth: usize,
     out: &mut PageInspection,
 ) {
+    let mut path = sanitize::contrast::Path::default();
     let mut states = Vec::new();
     for operation in &content.operations {
         let last = operation.operands.last();
@@ -576,6 +611,10 @@ fn inspect_operations(
                 if let Some(saved) = states.pop() {
                     state = saved;
                 }
+            }
+            "re" | "m" | "l" | "c" | "v" | "y" | "n" | "s" | "S" | "f" | "F" | "f*" | "B"
+            | "B*" | "b" | "b*" => {
+                path.visit(operation, &state, &mut out.panels);
             }
             "scn" | "SCN" if name.is_some() => {
                 state.apply_paint(pdf, resources, operation);
@@ -642,6 +681,12 @@ fn inspect_operations(
                             .ok()
                             .and_then(|matrix| matrix_scale(matrix))
                         {
+                            if let Ok(values) =
+                                stream.dict.get(b"Matrix").and_then(Object::as_array)
+                            {
+                                form_state.matrix =
+                                    sanitize::contrast::matrix(form_state.matrix, values);
+                            }
                             form_state.ctm_scale *= scale;
                         }
                         match decoded(stream) {
@@ -741,7 +786,7 @@ pub(crate) struct PdfPage {
     pub asset_names: Vec<String>,
     /// Where each asset goes in the page's text, for those placed by
     /// position; the others follow the text.
-    image_places: BTreeMap<String, placement::Place>,
+    image_places: BTreeMap<String, placement::Placement>,
     pub asset_ocr: BTreeMap<String, String>,
     pub screenshot_name: Option<String>,
     pub visibility_suspect: bool,
@@ -881,6 +926,9 @@ pub(crate) struct PdfPages {
     /// readable pages. They keep their page markers.
     separators: BTreeSet<usize>,
     /// Pages whose visibility inspection went unread or encountered unknown paint.
+    /// Links may cross the boundary between a filtered page and an
+    /// unchanged one. Delay anchor placement until both bodies are final.
+    anchors: BTreeMap<u32, Vec<layout::links::DestAnchor>>,
     unverified_visibility: BTreeSet<u32>,
 }
 
@@ -1049,6 +1097,10 @@ impl PdfPages {
                 shown.insert(name.clone());
                 let mut image =
                     format!("![Image on page {}](.markitai/assets/{name})", page.number);
+                let placement = page.image_places.remove(&name).unwrap_or_default();
+                if !scan && let Some(href) = placement.link {
+                    image = format!("[{image}]({href})");
+                }
                 if let Some(text) = page
                     .asset_ocr
                     .get(&name)
@@ -1057,7 +1109,7 @@ impl PdfPages {
                     image.push_str("\n\n");
                     image.push_str(text.trim());
                 }
-                let at = match page.image_places.remove(&name) {
+                let at = match placement.at {
                     Some(placement::Place::Start) if section.len() > marker_len(&section) => {
                         leading.push_str(&image);
                         leading.push_str("\n\n");
@@ -1163,6 +1215,7 @@ impl PdfPages {
         // title the output and the LLM read.
         document.markdown = sections.join("\n\n");
         radicals::fold_in_place(&mut document.markdown);
+        navigation::portable_links(&mut document.markdown);
         if let Some(serde_json::Value::String(title)) = document.metadata.get_mut("title") {
             radicals::fold_in_place(title);
         }
@@ -1387,7 +1440,7 @@ fn collect_page_vocab(md: &str, words: &mut HashSet<String>, hyphenated: &mut Ha
             fence = Some(delim);
             continue;
         }
-        observe_words(line, true, words, hyphenated);
+        observe_words(line, true, words, hyphenated, None);
     }
 }
 
@@ -1400,6 +1453,7 @@ fn observe_words(
     markdown: bool,
     words: &mut HashSet<String>,
     hyphenated: &mut HashSet<String>,
+    mut capitals: Option<&mut HashSet<String>>,
 ) {
     let mut chars = text.char_indices().peekable();
     while let Some((start, ch)) = chars.next() {
@@ -1446,6 +1500,16 @@ fn observe_words(
                 .strip_suffix(' ')
                 .and_then(|s| s.strip_suffix(['-', '\u{2010}']))
                 .is_some_and(|s| s.ends_with(char::is_alphabetic));
+        if let Some(capitals) = capitals.as_deref_mut()
+            && (4..=16).contains(&len)
+            && !prefix
+            && !suffix
+            && ch.is_ascii_uppercase()
+            && word.bytes().all(|b| b.is_ascii_uppercase())
+            && !capitals.contains(word)
+        {
+            capitals.insert(word.to_owned());
+        }
         if (3..=40).contains(&len) && !prefix && !suffix && !words.contains(word) {
             // Preserve the original per-character mapping (including Greek sigma).
             words.insert(if word.is_ascii() {
@@ -2646,9 +2710,22 @@ fn extract_pages_policy(
         // nothing unknown, which no policy filters, so `remove` keeps them:
         // a page with nothing to leave out reads as under `warn`.
         let mut background = Background::new(bytes);
+        background.ink_enabled = mode != sanitize::Mode::Off;
         let (mut pages, source) =
-            extract_pages_inner(bytes, max_pages, Some(&mut background), trust)?;
+            extract_pages_inner(bytes, max_pages, Some(&mut background), true, trust)?;
         sanitize::apply(background, max_pages, mode, &mut pages, trust, source)?;
+        if !pages.anchors.is_empty() {
+            let mut page_refs: Vec<(u32, &mut String)> = pages
+                .pages
+                .iter_mut()
+                .map(|p| (p.number as u32, &mut p.markdown))
+                .collect();
+            layout::links::inject_anchors_and_clean(&mut page_refs, &pages.anchors);
+        }
+        for page in &mut pages.pages {
+            layout::links::citation_brackets(&mut page.markdown);
+        }
+        pages.anchors.clear();
         Ok(pages)
     })
 }
@@ -2670,15 +2747,55 @@ pub(crate) fn extract_pages_with_config(bytes: &[u8], cfg: &serde_json::Value) -
     configured_pages(bytes, None, cfg)
 }
 
+/// Each worker owns its font cache and shares the caller's decompression
+/// budget. Results are installed in physical page order, so thread timing
+/// cannot decide which pages fit in the reader's cache. Allow at most
+/// twelve jobs across active workers and channel slots.
+fn prepare_in_order<T: Send, W: FnMut(u32, ObjectId) -> T + Send>(
+    pages: &BTreeMap<u32, ObjectId>,
+    workers: usize,
+    setup: impl Fn() -> W,
+    mut accept: impl FnMut(T),
+) {
+    let entries: Vec<_> = pages.iter().map(|(&n, &id)| (n, id)).collect();
+    let budget = lopdf::current_decompress_budget();
+    std::thread::scope(|scope| {
+        let mut receivers = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            let (tx, rx) = std::sync::mpsc::sync_channel(if workers > 4 { 1 } else { 2 });
+            receivers.push(rx);
+            let budget = budget.clone();
+            let entries = &entries;
+            let mut work = setup();
+            scope.spawn(move || {
+                lopdf::with_current_decompress_budget(budget, || {
+                    for &(n, id) in entries.iter().skip(worker).step_by(workers) {
+                        if tx.send(work(n, id)).is_err() {
+                            break;
+                        }
+                    }
+                })
+            });
+        }
+        for index in 0..entries.len() {
+            accept(
+                receivers[index % workers]
+                    .recv()
+                    .expect("page inspection worker"),
+            );
+        }
+    });
+}
+
 /// The first read checks the title against the original page. The second
 /// read of filtered pages uses neither its background nor its assets.
 fn extract_pages_inner(
     bytes: &[u8],
     max_pages: Option<usize>,
-    title_background: Option<&mut Background<'_>>,
+    mut title_background: Option<&mut Background<'_>>,
+    first_read: bool,
     trust: &Trust,
 ) -> Result<(PdfPages, Option<lopdf::Document>)> {
-    let first_read = title_background.is_some();
     // One parse of the file serves the page reader, the layout reader and,
     // when the reader's document is what lopdf alone makes of the bytes,
     // this module's own inspection; otherwise that inspection loads the
@@ -2759,13 +2876,18 @@ fn extract_pages_inner(
         let (inspection, content) = inspect_page(pdf, id);
         let mut page_shapes = None;
         let mut page_charts = Vec::new();
-        if inspection.signals.is_empty()
+        let filtered = !first_read
+            && inspection.signals.len() == 1
+            && inspection.signals.contains(INVISIBLE_RENDERING)
+            && !inspection.incomplete
+            && inspection.visibility_unknown.is_empty();
+        if (inspection.signals.is_empty() || filtered)
             && inspection.warnings.is_empty()
             && let Some(frame) = geometry::frame(pdf, id)
             && let Some(content) = content.as_ref()
         {
             let resources = geometry::rule_resources(pdf, id);
-            let (mut grids, mut bands, marks, charts) =
+            let (mut grids, mut bands, mut marks, charts) =
                 geometry::page_shapes_and_bands(&content.operations, frame, &resources);
             let mut chart_rects = charts.clone();
             if first_read && !inspection.incomplete && inspection.visibility_unknown.is_empty() {
@@ -2792,8 +2914,14 @@ fn extract_pages_inner(
                 page_charts = combined;
             }
             if !inspection.incomplete && inspection.visibility_unknown.is_empty() {
-                let (form_grids, form_bands) =
-                    geometry::form_tables(pdf, id, &content.operations, frame, &chart_rects);
+                let (form_grids, form_bands) = geometry::form_tables(
+                    pdf,
+                    id,
+                    &content.operations,
+                    frame,
+                    &chart_rects,
+                    &mut marks,
+                );
                 grids.extend(form_grids);
                 bands.extend(form_bands);
             }
@@ -2811,7 +2939,11 @@ fn extract_pages_inner(
     let parallel_workers =
         if page_ids.len() >= 16 || (page_ids.len() >= 4 && bytes.len() >= 64 * 1024) {
             crate::available_parallelism()
-                .min(4)
+                .min(if page_ids.len() >= 24 && bytes.len() <= 12 * 1024 * 1024 {
+                    6
+                } else {
+                    4
+                })
                 .min(page_ids.len().div_ceil(2))
         } else {
             1
@@ -2831,56 +2963,30 @@ fn extract_pages_inner(
         inspections.insert(page.number, page.inspection);
     };
     if parallel_workers > 1 {
-        let entries: Vec<(u32, ObjectId)> = page_ids.iter().map(|(&n, &id)| (n, id)).collect();
-        let budget = lopdf::current_decompress_budget();
-        // Round-robin pages across workers with a small bounded channel per
-        // worker so decoded `PageContent` buffers are consumed and dropped in
-        // exact page order as workers run, bounding peak memory.
-        std::thread::scope(|scope| {
-            let mut receivers = Vec::with_capacity(parallel_workers);
-            let mut handles = Vec::with_capacity(parallel_workers);
-            for worker in 0..parallel_workers {
-                let (tx, rx) = std::sync::mpsc::sync_channel(2);
-                receivers.push(rx);
-                let budget = budget.clone();
-                let entries = &entries;
-                let inspect_one = &inspect_one;
+        prepare_in_order(
+            &page_ids,
+            parallel_workers,
+            || {
                 let mut reader = shared.map(pdf_inspector::LoadedPdf::page_run_reader);
-                handles.push(scope.spawn(move || {
-                    lopdf::with_current_decompress_budget(budget, || {
-                        for &(number, id) in entries.iter().skip(worker).step_by(parallel_workers) {
-                            let mut page = inspect_one(number, id);
-                            // Decode while the operations are local. The bounded channel
-                            // carries the smaller runs, never the page's stream or tree.
-                            let runs = page.content.take().and_then(|content| {
-                                reader.as_mut()?.read(
-                                    number,
-                                    id,
-                                    &content.streams,
-                                    &content.operations,
-                                )
-                            });
-                            if tx.send((page, runs)).is_err() {
-                                break;
-                            }
-                        }
+                let inspect = &inspect_one;
+                move |number, id| {
+                    let mut page = inspect(number, id);
+                    // Only send runs, never the page's stream or operation tree.
+                    let runs = page.content.take().and_then(|content| {
+                        reader
+                            .as_mut()?
+                            .read(number, id, &content.streams, &content.operations)
                     });
-                }));
-            }
-            for index in 0..entries.len() {
-                let (page, runs) = receivers[index % parallel_workers]
-                    .recv()
-                    .expect("page inspection worker");
+                    (page, runs)
+                }
+            },
+            |(page, runs)| {
                 if let (Some(loaded), Some(runs)) = (shared, runs) {
                     loaded.keep_prepared_runs(runs);
                 }
                 consume(page);
-            }
-            drop(receivers);
-            for handle in handles {
-                handle.join().expect("page inspection worker");
-            }
-        });
+            },
+        );
     } else {
         for (&number, &id) in &page_ids {
             consume(inspect_one(number, id));
@@ -2889,7 +2995,7 @@ fn extract_pages_inner(
     let painted = |page: u32| {
         shapes
             .get(&page)
-            .map(|(frame, grids, _, marks)| reader_marks(*frame, grids, marks))
+            .map(|(frame, grids, _, marks)| reader_marks(*frame, grids, &marks.bullets))
             .unwrap_or_default()
     };
     // A file the reader cannot load fails each reading with the load's error.
@@ -3077,7 +3183,32 @@ fn extract_pages_inner(
     let mut positioned_pages = layout_pages.clone();
     positioned_pages.extend(&image_pages);
     positioned_pages.extend(&title_pages);
-    let positioned = match &loaded {
+    let mut ink_only = HashSet::new();
+    if title_background.as_ref().is_some_and(|b| b.ink_enabled) {
+        for (&n, p) in &inspections {
+            if p.panels.present() && positioned_pages.insert(n) {
+                ink_only.insert(n);
+            }
+        }
+    }
+    // A page kept on the baseline reader (for example because it has
+    // complex paint) can still have ordinary visible link annotations.
+    let mut annotation_only = HashSet::new();
+    let mut remaining = 16_384;
+    for (&n, &id) in &page_ids {
+        if !positioned_pages.contains(&n)
+            && layout::links::external::has_web_link(pdf, id, &mut remaining)
+            && geometry::frame(pdf, id).is_some()
+            && pages
+                .get(&n)
+                .is_some_and(|p| !p.needs_ocr && !p.markdown.is_empty())
+            && !layer_checks.contains_key(&n)
+        {
+            annotation_only.insert(n);
+            positioned_pages.insert(n);
+        }
+    }
+    let mut positioned = match &loaded {
         Ok(loaded) if !positioned_pages.is_empty() => loaded
             .text_with_positions_and_rotations(
                 Some(&positioned_pages),
@@ -3091,7 +3222,62 @@ fn extract_pages_inner(
     let mut prominent_title = None;
     let mut layout = None;
     let mut internal_anchors = BTreeMap::new();
-    if let Some((all_items, rotations)) = positioned {
+    let mut imprint_candidates = BTreeMap::new();
+    if let Some((items, rotations)) = positioned.as_mut() {
+        // The reader emits page runs contiguously. If that ever
+        // changes, refrain from matching a partial page.
+        let mut unrefined = BTreeMap::new();
+        for part in items.chunk_by(|a, b| a.page == b.page) {
+            let n = part[0].page;
+            if n > 1
+                && page_ids.len() >= 3
+                && !rotations.contains_key(&n)
+                && let Some(label) = layout::book::outer_label(n, part)
+            {
+                imprint_candidates.insert(n, label);
+            }
+            if !layout_pages.contains(&n)
+                && !rotations.contains_key(&n)
+                && !layer_checks.contains_key(&n)
+            {
+                unrefined
+                    .entry(n)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(part));
+            }
+        }
+        for (n, annotations) in unrefined {
+            if let Some(items) = annotations
+                && let Some(page) = pages.get_mut(&n)
+                && !page.needs_ocr
+            {
+                layout::links::external::restore(&mut page.markdown, items);
+            }
+        }
+        if !annotation_only.is_empty() {
+            positioned_pages.retain(|n| !annotation_only.contains(n));
+            rotations.retain(|n, _| !annotation_only.contains(n));
+            items.retain(|t| !annotation_only.contains(&t.page));
+        }
+    }
+    if let Some(background) = title_background.as_deref_mut()
+        && background.ink_enabled
+        && let Some((items, rotations)) = positioned.as_mut()
+    {
+        background.ink_pages =
+            sanitize::contrast::select(background, pdf, &page_ids, &inspections, items);
+        // Adding verification-only pages must not affect links, running
+        // headers or the ordinary layout pass on any other page.
+        if !ink_only.is_empty() {
+            positioned_pages.retain(|n| !ink_only.contains(n));
+            rotations.retain(|n, _| !ink_only.contains(n));
+            items.retain(|t| !ink_only.contains(&t.page));
+        }
+    }
+    if let Some((mut all_items, rotations)) = positioned {
+        if !first_read {
+            all_items.retain(|i| !matches!(i.render_mode, Some(3 | 7)));
+        }
         cached_rotations.extend(rotations.keys().copied());
         let page_frames: BTreeMap<u32, geometry::Frame> = page_geometry
             .iter()
@@ -3126,12 +3312,23 @@ fn extract_pages_inner(
             background.finish_title();
         }
         if !layout_pages.is_empty() {
+            let mut targets = BTreeMap::<u32, Vec<pdf_inspector::TextItem>>::new();
             let mut layout_items = if layout_pages.len() == positioned_pages.len() {
                 all_items
             } else {
                 all_items
                     .into_iter()
-                    .filter(|item| layout_pages.contains(&item.page))
+                    .filter_map(|item| {
+                        if layout_pages.contains(&item.page) {
+                            return Some(item);
+                        }
+                        if internal_anchors.contains_key(&item.page)
+                            && !rotations.contains_key(&item.page)
+                        {
+                            targets.entry(item.page).or_default().push(item);
+                        }
+                        None
+                    })
                     .collect()
             };
             layout_items.extend(
@@ -3145,7 +3342,18 @@ fn extract_pages_inner(
                     built.set_outline(
                         internal.outline,
                         prominent_title.as_deref().or(info_title.as_deref()),
+                        page_geometry.get(&1).map(|entry| entry.0),
                     );
+                    // A graphic can preclude full layout. On a linked
+                    // destination limit the change to the level of an
+                    // existing, uniquely printed numbered section.
+                    for (n, runs) in targets {
+                        if let Some(page) = pages.get_mut(&n)
+                            && !page.needs_ocr
+                        {
+                            built.numbered_targets(&runs, &mut page.markdown);
+                        }
+                    }
                     layout = Some(built);
                 }
                 Err(reason) => {
@@ -3325,6 +3533,20 @@ fn extract_pages_inner(
                 asset_names.push(name.clone());
             }
         }
+        // Compare only assets that can actually be emitted. A mask or
+        // an unsupported shadow behind a logo has no independent link.
+        let mut unique = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        for link in places.values().filter_map(|place| place.link.as_ref()) {
+            if !unique.insert(link.clone()) {
+                ambiguous.insert(link.clone());
+            }
+        }
+        for place in places.values_mut() {
+            if place.link.as_ref().is_some_and(|l| ambiguous.contains(l)) {
+                place.link = None;
+            }
+        }
         let (layer_failure, layer_kept) = layer_verdicts
             .remove(&number)
             .map_or((None, None), |(failure, kept)| (Some(failure), kept));
@@ -3413,12 +3635,30 @@ fn extract_pages_inner(
             }
         }
     }
-    if !internal_anchors.is_empty() {
-        let mut page_refs: Vec<(u32, &mut String)> = extracted_pages
-            .iter_mut()
-            .map(|p| (p.number as u32, &mut p.markdown))
-            .collect();
-        layout::links::inject_anchors_and_clean(&mut page_refs, &internal_anchors);
+    if let Some(page) = extracted_pages.first_mut()
+        && page.number == 1
+        && !page.needs_ocr
+        && page.ocr_layer.is_none()
+        && let Some(items) = layout.as_ref().and_then(|l| l.page_items(1))
+    {
+        layout::fields::restore(&mut page.markdown, items);
+    }
+    if let Some(layout) = layout.as_ref() {
+        for page in &mut extracted_pages {
+            if !page.needs_ocr && page.ocr_layer.is_none() {
+                layout.publication(
+                    page.number as u32,
+                    &mut page.markdown,
+                    imprint_candidates
+                        .get(&(page.number as u32))
+                        .map(String::as_str),
+                );
+                if let Some(items) = layout.page_items(page.number as u32) {
+                    layout::paired_tables::decimal_rows(&mut page.markdown, items);
+                    layout::links::external::restore(&mut page.markdown, items);
+                }
+            }
+        }
     }
     // Reviewers' comments follow their pages.
     let comments = if first_read {
@@ -3481,6 +3721,7 @@ fn extract_pages_inner(
         }
     });
     let pages = PdfPages {
+        anchors: internal_anchors,
         pages: extracted_pages,
         keep_table_pages: false,
         separators,
@@ -4073,6 +4314,7 @@ mod tests {
             height: 600.,
         };
         let grid = geometry::Grid {
+            group_xs: Vec::new(),
             xs: vec![10., 60., 200.],
             ys: vec![300., 320., 340.],
         };
@@ -4156,7 +4398,13 @@ mod tests {
         );
         assert_eq!(compounds, ["high-level".to_owned()].into());
         words.clear();
-        observe_words("split- ting café‐  ", false, &mut words, &mut compounds);
+        observe_words(
+            "split- ting café‐  ",
+            false,
+            &mut words,
+            &mut compounds,
+            None,
+        );
         assert_eq!(words, ["split", "ting"].map(String::from).into());
     }
 
@@ -4501,15 +4749,7 @@ mod tests {
         }
         .encode()
         .unwrap();
-        let mut output = PageInspection {
-            images: Vec::new(),
-            signals: BTreeSet::new(),
-            visibility_unknown: BTreeSet::new(),
-            warnings: Vec::new(),
-            incomplete: false,
-            inspected_bytes: 0,
-            inspected_streams: 0,
-        };
+        let mut output = PageInspection::default();
         let _ = inspect_content(
             &pdf,
             &content,

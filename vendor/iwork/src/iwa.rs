@@ -129,72 +129,79 @@ pub fn parse(data: &[u8]) -> Result<Vec<ArchiveObject>, String> {
         let info_len = reader.varint()? as usize;
         let info = Message::decode(reader.take(info_len)?)?;
 
-        let mut identifier = 0u64;
-        let mut messages = Vec::new();
-        let mut extra = Vec::new();
-        let mut claimed = 0usize;
+        objects.push(read_object(&mut reader, &info)?);
+    }
+    Ok(objects)
+}
 
-        for field in &info.fields {
-            match (field.number, &field.value) {
-                (1, Value::Varint(v)) => identifier = *v,
-                (2, Value::Bytes(raw)) => {
-                    let mi = Message::decode(raw)?;
-                    let mut message_type = 0u32;
-                    let mut version = Vec::new();
-                    let mut len = 0usize;
-                    let mut mi_extra = Vec::new();
-                    for f in &mi.fields {
-                        match (f.number, &f.value) {
-                            (1, Value::Varint(v)) => message_type = *v as u32,
-                            (2, Value::Bytes(b)) => {
-                                let mut r = Reader::new(b);
-                                while !r.done() {
-                                    version.push(r.varint()? as u32);
-                                }
+/// markitai: read one object's messages after its ArchiveInfo has been
+/// checked by the caller. The reader points to this object's first payload.
+pub fn read_object(reader: &mut Reader<'_>, info: &Message) -> Result<ArchiveObject, String> {
+    let mut identifier = 0u64;
+    let mut messages = Vec::new();
+    let mut extra = Vec::new();
+    let mut claimed = 0usize;
+
+    for field in &info.fields {
+        match (field.number, &field.value) {
+            (1, Value::Varint(v)) => identifier = *v,
+            (2, Value::Bytes(raw)) => {
+                let mi = Message::decode(raw)?;
+                let mut message_type = 0u32;
+                let mut version = Vec::new();
+                let mut len = 0usize;
+                let mut mi_extra = Vec::new();
+                for f in &mi.fields {
+                    match (f.number, &f.value) {
+                        (1, Value::Varint(v)) => message_type = *v as u32,
+                        (2, Value::Bytes(b)) => {
+                            let mut r = Reader::new(b);
+                            while !r.done() {
+                                version.push(r.varint()? as u32);
                             }
-                            (3, Value::Varint(v)) => len = *v as usize,
-                            _ => mi_extra.push(f.clone()),
                         }
+                        (3, Value::Varint(v)) => {
+                            len = usize::try_from(*v).map_err(|_| "IWA message length overflow")?
+                        }
+                        _ => mi_extra.push(f.clone()),
                     }
-                    // `length` is a varint out of the file and the payload it
-                    // describes has to be *in* the file: a stream saying its
-                    // next message is 2^60 bytes long would otherwise be a
-                    // request to allocate 2^60 bytes, and the reader would die
-                    // of a corrupt integer rather than report one. The bytes
-                    // are read below; this only refuses to reserve room for
-                    // more than the stream can possibly hold.
-                    let remaining = stream.len() - reader.pos;
-                    claimed = claimed.saturating_add(len);
-                    if claimed > remaining {
-                        return Err(format!(
-                            "object {identifier}: its messages claim {claimed} bytes of payload \
-                             and {remaining} remain in the stream"
-                        ));
-                    }
-                    messages.push(ArchiveMessage {
-                        message_type,
-                        version,
-                        extra: mi_extra,
-                        payload: vec![0; len],
-                    });
                 }
-                _ => extra.push(field.clone()),
+                // `length` is a varint out of the file and the payload it
+                // describes has to be *in* the file: a stream saying its
+                // next message is 2^60 bytes long would otherwise be a
+                // request to allocate 2^60 bytes, and the reader would die
+                // of a corrupt integer rather than report one. The bytes
+                // are read below; this only refuses to reserve room for
+                // more than the stream can possibly hold.
+                let remaining = reader.buf.len().saturating_sub(reader.pos);
+                claimed = claimed.saturating_add(len);
+                if claimed > remaining {
+                    return Err(format!(
+                        "object {identifier}: its messages claim {claimed} bytes of payload \
+                         and {remaining} remain in the stream"
+                    ));
+                }
+                messages.push(ArchiveMessage {
+                    message_type,
+                    version,
+                    extra: mi_extra,
+                    payload: vec![0; len],
+                });
             }
+            _ => extra.push(field.clone()),
         }
-
-        for message in &mut messages {
-            let len = message.payload.len();
-            message.payload.copy_from_slice(reader.take(len)?);
-        }
-
-        objects.push(ArchiveObject {
-            identifier,
-            messages,
-            extra,
-        });
     }
 
-    Ok(objects)
+    for message in &mut messages {
+        let len = message.payload.len();
+        message.payload.copy_from_slice(reader.take(len)?);
+    }
+
+    Ok(ArchiveObject {
+        identifier,
+        messages,
+        extra,
+    })
 }
 
 /// Frame objects into an object stream, without compressing it.

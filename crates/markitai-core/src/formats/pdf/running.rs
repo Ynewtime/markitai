@@ -230,6 +230,122 @@ fn extreme_line<'a>(
     Some((line, rest))
 }
 
+/// A numbered line at the very bottom can bridge two otherwise independent
+/// columns. Wait for opposite outside folios and the exact same text at
+/// the opposite end on at least three pages. Also require the middle part
+/// to recur: never suppress a one-off note in this band.
+pub(super) fn facing_feet<'a>(
+    pages: &'a BTreeMap<u32, Vec<pdf_inspector::TextItem>>,
+    geometry: &BTreeMap<u32, geometry::PageGeometry>,
+) -> Vec<&'a pdf_inspector::TextItem> {
+    let mut found = Vec::new();
+    if pages.len() < 3 {
+        return found;
+    }
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for (&page, items) in pages {
+        let Some((frame, ..)) = geometry.get(&page) else {
+            continue;
+        };
+        let Some((mut line, mut rest)) = extreme_line(Edge::Bottom, items, frame) else {
+            continue;
+        };
+        let mut wrap = None;
+        if let [tail] = &*line
+            && tail.y < frame.height * 0.055
+            && tail.font_size > 0.
+            && (tail.x + tail.width * 0.5 - frame.width * 0.5).abs() < frame.width * 0.08
+            && tail.text.chars().any(char::is_alphabetic)
+            && tail.text.len() <= 96
+        {
+            let top = rest
+                .iter()
+                .map(|i| i.y)
+                .reduce(f32::min)
+                .unwrap_or(f32::INFINITY);
+            if (0.9..=1.5).contains(&((top - tail.y) / tail.font_size)) {
+                wrap = Some(*tail);
+                (line, rest) = rest
+                    .into_iter()
+                    .partition(|t| (t.y - top).abs() < t.font_size * 0.2);
+                line.sort_by(|a, b| a.x.total_cmp(&b.x));
+            }
+        }
+        if line.len() < 2
+            || line.len() > 10
+            || rest.is_empty()
+            || line[0].y > frame.height * 0.08
+            || line[0].x > frame.width * 0.2
+            || line
+                .last()
+                .is_none_or(|t| t.x + t.width < frame.width * 0.8)
+        {
+            continue;
+        }
+        let size = line.iter().map(|t| t.font_size).fold(1., f32::max);
+        if rest.iter().any(|i| i.y - line[0].y < 1.5 * size)
+            || line
+                .windows(2)
+                .filter(|p| p[1].x - p[0].x - p[0].width > 3. * size)
+                .count()
+                < 2.min(line.len() - 1)
+                && wrap.is_none()
+        {
+            continue;
+        }
+        let first = line[0].text.trim();
+        let last = line[line.len() - 1].text.trim();
+        let (right, label) = if first.parse::<u32>() == Ok(page) {
+            (false, last)
+        } else if last.parse::<u32>() == Ok(page) {
+            (true, first)
+        } else {
+            continue;
+        };
+        let mut middle = line_text(&line[1..line.len() - 1]);
+        if let Some(tail) = wrap {
+            if line.len() < 3
+                || tail.x < line[0].x + line[0].width
+                || tail.x + tail.width > line[line.len() - 1].x
+            {
+                continue;
+            }
+            middle.push(' ');
+            middle.push_str(&tail.text);
+            line.push(tail);
+        }
+        if !LENGTH.contains(&label.chars().count())
+            || !label.chars().any(char::is_alphabetic)
+            || middle.len() > 192
+            || (!middle.is_empty() && !middle.chars().any(char::is_alphabetic))
+        {
+            continue;
+        }
+        groups
+            .entry((label, (line[0].y / 2.).round() as i32))
+            .or_default()
+            .push((middle, right, line));
+    }
+    for group in groups.into_values() {
+        if group.len() < 3
+            || !group.iter().any(|(_, right, _)| *right)
+            || !group.iter().any(|(_, right, _)| !*right)
+        {
+            continue;
+        }
+        let mut counts = HashMap::new();
+        for (middle, _, _) in &group {
+            *counts.entry(middle).or_insert(0usize) += 1;
+        }
+        for (middle, _, line) in &group {
+            if counts[middle] >= 2 {
+                found.extend(line.iter().copied());
+            }
+        }
+    }
+    found
+}
+
 /// A running line can look like three prose columns separated by large
 /// gaps. Identify the first run of such lines for the layout pass. This
 /// does not remove any text: the final Markdown still goes through `marked`.

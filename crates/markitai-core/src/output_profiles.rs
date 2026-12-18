@@ -48,6 +48,7 @@ pub(crate) fn without_markers(source: &str, pages: &[crate::PageSource]) -> Stri
     let (mut removed, mut skip_blank) = (false, false);
     let mut previous_page = None;
     let mut across_page = false;
+    let mut continued_contents = None;
     while let Some((line, literal)) = next_content(source, &mut cursor, &mut context) {
         if !literal
             && let Some(number) = line
@@ -60,6 +61,7 @@ pub(crate) fn without_markers(source: &str, pages: &[crate::PageSource]) -> Stri
             && number.bytes().any(|byte| byte != b'0')
         {
             removed = true;
+            continued_contents = None;
             let page = number.parse::<usize>().ok().filter(|&n| {
                 line.starts_with("<!-- Page number:")
                     && pages
@@ -72,8 +74,36 @@ pub(crate) fn without_markers(source: &str, pages: &[crate::PageSource]) -> Stri
             previous_page = page;
             skip_blank = at_break(&output);
         } else if !(skip_blank && !literal && line.trim().is_empty()) {
+            let mut line = line;
             if across_page && skip_blank && !literal {
-                join_pdf_break(&mut output, line, &source[cursor..]);
+                continued_contents = output
+                    .trim_end()
+                    .lines()
+                    .next_back()
+                    .and_then(contents_depth)
+                    .filter(|_| contents_depth(line).is_some());
+                if continued_contents.is_some() {
+                    let end = output.trim_end().len();
+                    let crlf = output.ends_with("\r\n");
+                    output.truncate(end);
+                    output.push_str(if crlf { "\r\n" } else { "\n" });
+                } else {
+                    join_pdf_break(&mut output, line, &source[cursor..]);
+                }
+            }
+            // Each marked page has to form a valid list on its own. Once
+            // the break goes away, a subsection can rejoin its parent.
+            if let Some(previous) = continued_contents {
+                // Four-space indentation in this uninterrupted list denotes
+                // a nested row. A blank or a fence ends that list.
+                if let Some(depth) = contents_depth(line) {
+                    let depth = depth.min(previous + 1);
+                    output.push_str(&"  ".repeat(depth));
+                    line = line.trim_start();
+                    continued_contents = Some(depth);
+                } else {
+                    continued_contents = None;
+                }
             }
             across_page = false;
             skip_blank = false;
@@ -93,6 +123,32 @@ pub(crate) fn without_markers(source: &str, pages: &[crate::PageSource]) -> Stri
         }
     }
     output
+}
+
+/// A linked contents entry with a printed folio and a section number.
+/// Do not infer depth from arbitrary prose or renumber an ordered list.
+fn contents_depth(line: &str) -> Option<usize> {
+    let line = line.trim().strip_prefix("- [")?;
+    let (label, tail) = line.rsplit_once("](#")?;
+    let (_, folio) = tail.rsplit_once(") — ")?;
+    folio.parse::<u32>().ok()?;
+    let number = label.split_once(' ')?.0.strip_suffix('.')?;
+    let mut parts = number.split('.');
+    let first = parts.next()?;
+    if first.parse::<u32>().is_err()
+        && !(first.len() == 1 && first.as_bytes()[0].is_ascii_uppercase())
+    {
+        return None;
+    }
+    let mut depth = 0;
+    for part in parts {
+        part.parse::<u32>().ok()?;
+        depth += 1;
+        if depth > 5 {
+            return None;
+        }
+    }
+    Some(depth)
 }
 
 fn join_pdf_break(output: &mut String, next: &str, rest: &str) {
@@ -2326,6 +2382,26 @@ mod tests {
         let mut source = "先<!-->中<!--->后 <!----> <!-- Page number: 4 -->".to_string();
         apply(&mut source, &mut Map::new(), &cfg);
         assert_eq!(source, "先<!-->中<!--->后 <!----> <!-- page: 4 -->");
+    }
+
+    #[test]
+    fn printed_contents_can_continue_in_the_middle_of_a_subsection() {
+        let mut pages: Vec<_> = (1..=2)
+            .map(|page| crate::PageSource {
+                page,
+                source: "text".into(),
+                reason: String::new(),
+            })
+            .collect();
+        let input = "<!-- Page number: 1 -->\n\n- [1. A](#1-a) — 3\n  - [1.1. B](#11-b) — 4\n\n<!-- Page number: 2 -->\n\n- [1.1.1. C](#111-c) — 4\n- [1.2. D](#12-d) — 5\n\nIntro";
+        let joined = without_markers(input, &pages);
+        assert!(
+            joined.contains("4\n    - [1.1.1. C](#111-c) — 4\n  - [1.2. D]"),
+            "{joined}"
+        );
+        pages[1].source = "ocr".into();
+        assert!(without_markers(input, &pages).contains("4\n\n- [1.1.1. C]"));
+        assert!(contents_depth("- [1.1. Adapt](https://example.org) — 5").is_none());
     }
 
     #[test]

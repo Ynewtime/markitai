@@ -1,9 +1,24 @@
 use crate::{Document, Error, Result};
 use encoding_rs::{BIG5, EUC_JP, EUC_KR, Encoding, GB18030, SHIFT_JIS};
 use serde_json::Value;
+use std::borrow::Cow;
 
-pub(super) fn decode(bytes: &[u8]) -> Result<String> {
-    decode_with(bytes, |_| None, false).map(|(text, _)| text)
+pub(super) fn decode(bytes: &[u8]) -> Result<Cow<'_, str>> {
+    decode_source(bytes, false).map(|(text, _)| text)
+}
+
+// Structured readers consume the source by reference. Keep valid
+// UTF-8 in the input buffer and let the original decoder handle all
+// other encodings and incomplete BOM-marked tails.
+fn decode_source(bytes: &[u8], recover_tail: bool) -> Result<(Cow<'_, str>, Option<String>)> {
+    if let Ok(text) = simdutf8::basic::from_utf8(bytes) {
+        return Ok((
+            Cow::Borrowed(text.strip_prefix('\u{feff}').unwrap_or(text)),
+            None,
+        ));
+    }
+    let (text, warning) = decode_with(bytes, |_| None, recover_tail)?;
+    Ok((Cow::Owned(text), warning))
 }
 
 /// Decode plain text or a delimited table, which carry no encoding label.
@@ -232,8 +247,8 @@ fn is_decimal_comma_number(field: &str) -> bool {
 
 /// Prose markup follows the plain Unicode policy but keeps its original
 /// Western fallback for unlabeled input.
-pub(super) fn decode_markup(bytes: &[u8]) -> Result<(String, Option<String>)> {
-    decode_with(bytes, |_| None, true)
+pub(super) fn decode_markup(bytes: &[u8]) -> Result<(Cow<'_, str>, Option<String>)> {
+    decode_source(bytes, true)
 }
 
 /// A BOM establishes the encoding. Retain only a complete, clean prefix
@@ -1173,9 +1188,10 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
             .map_err(|_| malformed(at, "Check tag names, closing tags and escaping."))?;
         match &event {
             Event::Start(_) | Event::Empty(_) | Event::End(_) | Event::Eof => {
-                if !pending.trim().is_empty() {
+                let text = pending.trim();
+                if !text.is_empty() {
                     markdown.push_str("\n\n");
-                    super::native::push_literal_paragraph(&mut markdown, pending.trim());
+                    super::native::push_literal_paragraph(&mut markdown, text);
                 }
                 pending.clear();
             }
@@ -1248,17 +1264,26 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
                 depth = depth.saturating_sub(1);
             }
             Event::Text(text) => {
-                pending.push_str(&text.xml_content(quick_xml::XmlVersion::Implicit1_0))
+                // The outline trims only the edges of a text run. Once
+                // the first non-blank segment has been seen, retain even
+                // whitespace-only pieces between entities and CDATA.
+                if !pending.is_empty() || !text.as_bytes().iter().all(u8::is_ascii_whitespace) {
+                    pending.push_str(&text.xml_content(quick_xml::XmlVersion::Implicit1_0));
+                }
             }
             Event::CData(text) => {
                 pending.push_str(&text.xml_content(quick_xml::XmlVersion::Implicit1_0))
             }
             Event::GeneralRef(reference) => {
-                let encoded = format!("&{};", &*reference);
-                pending.push_str(
-                    &quick_xml::escape::unescape(&encoded)
-                        .map_err(|_| malformed(at, "Invalid character or entity reference."))?,
-                );
+                if let Some(value) = quick_xml::escape::resolve_xml_entity(&reference) {
+                    pending.push_str(value);
+                } else {
+                    let encoded = format!("&{};", &*reference);
+                    pending
+                        .push_str(&quick_xml::escape::unescape(&encoded).map_err(|_| {
+                            malformed(at, "Invalid character or entity reference.")
+                        })?);
+                }
             }
             Event::Eof => break,
             Event::DocType(_) => {
@@ -1828,5 +1853,33 @@ mod tests {
             doc.markdown,
             "# Email Message\n\n**From:** from@example.test\n**Subject:** Example\n\n## Content\n\nFirst line\nSecond line"
         );
+    }
+
+    #[test]
+    fn structured_utf8_borrows_input_and_preserves_legacy_tail_policy() {
+        for bytes in ["plain", "语言", "\u{feff}ok", "\u{feff}\u{feff}twice"] {
+            let (plain, warning) = decode_markup(bytes.as_bytes()).unwrap();
+            assert!(matches!(plain, Cow::Borrowed(_)));
+            assert!(warning.is_none());
+            assert_eq!(plain, bytes.strip_prefix('\u{feff}').unwrap_or(bytes));
+        }
+        for b in [
+            b"caf\xe9".as_slice(),
+            b"\xff\xfeh\0i\0",
+            b"\xef\xbb\xbfExample\xe4",
+        ] {
+            let (v, w) = decode_markup(b).unwrap();
+            assert_eq!((v.into_owned(), w), decode_with(b, |_| None, true).unwrap());
+        }
+        assert!(decode(b"\xef\xbb\xbfExample\xe4").is_err());
+    }
+
+    #[test]
+    fn xml_preserves_spaces_between_entities_and_cdata() {
+        let got = xml("<e>   &#65;  &amp;   <![CDATA[B]]>  &lt;  </e>")
+            .unwrap()
+            .markdown;
+        assert!(got.contains("A  &   B  <"), "{got}");
+        assert!(xml("<e>&unknown;</e>").is_err());
     }
 }

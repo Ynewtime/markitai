@@ -240,11 +240,60 @@ fn join(
     }))
 }
 
+/// A note spanning the width of a table can be assigned to the
+/// bottom left cell. Separate only a full sentence with a dagger
+/// referenced by several column headings, after a closed row label.
+fn table_notes(md: &mut String) {
+    if !md.contains(['†', '‡']) || md.contains("\x60\x60\x60") || md.contains("~~~") {
+        return;
+    }
+    for range in blocks(md).into_iter().rev() {
+        let block = &md[range.clone()];
+        if !block.starts_with('|') || !block.contains("<sup>") {
+            continue;
+        }
+        let Some(table) = rows(block) else { continue };
+        if table.len() < 3 {
+            continue;
+        }
+        let last = table[table.len() - 1];
+        let Some(columns) = cells(last) else { continue };
+        if columns.len() < 3 {
+            continue;
+        }
+        for marker in ['†', '‡'] {
+            let Some((label, note)) = columns[0].split_once(&format!(" {marker} ")) else {
+                continue;
+            };
+            if !label.ends_with(['?', '.', ':', '？'])
+                || note.len() < 24
+                || !note.ends_with('.')
+                || note.contains(['|', '<', '>', '†', '‡'])
+                || !note.starts_with(char::is_uppercase)
+                || table[0].matches(&format!("<sup>{marker}</sup>")).count() < 2
+            {
+                continue;
+            }
+            let Some(start) = last.find(&format!(" {marker} ")) else {
+                continue;
+            };
+            let at = range.end - last.len() + start;
+            let text = format!("{marker} {note}");
+            md.insert_str(range.end, &format!("\n\n{text}"));
+            md.replace_range(at..at + text.len() + 1, "");
+            break;
+        }
+    }
+}
+
 /// Handles tables continued across page breaks. By default the rows of a page's
 /// opening table move to the table ending the previous page, or the page before it
 /// when the pages between gave all their table rows to it. The open table's
 /// end is kept, so a table over many pages is not read again for each.
 pub(super) fn assemble_tables(pages: &mut [PdfPage], keep_table_pages: bool) {
+    for page in pages.iter_mut().filter(|p| native(p)) {
+        table_notes(&mut page.markdown);
+    }
     let furniture = Furniture::new(pages);
     let mut open: Option<Open> = None;
     for index in 0..pages.len() {
@@ -278,6 +327,29 @@ mod tests {
     use crate::Document;
     use std::collections::BTreeMap;
 
+    #[test]
+    fn a_spanning_note_must_have_multiple_column_references() {
+        let header = "|Test|A<sup>†</sup>|B<sup>†</sup>|\n|---|---|---|";
+        let note = "† Only the items marked above qualify for this change.";
+        let source = format!("{header}\n|Which items? {note}|One|Three|\n\nOther section");
+        let mut table = source.clone();
+        super::table_notes(&mut table);
+        assert_eq!(
+            table,
+            format!("{header}\n|Which items?|One|Three|\n\n{note}\n\nOther section")
+        );
+        for original in [
+            source.replacen("<sup>†</sup>", "", 1),
+            source.replace("Which items?", "Other data"),
+            format!("~~~\n\n{source}\n\n~~~"),
+            source.replace("\n\nOther section", "\n|Next?|b|c|"),
+        ] {
+            let mut table = original.clone();
+            super::table_notes(&mut table);
+            assert_eq!(table, original);
+        }
+    }
+
     fn page(number: usize, markdown: &str, continues_table: bool) -> PdfPage {
         PdfPage {
             number,
@@ -309,6 +381,7 @@ mod tests {
             document: Document::default(),
             comments: Default::default(),
             ocr_layer_producer: None,
+            anchors: Default::default(),
             unverified_visibility: Default::default(),
         }
         .finish()

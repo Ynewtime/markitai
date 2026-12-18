@@ -6,6 +6,8 @@
 //! styling) carrying a Markdown destination, which the layout pass renders as
 //! `[text](target)`. Only web and mail addresses are carried; the underline a
 //! browser draws under any link is its styling, not emphasis, and is dropped.
+#[path = "external.rs"]
+pub(in super::super) mod external;
 use super::super::geometry::Frame;
 use lopdf::{Document, Object, ObjectId};
 use pdf_inspector::{TextItem, types::ItemType};
@@ -56,6 +58,13 @@ impl LinkBox {
     /// Whether the middle of `item`'s height is inside the box.
     fn on_line(&self, item: &TextItem) -> bool {
         let middle = item.y + item.height / 2.;
+        // Typeset tables may use the row depth as the link height.
+        // Allow a small rounding error at the top of these tall boxes.
+        // An isolated multi-line link must retain its entire last line.
+        if self.is_internal() && item.height > 0. && self.y1 - self.y0 >= 1.5 * item.height {
+            return middle >= self.y0 - 1.
+                && middle <= self.y1 + (0.2 * item.height).clamp(1., 2.5);
+        }
         middle >= self.y0 - 1. && middle <= self.y1 + 1.
     }
 
@@ -74,7 +83,7 @@ impl LinkBox {
 
 /// Whether `uri` is a validated internal PDF fragment anchor emitted by
 /// [`extract_internal_links`] (`#pdf-<slug>`).
-fn is_internal_anchor(uri: &str) -> bool {
+pub(in super::super) fn is_internal_anchor(uri: &str) -> bool {
     let Some(rest) = uri.strip_prefix("#pdf-") else {
         return false;
     };
@@ -90,7 +99,7 @@ fn is_internal_anchor(uri: &str) -> bool {
 /// (`#pdf-...`). Another scheme (`javascript:`, `file:`, `data:`), a relative
 /// or local reference and a URI holding control characters or other white
 /// space carry none.
-pub(super) fn target(uri: &str) -> Option<Arc<str>> {
+pub(in super::super) fn target(uri: &str) -> Option<Arc<str>> {
     let uri = uri.trim();
     if is_internal_anchor(uri) {
         return Some(uri.into());
@@ -205,13 +214,37 @@ pub(super) fn apply(items: &mut Vec<TextItem>, links: &[LinkBox]) {
     }
     let mut output = Vec::with_capacity(items.len());
     for mut item in std::mem::take(items) {
-        let on_line: Vec<&LinkBox> = links
+        let mut on_line: Vec<&LinkBox> = links
             .iter()
             .filter(|link| link.on_line(&item) && link.overlap(&item) > 0.)
             .collect();
         if on_line.is_empty() || item.width <= 0. || !item.width.is_finite() {
             output.push(item);
             continue;
+        }
+        // Some generators stretch annotations down to the next row.
+        // Where two consecutive internal rows overlap, prefer the row
+        // starting at this baseline to the tail of the preceding one.
+        if on_line.len() > 1 && on_line.len() <= 32 && item.height > 0. {
+            let middle = item.y + 0.5 * item.height;
+            let at_top =
+                |l: &&LinkBox| l.is_internal() && (l.y1 - middle).abs() < item.height * 0.5;
+            let (left, right) = on_line
+                .iter()
+                .copied()
+                .filter(at_top)
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(x0, x1), l| {
+                    (x0.min(l.x0), x1.max(l.x1))
+                });
+            if left < right {
+                on_line.retain(|l| {
+                    !(l.is_internal()
+                        && l.y1 - l.y0 > 2. * item.height
+                        && middle - l.y0 < 0.65 * item.height
+                        && l.x1 > left
+                        && l.x0 < right)
+                });
+            }
         }
         if covered(&item, &on_line) >= item.width * 0.8 {
             item.is_underline = false;
@@ -241,6 +274,83 @@ pub(super) fn apply(items: &mut Vec<TextItem>, links: &[LinkBox]) {
         }
     }
     *items = output;
+}
+
+/// In a mixed table/prose region a geometric rewrite can fail without
+/// invalidating the underlying annotations. Recover only *whole* printed
+/// underlined labels with one matching destination. A repeated or partial
+/// label must never borrow another occurrence's destination.
+pub(super) fn underlined(md: &mut String, items: &[TextItem], outline: &super::Outline) {
+    if !md.contains("<u>") || md.len() > 256 * 1024 || items.len() > 4096 {
+        return;
+    }
+    let links = LinkBox::collect(items);
+    if links.is_empty() || links.len() > 256 {
+        return;
+    }
+    let mut seen = HashMap::new();
+    for t in items
+        .iter()
+        .filter(|t| matches!(t.item_type, ItemType::Text))
+    {
+        let label = t.text.trim();
+        if label.is_empty()
+            || label.len() > 192
+            || !label.chars().any(char::is_alphabetic)
+            || label.contains(['|', '[', ']', '<', '>', '`', '*', '\\'])
+        {
+            continue;
+        }
+        let mut covering = links
+            .iter()
+            .filter(|l| l.on_line(t) && t.width > 0. && l.overlap(t) >= t.width * 0.88);
+        let target = covering
+            .next()
+            .and_then(|l| l.target.as_deref())
+            .filter(|_| covering.next().is_none());
+        seen.entry(label)
+            .and_modify(|v| *v = None)
+            .or_insert(target);
+    }
+    if seen.is_empty() {
+        return;
+    }
+    let mut occurrences = HashMap::new();
+    for rest in md.split("<u>").skip(1) {
+        if let Some((label, _)) = rest.split_once("</u>") {
+            *occurrences.entry(label).or_insert(0usize) += 1;
+        }
+    }
+    let mut out = String::with_capacity(md.len());
+    let mut remaining = md.as_str();
+    let protected = markdown_code_spans(md, true);
+    while let Some((before, rest)) = remaining.split_once("<u>") {
+        out.push_str(before);
+        if let Some((label, after)) = rest.split_once("</u>")
+            && let Some(Some(url)) = seen.get(label)
+            && !overlaps_any_span(
+                &protected,
+                md.len() - rest.len() - 3,
+                md.len() - after.len(),
+            )
+            && (!url.starts_with('#')
+                || outline
+                    .destinations
+                    .get(&super::heading_key(label.chars()))
+                    .is_some_and(|&(page, _)| page != 0))
+            && occurrences.get(label) == Some(&1)
+            && !before.ends_with(['[', '\\'])
+            && !after.starts_with(']')
+        {
+            out.push_str(&format!("[{label}]({url})"));
+            remaining = after;
+        } else {
+            out.push_str("<u>");
+            remaining = rest;
+        }
+    }
+    out.push_str(remaining);
+    *md = out;
 }
 
 /// The width under the union of `links` within `item`.
@@ -967,6 +1077,7 @@ fn allocate_slug(
 }
 
 struct PageLine {
+    leading_bold: bool,
     x0: f32,
     x1: f32,
     y: f32,
@@ -991,6 +1102,35 @@ fn bounded_line_prefix(runs: &[&TextItem]) -> String {
             }
             text.push(ch);
             chars += 1;
+        }
+    }
+    text
+}
+
+// Two works by the same authors can share their entire first physical
+// line. Keep a bounded continuation in the same column as a tie breaker.
+// It must never be required for a match: layout may keep a line break.
+fn destination_text(lines: &[PageLine], i: usize) -> String {
+    let row = &lines[i];
+    let mut text = row.prefix.clone();
+    if text.len() >= 24
+        && lines
+            .iter()
+            .enumerate()
+            .take(512)
+            .any(|(j, other)| j != i && other.prefix == row.prefix)
+    {
+        let mut previous = row;
+        for next in lines.iter().skip(i + 1).take(10) {
+            let drop = previous.y - next.y;
+            if drop > 24.0 || text.len() >= 384 {
+                break;
+            }
+            if drop >= 3.0 && (previous.x0 - next.x0).abs() <= 20.0 && next.x0 < row.x1 {
+                text.push(' ');
+                text.push_str(&next.prefix);
+                previous = next;
+            }
         }
     }
     text
@@ -1031,7 +1171,12 @@ fn page_text_lines(items: &[TextItem]) -> BTreeMap<u32, Vec<PageLine>> {
             for item in row {
                 let ix0 = item.x;
                 let ix1 = item.x + item.width.max(0.0);
-                let gap_limit = (item.font_size.max(8.0) * 2.5).max(24.0);
+                // Half-column paragraphs need not be separated by more than two em.
+                // A larger heading in the next column must not
+                // change the gutter width of the smaller body text.
+                let previous = segments.last().and_then(|s| s.2.last());
+                let em = previous.map_or(item.font_size, |p| p.font_size.min(item.font_size));
+                let gap_limit = (em * 1.35).max(12.0);
                 if let Some(seg) = segments.last_mut()
                     && ix0 - seg.1 <= gap_limit
                 {
@@ -1044,13 +1189,69 @@ fn page_text_lines(items: &[TextItem]) -> BTreeMap<u32, Vec<PageLine>> {
             for (x0, x1, seg_runs) in segments {
                 let prefix = bounded_line_prefix(&seg_runs);
                 if prefix.chars().filter(|c| c.is_alphanumeric()).count() >= 3 {
-                    lines.push(PageLine { x0, x1, y, prefix });
+                    let leading_bold = seg_runs
+                        .iter()
+                        .find(|i| !i.text.trim().is_empty())
+                        .is_some_and(|i| i.is_bold && i.text.chars().any(char::is_alphabetic));
+                    lines.push(PageLine {
+                        leading_bold,
+                        x0,
+                        x1,
+                        y,
+                        prefix,
+                    });
                 }
             }
         }
         result.insert(page, lines);
     }
     result
+}
+
+/// A long table or listing can start several pages before its caption.
+/// Check its own first column, a bounded distance and a unique numbered
+/// label. "Table 2 shows ..." in prose cannot satisfy this test.
+fn following_caption<'a>(
+    dest: DestTarget,
+    name: &[u8],
+    pages: &'a BTreeMap<u32, Vec<PageLine>>,
+    frames: &BTreeMap<u32, Frame>,
+) -> Option<(u32, usize, &'a PageLine)> {
+    let (label, number) = caption_key(name)?;
+    let x = dest.x? - frames.get(&dest.page)?.x;
+    let mut found = None;
+    for (&page, lines) in pages.range(dest.page.checked_add(1)?..=dest.page.saturating_add(3)) {
+        for (index, line) in lines.iter().enumerate() {
+            if (x - line.x0).abs() > 36. {
+                continue;
+            }
+            let Some(rest) = line.prefix.strip_prefix(label) else {
+                continue;
+            };
+            if rest
+                .split_once(':')
+                .map_or(rest, |(n, _)| n)
+                .trim()
+                .as_bytes()
+                == number
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((page, index, line));
+            }
+        }
+    }
+    found
+}
+
+fn caption_key(name: &[u8]) -> Option<(&'static str, &[u8])> {
+    let (label, n) = if let Some(n) = name.strip_prefix(b"figure-") {
+        ("Figure ", n)
+    } else {
+        ("Table ", name.strip_prefix(b"table-")?)
+    };
+    (!n.is_empty() && n.len() <= 9 && n.iter().all(u8::is_ascii_digit)).then_some((label, n))
 }
 
 /// Some producers target the whitespace above a heading, or the first line
@@ -1063,10 +1264,8 @@ fn labelled_target_line(
     title: Option<&str>,
     name: Option<&[u8]>,
 ) -> Option<usize> {
-    let figure = name
-        .and_then(|n| n.strip_prefix(b"figure-"))
-        .filter(|n| !n.is_empty() && n.len() <= 9 && n.iter().all(u8::is_ascii_digit));
-    if title.is_none() && figure.is_none() {
+    let caption = name.and_then(caption_key);
+    if title.is_none() && caption.is_none() {
         return None;
     }
     let y = dest.y.filter(|y| y.is_finite())? - frame.map_or(0., |f| f.y);
@@ -1079,20 +1278,90 @@ fn labelled_target_line(
         .iter()
         .enumerate()
         .skip(start)
-        .take_while(|(_, l)| figure.is_some() || l.y >= y - 48.)
+        .take_while(|(_, l)| caption.is_some() || l.y >= y - 48.)
         .filter(|(_, l)| x.is_none_or(|x| x >= l.x0 - 36. && x <= l.x1 + 24.))
         .filter(|(_, l)| {
-            if let Some(number) = figure {
-                return l
-                    .prefix
-                    .strip_prefix("Figure ")
-                    .and_then(|s| s.split_once(':'))
-                    .is_some_and(|(s, _)| s.trim().as_bytes() == number);
+            if let Some((label, number)) = caption {
+                return l.prefix.strip_prefix(label).is_some_and(|s| {
+                    s.split_once(':').map_or(s, |(n, _)| n).trim().as_bytes() == number
+                });
             }
             title.is_some_and(|t| super::heading_key(l.prefix.chars()) == t)
         });
     let (index, _) = matches.next()?;
     matches.next().is_none().then_some(index)
+}
+
+/// Recover the printed label only for a narrow one-line annotation.
+/// A run crossing an edge of the annotation might include prose.
+fn source_label(items: &[&TextItem], rect: [f32; 4]) -> Vec<char> {
+    let [x, y, w, h] = rect;
+    if w <= 0. || !(3.0..=42.).contains(&h) || items.len() > 4096 {
+        return Vec::new();
+    }
+    let mut runs = items
+        .iter()
+        .copied()
+        .filter(|i| {
+            let pad = if i.text.ends_with(char::is_whitespace) {
+                h * 0.4
+            } else {
+                2.
+            };
+            i.x >= x - 2. && i.x + i.width <= x + w + pad && i.y >= y - 1. && i.y <= y + h
+        })
+        .take(33)
+        .collect::<Vec<_>>();
+    if runs.len() > 32 || runs.iter().map(|i| i.text.len()).sum::<usize>() > 512 {
+        return Vec::new();
+    }
+    runs.sort_by(|a, b| a.x.total_cmp(&b.x));
+    if runs.windows(2).any(|w| (w[1].y - w[0].y).abs() > 2.) {
+        return Vec::new();
+    }
+    anchor_letters(&bounded_line_prefix(&runs))
+}
+
+/// FitH and XYZ with a null left coordinate designate a line height,
+/// not a column. A visible link label can distinguish competing bold
+/// terms at that height. Never override an explicit X coordinate.
+fn unpositioned_heading(
+    dest: DestTarget,
+    frame: Option<&Frame>,
+    lines: &[PageLine],
+    label: impl FnOnce() -> Vec<char>,
+) -> Option<usize> {
+    if dest.x.is_some() {
+        return None;
+    }
+    let y = dest.y? - frame.map_or(0., |f| f.y);
+    let start = lines.partition_point(|l| l.y > y + 1.);
+    let labels = lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take_while(|(_, l)| l.y >= y - 18.)
+        .filter(|(_, l)| l.leading_bold);
+    let (idx, chosen) = labels.clone().next()?;
+    if labels.clone().nth(1).is_some() {
+        let key = label();
+        if key.len() < 6 {
+            return None;
+        }
+        // A wrapped hyperlink is stored as one rectangle per line.
+        // The second fragment may start after a few characters of the term.
+        let mut matching = labels.filter(|(_, l)| {
+            let target = anchor_letters(&l.prefix);
+            target.starts_with(&key)
+                || (key.len() >= 12 && target.windows(key.len()).take(13).any(|w| w == key))
+        });
+        let (index, _) = matching.next()?;
+        return matching.next().is_none().then_some(index);
+    }
+    (!lines[start..idx]
+        .iter()
+        .any(|l| l.x0 < chosen.x1 && l.x1 > chosen.x0))
+    .then_some(idx)
 }
 
 fn resolve_target_line(
@@ -1142,10 +1411,35 @@ fn resolve_target_line(
     // When an explicit X coordinate is present, require horizontal compatibility
     // so a right-column jump never resolves to a lone left-column line.
     if let Some(tx) = tx {
-        vertical_hits.retain(|(_, l)| x_matches(l, tx));
-        if vertical_hits.is_empty() {
-            return None;
+        // With hanging indents a short reference label is right aligned in
+        // the gutter. Its destination still points to the left of the gutter.
+        // Only allow the first row, when no ordinary hit competes with it.
+        let first_y = vertical_hits[0].1.y;
+        if !vertical_hits.iter().any(|(_, l)| x_matches(l, tx)) {
+            let mut labels = vertical_hits.iter().filter(|(_, l)| {
+                (l.y - first_y).abs() <= 2.5
+                    && (36.0..=72.0).contains(&(l.x0 - tx))
+                    && l.prefix
+                        .strip_prefix('[')
+                        .and_then(|s| s.split_once(']'))
+                        .is_some_and(|(label, rest)| {
+                            citation_label(label) && rest.starts_with(char::is_whitespace)
+                        })
+            });
+            let (i, _) = labels.next()?;
+            return labels.next().is_none().then_some(*i);
         }
+        // Hyperlinks to the start of a line in the second column can
+        // land in the gutter. Do not bind to the preceding column's
+        // trailing edge just because its baseline is a few points higher.
+        if let Some((_, near)) = vertical_hits
+            .iter()
+            .find(|(_, l)| l.y >= ty - 18. && (l.x0 - tx).abs() <= 10. && l.x1 - l.x0 >= 18.)
+        {
+            let start = near.x0;
+            vertical_hits.retain(|(_, l)| l.x0 >= start - 24. || l.x1 > start);
+        }
+        vertical_hits.retain(|(_, l)| x_matches(l, tx));
     }
     let best_y = vertical_hits
         .iter()
@@ -1367,6 +1661,20 @@ pub(in super::super) fn extract_internal_links(
     let mut out = InternalLinks::default();
     let page_by_id: HashMap<ObjectId, u32> = page_ids.iter().map(|(&num, &id)| (id, num)).collect();
     let named_dests = collect_named_dests(doc, &page_by_id);
+    // A producer can attach several names to exactly the same place.
+    // A semantic name and the automatically numbered name often coexist.
+    // Accept a unique caption hint, never choose by hash iteration order.
+    let mut captions = HashMap::<BookmarkSpot, Option<&[u8]>>::new();
+    for (name, dest) in &named_dests {
+        if caption_key(name).is_some()
+            && let Some(spot) = dest.spot()
+        {
+            captions
+                .entry(spot)
+                .and_modify(|hint| *hint = None)
+                .or_insert(Some(name));
+        }
+    }
     let mut titles = HashMap::new();
     out.outline = outline(doc, &page_by_id, &named_dests, &mut titles);
     // Most PDFs have no internal links. Group and sort their positioned
@@ -1468,6 +1776,13 @@ pub(in super::super) fn extract_internal_links(
             let Some(dest) = dest_target else {
                 continue;
             };
+            let rx = x1.min(x2) - frame.x;
+            let ry = y1.min(y2) - frame.y;
+            let rw = (x2 - x1).abs();
+            let rh = (y2 - y1).abs();
+            if ![rx, ry, rw, rh].iter().all(|v| v.is_finite()) || rw <= 0.0 || rh <= 0.0 {
+                continue;
+            }
             let Some(dest_lines) = lines_by_page
                 .get_or_init(|| page_text_lines(items))
                 .get(&dest.page)
@@ -1480,21 +1795,31 @@ pub(in super::super) fn extract_internal_links(
                 .and_then(|spot| titles.get(&spot))
                 .map(String::as_str)
                 .filter(|s| !s.is_empty());
-            let Some(target_idx) =
-                labelled_target_line(dest, dest_frame, dest_lines, title, dest_name.as_deref())
-                    .or_else(|| resolve_target_line(dest, dest_frame, dest_lines))
+            let hint = dest_name
+                .as_deref()
+                .filter(|n| caption_key(n).is_some())
+                .or_else(|| {
+                    dest.spot()
+                        .and_then(|s| captions.get(&s).copied().flatten())
+                });
+            let Some((target_page, target_idx, target_line)) =
+                labelled_target_line(dest, dest_frame, dest_lines, title, hint)
+                    .map(|i| (dest.page, i, &dest_lines[i]))
+                    .or_else(|| following_caption(dest, hint?, lines_by_page.get()?, page_frames))
+                    .or_else(|| {
+                        unpositioned_heading(dest, dest_frame, dest_lines, || {
+                            source_label(
+                                text_by_page.get(&page_num).map_or(&[], Vec::as_slice),
+                                [rx, ry, rw, rh],
+                            )
+                        })
+                        .or_else(|| resolve_target_line(dest, dest_frame, dest_lines))
+                        .map(|i| (dest.page, i, &dest_lines[i]))
+                    })
             else {
                 continue;
             };
-            let target_line = &dest_lines[target_idx];
 
-            let rx = x1.min(x2) - frame.x;
-            let ry = y1.min(y2) - frame.y;
-            let rw = (x2 - x1).abs();
-            let rh = (y2 - y1).abs();
-            if ![rx, ry, rw, rh].iter().all(|v| v.is_finite()) || rw <= 0.0 || rh <= 0.0 {
-                continue;
-            }
             // Skip unnamed same-page footnote micro-links (e.g. LibreOffice's
             // bidirectional superscript <-> footnote number links) while keeping
             // legitimate same-page explicit cross-references and opposite-column jumps.
@@ -1514,7 +1839,7 @@ pub(in super::super) fn extract_internal_links(
             }
             // Do not link a line back onto itself on the same page & column,
             // while allowing cross-column jumps on the same baseline.
-            if dest.page == page_num
+            if target_page == page_num
                 && (target_line.y - ry).abs() <= 14.0
                 && rx + rw >= target_line.x0 - 24.0
                 && rx <= target_line.x1 + 24.0
@@ -1525,7 +1850,7 @@ pub(in super::super) fn extract_internal_links(
             let identity = match &dest_name {
                 Some(raw) => DestIdentity::Named(raw.clone()),
                 None => DestIdentity::Explicit {
-                    page: dest.page,
+                    page: target_page,
                     line_index: target_idx,
                 },
             };
@@ -1537,10 +1862,19 @@ pub(in super::super) fn extract_internal_links(
                 &mut used_slugs,
             );
             if is_new {
-                out.anchors.entry(dest.page).or_default().push(DestAnchor {
-                    slug: slug.clone(),
-                    line_text: target_line.prefix.clone(),
-                });
+                out.anchors
+                    .entry(target_page)
+                    .or_default()
+                    .push(DestAnchor {
+                        slug: slug.clone(),
+                        line_text: lines_by_page
+                            .get()
+                            .and_then(|pages| pages.get(&target_page))
+                            .map_or_else(
+                                || target_line.prefix.clone(),
+                                |lines| destination_text(lines, target_idx),
+                            ),
+                    });
             }
             let uri = format!("#{slug}");
             out.link_items.push(TextItem {
@@ -1573,6 +1907,320 @@ pub(in super::super) fn extract_internal_links(
         }
     }
     out
+}
+
+pub(in super::super) fn citation_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars().any(char::is_alphanumeric)
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || "._:/+-– ,".contains(c))
+}
+
+/// An inline power of a bracketed expression, printed with italic
+/// variables and subscripts. Recognise *only* this small notation.
+/// Leave TeX, arbitrary HTML, and literal asterisks alone.
+fn inline_power(text: &str, after: &str) -> Option<(String, usize)> {
+    let symbol = after.chars().next()?;
+    let power = MARKS.iter().position(|c| *c == symbol)? + 1;
+    if after[symbol.len_utf8()..].starts_with(|c: char| c.is_alphanumeric())
+        || !text.contains("<sub>")
+        || !text.contains(['−', '+', '='])
+    {
+        return None;
+    }
+    let mut expression = String::new();
+    let mut depth = 0usize;
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    for e in Parser::new(text) {
+        match e {
+            Event::Start(Tag::Paragraph | Tag::Emphasis)
+            | Event::End(TagEnd::Paragraph | TagEnd::Emphasis) => {}
+            Event::InlineHtml(tag)
+                if tag.as_ref() == "<sub>"
+                    && depth == 0
+                    && expression.ends_with(|c: char| c.is_ascii_alphabetic()) =>
+            {
+                expression.push_str("_{");
+                depth = 1;
+            }
+            Event::InlineHtml(tag)
+                if tag.as_ref() == "</sub>" && depth == 1 && !expression.ends_with('{') =>
+            {
+                expression.push('}');
+                depth = 0;
+            }
+            Event::Text(t)
+                if t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || depth == 0 && " ()+−=".contains(c)) =>
+            {
+                expression.push_str(&t.replace('−', "-"));
+            }
+            _ => return None,
+        }
+    }
+    (depth == 0 && expression.contains("_{"))
+        .then(|| (format!("$[{expression}]^{{{power}}}$"), symbol.len_utf8()))
+}
+
+/// Short placeholders set among other typewriter tokens and numeric
+/// intervals whose punctuation alone got italicized are plain text.
+/// Keep formulas, solitary unknowns, link syntax and examples untouched.
+fn bracketed_text(
+    md: &str,
+    protected: &[std::ops::Range<usize>],
+    edits: &mut Vec<(std::ops::Range<usize>, String)>,
+) {
+    if md.len() > 256 * 1024 || md.contains("]:") {
+        return;
+    }
+    let mut labels = Vec::new();
+    for (at, _) in md.match_indices(r"\[") {
+        let tail = &md[at + 2..];
+        let Some(n) = tail[..tail.floor_char_boundary(128.min(tail.len()))].find(r"\]") else {
+            continue;
+        };
+        let end = at + n + 4;
+        let text = &tail[..n];
+        if text.is_empty()
+            || md[..at].ends_with(['\\', '!', '['])
+            || md[end..].starts_with(['[', ']', '(', ':'])
+            || overlaps_any_span(protected, at, end)
+            || md[..at]
+                .rsplit('\n')
+                .next()
+                .is_some_and(|l| matches!(l.trim(), "-" | "*" | "+"))
+        {
+            continue;
+        }
+        if let Some((power, n)) = inline_power(text, &md[end..]) {
+            edits.push((at..end + n, power));
+        } else if let Some((lo, hi)) = text.split_once(',')
+            && [lo, hi].iter().all(|term| {
+                let Some((base, delta)) = term
+                    .trim()
+                    .trim_start_matches(['+', '-'])
+                    .strip_prefix('(')
+                    .and_then(|s| s.split_once(')'))
+                else {
+                    return false;
+                };
+                let Some((digit, exp)) = base.split_at_checked(1) else {
+                    return false;
+                };
+                digit.as_bytes()[0].is_ascii_digit()
+                    && !exp.is_empty()
+                    && exp.chars().all(super::superscript)
+                    && delta
+                        .strip_prefix(['+', '-'])
+                        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            })
+        {
+            edits.push((at..end, format!("[{text}]")));
+        } else if text.contains("*,*") {
+            let flat = text.replace("*,*", ",").replace("*.*", ".");
+            if let Some((lo, hi)) = flat.split_once(',')
+                && [lo, hi]
+                    .iter()
+                    .all(|s| s.trim().parse::<f64>().is_ok_and(f64::is_finite))
+            {
+                edits.push((at..end, format!("[{flat}]")));
+            }
+        } else if text.len() <= 16 && text.bytes().all(|c| c.is_ascii_lowercase()) {
+            labels.push((at..end, text));
+        }
+    }
+    if labels.windows(2).any(|v| v[0].1 != v[1].1) {
+        edits.extend(
+            labels
+                .into_iter()
+                .map(|(range, text)| (range, format!("[{text}]"))),
+        );
+    }
+}
+
+/// A backslash followed by '[' and ']' is display math in some readers.
+/// CommonMark permits a balanced pair in a link label. Some PDF writers
+/// include the brackets in the annotation, others leave both just outside.
+/// Change only inline links and bold labels recognised by the parser. Never
+/// search/replace inside code, formulas, or the target of a link.
+pub(in super::super) fn citation_brackets(markdown: &mut String) {
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+    let decimals = markdown.contains("*.*");
+    if !decimals
+        && !(markdown.contains(r"\[") && markdown.contains(r"\]"))
+        && !markdown.contains("[.](#pdf-")
+        && !markdown.contains("](http")
+    {
+        return;
+    }
+    let brackets = markdown.contains(r"\[") && markdown.contains(r"\]");
+    let mut protected = Vec::new();
+    let mut prefix: Option<(std::ops::Range<usize>, &str, &str)> = None;
+    let mut edits = Vec::new();
+    for (event, span) in Parser::new_ext(markdown, Options::ENABLE_TABLES).into_offset_iter() {
+        if (brackets || decimals)
+            && !matches!(&event,Event::InlineHtml(t) if t.as_ref()=="<sub>" || t.as_ref()=="</sub>")
+            && matches!(
+                event,
+                Event::Code(_)
+                    | Event::InlineHtml(_)
+                    | Event::Start(
+                        Tag::CodeBlock(_)
+                            | Tag::Image { .. }
+                            | Tag::Link { .. }
+                            | Tag::HtmlBlock
+                            | Tag::Strong
+                    )
+            )
+        {
+            push_merged_span(&mut protected, span.clone());
+        }
+        let raw = &markdown[span.clone()];
+        match event {
+            Event::Start(Tag::Link {
+                link_type: LinkType::Inline,
+                ..
+            }) => {
+                let Some((text, target)) = raw.strip_prefix('[').and_then(|s| s.split_once("]("))
+                else {
+                    continue;
+                };
+                let mut range = span;
+                if text == "."
+                    && target.starts_with("#pdf-")
+                    && let Some(marker @ ('¹' | '²' | '³' | '⁴'..='⁹')) =
+                        markdown[..range.start].chars().next_back()
+                    && let Some(id) = target.strip_prefix('#').and_then(|v| v.strip_suffix(')'))
+                    && markdown.len() <= 256 * 1024
+                    && markdown.contains(&format!("<a id=\"{id}\"></a>{marker} "))
+                {
+                    range.start -= marker.len_utf8();
+                    edits.push((range, format!("[{marker}]({target}.")));
+                    continue;
+                }
+                if let Some(href) = target.strip_suffix(')')
+                    && (href.starts_with("https://") || href.starts_with("http://"))
+                    && href.len() <= 2048
+                    && !href.contains(['[', ']', '|', '`'])
+                {
+                    if let Some((first, prev, dest)) = prefix.take()
+                        && dest == href
+                        && range.start >= first.end
+                        && range.start - first.end <= 12
+                        && let between = &markdown[first.end..range.start]
+                        && between
+                            .chars()
+                            .all(|c| matches!(c, ' ' | '.' | '`' | '-' | '/'))
+                        && prev
+                            .chars()
+                            .chain(between.chars())
+                            .chain(text.chars())
+                            .filter(|c| !c.is_whitespace() && *c != '`')
+                            .eq(href.chars())
+                    {
+                        edits.push((first.start..range.end, format!("[{href}]({href})")));
+                        continue;
+                    }
+                    if text.starts_with("http") && text.len() < href.len() && href.starts_with(text)
+                    {
+                        prefix = Some((range.clone(), text, href));
+                    }
+                }
+                if text.starts_with("http")
+                    && text.contains(char::is_whitespace)
+                    && (text.matches('\u{60}').count() == 0 || text.matches('\u{60}').count() == 2)
+                    && let Some(href) = target.strip_suffix(')')
+                    && (href.starts_with("https://") || href.starts_with("http://"))
+                    && text
+                        .chars()
+                        .filter(|&c| c != '\u{60}' && !c.is_whitespace())
+                        .eq(href.chars())
+                {
+                    edits.push((range, format!("[{href}]({href})")));
+                    continue;
+                }
+                let inner = if let Some(label) =
+                    text.strip_prefix(r"\[").and_then(|s| s.strip_suffix(r"\]"))
+                {
+                    label
+                } else if markdown[..range.start].ends_with(r"\[")
+                    && !markdown[..range.start].ends_with(r"\\[")
+                    && markdown[range.end..].starts_with(r"\]")
+                {
+                    range.start -= 2;
+                    range.end += 2;
+                    text
+                } else {
+                    continue;
+                };
+                if citation_label(inner) {
+                    edits.push((range, format!("[[{inner}]]({target}")));
+                }
+            }
+            Event::Start(Tag::Strong) => {
+                if let Some(label) = raw
+                    .strip_prefix(r"**\[")
+                    .and_then(|s| s.strip_suffix(r"\]**"))
+                    && citation_label(label)
+                {
+                    edits.push((span, format!("**[{label}]**")));
+                }
+            }
+            _ => {}
+        }
+    }
+    if brackets {
+        bracketed_text(markdown, &protected, &mut edits);
+    }
+    if decimals {
+        // Some fonts italicize just the decimal point. The stars are
+        // markup introduced by the reader. Leave code, links, inline
+        // math and fragments of a damaged row alone.
+        let mut line_end = 0;
+        let mut mathematical = false;
+        for (at, _) in markdown.match_indices("*.*") {
+            if at >= line_end {
+                line_end = markdown[at..]
+                    .find('\n')
+                    .map_or(markdown.len(), |end| at + end);
+                let start = markdown[..at].rfind('\n').map_or(0, |v| v + 1);
+                mathematical = markdown[start..line_end].contains('$');
+            }
+            let before = &markdown[..at];
+            let after = &markdown[at + 3..];
+            if before.ends_with(|c: char| c.is_ascii_digit())
+                && after.starts_with(|c: char| c.is_ascii_digit())
+                && !before
+                    .trim_end_matches(|c: char| c.is_ascii_digit())
+                    .ends_with("*.*")
+                && !after
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .starts_with("*.*")
+                && !overlaps_any_span(&protected, at, at + 3)
+                && !mathematical
+            {
+                edits.push((at..at + 3, ".".into()));
+            }
+        }
+    }
+    if brackets || decimals {
+        edits.sort_by_key(|e| e.0.start);
+    }
+    if !edits.is_empty() {
+        let mut out = String::with_capacity(markdown.len());
+        let mut pos = 0;
+        for (span, replacement) in edits {
+            if span.start < pos {
+                continue;
+            }
+            out.push_str(&markdown[pos..span.start]);
+            out.push_str(&replacement);
+            pos = span.end;
+        }
+        out.push_str(&markdown[pos..]);
+        *markdown = out;
+    }
 }
 
 fn anchor_letters(s: &str) -> Vec<char> {
@@ -1712,6 +2360,7 @@ fn anchor_insertion_rel_offset(line: &str) -> Option<usize> {
 }
 
 struct IndexedLine {
+    is_heading: bool,
     offset: usize,
     letters: Vec<char>,
 }
@@ -1766,6 +2415,8 @@ fn index_page_lines(markdown: &str) -> PageIndex {
             let key = [letters[0], letters[1], letters[2]];
             let idx = lines.len();
             lines.push(IndexedLine {
+                is_heading: trimmed.starts_with('#')
+                    && trimmed.trim_start_matches('#').starts_with(' '),
                 offset: line_offset,
                 letters,
             });
@@ -1780,14 +2431,53 @@ fn find_indexed_anchor_offset(index: &PageIndex, target_line: &str) -> Option<us
     if wanted.len() < 3 {
         return None;
     }
+    // A running footer can repeat a chapter's name without its
+    // printed number. Prefer a unique numbered heading over that
+    // unnumbered line when the destination supplies only the name.
+    if wanted.len() >= 4 && wanted[0].is_alphabetic() {
+        let mut matches = index.lines.iter().take(512).filter(|l| {
+            l.is_heading
+                && l.letters.len() > wanted.len()
+                && l.letters.ends_with(&wanted)
+                && l.letters[..l.letters.len() - wanted.len()]
+                    .iter()
+                    .all(|c| c.is_ascii_digit())
+        });
+        if let Some(m) = matches.next()
+            && matches.next().is_none()
+        {
+            return Some(m.offset);
+        }
+    }
     let needle = &wanted[..wanted.len().min(36)];
     let key = [needle[0], needle[1], needle[2]];
     if let Some(candidates) = index.by_prefix.get(&key) {
+        // The last page of a contents list often also starts the
+        // first chapter. Prefer the heading over its own link.
+        let mut best = None;
+        let mut common = 0;
         for &idx in candidates {
             let line = &index.lines[idx];
-            if line.letters.len() >= needle.len() && line.letters.starts_with(needle) {
-                return Some(line.offset);
+            if line.letters.starts_with(needle) {
+                if line.is_heading && line.letters == wanted {
+                    return Some(line.offset);
+                }
+                // Prefer the longer agreement with the physical target.
+                // Preserve reading order when both matches end at the same word.
+                let matched = needle.len()
+                    + wanted[needle.len()..]
+                        .iter()
+                        .zip(&line.letters[needle.len()..])
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                if matched > common {
+                    common = matched;
+                    best = Some(line.offset);
+                }
             }
+        }
+        if best.is_some() {
+            return best;
         }
     }
     if needle.len() >= 10 {
@@ -1815,9 +2505,205 @@ fn insert_anchor_at(markdown: &mut String, line_offset: usize, slug: &str) -> bo
     true
 }
 
-fn collect_referenced_pdf_slugs(markdown: &str, out: &mut HashSet<String>) {
+/// Printed references are often the only description of an opaque
+/// destination above a table. Match a caption on that very page, never
+/// a number elsewhere in the text or even in a different illustration.
+#[derive(Clone, PartialEq)]
+enum Hint {
+    Caption(&'static str, String),
+    Note(char),
+}
+
+fn hint(before: &str, raw: &str) -> Option<Hint> {
+    let (label, _) = raw.strip_prefix('[')?.split_once("](")?;
+    if label == "."
+        && let Some(c) = before.chars().next_back()
+        && MARKS.contains(&c)
+    {
+        return Some(Hint::Note(c));
+    }
+    if let Some(n) = label
+        .trim_end_matches('.')
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '¹' | '²' | '³' | '⁴'..='⁹'))
+        && label.trim_end_matches('.').len() == n.len_utf8()
+    {
+        return Some(Hint::Note(n));
+    }
+    if label.is_empty() || label.len() > 4 || !label.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let context = &before[before.ceil_char_boundary(before.len().saturating_sub(192))..];
+    let left = context.rsplit('\n').next()?.trim_end();
+    for (kind, names) in [
+        ("Table", ["Table", "Tables"]),
+        ("Figure", ["Figure", "Figures"]),
+    ] {
+        if names.iter().any(|word| {
+            left.ends_with(word)
+                && left[..left.len() - word.len()]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphabetic())
+        }) || ((left.ends_with(") and") || left.ends_with(")-") || left.ends_with("),"))
+            && names.iter().any(|word| left.contains(&format!("{word} ["))))
+        {
+            return Some(Hint::Caption(kind, label.to_owned()));
+        }
+    }
+    None
+}
+
+/// Several numbered notes may share a single PDF destination just
+/// above the whole note block. Keep a separate target for each printed
+/// marker. The PDF reader sometimes joins these lines to the paragraph.
+fn split_notes(
+    md: &mut String,
+    wanted: &[&DestAnchor],
+    hints: &HashMap<String, Option<Hint>>,
+) -> HashMap<char, usize> {
+    let mut notes = Vec::new();
+    for anchor in wanted {
+        if let Some(Some(Hint::Note(c))) = hints.get(&anchor.slug) {
+            notes.push(*c);
+        }
+    }
+    notes.sort_unstable();
+    notes.dedup();
+    if notes.is_empty() || md.len() > 256 * 1024 || md.contains("```") || md.contains("~~~") {
+        return HashMap::new();
+    }
+    // A preceding reference in the paragraph is common. Only protect
+    // markers actually inside a code run or link, not the rest of the line.
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let protected: Vec<_> = Parser::new_ext(md, Options::ENABLE_TABLES)
+        .into_offset_iter()
+        .filter_map(|(event, span)| {
+            matches!(
+                event,
+                Event::Code(_)
+                    | Event::Start(
+                        Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_) | Tag::HtmlBlock
+                    )
+            )
+            .then_some(span)
+        })
+        .collect();
+    let mut positions = Vec::new();
+    let mut at = 0;
+    for line in md.split_inclusive('\n') {
+        if line.contains('|') || line.starts_with([' ', '#', '>']) {
+            at += line.len();
+            continue;
+        }
+        for (i, mark) in line.char_indices() {
+            if i != 0 && !line[..i].ends_with(' ') {
+                continue;
+            }
+            let Some((c, len)) = note_marker(&line[i..]) else {
+                continue;
+            };
+            let content = &line[i + len..];
+            let url = content.starts_with("https://") || content.starts_with("http://");
+            if !(url || notes.contains(&c) && content.starts_with(char::is_alphanumeric)) {
+                continue;
+            }
+            if protected.iter().any(|r| r.contains(&(at + i))) {
+                continue;
+            }
+            if mark == '<' && i != 0 {
+                continue;
+            }
+            positions.push((at + i, c, len, url));
+            if positions.len() > 9 {
+                return HashMap::new();
+            }
+        }
+        at += line.len();
+    }
+    if positions.is_empty() {
+        return HashMap::new();
+    }
+    if !notes
+        .iter()
+        .all(|n| positions.iter().filter(|p| p.1 == *n).count() == 1)
+        || !positions.windows(2).all(|p| {
+            MARKS.iter().position(|c| *c == p[0].1) < MARKS.iter().position(|c| *c == p[1].1)
+        })
+    {
+        return HashMap::new();
+    }
+    let first = positions[0].0;
+    if md.len() - first > 8192 {
+        return HashMap::new();
+    }
+    let mut found = HashMap::new();
+    let mut out = String::with_capacity(md.len());
+    let mut last = 0;
+    for (start, c, len, url) in positions {
+        out.push_str(md[last..start].trim_end());
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        if notes.contains(&c) {
+            found.insert(c, out.len());
+        }
+        out.push(c);
+        out.push(' ');
+        last = start + len;
+        if url {
+            let label = md[last..].split_whitespace().next().unwrap_or("");
+            if label.len() < 2048
+                && !label.contains(['[', ']', '*', '`', '\\', '<', '>'])
+                && !label.ends_with(['.', ',', ')', ':', ';'])
+                && let Some(link) = target(label)
+            {
+                out.push_str(&format!("[{label}]({link})"));
+                last += label.len();
+            }
+        }
+    }
+    out.push_str(&md[last..]);
+    *md = out;
+    found
+}
+
+const MARKS: [char; 9] = ['¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+fn note_marker(text: &str) -> Option<(char, usize)> {
+    let c = text.chars().next()?;
+    if MARKS.contains(&c) {
+        return Some((c, c.len_utf8()));
+    }
+    let inner = text
+        .strip_prefix("<sup>")?
+        .strip_prefix(|c: char| matches!(c, '1'..='9'))?;
+    inner.strip_prefix("</sup>")?;
+    Some((MARKS[(text.as_bytes()[5] - b'1') as usize], 12))
+}
+
+fn matching_caption(index: &PageIndex, md: &str, kind: &str, number: &str) -> Option<usize> {
+    let key = if kind == "Table" {
+        ['t', 'a', 'b']
+    } else {
+        ['f', 'i', 'g']
+    };
+    let label = format!("{kind} {number}:");
+    let mut found = index.by_prefix.get(&key)?.iter().filter_map(|&idx| {
+        let start = index.lines[idx].offset;
+        md[start..].starts_with(&label).then_some(start)
+    });
+    let offset = found.next()?;
+    found.next().is_none().then_some(offset)
+}
+
+fn collect_referenced_pdf_slugs(
+    markdown: &str,
+    out: &mut HashSet<String>,
+    hints: &mut HashMap<String, Option<Hint>>,
+) {
     use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
-    for event in Parser::new_ext(markdown, Options::ENABLE_TABLES) {
+    for (event, span) in Parser::new_ext(markdown, Options::ENABLE_TABLES).into_offset_iter() {
         if let Event::Start(Tag::Link {
             link_type: LinkType::Inline,
             dest_url,
@@ -1826,6 +2712,16 @@ fn collect_referenced_pdf_slugs(markdown: &str, out: &mut HashSet<String>) {
             && is_internal_anchor(&dest_url)
             && let Some(slug) = dest_url.strip_prefix('#')
         {
+            if let Some(candidate) = hint(&markdown[..span.start], &markdown[span]) {
+                hints
+                    .entry(slug.to_owned())
+                    .and_modify(|old| {
+                        if old.as_ref() != Some(&candidate) {
+                            *old = None;
+                        }
+                    })
+                    .or_insert(Some(candidate));
+            }
             out.insert(slug.to_owned());
         }
     }
@@ -1896,10 +2792,11 @@ pub(in super::super) fn inject_anchors_and_clean(
     pages: &mut [(u32, &mut String)],
     anchors: &BTreeMap<u32, Vec<DestAnchor>>,
 ) {
+    let mut hints = HashMap::new();
     let mut referenced: HashSet<String> = HashSet::new();
     for (_, markdown) in pages.iter() {
         if markdown.contains("](#pdf-") {
-            collect_referenced_pdf_slugs(markdown, &mut referenced);
+            collect_referenced_pdf_slugs(markdown, &mut referenced, &mut hints);
         }
     }
     if referenced.is_empty() {
@@ -1919,15 +2816,32 @@ pub(in super::super) fn inject_anchors_and_clean(
         }
         // Index each page once, then apply insertions from highest offset to
         // lowest so earlier line offsets stay invariant.
+        let notes = split_notes(markdown, &wanted, &hints);
         let indexed = index_page_lines(markdown);
         let mut pending: Vec<(usize, &str)> = Vec::new();
         for anchor in wanted {
-            if let Some(offset) = find_indexed_anchor_offset(&indexed, &anchor.line_text) {
+            let caption = match hints.get(&anchor.slug) {
+                Some(Some(Hint::Caption(kind, n))) => matching_caption(&indexed, markdown, kind, n),
+                Some(Some(Hint::Note(c))) => notes.get(c).copied(),
+                _ => None,
+            };
+            if let Some(offset) =
+                caption.or_else(|| find_indexed_anchor_offset(&indexed, &anchor.line_text))
+            {
                 pending.push((offset, &anchor.slug));
             }
         }
         pending.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (offset, slug) in pending {
+            // A byline may use the same superscript as a note. In that
+            // case split_notes abstains; use only the line identified
+            // by the actual destination and the matching printed marker.
+            if let Some(Some(Hint::Note(c))) = hints.get(slug)
+                && let Some(rest) = markdown[offset..].strip_prefix(*c)
+                && rest.starts_with(char::is_alphabetic)
+            {
+                markdown.insert(offset + c.len_utf8(), ' ');
+            }
             if insert_anchor_at(markdown, offset, slug) {
                 placed.insert(slug.to_owned());
             }
@@ -1946,6 +2860,52 @@ pub(in super::super) fn inject_anchors_and_clean(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertically_ambiguous_columns_need_a_printed_label() {
+        let mut left = run("Domestic accounts. These include", 42., 257.);
+        left.font_size = 10.;
+        left.is_bold = true;
+        let mut right = run("Taxable amounts", 315., 145.);
+        right.font_size = 17.;
+        right.is_bold = true;
+        let page = left.page;
+        let by_page = page_text_lines(&[left, right]);
+        let rows = &by_page[&page];
+        assert_eq!(rows.len(), 2);
+        let dest = DestTarget {
+            page,
+            x: None,
+            y: Some(709.),
+        };
+        assert_eq!(unpositioned_heading(dest, None, rows, Vec::new), None);
+        assert_eq!(
+            unpositioned_heading(dest, None, rows, || anchor_letters("Taxable amounts")),
+            Some(1)
+        );
+        assert_eq!(
+            unpositioned_heading(dest, None, rows, || anchor_letters("Domestic accounts")),
+            Some(0)
+        );
+        assert_eq!(
+            unpositioned_heading(
+                DestTarget {
+                    x: Some(42.),
+                    ..dest
+                },
+                None,
+                rows,
+                || anchor_letters("Taxable amounts")
+            ),
+            None
+        );
+        let source = run("Taxable amounts ", 42., 99.);
+        assert_eq!(
+            source_label(&[&source], [42., 697., 96., 10.]),
+            anchor_letters("Taxable amounts")
+        );
+        assert!(source_label(&[&source], [42., 697., 40., 10.]).is_empty());
+    }
 
     fn run(text: &str, x: f32, width: f32) -> TextItem {
         TextItem {
@@ -1999,6 +2959,166 @@ mod tests {
                 (item.text.clone(), target)
             })
             .collect()
+    }
+
+    #[test]
+    fn recover_a_single_visible_annotated_label_not_its_neighbors() {
+        let restore = |md: &str, label: &str, href: &str, mode: Option<u8>| {
+            let mut annotation = run("", 20., 130.);
+            annotation.item_type = ItemType::Link(href.into());
+            let mut text = run(label, 20., 130.);
+            text.render_mode = mode;
+            let mut result = md.to_owned();
+            external::restore(&mut result, &[annotation, text]);
+            result
+        };
+        let url = "https://example.org/a";
+        assert_eq!(
+            restore("See <u>full study</u>.", "full study", url, None),
+            "See [full study](https://example.org/a)."
+        );
+        assert_eq!(
+            restore(
+                "Sample ID AB1234, other",
+                "AB1234,",
+                "https://example.org/AB1234",
+                None
+            ),
+            "Sample ID [AB1234](https://example.org/AB1234), other"
+        );
+        for raw in [
+            "full study or full study",
+            "notfull study",
+            "full studying",
+            "~~~\nfull study\n~~~",
+            "`full study`",
+            "[full study](https://other.test/)",
+            "![full study](asset.jpg)",
+        ] {
+            assert_eq!(restore(raw, "full study", url, None), raw);
+        }
+        for (uri, mode) in [
+            (url, Some(3)),
+            (url, Some(7)),
+            ("javascript:alert(1)", None),
+            ("file:///private", None),
+            ("https://bad|cell", None),
+        ] {
+            assert_eq!(restore("full study", "full study", uri, mode), "full study");
+        }
+    }
+
+    #[test]
+    fn wrapped_targets_need_the_entire_printed_address() {
+        let mut s =
+            "[https://example](https://example.com/page)`.` [`com/page`](https://example.com/page)"
+                .to_owned();
+        citation_brackets(&mut s);
+        assert_eq!(s, "[https://example.com/page](https://example.com/page)");
+        let raw = "[https://example](https://example.com/page) [text](https://example.com/page)";
+        let mut s = raw.to_string();
+        citation_brackets(&mut s);
+        assert_eq!(s, raw);
+        let mut s = "Claim¹[.](#pdf-note)\n\n<a id=\"pdf-note\"></a>¹ Evidence".to_owned();
+        citation_brackets(&mut s);
+        assert!(s.starts_with("Claim[¹](#pdf-note)."));
+        let mut s = "Claim¹[.](#pdf-note)\n\n<a id=\"pdf-note\"></a>² Other".to_owned();
+        citation_brackets(&mut s);
+        assert!(s.starts_with("Claim¹[.]"));
+    }
+
+    #[test]
+    fn placeholder_pairs_and_intervals_keep_equations_and_examples_separate() {
+        let mut s =
+            r"Use \[input\] and \[output\], \[1*,* 2\] and \[0*.*5*,* 1\]. \[a+b\]".to_owned();
+        citation_brackets(&mut s);
+        assert_eq!(s, r"Use [input] and [output], [1, 2] and [0.5, 1]. \[a+b\]");
+        let mut interval = r"bounds \[-(3⁴)+2, (3⁴)-2\]. Literal \[a, b\].".to_owned();
+        citation_brackets(&mut interval);
+        assert_eq!(interval, r"bounds [-(3⁴)+2, (3⁴)-2]. Literal \[a, b\].");
+        let mut power = r"\[*a<sub>i</sub>*(*x*) *− b<sub>j</sub>*(*x*)\]².".to_owned();
+        citation_brackets(&mut power);
+        assert_eq!(power, "$[a_{i}(x) - b_{j}(x)]^{2}$.");
+        for raw in [
+            r"\[alone\]",
+            r"\[x\] \[y\]
+
+[x]: /actual",
+            r"`\[foo\] \[bar\]`",
+            r"\[2+2\]²",
+            r"\[f<sub>u</sub>-\sum\]²",
+        ] {
+            let mut unchanged = raw.to_owned();
+            citation_brackets(&mut unchanged);
+            assert_eq!(unchanged, raw);
+        }
+    }
+    #[test]
+    fn decimal_punctuation_stays_literal_in_code_links_and_ambiguous_expressions() {
+        let original = "rate 0*.*75, \x600*.*75\x60 [0*.*75](https://example.org/1*.*2)\n\n$0*.*75$ and 1*.*2\n\n1*.*2*.*3";
+        let mut md = original.to_owned();
+        citation_brackets(&mut md);
+        assert_eq!(md, original.replacen("0*.*75", "0.75", 1));
+    }
+
+    #[test]
+    fn citation_labels_are_links_even_in_readers_with_display_math() {
+        let mut text =
+            r"See [\[P1.2\]](#pdf-paper) \[[A/B](https://example.org)\] **\[A/B\]**".to_string();
+        citation_brackets(&mut text);
+        assert_eq!(
+            text,
+            "See [[P1.2]](#pdf-paper) [[A/B]](https://example.org) **[A/B]**"
+        );
+        let links: Vec<_> = pulldown_cmark::Parser::new(&text)
+            .filter_map(|e| match e {
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) => {
+                    Some(dest_url.into_string())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, ["#pdf-paper", "https://example.org"]);
+        let raw = "    [\\[one\\]](#pdf-one)\n\n`[\\[two\\]](https://example.org)` and \\[a+b\\] and **\\[a*b\\]**";
+        let mut untouched = raw.to_owned();
+        citation_brackets(&mut untouched);
+        assert_eq!(untouched, raw);
+    }
+
+    #[test]
+    fn right_aligned_reference_must_be_the_only_nearby_candidate() {
+        let entry = |x0, prefix: &str| PageLine {
+            leading_bold: false,
+            x0,
+            x1: x0 + 120.,
+            y: 650.,
+            prefix: prefix.into(),
+        };
+        let target = DestTarget {
+            page: 1,
+            x: Some(40.),
+            y: Some(662.),
+        };
+        assert_eq!(
+            resolve_target_line(target, None, &[entry(83., "[AB] Paper")]),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_target_line(target, None, &[entry(83., "An unrelated column")]),
+            None
+        );
+        assert_eq!(
+            resolve_target_line(target, None, &[entry(188., "[AB] Other column")]),
+            None
+        );
+        assert_eq!(
+            resolve_target_line(
+                target,
+                None,
+                &[entry(83., "[AB] Paper"), entry(100., "[CD] Paper")]
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2379,6 +3499,7 @@ mod tests {
     #[test]
     fn bookmarks_and_numbered_captions_disambiguate_whitespace_and_code_targets() {
         let line = |y, text: &str| PageLine {
+            leading_bold: false,
             x0: 60.,
             x1: 255.,
             y,
@@ -2505,6 +3626,38 @@ mod tests {
                 ("1-3".into(), "#pdf-cite-1-3".into()),
             ]
         );
+    }
+
+    #[test]
+    fn same_authors_with_different_years_keep_separate_destinations() {
+        let entry = |x, y, text: &str| PageLine {
+            leading_bold: false,
+            x0: x,
+            x1: x + 180.0,
+            y,
+            prefix: text.into(),
+        };
+        let authors = "Anne West, Lee North, River South, and Chloe East.";
+        let rows = [
+            entry(42.0, 160.0, authors),
+            entry(280.0, 160.0, "Other column"),
+            entry(49.0, 149.0, "2019. Early results."),
+            entry(42.0, 103.0, authors),
+            entry(280.0, 103.0, "2019. Other study."),
+            entry(49.0, 92.0, "2022. New estimates."),
+        ];
+        let first = format!("{authors} 2019. Early results.\n\n");
+        let md = format!("{first}{authors} 2022. New estimates.");
+        let index = index_page_lines(&md);
+        assert_eq!(
+            find_indexed_anchor_offset(&index, &destination_text(&rows, 0)),
+            Some(0)
+        );
+        assert_eq!(
+            find_indexed_anchor_offset(&index, &destination_text(&rows, 3)),
+            Some(first.len())
+        );
+        assert_eq!(find_indexed_anchor_offset(&index, authors), Some(0));
     }
 
     #[test]
@@ -2722,5 +3875,89 @@ mod tests {
         let p1_anchors = internal.anchors.get(&1).expect("page 1 anchor");
         assert_eq!(p1_anchors.len(), 1);
         assert!(p1_anchors[0].line_text.contains("Opposite column summary"));
+    }
+
+    #[test]
+    fn tall_table_annotations_do_not_link_the_next_row_to_the_preceding_author() {
+        let mut a = link(30., 130., "#pdf-author-a");
+        let mut b = link(30., 130., "#pdf-author-b");
+        a.y0 = 673.;
+        a.y1 = 704.;
+        b.y0 = 660.;
+        b.y1 = 677.;
+        let mut first = run("Lane et al.", 30., 80.);
+        first.y = 700.;
+        first.height = 11.;
+        let mut second = run("Wong et al.", 30., 80.);
+        second.y = 673.;
+        second.height = 11.;
+        let mut items = vec![first, second];
+        apply(&mut items, &[a, b]);
+        assert_eq!(
+            read(&items),
+            vec![
+                ("Lane et al.".into(), Some("#pdf-author-a".into())),
+                ("Wong et al.".into(), Some("#pdf-author-b".into()))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_multi_line_link_keeps_the_last_line_without_a_competing_row() {
+        let mut tall = link(30., 130., "#pdf-multi");
+        tall.y0 = 673.;
+        tall.y1 = 704.;
+        let mut last = run("Last line", 30., 80.);
+        last.y = 673.;
+        last.height = 11.;
+        let mut items = vec![last];
+        apply(&mut items, &[tall]);
+        assert_eq!(
+            read(&items),
+            vec![("Last line".into(), Some("#pdf-multi".into()))]
+        );
+    }
+
+    #[test]
+    fn structured_numbers_do_not_override_code_or_a_second_caption() {
+        let md = "Table 5: First\n\n~~~\nTable 5: literal\n~~~\n";
+        assert_eq!(
+            matching_caption(&index_page_lines(md), md, "Table", "5"),
+            Some(0)
+        );
+        let two = format!("{md}\nTable 5: Second\n");
+        assert!(matching_caption(&index_page_lines(&two), &two, "Table", "5").is_none());
+        assert!(hint("a sentence ", "[5](#pdf-note)").is_none());
+        assert!(hint("a Figure ", "[5](#pdf-note)").is_some());
+    }
+
+    #[test]
+    fn footnote_numbers_recover_distinct_locations_only_if_unique() {
+        let a = DestAnchor {
+            slug: "pdf-one".into(),
+            line_text: "End of text".into(),
+        };
+        let b = DestAnchor {
+            slug: "pdf-two".into(),
+            line_text: "End of text".into(),
+        };
+        let hints = HashMap::from([
+            (a.slug.clone(), Some(Hint::Note('¹'))),
+            (b.slug.clone(), Some(Hint::Note('²'))),
+        ]);
+        let original = "End of text ¹https://example.org/t ²Second note";
+        let mut md = original.to_owned();
+        let notes = split_notes(&mut md, &[&a, &b], &hints);
+        assert!(md[notes[&'¹']..].starts_with("¹ [https://example.org/t](https://example.org/t)"));
+        assert_eq!(&md[notes[&'²']..], "² Second note");
+        for source in [
+            format!("{original} ²Extra"),
+            format!("~~~\n{original}\n~~~"),
+            "End of text ¹First note".to_owned(),
+        ] {
+            let mut text = source.clone();
+            assert!(split_notes(&mut text, &[&a, &b], &hints).is_empty());
+            assert_eq!(text, source);
+        }
     }
 }

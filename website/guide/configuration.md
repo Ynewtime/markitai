@@ -647,7 +647,7 @@ Logs go to files only when `log.dir` is set.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `security.pdf_sanitize` | `warn` | Text a reader cannot see in a PDF (transparent, 1 pt or smaller, white on white) could reach the Markdown and LLM prompts. `warn` removes it and quotes it in a notice, `remove` also removes white text whose background cannot be checked, `off` keeps it without notices |
+| `security.pdf_sanitize` | `warn` | Hidden PDF text can reach Markdown and LLM prompts. `warn` filters transparent text, text of 1 pt or less, white on white and confirmed invisible text on matching solid fills. It quotes a sample in a notice. `remove` also filters white text on an unverified background. `off` skips the extra checks and notices. Complex backgrounds can still hide text. |
 
 A searchable scan's OCR layer (invisible text over a picture covering the page) does not count.
 

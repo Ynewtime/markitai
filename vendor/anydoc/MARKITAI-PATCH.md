@@ -581,6 +581,13 @@ upstream files:
   in `crates/markitai-core/src/formats/native/docx_tests.rs`, on the added
   fixture `textedit-word97-picture.doc`.
 
+- `src/formats/rtf/{lexer,tables,mod}.rs` collect the code page and four
+  prelude destinations in one binary-aware scan and reuse the prelude on
+  the second pass for monospaced documents. Pending bytes keep their buffer.
+  `src/shared/text.rs` and `src/formats/ppt/mod.rs` reuse already clean runs.
+  `src/formats/sheet/xlsx.rs` consumes cell values during grid assembly after
+  bounding and charging the extent, without a second map of inline blocks.
+
 - `src/formats/sheet/xlsx.rs`, `xls.rs`, `xlsb.rs` and the added
   `src/formats/sheet/notes.rs`: every container appends a sheet through
   `push_sheet`, and `build_table` returns the grid with what it left out. A

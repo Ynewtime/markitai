@@ -1141,3 +1141,17 @@ of up to 32 pages, collected in order. The general report retains its
 layout counts and handles repeated and out-of-range page requests lazily.
 `into_lopdf_document` transfers ownership under the same identity check as
 `as_loaded_by_lopdf`, so filtering can reuse the original objects.
+
+### Inherited Form resources
+
+When a painting Form omits its resource dictionary, resolve nested forms
+through the caller's resources. An explicit empty dictionary stays empty.
+Use the active invocation path for cycle detection so a second placement
+of the same form can still be read.
+
+### Borrowed typography
+
+Compute the page number mask on the original runs, then borrow the
+surviving text for font statistics and heading tiers. Pages without
+numeric edge candidates need no row grouping for folio checks.
+The table reader still receives the original numeric cells and mask.

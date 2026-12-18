@@ -617,6 +617,18 @@ impl Renderer<'_> {
     }
 
     fn inlines_in(&self, values: &[Inline], place: Place) -> String {
+        // A single literal with no possible Markdown delimiters does not
+        // need separate line pieces or a plan for adjacent formatting.
+        if let [Inline::Text { text, style }] = values
+            && *style == anydoc::model::Style::PLAIN
+            && !Line::needs_check(text)
+        {
+            return if place == Place::OneLine {
+                one_line(text).into_owned()
+            } else {
+                text.clone()
+            };
+        }
         let mut line = Line::default();
         self.write_inlines(values, place, false, &mut line);
         line.finish(place)
@@ -667,7 +679,7 @@ impl Renderer<'_> {
                     } else {
                         text.as_str().into()
                     };
-                    if text.trim().is_empty() {
+                    if *style == anydoc::model::Style::PLAIN || text.trim().is_empty() {
                         line.text(&text, plain);
                         continue;
                     }
@@ -797,7 +809,11 @@ impl Renderer<'_> {
 
     /// The anchors a heading carries that some link targets, as inlines to
     /// write before the heading, and the heading's content without them.
-    fn lifted_anchors(&self, own: Option<&str>, content: &[Inline]) -> (Vec<Inline>, Vec<Inline>) {
+    fn lifted_anchors<'a>(
+        &self,
+        own: Option<&str>,
+        content: &'a [Inline],
+    ) -> (Vec<Inline>, std::borrow::Cow<'a, [Inline]>) {
         fn strip(
             renderer: &Renderer<'_>,
             values: &[Inline],
@@ -828,7 +844,14 @@ impl Renderer<'_> {
         if let Some(anchor) = own.filter(|anchor| self.anchors.contains(*anchor)) {
             targets.push(Inline::Anchor(anchor.to_owned()));
         }
-        let content = strip(self, content, &mut targets);
+        let content = if content
+            .iter()
+            .any(|v| matches!(v, Inline::Anchor(_) | Inline::Link { .. }))
+        {
+            std::borrow::Cow::Owned(strip(self, content, &mut targets))
+        } else {
+            std::borrow::Cow::Borrowed(content)
+        };
         (targets, content)
     }
 
@@ -1197,23 +1220,22 @@ impl Renderer<'_> {
                 .get(index)
                 .map_or(blocks.len(), |&at| at.min(blocks.len()))
         };
-        let mut pages = Vec::with_capacity(starts.len() + 1);
-        let head = self.blocks(&blocks[..bounded(0)]);
-        if !head.is_empty() {
-            pages.push(head);
-        }
+        use std::fmt::Write;
+        let mut output = self.blocks(&blocks[..bounded(0)]);
         for index in 0..starts.len() {
             let start = bounded(index);
             let end = bounded(index + 1).max(start);
             let content = self.blocks(&blocks[start..end]);
-            let mut page = format!("<!-- Slide number: {} -->", index + 1);
-            if !content.is_empty() {
-                page.push('\n');
-                page.push_str(&content);
+            if !output.is_empty() {
+                output.push_str("\n\n");
             }
-            pages.push(page);
+            write!(output, "<!-- Slide number: {} -->", index + 1).unwrap();
+            if !content.is_empty() {
+                output.push('\n');
+                output.push_str(&content);
+            }
         }
-        pages.join("\n\n")
+        output
     }
 }
 

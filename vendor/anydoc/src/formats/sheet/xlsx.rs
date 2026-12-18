@@ -612,55 +612,31 @@ pub(super) fn build_table(mut sheet: SheetContent, slots: &mut u64) -> Result<Bu
     let hidden_row = |r: u32| hidden_rows.binary_search(&r).is_ok();
     let hidden_col = |c: u32| hidden_cols.binary_search(&c).is_ok();
 
-    // Cell text and anchored checkboxes become one inline map; the rest of
-    // the assembly no longer cares which was which.
-    let mut cells: HashMap<(u32, u32), Vec<Inline>> = HashMap::new();
-    for (at, boxes) in sheet.checkboxes.drain() {
-        if at.0 < MAX_ROWS && at.1 < MAX_COLS {
-            cells.insert(at, cell_inlines(sheet.cells.remove(&at), &boxes));
-        }
-    }
-    for (at, text) in sheet.cells.drain() {
-        // markitai: a formula shown for its missing value reads as code, a
-        // line break stays one, and a linked cell is its link.
-        let mut inlines = if sheet.formulas.contains(&at) {
-            vec![Inline::Text { text, style: Style { code: true, ..Style::PLAIN } }]
-        } else {
-            cell_lines(text)
-        };
-        if let Some(url) = sheet.links.get(&at) {
-            inlines =
-                vec![Inline::Link { content: inlines, target: LinkTarget::External(url.clone()) }];
-        }
-        cells.insert(at, inlines);
-    }
-    // markitai: the hidden rows and columns that hold content, which the
-    // caller reports.
+    // markitai: charge the populated extent before allocating inline
+    // blocks. Checkbox and value keys can overlap, but bounds and both
+    // hidden-coordinate sets are idempotent.
     let mut built = Built::default();
+    let mut bounds: Option<(u32, u32, u32, u32)> = None;
     {
         let mut rows = HashSet::new();
         let mut cols = HashSet::new();
-        for &(r, c) in cells.keys() {
+        sheet.checkboxes.retain(|&(r, c), _| r < MAX_ROWS && c < MAX_COLS);
+        for &(r, c) in sheet.cells.keys().chain(sheet.checkboxes.keys()) {
             if hidden_row(r) {
                 rows.insert(r);
             }
             if hidden_col(c) {
                 cols.insert(c);
             }
+            bounds = Some(match bounds {
+                None => (r, c, r, c),
+                Some((r1, c1, r2, c2)) => (r1.min(r), c1.min(c), r2.max(r), c2.max(c)),
+            });
         }
         built.hidden_rows = rows.len();
         built.hidden_cols = cols.len();
     }
     built.notes = std::mem::take(&mut sheet.notes);
-
-    // Populated extent.
-    let mut bounds: Option<(u32, u32, u32, u32)> = None;
-    for &(r, c) in cells.keys() {
-        bounds = Some(match bounds {
-            None => (r, c, r, c),
-            Some((r1, c1, r2, c2)) => (r1.min(r), c1.min(c), r2.max(r), c2.max(c)),
-        });
-    }
     let Some((mut r1, mut c1, mut r2, mut c2)) = bounds else {
         return Ok(built);
     };
@@ -732,9 +708,29 @@ pub(super) fn build_table(mut sheet: SheetContent, slots: &mut u64) -> Result<Bu
                 builder.covered();
                 continue;
             }
-            let cell = match cells.remove(&(row, col)) {
-                Some(inlines) => Cell::from_inlines(inlines),
-                None => Cell::default(),
+            // Consume values in row order without building a second hash
+            // table. A checkbox still owns the display of any shared cell.
+            let at = (row, col);
+            let value = sheet.cells.remove(&at);
+            let cell = if let Some(boxes) = sheet.checkboxes.remove(&at) {
+                Cell::from_inlines(cell_inlines(value, &boxes))
+            } else if let Some(text) = value {
+                // markitai: a formula shown for its missing value reads as code, a
+                // line break stays one, and a linked cell is its link.
+                let mut inlines = if sheet.formulas.contains(&at) {
+                    vec![Inline::Text { text, style: Style { code: true, ..Style::PLAIN } }]
+                } else {
+                    cell_lines(text)
+                };
+                if let Some(url) = sheet.links.get(&at) {
+                    inlines = vec![Inline::Link {
+                        content: inlines,
+                        target: LinkTarget::External(url.clone()),
+                    }];
+                }
+                Cell::from_inlines(inlines)
+            } else {
+                Cell::default()
             };
             match origins.get(&(ri, ci)) {
                 Some(&(col_span, row_span)) => {
@@ -1685,5 +1681,22 @@ line two</t></is></c><c r="B2" t="inlineStr"><is><t>example.com</t></is></c><c r
         };
         let doc = parse(&wb.build()).unwrap();
         assert_eq!(texts(first_table(&doc)), vec![vec!["14", "L/R [x] Roof", "[ ]"]]);
+    }
+
+    #[test]
+    fn shared_checkbox_bounds_charge_once_and_keep_hidden_content() {
+        use super::super::controls::Checkbox;
+        let mut sheet = SheetContent::default();
+        sheet.cells.insert((2, 4), "one".to_owned());
+        sheet.hidden_rows.insert(2);
+        sheet.hidden_cols.push((4, 4));
+        let checked = vec![Checkbox { checked: true, caption: "ok".to_owned() }];
+        sheet.checkboxes.insert((2, 4), checked.clone());
+        sheet.checkboxes.insert((2, 6), checked.clone());
+        sheet.checkboxes.insert((MAX_ROWS, MAX_COLS), checked);
+        let mut slots = 0;
+        let built = build_table(sheet, &mut slots).unwrap();
+        assert_eq!((slots, built.hidden_rows, built.hidden_cols), (3, 1, 1));
+        assert_eq!(texts(&built.table.unwrap()), vec![vec!["one [x] ok", "", "[x] ok"]]);
     }
 }

@@ -56,26 +56,51 @@ fn finish(mut value: String) -> String {
     value
 }
 
-/// Joins a reader's lines and blocks; blank lines never run on (a block ends
-/// with one, and so may the source line before the next).
-fn join_blocks(mut out: Vec<String>) -> String {
-    out.dedup_by(|current, previous| current.is_empty() && previous.is_empty());
-    out.join("\n")
+/// Stream lines into their final buffer. Block boundaries contribute
+/// a blank line, including when the source already supplied one. Track
+/// empty *entries* separately: a code fence can contain real empty lines.
+struct Blocks {
+    text: String,
+    blank: bool,
 }
 
-/// A block of its own: a blank line before it and after, so the line above
-/// cannot make it a lazy continuation (a quote and a table row), the line
-/// below cannot become one of its rows or its text (a table, a footnote
-/// definition), and a fence or a displayed formula never shares a paragraph.
-fn push_block(out: &mut Vec<String>, block: String) {
-    if block.trim().is_empty() {
-        return;
+impl Blocks {
+    fn new(len: usize) -> Self {
+        Self {
+            text: String::with_capacity(len),
+            blank: true,
+        }
     }
-    if out.last().is_some_and(|last| !last.is_empty()) {
-        out.push(String::new());
+    fn append(&mut self, write: impl FnOnce(&mut String)) {
+        let before = self.text.len();
+        if before != 0 {
+            self.text.push('\n');
+        }
+        let start = self.text.len();
+        write(&mut self.text);
+        let empty = self.text.len() == start;
+        if self.blank && empty {
+            self.text.truncate(before);
+        }
+        self.blank = empty;
     }
-    out.push(block);
-    out.push(String::new());
+    fn push(&mut self, s: String) {
+        self.append(|out| out.push_str(&s));
+    }
+    fn separate(&mut self) {
+        if !self.blank {
+            self.text.push('\n');
+            self.blank = true;
+        }
+    }
+}
+
+fn push_block(out: &mut Blocks, block: String) {
+    if !block.trim().is_empty() {
+        out.separate();
+        out.push(block);
+        out.separate();
+    }
 }
 
 fn tick_run(text: &str) -> usize {
@@ -354,12 +379,17 @@ fn rst_role(text: &str) -> Option<(&str, usize)> {
 }
 
 fn rst_inline(text: &str, refs: &RstRefs<'_>) -> String {
+    let mut out = String::with_capacity(text.len());
+    rst_append(&mut out, text, refs);
+    out
+}
+
+fn rst_append(out: &mut String, text: &str, refs: &RstRefs<'_>) {
     let references = refs.has_targets()
         && text.match_indices('_').any(|(pos, _)| {
             !text[pos + 1..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-')
         });
     let mut code_end = 0;
-    let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     while pos < text.len() {
         // Without a bare reference to recognize, plain prose can be
@@ -477,7 +507,6 @@ fn rst_inline(text: &str, refs: &RstRefs<'_>) -> String {
         out.push(ch);
         pos += ch.len_utf8();
     }
-    out
 }
 
 /// Literal event names such as <<Changed>>, generic types and entity
@@ -579,12 +608,12 @@ fn rst(
         }
     }
     let mut levels: HashMap<(char, bool), usize> = HashMap::new();
-    let mut out = Vec::with_capacity(lines.len());
+    let mut out = Blocks::new(source.len());
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         if line.is_empty() {
-            out.push(String::new());
+            out.separate();
             i += 1;
             continue;
         }
@@ -883,7 +912,7 @@ fn rst(
             i = end;
             continue;
         }
-        out.push(rst_inline(line, &refs));
+        out.append(|dest| rst_append(dest, line, &refs));
         i += 1;
     }
     if parent.is_none() && refs.expanded.get() > MAX_RST_EXPANSION {
@@ -893,7 +922,7 @@ fn rst(
         );
         return fence(source, "rst");
     }
-    finish(join_blocks(out))
+    finish(out.text)
 }
 
 /// Whether `text` opens a list item, a field, an option, a line block or a
@@ -1153,7 +1182,7 @@ fn org(
         return fence(source, "org");
     }
     let lines: Vec<_> = source.lines().collect();
-    let mut out = Vec::new();
+    let mut out = Blocks::new(source.len());
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -1364,7 +1393,7 @@ fn org(
         out.push(org_inline(line, 0));
         i += 1;
     }
-    finish(join_blocks(out))
+    finish(out.text)
 }
 
 fn skip_space(text: &str, mut pos: usize) -> usize {
@@ -1529,7 +1558,12 @@ fn environment_end<'a>(text: &'a str, start: usize, name: &str) -> (&'a str, usi
             }
             continue;
         }
-        at += 1;
+        // A command, a verbatim span and a comment always start
+        // with one of these two ASCII bytes, even in UTF-8 input.
+        let Some(skip) = memchr::memchr2(b'\\', b'%', &text.as_bytes()[at + 1..]) else {
+            break;
+        };
+        at += 1 + skip;
     }
     (&text[start..], text.len(), false)
 }
@@ -1661,7 +1695,12 @@ fn tex(
             }
             continue;
         }
-        at += 1;
+        // A command, a verbatim span and a comment always start
+        // with one of these two ASCII bytes, even in UTF-8 input.
+        let Some(skip) = memchr::memchr2(b'\\', b'%', &source.as_bytes()[at + 1..]) else {
+            break;
+        };
+        at += 1 + skip;
     }
     // For a fragment the following pass starts at the beginning again.
     // Never carry a later declaration back to an earlier title request.
@@ -3158,5 +3197,26 @@ Ada \& Grace & $x_1$ \\ \hline
             );
         }
         assert!(extract("hello", "unknown").is_err());
+    }
+
+    #[test]
+    fn streamed_content_preserves_blank_lines_inside_blocks() {
+        let mut out = Blocks::new(16);
+        out.separate();
+        out.push("Text".into());
+        out.push(String::new());
+        push_block(&mut out, "~~~\nA\n\nB\n~~~".into());
+        out.separate();
+        out.push("Tail".into());
+        assert_eq!(finish(out.text), "Text\n\n~~~\nA\n\nB\n~~~\n\nTail\n");
+    }
+
+    #[test]
+    fn tex_delimiter_search_respects_comments_and_multibyte_text() {
+        let source = "标题 % \\begin{document}\n\\begin{document}α测试\\verb|\\end{document}| β%\\end{document}\n结尾\\end{document}not included";
+        let doc = extract(source, "tex").unwrap();
+        assert!(doc.markdown.contains("α测试"));
+        assert!(doc.markdown.contains('β') && doc.markdown.contains("结尾"));
+        assert!(!doc.markdown.contains("not included"));
     }
 }
