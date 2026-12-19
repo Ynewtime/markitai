@@ -12,7 +12,7 @@
 | 同时转换的 URL 数 | 5 | `--url-concurrency`、`batch.url_concurrency` |
 | 同时进行的 LLM 请求数 | 10 | `--llm-concurrency`、`llm.concurrency` |
 
-- **缓存**应对重复：模型应答（包括图片分析）存在 `cache.db`，抓取过的页面存在 `fetch_cache.db`，[学到的浏览器域名](./fetch-policy#spa-learning)会跳过 static 尝试。
+- **重复转换**可以复用 `conversion_cache.db` 里的本地提取结果、`cache.db` 里的模型应答和图片分析，以及 `fetch_cache.db` 里的网页。[已学习的浏览器域名](./fetch-policy#spa-learning)会跳过 static 尝试。
 
 ```mermaid
 flowchart LR
@@ -42,5 +42,5 @@ flowchart TD
 
 - `--json` 报告每一项的 `duration_s` 和最终胜出的 `fetch_strategy`；Markdown 的 frontmatter 也会写明策略。
 - 第一次 `--ocr` 会下载模型，第一个浏览器页面会启动 Chrome：请以第二次运行计时。
-- `--no-cache` 跳过 markitai 自己的缓存，并请 Jina 跳过它的缓存；defuddle.md 仍可能返回最多五分钟前的读取结果。
+- `--no-cache` 跳过本地转换缓存，刷新可缓存的应答和网页，并请 Jina 跳过缓存。defuddle.md 仍可能返回最多五分钟前的读取结果。
 - 评估实际工作流时，保留平时的增强与 OCR 选项再测。

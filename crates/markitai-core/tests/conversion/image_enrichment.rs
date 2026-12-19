@@ -850,6 +850,59 @@ fn multipart_email(kind: &str, members: &[String]) -> Vec<u8> {
 }
 
 #[test]
+fn cached_mail_keeps_the_original_download_separate_from_the_enriched_preview() {
+    if isolated("cached_mail_keeps_the_original_download_separate_from_the_enriched_preview") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("chart.eml");
+    let bytes = png();
+    let mail = multipart_email(
+        "mixed",
+        &[
+            mime_part("Content-Type: text/plain", b"Chart attached."),
+            mime_part(
+                "Content-Type: image/png\r\nContent-Disposition: attachment; filename=chart.png",
+                &bytes,
+            ),
+        ],
+    );
+    std::fs::write(&source, mail).unwrap();
+    let server = Server::new(vec![Reply::echo(), analysis()]);
+    let mut config = cfg(&server);
+    config["cache"]["enabled"] = json!(true);
+    config["image"]["compress"] = json!(true);
+    config["image"]["format"] = json!("jpeg");
+    for subdir in ["cold", "warm"] {
+        let output = dir.path().join(subdir);
+        let result = run(
+            source.to_str().unwrap(),
+            config.clone(),
+            Some(output.clone()),
+        )
+        .unwrap();
+        let download = result
+            .markdown
+            .split_once("- [chart.png](")
+            .unwrap()
+            .1
+            .split_once(')')
+            .unwrap()
+            .0;
+        let original = std::fs::read(output.join(download)).unwrap();
+        assert_eq!(
+            image::guess_format(&original).unwrap(),
+            image::ImageFormat::Png,
+            "{subdir}"
+        );
+        assert_eq!(original, bytes);
+        assert_eq!(result.assets.len(), 2, "{}", result.markdown);
+        assert_eq!(result.images.len(), 1);
+    }
+    assert_eq!(requests(&server).len(), 2);
+}
+
+#[test]
 fn real_eml_cid_references_reach_alt_description_and_published_metadata_in_both_profiles() {
     if isolated(
         "real_eml_cid_references_reach_alt_description_and_published_metadata_in_both_profiles",

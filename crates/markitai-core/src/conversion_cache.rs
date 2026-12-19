@@ -7,18 +7,21 @@
 //! LRU eviction, and bypassed automatically whenever `--no-cache`,
 //! `--no-cache-for`, or `cache.enabled = false` is active.
 
-use crate::{Asset, Document, config, llm_cache, platform};
+use crate::cache_store::{self, capacity, directory};
+use crate::{Asset, Document, Error, Result, config, llm_cache};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: &str = "local-convert-v2";
+// Refresh extracted Markdown and pre-asset mail entries from older readers
+// without changing the SQLite schema or the MKC1 envelope.
+const SCHEMA_VERSION: &str = "local-convert-v3";
+const ORIGINAL_ATTACHMENTS: &str = "_markitai_original_attachments";
 const MAGIC: &[u8; 4] = b"MKC1";
-const DEFAULT_CAPACITY: i64 = 512 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_CACHEABLE_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const TINY_TEXT_THRESHOLD: u64 = 64 * 1024;
@@ -35,6 +38,7 @@ CREATE INDEX IF NOT EXISTS idx_conversion_cache_accessed ON conversion_cache(acc
 /// Cached result of local extraction (either before or after asset processing).
 pub(crate) struct CachedConversion {
     pub(crate) doc: Document,
+    pub(crate) original_attachments: HashSet<String>,
     pub(crate) screenshots: Vec<Asset>,
     pub(crate) pdf_has_reliable_text: bool,
     pub(crate) had_source: bool,
@@ -81,29 +85,8 @@ pub(crate) fn worth_caching(
     true
 }
 
-fn directory(cfg: &Value) -> PathBuf {
-    config::state_path(Path::new(
-        cfg.pointer("/cache/global_dir")
-            .and_then(Value::as_str)
-            .unwrap_or("~/.markitai"),
-    ))
-}
-
 fn db_path(cfg: &Value) -> PathBuf {
     directory(cfg).join("conversion_cache.db")
-}
-
-fn capacity(cfg: &Value) -> i64 {
-    let value = cfg.pointer("/cache/max_size_bytes");
-    value
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            value
-                .and_then(Value::as_u64)
-                .map(|n| n.min(i64::MAX as u64) as i64)
-        })
-        .unwrap_or(DEFAULT_CAPACITY)
-        .max(0)
 }
 
 fn now() -> i64 {
@@ -206,11 +189,24 @@ fn encode(
     doc: &Document,
     screenshots: &[Asset],
     pdf_has_reliable_text: bool,
-    had_source: bool,
+    original_attachments: Option<&HashSet<String>>,
 ) -> Option<Vec<u8>> {
     let mut clean_meta = doc.metadata.clone();
     // Never persist input filesystem paths inside the shared local cache.
-    let had_source = clean_meta.remove("source").is_some() || had_source;
+    let had_source = clean_meta.remove("source").is_some();
+    // Only the parser knows which assets are downloads. Keep this private
+    // field inside the cache, never in public Document metadata or Markdown.
+    if clean_meta.contains_key(ORIGINAL_ATTACHMENTS) {
+        return None;
+    }
+    if let Some(originals) = original_attachments.filter(|set| !set.is_empty()) {
+        let mut names: Vec<_> = originals.iter().collect();
+        names.sort_unstable();
+        clean_meta.insert(
+            ORIGINAL_ATTACHMENTS.into(),
+            serde_json::to_value(names).ok()?,
+        );
+    }
     let meta_json = serde_json::to_vec(&clean_meta).ok()?;
     let warnings_json = serde_json::to_vec(&doc.warnings).ok()?;
 
@@ -295,7 +291,11 @@ fn decode(bytes: &[u8]) -> Option<CachedConversion> {
     let had_source = bytes[5] != 0;
     let mut rest = &bytes[6..];
     let markdown = std::str::from_utf8(take_slice(&mut rest)?).ok()?.to_owned();
-    let metadata: Map<String, Value> = serde_json::from_slice(take_slice(&mut rest)?).ok()?;
+    let mut metadata: Map<String, Value> = serde_json::from_slice(take_slice(&mut rest)?).ok()?;
+    let original_attachments = match metadata.remove(ORIGINAL_ATTACHMENTS) {
+        Some(names) => serde_json::from_value(names).ok()?,
+        None => HashSet::new(),
+    };
     let warnings: Vec<String> = serde_json::from_slice(take_slice(&mut rest)?).ok()?;
     let assets = take_assets(&mut rest)?;
     let screenshots = take_assets(&mut rest)?;
@@ -303,6 +303,7 @@ fn decode(bytes: &[u8]) -> Option<CachedConversion> {
         return None;
     }
     Some(CachedConversion {
+        original_attachments,
         doc: Document {
             markdown,
             metadata,
@@ -332,13 +333,14 @@ fn connections() -> &'static Mutex<HashMap<PathBuf, PooledConn>> {
     CONNECTIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(windows)]
 fn restrict_db_files(path: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.as_os_str().to_os_string();
         p.push(suffix);
         let candidate = PathBuf::from(p);
-        if candidate.is_file() {
-            let _ = platform::restrict_to_owner(&candidate);
+        if candidate.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            let _ = crate::platform::restrict_to_owner(&candidate);
         }
     }
 }
@@ -347,23 +349,27 @@ fn open_connection(path: &Path, create: bool) -> Option<PooledConn> {
     let parent = path.parent()?;
     if create {
         crate::output::create_private_dir(parent).ok()?;
+        cache_store::prepare(path).ok()?;
     } else if !path.is_file() {
         return None;
-    }
-    let flags = if create {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
     } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
-    };
-    let conn = Connection::open_with_flags(path, flags).ok()?;
+        cache_store::private(path).ok()?;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = cache_store::open(path, flags).ok()?;
     let _ = conn.busy_timeout(Duration::from_millis(2000));
+    // A first lookup may see a newly created file before its tables exist.
+    // Do not pool that miss: the writer must still initialize the schema.
+    if !create {
+        conn.prepare("SELECT key, payload, accessed_at FROM conversion_cache")
+            .ok()?;
+    }
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
     let _ = conn.pragma_update(None, "synchronous", "NORMAL");
     let _ = conn.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT_BYTES);
     if create {
         conn.execute_batch(SCHEMA).ok()?;
+        #[cfg(windows)]
         restrict_db_files(path);
     }
     Some(PooledConn {
@@ -399,8 +405,9 @@ pub(crate) fn get(cfg: &Value, key: &str) -> Option<CachedConversion> {
         let conn = &mut pooled.conn;
         let row: Option<(Vec<u8>, i64)> = conn
             .query_row(
-                "SELECT payload, accessed_at FROM conversion_cache WHERE key = ?1",
-                params![key],
+                "SELECT payload, accessed_at FROM conversion_cache
+                 WHERE key = ?1 AND typeof(payload) = 'blob' AND length(payload) <= ?2",
+                params![key, MAX_ENTRY_BYTES as i64],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
@@ -428,6 +435,7 @@ pub(crate) fn put(
     doc: &Document,
     screenshots: &[Asset],
     pdf_has_reliable_text: bool,
+    original_attachments: Option<&HashSet<String>>,
 ) {
     let max_bytes = capacity(cfg);
     if max_bytes <= 0 {
@@ -437,7 +445,7 @@ pub(crate) fn put(
         doc,
         screenshots,
         pdf_has_reliable_text,
-        doc.metadata.contains_key("source"),
+        original_attachments,
     ) else {
         return;
     };
@@ -507,28 +515,66 @@ pub(crate) fn put(
             let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
             pooled.uncheckpointed_bytes = 0;
         }
+        #[cfg(windows)]
         restrict_db_files(&path);
         Some(())
     });
 }
 
-/// Clear all local conversion cache entries (called alongside `markitai cache clear`).
-pub fn clear(cfg: &Value) {
+fn unavailable() -> Error {
+    Error::Conversion("Persistent local conversion cache is unavailable".into())
+}
+
+/// Like the other stores, inspection and maintenance must never create a DB.
+pub(crate) fn stats(cfg: &Value) -> Result<Value> {
     let path = db_path(cfg);
-    if !path.is_file() {
-        return;
-    }
-    let _ = with_conn(&path, false, |pooled| {
-        let conn = &mut pooled.conn;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .ok()?;
-        let _ = tx.execute("DELETE FROM conversion_cache", []);
-        tx.commit().ok()?;
+    let (count, bytes) = crate::store_retry::retrying("conversion cache", unavailable, || {
+        let Some(conn) = cache_store::existing(&path, true)? else {
+            return Ok((0, 0));
+        };
+        Ok(conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM conversion_cache",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })?;
+    Ok(cache_store::summary(cfg, &path, count, bytes))
+}
+
+const DELETE_ALL: &str = "DELETE FROM conversion_cache";
+
+/// Check writability before the CLI changes any of the other stores.
+pub fn preflight_clear(cfg: &Value) -> Result<()> {
+    let path = db_path(cfg);
+    crate::store_retry::retrying("conversion cache", unavailable, || {
+        let Some(mut conn) = cache_store::existing(&path, false)? else {
+            return Ok(());
+        };
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare(DELETE_ALL)?;
+        tx.rollback()?;
+        Ok(())
+    })
+}
+
+/// Delete in place so other processes and pooled connections see the change.
+pub fn try_clear(cfg: &Value) -> Result<u64> {
+    let path = db_path(cfg);
+    crate::store_retry::retrying("conversion cache", unavailable, || {
+        let Some(mut conn) = cache_store::existing(&path, false)? else {
+            return Ok(0);
+        };
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute(DELETE_ALL, [])?;
+        tx.commit()?;
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-        pooled.uncheckpointed_bytes = 0;
-        Some(())
-    });
+        Ok(removed as u64)
+    })
+}
+
+/// Best-effort clearing for existing Rust callers. The CLI uses [`try_clear`].
+pub fn clear(cfg: &Value) {
+    let _ = try_clear(cfg);
 }
 
 #[cfg(test)]
@@ -565,6 +611,7 @@ mod tests {
         meta.insert("source".into(), json!("/private/secret/user/doc.pdf"));
         meta.insert("pages".into(), json!(3));
         let original = CachedConversion {
+            original_attachments: HashSet::new(),
             doc: Document {
                 markdown: "# Title\n\nBody with unicode: 你好\n".into(),
                 metadata: meta,
@@ -587,6 +634,7 @@ mod tests {
             &original.doc,
             &original.screenshots,
             original.pdf_has_reliable_text,
+            None,
         );
         let restored = get(&cfg, &key).expect("cache hit");
         assert_eq!(restored.doc.markdown, original.doc.markdown);
@@ -601,6 +649,75 @@ mod tests {
         assert!(!restored.doc.metadata.contains_key("source"));
         assert_eq!(restored.doc.metadata.get("format"), Some(&json!("PDF")));
         assert_eq!(restored.doc.metadata.get("pages"), Some(&json!(3)));
+    }
+
+    #[test]
+    fn original_attachment_names_are_private_to_the_cache() {
+        let doc = Document {
+            assets: vec![
+                Asset {
+                    name: "msg-1-report.png".into(),
+                    bytes: vec![1],
+                },
+                Asset {
+                    name: "msg-2-preview.png".into(),
+                    bytes: vec![2],
+                },
+            ],
+            ..Default::default()
+        };
+        let originals = HashSet::from([doc.assets[0].name.clone()]);
+        let bytes = encode(&doc, &[], true, Some(&originals)).unwrap();
+        let cached = decode(&bytes).unwrap();
+        assert_eq!(cached.original_attachments, originals);
+        assert_eq!(cached.doc.metadata, doc.metadata);
+        assert!(cached.doc.metadata.is_empty());
+        let legacy = encode(&doc, &[], true, None).unwrap();
+        assert!(decode(&legacy).unwrap().original_attachments.is_empty());
+    }
+
+    #[test]
+    fn first_miss_on_an_empty_store_does_not_prevent_initialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        std::fs::File::create(db_path(&cfg)).unwrap();
+        assert!(get(&cfg, "new").is_none());
+        put(&cfg, "new", &Document::default(), &[], true, None);
+        assert!(get(&cfg, "new").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_store_is_never_read_written_or_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = test_cfg(&dir.path().join("real"));
+        let linked = test_cfg(dir.path());
+        put(&real, "keep", &Document::default(), &[], true, None);
+        std::os::unix::fs::symlink(db_path(&real), db_path(&linked)).unwrap();
+
+        assert!(get(&linked, "keep").is_none());
+        put(&linked, "extra", &Document::default(), &[], true, None);
+        assert!(stats(&linked).is_err());
+        assert!(preflight_clear(&linked).is_err());
+        assert!(try_clear(&linked).is_err());
+        assert!(get(&real, "keep").is_some());
+        assert!(get(&real, "extra").is_none());
+        assert_eq!(stats(&real).unwrap()["count"], 1);
+    }
+
+    #[test]
+    fn clearing_a_store_is_visible_to_pooled_readers_and_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        put(&cfg, "old", &Document::default(), &[], true, None);
+        preflight_clear(&cfg).unwrap();
+        assert!(get(&cfg, "old").is_some());
+        assert_eq!(try_clear(&cfg).unwrap(), 1);
+        assert!(get(&cfg, "old").is_none());
+        assert_eq!(try_clear(&cfg).unwrap(), 0);
+        put(&cfg, "new", &Document::default(), &[], true, None);
+        assert!(get(&cfg, "new").is_some());
+        assert_eq!(stats(&cfg).unwrap()["count"], 1);
     }
 
     #[test]
@@ -663,7 +780,7 @@ mod tests {
             assets: Vec::new(),
             warnings: Vec::new(),
         };
-        put(&cfg, "big", &doc, &[], true);
+        put(&cfg, "big", &doc, &[], true, None);
         let db = db_path(&cfg);
         assert!(db.is_file());
         let mut wal_os = db.as_os_str().to_os_string();
@@ -694,8 +811,8 @@ mod tests {
             assets: Vec::new(),
             warnings: Vec::new(),
         };
-        put(&cfg, "k1", &make(&"a".repeat(800)), &[], true);
-        put(&cfg, "k2", &make(&"b".repeat(800)), &[], true);
+        put(&cfg, "k1", &make(&"a".repeat(800)), &[], true, None);
+        put(&cfg, "k2", &make(&"b".repeat(800)), &[], true, None);
         // Total ~1700 > 1500, so k1 (oldest) is evicted while k2 stays.
         assert!(get(&cfg, "k1").is_none());
         assert!(get(&cfg, "k2").is_some());
@@ -713,7 +830,7 @@ mod tests {
             assets: Vec::new(),
             warnings: Vec::new(),
         };
-        put(&cfg, "k1", &doc, &[], true);
+        put(&cfg, "k1", &doc, &[], true, None);
         let db = db_path(&cfg);
         // Simulate an independent open connection (e.g. another process or worker).
         let peer = Connection::open(&db).unwrap();
@@ -739,7 +856,7 @@ mod tests {
         assert_eq!(count, 0);
 
         // Subsequent writes remain visible on the same database file to peer.
-        put(&cfg, "k2", &doc, &[], true);
+        put(&cfg, "k2", &doc, &[], true, None);
         let count_after: i64 = peer
             .query_row("SELECT COUNT(*) FROM conversion_cache", [], |row| {
                 row.get(0)

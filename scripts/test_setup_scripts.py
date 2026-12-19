@@ -629,6 +629,9 @@ if ($body.Count -ne $statements.Count - 1) { throw "setup.ps1 ends differently t
 PS_HARNESS = r"""
 param([string]$Script, [string]$Base, [string]$Work)
 """ + PS_LOAD + r"""function Assert($Condition, $Message) { if (-not $Condition) { throw "FAILED: $Message" } }
+# These function checks assert English messages. Get-Culture can still select
+# Chinese when LANG is C.UTF-8. The message-table checks below exercise both.
+$script:LANG_CODE = "en"
 $script:Shown = New-Object System.Collections.ArrayList
 function Write-Host { param([Parameter(Position = 0)]$Object, $ForegroundColor, [switch]$NoNewline) [void]$script:Shown.Add("$Object") }
 function Send-EnvironmentChange { }
@@ -979,7 +982,11 @@ $left = @(Get-Variable | Where-Object { $variables -notcontains $_.Name -and $_.
 Assert ($left.Count -eq 0) "variables left: $($left.Name -join ', ')"
 Assert (-not (Test-Path env:MARKITAI_UNINSTALL)) "MARKITAI_UNINSTALL not set"
 foreach ($output in @($piped, $block)) {
-    Assert ($output -match "Markitai uninstall" -and $output -match "No markitai installed") "uninstall ran: $output"
+    if ((Get-Culture).Name -match "^zh") {
+        Assert ($output -match "Markitai 卸载" -and $output -match "未找到安装脚本安装的 markitai") "uninstall ran: $output"
+    } else {
+        Assert ($output -match "Markitai uninstall" -and $output -match "No markitai installed") "uninstall ran: $output"
+    }
 }
 "ok"
 """
@@ -1063,8 +1070,8 @@ class SetupPs1Tests(unittest.TestCase):
                    "TMP": str(work), "TEMP": str(work),
                    "LOCALAPPDATA": str(work / "LocalAppData"), "MARKITAI_HOME": str(work / "state"),
                    "MARKITAI_DOWNLOAD_URL": releases.base, "MARKITAI_INSTALL_DIR": str(shared),
-                   "MARKITAI_INSTALL_OPTIONAL": "0", "NO_COLOR": "1", "LANG": "C.UTF-8"}
-            for name in ["MARKITAI_VERSION", "MARKITAI_UNINSTALL", "LC_ALL"]:
+                   "MARKITAI_INSTALL_OPTIONAL": "0", "NO_COLOR": "1"}
+            for name in ["MARKITAI_VERSION", "MARKITAI_UNINSTALL"]:
                 env.pop(name, None)
             load = f"Get-Content -Raw -LiteralPath '{script}'"
 
@@ -1076,6 +1083,16 @@ class SetupPs1Tests(unittest.TestCase):
                     self.assertNotIn(raw, shown)
                 return result.returncode, shown
 
+            # setup.ps1 selects its language from PowerShell's culture. With
+            # redirected output both languages are available on every platform.
+            status, culture = run("-Command", "(Get-Culture).Name")
+            self.assertEqual(status, 0, culture)
+            if culture.strip().lower().startswith("zh"):
+                failed = "安装失败"
+                conflict = "此目录已有与 markitai 安装文件同名的文件"
+            else:
+                failed = "Setup failed"
+                conflict = "already holds files of the names markitai installs"
             runs = {
                 "file": ["-File", str(script)],
                 "irm | iex": ["-Command", f"{load} | Invoke-Expression"],
@@ -1088,16 +1105,16 @@ class SetupPs1Tests(unittest.TestCase):
                 with self.subTest(name):
                     code, shown = run(*arguments)
                     self.assertEqual(code, 1, shown)
-                    self.assertTrue(shown.rstrip().endswith("Setup failed"), shown)
+                    self.assertTrue(shown.rstrip().endswith(failed), shown)
                     if name != "not Windows":
-                        self.assertIn("already holds files of the names markitai installs", shown)
+                        self.assertIn(conflict, shown)
             self.assertEqual((shared / "LICENSE").read_text(encoding="utf-8"), "mine")
             self.assertEqual(sorted(path.name for path in shared.iterdir()), ["LICENSE"])
             # Typed into the user's own window, it does not close the window.
             code, shown = run("-NoExit", "-Command",
                               f"{load} | Invoke-Expression; 'still open, exit code ' + $LASTEXITCODE; exit 0")
             self.assertEqual(code, 0, shown)
-            self.assertIn("Setup failed", shown)
+            self.assertIn(failed, shown)
             self.assertIn("still open, exit code 1", shown)
 
     def test_irm_iex_leaves_the_session_alone(self):

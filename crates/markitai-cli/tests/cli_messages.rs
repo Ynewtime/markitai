@@ -116,7 +116,7 @@ fn help_groups_options_and_explains_every_subcommand_argument() {
             vec!["config", "validate", "--help"],
             "defaults to the configuration",
         ),
-        (vec!["cache", "--help"], "Entry counts and disk use"),
+        (vec!["cache", "--help"], "Entry counts and cached bytes"),
         (vec!["cache", "clear", "--help"], "Clear without asking"),
         (vec!["cache", "stats", "--help"], "Maximum entries listed"),
         (vec!["init", "--help"], "Do not prompt"),
@@ -576,6 +576,10 @@ fn cache_statistics_use_readable_counts_and_sizes() {
     let text = stdout(&stats);
     assert!(text.contains("LLM cache: 0 entries (0 B)"), "{text}");
     assert!(text.contains("URL fetch cache: 0 entries (0 B)"), "{text}");
+    assert!(
+        text.contains("Local conversion cache: 0 entries (0 B)"),
+        "{text}"
+    );
 }
 
 #[test]

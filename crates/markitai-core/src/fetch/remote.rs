@@ -386,6 +386,7 @@ pub(crate) fn fetch(
 pub(crate) fn outcome(document: Document) -> FetchOutcome {
     FetchOutcome {
         content: FetchContent::Document(document),
+        original_attachments: Default::default(),
         cache_hit: false,
         screenshots: Vec::new(),
         html: None,

@@ -144,8 +144,8 @@ Examples:
 
 const CACHE_AFTER_HELP: &str = "\
 Examples:
-  markitai cache stats                    Entry counts and disk use
-  markitai cache stats -v --limit 10      Recent LLM entries per model
+  markitai cache stats                    Entry counts and cached bytes
+  markitai cache stats -v --limit 10      LLM totals by model and 10 recent entries
   markitai cache clear -y                 Clear without a confirmation prompt";
 
 #[derive(Parser, Debug, Clone)]
@@ -286,13 +286,13 @@ struct Cli {
     /// Collect a saved provider batch into its original -o directory; no input is required.
     llm_batch_collect: Option<String>,
     #[arg(long, overrides_with = "cache", help_heading = CACHE_HELP)]
-    /// Bypass cache reads while still writing successful fresh results (--cache restores reads).
+    /// Skip local conversion caching. Bypass LLM and URL cache reads while still writing fresh results (--cache restores reads).
     no_cache: bool,
     #[arg(long, overrides_with = "no_cache", hide = true)]
     /// Allow cache reads without forcing a disabled cache on.
     cache: bool,
     #[arg(long, value_name = "PATTERNS", help_heading = CACHE_HELP)]
-    /// Comma-separated glob patterns that bypass cache reads for matching inputs.
+    /// Apply --no-cache to inputs matching these comma-separated globs.
     no_cache_for: Option<String>,
     #[arg(long, overrides_with = "compress", help_heading = CACHE_HELP)]
     /// Disable image compression (--compress enables it).
@@ -427,7 +427,7 @@ enum Command {
         /// Python package extras; not applicable to this native build and rejected.
         suggest_extras: bool,
     },
-    /// Inspect or clear the LLM and URL fetch caches.
+    /// Inspect or clear local conversion, LLM and URL fetch caches.
     #[command(after_help = CACHE_AFTER_HELP)]
     Cache {
         #[command(subcommand)]
@@ -504,22 +504,22 @@ enum Command {
 
 #[derive(Subcommand, Debug, Clone)]
 enum CacheCommand {
-    /// Show cache entry counts and disk use.
+    /// Show entry counts and cached bytes for each cache.
     #[command(
-        after_help = "Examples:\n  markitai cache stats                  Entry counts and disk use\n  markitai cache stats --json           Exact byte counts for scripts\n  markitai cache stats -v --limit 5     The five most recent LLM entries per model"
+        after_help = "Examples:\n  markitai cache stats                  Entry counts and cached bytes\n  markitai cache stats --json           Exact byte counts for scripts\n  markitai cache stats -v --limit 5     LLM totals by model and 5 recent entries"
     )]
     Stats {
         #[arg(long)]
         /// Print the statistics as JSON.
         json: bool,
         #[arg(short, long)]
-        /// List recent LLM cache entries per model.
+        /// Show totals by model and a list of recent LLM entries.
         verbose: bool,
         #[arg(long, value_name = "N", default_value_t = 20)]
         /// Maximum entries listed with --verbose.
         limit: usize,
     },
-    /// Clear the LLM and URL fetch caches.
+    /// Clear local conversion, LLM and URL fetch caches.
     #[command(
         after_help = "Examples:\n  markitai cache clear                           Ask before clearing\n  markitai cache clear -y                        Clear without asking\n  markitai cache clear -y --include-spa-domains  Also forget learned browser-only domains"
     )]
@@ -3373,7 +3373,7 @@ fn cache_command(command: &CacheCommand, cfg: &Value) -> CliResult<i32> {
             limit,
         } => {
             let stats = markitai_core::llm_cache::stats(cfg, *verbose, *limit).map_err(runtime)?;
-            let failed = ["cache", "fetch_cache"]
+            let failed = ["cache", "fetch_cache", "conversion_cache"]
                 .iter()
                 .any(|name| stats[name].get("error").is_some());
             if *as_json {
@@ -3423,6 +3423,14 @@ fn cache_command(command: &CacheCommand, cfg: &Value) -> CliResult<i32> {
                         &text!("URL fetch cache: {fetch}", "URL 抓取缓存：{fetch}")
                     )
                 );
+                let local = cache_state(&stats["conversion_cache"]);
+                println!(
+                    "{}",
+                    style.item(
+                        mark(&stats["conversion_cache"]),
+                        &text!("Local conversion cache: {local}", "本地转换缓存：{local}")
+                    )
+                );
             }
             Ok(i32::from(failed))
         }
@@ -3437,13 +3445,13 @@ fn cache_command(command: &CacheCommand, cfg: &Value) -> CliResult<i32> {
                 let dir = dir.display();
                 let question = if *include_spa_domains {
                     text!(
-                        "Clear LLM + URL fetch caches + learned browser domains ({dir})? [y/N]: ",
-                        "清理 LLM 与 URL 抓取缓存及已学习的浏览器域名（{dir}）？[y/N]："
+                        "Clear local conversion, LLM and URL fetch caches and learned browser domains ({dir})? [y/N]: ",
+                        "清理本地转换、LLM、URL 抓取缓存及已学习的浏览器域名（{dir}）？[y/N]："
                     )
                 } else {
                     text!(
-                        "Clear LLM + URL fetch caches ({dir})? [y/N]: ",
-                        "清理 LLM 与 URL 抓取缓存（{dir}）？[y/N]："
+                        "Clear local conversion, LLM and URL fetch caches ({dir})? [y/N]: ",
+                        "清理本地转换、LLM 和 URL 抓取缓存（{dir}）？[y/N]："
                     )
                 };
                 print!("{}", Style::stdout().prompt(0, &question));
@@ -3462,6 +3470,7 @@ fn cache_command(command: &CacheCommand, cfg: &Value) -> CliResult<i32> {
             }
             markitai_core::llm_cache::preflight_clear(cfg).map_err(runtime)?;
             markitai_core::fetch_cache::preflight_clear(cfg).map_err(runtime)?;
+            markitai_core::conversion_cache::preflight_clear(cfg).map_err(runtime)?;
             if *include_spa_domains {
                 markitai_core::spa_domains::preflight_clear(cfg).map_err(runtime)?;
             }
@@ -3472,13 +3481,19 @@ fn cache_command(command: &CacheCommand, cfg: &Value) -> CliResult<i32> {
                     "已清理 LLM 缓存（{llm_count} 条）；URL 抓取缓存清理失败：{error}"
                 ))
             })?;
-            markitai_core::conversion_cache::clear(cfg);
             let cleared = llm_count.saturating_add(fetch_count);
+            let local_count = markitai_core::conversion_cache::try_clear(cfg).map_err(|error| {
+                runtime(text!(
+                    "Cleared {cleared} LLM and URL fetch cache entries. Local conversion cache clear failed: {error}",
+                    "已清理 {cleared} 条 LLM 和 URL 抓取缓存。本地转换缓存清理失败：{error}"
+                ))
+            })?;
+            let cleared = cleared.saturating_add(local_count);
             let spa_count = if *include_spa_domains {
                 Some(markitai_core::spa_domains::clear(cfg).map_err(|error| {
                     runtime(text!(
-                        "LLM and URL fetch caches cleared ({cleared} entries); learned browser-domain clear failed: {error}",
-                        "已清理 LLM 与 URL 抓取缓存（{cleared} 条）；已学习的浏览器域名清理失败：{error}"
+                        "Cleared {cleared} cache entries. Failed to clear learned browser domains: {error}",
+                        "已清理 {cleared} 条缓存。已学习的浏览器域名清理失败：{error}"
                     ))
                 })?)
             } else {

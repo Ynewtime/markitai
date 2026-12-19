@@ -1355,6 +1355,7 @@ fn xml_within(source: &str, limit: usize) -> Result<Document> {
 #[path = "native/eml.rs"]
 mod eml;
 
+#[cfg(test)]
 pub(super) fn email(bytes: &[u8]) -> Result<Document> {
     eml::extract(bytes)
 }

@@ -242,13 +242,7 @@ pub fn is_numbers_package_path(path: &Path) -> bool {
 /// Extract a local document without modifying the input or writing assets.
 pub fn extract(path: &Path) -> Result<Document> {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-    extract_as(path, &lower_extension(extension))
-}
-
-/// `extract`, reading the file as the format `extension` names (lowercase,
-/// without the dot) rather than the one its own name gives.
-pub(crate) fn extract_as(path: &Path, extension: &str) -> Result<Document> {
-    extract_as_inner(path, extension, None)
+    extract_as_with_attachments(path, &lower_extension(extension)).map(|(document, _)| document)
 }
 
 /// The full conversion keeps mail download provenance outside the public
@@ -257,21 +251,14 @@ pub(crate) fn extract_as_with_attachments(
     path: &Path,
     extension: &str,
 ) -> Result<(Document, HashSet<String>)> {
-    let mut originals = HashSet::new();
-    let document = extract_as_inner(path, extension, Some(&mut originals))?;
-    Ok((document, originals))
-}
-
-fn extract_as_inner(
-    path: &Path,
-    extension: &str,
-    mut originals: Option<&mut HashSet<String>>,
-) -> Result<Document> {
     if !supports_extension(extension) {
         return Err(Error::Unsupported(unsupported_format_message(extension)));
     }
-    let mut result = if is_numbers_package_path(path) {
-        numbers::extract_directory(path)?
+    let (mut result, originals) = if is_numbers_package_path(path) {
+        let mut doc = numbers::extract_directory(path)?;
+        doc.metadata
+            .insert("format".into(), extension.to_uppercase().into());
+        (doc, HashSet::new())
     } else {
         let bytes = if extension == "numbers" {
             const LIMIT: u64 = 128 * 1024 * 1024;
@@ -287,49 +274,53 @@ fn extract_as_inner(
         } else {
             std::fs::read(path)?
         };
-        check_text(&bytes, extension)?;
-        match extension {
-            "txt" | "md" | "markdown" => text::plain(bytes)?,
-            "html" | "htm" | "xhtml" => html::extract_html_bytes(&bytes)?,
-            "csv" | "tsv" => {
-                text::delimited_bytes(&bytes, if extension == "tsv" { b'\t' } else { b',' })?
-            }
-            "ipynb" => text::notebook(&text::decode(&bytes)?)?,
-            "json" => text::json(&text::decode(&bytes)?)?,
-            "xml" => text::xml(&text::decode(&bytes)?)?,
-            "eml" => match originals.as_mut() {
-                Some(originals) => {
-                    let (document, names) = text::email_with_attachments(&bytes)?;
-                    **originals = names;
-                    document
-                }
-                None => text::email(&bytes)?,
-            },
-            "msg" => match originals.as_mut() {
-                Some(originals) => {
-                    let (document, names) = msg::extract_with_attachments(&bytes)?;
-                    **originals = names;
-                    document
-                }
-                None => msg::extract(&bytes)?,
-            },
-            "numbers" => numbers::extract(&bytes)?,
-            "rst" | "org" | "tex" | "latex" => {
-                let (source, warning) = text::decode_markup(&bytes)?;
-                let mut doc = markup::extract(&source, extension)?;
-                doc.warnings.extend(warning);
-                doc
-            }
-            _ => native::extract(&bytes, extension)?,
-        }
+        extract_bytes_with_attachments(Cow::Owned(bytes), extension)?
     };
     result
         .metadata
         .insert("source".into(), path.to_string_lossy().as_ref().into());
+    Ok((result, originals))
+}
+
+/// Dispatch a supported lowercase extension without inventing a local path
+/// for a downloaded document. Plain text can reuse an owned file buffer.
+pub(crate) fn extract_bytes_with_attachments(
+    bytes: Cow<'_, [u8]>,
+    extension: &str,
+) -> Result<(Document, HashSet<String>)> {
+    check_text(&bytes, extension)?;
+    let mut originals = HashSet::new();
+    let mut result = match extension {
+        "txt" | "md" | "markdown" => text::plain(bytes.into_owned())?,
+        "html" | "htm" | "xhtml" => html::extract_html_bytes(&bytes)?,
+        "csv" | "tsv" => {
+            text::delimited_bytes(&bytes, if extension == "tsv" { b'\t' } else { b',' })?
+        }
+        "ipynb" => text::notebook(&text::decode(&bytes)?)?,
+        "json" => text::json(&text::decode(&bytes)?)?,
+        "xml" => text::xml(&text::decode(&bytes)?)?,
+        "eml" | "msg" => {
+            let (doc, names) = if extension == "eml" {
+                text::email_with_attachments(&bytes)?
+            } else {
+                msg::extract_with_attachments(&bytes)?
+            };
+            originals = names;
+            doc
+        }
+        "numbers" => numbers::extract(&bytes)?,
+        "rst" | "org" | "tex" | "latex" => {
+            let (source, warning) = text::decode_markup(&bytes)?;
+            let mut doc = markup::extract(&source, extension)?;
+            doc.warnings.extend(warning);
+            doc
+        }
+        _ => native::extract(&bytes, extension)?,
+    };
     result
         .metadata
         .insert("format".into(), extension.to_uppercase().into());
-    Ok(result)
+    Ok((result, originals))
 }
 
 #[cfg(test)]

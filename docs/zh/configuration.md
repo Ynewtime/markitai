@@ -601,23 +601,24 @@ export CLOUDFLARE_ACCOUNT_ID="your-account-id"
 
 | 文件 | 内容 | 复用 |
 |------|------|------|
-| `cache.db` | LLM 结果，含图片分析 | 再转一次不花钱 |
+| `conversion_cache.db` | 本地文档的正文、元数据、警告、资源和 PDF 截图 | 文件内容和转换设置匹配时复用 |
+| `cache.db` | LLM 结果，含图片分析 | 命中时省去该条应答对应的请求 |
 | `fetch_cache.db` | 抓取的 HTML 和文本页面 | 有 `ETag`/`Last-Modified`：每次运行重新验证。否则按 `fetch_ttl_seconds` |
 
 | 设置 | 默认值 | 说明 |
 |------|--------|------|
-| `cache.enabled` | `true` | 缓存 LLM 结果和页面 |
-| `cache.no_cache` | `false` | 跳过读取、照常写入（`--no-cache`） |
-| `cache.no_cache_patterns` | `[]` | 匹配路径和 URL、绕过缓存的 glob（`--no-cache-for`） |
+| `cache.enabled` | `true` | 缓存本地转换结果、LLM 应答和页面 |
+| `cache.no_cache` | `false` | 跳过本地转换缓存，刷新可缓存的模型应答和网页（`--no-cache`） |
+| `cache.no_cache_patterns` | `[]` | 对匹配的路径和 URL 应用同一绕过规则（`--no-cache-for`） |
 | `cache.fetch_ttl_seconds` | `86400` | 没有验证头的页面复用时长；`0` 每次重抓 |
-| `cache.max_size_bytes` | `536870912` | 每个缓存文件上限（512 MB） |
+| `cache.max_size_bytes` | `536870912` | 每类缓存的内容上限为 512 MiB。SQLite 文件实际占用的空间可能更大。 |
 | `cache.global_dir` | `~/.markitai` | 缓存目录 |
 
 只要模型池包含任一订阅运行时（`claude-agent/`、`copilot/`、`chatgpt/`、`cursor-agent/`、`agy/`），就会绕过持久化 LLM 缓存。
 
 ```bash
-markitai cache stats --verbose         # 按模型列出 LLM 条目，外加抓取的页面
-markitai cache clear                   # 清空 cache.db 和 fetch_cache.db
+markitai cache stats --verbose         # 查看三类缓存、模型汇总和最近的 LLM 条目
+markitai cache clear                   # 清空本地转换、模型应答和网页缓存
 markitai document.pdf --no-cache       # 这一次绕过缓存
 markitai ./docs --no-cache-for "*.pdf"
 ```

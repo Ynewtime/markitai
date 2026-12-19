@@ -108,6 +108,8 @@ fn invoke(root: &Path, args: &[&str]) -> Output {
         }
     }
     cmd.current_dir(root)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
         .env("MARKITAI_HOME", root.join("home"))
         .env("NO_PROXY", "127.0.0.1,localhost")
         .stdin(Stdio::null())
@@ -240,6 +242,57 @@ fn bypass_refresh_patterns_last_flag_and_pure_keep_their_contracts() {
         true
     );
     assert_eq!(server.count(), 9);
+}
+
+#[test]
+fn local_conversions_are_counted_and_cleared_without_model_or_url_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("table.csv"), "First,Second\n1,2\n").unwrap();
+    let stats = || json_output(invoke(dir, &["cache", "stats", "--json"]));
+    let db = dir.join("home/conversion_cache.db");
+    assert_eq!(stats()["conversion_cache"]["count"], 0);
+    assert!(!db.exists());
+    convert(dir, "table.csv", &["--no-llm", "--no-cache"]);
+    assert!(!db.exists());
+    convert(dir, "table.csv", &["--no-llm"]);
+    assert!(db.is_file());
+    let populated = stats();
+    assert_eq!(populated["conversion_cache"]["count"], 1);
+    assert!(
+        populated["conversion_cache"]["size_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let text = invoke(dir, &["cache", "stats"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("Local conversion cache: 1 entry ("));
+    let cleared = invoke(dir, &["cache", "clear", "-y"]);
+    assert!(cleared.status.success());
+    assert!(String::from_utf8_lossy(&cleared.stdout).contains("Cleared 1 cache entry"));
+    assert_eq!(stats()["conversion_cache"]["count"], 0);
+    assert!(db.is_file());
+}
+
+#[test]
+fn unreadable_local_cache_stops_clear_before_other_stores_are_changed() {
+    let root = tempfile::tempdir().unwrap();
+    let server = ModelServer::start();
+    let dir = root.path();
+    setup(dir, &server);
+    convert(dir, "source.md", &[]);
+    let db = dir.join("home/conversion_cache.db");
+    std::fs::write(&db, b"invalid fixture").unwrap();
+    let clear = invoke(dir, &["cache", "clear", "-y"]);
+    assert!(!clear.status.success());
+    assert_eq!(std::fs::read(&db).unwrap(), b"invalid fixture");
+    let stats = invoke(dir, &["cache", "stats", "--json"]);
+    assert_eq!(stats.status.code(), Some(1));
+    let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert!(stats["conversion_cache"]["error"].is_string());
+    assert_eq!(stats["cache"]["count"], 1);
+    assert_eq!(convert(dir, "source.md", &[])["llm_cache_hit"], true);
+    assert_eq!(server.count(), 1);
 }
 
 #[test]

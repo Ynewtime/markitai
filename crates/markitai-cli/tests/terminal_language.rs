@@ -223,7 +223,7 @@ fn cache_statistics_and_clearing_speak_chinese() {
     assert!(stats.status.success());
     assert_eq!(
         stdout(&stats),
-        "◆ 缓存统计\n\n  • 缓存：已启用\n  • LLM 缓存：0 条（0 B）\n  • URL 抓取缓存：0 条（0 B）\n"
+        "◆ 缓存统计\n\n  • 缓存：已启用\n  • LLM 缓存：0 条（0 B）\n  • URL 抓取缓存：0 条（0 B）\n  • 本地转换缓存：0 条（0 B）\n"
     );
     let disabled = run(
         dir.path(),
@@ -239,7 +239,7 @@ fn cache_statistics_and_clearing_speak_chinese() {
     let english = run(dir.path(), EN, &["cache", "stats"]);
     assert_eq!(
         stdout(&english),
-        "◆ Cache Statistics\n\n  • Cache enabled: true\n  • LLM cache: 0 entries (0 B)\n  • URL fetch cache: 0 entries (0 B)\n"
+        "◆ Cache Statistics\n\n  • Cache enabled: true\n  • LLM cache: 0 entries (0 B)\n  • URL fetch cache: 0 entries (0 B)\n  • Local conversion cache: 0 entries (0 B)\n"
     );
 
     let clear = run(
@@ -263,7 +263,10 @@ fn cache_statistics_and_clearing_speak_chinese() {
     let declined = child.wait_with_output().unwrap();
     assert!(declined.status.success());
     let text = stdout(&declined);
-    assert!(text.starts_with("? 清理 LLM 与 URL 抓取缓存（"), "{text}");
+    assert!(
+        text.starts_with("? 清理本地转换、LLM 和 URL 抓取缓存（"),
+        "{text}"
+    );
     assert!(text.ends_with("）？[y/N]：○ 已取消\n"), "{text}");
 
     let mut child = command(dir.path(), ZH)
@@ -277,7 +280,7 @@ fn cache_statistics_and_clearing_speak_chinese() {
     assert!(accepted.status.success());
     let text = stdout(&accepted);
     assert!(
-        text.starts_with("? 清理 LLM 与 URL 抓取缓存及已学习的浏览器域名（"),
+        text.starts_with("? 清理本地转换、LLM、URL 抓取缓存及已学习的浏览器域名（"),
         "{text}"
     );
     assert!(text.contains("？[y/N]：✓ 已清理 0 条缓存\n"), "{text}");

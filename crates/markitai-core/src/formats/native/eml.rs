@@ -726,6 +726,7 @@ fn nested_message(message: &Message<'_>, warnings: &mut Vec<String>) -> Result<S
     Ok(markdown)
 }
 
+#[cfg(test)]
 pub(super) fn extract(bytes: &[u8]) -> Result<Document> {
     extract_with_attachments(bytes).map(|(document, _)| document)
 }

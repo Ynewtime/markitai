@@ -251,8 +251,8 @@ Each line is its own item, for `--resume` too. Identical URLs with the same outp
 
 | Option | Effect |
 |--------|--------|
-| `--no-cache` | Ignore cached LLM results and pages (still writes them); `--cache` undoes a config file |
-| `--no-cache-for <patterns>` | Skip the cache for matching files, URLs or globs (comma-separated) |
+| `--no-cache` | Skip local conversion cache reads and writes. Refresh eligible model answers and pages. `--cache` restores reads when caching is enabled. |
+| `--no-cache-for <patterns>` | Apply `--no-cache` to matching files or URLs (comma-separated globs) |
 
 A URL pattern matches the full URL, the URL without scheme, the host or the last path segment: `"https://example.com/*"`, `"example.com/docs/*"`, `"*.example.com"`, `"*.pdf"`.
 
@@ -367,8 +367,8 @@ Writes a config file with the models it detects: API key variables, `MODEL`, and
 
 | Command | Effect |
 |---------|--------|
-| `cache stats` | Entries and size of the LLM cache and URL cache; `--json`; `-v, --verbose` recent LLM entries per model, `--limit <n>` (20) |
-| `cache clear` | Empty both; `-y, --yes`; `--include-spa-domains` |
+| `cache stats` | Show entry counts and cached bytes for local conversions, LLM answers and URLs. `--json` reports exact counts. `-v, --verbose` adds totals by model and recent LLM entries across all models (`--limit <n>`, default 20). |
+| `cache clear` | Clear all three caches. Use `-y, --yes` to skip confirmation and `--include-spa-domains` to forget learned browser domains. |
 | `cache spa-domains` | [Learned browser domains](./fetch-policy.md#spa-learning); `--json`, `--clear` |
 
 ### `markitai doctor`

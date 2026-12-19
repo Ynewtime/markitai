@@ -283,6 +283,7 @@ mod tests {
                 markdown: markdown.into(),
                 ..Default::default()
             }),
+            original_attachments: Default::default(),
             cache_hit: false,
             screenshots: Vec::new(),
             html: None,

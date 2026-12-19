@@ -1,7 +1,8 @@
 //! Persistent Markdown answers, isolated by prompt/content/model fingerprints.
 
+use crate::cache_store::{capacity, directory, existing as existing_attempt, megabytes, summary};
 use crate::store_retry::{Attempt, Fault};
-use crate::{Error, Result, config};
+use crate::{Error, Result};
 use globset::GlobBuilder;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
@@ -9,7 +10,6 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_CAPACITY: i64 = 512 * 1024 * 1024;
 const MAX_ENTRY_BYTES: i64 = 100 * 1024 * 1024;
 const MAX_LIST_ENTRIES: usize = 1000;
 const ACCESS_TOUCH_INTERVAL_SECS: i64 = 300;
@@ -40,31 +40,10 @@ fn retrying<T>(attempt: impl FnMut() -> Attempt<T>) -> Result<T> {
     crate::store_retry::retrying("LLM cache", unavailable, attempt)
 }
 
-fn directory(cfg: &Value) -> PathBuf {
-    config::state_path(Path::new(
-        cfg.pointer("/cache/global_dir")
-            .and_then(Value::as_str)
-            .unwrap_or("~/.markitai"),
-    ))
-}
-
 fn enabled(cfg: &Value) -> bool {
     cfg.pointer("/cache/enabled")
         .and_then(Value::as_bool)
         .unwrap_or(true)
-}
-
-fn capacity(cfg: &Value) -> i64 {
-    let value = cfg.pointer("/cache/max_size_bytes");
-    value
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            value
-                .and_then(Value::as_u64)
-                .map(|n| n.min(i64::MAX as u64) as i64)
-        })
-        .unwrap_or(DEFAULT_CAPACITY)
-        .max(0)
 }
 
 fn now() -> i64 {
@@ -274,24 +253,7 @@ impl Cache {
     }
 
     fn write(&self, key: &str, model: &str, value: &str, size: i64) -> Attempt<()> {
-        if let Some(parent) = self.path.parent() {
-            crate::platform::private_directory()
-                .recursive(true)
-                .create(parent)?;
-        }
-        // The store holds document text and model answers: created owner-only
-        // before SQLite opens it (its side files copy that mode), and a store
-        // an earlier version left shared is narrowed, as the fetch cache does.
-        match crate::platform::private_file(
-            std::fs::OpenOptions::new().write(true).create_new(true),
-        )
-        .open(&self.path)
-        {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        private(&self.path)?;
+        crate::cache_store::prepare(&self.path)?;
         let mut connection = initialize_writer(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute("DELETE FROM cache WHERE key = ?1", [key])?;
@@ -320,38 +282,6 @@ impl Cache {
         transaction.commit()?;
         Ok(())
     }
-}
-
-/// Narrow the store and the SQLite side files present to their owner; a link
-/// or other non-file in their place is refused rather than written through.
-fn private(path: &Path) -> Attempt<()> {
-    for suffix in ["", "-journal", "-wal", "-shm"] {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        let file = PathBuf::from(name);
-        match std::fs::symlink_metadata(&file) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(metadata) if metadata.is_file() => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = metadata.permissions().mode();
-                    if mode & 0o077 != 0 {
-                        crate::platform::open_no_follow(
-                            std::fs::OpenOptions::new().read(true),
-                            &file,
-                        )
-                        .and_then(|opened| {
-                            opened.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))
-                        })?;
-                    }
-                }
-            }
-            Ok(_) => return Err(Fault::permanent("a store file is not a regular file")),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
 }
 
 fn initialize_writer(path: &Path) -> Attempt<Connection> {
@@ -421,28 +351,6 @@ fn existing(path: &Path, readonly: bool) -> Result<Option<Connection>> {
     existing_attempt(path, readonly).map_err(|_| unavailable())
 }
 
-fn existing_attempt(path: &Path, readonly: bool) -> Attempt<Option<Connection>> {
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Ok(_) => return Err(Fault::permanent("the store is not a regular file")),
-        Err(error) => return Err(error.into()),
-    }
-    let flags = if readonly {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    };
-    let connection = Connection::open_with_flags(path, flags)?;
-    connection.busy_timeout(Duration::from_secs(30))?;
-    connection.pragma_update(None, "trusted_schema", "OFF")?;
-    Ok(Some(connection))
-}
-
-fn megabytes(bytes: i64) -> f64 {
-    (bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0
-}
-
 fn timestamp(seconds: i64) -> Value {
     chrono::DateTime::from_timestamp(seconds, 0)
         .map(|value| json!(value.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)))
@@ -474,13 +382,16 @@ pub fn stats(cfg: &Value, verbose: bool, limit: usize) -> Result<Value> {
     let path = directory.join("cache.db");
     let fetch = crate::fetch_cache::stats(cfg)
         .unwrap_or_else(|_| json!({"error":"Persistent URL fetch cache is unavailable"}));
+    let conversion = crate::conversion_cache::stats(cfg)
+        .unwrap_or_else(|_| json!({"error":"Persistent local conversion cache is unavailable"}));
     let cache = inspect(cfg, &path, verbose, limit)
         .unwrap_or_else(|_| json!({"error":"Persistent LLM cache is unavailable"}));
-    Ok(json!({"cache":cache,"enabled":enabled(cfg),"fetch_cache":fetch}))
-}
-
-fn summary(cfg: &Value, path: &Path, count: i64, bytes: i64) -> Value {
-    json!({"count":count,"size_bytes":bytes,"size_mb":megabytes(bytes),"max_size_mb":megabytes(capacity(cfg)),"db_path":path})
+    Ok(json!({
+        "cache": cache,
+        "enabled": enabled(cfg),
+        "fetch_cache": fetch,
+        "conversion_cache": conversion,
+    }))
 }
 
 fn inspect(cfg: &Value, path: &Path, verbose: bool, limit: usize) -> Result<Value> {

@@ -4,7 +4,10 @@ use crate::{
 };
 use reqwest::blocking::{Client, Response};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::collections::HashSet;
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::time::Duration;
 use url::Url;
@@ -649,6 +652,8 @@ impl FetchContent {
 
 pub(crate) struct FetchOutcome {
     pub content: FetchContent,
+    /// Mail downloads that must stay byte-for-byte intact during asset preparation.
+    pub original_attachments: HashSet<String>,
     pub cache_hit: bool,
     pub screenshots: Vec<Asset>,
     /// The HTML this process converted the page content from (static or
@@ -1617,6 +1622,7 @@ fn browser_response_outcome(
                 warnings: pdf.warnings,
                 strategy: "playwright",
             }),
+            original_attachments: Default::default(),
             cache_hit: false,
             screenshots: Vec::new(),
             html: None,
@@ -1683,6 +1689,7 @@ fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutco
     document.warnings.extend(page.warnings);
     Ok(FetchOutcome {
         content: FetchContent::Document(document),
+        original_attachments: Default::default(),
         cache_hit: false,
         screenshots: page.screenshots,
         html: kept(page.html),
@@ -2237,6 +2244,7 @@ const CACHE_WARNING: &str =
 
 struct StaticPage {
     content: FetchContent,
+    original_attachments: HashSet<String>,
     cache_eligible: bool,
     final_url: String,
     etag: Option<String>,
@@ -2337,6 +2345,7 @@ fn fetch_static(
             cache_warning(&mut content, cache_unavailable);
             return Ok(FetchOutcome {
                 content,
+                original_attachments: Default::default(),
                 cache_hit: true,
                 screenshots: Vec::new(),
                 html: None,
@@ -2369,6 +2378,7 @@ fn fetch_static(
                 cache_warning(&mut content, cache_unavailable);
                 return Ok(FetchOutcome {
                     content,
+                    original_attachments: Default::default(),
                     cache_hit: true,
                     screenshots: Vec::new(),
                     html: None,
@@ -2425,6 +2435,7 @@ fn fetch_static(
     cache_warning(&mut page.content, cache_unavailable);
     Ok(FetchOutcome {
         content: page.content,
+        original_attachments: page.original_attachments,
         cache_hit: false,
         screenshots: Vec::new(),
         html: page.html,
@@ -2646,7 +2657,7 @@ impl StaticResponse {
     /// becomes: the reader's result, from the body decoded with the
     /// declared charset (without one, the reader detects the encoding as
     /// for a local file). A body the reader rejects stays text.
-    fn read_text_format(&self, extension: &str) -> Result<Document> {
+    fn read_text_format(&self, extension: &str) -> Document {
         let declared_charset = self.content_type.split(';').skip(1).any(|parameter| {
             parameter
                 .split_once('=')
@@ -2662,20 +2673,14 @@ impl StaticResponse {
         } else {
             std::borrow::Cow::Borrowed(self.bytes.as_slice())
         };
-        let mut file = tempfile::Builder::new()
-            .prefix("markitai-fetch-")
-            .suffix(&format!(".{extension}"))
-            .tempfile()?;
-        file.write_all(&bytes)?;
-        file.flush()?;
-        Ok(
-            formats::extract_as(file.path(), extension).unwrap_or_else(|_| Document {
+        formats::extract_bytes_with_attachments(bytes, extension)
+            .map(|(doc, _)| doc)
+            .unwrap_or_else(|_| Document {
                 markdown: decode_text(&self.bytes, &self.content_type, false)
                     .0
                     .into_owned(),
                 ..Default::default()
-            }),
-        )
+            })
     }
 
     fn is_pdf(&self) -> bool {
@@ -2813,6 +2818,7 @@ fn probe_pdf(
     Ok((
         Some(FetchOutcome {
             content,
+            original_attachments: Default::default(),
             cache_hit: false,
             screenshots: Vec::new(),
             html: None,
@@ -2831,6 +2837,7 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
         let final_url = response.effective_url.to_string();
         return Ok(StaticPage {
             content: FetchContent::Pdf(response.into_pdf()),
+            original_attachments: Default::default(),
             cache_eligible: false,
             final_url,
             etag: None,
@@ -2849,6 +2856,7 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
     }
     let mut converted_html = None;
     let mut converted_pdf = None;
+    let mut original_attachments = HashSet::new();
     let mut doc = match kind {
         StaticKind::Html => {
             let (html, decode_warning) = decode_text(&response.bytes, &response.content_type, true);
@@ -2883,6 +2891,7 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
             {
                 return Ok(StaticPage {
                     content: FetchContent::Document(Document::default()),
+                    original_attachments: Default::default(),
                     cache_eligible: false,
                     final_url: response.effective_url.into(),
                     etag: None,
@@ -2907,7 +2916,7 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
             }
             document
         }
-        StaticKind::Format(extension) => response.read_text_format(extension)?,
+        StaticKind::Format(extension) => response.read_text_format(extension),
         StaticKind::Text => Document {
             markdown: decode_text(&response.bytes, &response.content_type, false)
                 .0
@@ -2940,12 +2949,12 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                 doc.metadata.insert("format".into(), "PDF".into());
                 doc
             } else {
-                let mut file = tempfile::Builder::new()
-                    .prefix("markitai-fetch-")
-                    .suffix(&format!(".{extension}"))
-                    .tempfile()?;
-                file.write_all(&response.bytes)?;
-                formats::extract(file.path())?
+                let (doc, originals) = formats::extract_bytes_with_attachments(
+                    std::borrow::Cow::Borrowed(&response.bytes),
+                    &extension.to_ascii_lowercase(),
+                )?;
+                original_attachments = originals;
+                doc
             };
             if is_pdf && response.bytes.len() <= crate::page_capture::MAX_CAPTURED_PDF_BYTES {
                 converted_pdf = Some(response.bytes);
@@ -2960,6 +2969,7 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
         .insert("fetch_strategy".into(), json!("static"));
     Ok(StaticPage {
         content: FetchContent::Document(doc),
+        original_attachments,
         cache_eligible,
         final_url: response.effective_url.into(),
         etag: response.etag,
@@ -4275,6 +4285,10 @@ mod cache_tests {
             let cached = fetch_with_context(&server.url(path), &cfg, None, true).unwrap();
             assert!(cached.cache_hit, "{path} {content_type}");
             assert_eq!(cached.document().markdown, fresh.document().markdown);
+            for response in [fresh, cached] {
+                assert!(!response.document().metadata.contains_key("source"));
+                assert!(response.document().metadata.contains_key("format"));
+            }
         }
         // A declared charset decodes the body before the reader sees it.
         let (_directory, mut cfg) = settings();
@@ -4306,6 +4320,44 @@ mod cache_tests {
     }
 
     #[test]
+    fn downloaded_email_keeps_original_even_when_the_preview_is_filtered() {
+        use base64::Engine;
+        let (directory, cfg) = settings();
+        let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let mail = format!(
+            "Subject: Download\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
+             --x\r\nContent-Type: text/plain\r\n\r\nDocument body.\r\n\
+             --x\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=pixel.png\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{pixel}\r\n--x--\r\n"
+        );
+        let server = Server::new(vec![Reply::bytes("message/rfc822", mail.as_bytes())]);
+        let result = crate::convert(
+            &server.url("/document.EML"),
+            crate::ConvertOptions {
+                config: Some(cfg),
+                output_dir: Some(directory.path().join("out")),
+                llm: Some(false),
+                ocr: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            result.markdown.contains("- [pixel.png]("),
+            "{}",
+            result.markdown
+        );
+        assert!(!result.markdown.contains("![pixel.png]("));
+        assert_eq!(result.assets.len(), 1);
+        assert_eq!(
+            std::fs::read(&result.assets[0]).unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode(pixel)
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn downloaded_documents_with_owned_assets_bypass_the_page_cache() {
         let (directory, cfg) = settings();
         let reply = downloadable_email();
@@ -4316,6 +4368,7 @@ mod cache_tests {
             assert!(!outcome.cache_hit);
             assert_eq!(outcome.document().assets.len(), 1);
             assert_eq!(outcome.document().assets[0].bytes, [0, 1, 2, 255]);
+            assert!(!outcome.document().metadata.contains_key("source"));
             assert!(
                 outcome
                     .document()

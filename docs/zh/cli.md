@@ -249,8 +249,8 @@ https://example.com/page2 custom_name
 
 | 选项 | 作用 |
 |------|------|
-| `--no-cache` | 不读缓存的 LLM 结果和页面（仍会写入）；`--cache` 撤销配置文件的设置 |
-| `--no-cache-for <patterns>` | 对匹配的文件、URL 或 glob 跳过缓存（逗号分隔） |
+| `--no-cache` | 跳过本地转换缓存的读写，刷新可缓存的模型应答和网页。启用缓存时，`--cache` 恢复读取。 |
+| `--no-cache-for <patterns>` | 对匹配的文件或 URL 应用 `--no-cache`，多个 glob 模式用逗号分隔 |
 
 URL 模式匹配完整 URL、去掉协议的 URL、主机名或最后一段路径：`"https://example.com/*"`、`"example.com/docs/*"`、`"*.example.com"`、`"*.pdf"`。
 
@@ -365,8 +365,8 @@ markitai doctor | Out-File -Encoding utf8 doctor.txt
 
 | 命令 | 作用 |
 |------|------|
-| `cache stats` | LLM 缓存和 URL 缓存的条目数与大小；`--json`；`-v, --verbose` 按模型列出最近的 LLM 条目，`--limit <n>`（20） |
-| `cache clear` | 清空两者；`-y, --yes`；`--include-spa-domains` |
+| `cache stats` | 查看本地转换、LLM 和 URL 的缓存条目数和内容大小。`--json` 输出精确字节数。`-v, --verbose` 按模型汇总，并列出最近的 LLM 条目（`--limit <n>` 限制总数，默认 20 条）。 |
+| `cache clear` | 清空这三类缓存。`-y, --yes` 跳过确认，`--include-spa-domains` 同时清除已学习的浏览器域名。 |
 | `cache spa-domains` | [学到的浏览器域名](./fetch-policy.md#spa-learning)；`--json`、`--clear` |
 
 ### `markitai doctor`

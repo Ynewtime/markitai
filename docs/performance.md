@@ -12,7 +12,7 @@
 | URLs converted at once | 5 | `--url-concurrency`, `batch.url_concurrency` |
 | LLM requests in flight | 10 | `--llm-concurrency`, `llm.concurrency` |
 
-- **Caches** answer repeats: model answers (image analyses included) in `cache.db`, fetched pages in `fetch_cache.db`, and [learned browser domains](./fetch-policy#spa-learning) skip the static try.
+- **Repeat conversions** can reuse local extraction results in `conversion_cache.db`, model answers and image analyses in `cache.db`, and pages in `fetch_cache.db`. [Learned browser domains](./fetch-policy#spa-learning) skip the static attempt.
 
 ```mermaid
 flowchart LR
@@ -42,5 +42,5 @@ flowchart TD
 
 - `--json` reports each item's `duration_s` and the `fetch_strategy` that won; the Markdown's frontmatter names the strategy too.
 - The first `--ocr` downloads its models and the first browser page starts Chrome: time the second run.
-- `--no-cache` skips markitai's caches and asks Jina to skip its own; defuddle.md may still answer from a reading up to five minutes old.
+- `--no-cache` skips local conversion caching, refreshes eligible answers and pages, and asks Jina to bypass its cache. defuddle.md may still return a reading up to five minutes old.
 - Judge your real workflow with your usual enhancement and OCR options on.

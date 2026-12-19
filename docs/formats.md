@@ -47,7 +47,7 @@ The Rust engine parses documents locally and returns a `Document` (Markdown, met
 
 ## Email (EML and MSG)
 
-Both readers emit `# Email Message`, header lines (escaped angle brackets, collapsed controls), `## Content`, and `## Attachments` (when present) without network calls.
+Both readers extract `# Email Message`, sanitized header lines and `## Content` locally. EML groups attachments under `## Attachments`. MSG places download links after the body. Each download keeps its original bytes even when a preview is filtered or recompressed. This also applies to messages fetched by URL and to local cache hits.
 
 ### EML
 

@@ -2253,25 +2253,13 @@ impl<'a> Footnotes<'a> {
                     }
                 }
                 "a" => {
-                    let mut href = None;
-                    let mut has_name = false;
-                    if has_attrs {
-                        for (key, val) in &value.attrs {
-                            if key.prefix.is_none() && key.ns.is_empty() {
-                                match &*key.local {
-                                    "href" if href.is_none() => href = Some(&**val),
-                                    "name" => has_name = true,
-                                    _ => {}
-                                }
-                            }
+                    let Some(href) = value.attribute("href") else {
+                        if prune_chrome && let Some(id) = semantic::legacy_target(element) {
+                            targets.push((id, element));
                         }
-                    }
-                    if prune_chrome
-                        && has_name
-                        && let Some(id) = semantic::legacy_target(element)
-                    {
-                        targets.push((id, element));
-                    } else if let Some(id) = href.and_then(semantic::fragment)
+                        continue;
+                    };
+                    if let Some(id) = semantic::fragment(href)
                         && !heading_permalink(element)
                         && !fragments.contains(id)
                         && !notes.inside_left_out(element)
@@ -2279,14 +2267,12 @@ impl<'a> Footnotes<'a> {
                     {
                         fragments.insert(id);
                     }
-                    if href.is_some() {
-                        if let Some(target) = block_link_target(element) {
-                            notes.block_links.insert(element_key(element));
-                            notes.link_targets.insert(element_key(target), element);
-                        }
-                        if reference_candidate(element) {
-                            references.push(element);
-                        }
+                    if let Some(target) = block_link_target(element) {
+                        notes.block_links.insert(element_key(element));
+                        notes.link_targets.insert(element_key(target), element);
+                    }
+                    if reference_candidate(element) {
+                        references.push(element);
                     }
                 }
                 "sup" => {
@@ -2325,22 +2311,14 @@ impl<'a> Footnotes<'a> {
                         }
                     }
                 }
-                "label" => {
+                "label"
                     if has_attrs
                         && value.class_names().any(|class| class == "footref")
-                        && reference_candidate(element)
-                    {
-                        references.push(element);
-                    }
+                        && reference_candidate(element) =>
+                {
+                    references.push(element);
                 }
-                _ => {
-                    if prune_chrome
-                        && has_attrs
-                        && let Some(id) = semantic::legacy_target(element)
-                    {
-                        targets.push((id, element));
-                    }
-                }
+                _ => {}
             }
         }
         for (id, target) in targets {
@@ -3475,6 +3453,16 @@ fn code_link_parts<'a>(
             }
             scraper::Node::Element(el) if el.name() == "a" => {
                 let anchor = ElementRef::wrap(child)?;
+                // Promoting a link serializes its children directly, bypassing
+                // the normal visibility checks on the anchor itself.
+                if notes.facts.hidden(anchor)
+                    || (notes.prune_chrome && article::excluded(notes.facts, anchor))
+                    || notes.left_out(anchor)
+                    || notes.removed.contains(&element_key(anchor))
+                    || boxes::left_out(anchor)
+                {
+                    continue;
+                }
                 let Some(raw_href) = anchor.value().attribute("href") else {
                     if anchor.text().all(|t| t.trim().is_empty()) {
                         continue;
@@ -7081,6 +7069,31 @@ map(callbackFn, thisArg)
         // Standalone factual callout headings with dates/numbers survive.
         let panel = "## The next bank holiday in England and Wales is 25 December Christmas Day\n\n## Upcoming bank holidays\n\nTable.";
         assert_eq!(drop_empty_sections(panel), panel);
+    }
+
+    #[test]
+    fn inline_code_only_promotes_visible_links() {
+        let html = r#"<main><p>Use <code><a hidden href="/removed">removed</a><a href="/api">visible</a> <a style="display:none" href="/inactive">inactive</a></code>.</p>
+            <p>Value <code>before <a style="visibility:hidden" href="/absent">absent</a> after</code>.</p></main>"#;
+        for md in [body(html), fragment(html).unwrap()] {
+            assert!(md.contains("[`visible`](/api)"), "{md}");
+            for hidden in ["removed", "inactive", "absent"] {
+                assert!(!md.contains(hidden), "{md}");
+            }
+            assert!(md.contains("before") && md.contains("after"), "{md}");
+        }
+    }
+
+    #[test]
+    fn id_only_legacy_targets_keep_their_in_page_links() {
+        let md = body(
+            r##"<main><p>See <a href="#record-1">readings</a>.</p>
+            <a id="record-1"></a><ol><li>April</li></ol>
+            <a id="unused"></a><ul><li>May</li></ul></main>"##,
+        );
+        assert!(md.contains("[readings](#record-1)"), "{md}");
+        assert_eq!(md.matches(r#"<a id="record-1"></a>"#).count(), 1, "{md}");
+        assert!(!md.contains("unused"), "{md}");
     }
 
     #[test]

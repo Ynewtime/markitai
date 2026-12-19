@@ -92,7 +92,7 @@ Early-closed stdout pipes (`markitai big.txt | head -1`) exit cleanly; real writ
 
 - **Caches:** `markitai cache stats` / `markitai cache clear -y` (`--no-cache` bypasses reads for one run).
 - **File logs:** Enable via `MARKITAI_LOG_DIR` or `--config-json '{"log":{"dir":"./logs"}}'` + `--log-level DEBUG`.
-- **State root (`MARKITAI_HOME`, default `~/.markitai`):** Holds `config.json`, `.env`, `cache.db`, `fetch_cache.db`, `learned_spa_domains.db` (these three follow `cache.global_dir`), `browsers/`, and `serve/jobs/`. Batch reports and resume state live in `<output>/.markitai/`.
+- **State root (`MARKITAI_HOME`, default `~/.markitai`):** Holds `config.json`, `.env`, `conversion_cache.db`, `cache.db`, `fetch_cache.db`, `learned_spa_domains.db` (these four follow `cache.global_dir`), `browsers/`, and `serve/jobs/`. Batch reports and resume state live in `<output>/.markitai/`.
 - **Proxies:** `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, else system manual proxy ([Proxies](configuration.md#proxies)).
 
 ## Reporting a problem

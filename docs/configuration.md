@@ -601,23 +601,24 @@ The policy engine orders strategies per domain and learns which need a browser: 
 
 | File | Holds | Reuse |
 |------|-------|-------|
-| `cache.db` | LLM results, image analyses included | Converting again costs nothing |
+| `conversion_cache.db` | Local document text, metadata, warnings, assets and PDF screenshots | Matching file contents and conversion settings |
+| `cache.db` | LLM results, image analyses included | A hit avoids a new request for that answer |
 | `fetch_cache.db` | Fetched HTML and text pages | With `ETag`/`Last-Modified`: revalidated every run. Otherwise: `fetch_ttl_seconds` |
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `cache.enabled` | `true` | Cache LLM results and pages |
-| `cache.no_cache` | `false` | Skip reads, keep writing (`--no-cache`) |
-| `cache.no_cache_patterns` | `[]` | Globs on paths and URLs that bypass it (`--no-cache-for`) |
+| `cache.enabled` | `true` | Cache local conversions, LLM results and pages |
+| `cache.no_cache` | `false` | Bypass local conversion caching and refresh eligible model answers and pages (`--no-cache`) |
+| `cache.no_cache_patterns` | `[]` | Apply the same bypass to matching paths and URLs (`--no-cache-for`) |
 | `cache.fetch_ttl_seconds` | `86400` | Reuse time for pages without validators; `0` = refetch |
-| `cache.max_size_bytes` | `536870912` | Per cache file (512 MB) |
+| `cache.max_size_bytes` | `536870912` | Content limit per cache (512 MiB). SQLite files can be larger. |
 | `cache.global_dir` | `~/.markitai` | Cache directory |
 
 Any model pool containing a subscription runtime (`claude-agent/`, `copilot/`, `chatgpt/`, `cursor-agent/`, `agy/`) bypasses the persistent LLM cache.
 
 ```bash
-markitai cache stats --verbose         # LLM entries by model, plus fetched pages
-markitai cache clear                   # empties cache.db and fetch_cache.db
+markitai cache stats --verbose         # all three caches, totals by model and recent LLM entries
+markitai cache clear                   # clear local conversions, model answers and pages
 markitai document.pdf --no-cache       # bypass for one run
 markitai ./docs --no-cache-for "*.pdf"
 ```

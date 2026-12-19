@@ -1,22 +1,21 @@
 //! Persistent extracted pages. HTTP validation remains the fetcher's decision.
 
+use crate::cache_store::{BUSY_TIMEOUT, capacity, directory, existing, open, summary};
 use crate::store_retry::{Attempt, Fault};
-use crate::{Error, Result, config};
+use crate::{Error, Result};
 use globset::GlobBuilder;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_CAPACITY: i64 = 512 * 1024 * 1024;
 const MAX_CONTENT: usize = 100 * 1024 * 1024;
 const MAX_METADATA: usize = 4 * 1024 * 1024;
 const MAX_LABEL: usize = 64 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
-const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCESS_TOUCH_INTERVAL_SECS: i64 = 300;
 const TOUCH_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS fetch_cache (
@@ -66,23 +65,7 @@ fn retrying<T>(attempt: impl FnMut() -> Attempt<T>) -> Result<T> {
 }
 
 fn path(cfg: &Value) -> PathBuf {
-    config::state_path(Path::new(
-        cfg.pointer("/cache/global_dir")
-            .and_then(Value::as_str)
-            .unwrap_or("~/.markitai"),
-    ))
-    .join("fetch_cache.db")
-}
-
-fn capacity(cfg: &Value) -> i64 {
-    let size = cfg.pointer("/cache/max_size_bytes");
-    size.and_then(Value::as_i64)
-        .or_else(|| {
-            size.and_then(Value::as_u64)
-                .map(|v| v.min(i64::MAX as u64) as i64)
-        })
-        .unwrap_or(DEFAULT_CAPACITY)
-        .max(0)
+    directory(cfg).join("fetch_cache.db")
 }
 
 fn now() -> i64 {
@@ -98,7 +81,7 @@ fn now() -> i64 {
 /// version changes with every release, and the revision is bumped when
 /// extraction changes between releases (decision 0003). Older rows stay
 /// readable and expire by TTL or capacity.
-const NAMESPACE: &str = concat!("native-fetch-", env!("CARGO_PKG_VERSION"), "-r7");
+const NAMESPACE: &str = concat!("native-fetch-", env!("CARGO_PKG_VERSION"), "-r8");
 
 fn key(url: &str, explicit_strategy: Option<&str>) -> String {
     let mut hash = Sha256::new();
@@ -393,23 +376,7 @@ impl Cache {
         size: i64,
         timestamp: i64,
     ) -> Attempt<()> {
-        if let Some(parent) = self.path.parent() {
-            crate::platform::private_directory()
-                .recursive(true)
-                .create(parent)?;
-        }
-        // Create the file before SQLite does, so it and the side files SQLite
-        // copies its mode to are private from the start.
-        match crate::platform::private_file(
-            std::fs::OpenOptions::new().write(true).create_new(true),
-        )
-        .open(&self.path)
-        {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        private(&self.path)?;
+        crate::cache_store::prepare(&self.path)?;
         let mut connection = open(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
@@ -506,28 +473,6 @@ fn try_touch_connection(connection: &mut Connection, key: &str, timestamp: i64) 
     let _ = connection.busy_timeout(BUSY_TIMEOUT);
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Opens on this thread that fail as a file held by another process.
-    static HELD_OPENS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-fn open(path: &Path, flags: OpenFlags) -> Attempt<Connection> {
-    #[cfg(test)]
-    if HELD_OPENS.with(|left| left.replace(left.get().saturating_sub(1))) > 0 {
-        // ERROR_SHARING_VIOLATION on Windows; an interrupted call elsewhere.
-        #[cfg(windows)]
-        let error = std::io::Error::from_raw_os_error(32);
-        #[cfg(not(windows))]
-        let error = std::io::Error::from(std::io::ErrorKind::Interrupted);
-        return Err(error.into());
-    }
-    let connection = Connection::open_with_flags(path, flags)?;
-    connection.busy_timeout(BUSY_TIMEOUT)?;
-    connection.pragma_update(None, "trusted_schema", "OFF")?;
-    Ok(connection)
-}
-
 fn empty_database(connection: &Connection) -> Attempt<bool> {
     Ok(connection.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
@@ -570,64 +515,6 @@ fn configure_wal(connection: &Connection) -> Attempt<()> {
     }
 }
 
-/// The store holds URLs with their query tokens and credential-fetched pages.
-/// Writers narrow a store, and the SQLite side files present, to their owner,
-/// since earlier versions created them with the default mode. Links are refused.
-fn private(path: &Path) -> Attempt<()> {
-    for suffix in ["", "-journal", "-wal", "-shm"] {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        let file = PathBuf::from(name);
-        match std::fs::symlink_metadata(&file) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(metadata) if metadata.is_file() => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = metadata.permissions().mode();
-                    if mode & 0o077 != 0 {
-                        crate::platform::open_no_follow(
-                            std::fs::OpenOptions::new().read(true),
-                            &file,
-                        )
-                        .and_then(|opened| {
-                            opened.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))
-                        })?;
-                    }
-                }
-            }
-            Ok(_) => return Err(Fault::permanent("a store file is not a regular file")),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn existing(path: &Path, readonly: bool) -> Attempt<Option<Connection>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Ok(_) => return Err(Fault::permanent("the store is not a regular file")),
-        Err(error) => return Err(error.into()),
-    }
-    if !readonly {
-        private(path)?;
-    }
-    open(
-        path,
-        if readonly {
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-        } else {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-        },
-    )
-    .map(Some)
-}
-
-fn megabytes(bytes: i64) -> f64 {
-    (bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0
-}
-
 /// Missing databases remain absent; callers retain the combined error envelope.
 pub fn stats(cfg: &Value) -> Result<Value> {
     let path = path(cfg);
@@ -644,9 +531,7 @@ pub fn stats(cfg: &Value) -> Result<Value> {
     })?;
     // An absent store reads as an empty one, as the LLM cache's does.
     let (count, size) = counted.unwrap_or((0, 0));
-    Ok(
-        json!({"count":count,"size_bytes":size,"size_mb":megabytes(size),"max_size_mb":megabytes(capacity(cfg)),"db_path":path}),
-    )
+    Ok(summary(cfg, &path, count, size))
 }
 
 /// Check an existing store's table and write transaction without changing rows.
@@ -683,6 +568,9 @@ pub fn clear(cfg: &Value) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache_store::HELD_OPENS;
+    use serde_json::json;
+    use std::path::Path;
     use std::sync::{Arc, Barrier};
 
     fn cfg(directory: &Path, capacity: i64, ttl: u64) -> Value {

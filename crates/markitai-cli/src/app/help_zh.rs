@@ -305,7 +305,7 @@ fn describe(command: &str) -> Option<Description> {
             "诊断已配置的工作流和可选的原生后端。\n\n缺少可选后端只会报告，不算失败。只有当配置要求了本机无法提供的能力时，退出状态才是 1：已启用的模型缺少凭据、配置的浏览器工作流无法启动、订阅运行时不可用，或 --fix 修复失败。不会发送模型请求，也不会打开远程页面。",
             "示例：\n  markitai doctor           人类可读的报告\n  markitai doctor --json    机器可读的检查结果\n  markitai doctor --fix     安装缺少的浏览器，以及安装或修复本地 OCR 模型",
         ),
-        "cache" => describe_with("查看或清理 LLM 与 URL 抓取缓存", "", CACHE_AFTER),
+        "cache" => describe_with("查看或清理本地转换、LLM 和 URL 抓取缓存", "", CACHE_AFTER),
         "auth" => describe_with("查看订阅认证状态，或委托官方运行时完成登录", "", AUTH_AFTER),
         "serve" => describe_with(
             "运行原生 REST 转换服务和网页界面",
@@ -353,12 +353,12 @@ fn describe(command: &str) -> Option<Description> {
             "示例：\n  markitai config edit    浏览、搜索（/关键字）并修改设置；q 退出",
         ),
         "stats" => describe_with(
-            "显示缓存条目数与磁盘占用",
+            "显示缓存条目数与缓存内容大小",
             "",
-            "示例：\n  markitai cache stats                  条目数与磁盘占用\n  markitai cache stats --json           供脚本使用的精确字节数\n  markitai cache stats -v --limit 5     按模型列出最近 5 条 LLM 条目",
+            "示例：\n  markitai cache stats                  条目数与缓存内容大小\n  markitai cache stats --json           供脚本使用的精确字节数\n  markitai cache stats -v --limit 5     按模型汇总，并列出最近 5 条 LLM 记录",
         ),
         "clear" => describe_with(
-            "清理 LLM 与 URL 抓取缓存",
+            "清理本地转换、LLM 和 URL 抓取缓存",
             "",
             "示例：\n  markitai cache clear                           先确认再清理\n  markitai cache clear -y                        不经确认直接清理\n  markitai cache clear -y --include-spa-domains  同时忘记已学习的浏览器域名",
         ),
@@ -417,8 +417,8 @@ const CONFIG_AFTER: &str = "\
 
 const CACHE_AFTER: &str = "\
 示例：
-  markitai cache stats                    条目数与磁盘占用
-  markitai cache stats -v --limit 10      按模型列出最近的 LLM 条目
+  markitai cache stats                    条目数与缓存内容大小
+  markitai cache stats -v --limit 10      按模型汇总，并列出最近 10 条 LLM 记录
   markitai cache clear -y                 不经确认直接清理";
 
 const AUTH_AFTER: &str = "\
@@ -592,12 +592,12 @@ const ARGUMENTS: &[(&str, &str, &str)] = &[
     (
         ROOT,
         "no_cache",
-        "跳过缓存读取，但仍写入成功的新结果（--cache 恢复读取）",
+        "跳过本地转换缓存。LLM 和 URL 缓存只写不读（--cache 恢复读取）",
     ),
     (
         ROOT,
         "no_cache_for",
-        "逗号分隔的 glob 模式；匹配的输入会跳过缓存读取",
+        "对匹配的输入应用 --no-cache，多个 glob 模式用逗号分隔",
     ),
     (ROOT, "no_compress", "关闭图片压缩（--compress 启用）"),
     (
@@ -642,7 +642,7 @@ const ARGUMENTS: &[(&str, &str, &str)] = &[
         "Python 包 extras；本原生构建不适用，会被拒绝",
     ),
     ("stats", "json", "以 JSON 输出统计"),
-    ("stats", "verbose", "按模型列出最近的 LLM 缓存条目"),
+    ("stats", "verbose", "按模型汇总，并列出最近的 LLM 缓存条目"),
     ("stats", "limit", "配合 --verbose 时最多列出的条目数"),
     ("clear", "yes", "不经确认直接清理"),
     (

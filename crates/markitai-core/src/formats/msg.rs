@@ -797,6 +797,7 @@ fn filetime(value: u64) -> Option<String> {
 }
 
 /// Extract a compound Outlook message without Outlook, Python or external files.
+#[cfg(test)]
 pub(super) fn extract(bytes: &[u8]) -> Result<Document> {
     extract_with_attachments(bytes).map(|(document, _)| document)
 }

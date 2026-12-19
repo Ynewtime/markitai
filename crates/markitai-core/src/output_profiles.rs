@@ -207,11 +207,11 @@ fn split_reference(last: &str, next: &str) -> bool {
     }
     // Author-year header near the start of the entry: `Surname, I. (YYYY).`
     let head = &last[..last.floor_char_boundary(140.min(last.len()))];
-    let has_author_year = head.find('(').is_some_and(|at| {
-        head[..at].contains(',')
-            && head[at + 1..].len() >= 5
-            && head[at + 1..at + 5].bytes().all(|b| b.is_ascii_digit())
-            && head[at + 5..].starts_with(')')
+    let has_author_year = head.split_once('(').is_some_and(|(author, rest)| {
+        author.contains(',')
+            && rest.split_once(')').is_some_and(|(year, _)| {
+                year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit())
+            })
     });
     if !has_author_year {
         return false;
@@ -2544,6 +2544,14 @@ mod tests {
         }
         for (left, right) in [
             ("- A", "- B"),
+            (
+                "Anderson, L. (Café) introduced an alternative approach.",
+                "*Journal of Examples, 42*, 1–2.",
+            ),
+            (
+                "Research, evaluation (研究方法) and related work.",
+                "Second page starts here.",
+            ),
             ("- A\n- B", "    - literal"),
             ("- A\n- B", "### Heading\n\n- C"),
             ("- A\n- B", "<!-- note -->\n\n- C"),

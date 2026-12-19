@@ -7,7 +7,7 @@ Commands:
   config  Inspect or edit configuration
   init    Create or update a configuration file with detected API models
   doctor  Diagnose configured workflows and optional native backends
-  cache   Inspect or clear the LLM and URL fetch caches
+  cache   Inspect or clear local conversion, LLM and URL fetch caches
   auth    Inspect subscription authentication or delegate login to an official runtime
   serve   Run the native REST conversion service and web interface
   mcp     Run the native MCP service over standard input/output
@@ -114,9 +114,10 @@ Batch processing:
 
 Cache and images:
       --no-cache
-          Bypass cache reads while still writing successful fresh results (--cache restores reads)
+          Skip local conversion caching. Bypass LLM and URL cache reads while still writing fresh
+          results (--cache restores reads)
       --no-cache-for <PATTERNS>
-          Comma-separated glob patterns that bypass cache reads for matching inputs
+          Apply --no-cache to inputs matching these comma-separated globs
       --no-compress
           Disable image compression (--compress enables it)
 
@@ -155,7 +156,7 @@ Commands:
   config  Inspect or edit configuration
   init    Create or update a configuration file with detected API models
   doctor  Diagnose configured workflows and optional native backends
-  cache   Inspect or clear the LLM and URL fetch caches
+  cache   Inspect or clear local conversion, LLM and URL fetch caches
   auth    Inspect subscription authentication or delegate login to an official runtime
   serve   Run the native REST conversion service and web interface
   mcp     Run the native MCP service over standard input/output
@@ -297,10 +298,11 @@ Batch processing:
 
 Cache and images:
       --no-cache
-          Bypass cache reads while still writing successful fresh results (--cache restores reads)
+          Skip local conversion caching. Bypass LLM and URL cache reads while still writing fresh
+          results (--cache restores reads)
 
       --no-cache-for <PATTERNS>
-          Comma-separated glob patterns that bypass cache reads for matching inputs
+          Apply --no-cache to inputs matching these comma-separated globs
 
       --no-compress
           Disable image compression (--compress enables it)
@@ -516,13 +518,13 @@ Examples:
   markitai doctor --json    Machine-readable checks
   markitai doctor --fix     Install a missing browser and required local OCR models
 === markitai cache -h (exit 0, stderr 0 bytes) ===
-Inspect or clear the LLM and URL fetch caches
+Inspect or clear local conversion, LLM and URL fetch caches
 
 Usage: markitai cache [OPTIONS] <COMMAND>
 
 Commands:
-  stats        Show cache entry counts and disk use
-  clear        Clear the LLM and URL fetch caches
+  stats        Show entry counts and cached bytes for each cache
+  clear        Clear local conversion, LLM and URL fetch caches
   spa-domains  Inspect or clear learned browser-domain routing
 
 Options:
@@ -535,17 +537,17 @@ Configuration:
           Deep-merge inline JSON over the config file; explicit conversion flags still win
 
 Examples:
-  markitai cache stats                    Entry counts and disk use
-  markitai cache stats -v --limit 10      Recent LLM entries per model
+  markitai cache stats                    Entry counts and cached bytes
+  markitai cache stats -v --limit 10      LLM totals by model and 10 recent entries
   markitai cache clear -y                 Clear without a confirmation prompt
 === markitai cache --help (exit 0, stderr 0 bytes) ===
-Inspect or clear the LLM and URL fetch caches
+Inspect or clear local conversion, LLM and URL fetch caches
 
 Usage: markitai cache [OPTIONS] <COMMAND>
 
 Commands:
-  stats        Show cache entry counts and disk use
-  clear        Clear the LLM and URL fetch caches
+  stats        Show entry counts and cached bytes for each cache
+  clear        Clear local conversion, LLM and URL fetch caches
   spa-domains  Inspect or clear learned browser-domain routing
 
 Options:
@@ -558,8 +560,8 @@ Configuration:
           Deep-merge inline JSON over the config file; explicit conversion flags still win
 
 Examples:
-  markitai cache stats                    Entry counts and disk use
-  markitai cache stats -v --limit 10      Recent LLM entries per model
+  markitai cache stats                    Entry counts and cached bytes
+  markitai cache stats -v --limit 10      LLM totals by model and 10 recent entries
   markitai cache clear -y                 Clear without a confirmation prompt
 === markitai auth -h (exit 0, stderr 0 bytes) ===
 Inspect subscription authentication or delegate login to an official runtime
@@ -1000,13 +1002,13 @@ Configuration:
 Examples:
   markitai config edit    Browse, search (/keyword) and change settings; q quits
 === markitai cache stats -h (exit 0, stderr 0 bytes) ===
-Show cache entry counts and disk use
+Show entry counts and cached bytes for each cache
 
 Usage: markitai cache stats [OPTIONS]
 
 Options:
       --json       Print the statistics as JSON
-  -v, --verbose    List recent LLM cache entries per model
+  -v, --verbose    Show totals by model and a list of recent LLM entries
       --limit <N>  Maximum entries listed with --verbose [default: 20]
   -h, --help       Print help
 
@@ -1017,17 +1019,17 @@ Configuration:
           Deep-merge inline JSON over the config file; explicit conversion flags still win
 
 Examples:
-  markitai cache stats                  Entry counts and disk use
+  markitai cache stats                  Entry counts and cached bytes
   markitai cache stats --json           Exact byte counts for scripts
-  markitai cache stats -v --limit 5     The five most recent LLM entries per model
+  markitai cache stats -v --limit 5     LLM totals by model and 5 recent entries
 === markitai cache stats --help (exit 0, stderr 0 bytes) ===
-Show cache entry counts and disk use
+Show entry counts and cached bytes for each cache
 
 Usage: markitai cache stats [OPTIONS]
 
 Options:
       --json       Print the statistics as JSON
-  -v, --verbose    List recent LLM cache entries per model
+  -v, --verbose    Show totals by model and a list of recent LLM entries
       --limit <N>  Maximum entries listed with --verbose [default: 20]
   -h, --help       Print help
 
@@ -1038,11 +1040,11 @@ Configuration:
           Deep-merge inline JSON over the config file; explicit conversion flags still win
 
 Examples:
-  markitai cache stats                  Entry counts and disk use
+  markitai cache stats                  Entry counts and cached bytes
   markitai cache stats --json           Exact byte counts for scripts
-  markitai cache stats -v --limit 5     The five most recent LLM entries per model
+  markitai cache stats -v --limit 5     LLM totals by model and 5 recent entries
 === markitai cache clear -h (exit 0, stderr 0 bytes) ===
-Clear the LLM and URL fetch caches
+Clear local conversion, LLM and URL fetch caches
 
 Usage: markitai cache clear [OPTIONS]
 
@@ -1062,7 +1064,7 @@ Examples:
   markitai cache clear -y                        Clear without asking
   markitai cache clear -y --include-spa-domains  Also forget learned browser-only domains
 === markitai cache clear --help (exit 0, stderr 0 bytes) ===
-Clear the LLM and URL fetch caches
+Clear local conversion, LLM and URL fetch caches
 
 Usage: markitai cache clear [OPTIONS]
 
@@ -1424,7 +1426,7 @@ Commands:
   config  Inspect or edit configuration
   init    Create or update a configuration file with detected API models
   doctor  Diagnose configured workflows and optional native backends
-  cache   Inspect or clear the LLM and URL fetch caches
+  cache   Inspect or clear local conversion, LLM and URL fetch caches
   auth    Inspect subscription authentication or delegate login to an official runtime
   serve   Run the native REST conversion service and web interface
   mcp     Run the native MCP service over standard input/output
@@ -1531,9 +1533,10 @@ Batch processing:
 
 Cache and images:
       --no-cache
-          Bypass cache reads while still writing successful fresh results (--cache restores reads)
+          Skip local conversion caching. Bypass LLM and URL cache reads while still writing fresh
+          results (--cache restores reads)
       --no-cache-for <PATTERNS>
-          Comma-separated glob patterns that bypass cache reads for matching inputs
+          Apply --no-cache to inputs matching these comma-separated globs
       --no-compress
           Disable image compression (--compress enables it)
 
@@ -1574,7 +1577,7 @@ Commands:
   config  Inspect or edit configuration
   init    Create or update a configuration file with detected API models
   doctor  Diagnose configured workflows and optional native backends
-  cache   Inspect or clear the LLM and URL fetch caches
+  cache   Inspect or clear local conversion, LLM and URL fetch caches
   auth    Inspect subscription authentication or delegate login to an official runtime
   serve   Run the native REST conversion service and web interface
   mcp     Run the native MCP service over standard input/output
@@ -1681,9 +1684,10 @@ Batch processing:
 
 Cache and images:
       --no-cache
-          Bypass cache reads while still writing successful fresh results (--cache restores reads)
+          Skip local conversion caching. Bypass LLM and URL cache reads while still writing fresh
+          results (--cache restores reads)
       --no-cache-for <PATTERNS>
-          Comma-separated glob patterns that bypass cache reads for matching inputs
+          Apply --no-cache to inputs matching these comma-separated globs
       --no-compress
           Disable image compression (--compress enables it)
 
@@ -1752,15 +1756,15 @@ Examples:
   markitai config get llm.enabled         Read one value
   markitai config set output.dir ./out    Validate and save one value
   markitai config path                    Show which file is in use
-=== markitai cache (exit 2, stderr 773 bytes) ===
+=== markitai cache (exit 2, stderr 831 bytes) ===
 --- stderr ---
-Inspect or clear the LLM and URL fetch caches
+Inspect or clear local conversion, LLM and URL fetch caches
 
 Usage: markitai cache [OPTIONS] <COMMAND>
 
 Commands:
-  stats        Show cache entry counts and disk use
-  clear        Clear the LLM and URL fetch caches
+  stats        Show entry counts and cached bytes for each cache
+  clear        Clear local conversion, LLM and URL fetch caches
   spa-domains  Inspect or clear learned browser-domain routing
 
 Options:
@@ -1773,8 +1777,8 @@ Configuration:
           Deep-merge inline JSON over the config file; explicit conversion flags still win
 
 Examples:
-  markitai cache stats                    Entry counts and disk use
-  markitai cache stats -v --limit 10      Recent LLM entries per model
+  markitai cache stats                    Entry counts and cached bytes
+  markitai cache stats -v --limit 10      LLM totals by model and 10 recent entries
   markitai cache clear -y                 Clear without a confirmation prompt
 === markitai auth copilot --bogus (exit 2, stderr 130 bytes) ===
 --- stderr ---

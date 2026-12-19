@@ -3,6 +3,7 @@ mod browser;
 mod browser_install;
 mod browser_runtime;
 pub mod build_info;
+mod cache_store;
 pub mod config;
 pub mod console;
 pub mod conversion_cache;
@@ -730,6 +731,7 @@ fn convert_inner(
         .and_then(|key| conversion_cache::get(&cfg, key))
     {
         local_cache_hit = true;
+        original_attachments = cached.original_attachments;
         pdf_has_reliable_text = cached.pdf_has_reliable_text;
         screenshots = cached.screenshots;
         let mut document = cached.doc;
@@ -759,6 +761,7 @@ fn convert_inner(
             context.remote_services_refused,
         )?;
         fetch_cache_hit = fetched.cache_hit;
+        original_attachments = fetched.original_attachments;
         screenshots = fetched.screenshots;
         match fetched.content {
             fetch::FetchContent::Document(document) => {
@@ -954,7 +957,14 @@ fn convert_inner(
         && pre_asset_stage
         && let Some(key) = local_cache_key.as_deref()
     {
-        conversion_cache::put(&cfg, key, &doc, &screenshots, pdf_has_reliable_text);
+        conversion_cache::put(
+            &cfg,
+            key,
+            &doc,
+            &screenshots,
+            pdf_has_reliable_text,
+            Some(&original_attachments),
+        );
     }
     let skip_asset_pass = local_cache_hit && !pre_asset_stage;
     if !screenshot_only && !skip_asset_pass {
@@ -986,7 +996,7 @@ fn convert_inner(
         && !pre_asset_stage
         && let Some(key) = local_cache_key.as_deref()
     {
-        conversion_cache::put(&cfg, key, &doc, &screenshots, pdf_has_reliable_text);
+        conversion_cache::put(&cfg, key, &doc, &screenshots, pdf_has_reliable_text, None);
     }
     let fetch_strategy = if is_url {
         doc.metadata
