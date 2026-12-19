@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Native PDF text, layout and page OCR
 
 PDF extraction runs natively in Rust (`pdf-inspector` for text/layout and reliability verdicts, `lopdf` for bounded inspection and embedded images, CoreGraphics or `hayro` for page rendering) with zero Python or external binaries. Pages are delimited internally by `<!-- Page number: N -->`, omitted from final Markdown unless `--page-markers` (`output.page_markers=true`) is set.

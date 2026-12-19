@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Native HTML extraction
 
 Full HTML extraction converts local files and fetched web pages in Rust (`scraper` + `htmd`) without executing scripts or opening a browser. Fragment rendering (used by EPUB, Office, and email) skips page-level article selection and streamed recovery.

@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Native CI and releases
 
 Workflows under `.github/workflows/` validate source builds, cross-platform CLI archives (`markitai-cli-v<ver>-...`), wheels, the Markitai desktop app, and `markitai.dev`.
@@ -10,8 +14,8 @@ Workflows under `.github/workflows/` validate source builds, cross-platform CLI 
 
 ## Website
 
-- `website-check.yml`: Validates changelog tag gating (`bun scripts/changelog.mjs --check`), builds debug `markitai`, runs `pytest website/tests`, and builds VitePress on PRs/manual runs.
-- `deploy-website.yml`: Builds and deploys `website/` to GitHub Pages on `main` pushes touching `website/**`, `scripts/install/**`, or `CHANGELOG*.md` (also triggered by `release.yml` after tag publication).
+- `website-check.yml`: Validates changelog tag gating (`bun scripts/changelog.mjs --check`), builds VitePress from `docs/`, builds debug `markitai`, and runs the full `pytest docs/tests` suite (including built-site hidden-doc exclusion and link-rewriting checks).
+- `deploy-website.yml`: Validates changelogs, builds `docs/` (excluding `website: false` source-only files), runs site-only `pytest -m "not needs_cli" docs/tests` against the built output, and deploys to GitHub Pages on `main` pushes touching `docs/**`, `scripts/install/**`, or `CHANGELOG*.md` (also triggered by `release.yml` after tag publication).
 
 ## Releases
 

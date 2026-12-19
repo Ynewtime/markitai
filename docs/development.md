@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Development
 
 Read [AGENTS.md](../AGENTS.md) and check `git status --short --branch` before working. Between releases `Cargo.toml` carries a `-dev` suffix; releases are [one commit and a tag](ci.md#the-release-commit).
@@ -8,7 +12,7 @@ Read [AGENTS.md](../AGENTS.md) and check `git status --short --branch` before wo
 |---|---|---|
 | Rust | `1.92` (`hayro` floor) | Workspace `Cargo.toml` |
 | Python | `3.10` (`3.13` recommended for scripts) | `bindings/python/pyproject.toml` |
-| Node.js / Bun | Node `18` / Bun `1.4` | `bindings/node/package.json` / `website/` |
+| Node.js / Bun | Node `18` / Bun `1.4` | `bindings/node/package.json` / `docs/` |
 | Go | `1.23` (bindings) | `bindings/go/go.mod` |
 
 ## Source gate (`scripts/check.py`)
@@ -60,17 +64,17 @@ python3.13 scripts/desktop_web_install.py convert --pid PID --origin http://127.
 - `--e2e` builds an isolated `dev.markitai.app.e2e` automation binary driven by `desktop_web_e2e.py` (evidence in `.local/desktop-web-e2e/ROUND/`). `desktop_web_install.py run` installs, launches, converts via the bundled server, quits, and uninstalls on macOS/Linux.
 - `.github/workflows/desktop-web.yml` runs builds, install checks, and E2E on `macos-15`, `ubuntu-24.04` (Xvfb), and `windows-2025` (caching CLI archives by `desktop_web_build.py archive-key`).
 
-## Website
+## Documentation & Website
 
-`website/` is VitePress (`markitai.dev`, EN at root, ZH under `zh/`):
+`docs/` is the single documentation source and VitePress site (`markitai.dev`, EN at `docs/*.md`, ZH under `docs/zh/*.md`). Public guides map to `/guide/<slug>` and `/zh/guide/<slug>` via VitePress `rewrites`; source-only engineering/maintainer docs set `website: false` in their frontmatter and are automatically excluded from the site build, search index, and sitemap.
 
 ```sh
-cd website && bun install --frozen-lockfile && bun run docs:build
+cd docs && bun install --frozen-lockfile && bun run docs:build
 # Contract tests against built CLI:
 cargo build --locked -p markitai-cli
-MARKITAI_BIN=target/debug/markitai uv run --no-project --with 'pytest==9.1.1' pytest website/tests
+MARKITAI_BIN=target/debug/markitai uv run --no-project --with 'pytest==9.1.1' pytest docs/tests
 ```
 
-- `scripts/changelog.mjs` merges released `CHANGELOG*.md` + `website/changelog/python-1.x*.md` gated by `vX.Y.Z` tags (`--check` fails on untagged/one-language sections). `scripts/setup-scripts.mjs` copies `scripts/install/setup.{sh,ps1}` into `website/public/`.
-- Mermaid blocks render to SVG at build time via `pele`; `website/NOTICE` must name every `website/package.json` dependency.
+- `docs/scripts/changelog.mjs` merges released `CHANGELOG*.md` + `docs/changelog/python-1.x*.md` gated by `vX.Y.Z` tags (`--check` fails on untagged/one-language sections). `docs/scripts/setup-scripts.mjs` copies `scripts/install/setup.{sh,ps1}` into `docs/public/`.
+- Mermaid blocks render to SVG at build time via `pele`; `docs/NOTICE` must name every `docs/package.json` dependency.
 - Workbench E2E helpers: `uv run scripts/website_shots.py`, `scripts/workbench_upload_e2e.py` (`--nginx`, `--ui DIR`), `scripts/workbench_address_e2e.py`.

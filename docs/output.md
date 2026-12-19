@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Output assembly and ownership
 
 The core separates format extraction from output assembly: resolving titles, building frontmatter, normalizing Markdown, naming URLs, writing assets, and coordinating atomic file ownership.
@@ -8,7 +12,7 @@ The core separates format extraction from output assembly: resolving titles, bui
 - **Title resolution:** Reader title → first heading → source stem (strips markup/escapes; skips non-names like `<2` letters, `>70%` digits, `Page N`, `Untitled`, `Document1`). CSV/TSV/XML use the full filename.
 - **Normalization (ordinary mode):** Cleans heading spacing, trailing spaces (preserving two-space hard breaks), extra blank lines, residual placeholders, broken links, repeated table delimiter rows, and running headers/footers on `>= 4`-page paged docs (edge lines `<= 100` chars appearing on `>= 60%` and `>= 3` pages). Soft-wrapped link labels keep their text. Repeated equations and short labels with multiple changing numbers stay in the body. Output ends with one newline.
 - **Pure mode (`--pure`):** Bypasses normalization and preserves existing input YAML/body verbatim. `okf` still writes required OKF frontmatter (`type`, `title`, `description`, `resource`, `tags`, `generated.{by,at}` in UTC `Z`).
-- **Profiles & page markers:** `rag` (visible `assets/`, `<!-- page: N -->`, pipe-table checks), `obsidian` (visible `assets/`, optional wikilinks), `okf` (Open Knowledge Format frontmatter). Profiles run after LLM enhancement on both base and `.llm.md`. Standalone `<!-- Page number: N -->` and `<!-- Slide number: N -->` comments are stripped afterwards unless `--page-markers` / `output.page_markers=true` is set (`rag` converts them to `<!-- page: N -->` first).
+- **Profiles & page markers:** `rag`, `obsidian`, and `okf` reshaping rules and the frozen `images.json` schema are documented in [Output Profiles](output-profiles.md). Profiles run after LLM enhancement on both base and `.llm.md`. Standalone `<!-- Page number: N -->` and `<!-- Slide number: N -->` comments are stripped afterwards unless `--page-markers` / `output.page_markers=true` is set (`rag` converts them to `<!-- page: N -->` first).
 
 ## Names from URLs
 

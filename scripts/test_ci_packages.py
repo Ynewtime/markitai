@@ -470,7 +470,7 @@ class PackageValidationTests(unittest.TestCase):
         docs = self.documentation_inputs()
         valid = self.root / "documented.zip"
         write_cli_zip(binary, valid, licenses, True, docs)
-        selected = "docs/quickstart.md"
+        selected = "docs/getting-started.md"
         for defect in ["missing", "duplicate", "changed", "symlink", "extra"]:
             broken = self.root / ("document-" + defect + ".zip")
             with zipfile.ZipFile(valid) as source, zipfile.ZipFile(broken, "x") as target:

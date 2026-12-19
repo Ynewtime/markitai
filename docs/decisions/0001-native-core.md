@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # ADR 0001: one native conversion core
 
 Status: accepted, 2026-09-28.

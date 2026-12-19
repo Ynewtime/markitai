@@ -2,7 +2,7 @@
 
 > Plain Markdown reference for AI assistants, bundled in CLI archives for offline use.
 
-Markitai converts local documents, images, and HTTP(S) pages to Markdown/JSON and assets with no Python, Node.js, or Go runtime. Format fidelity limits are in [Quick start](docs/quickstart.md).
+Markitai converts local documents, images, and HTTP(S) pages to Markdown/JSON and assets with no Python, Node.js, or Go runtime. Format list is in [Getting Started](docs/getting-started.md); detailed fidelity limits are in [formats](docs/formats.md) (repository checkout).
 
 ## Inputs, state and CLI machine output
 
@@ -52,4 +52,4 @@ Cloudflare routes require server config **and** explicit `remote_processing: "cl
 
 ## Further documentation
 
-Offline in archives: [README](README.md), [Quick start](docs/quickstart.md), [CLI](docs/cli.md), [MCP](docs/mcp.md). Full repository topics: [index](docs/index.md).
+Offline in archives: [README](README.md), [Getting Started](docs/getting-started.md), [CLI](docs/cli.md), [MCP](docs/mcp.md). Full repository topics: [index](docs/index.md).

@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Images and shared assets
 
 Markitai decodes raster and vector images natively in Rust, compresses/deduplicates embedded assets, and optionally runs local OCR or LLM image analysis (`--alt`, `--desc`).

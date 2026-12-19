@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # ADR 0004: separate reports, recovery and history
 
 Status: accepted.

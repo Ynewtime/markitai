@@ -222,7 +222,7 @@ class ArchiveKeyTests(unittest.TestCase):
                "desktop/native/core/mw_lifecycle.c", "docs/ci.md",
                "docs/desktop-web.md", "docs/development.md", "docs/schema.md", "scripts/desktop_web_build.py",
                "scripts/desktop_web_install.py", "scripts/install/setup.sh", "scripts/test_release_build.py",
-               "website/package.json"]
+               "docs/package.json"]
 
     @staticmethod
     def listing(blobs):

@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Local image OCR
 
 Local OCR runs offline once models are present, with zero LLM calls:

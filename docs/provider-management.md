@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Provider discovery and connection checks
 
 Core exports `provider_management::discover(&Value)` and `provider_management::probe(&Value)`, backing `POST /api/settings/llm/model-discovery` and `POST /api/settings/llm/test` (and `/api/me/models/*`). Both resolve a private credential snapshot before releasing the settings lock, never persist drafts, and return `Cache-Control: no-store`.
@@ -16,17 +20,7 @@ Sends one single-shot request (`"Reply with exactly OK."`, 16-token budget) thro
 
 ## Failure categories (`reason`)
 
-Discovery failures return HTTP `200` with `status: "unavailable"` and `reason` (never `503`):
-
-| `reason` | Meaning |
-|---|---|
-| `no_key` | Required key variable or `env:` ref unset/empty (`key_variable` named; nothing sent) |
-| `key_rejected` | HTTP `401`/`403` (discovery also returns `endpoints` tried) |
-| `model_not_found` | Model ID unavailable on provider (probe) |
-| `rate_limited` | HTTP `429` |
-| `network` / `timeout` | DNS, TCP, TLS, redirect (never followed), or timeout |
-| `provider_error` | Other HTTP status (e.g. `404` no list) or unparseable list |
-| `runtime_missing`, `runtime_unsupported`, `not_signed_in`, `runtime_failed` | Subscription CLI status; response includes `runtime: {name, required, installed?}` and `next_step: {kind, command}` |
+Discovery failures return HTTP `200` with `status: "unavailable"` and `reason` (never `503`). User-facing `reason` codes (`no_key`, `key_rejected`, `model_not_found`, `rate_limited`, `network`, `timeout`, `provider_error`) are listed in [Workspace Reference](serve-reference.md#llm-settings-rules); subscription CLI probes additionally emit `runtime_missing`, `runtime_unsupported`, `not_signed_in`, and `runtime_failed` alongside `runtime: {name, required, installed?}` and `next_step: {kind, command}`.
 
 ## Caching, timeouts and security bounds
 

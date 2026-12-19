@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # ADR 0002: persistent model-result cache
 
 Status: accepted.

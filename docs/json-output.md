@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # JSON output
 
 `-f json` (`--format json`, `output.format: "json"`) emits each converted document as a versioned JSON object instead of requiring Markdown/frontmatter parsing. (`--json` is the separate run status envelope; both combine via `-f json --json -o out/`.)

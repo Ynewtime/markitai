@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Recovery state, run reports and history archives
 
 Markitai separates three persistence layers (see [ADR 0004](decisions/0004-run-persistence.md)): batch recovery state (`<output>/.markitai/`), run reports (`<output>/.markitai/reports/`), and optional `serve` history archives (`MARKITAI_HOME/serve/jobs/`).

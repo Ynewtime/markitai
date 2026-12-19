@@ -1,12 +1,17 @@
+---
+website: false
+---
+
 # Markitai desktop app
 
-Markitai (`dev.markitai.app`) is the native desktop app wrapping the [browser workbench](web-ui.md) and a bundled `markitai serve --supervised` server ([serve](serve.md#running-under-another-app)). Built as a native C11/ObjC shell (`desktop/native/`) and published on GitHub Releases alongside CLI archives (`markitai-<version>-arm64.dmg`, `markitai-<version>-amd64.msi`, `markitai_<version>_amd64.deb`, `markitai-<version>-linux-amd64.tar.gz`) with `SHA256SUMS`.
+Markitai (`dev.markitai.app`) is the native desktop app wrapping the [browser workbench](web-ui.md) and a bundled `markitai serve --supervised` server. Built as a native C11/ObjC shell (`desktop/native/`) and published on GitHub Releases alongside CLI archives (`markitai-<version>-arm64.dmg`, `markitai-<version>-amd64.msi`, `markitai_<version>_amd64.deb`, `markitai-<version>-linux-amd64.tar.gz`) with `SHA256SUMS`.
 
 ## Shared CLI state and desktop behavior
 
 - **Shared `MARKITAI_HOME`:** Shares config, keys, models, browsers, and history with the CLI. Desktop (`--supervised`) and CLI (`markitai serve`) coexist on the same `MARKITAI_HOME` using separate scope locks (`.serve-desktop.lock` vs `.serve.lock`), upload markers, and startup recovery (duplicate CLI or duplicate desktop instances are still refused). macOS/Linux inherit login shell env (10 s cap, falls back to app env with log note); Windows inherits app/user env.
 - **Dedicated port:** Picks and remembers a free loopback port in `23600..=23699` (never `3600`) with an app-private token; Access token and server-update pages are hidden.
 - **Window UX:** Native Save dialogs (auto-append extension), **Export…** writes A4 PDF directly (white background even in dark mode), zoom (`Cmd/Ctrl` `+`/`-`/`0`), fullscreen (`F11` / View menu), macOS app menu **Check for Updates…** (checks latest release via `markitai:check-updates`, supports one-click **Update now** with `SHA256SUMS` and bundle verification + atomic replace/relaunch or DMG download when read-only, with native alert fallback), external links open in default browser, language & theme sync with workbench Settings.
+- **Supervised server protocol (`markitai serve --supervised`):** Requires `MARKITAI_SERVE_TOKEN` (incompatible with `--no-auth`), opens no browser, suppresses token/URL stdout lines, sets `Capabilities.supervised: true`, and disables user tokens, token regeneration (`409 token_disabled`), `/api/me/*` (`403 user_token_required`), and update routes (`409 update_unavailable`). Reads line commands on stdin: `drain` or EOF drains active jobs and saves history (like `SIGTERM`); `now` kills external subprocesses immediately and exits `129` (in-flight items mark `interrupted` on next start).
 - **Quit safety:** Quits immediately when idle; prompts **Quit When Done** / **Stop and Quit** / **Cancel** if conversions are running/queued (crashed app lets server drain and exit).
 
 ## Building from source

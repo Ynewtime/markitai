@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Service settings
 
 `markitai serve` manages saved LLM deployments, provider connections, and raw config editing under `/api/settings/*`. Changes apply to newly admitted jobs and retries (active jobs keep their startup snapshot); saving models never flips `llm.enabled`. All settings responses (success and error) carry `Cache-Control: no-store`, require the admin token (or direct non-proxied loopback under `--no-auth`), and are locked `409 settings_read_only` if CLI `--config-json` overrides models/providers.
@@ -16,7 +20,7 @@
 | `POST` | `/api/settings/llm/config/open` | Open selected config file in host OS editor (Windows falls back to Notepad) |
 | `GET` / `PUT` | `/api/settings/config` | Raw masked JSON editor (**Edit config**) |
 
-Stale `expected_revision` returns `409` with `detail.code = "stale_revision"` and `detail.current_revision`. OpenAI-compatible custom endpoints save as `provider: "custom"` with `openai/<id>` model names and required `api_base`. User-token model/config routes live separately at `/api/me/models` and `/api/me/config` ([serve](serve.md#users-own-models-and-shared-models)).
+Stale `expected_revision` returns `409` with `detail.code = "stale_revision"` and `detail.current_revision`. OpenAI-compatible custom endpoints save as `provider: "custom"` with `openai/<id>` model names and required `api_base`. User-token model/config routes live separately at `/api/me/models` and `/api/me/config` ([Workspace Reference](serve-reference.md#users-models-and-shared-models)).
 
 ## Credentials and partial updates
 

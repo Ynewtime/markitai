@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths: &paths
-      - 'website/**'
+      - 'docs/**'
       - 'scripts/install/**'
       - 'CHANGELOG.md'
       - 'CHANGELOG.zh.md'
@@ -44,13 +44,24 @@ jobs:
         with:
           bun-version: '1.4.0'
 
-      # The release notes may correct a released section; website/changelog/
+      # The release notes may correct a released section; docs/changelog/
       # never adds one whose vX.Y.Z tag does not exist yet, CHANGELOG*.md only
       # at its top (the release commit comes before its tag). English and
       # Chinese publish the same versions.
       - name: Check the release notes have released versions only
         run: bun scripts/changelog.mjs --check
-        working-directory: website
+        working-directory: docs
+
+      - name: Install website dependencies
+        run: bun install --frozen-lockfile
+        working-directory: docs
+
+      # Build VitePress before running pytest so every built-site check
+      # (hidden-doc exclusion, search index, GitHub link rewriting, setup
+      # script parity, and rendered changelogs) runs in CI without skipping.
+      - name: Build website
+        run: bun run docs:build
+        working-directory: docs
 
       # The site documents markitai 2.x; the contract tests compare its pages
       # with the CLI built from this commit (--help, config schema, presets).
@@ -76,21 +87,4 @@ jobs:
       - name: Check documentation contracts
         env:
           MARKITAI_BIN: target/debug/markitai
-        run: uv run --no-project --with 'pytest==9.1.1' pytest -p no:cacheprovider website/tests
-
-  build:
-    # Deploy Website already builds the site on pushes to main.
-    if: github.event_name != 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: '1.4.0'
-      - run: bun install --frozen-lockfile
-        working-directory: website
-      - run: bun run docs:build
-        working-directory: website
+        run: uv run --no-project --with 'pytest==9.1.1' pytest -p no:cacheprovider docs/tests

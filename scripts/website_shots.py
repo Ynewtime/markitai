@@ -6,7 +6,7 @@
 """Retake the website's workbench screenshots in one command.
 
 The home page (en, zh) and the serve guide show the workbench in eight files
-under ``website/images/``: ``workbench[.zh][.dark].png`` and the same names in
+under ``docs/images/``: ``workbench[.zh][.dark].png`` and the same names in
 ``.webp``, 1600x1000 CSS pixels at 2x. This script makes all eight from the
 ``markitai serve`` this checkout builds. The pages reference them by relative
 path, so the site build gives each a content-hashed URL
@@ -25,8 +25,8 @@ enough to read at fit width:
 - ``overview`` (default): "Files and URLs to Markdown", from the
   README and the home page: the presets table, a diagram of the conversion
   core, what it converts
-- ``performance``: "Conversion performance", from website/guide/performance.md
-  (zh: website/zh/guide/performance.md): the recorded results table, a bar
+- ``performance``: "Conversion performance", from docs/performance.md
+  (zh: docs/zh/performance.md): the recorded results table, a bar
   chart of the 1.2.0 speedups, how it was measured
 
 ``--highlight`` hovers another block (``table``, ``heading``) or none.
@@ -63,7 +63,7 @@ makes the PNGs smaller, and cwebp, when on PATH, keeps coloured text sharp in
 the WebPs)::
 
     cargo build --release --locked -p markitai-cli
-    uv run scripts/website_shots.py                  # into website/images
+    uv run scripts/website_shots.py                  # into docs/images
     uv run scripts/website_shots.py --out .local/shots --document performance --highlight table
 
 ``--markitai`` names another binary (default: target/release/markitai, else
@@ -71,8 +71,8 @@ target/debug/markitai). Run it from a clean checkout and a binary built from
 it: the sidebar shows the commit, with "-dirty" for uncommitted changes to
 tracked files (the script refuses to shoot then, and when the binary was built
 from another commit). Then look at the eight files, and update the alt texts in
-website/index.md, website/zh/index.md and website/{,zh/}guide/serve.md if the
-composition changed, and the width and height in both index.md files if the
+docs/home.md, docs/zh/home.md and docs/{,zh/}serve.md if the
+composition changed, and the width and height in both home.md files if the
 size did.
 """
 
@@ -369,7 +369,7 @@ def prepare_inputs(inputs: Path) -> None:
             print(f"fetched {name} ({len(data):,} bytes) from {url}")
     pandoc = shutil.which("pandoc")
     builds = {
-        "getting-started.docx": ROOT / "website" / "guide" / "getting-started.md",
+        "getting-started.docx": ROOT / "docs" / "getting-started.md",
         "markitai-overview.pptx": None,
     }
     for name, source in builds.items():
@@ -735,7 +735,7 @@ def main() -> int:
     parser.add_argument(
         "--out",
         type=Path,
-        default=ROOT / "website" / "images",
+        default=ROOT / "docs" / "images",
         help="where the eight files go",
     )
     parser.add_argument(

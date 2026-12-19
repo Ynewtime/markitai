@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Versioning
 
 Markitai versions are `MAJOR.MINOR.PATCH`; the highest change in a release picks the number.

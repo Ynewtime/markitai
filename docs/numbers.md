@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Numbers tables
 
 The native reader converts modern `.numbers` ZIP archives and directory packages in Rust via vendored `iwork` (`vendor/iwork`), without Numbers, Python, or network access.

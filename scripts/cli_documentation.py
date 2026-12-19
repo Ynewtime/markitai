@@ -13,7 +13,7 @@ DOCUMENTATION_PATHS = (
     "llms.txt",
     "llms-full.txt",
     "docs/index.md",
-    "docs/quickstart.md",
+    "docs/getting-started.md",
     "docs/cli.md",
     "docs/mcp.md",
 )

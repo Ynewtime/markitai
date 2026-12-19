@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # PDF and Office page rendering
 
 Page images for PDF screenshots, scanned-page OCR, and Office page capture (`LibreOffice → PDF → pixels`) are rasterized in process with no Python, browser, or external PDF CLI.

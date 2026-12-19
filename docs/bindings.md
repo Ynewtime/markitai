@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Native language bindings
 
 Python, Node.js, and Go bindings invoke `markitai-core` in process (no CLI subprocess or Python conversion runtime). All three share one request/result contract while offering idiomatic APIs and errors.
@@ -25,13 +29,7 @@ All adapters exchange the core conversion envelope (`source`, `markdown`, `llm_m
 
 ## Python
 
-```python
-from markitai import convert, aconvert
-result = convert("report.pdf", llm=False)
-# async: result = await aconvert("report.pdf", llm=False)
-```
-
-Config model assignments normalize before conversion rather than on every attribute write. Run tests with isolated state: `HOME="$PWD/.local/test-user-home" MARKITAI_HOME="$PWD/.local/test-home" pytest bindings/python/tests`.
+End-user Python API usage (`convert()`, `aconvert()`, `ConversionOutput`, exceptions) is in [Python API](python-api.md). Internally, config model assignments normalize before conversion rather than on every attribute write. Run tests with isolated state: `HOME="$PWD/.local/test-user-home" MARKITAI_HOME="$PWD/.local/test-home" pytest bindings/python/tests`.
 
 ## Node.js
 

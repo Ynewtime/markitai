@@ -1,6 +1,10 @@
+---
+website: false
+---
+
 # Browser workbench
 
-`markitai serve` embeds the browser workbench directly in the binary (no Node runtime, CDN, external font, or cross-origin requests). It is the **single shared frontend** for both this Rust server and Python markitai (`>= 1.3.0`), communicating strictly through the written HTTP contract ([serve](serve.md), `openapi.json`).
+`markitai serve` embeds the browser workbench directly in the binary (no Node runtime, CDN, external font, or cross-origin requests). It is the **single shared frontend** for both this Rust server and Python markitai (`>= 1.3.0`), communicating strictly through the written HTTP contract ([Workspace Reference](serve-reference.md), `openapi.json`). End-user UI walkthroughs live in [Web Workspace](serve.md) and [Workspace Reference](serve-reference.md); this document covers internal frontend architecture, dual-backend contracts, desktop hooks, and contributor builds.
 
 ## Views and interaction model
 
@@ -13,11 +17,11 @@
 | `/settings/access` | Admin token & user tokens | Admin only (hidden under `--supervised` or user token): regenerate admin token, create/revoke user tokens with sign-in link & QR |
 | `/settings/config` | **Edit config** | Masked raw JSON editor with revision conflict check (`GET`/`PUT /api/settings/config` for admin; `/api/me/config` for user token) |
 
-Unknown paths render "Page not found" with HTTP 404. Sidebar collapses to an icon rail (`Ctrl+B` / `⌘B`, remembered per browser); mobile uses a top bar + bottom tabs. Preview strips referrers on `https://` images, plays linked video posters lazily on click, chunks tables `> 500` rows, offers an on-demand table cell-wrap toggle, and prints via **PDF…** (or **Export…** in the Markitai desktop app).
+Unknown paths render "Page not found" with HTTP 404. Static workbench assets under `/ui/` serve embedded gzip with `ETag` revalidation (`Cache-Control: no-cache`), and every settings/token response sends `Cache-Control: no-store`. Sidebar collapses to an icon rail (`Ctrl+B` / `⌘B`, remembered per browser); mobile uses a top bar + bottom tabs. Preview strips referrers on `https://` images, plays linked video posters lazily on click, chunks tables `> 500` rows, offers an on-demand table cell-wrap toggle, and prints via **PDF…** (or **Export…** in the Markitai desktop app).
 
 ## Updating the server
 
-When `Capabilities.update` is present (loopback admin, non-supervised), the sidebar footer shows version/commit links and the main footer shows the build timestamp and a manual check trigger (on mobile, under the Settings index) backed by `GET/POST/DELETE /api/update` and `POST /api/update/check` ([serve](serve.md#startup-configuration-and-updates)).
+When `Capabilities.update` is present (loopback admin, non-supervised), the sidebar footer shows version/commit links and the main footer shows the build timestamp and a manual check trigger (on mobile, under the Settings index) backed by `GET/POST/DELETE /api/update` and `POST /api/update/check` ([Workspace Reference](serve-reference.md#api)).
 
 ## Access token and Cloudflare processing
 

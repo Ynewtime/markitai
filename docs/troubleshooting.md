@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Troubleshooting
 
 Start with `markitai doctor` (add `-c FILE` for a specific config; `--json` for scripts). It checks browser, LibreOffice, local OCR, readers, service, and configured models without network calls. Where `"fixable": true`, `markitai doctor --fix` installs or repairs the component.
@@ -12,7 +16,7 @@ Start with `markitai doctor` (add `-c FILE` for a specific config; `--json` for 
 | `10` | Directory or `.urls` batch completed with `>= 1` failed item (see `out/.markitai/reports/`) |
 | `130` / `143` | Ctrl-C / Ctrl-Break (`SIGINT`) or `SIGTERM` / Windows console close |
 
-Early-closed stdout pipes (`markitai big.txt | head -1`) exit cleanly; real write failures (full disk) print `✗ Cannot write to standard output: …` and exit `1`. Stderr prefixes: `✗` error, `!` warning, `→` action, `•` fact, `○` skip (ASCII `x ! > - o` when non-UTF-8; file logs use `Error:`/`Warning:`). See [CLI styling](cli.md#terminal-language-styling-and-file-logs).
+Early-closed stdout pipes (`markitai big.txt | head -1`) exit cleanly; real write failures (full disk) print `✗ Cannot write to standard output: …` and exit `1`. Stderr prefixes: `✗` error, `!` warning, `→` action, `•` fact, `○` skip (ASCII `x ! > - o` when non-UTF-8; file logs use `Error:`/`Warning:`). See [CLI styling](cli.md#terminal-output).
 
 ## Files, formats and Office
 
@@ -59,12 +63,12 @@ Early-closed stdout pipes (`markitai big.txt | head -1`) exit cleanly; real writ
 
 | Symptom / Message | Cause & Fix |
 |---|---|
-| `✗ HTTP 404/410/401/403/429/5xx` | Status reported immediately (only peer-cutoff connection/TLS drops retry twice). 401/403 needs login or blocks bots. |
-| `✗ ... refuses automated clients` / `served a verification/login page` | Anti-bot/login sites (Zhihu, WeChat, Douban, Bilibili, Weibo, Toutiao, Reddit, Quora, Stack Overflow, Medium, Hashnode, Cloudflare checks, and age-restricted/login-walled X posts). Save HTML from your browser (not MHTML) and convert locally, or pass `fetch.playwright.cookies` with `-s playwright` (for age-restricted/login-walled X posts, also `-s defuddle` or `fetch.remote_consent`; [fetch](fetch.md#sites-that-refuse-automated-clients)). |
+| `✗ HTTP 404/410/401/403/429/5xx` | `401`/`403` retry once with desktop-browser headers; transient pre-send connection/TLS drops retry twice; other HTTP statuses report immediately (`404`/`410` never trigger remote fallback). Persistent `401`/`403` means the site requires login or blocks bots. |
+| `✗ ... refuses automated clients` / `served a verification/login page` | Anti-bot/login sites (Zhihu, WeChat, Douban, Bilibili, Weibo, Toutiao, Reddit, Quora, Stack Overflow, Medium, Hashnode, Cloudflare checks, and age-restricted/login-walled X posts). Save HTML from your browser (not MHTML) and convert locally, or pass `fetch.playwright.cookies` with `-s playwright` (for age-restricted/login-walled X posts, also `-s defuddle` or `fetch.remote_consent`; [Fetch Policy](fetch-policy.md#sites-that-refuse-automated-clients)). |
 | `The jina/defuddle service was shown ...` / cached snapshot warning | Remote service hit anti-bot page (fails over cleanly) or served stale cache (pass `--no-cache` for Jina `X-No-Cache: true`; defuddle caches up to 5 min). |
 | `✗ The page needs JavaScript` | Use `-s playwright` or default `-s auto`. |
 | `Chromium is not installed` / `does not start as root` / slow start | Run `markitai doctor --fix` or set `MARKITAI_BROWSER_EXECUTABLE`. On Linux, never run as root (Chromium sandbox). On Windows, retry after AV scans new binary. |
-| Garbled webpage text | Encoding mismatch; re-fetch with `-s playwright` or save as UTF-8 ([fetch](fetch.md#failures-retries-and-redirects)). |
+| Garbled webpage text | Encoding mismatch; re-fetch with `-s playwright` or save as UTF-8 ([Fetch Policy](fetch-policy.md#static-fetching)). |
 | `Remote fetching is disabled by policy` / `auto` stays local | `--no-remote-fetch`, `MARKITAI_NO_REMOTE_FETCH=1`, `remote_consent: never`, or `local_only_patterns` blocked remote services. To let `auto` fall back remotely, explicitly run `markitai config set fetch.remote_consent ask` (or `always`). |
 | `Cloudflare needs an API token and an account ID` | Set `fetch.cloudflare.api_token` + `account_id` (or `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`) with Browser Rendering Edit + Workers AI Read permissions. |
 
@@ -89,7 +93,7 @@ Early-closed stdout pipes (`markitai big.txt | head -1`) exit cleanly; real writ
 - **Caches:** `markitai cache stats` / `markitai cache clear -y` (`--no-cache` bypasses reads for one run).
 - **File logs:** Enable via `MARKITAI_LOG_DIR` or `--config-json '{"log":{"dir":"./logs"}}'` + `--log-level DEBUG`.
 - **State root (`MARKITAI_HOME`, default `~/.markitai`):** Holds `config.json`, `.env`, `cache.db`, `fetch_cache.db`, `learned_spa_domains.db` (these three follow `cache.global_dir`), `browsers/`, and `serve/jobs/`. Batch reports and resume state live in `<output>/.markitai/`.
-- **Proxies:** `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, else system manual proxy ([fetch](fetch.md#proxies)).
+- **Proxies:** `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, else system manual proxy ([Proxies](configuration.md#proxies)).
 
 ## Reporting a problem
 

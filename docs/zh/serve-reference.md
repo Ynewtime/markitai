@@ -1,0 +1,133 @@
+# 网页工作台参考
+
+[网页工作台指南](./serve.md)背后的细节：访问规则、用户令牌与模型、系统设置和 API 路由。
+
+## 访问令牌 {#access-tokens}
+
+| 调用者 | 能转换 | 能看到 | 系统设置 |
+|--------|--------|--------|----------|
+| 服务器（管理员）令牌 | 文件和 URL | 所有转换 | 全部 |
+| 用户令牌 | 文件和公网 URL（不用远程服务） | 自己的转换 | 外观、自己的模型及其配置 |
+| 不带令牌（含本机） | 无（401） | 无 | 无 |
+| 本机，`--no-auth` | 文件和 URL | 所有转换 | 全部 |
+| 其他设备，`--no-auth` | 仅文件（不能提交 URL） | 所有转换 | 无 |
+
+- **本机也需要令牌**：仅在使用 `--no-auth` 且本机直连（无代理请求头）时开放全部功能；其他设备始终无法访问设置和令牌路由。
+- **标签页会话与下载**：缺少令牌时按需提示（**系统设置 → 访问**仅保存在当前标签页；**退出此标签页**只清除该页）。浏览器下载使用 60 秒单次 `?ticket=` 链接，避免令牌进入 URL 或历史。
+- **重新生成令牌…** 立即使其他标签页/设备和未使用票据失效；重启保留令牌请设 `MARKITAI_SERVE_TOKEN`。拒绝跨源状态变更请求。
+
+## 用户令牌 {#user-tokens}
+
+在**系统设置 → 访问 → 用户令牌**中按名称创建，最多 50 个（格式为 `mku_` 加 64 位十六进制；仅显示一次，含复制、登录链接和二维码；列表显示末尾 4 位和最近使用时间）。
+
+- **范围**：仅转换文件和公网 URL（禁止访问服务器内网及 defuddle、Jina、Cloudflare 等远程服务，不论 `fetch.remote_consent` 如何设置）。仅能查看、下载、停止、重试和删除自己的任务。
+- **设置与撤销**：可见外观、[自己的模型](#users-models-and-shared-models)及对应配置。撤销立即断开实时流/票据并删除其模型。
+- **存储**：仅在 `~/.markitai/serve/access.json` 保存 SHA-256 摘要（仅当前用户可读，重启和重新生成管理员令牌后保留；日志只记名称）。
+
+## 工作台细节 {#workspace-details}
+
+| 区域 | 关键细节 |
+|------|----------|
+| **侧栏与构建信息** | 点按钮或按 `Ctrl+B`/`⌘B` 收起为图标栏。底部显示版本、提交（`-dirty`）、本机时区构建时间和 `↻` 检查更新（手机端在设置页单行显示）。 |
+| **转换与选项** | 文件/文件夹/`.urls` 暂存至点**转换**才提交。选项继承服务器默认值（`llm.enabled`、`ocr.enabled`、`image.alt_enabled`、`image.desc_enabled`、`screenshot.enabled`、`screenshot.screenshot_only`、`llm.pure`、`cache.no_cache`、`image.compress`、`output.profile`、`fetch.strategy`、`output.format`、`ocr.lang`、`ocr.per_page_routing`、`output.page_markers`）。**选项**圆点表示已改默认值；底部可复制命令行或**设为默认**（管理员写 `config.json`，用户写自己的文件；Cloudflare 永不为默认）。 |
+| **转换任务列表** | 按来源文件夹/`.urls` 命名；勾选已完成行（`空格`勾选、`Shift`连选、`Ctrl/⌘+A`全选、`Esc`清除）批量删除；**停止剩余**取消排队项；后台标签页完成时发通知。 |
+| **转换窗口** | `↑`/`↓` 切换条目，**F** 全屏。标题栏含**下载**（Markdown、PDF…、[JSON](./cli.md#format)、`.zip`、文件列表）及快捷修复（**重试**、**添加模型**、**启用 OCR 并重试**）；“⋯”含复制、**重新转换…**、不用 LLM 重试、删除。**查看请求参数**显示等效命令行（开 LLM 时带 `--keep-base`）与无参数标签（`--config-json`）。 |
+| **预览** | **PDF…** 可选页眉页脚打印；**文件**列出原件、输出与 `.zip`。`https://` 图片不发来源页；视频封面图点击才加载播放；超 500 行表格分段加载（**显示全部行**）。 |
+| **提示** | 按条目归类并以区间合并页码（`pages 3–5, 9`）：疑似扫描件（≥90% 合并为单条提示）、PDF 隐藏文字、OCR 无文字、幻灯片/截图/图片分析失败、LLM 回退，或被拒的模型回答（重试成功的回答不算提示）。 |
+
+**对照**在 Markdown 旁并排显示原件：
+
+| 原件 | 显示为 |
+|------|--------|
+| PDF | 渲染页面，悬停标题/表格双向框选定位 |
+| 图片、HTML、文本 | 文档本身 |
+| Office 文件 | 转换时保存的页面截图 |
+| 网页 | 沙箱抓取页面（禁用脚本、新标签开链接、双向悬停框选）+ 对照专用浏览器截图（不发给模型；Jina/Defuddle/缓存不保留原页） |
+| 其他格式 | **下载原件** |
+
+## LLM 设置规则 {#llm-settings-rules}
+
+**服务商选择器与环境变量 key。** 未配置模型时，模型页面保持空白（不会在后台自动探测本机的 `codex`/`claude`/`copilot` 会话）；只有在点击**添加模型**并选定某个服务商后，才会按需探测该服务商。支持按名称/前缀搜索或按分类筛选（云平台、推理服务、网关、本地、订阅、模型厂商）。服务器上已设置的 key 变量（`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`GROQ_API_KEY`、`MOONSHOT_API_KEY` 等）显示为现成连接（“使用 `OPENAI_API_KEY`”），添加时只保存 `env:<VAR>` 且仅发往该服务商自身端点。
+
+**测试结果（`reason`）：**
+
+| `reason` | 含义 |
+|----------|------|
+| `no_key` | 服务器未设置 key 变量（返回 `key_variable`，不发送请求） |
+| `key_rejected` | HTTP 401/403 |
+| `model_not_found` | 服务商不提供该模型 |
+| `rate_limited` | 限流或额度不足 |
+| `network` / `timeout` | 无法连接 / 响应超时 |
+| `provider_error` | 其他服务商错误 |
+
+**key 与保存时的地址绑定**（打码显示为 `sk…7890`；留空保留，输入新值替换，清空删除）：
+
+```mermaid
+flowchart TD
+  S[保存连接] --> E{key 字段}
+  E -->|"输入了 key"| OK[保存]
+  E -->|"选了 使用 OPENAI_API_KEY"| V["保存为 env:OPENAI_API_KEY，<br/>只用于服务商自己的地址"]
+  E -->|"输入了 env:…"| X[拒绝，422]
+  E -->|"未改，地址变了"| X
+  E -->|"留空，填了地址"| P[保存为 markitai-no-key]
+```
+
+- 被拒组合需连同新地址直接输入 key，或手动写入配置文件（[自定义 API 端点](./configuration.md#custom-api-endpoint)）。
+- **`markitai-no-key`** 防止服务器环境变量 key 泄露到自定义/本地地址（LM Studio、vLLM、llama.cpp）；已有 key 的连接不能改成指向另一地址的无 key 连接（422）。
+- **云登录**：Vertex AI 使用服务器 Google ADC，因此页面仅允许官方端点（自定义地址返回 422）；Amazon Bedrock 支持自定义地址，无 key 时发送 `markitai-no-key`。
+
+## 用户的模型与共享模型 {#users-models-and-shared-models}
+
+```mermaid
+flowchart LR
+  J[用户的转换] --> P{模型池，按权重}
+  P --> M[用户自己的模型]
+  P --> S[管理员共享的模型]
+  M -.->|请求失败| P
+  S -.->|请求失败| P
+```
+
+- **用户自己的模型（`系统设置 → 模型`）**：最多 50 个，存于 `~/.markitai/serve/user-models/<令牌-id>.json`（仅当前用户可读，CLI 与管理员不可见；撤销令牌即删除）。行内修改权重 `0–100`。需用户自己的 key 或无 key 公网地址；拒绝服务器订阅/Vertex AI/无 key Bedrock、`env:` 引用及非公网/回环/内网/链路本地地址（不走代理和重定向）。
+- **共享模型**：管理员设为**共享**（`"model_info": {"share": "shared"}`）。用户只见模型 ID、服务商和权重（隐藏 key/地址），可单独设权重（`0` 关闭，**改用管理员的 N** 恢复），并可测试（单并发、每分钟 6 次，仅告知通断）。既无自有也无共享模型时返回 `llm_unavailable`。
+- **用户的配置**：与[管理员配置](#edit-config)相同的打码、差异与版本冲突流程，仅限 `{models, providers, shared}`。
+
+## 配置 {#edit-config}
+
+**系统设置 → 配置**以文本编辑当前配置文件，密钥和 HTTP 请求头均打码（`sk…7890`；`env:` 原样保留；未改动的打码值保留原密钥）。实时校验 JSON、**查看修改**展示差异、保留排版与 CRLF、拒绝过期版本（**加载当前文件**）；模型改动立即生效，其他改动提示重启。
+
+## API {#api}
+
+错误统一返回 `{"detail", "code", "reason"}`。完整 Schema 见 `GET /api/openapi.json`（需鉴权）。Cloudflare（`strategy`/`backend: "cloudflare"`）每次请求均须附 `"remote_processing": "cloudflare"`（仅管理员）。
+
+| 代码 | 何时出现 |
+|------|----------|
+| 400 `host_not_allowed` | 未放行的 `Host`（加 `--allowed-host`） |
+| 401 `token_required` / `ticket_invalid` | 缺少/已撤销令牌，或下载票据无效/过期/复用 |
+| 403 `remote_processing_forbidden` / `remote_url_forbidden` | 用户令牌请求远程抓取/Cloudflare，或 `--no-auth` 下远程提交 URL |
+| 403 `settings_forbidden` / `origin_not_allowed` / `user_token_required` | 无权访问设置/令牌、跨源变更，或非用户令牌访问 `/api/me/*` |
+| 404 `job_not_found` | 未知/过期任务，或非该用户令牌创建的任务 |
+| 409 `token_disabled` / `batch_pending` | `--no-auth` 下访问令牌路由，或重试未收取的 `--llm-batch` 条目 |
+| 413 `file_too_large` | 文件超过 100 MB（拒收上传最多排空 100 MiB / 120 s，以便反向代理转发真实错误） |
+| 422 `invalid_options` / `invalid_url` / `invalid_label` / `unsupported_url_scheme` / `unsupported_format` / `llm_unavailable` | 参数、URL 或标签（超过 120 字符）无效、对照抓拍遇到不支持预览的链接，或请求 LLM 却无可用模型（单条增强为 409） |
+| 422 `server_credentials` / `server_address` / `invalid_convert_defaults` | 用户模型请求服务器/云凭据或非公网/内网地址，或保存不允许的默认转换选项（Cloudflare；用户令牌同样禁止 `defuddle`/`jina`） |
+| 429 `too_many_tickets` / 503 `updating` | 活跃下载票据超过 64 个，或服务正在排空等待原地更新 |
+
+| 端点 | 说明 |
+|------|------|
+| `GET /api/capabilities` | 构建信息、预设、功能开关、OCR 语言、限制及调用者 `access.role` |
+| `POST /api/jobs`、`GET /api/jobs/{job_id}`、`/events`、`/cancel` | 提交（`files`、`urls`、`options`、`label`；展开 `.urls`）、查询（`warnings`、`error_code`、`page_sources`、`pricing`）、SSE 进度流、停止排队项 |
+| `POST …/items/{item_id}/retry`、`DELETE …/items/{item_id}` | 重试或 `operation: "enhance"` / 永久删除条目及文件 |
+| `GET …/items/{item_id}/result`、`/document`、`/assets/{path}`、`/archive` | Markdown（`?max_bytes=N >= 1024`，上限 64 MiB）、[文档 JSON](./cli.md#format)、内联图片、单条 `.zip` |
+| `GET …/items/{item_id}/original`（`/file`、`/view`、`/pages/{n}`、`/outline`、`/blocks`）、`POST …/original/capture` | 对照原件元数据、PDF 页面/文本/书签、网页快照与区块；对未保留原件的 URL 条目按需抓拍 |
+| `GET /api/jobs/{job_id}/archive`、`/files/{path}`、`POST /api/download-tickets` | 任务 `.zip`、配套文件、60 秒单次 `?ticket=`（最多 64 个活跃票据） |
+| `GET/DELETE /api/history`、`/archive`、`POST /api/history/delete` | 列表（`?include=items`）、打包全部 `.zip`、单条或批量删除（≤1000） |
+| `/api/settings/llm*`、`GET/PUT /api/convert-defaults`、`GET/PUT /api/settings/config` | 管理员模型/服务商、选项默认值（`GET` 返回 `{server, own, defaults, scope, can_save, revision}`；`PUT` 校验 `expected_revision`，`defaults: null` 清空）、打码配置 |
+| `GET/POST/DELETE /api/update`、`POST /api/update/check`、`POST /api/update/restart` | 本机回环管理员原地更新与手动检查（在 `--allowed-host`、`--no-auth` 或桌面应用托管服务下禁用）；`markitai update` 使用 `MARKITAI_HOME/serve/control` 中仅当前用户可读的密钥通过 `/api/update/restart` 重启运行中的服务（仅本机回环直连） |
+| `POST /api/access-token/regenerate`、`/api/access-tokens[/{id}]` | 重新生成管理员令牌；列表/创建/撤销用户令牌（仅管理员） |
+| `/api/me/models*`、`GET/PUT /api/me/config` | 用户令牌自有模型、共享权重（`PATCH …/shared/{id}`）、共享测试（`POST …/test`）、打码配置 |
+
+- **请求体与上传上限**：单文件 `100 MiB`、单任务 `1,000` 项、单次请求 `5 GiB + 64 MiB`、文本字段 `1 MiB`、JSON Markdown 正文 `64 MiB`（摘要不限）。上传路径展平为文件名（重名自动改为 `name (2).ext`）。
+- **下载与响应头**：拒绝路径穿越与符号链接；下载响应附带 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff`；ZIP 压缩包按请求在私有临时文件中生成（排除 `.images.lock`）。所有设置与令牌响应发送 `Cache-Control: no-store`。
+- **优雅关闭**：收到 `SIGINT`/`SIGTERM` 时等待运行中的转换完成，并将排队项标为已取消（排队中的重跑条目恢复原结果）。
+
+前端双后端契约、桌面端托管模式以及服务端加锁与缓存细节见 [`docs/web-ui.md`](../web-ui.md)、[`docs/desktop-web.md`](../desktop-web.md)、[`docs/service-settings.md`](../service-settings.md) 与 [`docs/provider-management.md`](../provider-management.md)。

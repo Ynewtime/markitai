@@ -9,7 +9,7 @@ test("setup guides open markitai.dev in the page's language at the section for t
   assert.equal(runtimeGuide("en", "chatgpt", "runtime_unsupported"), "https://markitai.dev/guide/subscriptions#install");
   // The site has no Japanese pages: English.
   assert.equal(runtimeGuide("ja", "chatgpt", "runtime_failed"), "https://markitai.dev/guide/subscriptions#troubleshooting");
-  // website/tests checks each of these against the site's pages and headings.
+  // docs/tests checks each of these against the site's pages and headings.
   assert.deepEqual(
     guideLinks(),
     ["", "/zh"]

@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Document formats and conversion contracts
 
 The Rust engine parses documents locally and returns a `Document` (Markdown, metadata, embedded asset bytes, explicit warnings) without writing files or making network calls inside format adapters. Output naming, profiles, remote policies, and LLM enhancement happen downstream.

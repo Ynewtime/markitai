@@ -77,7 +77,7 @@ pub(super) fn install_service(raw: &Value) {
     let (explicitly_always, _) = written(raw);
     markitai_core::set_remote_fallback(RemoteFallback {
         explicitly_always,
-        // A service applies no fallback_patterns list (see docs/fetch.md).
+        // A service applies no fallback_patterns list (see docs/fetch-policy.md).
         explicit_fallback_patterns: false,
         ask: None,
         notify: Box::new(|notice: &RemoteNotice| {

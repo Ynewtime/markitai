@@ -10,11 +10,11 @@ requests or use credentials. Use the caller's authorized inputs and settings.
 ## Start
 
 - [Overview](README.md): capabilities and first commands.
-- [Quick start](docs/quickstart.md): setup scripts and release archives, PATH, first tasks, formats and platform requirements.
+- [Getting Started](docs/getting-started.md): setup scripts and release archives, PATH, first tasks, formats and platform requirements.
 - [Standalone Agent guide](llms-full.txt): CLI JSON, exit codes, MCP output handling, authenticated workbench requests and offline prerequisites.
 
 ## Contracts
 
-- [CLI](docs/cli.md): options, configuration precedence, errors and structured output.
+- [CLI](docs/cli.md): options, commands, errors, exit codes and structured output.
 - [MCP](docs/mcp.md): stdio tools, schemas, temporary outputs and asynchronous batches.
 - [Documentation index](docs/index.md): full repository topics; only selected guides are copied into archives.

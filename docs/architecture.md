@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Architecture
 
 All interfaces call one native Rust core (`markitai-core`):

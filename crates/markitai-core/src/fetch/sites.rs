@@ -7,7 +7,7 @@
 //! such a site stays refused; this module only recognizes the refusal, names
 //! the site, and says what does work: converting the page the reader saved
 //! from their own browser, or giving their own browser session's cookies to
-//! the local browser (`fetch.playwright.cookies`, see `docs/fetch.md`).
+//! the local browser (`fetch.playwright.cookies`, see `docs/fetch-policy.md`).
 //!
 //! One judgement ([`Shown::refusal`]) serves every reader: the markup the
 //! static client, the local browser and Cloudflare Browser Rendering return,
@@ -125,7 +125,7 @@ fn advice(site: &Site) -> String {
     let mut advice = format!("{} {}; {SAVE_PAGE}", site.name, site.cause);
     if let Some(domain) = site.cookies {
         advice.push_str(&format!(
-            "; or give the local browser your own logged-in cookies for {domain} (fetch.playwright.cookies, see docs/fetch.md)"
+            "; or give the local browser your own logged-in cookies for {domain} (fetch.playwright.cookies, see https://markitai.dev/guide/fetch-policy#sites-that-refuse-automated-clients)"
         ));
     }
     advice
@@ -302,7 +302,7 @@ impl Refusal {
         );
         if let Some(domain) = site.cookies {
             message.push_str(&format!(
-                "; or give the local browser your own logged-in cookies for {domain} (fetch.playwright.cookies, see docs/fetch.md)"
+                "; or give the local browser your own logged-in cookies for {domain} (fetch.playwright.cookies, see https://markitai.dev/guide/fetch-policy#sites-that-refuse-automated-clients)"
             ));
         }
         Some(message)

@@ -218,10 +218,11 @@ def release_body(changelog, version, repository=REPOSITORY, zh=False):
 # Files that keep naming a development version on purpose: tests and examples
 # of version parsing, the private workbench package (its version is unused and
 # feeds the bundle's source digest), the contributor protocol, released history
-# and the website (deployed on its own). Cargo.lock and vendor/ also hold
+# and the site tooling/changelogs under docs/. Cargo.lock and vendor/ also hold
 # other packages' versions; `cargo update --workspace` sets the workspace's.
 STALE_VERSION_EXEMPT = ("*.test.ts", "scripts/test_*.py", "scripts/release_build.py", "AGENTS.md",
-                        "CHANGELOG.md", "CHANGELOG.zh.md", "website/*", "Cargo.lock", "vendor/*",
+                        "CHANGELOG.md", "CHANGELOG.zh.md", "docs/.vitepress/*", "docs/changelog/*",
+                        "docs/tests/*", "docs/package.json", "docs/bun.lock", "Cargo.lock", "vendor/*",
                         "crates/markitai-cli/src/server/web/package.json",
                         "crates/markitai-cli/src/server/web/package-lock.json")
 

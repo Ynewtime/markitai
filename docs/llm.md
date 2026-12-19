@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Native LLM execution and Provider Batch
 
 API-key LLM routes send text and vision requests directly over HTTP from Rust (no Python or LiteLLM runtime). Subscription routes (`copilot/`, `claude-agent/`, `chatgpt/`, `cursor-agent/`, `agy/`) call their official CLIs ([subscriptions](subscriptions.md)).

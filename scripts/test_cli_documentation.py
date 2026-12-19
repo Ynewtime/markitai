@@ -16,7 +16,7 @@ from cli_documentation import (DOCUMENTATION_PATHS, MAX_DOCUMENT_BYTES,
 
 
 EXPECTED_GUIDES = {"README.md", "llms.txt", "llms-full.txt", "docs/index.md",
-                   "docs/quickstart.md", "docs/cli.md", "docs/mcp.md"}
+                   "docs/getting-started.md", "docs/cli.md", "docs/mcp.md"}
 
 
 class DocumentationCollectionTests(unittest.TestCase):
@@ -216,7 +216,7 @@ class RepositoryGuideContractTests(unittest.TestCase):
         self.assertTrue(all(target in EXPECTED_GUIDES for target in targets))
         self.assertEqual(set(files), EXPECTED_GUIDES)
 
-    def test_quickstart_extension_list_matches_actual_reader_constants(self):
+    def test_getting_started_extension_list_matches_actual_reader_constants(self):
         # Derive the source set independently of documentation generation.
         extensions = set()
         for path, constant in [("crates/markitai-core/src/formats/mod.rs", "DOCUMENT_EXTENSIONS"),
@@ -226,9 +226,11 @@ class RepositoryGuideContractTests(unittest.TestCase):
             self.assertIsNotNone(expression, constant)
             extensions.update(re.findall(r'"([a-z0-9]+)"', expression.group(1)))
         self.assertEqual(len(extensions), 61)
-        guide = (self.root / "docs/quickstart.md").read_text(encoding="utf-8")
-        section = guide.split("Recognized extensions (61", 1)[1].split("```text\n", 1)[1].split("```", 1)[0]
-        stated = re.findall(r"\.([a-z0-9]+)\b", section)
+        guide = (self.root / "docs/getting-started.md").read_text(encoding="utf-8")
+        section = guide.split("## Supported Formats", 1)[1].split("## Platform Notes", 1)[0]
+        rows = [line for line in section.splitlines()
+                if line.startswith("|") and not line.startswith("| URLs |")]
+        stated = re.findall(r"`\.([a-z0-9]+)`", "\n".join(rows))
         self.assertEqual(len(stated), len(set(stated)), "duplicate extension in guide")
         self.assertEqual(set(stated), extensions)
 

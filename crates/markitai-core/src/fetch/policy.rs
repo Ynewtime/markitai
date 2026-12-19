@@ -16,7 +16,7 @@
 //! `inherit_no_proxy`), and without credential material. Two deliberate
 //! differences from the reference keep local strategies first: a browser-first
 //! domain tries static before any remote service, and a learned route keeps
-//! its browser failure instead of retrying static (see `docs/fetch.md`).
+//! its browser failure instead of retrying static (see `docs/fetch-policy.md`).
 
 use super::remote::Service;
 use serde_json::Value;

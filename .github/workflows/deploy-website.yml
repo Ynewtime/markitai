@@ -1,8 +1,9 @@
 name: Deploy Website
 
-# markitai.dev is built from website/ on main. The changelog pages are the 2.x
-# notes of CHANGELOG.md / CHANGELOG.zh.md followed by the 1.x notes in
-# website/changelog/, released versions only (website/scripts/changelog.mjs
+# markitai.dev is built from docs/ on main (repository-only engineering docs
+# set `website: false` in frontmatter so VitePress excludes them). The changelog
+# pages are the 2.x notes of CHANGELOG.md / CHANGELOG.zh.md followed by the 1.x
+# notes in docs/changelog/, released versions only (docs/scripts/changelog.mjs
 # keeps a section once its vX.Y.Z tag exists), so a push to main never shows an
 # unreleased section. The release commit reaches main before its tag, so its
 # push builds the site without the new section; release.yml's last job starts
@@ -13,8 +14,10 @@ on:
   push:
     branches: [main]
     paths:
-      - 'website/**'
-      # Served as /setup.sh and /setup.ps1 (website/scripts/setup-scripts.mjs).
+      - 'docs/**'
+      - '!docs/schema/**'
+      - '!docs/validation/**'
+      # Served as /setup.sh and /setup.ps1 (docs/scripts/setup-scripts.mjs).
       - 'scripts/install/**'
       # The 2.x release notes on /changelog and /zh/changelog.
       - 'CHANGELOG.md'
@@ -48,18 +51,30 @@ jobs:
         with:
           bun-version: "1.4.0"
 
+      - name: Check the release notes have released versions only
+        run: bun scripts/changelog.mjs --check
+        working-directory: docs
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
-        working-directory: website
+        working-directory: docs
 
       - name: Build website
         run: bun run docs:build
-        working-directory: website
+        working-directory: docs
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: '3.13'
+
+      - name: Verify built site and hidden-doc exclusion
+        run: uv run --no-project --with 'pytest==9.1.1' pytest -p no:cacheprovider -m "not needs_cli" docs/tests
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
-          path: website/.vitepress/dist
+          path: docs/.vitepress/dist
 
   deploy:
     needs: build

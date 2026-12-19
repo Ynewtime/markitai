@@ -1,3 +1,7 @@
+---
+website: false
+---
+
 # Persistent LLM cache
 
 Markitai caches successful non-pure LLM document enhancements, visual batch answers, and image analyses (`--alt`/`--desc`) in SQLite (`cache.db`) across runs. Cache hits skip HTTP calls, retries, request budgets, and token charges while still applying current metadata, profiles, and output paths. Pure mode (`--pure`) and subscription runtimes (`copilot/`, `claude-agent/`, `chatgpt/`, `cursor-agent/`, `agy/`) never read or write this cache.
@@ -12,7 +16,7 @@ Markitai caches successful non-pure LLM document enhancements, visual batch answ
 | `cache.global_dir` | `~/.markitai` | Directory holding `cache.db`, `fetch_cache.db`, `learned_spa_domains.db` (honors `MARKITAI_HOME`) |
 | `cache.max_size_bytes` | `536870912` (512 MiB) | Max total serialized cached-answer bytes (LRU eviction per write; `100 MiB` max single entry) |
 
-LLM cache entries have **no TTL** (`cache.fetch_ttl_seconds` applies only to [fetch cache](fetch.md#extracted-page-cache)).
+LLM cache entries have **no TTL** (`cache.fetch_ttl_seconds` applies only to [fetch cache](fetch-policy.md#page-cache)).
 
 ## Cache identity and namespaces
 

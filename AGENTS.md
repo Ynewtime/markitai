@@ -77,8 +77,11 @@ sh docs/validation/drivers/windows-check-round38/check-windows.sh clippy -- -D w
   one exception to reading in process: it reads in a helper program,
   `markitai-vision-reader`, that can be killed and restarted when a recognition
   stops ([local OCR](docs/ocr.md)).
-- Keep user guides concise and current. Put applicable limits in the relevant
-  topic guide, and public changes in the unreleased notes; avoid duplicated work logs.
+- Keep user guides concise and current. `docs/` is the single documentation
+  source (also powering `markitai.dev` via VitePress); repository-only
+  engineering and contributor docs set `website: false` in frontmatter so they
+  stay hidden from the website. Put applicable limits in the relevant topic
+  guide, and public changes in the unreleased notes; avoid duplicated work logs.
 - After each user-reported fix, check all project documentation for affected
   claims, including help, examples, configuration, format limits and Agent guides.
   Refresh affected content in the same change; leave unrelated documents alone.
