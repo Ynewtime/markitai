@@ -1,7 +1,8 @@
 // Every request to the service goes through here: same origin only, redirects
 // refused, Bearer token when one is held, and connectivity reported as window
 // events (`markitai:offline`, `markitai:online`, `markitai:unauthorized`).
-import { bearer, serviceURL } from "./token.ts";
+import { settingsSections, type Section } from "../lib/route.ts";
+import { bearer, serviceURL, tokenRevision } from "./token.ts";
 import type {
   ConvertDefaults,
   ConvertDefaultsView,
@@ -321,28 +322,55 @@ export async function downloadTicket(path: string): Promise<string> {
   return parsed.pathname + parsed.search;
 }
 
-export const fetchCapabilities = () => {
-  if (bootCaps !== null) {
-    const pending = bootCaps;
-    bootCaps = null;
-    return pending;
+// A startup read belongs to one endpoint and is consumed exactly once.
+// A retry or a refresh always asks the server again.
+const initial = new Map<string, Promise<unknown>>();
+let primedRevision = -1;
+
+function prime<T>(path: string): Promise<T> {
+  const request = (initial.get(path) as Promise<T> | undefined) ?? json<T>(path);
+  initial.set(path, request);
+  // A rejection may predate the connectivity and authorization listeners.
+  // Let the mounted view retry it with those listeners in place.
+  void request.catch(() => {
+    if (initial.get(path) === request) initial.delete(path);
+  });
+  return request;
+}
+
+function firstRead<T>(path: string): Promise<T> {
+  if (primedRevision !== tokenRevision) initial.clear();
+  const request = initial.get(path);
+  initial.delete(path);
+  return request === undefined ? json<T>(path) : (request as Promise<T>);
+}
+
+const CAPS = "/api/capabilities";
+const HISTORY = "/api/history?include=items";
+const DEFAULTS = "/api/convert-defaults";
+export const fetchCapabilities = () => firstRead<Capabilities>(CAPS);
+export const fetchConvertDefaults = () => firstRead<ConvertDefaultsView>(DEFAULTS);
+
+/** Start independent reads alongside the locale and route modules. Only an
+ * authorized settings view may request its own configuration or models. */
+export function primeBoot(section: Section | null = null): Promise<unknown> | undefined {
+  if (primedRevision !== tokenRevision) initial.clear();
+  primedRevision = tokenRevision;
+  const session = tokenRevision;
+  const caps = prime<Capabilities>(CAPS);
+  prime<HistoryEntry[]>(HISTORY);
+  prime<ConvertDefaultsView>(DEFAULTS);
+  if (section === "config" || section === "models") {
+    return caps.then(
+      (value) => {
+        if (session !== tokenRevision || !settingsSections(value).includes(section)) return;
+        const role = value.access?.role ?? "admin";
+        return prime(section === "config" ? CONFIG_PATH[role] : MODELS_BASE[role]);
+      },
+      () => undefined,
+    );
   }
-  return json<Capabilities>("/api/capabilities");
-};
-
-let bootCaps: Promise<Capabilities> | null = null;
-let bootHistory: Promise<HistoryEntry[]> | null = null;
-let bootDefaults: Promise<ConvertDefaultsView> | null = null;
-
-/** Start the three startup API calls in parallel right after initToken() so
- * they overlap with locale loading instead of cascading sequentially after mount. */
-export function primeBoot(): void {
-  bootCaps ??= json<Capabilities>("/api/capabilities");
-  bootHistory ??= json<HistoryEntry[]>("/api/history?include=items");
-  bootDefaults ??= json<ConvertDefaultsView>("/api/convert-defaults");
-  bootCaps.catch(() => undefined);
-  bootHistory.catch(() => undefined);
-  bootDefaults.catch(() => undefined);
+  return section === "appearance" ? undefined : caps;
 }
 
 /** null when the service no longer knows the job. */
@@ -383,12 +411,9 @@ export const fetchResult = (job: string, item: string, maxBytes?: number) =>
 
 /** `items`: ask for every entry's item list in the same answer. */
 export const fetchHistory = (items = false) => {
-  if (bootHistory !== null) {
-    const pending = bootHistory;
-    bootHistory = null;
-    if (items) return pending;
-  }
-  return json<HistoryEntry[]>(items ? "/api/history?include=items" : "/api/history");
+  if (items) return firstRead<HistoryEntry[]>(HISTORY);
+  initial.delete(HISTORY);
+  return json<HistoryEntry[]>("/api/history");
 };
 
 const itemPath = (job: string, item: string) => `/api/jobs/${enc(job)}/items/${enc(item)}`;
@@ -430,19 +455,11 @@ export const revokeUserToken = (id: string) => json<null>(`/api/access-tokens/${
 /** The admin's config file (`/api/settings/config`), or v1.16 a user token's own models document (`/api/me/config`). */
 export type ConfigScope = "admin" | "user";
 const CONFIG_PATH: Record<ConfigScope, string> = { admin: "/api/settings/config", user: "/api/me/config" };
-export const fetchConvertDefaults = () => {
-  if (bootDefaults !== null) {
-    const pending = bootDefaults;
-    bootDefaults = null;
-    return pending;
-  }
-  return json<ConvertDefaultsView>("/api/convert-defaults");
-};
 /** `defaults: null` (a user only): follow the server's defaults again. */
 export const saveConvertDefaults = (revision: string, defaults: ConvertDefaults | null) =>
   json<ConvertDefaultsView>("/api/convert-defaults", { method: "PUT", body: { expected_revision: revision, defaults } });
 
-export const fetchConfigDocument = (scope: ConfigScope = "admin") => json<ConfigDocument>(CONFIG_PATH[scope]);
+export const fetchConfigDocument = (scope: ConfigScope = "admin") => firstRead<ConfigDocument>(CONFIG_PATH[scope]);
 export const saveConfigDocument = (revision: string, text: string, scope: ConfigScope = "admin") =>
   json<ConfigDocument>(CONFIG_PATH[scope], { method: "PUT", body: { expected_revision: revision, text } });
 
@@ -455,7 +472,7 @@ export function modelsApi(scope: ModelsScope) {
   const base = MODELS_BASE[scope];
   return {
     scope,
-    fetchSettings: () => json<SettingsView | UserModelsView>(base),
+    fetchSettings: () => firstRead<SettingsView | UserModelsView>(base),
     fetchProviders: (refresh = false) =>
       json<{ providers: ProviderCard[] }>(`${base}/providers?refresh=${refresh}`).then((value) => value.providers ?? []),
     fetchCredentials: (id: string) => json<ProviderCredentials>(`${base}/providers/${enc(id)}/credentials`),

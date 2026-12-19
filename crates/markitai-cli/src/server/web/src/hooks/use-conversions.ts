@@ -4,7 +4,7 @@
 // replays a snapshot on every (re)connection, so merges are idempotent. Saved
 // jobs refresh when a watched job ends, when the window regains focus (at most
 // every 20 s) and on demand.
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ApiError,
   batchDelete,
@@ -550,7 +550,7 @@ export function useConversions(
   );
 
   const started = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!ready || started.current) return;
     started.current = true;
     const stored = readSeeds();

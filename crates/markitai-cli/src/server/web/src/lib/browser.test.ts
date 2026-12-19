@@ -154,7 +154,7 @@ test("copying falls back to the selection command when the clipboard is missing 
 
 test("boot.js applies a stored theme and the language before first paint", () => {
   const source = readFileSync(new URL("../../public/boot.js", import.meta.url), "utf8");
-  const run = (stored: Record<string, string>, language: string, throws = false) => {
+  const run = (stored: Record<string, string>, language: string, throws = false, pathname = "/") => {
     const attributes = new Map<string, string>();
     const root = { lang: "", setAttribute: (name: string, value: string) => attributes.set(name, value) };
     const preloads: { rel: string; href: string }[] = [];
@@ -170,7 +170,7 @@ test("boot.js applies a stored theme and the language before first paint", () =>
         return stored[key] ?? null;
       },
     };
-    runInNewContext(source, { document, localStorage, navigator: { language }, String });
+    runInNewContext(source, { document, localStorage, navigator: { language }, location: { pathname }, String });
     return { root, attributes, document, preloads };
   };
   const dark = run({ "markitai.theme": "dark", "markitai.lang": "zh", "markitai.sidebar": "collapsed" }, "en-US");
@@ -189,6 +189,12 @@ test("boot.js applies a stored theme and the language before first paint", () =>
   const blocked = run({}, "fr", true);
   assert.equal(blocked.root.lang, "en");
   assert.deepEqual(blocked.preloads, []);
+  const modules = (path: string) => run({}, "en", false, path).preloads.map((link) => link.href);
+  assert.deepEqual(modules("/jobs/"), ["/ui/viewers.js", "/ui/shared-lazy.js"]);
+  for (const path of ["/settings", "/settings/appearance", "/settings/config/", "/settings/access", "/settings/models"]) {
+    assert.deepEqual(modules(path), ["/ui/settings.js", "/ui/shared-lazy.js"]);
+  }
+  for (const path of ["/", "/jobs/new", "/settings/unknown", "/settings/../x"]) assert.deepEqual(modules(path), []);
   // Everything the page loads is a same-origin file: the CSP allows nothing inline.
   const html = readFileSync(new URL("../../public/index.html", import.meta.url), "utf8");
   for (const tag of html.match(/<script\b[^>]*>/g) ?? []) assert.match(tag, /\ssrc="\/ui\/[a-z]+\.js"/);

@@ -295,3 +295,52 @@ test("primeBoot prefetches initial workbench endpoints once and lets subsequent 
     (globalThis as { location?: unknown }).location = originalLocation;
   }
 });
+
+test("a direct settings visit waits for capabilities and primes only the permitted account", async () => {
+  const { fetchConfigDocument, modelsApi, primeBoot } = await import("./client.ts");
+  const original = globalThis.fetch;
+  const requested: string[] = [];
+  let details = {};
+  try {
+    globalThis.fetch = (async (url: URL) => {
+      requested.push(url.pathname);
+      return Response.json(url.pathname === "/api/capabilities" ? details : { revision: String(requested.length) });
+    }) as typeof fetch;
+    const settings = () => requested.filter((path) => /^\/api\/(me|settings)\//.test(path));
+    for (const role of ["user", "admin"] as const) {
+      setToken("", null);
+      requested.length = 0;
+      details = { access: { role }, features: { user_models: true, user_config: true, config_edit: true } };
+      const ready = primeBoot("models");
+      assert.deepEqual(settings(), []);
+      await ready;
+      const path = role === "user" ? "/api/me/models" : "/api/settings/llm";
+      assert.deepEqual(settings(), [path]);
+      await modelsApi(role).fetchSettings();
+      assert.deepEqual(settings(), [path]);
+      await modelsApi(role).fetchSettings();
+      assert.deepEqual(settings(), [path, path]);
+    }
+
+    setToken("", null);
+    details = { access: { role: "user" }, features: { user_models: true } };
+    requested.length = 0;
+    await primeBoot("config");
+    assert.deepEqual(settings(), []);
+
+    setToken("", null);
+    details = { access: { role: "admin" }, features: { config_edit: true } };
+    const prior = primeBoot("config");
+    setToken("", null);
+    await prior;
+    assert.deepEqual(settings(), [], "a previous session must not initiate an admin read");
+    await primeBoot("config");
+    assert.deepEqual(settings(), ["/api/settings/config"]);
+    setToken("", null);
+    await fetchConfigDocument();
+    assert.equal(settings().length, 2, "changing the token invalidates a primed result even for the same role");
+  } finally {
+    setToken("", null);
+    globalThis.fetch = original;
+  }
+});

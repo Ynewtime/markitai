@@ -2,8 +2,8 @@
 // Conversions (`/jobs`) and Settings (`/settings/…`). The Conversions view
 // keeps the selected item and the open preview in its address, so reloads and
 // Back return to them. Notices sit in the page, never over its buttons.
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiError, documentPath, fetchBlob, fetchCapabilities, fetchOriginal, filePath, itemArchivePath, NetworkError, NoAnswerError, setItemAssets, setTicketDownloads } from "./api/client.ts";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { ApiError, documentPath, fetchBlob, fetchCapabilities, fetchOriginal, filePath, itemArchivePath, NetworkError, NoAnswerError, primeBoot, setItemAssets, setTicketDownloads } from "./api/client.ts";
 import { setToken } from "./api/token.ts";
 import type { Capabilities, ConvertDefaultsView, JobOptions } from "./api/types.ts";
 import { CloudflareDialog } from "./components/cloudflare-dialog.tsx";
@@ -113,36 +113,44 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-type SettingsChunk = typeof import("./chunks/settings.ts");
-type ViewersChunk = typeof import("./chunks/viewers.ts");
-
-let cachedSettings: SettingsChunk | null = null;
-let cachedViewers: ViewersChunk | null = null;
-let loadingSettings: Promise<SettingsChunk> | null = null;
-let loadingViewers: Promise<ViewersChunk> | null = null;
-
-function loadSettingsChunk(): Promise<SettingsChunk> {
-  if (cachedSettings !== null) return Promise.resolve(cachedSettings);
-  loadingSettings ??= import("./chunks/settings.ts").then((mod) => {
-    cachedSettings = mod;
-    return mod;
-  });
-  loadingSettings.catch(() => {
-    loadingSettings = null;
-  });
-  return loadingSettings;
+// The browser caches evaluated modules. Keep the resolved value too, so a
+// direct visit can render its page without a frame of fallback content.
+function routeChunk<T>(load: () => Promise<T>) {
+  let cached: T | null = null;
+  const fetchChunk = async () => (cached ??= await load());
+  function useChunk(active: boolean) {
+    const [value, setValue] = useState<T | null>(() => cached);
+    useLayoutEffect(() => {
+      if (!active || value !== null) return;
+      let current = true;
+      void fetchChunk().then(
+        (result) => {
+          if (current) setValue(() => result);
+        },
+        () => undefined,
+      );
+      return () => {
+        current = false;
+      };
+    }, [active, value]);
+    return value;
+  }
+  return { fetchChunk, useChunk };
 }
 
-function loadViewersChunk(): Promise<ViewersChunk> {
-  if (cachedViewers !== null) return Promise.resolve(cachedViewers);
-  loadingViewers ??= import("./chunks/viewers.ts").then((mod) => {
-    cachedViewers = mod;
-    return mod;
-  });
-  loadingViewers.catch(() => {
-    loadingViewers = null;
-  });
-  return loadingViewers;
+const settings = routeChunk(() => import("./chunks/settings.ts"));
+const viewers = routeChunk(() => import("./chunks/viewers.ts"));
+
+/** Start the route module and its data together. Give a local service one
+ * short round trip to avoid a loading flash. A slow module or server never
+ * holds back the shell longer than that. */
+export function loadInitialPage() {
+  const route = parseRoute(location.pathname);
+  const ready = primeBoot(route.view === "settings" ? route.section : null);
+  if (route.view !== "settings" && route.view !== "jobs") return;
+  const code = (route.view === "settings" ? settings : viewers).fetchChunk();
+  const deadline = new Promise<void>((resolve) => setTimeout(resolve, 80));
+  return Promise.race([Promise.allSettled([code, ready]), deadline]);
 }
 
 export function App() {
@@ -198,11 +206,13 @@ export function App() {
         setCaps(value);
         setUnauthorized(false);
       },
-      () => undefined,
+      (error: unknown) => {
+        if (error instanceof ApiError && error.status === 401) setUnauthorized(true);
+      },
     );
   }, []);
-  useEffect(refreshCaps, [refreshCaps]);
-  useEffect(() => {
+  useLayoutEffect(refreshCaps, [refreshCaps]);
+  useLayoutEffect(() => {
     const onUnauthorized = () => setUnauthorized(true);
     window.addEventListener("markitai:unauthorized", onUnauthorized);
     return () => window.removeEventListener("markitai:unauthorized", onUnauthorized);
@@ -298,34 +308,8 @@ export function App() {
   // ---- routes
   const [route, setRoute] = useState<Route>(() => parseRoute(location.pathname));
   const [listState, setListState] = useState(() => parseListState(location.search));
-  const [settingsChunk, setSettingsChunk] = useState<SettingsChunk | null>(() => cachedSettings);
-  const [viewersChunk, setViewersChunk] = useState<ViewersChunk | null>(() => cachedViewers);
-  useEffect(() => {
-    if (route.view === "settings" && settingsChunk === null) {
-      let active = true;
-      void loadSettingsChunk().then(
-        (mod) => {
-          if (active) setSettingsChunk(mod);
-        },
-        () => undefined,
-      );
-      return () => {
-        active = false;
-      };
-    }
-    if (route.view === "jobs" && viewersChunk === null) {
-      let active = true;
-      void loadViewersChunk().then(
-        (mod) => {
-          if (active) setViewersChunk(mod);
-        },
-        () => undefined,
-      );
-      return () => {
-        active = false;
-      };
-    }
-  }, [route.view, settingsChunk, viewersChunk]);
+  const settingsChunk = settings.useChunk(route.view === "settings");
+  const viewersChunk = viewers.useChunk(route.view === "jobs");
   const navigate = useCallback((next: Route) => {
     const path = routePath(next);
     const narrowed = next.view === "jobs" ? onlyRef.current : null;

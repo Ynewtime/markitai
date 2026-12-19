@@ -10,7 +10,7 @@
 // v1.16: a user token edits its own models the same way (`/api/me/config`): a
 // document of its models, connections and weights for the shared models, never
 // the server's configuration.
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { setUnsaved } from "../lib/unsaved.ts";
 import { ApiError, fetchConfigDocument, saveConfigDocument, type ConfigScope } from "../api/client.ts";
 import type { ConfigDocument } from "../api/types.ts";
@@ -62,7 +62,7 @@ export function ConfigSettings({
       (error: unknown) => setLoadError(error),
     );
   };
-  useEffect(load, []);
+  useLayoutEffect(load, []);
 
   // The file's text as the server sent it; the editor's text has LF breaks only.
   const raw = doc?.text ?? "";

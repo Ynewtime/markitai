@@ -6,6 +6,8 @@
 export const TOKEN_KEY = "markitai.service-token";
 
 let current = "";
+// Invalidate pending reads on sign-in even if both accounts have the same role.
+export let tokenRevision = 0;
 
 interface TokenStore {
   getItem(key: string): string | null;
@@ -38,6 +40,7 @@ export function initToken(
   replace: (path: string) => void = (path) => globalThis.history?.replaceState(null, "", path),
   store: TokenStore | null = sessionStore(),
 ): void {
+  tokenRevision++;
   const { token, cleaned } = href ? takeToken(href) : { token: null, cleaned: href };
   if (token !== null) {
     current = token.trim();
@@ -57,6 +60,7 @@ export function initToken(
 }
 
 export function setToken(value: string, store: TokenStore | null = sessionStore()): void {
+  tokenRevision++;
   current = value.trim();
   try {
     store?.setItem(TOKEN_KEY, current);

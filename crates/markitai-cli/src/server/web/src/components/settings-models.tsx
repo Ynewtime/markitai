@@ -4,7 +4,7 @@
 // Every write carries the revision this draft started from; a conflict keeps
 // the draft and reloads the lists, and the person decides to use the new revision.
 import type { TargetedInputEvent } from "preact";
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { isRevisionConflict, modelsApi, openConfig, type ModelsScope } from "../api/client.ts";
 import type { Deployment, DiscoveryResult, ModelCandidate, ModelShare, NewDeployment, ProviderCard, ReasoningEffort, SettingsView, SharedModel, UserModelsView } from "../api/types.ts";
 import { NARROW, useMedia } from "../hooks/use-media.ts";
@@ -327,7 +327,7 @@ export function ModelsSettings({
     }
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     let stale = false;
     fetchSettings().then(
       (view) => {

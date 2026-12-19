@@ -30,7 +30,9 @@ When `Capabilities.update` is present (loopback admin, non-supervised), the side
 
 ## Language, appearance and stored values
 
-English is bundled; Chinese (`/ui/i18n-zh.js`) and Japanese (`/ui/i18n-ja.js`) load lazily via `/ui/boot.js` (classic script; CSP forbids inline scripts) before first paint.
+English is bundled. The classic script `/ui/boot.js` preloads the selected Chinese or Japanese language pack before first paint. Direct visits to Conversions and Settings also preload the requested view and its shared module. Convert skips those downloads.
+
+The workbench starts API reads after capturing the launch token. Model and configuration pages wait for the service to confirm the role and available features before requesting account data. Each startup response is consumed once and discarded when the token changes. A slow route or API request can delay the shell by at most 80 ms beyond language loading.
 
 | `localStorage` key | Purpose |
 |---|---|
