@@ -18,7 +18,10 @@ upstream files:
 - `src/package/xml.rs` lets quick-xml resolve namespaces on elements
   that can declare bindings. It reuses the last bound prefix and
   default namespace only within the current scope. A bounded table
-  shares short local names independently of namespace bindings. RTF's
+  shares short local names independently of namespace bindings. A second
+  per-part table shares immutable attributes from up to 128 short start
+  tags, each at most 256 bytes. Entering or leaving a namespace
+  declaration clears this table. Children remain local to each element. RTF's
   synthesized math elements use the same local-name type. Tests cover
   nested, empty and unbound prefixes and default namespace changes.
   Empty tags without attributes skip the attribute loop. Short printable
@@ -471,8 +474,8 @@ upstream files:
   unreadable parts add nothing and a warning; resource limits stay errors.
   `Ctx` gains `chunk_depth` and `embedded`.
 - `src/shared/fields.rs`, `src/formats/docx/content.rs`, `src/formats/rtf/mod.rs`
-  (and `FieldFrame`'s new field, left empty by `src/formats/doc/mod.rs`): a
-  legacy form field shows its state, which Word keeps in the field data and
+  and `src/formats/doc/forms.rs` use the state of a legacy form field,
+  which Word keeps in the field data and
   not in the empty result: `FormField` (kind, state, default, entries) and
   `FormField::shown` give `☒`/`☐` for a check box (state 0/1, else the
   default; RTF's 25 is unset) and the chosen entry of a drop-down list (state,
@@ -485,6 +488,15 @@ upstream files:
   each `\*\ffl` captured as an entry; `\ffname`, `\ffdeftext` and the other
   text destinations no longer join the instruction) and shows nothing for a
   field that started in hidden text.
+  Binary DOC requires a consistent, non-nested field with no separator,
+  a matching instruction and a special data marker outside hidden or
+  deleted runs. Read its bounded
+  [NilPICFAndBinData](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/5830324c-4f03-462a-b1f7-45707cd4036e)
+  and [FFData](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/3dd0761d-34df-4b7a-8d62-d74e23b2d1e0)
+  in the Data stream. If
+  [FFDataBits](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/22a1f1e5-f4b2-4a7d-9e10-3afa26056122)
+  has an unset result (25), use the same saved-default policy as RTF.
+  Skip help strings and macro names.
 - `src/formats/docx/symbols.rs` (`is_symbol_font`, `symbol_face`,
   `symbol_text`), `src/formats/docx/content.rs`, `src/formats/odf/styles.rs`,
   `src/formats/odf/text.rs`, `src/formats/rtf/mod.rs`: text set in the Symbol

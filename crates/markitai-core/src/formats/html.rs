@@ -4565,6 +4565,40 @@ fn cell_lines(content: &str) -> String {
     super::text::cell_lines(content)
 }
 
+/// A language-tagged example in a pipe table needs its indentation, blank
+/// lines and language. GFM parses Markdown even inside inline HTML, so
+/// protect punctuation that could create markup, links or column breaks.
+/// Work on the cleaner's literal code text, never the page's markup.
+fn cell_example(node: htmd::NodeRef<'_>) -> Option<String> {
+    if !matches!(break_place(node), BreakPlace::Cell) {
+        return None;
+    }
+    let code = ElementRef::wrap(node)?.child_elements().next()?;
+    let class = code.value().attribute("class")?;
+    if code.value().name() != "code" || !class.starts_with("language-") {
+        return None;
+    }
+    let mut out = String::from("\n\n<pre><code class=\"");
+    escaped(class, &mut out);
+    out.push_str("\">");
+    for ch in code.text().flat_map(str::chars) {
+        match ch {
+            '\n' => out.push_str("&#10;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' | '\u{2028}' | '\u{2029}' | '|' | '\\' | '`' | '*' | '_' | '~' | '[' | ']'
+            | '@' | ':' | '.' => {
+                use std::fmt::Write;
+                let _ = write!(out, "&#x{:x};", ch as u32);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push_str("</code></pre>\n\n");
+    Some(out)
+}
+
 /// A definition list's term, as the document formats write one: bold, on a
 /// paragraph of its own above its definitions. A term that holds blocks or
 /// emphasis of its own is written as it is.
@@ -4893,6 +4927,14 @@ fn sanitized_converter() -> htmd::HtmlToMarkdown {
             },
         )
         .add_handler(
+            vec!["pre"],
+            |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
+                cell_example(element.node)
+                    .map(Into::into)
+                    .or_else(|| handlers.fallback(element))
+            },
+        )
+        .add_handler(
             vec!["td", "th"],
             |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
                 let mut result = handlers.fallback(element)?;
@@ -5014,6 +5056,12 @@ fn sanitized_converter() -> htmd::HtmlToMarkdown {
         .add_handler(
             vec!["blockquote"],
             |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
+                if matches!(break_place(element.node), BreakPlace::Cell) {
+                    let body = handlers.walk_children(element.node).content;
+                    return Some(
+                        format!("\n\n<blockquote>{}</blockquote>\n\n", cell_lines(&body)).into(),
+                    );
+                }
                 let mut result = handlers.fallback(element)?;
                 result.content = tight_blockquote(&result.content);
                 Some(result)
@@ -9025,6 +9073,26 @@ map(callbackFn, thisArg)
         );
         // A fragment (an email's or a book's HTML) is cleaned the same way.
         assert_eq!(fragment("<p>a\u{1e}b</p>").unwrap(), "a b");
+    }
+
+    #[test]
+    fn table_examples_keep_language_spaces_and_quotes_without_splitting_rows() {
+        let md = body(
+            r#"<table><tr><th>Source</th><th>Example</th></tr>
+            <tr><td><pre><code class="language-rust" onclick="bad">  left | right&#32;&#32;
+
+    &lt;tag&gt; &amp; *literal* [x](url)</code></pre></td>
+            <td><blockquote><p>One &amp; two</p><p>Next <em>line</em></p></blockquote>
+            <a href="https://example.org/path">Read</a></td></tr></table>"#,
+        );
+        assert!(md.contains(r#"<pre><code class="language-rust">  left &#x7c; right  &#10;&#10;    &lt;tag&gt; &amp; &#x2a;literal&#x2a; &#x5b;x&#x5d;(url)</code></pre>"#), "{md}");
+        assert!(
+            md.contains("<blockquote>One & two<br>Next *line*</blockquote>"),
+            "{md}"
+        );
+        assert!(md.contains("[Read](https://example.org/path)"), "{md}");
+        assert!(!md.contains("onclick"));
+        assert_eq!(md.lines().count(), 3);
     }
 
     #[test]

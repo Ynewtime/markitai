@@ -37,8 +37,10 @@ pub const IMAGE_EXTENSIONS: &[&str] = &[
 ];
 
 pub fn is_image_extension(extension: &str) -> bool {
-    let extension = extension.trim_start_matches('.').to_ascii_lowercase();
-    IMAGE_EXTENSIONS.contains(&extension.as_str())
+    let extension = extension.trim_start_matches('.');
+    IMAGE_EXTENSIONS
+        .iter()
+        .any(|ext| ext.eq_ignore_ascii_case(extension))
 }
 
 fn error(error: impl std::fmt::Display) -> Error {
@@ -674,71 +676,74 @@ fn shared_image_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
     .clone()
 }
 
-/// The conversions of the assets that will reach [`convert`], by index, made
-/// on several threads, along with the SHA-256 digests already computed for
-/// deduplication so `prepare_assets` does not hash every image twice.
+/// Inspect each payload once. An absent result needs a decode, while a
+/// completed but invalid raster follows the normal warning and fallback path.
+enum Embedded {
+    Unchanged,
+    Tiff,
+    Raster,
+    Decoded(Option<Converted>),
+}
+
+impl Embedded {
+    fn inspect(asset: &Asset, deduplicate: bool) -> (Self, Option<[u8; 32]>) {
+        let bytes = &asset.bytes;
+        let raster = image::guess_format(bytes).is_ok() || heif::signature(bytes);
+        if !raster
+            && !Path::new(&asset.name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_image_extension)
+        {
+            return (Self::Unchanged, None);
+        }
+        let kind = if tiff::signature(bytes) {
+            Self::Tiff
+        } else if !raster && svg::is_svg(bytes) {
+            Self::Unchanged
+        } else {
+            Self::Raster
+        };
+        (kind, deduplicate.then(|| Sha256::digest(bytes).into()))
+    }
+}
+
+/// Prepare only the first occurrence of each raster in parallel. Keep one
+/// slot per asset so resolution and notices still follow document order.
 fn convert_ahead(
     assets: &[Asset],
+    plans: &mut [(Embedded, Option<[u8; 32]>)],
     cfg: &Value,
     retain_bytes: bool,
-) -> (HashMap<usize, Option<Converted>>, HashMap<usize, [u8; 32]>) {
-    let deduplicate = config::enabled(cfg, "/image/filter/deduplicate");
+) {
     let mut seen = HashSet::new();
-    let mut digests = HashMap::new();
-    let mut todo = Vec::new();
-    for (index, asset) in assets.iter().enumerate() {
-        let extension = Path::new(&asset.name)
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        let guessed = image::guess_format(&asset.bytes).ok();
-        let is_heif = guessed.is_none() && heif::signature(&asset.bytes);
-        if !(is_image_extension(extension) || guessed.is_some() || is_heif)
-            || tiff::signature(&asset.bytes)
-        {
-            continue;
-        }
-        // Skip vector SVGs before spawning decode work; prepare_assets keeps
-        // them as-is without raster decoding.
-        if guessed.is_none() && !is_heif && svg::is_svg(&asset.bytes) {
-            continue;
-        }
-        if deduplicate {
-            let digest: [u8; 32] = Sha256::digest(&asset.bytes).into();
-            digests.insert(index, digest);
-            if !seen.insert(digest) {
-                continue;
-            }
-        }
-        todo.push(index);
-    }
-    if todo.len() < 2 {
-        return (HashMap::new(), digests);
-    }
+    let mut todo: Vec<_> = assets
+        .iter()
+        .zip(plans)
+        .filter_map(|(asset, (kind, digest))| {
+            (matches!(kind, Embedded::Raster) && digest.is_none_or(|d| seen.insert(d)))
+                .then_some((&asset.bytes, kind))
+        })
+        .collect();
     let budget = crate::available_parallelism().min(CONVERT_THREADS);
     let workers = budget.min(todo.len());
     if workers < 2 {
-        return (HashMap::new(), digests);
+        return;
     }
     if todo.len() > workers {
-        // Give the larger images a head start. Decisions about duplicates
-        // and the order of emitted assets both follow the original indices.
-        todo.sort_unstable_by_key(|&i| std::cmp::Reverse(assets[i].bytes.len()));
+        // Workers pop the largest images first.
+        todo.sort_unstable_by_key(|(bytes, _)| bytes.len());
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done = std::sync::Mutex::new(HashMap::with_capacity(todo.len()));
-    let work = |resize_threads: resize::Workers| {
-        while let Some(&index) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            let converted = convert_with_threads(
-                &assets[index].bytes,
-                cfg,
-                resize_threads.clone(),
-                retain_bytes,
-            );
-            done.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index, converted);
-        }
+    let pending = std::sync::Mutex::new(todo);
+    let work = |resize_threads: resize::Workers| loop {
+        let next = pending.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let Some((bytes, slot)) = next else { break };
+        *slot = Embedded::Decoded(convert_with_threads(
+            bytes,
+            cfg,
+            resize_threads.clone(),
+            retain_bytes,
+        ));
     };
     // Keep the number of live decoded images bounded even when a resize
     // yields its thread. Workers that run out of images can pick up bands
@@ -769,10 +774,6 @@ fn convert_ahead(
     }
     #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
     fallback();
-    (
-        done.into_inner().unwrap_or_else(|e| e.into_inner()),
-        digests,
-    )
 }
 
 /// `emf` or `wmf` when `bytes` are a Windows metafile: an Enhanced Metafile
@@ -849,27 +850,33 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
     let mut seen: HashMap<_, String> = HashMap::new();
     let mut replacements = HashMap::with_capacity(doc.assets.len());
     let assets = std::mem::take(&mut doc.assets);
-    let (mut ahead, mut digests) = convert_ahead(&assets, cfg, retain_bytes);
+    let deduplicate = config::enabled(cfg, "/image/filter/deduplicate");
+    let mut plans: Vec<_> = assets
+        .iter()
+        .map(|a| Embedded::inspect(a, deduplicate))
+        .collect();
+    if plans.len() > 1 {
+        convert_ahead(&assets, &mut plans, cfg, retain_bytes);
+    }
     let mut metafiles = 0;
     let mut libreoffice_available: Option<bool> = None;
-    for (index, mut asset) in assets.into_iter().enumerate() {
+    for (mut asset, (mut kind, mut digest)) in assets.into_iter().zip(plans) {
         let from = format!(".markitai/assets/{}", asset.name);
-        let mut metafile_rewritten = false;
         // A Windows metafile (a Word chart) is drawn as a PNG by LibreOffice,
         // when it is installed, so that it can be analysed like any picture.
         // Without it the file is kept as it was, with no notice.
-        if let Some(kind) = metafile(&asset.bytes)
+        if let Some(format) = metafile(&asset.bytes)
             && metafiles < MAX_METAFILES
             && *libreoffice_available.get_or_insert_with(crate::office_render::available)
         {
             metafiles += 1;
-            match crate::office_render::metafile_png(&asset.bytes, kind) {
+            match crate::office_render::metafile_png(&asset.bytes, format) {
                 Ok(Some(png)) => {
                     asset = Asset {
                         name: format!("{}.png", asset.name),
                         bytes: trim_page(png),
                     };
-                    metafile_rewritten = true;
+                    (kind, digest) = Embedded::inspect(&asset, deduplicate);
                 }
                 Ok(None) => {}
                 Err(_) => notice(
@@ -878,62 +885,33 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
                 ),
             }
         }
-        let extension = Path::new(&asset.name)
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if !is_image_extension(extension)
-            && image::guess_format(&asset.bytes).is_err()
-            && !heif::signature(&asset.bytes)
-        {
-            replacements.entry(from.clone()).or_insert(from);
-            prepared.push(asset);
-            continue;
-        }
-        let digest: [u8; 32] = if metafile_rewritten {
-            Sha256::digest(&asset.bytes).into()
-        } else {
-            digests
-                .remove(&index)
-                .unwrap_or_else(|| Sha256::digest(&asset.bytes).into())
-        };
-        if config::enabled(cfg, "/image/filter/deduplicate")
-            && let Some(target) = seen.get(&digest)
-        {
+        if let Some(target) = digest.as_ref().and_then(|d| seen.get(d)) {
             replacements.entry(from).or_insert_with(|| target.clone());
             continue;
         }
         // Compression applies to page previews, never the TIFF document itself.
-        if tiff::signature(&asset.bytes) {
+        if matches!(kind, Embedded::Tiff) {
             match tiff::multiple(&asset.bytes) {
-                Ok(false) => {}
-                result => {
-                    if result.is_err() {
-                        notice(
-                            doc,
-                            "A TIFF asset could not be decoded; it was preserved unchanged and was not filtered or compressed.",
-                        );
-                    }
-                    replacements.entry(from.clone()).or_insert(from.clone());
-                    seen.entry(digest).or_insert(from);
-                    prepared.push(asset);
-                    continue;
-                }
+                Ok(false) => kind = Embedded::Raster,
+                Ok(true) => {}
+                Err(_) => notice(
+                    doc,
+                    "A TIFF asset could not be decoded; it was preserved unchanged and was not filtered or compressed.",
+                ),
             }
         }
-        // A vector image has no pixels to filter or compress; it is kept as is.
-        if image::guess_format(&asset.bytes).is_err()
-            && !heif::signature(&asset.bytes)
-            && svg::is_svg(&asset.bytes)
-        {
-            replacements.entry(from.clone()).or_insert(from.clone());
-            seen.entry(digest).or_insert(from);
-            prepared.push(asset);
-            continue;
-        }
-        let converted = ahead
-            .remove(&index)
-            .unwrap_or_else(|| convert(&asset.bytes, cfg, retain_bytes));
+        let converted = match kind {
+            Embedded::Decoded(value) => value,
+            Embedded::Raster => convert(&asset.bytes, cfg, retain_bytes),
+            Embedded::Unchanged | Embedded::Tiff => {
+                replacements.entry(from.clone()).or_insert(from.clone());
+                if let Some(digest) = digest {
+                    seen.insert(digest, from);
+                }
+                prepared.push(asset);
+                continue;
+            }
+        };
         let Some(Converted { heif, outcome }) = converted else {
             notice(
                 doc,
@@ -970,7 +948,9 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
         };
         let target = format!(".markitai/assets/{}", asset.name);
         replacements.entry(from).or_insert_with(|| target.clone());
-        seen.insert(digest, target);
+        if let Some(digest) = digest {
+            seen.insert(digest, target);
+        }
         prepared.push(asset);
     }
     // Every key refers to the original document. A prepared name may also be

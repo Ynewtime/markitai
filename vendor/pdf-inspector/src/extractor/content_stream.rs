@@ -1628,131 +1628,90 @@ pub(crate) fn read_page_runs(
                             get_operand_bytes(el).is_some_and(|raw| !raw.is_empty())
                         });
                         for (index, element) in array.iter().enumerate() {
-                            match element {
-                                Object::Integer(n) => {
-                                    let n_val = *n as f32;
-                                    let displacement = -n_val / 1000.0 * current_font_size;
-                                    // The offset as the thresholds judge it:
-                                    // itself, or on a return from a sign placed
-                                    // behind the high-water mark only the
-                                    // travel beyond the mark.
-                                    let judged = pen_high_water.judge_offset(
-                                        n_val,
-                                        total_width_ts,
-                                        total_width_ts + displacement,
-                                        current_font_size,
-                                    );
-                                    // A true backtrack puts the pen behind the
-                                    // current segment's start — plain positive
-                                    // kerning never does.
-                                    if n_val > space_threshold
-                                        && !current_text.is_empty()
-                                        && total_width_ts + displacement < sub_start_width_ts
-                                    {
-                                        backward_jump = true;
-                                    }
+                            if let Some(n_val) = get_number(element) {
+                                let displacement = -n_val / 1000.0 * current_font_size;
+                                // The offset as the thresholds judge it:
+                                // itself, or on a return from a sign placed
+                                // behind the high-water mark only the
+                                // travel beyond the mark.
+                                let judged = pen_high_water.judge_offset(
+                                    n_val,
+                                    total_width_ts,
+                                    total_width_ts + displacement,
+                                    current_font_size,
+                                );
+                                // A true backtrack puts the pen behind the
+                                // current segment's start — plain positive
+                                // kerning never does.
+                                if n_val > space_threshold
+                                    && !current_text.is_empty()
+                                    && total_width_ts + displacement < sub_start_width_ts
+                                {
+                                    backward_jump = true;
+                                }
+                                // A wide word space on *both* sides of a small forward
+                                // adjustment can be the gutter between two cells. Tw
+                                // contributes to the pen advance, not to visible ink.
+                                // Keep the pen (including both spaces) for the next run.
+                                let gutter = current_font_size > 0.
+                                    && word_spacing > current_font_size * 0.5
+                                    && n_val <= 0.
+                                    && !font_info.is_some_and(|f| f.is_cid)
+                                    && current_text.ends_with(' ')
+                                    && !current_text.trim().is_empty()
+                                    && index > 0
+                                    && get_operand_bytes(&array[index - 1])
+                                        .is_some_and(|s| s.ends_with(b" "))
+                                    && array
+                                        .get(index + 1)
+                                        .and_then(get_operand_bytes)
+                                        .is_some_and(|s| {
+                                            s.starts_with(b" ") && s.iter().any(|b| *b != b' ')
+                                        })
+                                    && judged - word_spacing * 2000. / current_font_size
+                                        < -split_gap;
+                                if !is_invisible
+                                    && (judged < -split_gap || gutter)
+                                    && !walked_back
+                                    && !current_text.is_empty()
+                                {
+                                    // Column gap: flush current segment
+                                    let (run_start, run_end) = match sub_glyphs.take() {
+                                        Some(extent)
+                                            if sub_by_glyphs
+                                                || extent.0 < sub_start_width_ts - 1e-3 =>
+                                        {
+                                            extent
+                                        }
+                                        _ if gutter => {
+                                            (sub_start_width_ts, total_width_ts - word_spacing)
+                                        }
+                                        _ => (sub_start_width_ts, total_width_ts),
+                                    };
+                                    sub_by_glyphs = false;
+                                    sub_items.push((
+                                        std::mem::take(&mut current_text),
+                                        run_start,
+                                        run_end,
+                                        std::mem::take(&mut current_estimate_ts),
+                                        std::mem::take(&mut current_symbol_rewrite),
+                                    ));
+                                    total_width_ts += displacement;
+                                    sub_start_width_ts = total_width_ts;
+                                    sub_run_painted = false;
+                                } else {
+                                    total_width_ts += displacement;
                                     if !is_invisible
-                                        && judged < -split_gap
+                                        && judged < -word_gap
                                         && !walked_back
                                         && !current_text.is_empty()
+                                        && !current_text.ends_with(' ')
                                     {
-                                        // Column gap: flush current segment
-                                        let (run_start, run_end) = match sub_glyphs.take() {
-                                            Some(extent)
-                                                if sub_by_glyphs
-                                                    || extent.0 < sub_start_width_ts - 1e-3 =>
-                                            {
-                                                extent
-                                            }
-                                            _ => (sub_start_width_ts, total_width_ts),
-                                        };
-                                        sub_by_glyphs = false;
-                                        sub_items.push((
-                                            std::mem::take(&mut current_text),
-                                            run_start,
-                                            run_end,
-                                            std::mem::take(&mut current_estimate_ts),
-                                            std::mem::take(&mut current_symbol_rewrite),
-                                        ));
-                                        total_width_ts += displacement;
-                                        sub_start_width_ts = total_width_ts;
-                                        sub_run_painted = false;
-                                    } else {
-                                        total_width_ts += displacement;
-                                        if !is_invisible
-                                            && judged < -word_gap
-                                            && !walked_back
-                                            && !current_text.is_empty()
-                                            && !current_text.ends_with(' ')
-                                        {
-                                            current_text.push(' ');
-                                            gap_space = Some((index, -judged));
-                                        }
+                                        current_text.push(' ');
+                                        gap_space = Some((index, -judged));
                                     }
-                                    continue;
                                 }
-                                Object::Real(n) => {
-                                    let n_val = *n;
-                                    let displacement = -n_val / 1000.0 * current_font_size;
-                                    // The offset as the thresholds judge it:
-                                    // itself, or on a return from a sign placed
-                                    // behind the high-water mark only the
-                                    // travel beyond the mark.
-                                    let judged = pen_high_water.judge_offset(
-                                        n_val,
-                                        total_width_ts,
-                                        total_width_ts + displacement,
-                                        current_font_size,
-                                    );
-                                    // A true backtrack puts the pen behind the
-                                    // current segment's start — plain positive
-                                    // kerning never does.
-                                    if n_val > space_threshold
-                                        && !current_text.is_empty()
-                                        && total_width_ts + displacement < sub_start_width_ts
-                                    {
-                                        backward_jump = true;
-                                    }
-                                    if !is_invisible
-                                        && judged < -split_gap
-                                        && !walked_back
-                                        && !current_text.is_empty()
-                                    {
-                                        let (run_start, run_end) = match sub_glyphs.take() {
-                                            Some(extent)
-                                                if sub_by_glyphs
-                                                    || extent.0 < sub_start_width_ts - 1e-3 =>
-                                            {
-                                                extent
-                                            }
-                                            _ => (sub_start_width_ts, total_width_ts),
-                                        };
-                                        sub_by_glyphs = false;
-                                        sub_items.push((
-                                            std::mem::take(&mut current_text),
-                                            run_start,
-                                            run_end,
-                                            std::mem::take(&mut current_estimate_ts),
-                                            std::mem::take(&mut current_symbol_rewrite),
-                                        ));
-                                        total_width_ts += displacement;
-                                        sub_start_width_ts = total_width_ts;
-                                        sub_run_painted = false;
-                                    } else {
-                                        total_width_ts += displacement;
-                                        if !is_invisible
-                                            && judged < -word_gap
-                                            && !walked_back
-                                            && !current_text.is_empty()
-                                            && !current_text.ends_with(' ')
-                                        {
-                                            current_text.push(' ');
-                                            gap_space = Some((index, -judged));
-                                        }
-                                    }
-                                    continue;
-                                }
-                                _ => {}
+                                continue;
                             }
                             if !sub_run_painted
                                 && get_operand_bytes(element).is_some_and(|raw| !raw.is_empty())
@@ -3750,6 +3709,28 @@ mod tests {
         )
         .unwrap();
         items
+    }
+
+    #[test]
+    fn word_spacing_at_both_sides_of_a_tj_gap_separates_columns() {
+        for offset in ["-94", "-94.5"] {
+            let content = format!(
+                "BT /F1 10 Tf 72 700 Td 8 Tw [(North )812.5(shore ){offset}( West)18.1(ern )812.5(bank)] TJ ET"
+            );
+            let items = extract_simple_items(content.as_bytes());
+            let words: Vec<_> = items.iter().map(|i| i.text.trim()).collect();
+            assert_eq!(words, ["North shore", "Western bank"], "{items:?}");
+            assert!(items[0].x + items[0].width < items[1].x);
+        }
+        for input in [
+            "0 Tw [(North )-94( shore)]",
+            "8 Tw [(North )812.5(shore)]",
+            "8 Tw [(North)-94( shore)]",
+        ] {
+            let items =
+                extract_simple_items(format!("BT /F1 10 Tf 72 700 Td {input} TJ ET").as_bytes());
+            assert_eq!(items.len(), 1, "{items:?}");
+        }
     }
 
     #[test]

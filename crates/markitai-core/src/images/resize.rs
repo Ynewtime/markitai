@@ -193,7 +193,6 @@ fn resample_bytes<const N: usize>(
     horizontal: &[Taps],
     workers: Workers,
 ) -> Vec<u8> {
-    debug_assert!(channels >= N);
     let new_height = vertical.len();
     let stride = width as usize * channels;
     let row_bytes = horizontal.len() * N;
@@ -201,41 +200,43 @@ fn resample_bytes<const N: usize>(
     let render_band = |band_start: usize, rows: &mut [u8]| {
         let mut column = vec![0f32; width as usize * N];
         for (n, row) in rows.chunks_mut(row_bytes).enumerate() {
-            column.fill(0.0);
             let tap = &vertical[band_start + n];
-            for (i, &weight) in tap.weights.iter().enumerate() {
-                let source = &pixels[(tap.left + i) * stride..][..stride];
-                if channels == N {
-                    // Packed channels: the whole scan line is one contiguous sum.
-                    let column = &mut column[..stride];
+            let src = &pixels[tap.left * stride..];
+            if channels == N {
+                // Seed the sum from two rows without clearing the buffer first.
+                // Accumulate the remaining rows in the original order.
+                let column = &mut column[..stride];
+                let first = &src[..stride];
+                if let [a, b, rest @ ..] = tap.weights.as_slice() {
+                    let second = &src[stride..2 * stride];
                     for j in 0..stride {
-                        column[j] += f32::from(source[j]) * weight;
+                        column[j] = f32::from(first[j]) * a + f32::from(second[j]) * b;
                     }
-                    continue;
+                    for (&weight, source) in rest.iter().zip(src[2 * stride..].chunks_exact(stride))
+                    {
+                        for j in 0..stride {
+                            column[j] += f32::from(source[j]) * weight;
+                        }
+                    }
+                } else {
+                    for j in 0..stride {
+                        column[j] = f32::from(first[j]) * tap.weights[0];
+                    }
                 }
-                // An opaque RGBA input can be read with a fixed stride,
-                // dropping alpha without allocating a separate RGB image.
-                if N == 3 && channels == 4 {
+            } else {
+                // Opaque RGBA is the only case with a dropped channel.
+                debug_assert!(N == 3 && channels == 4);
+                column.fill(0.0);
+                for (&weight, source) in tap.weights.iter().zip(src.chunks_exact(stride)) {
                     for (sum, pixel) in column
                         .as_chunks_mut::<3>()
                         .0
                         .iter_mut()
                         .zip(source.as_chunks::<4>().0)
                     {
-                        for n in 0..3 {
-                            sum[n] += f32::from(pixel[n]) * weight;
+                        for c in 0..3 {
+                            sum[c] += f32::from(pixel[c]) * weight;
                         }
-                    }
-                    continue;
-                }
-                for (sum, pixel) in column
-                    .as_chunks_mut::<N>()
-                    .0
-                    .iter_mut()
-                    .zip(source.chunks_exact(channels))
-                {
-                    for (value, &channel) in sum.iter_mut().zip(pixel) {
-                        *value += f32::from(channel) * weight;
                     }
                 }
             }

@@ -44,7 +44,7 @@ Set `ocr.lang` (or `--config-json '{"ocr":{"lang":"ja"}}'`):
 
 ### Languages
 
-Unsupported `ocr.lang` values return an explicit error rather than silently falling back. Both backends use sustained runs of prose to distinguish narrow column gaps from spaces between short table cells. They normalize orientation (0°/90°/180°/270° rotated pages), group reading order across lines/columns, and preserve code/number/table-cell spacing where layout cues allow—but OCR does not guarantee exact punctuation, code indentation, or handwriting fidelity.
+Unsupported `ocr.lang` values return an explicit error rather than silently falling back. Both backends use sustained runs of prose to distinguish narrow column gaps from spaces between short table cells. A separate header, footer, figure or table can span the columns. When a clear horizontal gap separates it from two columns of prose, the reader can finish the left column before starting the right. Both backends normalize orientation (0°/90°/180°/270° rotated pages), group reading order across lines/columns, and preserve code/number/table-cell spacing where layout cues allow—but OCR does not guarantee exact punctuation, code indentation, or handwriting fidelity.
 
 ## The portable engine
 

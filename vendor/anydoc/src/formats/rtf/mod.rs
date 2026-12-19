@@ -422,7 +422,7 @@ fn math_elem(local: &str) -> Element {
     Element {
         ns: Some(Rc::from(ns::M)),
         local: local.into(),
-        attrs: Vec::new(),
+        attrs: Rc::default(),
         children: Vec::new(),
     }
 }

@@ -43,6 +43,7 @@ The Rust engine parses documents locally and returns a `Document` (Markdown, met
 
 - **Line breaks & escaping:** Manual line breaks emit two trailing spaces; text is escaped only where Markdown would parse syntax; adjacent same-style runs merge; Unicode superscripts/subscripts (`10⁻³`, `H₂O`) convert only when every character in the run has a Unicode form.
 - **Tables:** Merged cells keep content at origin (covered cells empty, warned). In Word, row 1 is a Markdown header only when marked as a repeated header row; otherwise the header row is blank. Single-column layout tables containing nested blocks unwrap into document blocks; nested tables inside data cells flatten to one line per row.
+- **Word form controls** — In a binary DOC, an empty standalone checkbox or drop-down can still carry a saved value. Markitai shows `☒`, `☐` or the selected label when the field and its data agree. If no choice is set, it uses the stored default. Nested or incomplete controls may be omitted.
 - **Anchors:** Referenced bookmarks/anchors emit `<a id="..."></a>` on a separate line before the target block (inline inside table cells); unused anchors are dropped.
 
 ## Email (EML and MSG)

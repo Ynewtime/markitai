@@ -1891,86 +1891,59 @@ fn top_then_left(a: &Line, b: &Line) -> std::cmp::Ordering {
         .then_with(|| a.bounds[0].total_cmp(&b.bounds[0]))
 }
 
-/// Lines in reading order as blocks: a page of text columns is read column
-/// by column. A column gutter is the widest horizontal gap between the lines
-/// narrower than three fifths of the text, normally at least one line height wide,
-/// with at least three lines of prose (a median of 12 characters) on each side
-/// overlapping by two line heights; short cells side by side, such as a
-/// receipt's items and prices, stay rows. Lines crossing the gutter (a title)
-/// separate sections, each read left column first. Nested columns are found
-/// in each side, a few levels deep.
-fn columns(mut lines: Vec<Line>, depth: usize) -> Vec<Vec<Line>> {
-    const MAX_DEPTH: usize = 4;
-    const MIN_COLUMN_LINES: usize = 3;
-    const MIN_PROSE_CHARS: usize = 12;
-    const SPANNING: f32 = 0.6;
-    crate::sort::by(&mut lines, top_then_left);
-    if depth >= MAX_DEPTH || lines.len() < 2 * MIN_COLUMN_LINES {
-        return vec![lines];
-    }
-    let height = |line: &Line| line.bounds[3] - line.bounds[1];
-    let mut heights: Vec<f32> = lines.iter().map(height).collect();
-    heights.sort_by(f32::total_cmp);
-    let line_height = heights[heights.len() / 2];
-    let left = lines
+/// A section must have sustained, overlapping prose on both sides of
+/// its widest gutter. Receipts and other short cells stay in row order.
+fn gutter(lines: &[Line], height: f32, inset: bool) -> Option<(f32, f32)> {
+    const PROSE: usize = 12;
+    let width = lines
         .iter()
-        .map(|line| line.bounds[0])
-        .fold(f32::INFINITY, f32::min);
-    let right = lines
-        .iter()
-        .map(|line| line.bounds[2])
-        .fold(f32::NEG_INFINITY, f32::max);
-    let spanning = |line: &Line| line.bounds[2] - line.bounds[0] > SPANNING * (right - left);
-    let mut spans: Vec<(f32, f32)> = lines
-        .iter()
-        .filter(|line| !spanning(line))
-        .map(|line| (line.bounds[0], line.bounds[2]))
-        .collect();
-    crate::sort::by(&mut spans, |a, b| a.0.total_cmp(&b.0));
-    let mut gutter: Option<(f32, f32)> = None;
-    let mut reach = f32::NEG_INFINITY;
-    for (start, end) in spans {
-        if reach.is_finite()
-            && start - reach >= (line_height / 8.).max(1.)
-            && gutter.is_none_or(|(a, b)| start - reach > b - a)
-        {
-            gutter = Some((reach, start));
-        }
-        reach = reach.max(end);
-    }
-    let Some((gap_left, gap_right)) = gutter else {
-        return vec![lines];
-    };
-    let side = |on_left: bool| -> Vec<&Line> {
+        .map(|l| l.bounds[2])
+        .fold(f32::NEG_INFINITY, f32::max)
+        - lines
+            .iter()
+            .map(|l| l.bounds[0])
+            .fold(f32::INFINITY, f32::min);
+    // Titles and other wide lines may span both columns.
+    let spans = merged(
         lines
             .iter()
-            .filter(|line| {
-                if on_left {
-                    line.bounds[2] <= gap_left
-                } else {
-                    line.bounds[0] >= gap_right
-                }
+            .filter_map(|line| {
+                let [l, _, r, _] = line.bounds;
+                (r - l <= 0.6 * width).then_some([l, r])
             })
-            .collect()
-    };
-    let prose = |side: &[&Line]| {
-        let mut lengths: Vec<usize> = side.iter().map(|line| line.text.chars().count()).collect();
-        lengths.sort_unstable();
-        side.len() >= MIN_COLUMN_LINES && lengths[lengths.len() / 2] >= MIN_PROSE_CHARS
-    };
-    let (on_left, on_right) = (side(true), side(false));
+            .collect(),
+    );
+    let (left, right) = spans
+        .windows(2)
+        .rev()
+        .map(|pair| (pair[0][1], pair[1][0]))
+        .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))?;
+    let gap = right - left;
+    if gap < (height / 8.).max(1.) {
+        return None;
+    }
+    let mut sides = [Vec::new(), Vec::new()];
+    for line in lines {
+        if line.bounds[2] <= left {
+            sides[0].push(line);
+        } else if line.bounds[0] >= right {
+            sides[1].push(line);
+        }
+    }
     let band = |side: &[&Line]| {
-        side.iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(top, bottom), line| {
-                (top.min(line.bounds[1]), bottom.max(line.bounds[3]))
-            })
+        let bottom = side
+            .iter()
+            .map(|l| l.bounds[3])
+            .fold(f32::NEG_INFINITY, f32::max);
+        Some((side.first()?.bounds[1], bottom))
     };
-    let ((left_top, left_bottom), (right_top, right_bottom)) = (band(&on_left), band(&on_right));
-    let overlap = left_bottom.min(right_bottom) - left_top.max(right_top);
-    // Scans of narrow columns often leave only a few pixels clear
-    // between the padded detector boxes. Require sustained parallel
-    // prose on both sides before treating a thin gap as a gutter.
-    let long_lines = |side: &[&Line]| {
+    let (a, b) = band(&sides[0])?;
+    let (c, d) = band(&sides[1])?;
+    let overlap = b.min(d) - a.max(c);
+    if overlap < 2. * height {
+        return None;
+    }
+    let long = |side: &[&Line]| {
         side.iter()
             .filter(|line| {
                 let [l, t, r, b] = line.bounds;
@@ -1979,28 +1952,85 @@ fn columns(mut lines: Vec<Line>, depth: usize) -> Vec<Vec<Line>> {
                         .text
                         .chars()
                         .filter(|c| c.is_alphabetic())
-                        .nth(MIN_PROSE_CHARS - 1)
+                        .nth(PROSE - 1)
                         .is_some()
             })
             .count()
     };
-    let dense = |side: &[&Line]| side.len() >= 10 && long_lines(side) * 5 >= side.len() * 3;
-    let gap = gap_right - gap_left;
-    let separate = if gap < line_height {
-        overlap >= 8. * line_height && dense(&on_left) && dense(&on_right)
+    let separate = if gap < height {
+        // Detector padding leaves a thin gap even in some full columns.
+        overlap >= 8. * height
+            && sides
+                .iter()
+                .all(|s| s.len() >= 10 && long(s) * 5 >= s.len() * 3)
+    } else if inset {
+        overlap >= 6. * height && sides.iter().all(|s| long(s) >= 6)
     } else {
-        // Facing pages can include short figure labels alongside the body.
-        // Require a wide clear margin as well as long paragraphs on each.
-        (overlap >= 2. * line_height && prose(&on_left) && prose(&on_right))
-            || (gap >= (4. * line_height).max((right - left) * 0.08)
-                && overlap >= 10. * line_height
-                && long_lines(&on_left) >= 10
-                && long_lines(&on_right) >= 10)
+        // At least half of each side is prose. Facing pages with a wide
+        // margin may also contain many short figure labels.
+        sides.iter().all(|s| {
+            s.len() >= 3
+                && s.iter()
+                    .filter(|l| l.text.chars().nth(PROSE - 1).is_some())
+                    .count()
+                    * 2
+                    >= s.len()
+        }) || (gap >= (4. * height).max(width * 0.08)
+            && overlap >= 10. * height
+            && sides.iter().all(|s| long(s) >= 10))
     };
-    if !separate {
+    separate.then_some((left, right))
+}
+
+/// Running heads, a figure or a full-width table may bridge the gutter.
+/// Try the page without its margins, then individual sections separated
+/// by at least one line of whitespace. Only accept substantial prose.
+fn inset_columns(lines: &[Line], height: f32) -> Option<(std::ops::Range<usize>, (f32, f32))> {
+    let mut cuts = vec![0];
+    let mut bottom = lines[0].bounds[3];
+    for (i, line) in lines.iter().enumerate().skip(1) {
+        if line.bounds[1] - bottom >= height {
+            cuts.push(i);
+        }
+        bottom = bottom.max(line.bounds[3]);
+    }
+    if cuts.len() == 1 {
+        return None;
+    }
+    cuts.push(lines.len());
+    let margin = lines.len() / 5;
+    let start = cuts[cuts.partition_point(|&i| i <= margin) - 1];
+    let end = cuts[cuts.partition_point(|&i| i < lines.len() - margin)];
+    std::iter::once(start..end)
+        .chain(cuts.windows(2).map(|p| p[0]..p[1]))
+        .filter(|band| band.len() >= 12 && band.len() < lines.len())
+        .find_map(|band| gutter(&lines[band.clone()], height, true).map(|gap| (band, gap)))
+}
+
+/// Read each section column by column. A line spanning the gutter starts
+/// a new section. Each side may itself contain several columns.
+fn columns(mut lines: Vec<Line>, depth: usize) -> Vec<Vec<Line>> {
+    crate::sort::by(&mut lines, top_then_left);
+    if depth >= 4 || lines.len() < 6 {
         return vec![lines];
     }
+    let mut heights: Vec<_> = lines.iter().map(|l| l.bounds[3] - l.bounds[1]).collect();
+    let mid = heights.len() / 2;
+    let height = *heights.select_nth_unstable_by(mid, f32::total_cmp).1;
     let mut blocks = Vec::new();
+    let mut footer = Vec::new();
+    let (gap_left, gap_right) = if let Some(gap) = gutter(&lines, height, false) {
+        gap
+    } else {
+        let Some((body, gap)) = inset_columns(&lines, height) else {
+            return vec![lines];
+        };
+        footer = lines.split_off(body.end);
+        if body.start != 0 {
+            blocks.push(lines.drain(..body.start).collect());
+        }
+        gap
+    };
     let (mut left_lines, mut right_lines) = (Vec::new(), Vec::new());
     let flush =
         |left_lines: &mut Vec<Line>, right_lines: &mut Vec<Line>, blocks: &mut Vec<Vec<Line>>| {
@@ -2021,6 +2051,9 @@ fn columns(mut lines: Vec<Line>, depth: usize) -> Vec<Vec<Line>> {
         }
     }
     flush(&mut left_lines, &mut right_lines, &mut blocks);
+    if !footer.is_empty() {
+        blocks.push(footer);
+    }
     blocks
 }
 
@@ -3315,6 +3348,57 @@ pub(crate) mod tests {
         assert_eq!(blank.confidence, 0.0);
         assert!(assemble(vec![line("bad", [0., 0., 1000., 1.], 1.)], 10, 10).is_err());
         assert!(assemble(vec![line("bad", [0., 0., 1., 1.], f32::NAN)], 10, 10).is_err());
+    }
+
+    #[test]
+    fn running_heads_and_feet_can_cross_a_gutter_without_interleaving_prose() {
+        let line = |text: &str, left, y, right| Line {
+            bounds: [left, y, right, y + 10.],
+            confidence: 1.,
+            direction: [1., 0.],
+            text: text.into(),
+            marks: Default::default(),
+        };
+        let body = |right: &str, offset: f32| {
+            let mut lines = vec![
+                line("128", 0., 0., 18.),
+                line("Journal and volume", 70., 0., 185.),
+            ];
+            for row in 0..8 {
+                let y = offset + 12. * row as f32;
+                lines.push(line("Left column prose", 0., y, 120.));
+                lines.push(line(right, 140., y, 260.));
+            }
+            lines.push(line("Continued below", 65., 128., 175.));
+            columns(lines, 0)
+        };
+        let right = "Right column prose";
+        let blocks = body(right, 22.);
+        assert_eq!(
+            blocks.iter().map(Vec::len).collect::<Vec<_>>(),
+            [2, 8, 8, 1]
+        );
+        assert!(blocks[2].iter().all(|l| l.text == right));
+        assert_eq!(body("USD 18.25", 22.).len(), 1);
+        assert_eq!(body(right, 13.).len(), 1);
+
+        // A table much taller than a running head belongs above both columns.
+        let mut page: Vec<_> = (0..14)
+            .flat_map(|row| {
+                let y = -190. + row as f32 * 12.;
+                [
+                    line("123", 0., y, 30.),
+                    line("456", 110., y, 150.),
+                    line("789", 200., y, 250.),
+                ]
+            })
+            .collect();
+        page.extend(blocks.into_iter().flatten());
+        let blocks = columns(page, 0);
+        assert_eq!(
+            blocks.iter().map(Vec::len).collect::<Vec<_>>(),
+            [44, 8, 8, 1]
+        );
     }
 
     #[test]

@@ -1155,3 +1155,13 @@ Compute the page number mask on the original runs, then borrow the
 surviving text for font statistics and heading tiers. Pages without
 numeric edge candidates need no row grouping for folio checks.
 The table reader still receives the original numeric cells and mask.
+
+### Word spacing and table cells
+
+The content reader accounts for trailing word spacing when a `TJ`
+adjustment moves to a separate run. This keeps a large `Tw` gap between
+two cells from extending the painted text of the first cell into the
+second. Ruled tables use the same check for separate bulleted lines
+whether the boundaries come from strokes or filled rectangles.
+
+Text extraction shares its page map with the marked-content reader.

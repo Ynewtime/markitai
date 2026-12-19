@@ -821,25 +821,7 @@ impl LoadedPdf {
         pages: &[u32],
         marks: &dyn Fn(u32) -> Vec<painted_bullets::PaintedMark>,
     ) -> Result<PageReadings, PdfError> {
-        let reading = extract_pages_markdown_from_doc(
-            &self.doc,
-            self.page_count,
-            self.font_cmaps(),
-            Some(&self.runs),
-            Some(pages),
-            &MarkdownOptions::default(),
-            false,
-            false,
-            false,
-            marks,
-        )?
-        .result;
-        Ok(PageReadings {
-            pages: reading.pages,
-            omitted_text_by_page: reading.omitted_text_by_page,
-            ocr_layer_by_page: reading.ocr_layer_by_page,
-            off_page_text_by_page: reading.off_page_text_by_page,
-        })
+        self.read_with_marks(Some(pages), marks)
     }
 
     /// Read the full Markdown and diagnostics used by markitai's layout
@@ -849,12 +831,20 @@ impl LoadedPdf {
         &self,
         marks: &dyn Fn(u32) -> Vec<painted_bullets::PaintedMark>,
     ) -> Result<PageReadings, PdfError> {
+        self.read_with_marks(None, marks)
+    }
+
+    fn read_with_marks(
+        &self,
+        pages: Option<&[u32]>,
+        marks: &dyn Fn(u32) -> Vec<painted_bullets::PaintedMark>,
+    ) -> Result<PageReadings, PdfError> {
         let reading = extract_pages_markdown_from_doc(
             &self.doc,
             self.page_count,
             self.font_cmaps(),
             Some(&self.runs),
-            None,
+            pages,
             &MarkdownOptions::default(),
             false,
             false,
@@ -1860,8 +1850,9 @@ fn extract_pages_markdown_from_doc(
     // reads them from its structure tree; per-page Markdown otherwise misses
     // every table drawn without rules. Their cells also keep text extraction
     // from merging adjacent cells' runs.
+    let lopdf_pages = doc.get_pages();
     let struct_tables = structure_tree::StructTree::from_doc(doc)
-        .map(|tree| tree.extract_tables(&doc.get_pages()))
+        .map(|tree| tree.extract_tables(&lopdf_pages))
         .unwrap_or_default();
     let table_cells: HashSet<(u32, i64)> = struct_tables
         .iter()
@@ -1878,7 +1869,6 @@ fn extract_pages_markdown_from_doc(
             &all_pages
         }
     };
-    let lopdf_pages = doc.get_pages();
     // The OCR signals of the pages returned, read before their text so
     // that a page whose invisible layer transcribes its scan is read with
     // that layer (markitai): one scan per page, as before, which a loaded

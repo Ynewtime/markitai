@@ -26,6 +26,8 @@ pub(super) struct Field {
 #[derive(Default)]
 pub(super) struct Fields {
     pub(super) at_separator: HashMap<usize, Field>,
+    /// FFData anchor to (field start, field type). Only standalone controls.
+    pub(super) forms: HashMap<usize, (usize, u8)>,
     blocked: Vec<(usize, usize)>,
 }
 
@@ -166,6 +168,20 @@ pub(super) fn fields(
             let bad = malformed || span.repeated_separator || conflicting_flags;
             if bad || flags.is_some_and(|flags| flags & 0x22 != 0) {
                 result.blocked.push((span.begin, end + 1));
+            }
+            // A checkbox or drop-down has no result characters. Word can
+            // set fPrivateResult even here. Only its own instruction's final
+            // data marker can supply the state, never a result or nested field.
+            if !bad
+                && !span.nested
+                && span.separator.is_none()
+                && flags.is_some_and(|flags| flags & 0x02 == 0)
+                && let Some(&kind @ (0x47 | 0x53)) = metadata.get(&span.begin)
+                && end - span.begin <= 256
+                && text.chars[end - 1] == '\u{1}'
+                && text.chars[span.begin + 1..end - 1].iter().all(|c| !c.is_control() || *c == '\t')
+            {
+                result.forms.insert(end - 1, (span.begin, kind));
             }
             // The separator belongs to the result, so it is not included in
             // the instruction interval. A field without one is all instruction.

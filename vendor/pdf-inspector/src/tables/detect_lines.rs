@@ -1738,7 +1738,11 @@ fn wrapped_cell_text(cell: &[(f32, &TextItem)]) -> String {
                 .next()
                 .is_some_and(crate::text_utils::is_cjk_char);
         if !text.is_empty() && !line.is_empty() && !joins_tight {
-            text.push(' ');
+            text.push_str(if super::cell_text::bullet(&line) {
+                "<br>"
+            } else {
+                " "
+            });
         }
         text.push_str(&line);
         start = end;

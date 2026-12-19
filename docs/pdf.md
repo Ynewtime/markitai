@@ -62,7 +62,7 @@ The native reader closes typographic gaps in two-character Han section headings 
 
 By default, matching parts of a table can be joined across pages. With `--page-markers` or the `rag` profile, each part stays on its source page so the page number applies to the correct rows. This applies to local files, URLs and `.urls` lists. A continuation without a printed header gets an empty header to keep the first record in the table body.
 
-An aligned publication block can form one table with a column for each author or editor and the corresponding institution below, including empty cells. For ruled tables the reader can distinguish a grouped header from its subcolumns. Unclear alignment, merged cells, and text split across columns can still confuse the reading order. Check those tables against the source when the relationships matter.
+An aligned publication block can form one table with a column for each author or editor and the corresponding institution below, including empty cells. For ruled tables the reader can distinguish a grouped header from its subcolumns. Separate bullet items stacked in one cell keep a line break between them. Unclear alignment, merged cells, and text split across columns can still confuse the reading order. Check those tables against the source when the relationships matter.
 
 | Area | Native behavior & known limits |
 |---|---|

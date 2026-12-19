@@ -94,8 +94,8 @@ fn resize(image: &RgbImage, width: u32, height: u32) -> RgbImage {
 
 /// `image` as BGR planes normalized to [-1, 1], on a `width` by `height`
 /// input padded with zeros on the right and below.
-fn planes(image: &RgbImage, width: u32, height: u32) -> Vec<f32> {
-    let mut data = vec![0.0f32; width as usize * height as usize * 3];
+fn planes(image: &RgbImage, width: u32, height: u32) -> F32Buf {
+    let mut data = F32Buf::with_zeroed(width as usize * height as usize * 3);
     write_planes(&mut data, image, width, 0);
     data
 }
@@ -280,50 +280,13 @@ struct Prediction {
     pairs: bool,
 }
 
-/// Run a session on one input of `shape` and return its first output's values
-/// and shape.
-fn run(plan: &Plan, shape: &[usize], data: Vec<f32>, name: &str) -> Result<Prediction> {
-    init_threads();
-    let input_name = plan
-        .cpu
-        .graph
-        .inputs
-        .first()
-        .ok_or_else(|| failure(&format!("the model {name} declares no input")))?
-        .clone();
-    let expected_len: usize = shape.iter().product();
-    if data.len() != expected_len {
-        return Err(failure(&format!(
-            "cannot pass an input to {name}: shape {shape:?} expects {expected_len} floats, got {}",
-            data.len()
-        )));
-    }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let Some(accelerator) = &plan.metal {
-        let input = || {
-            let tensor = Tensor {
-                name: input_name.clone(),
-                shape: shape.iter().map(|&d| d as i64).collect(),
-                dtype: DType::F32,
-                f32: F32Buf::from_vec(&data),
-                i64: Vec::new(),
-            };
-            vec![(input_name.clone(), tensor)]
-        };
-        if let Some(prediction) = accelerator.run(input, shape) {
-            return Ok(prediction);
-        }
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    let _ = input_name;
-    let buf = F32Buf::from_vec(&data);
-    drop(data);
-    run_cpu(plan, shape, buf, name)
-}
-
-/// Run a session directly on the CPU executor from an owned `F32Buf`.
-fn run_cpu(plan: &Plan, shape: &[usize], data: F32Buf, name: &str) -> Result<Prediction> {
-    init_threads();
+/// Build the same checked single-input tensor for either executor.
+fn model_input(
+    plan: &Plan,
+    shape: &[usize],
+    data: F32Buf,
+    name: &str,
+) -> Result<Vec<(String, Tensor)>> {
     let input_name = plan
         .cpu
         .graph
@@ -345,9 +308,31 @@ fn run_cpu(plan: &Plan, shape: &[usize], data: F32Buf, name: &str) -> Result<Pre
         f32: data,
         i64: Vec::new(),
     };
+    Ok(vec![(input_name, tensor)])
+}
+
+/// The device takes ownership. Rebuild the input only on a failed Metal run.
+fn run(
+    plan: &Plan,
+    shape: &[usize],
+    name: &str,
+    prepare: impl Fn() -> F32Buf,
+) -> Result<Prediction> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(device) = &plan.metal
+        && device.active()
+        && let Some(prediction) = device.run(model_input(plan, shape, prepare(), name)?, shape)
+    {
+        return Ok(prediction);
+    }
+    run_cpu(plan, shape, prepare(), name)
+}
+
+fn run_cpu(plan: &Plan, shape: &[usize], data: F32Buf, name: &str) -> Result<Prediction> {
+    init_threads();
     let output = plan
         .cpu
-        .run(vec![(input_name, tensor)])
+        .run(model_input(plan, shape, data, name)?)
         .map_err(|error| engine_error(&format!("the model {name} failed"), error))?
         .into_iter()
         .next()
@@ -377,45 +362,9 @@ impl Detector {
         let _turn = DetectionTurn::take();
         let layout = detect::Layout::of(image.width(), image.height());
         let shape = [1, 3, layout.height as usize, layout.width as usize];
-        let data = detect::input_buf(image, &layout);
-        let prediction = {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            let mut metal_result = None;
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            let mut remaining = Some(data);
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if let Some(accelerator) = &self.session.metal
-                && accelerator.active()
-                && let Some(input_name) = self.session.cpu.graph.inputs.first().cloned()
-            {
-                let buf = remaining.take().expect("buffer available");
-                metal_result = accelerator.run(
-                    || {
-                        vec![(
-                            input_name.clone(),
-                            Tensor {
-                                name: input_name,
-                                shape: shape.map(|d| d as i64).to_vec(),
-                                dtype: DType::F32,
-                                f32: buf,
-                                i64: Vec::new(),
-                            },
-                        )]
-                    },
-                    &shape,
-                );
-            }
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            match metal_result {
-                Some(pred) => pred,
-                None => {
-                    let buf = remaining.unwrap_or_else(|| detect::input_buf(image, &layout));
-                    run_cpu(&self.session, &shape, buf, DETECTOR)?
-                }
-            }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            run_cpu(&self.session, &shape, data, DETECTOR)?
-        };
+        let prediction = run(&self.session, &shape, DETECTOR, || {
+            detect::input_buf(image, &layout)
+        })?;
         let Prediction {
             values: map,
             shape: out,
@@ -541,13 +490,15 @@ impl Recognizer {
     }
 
     fn read(&self, line: &RgbImage) -> Result<recognize::Reading> {
-        let (data, width, scaled) = recognize::input(line, recognize::MIN_WIDTH);
+        let (width, scaled) = recognize::input_width(line, recognize::MIN_WIDTH);
         let shape = [1, 3, recognize::HEIGHT as usize, width as usize];
         let Prediction {
             values: probabilities,
             shape: out,
             pairs,
-        } = run(&self.plan, &shape, data, self.name)?;
+        } = run(&self.plan, &shape, self.name, || {
+            recognize::input(line, width, scaled)
+        })?;
         let classes = *out.last().unwrap_or(&0);
         let reading = if pairs {
             recognize::decode_pairs(&probabilities, &self.dictionary)?
@@ -773,9 +724,8 @@ fn classified(classifier: &Plan, image: &RgbImage, regions: &[detect::Region]) -
     if !regions.is_empty()
         && let Some(accelerator) = &classifier.metal
         && accelerator.active()
-        && let Some(input_name) = classifier.cpu.graph.inputs.first().cloned()
     {
-        return classified_metal(classifier, accelerator, &input_name, image, regions);
+        return classified_metal(classifier, accelerator, image, regions);
     }
     let batches = spread(regions.len().div_ceil(classify::BATCH), |batch| {
         let start = batch * classify::BATCH;
@@ -819,67 +769,28 @@ fn classify_cpu_cuts(classifier: &Plan, cuts: &mut [Cut]) -> Result<()> {
 fn classified_metal(
     classifier: &Plan,
     accelerator: &metal::Accelerator,
-    input_name: &str,
     image: &RgbImage,
     regions: &[detect::Region],
 ) -> Result<Vec<Cut>> {
     const CLS_METAL_BATCH: usize = 64;
     let mut cuts = spread(regions.len(), |i| cut_of(image, &regions[i]))?;
     let stride = 3 * (classify::HEIGHT * classify::WIDTH) as usize;
-    let chunk_count = cuts.len().div_ceil(CLS_METAL_BATCH);
-    let mut prepared: Vec<F32Buf> = if chunk_count > 1 {
-        spread(chunk_count, |batch| {
-            let start = batch * CLS_METAL_BATCH;
-            let chunk = &cuts[start..(start + CLS_METAL_BATCH).min(cuts.len())];
-            let mut data = F32Buf::with_zeroed(chunk.len() * stride);
-            for (dst, cut) in data.chunks_exact_mut(stride).zip(chunk) {
-                classify::write_input(dst, &cut.image);
-            }
-            Ok(data)
-        })?
-    } else {
-        let mut data = F32Buf::with_zeroed(cuts.len() * stride);
-        if cuts.len() >= 8
-            && let Some(pool) = pool()
-        {
-            use rayon::prelude::*;
-            pool.install(|| {
-                data.par_chunks_exact_mut(stride)
-                    .zip(cuts.par_iter())
-                    .for_each(|(dst, cut)| {
-                        let _serial = SerialScope::enter();
-                        classify::write_input(dst, &cut.image);
-                    });
-            });
-        } else {
-            for (dst, cut) in data.chunks_exact_mut(stride).zip(&cuts) {
-                classify::write_input(dst, &cut.image);
-            }
-        }
-        vec![data]
-    };
-    for (chunk, data) in cuts.chunks_mut(CLS_METAL_BATCH).zip(prepared.drain(..)) {
+    let prepared = spread(cuts.len().div_ceil(CLS_METAL_BATCH), |batch| {
+        let start = batch * CLS_METAL_BATCH;
+        let chunk = &cuts[start..(start + CLS_METAL_BATCH).min(cuts.len())];
+        Ok(metal::batch_input(chunk.len(), stride, |i, dst| {
+            classify::write_input(dst, &chunk[i].image);
+        }))
+    })?;
+    for (chunk, data) in cuts.chunks_mut(CLS_METAL_BATCH).zip(prepared) {
         let shape = [
             chunk.len(),
             3,
             classify::HEIGHT as usize,
             classify::WIDTH as usize,
         ];
-        if let Some(prediction) = accelerator.run(
-            || {
-                vec![(
-                    input_name.to_owned(),
-                    Tensor {
-                        name: input_name.to_owned(),
-                        shape: shape.map(|d| d as i64).to_vec(),
-                        dtype: DType::F32,
-                        f32: data,
-                        i64: Vec::new(),
-                    },
-                )]
-            },
-            &shape,
-        ) {
+        let input = model_input(classifier, &shape, data, CLASSIFIER)?;
+        if let Some(prediction) = accelerator.run(input, &shape) {
             let turned = classify::upside_down(&prediction.values, chunk.len())?;
             for (cut, over) in chunk.iter_mut().zip(turned) {
                 cut.flagged = over;
@@ -2191,7 +2102,10 @@ mod tests {
             values: output,
             shape,
             ..
-        } = run(&session, &[1, 7], input.clone(), "hardswish-test").unwrap();
+        } = run(&session, &[1, 7], "hardswish-test", || {
+            F32Buf::from_vec(&input)
+        })
+        .unwrap();
         assert_eq!(shape, vec![1, 7]);
         for (x, y) in input.into_iter().zip(output.iter()) {
             let expected = x * ((x / 6.0) + 0.5).clamp(0.0, 1.0);
@@ -2255,7 +2169,10 @@ mod tests {
             values: output,
             shape,
             ..
-        } = run(&session, &[1, 4], vec![1.0, 2.0, 3.0, 4.0], "affine-test").unwrap();
+        } = run(&session, &[1, 4], "affine-test", || {
+            F32Buf::from_vec(&[1.0, 2.0, 3.0, 4.0])
+        })
+        .unwrap();
         assert_eq!(shape, vec![1, 4]);
         assert_eq!(output.as_slice(), &[3.5, 6.5, 9.5, 12.5]);
     }

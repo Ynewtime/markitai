@@ -315,18 +315,12 @@ pub(super) fn turn_counter_clockwise(image: &RgbImage) -> RgbImage {
     image::imageops::rotate270(image)
 }
 
-/// The model's input for one line: the line scaled to [`HEIGHT`] pixels,
-/// keeping its proportions, on a width in steps of [`BUCKET`] (at least
-/// `min_width`), as BGR planes normalized to [-1, 1] and padded with zeros.
-/// Returns the data and the input's width.
-/// Also returns the width the line itself takes in the input.
-pub(super) fn input(line: &RgbImage, min_width: u32) -> (Vec<f32>, u32, u32) {
-    let (width, scaled) = input_width(line, min_width);
-    let pixels = super::resize(line, scaled, HEIGHT);
-    (super::planes(&pixels, width, HEIGHT), width, scaled)
+/// A line scaled to the model's height on zero-padded BGR planes.
+pub(super) fn input(line: &RgbImage, width: u32, scaled: u32) -> super::F32Buf {
+    super::planes(&super::resize(line, scaled, HEIGHT), width, HEIGHT)
 }
 
-/// Both the padded model width and the width occupied by actual pixels.
+/// Width in steps of [`BUCKET`] and actual pixel width at [`HEIGHT`].
 pub(super) fn input_width(line: &RgbImage, min_width: u32) -> (u32, u32) {
     let (w, h) = line.dimensions();
     let scaled_width =
@@ -603,7 +597,8 @@ mod tests {
     #[test]
     fn line_inputs_keep_proportions_on_bucketed_widths() {
         let line = RgbImage::from_pixel(200, 24, Rgb([255; 3]));
-        let (data, width, scaled) = input(&line, MIN_WIDTH);
+        let (width, scaled) = input_width(&line, MIN_WIDTH);
+        let data = input(&line, width, scaled);
         // 200 x 24 scales to 400 x 48, padded to 416.
         assert_eq!((width, scaled), (416, 400));
         assert_eq!(data.len(), (3 * HEIGHT * width) as usize);
@@ -611,9 +606,9 @@ mod tests {
         assert_eq!(data[0], 1.0);
         assert_eq!(data[(width - 1) as usize], 0.0);
         let short = RgbImage::from_pixel(10, 24, Rgb([255; 3]));
-        assert_eq!(input(&short, MIN_WIDTH).1, MIN_WIDTH);
-        assert_eq!(input(&short, 0).1, 32);
+        assert_eq!(input_width(&short, MIN_WIDTH).0, MIN_WIDTH);
+        assert_eq!(input_width(&short, 0).0, 32);
         let long = RgbImage::from_pixel(10_000, 10, Rgb([255; 3]));
-        assert_eq!(input(&long, MIN_WIDTH).1, MAX_WIDTH);
+        assert_eq!(input_width(&long, MIN_WIDTH).0, MAX_WIDTH);
     }
 }

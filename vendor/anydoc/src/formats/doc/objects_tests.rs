@@ -959,3 +959,49 @@ fn a_title_only_presentation_in_an_embedded_package_keeps_the_title() {
     let output = md(reader.build_blocks(0, text.len(), None, None).unwrap());
     assert!(output.contains("Title only"), "{output}");
 }
+
+/// A no-result form with one FFData marker. Other pictures and field
+/// results must never be interpreted as its saved state.
+#[test]
+fn standalone_form_requires_matching_field_controls_and_visible_data() {
+    let bytes = pool(&[]);
+    let text = "A\u{13} FORMCHECKBOX \u{1}\u{15}B\r";
+    let mut data = vec![0; 104];
+    data[..6].copy_from_slice(&[104, 0, 0, 0, 0x44, 0]);
+    data[68..72].fill(0xff);
+    data[72] = 1 | (25 << 2); // unset, use the saved default
+    data[82] = 1;
+    let read = |kind, flags, extra: &[u8], data: &[u8]| {
+        let mut reader = indexed(text, &bytes, &[(1, kind), (text.len() - 3, flags)]);
+        let mut chpx = vec![0x55, 8, 1, 0x03, 0x6a, 0, 0, 0, 0];
+        chpx.extend_from_slice(extra);
+        reader.chpx.runs[0].props.chpx = chpx;
+        reader.data = data.to_vec();
+        md(reader.build_blocks(0, text.len(), None, None).unwrap())
+    };
+    let marker = &[6, 8, 1];
+    assert_eq!(read(0x47, 0x20, marker, &data), "A☒B\n");
+    data[72] = 1; // explicit unchecked wins
+    assert_eq!(read(0x47, 0, marker, &data), "A☐B\n");
+    // CFFldVanish hides instructions in a normal field, not the displayed answer.
+    assert_eq!(read(0x47, 0, &[6, 8, 1, 2, 8, 1], &data), "A☐B\n");
+    for invalid in [
+        &[][..],
+        &[6, 8, 1, 0x3c, 8, 1],
+        &[6, 8, 1, 0x11, 8, 1],
+        &[6, 8, 1, 0, 8, 1],
+        &[6, 8, 1, 10, 8, 1],
+    ] {
+        assert_eq!(read(0x47, 0, invalid, &data), "AB\n");
+    }
+    for (kind, flags) in [(0x53, 0), (0x47, 2), (0x47, 0x40), (0x47, 0x80)] {
+        assert_eq!(read(kind, flags, marker, &data), "AB\n");
+    }
+    assert_eq!(read(0x47, 0, marker, &data[..103]), "AB\n");
+
+    for outer in [" IF true ", " IF true \u{14}"] {
+        let nested = format!("A\u{13}{outer}\u{13} FORMCHECKBOX \u{1}\u{15}\u{15}B\r");
+        let reader = indexed(&nested, &bytes, &[(outer.len() + 2, 0x47)]);
+        assert!(reader.fields.forms.is_empty());
+    }
+}

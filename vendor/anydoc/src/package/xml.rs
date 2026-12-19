@@ -95,7 +95,7 @@ pub mod ns {
 
 // markitai: share short local names in one part. An element still
 // owns its namespace binding independently of this spelling.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Local(Rc<str>);
 
 impl Local {
@@ -140,7 +140,7 @@ pub struct Element {
     /// Resolved namespace URI (interned); `None` for unqualified names.
     pub ns: Option<Rc<str>>,
     pub local: Local,
-    pub attrs: Vec<Attr>,
+    pub attrs: Rc<Vec<Attr>>,
     pub children: Vec<Node>,
 }
 
@@ -152,6 +152,15 @@ pub struct Attr {
 }
 
 impl Element {
+    fn empty_copy(&self) -> Self {
+        Self {
+            ns: self.ns.clone(),
+            local: self.local.clone(),
+            attrs: self.attrs.clone(),
+            children: Vec::new(),
+        }
+    }
+
     pub fn is(&self, ns: &str, local: &str) -> bool {
         self.local == local && self.ns.as_deref() == Some(ns)
     }
@@ -295,8 +304,12 @@ pub fn parse_xml_with(
     reader.config_mut().check_end_names = false;
 
     let mut names = Names::new();
-    let mut root =
-        Element { ns: None, local: Local::default(), attrs: Vec::new(), children: Vec::new() };
+    let mut root = Element {
+        ns: None,
+        local: Local::default(),
+        attrs: names.empty.clone(),
+        children: Vec::new(),
+    };
     let mut stack: Vec<Element> = Vec::new();
     let mut nodes: usize = 0;
     let mut recovered = false;
@@ -332,16 +345,10 @@ pub fn parse_xml_with(
                     if elem.local != end.local_name().into_inner() {
                         recovered = true;
                     }
+                    elem.children = fitted(elem.children);
                     if detaches(detach, &stack, &elem) {
                         detached(elem);
                     } else {
-                        // markitai: trim only significantly over-allocated vectors
-                        // so 2-4 child nodes avoid a redundant alloc+copy+free.
-                        if elem.children.capacity() > 4
-                            && elem.children.capacity() > elem.children.len().saturating_mul(2)
-                        {
-                            elem.children = fitted(std::mem::take(&mut elem.children));
-                        }
                         attach(&mut stack, &mut root, Node::Elem(elem));
                     }
                 }
@@ -371,7 +378,8 @@ pub fn parse_xml_with(
     }
     if !stack.is_empty() {
         recovered = true;
-        while let Some(elem) = stack.pop() {
+        while let Some(mut elem) = stack.pop() {
+            elem.children = fitted(elem.children);
             attach(&mut stack, &mut root, Node::Elem(elem));
         }
     }
@@ -438,11 +446,10 @@ fn detaches(detach: Option<(&str, &str)>, stack: &[Element], elem: &Element) -> 
     })
 }
 
-// markitai: A text run or cell often holds just one child. Vec::push
-// starts these large nodes with room for four and closing the parent
-// would immediately copy that child into a second allocation.
+// Most runs have one or two children. Reserve those slots exactly to
+// avoid copying the children to a smaller allocation when the tag closes.
 fn push_child(target: &mut Vec<Node>, node: Node) {
-    if target.is_empty() {
+    if target.len() < 2 {
         target.reserve_exact(1);
     }
     target.push(node);
@@ -506,6 +513,8 @@ struct Names {
     locals: Vec<Option<Rc<str>>>,
     prefix_cache: Vec<(String, Rc<str>)>,
     default_uri: Option<Rc<str>>,
+    empty: Rc<Vec<Attr>>,
+    tags: FastMap<String, Element>,
 }
 
 impl Names {
@@ -517,6 +526,8 @@ impl Names {
             locals: vec![None; 256],
             prefix_cache: Vec::with_capacity(8),
             default_uri: None,
+            empty: Rc::default(),
+            tags: FastMap::default(),
         }
     }
 
@@ -556,18 +567,37 @@ impl Names {
                 .push(tag)
                 .map_err(|e| ConvertError::malformed(format!("unparseable xml: {e}")))?;
             self.scopes.push(depth);
-            self.prefix_cache.clear();
-            self.default_uri = None;
+            self.bindings_changed();
+            return Ok(start_to_element(tag, self));
         }
-        Ok(start_to_element(tag, self))
+        // Repeated formatting tags have the same immutable attributes while
+        // bindings are unchanged. Keep only short, complete starts in this part.
+        let key: &str = tag;
+        if raw.is_empty() || key.len() > 256 {
+            return Ok(start_to_element(tag, self));
+        }
+        if let Some(saved) = self.tags.get(key) {
+            return Ok(saved.empty_copy());
+        }
+        let elem = start_to_element(tag, self);
+        if self.tags.len() == 128 {
+            self.tags.clear();
+        }
+        self.tags.insert(key.to_owned(), elem.empty_copy());
+        Ok(elem)
+    }
+
+    fn bindings_changed(&mut self) {
+        self.prefix_cache.clear();
+        self.default_uri = None;
+        self.tags.clear();
     }
 
     fn close(&mut self, depth: usize) {
         if self.scopes.last() == Some(&depth) {
             self.scopes.pop();
             self.resolver.pop();
-            self.prefix_cache.clear();
-            self.default_uri = None;
+            self.bindings_changed();
         }
     }
 
@@ -612,7 +642,7 @@ fn start_to_element(e: &BytesStart, names: &mut Names) -> Element {
     // so cap it and leave parsing, errors and namespace handling to quick-xml.
     let raw = e.attributes_raw();
     if raw.is_empty() {
-        return Element { ns, local, attrs: Vec::new(), children: Vec::new() };
+        return Element { ns, local, attrs: names.empty.clone(), children: Vec::new() };
     }
     let hint = raw.as_bytes().iter().filter(|&&b| b == b'=').take(8).count();
     let mut attrs = Vec::with_capacity(hint);
@@ -675,12 +705,7 @@ fn start_to_element(e: &BytesStart, names: &mut Names) -> Element {
             .collect::<Vec<_>>()
             .join(" ");
     }
-    let attrs = if attrs.capacity() > 4 && attrs.capacity() > attrs.len().saturating_mul(2) {
-        fitted(attrs)
-    } else {
-        attrs
-    };
-    Element { ns, local, attrs, children: Vec::new() }
+    Element { ns, local, attrs: Rc::new(fitted(attrs)), children: Vec::new() }
 }
 
 /// markitai: `items` in a vector with no spare capacity. A vector that has
@@ -815,6 +840,26 @@ mod tests {
         let plain = parse_xml(xml).unwrap();
         let data = plain.child_elems().next().unwrap().child_elems().nth(1).unwrap();
         assert_eq!(data.child_elems().count(), 3);
+    }
+
+    #[test]
+    fn repeated_start_tags_share_only_attributes_in_the_same_scope() {
+        let root = parse_xml(
+            br#"<d xmlns:p="urn:a">
+                <p:r p:v="A&amp;B">one</p:r><p:r p:v="A&amp;B">two</p:r>
+                <s xmlns:p="urn:b"><p:r p:v="A&amp;B"/></s>
+                <p:r p:v="A&amp;B"/>
+            </d>"#,
+        )
+        .unwrap();
+        let d = root.child_elems().next().unwrap();
+        let nodes: Vec<_> = d.child_elems().collect();
+        assert!(Rc::ptr_eq(&nodes[0].attrs, &nodes[1].attrs));
+        assert_eq!(nodes[0].text(), "one");
+        assert_eq!(nodes[1].text(), "two");
+        let other = nodes[2].child_elems().next().unwrap();
+        assert_eq!(other.attr_qualified("urn:b", "v"), Some("A&B"));
+        assert_eq!(nodes[3].attr_qualified("urn:a", "v"), Some("A&B"));
     }
 
     #[test]

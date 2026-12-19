@@ -2981,39 +2981,34 @@ fn extract_pages_inner(
             let resources = geometry::rule_resources(pdf, id);
             let (mut grids, mut bands, mut marks, charts) =
                 geometry::page_shapes_and_bands(&content.operations, frame, &resources);
-            let mut chart_rects = charts.clone();
-            if first_read && !inspection.incomplete && inspection.visibility_unknown.is_empty() {
-                let mut combined: Vec<figures::Candidate> = charts
-                    .into_iter()
-                    .map(figures::Candidate::from_chart)
-                    .collect();
-                for form_fig in geometry::form_figures(pdf, id, &content.operations, frame) {
-                    let overlaps = combined.iter().any(|existing| {
-                        form_fig.chart.x0 < existing.chart.x1
-                            && form_fig.chart.x1 > existing.chart.x0
-                            && form_fig.chart.y0 < existing.chart.y1
-                            && form_fig.chart.y1 > existing.chart.y0
-                    });
-                    if !overlaps {
-                        chart_rects.push(form_fig.chart);
-                        combined.push(figures::Candidate {
-                            chart: form_fig.chart,
-                            masked_images: form_fig.masked_images,
-                            clipped_text: form_fig.clipped_text,
-                        });
-                    }
-                }
-                page_charts = combined;
-            }
             if !inspection.incomplete && inspection.visibility_unknown.is_empty() {
-                let (form_grids, form_bands) = geometry::form_tables(
-                    pdf,
-                    id,
-                    &content.operations,
-                    frame,
-                    &chart_rects,
-                    &mut marks,
-                );
+                let forms = geometry::PageForms::new(pdf, id, &content.operations, frame);
+                let mut chart_rects = charts;
+                if first_read {
+                    let mut combined: Vec<figures::Candidate> = chart_rects
+                        .iter()
+                        .copied()
+                        .map(figures::Candidate::from_chart)
+                        .collect();
+                    for form_fig in forms.figures() {
+                        let overlaps = combined.iter().any(|existing| {
+                            form_fig.chart.x0 < existing.chart.x1
+                                && form_fig.chart.x1 > existing.chart.x0
+                                && form_fig.chart.y0 < existing.chart.y1
+                                && form_fig.chart.y1 > existing.chart.y0
+                        });
+                        if !overlaps {
+                            chart_rects.push(form_fig.chart);
+                            combined.push(figures::Candidate {
+                                chart: form_fig.chart,
+                                masked_images: form_fig.masked_images,
+                                clipped_text: form_fig.clipped_text,
+                            });
+                        }
+                    }
+                    page_charts = combined;
+                }
+                let (form_grids, form_bands) = forms.tables(&chart_rects, &mut marks);
                 grids.extend(form_grids);
                 bands.extend(form_bands);
             }

@@ -74,6 +74,8 @@ pub fn chpx_pic_location(grpprl: &[u8]) -> Option<u32> {
 #[derive(Default)]
 pub(super) struct ObjectProps {
     special: bool,
+    data: bool,
+    pub(super) hidden: bool,
     ole: bool,
     object: bool,
     location: Option<i32>,
@@ -82,6 +84,8 @@ pub(super) struct ObjectProps {
 impl ObjectProps {
     pub(super) fn apply(&mut self, grpprl: &[u8]) {
         walk_sprms(grpprl, |sprm, operand| match sprm {
+            0x0800 | 0x0811 | 0x083C if operand.first() != Some(&0) => self.hidden = true,
+            0x0806 => self.data = operand.first() == Some(&1),
             0x0855 => self.special = toggle(operand, false).unwrap_or(false),
             0x080A => self.ole = operand.first() == Some(&1),
             0x0856 => self.object = operand.first() == Some(&1),
@@ -92,6 +96,13 @@ impl ObjectProps {
 
     pub(super) fn is_special(&self) -> bool {
         self.special
+    }
+
+    pub(super) fn form_offset(&self) -> Option<usize> {
+        if !self.special || !self.data || self.hidden || self.ole || self.object {
+            return None;
+        }
+        usize::try_from(self.location?).ok()
     }
 
     pub(super) fn storage(&self) -> Option<i32> {

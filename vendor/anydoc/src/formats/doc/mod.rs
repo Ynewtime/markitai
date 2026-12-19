@@ -4,6 +4,7 @@
 //! PlfLst/PlfLfo list tables. Character positions are counted in UTF-16
 //! units, matching the CP-indexed PLC structures.
 
+mod forms;
 mod lists;
 mod objects;
 #[cfg(test)]
@@ -24,7 +25,7 @@ use crate::shared::assets::AssetSink;
 use crate::shared::binary::{get_u16, get_u32, read_ole_stream, utf16le_units};
 use crate::shared::blockstyle::StyledRun;
 use crate::shared::delta::rebase_emphasis;
-use crate::shared::fields::{FieldFrame, field_result};
+use crate::shared::fields::{FieldFrame, form_field_result};
 use crate::shared::grid::{CellProp, GridRow, build_edge_table};
 use crate::shared::list::MarkerKind;
 use crate::shared::list::{ListEntry, ListKey, continuation_level, flush_list, unmarked_level};
@@ -869,7 +870,9 @@ impl ParaBuilder {
         let Some(frame) = self.fields.pop() else {
             return;
         };
-        for inline in field_result(&frame.frame.instr, frame.frame.inlines) {
+        for inline in
+            form_field_result(&frame.frame.instr, frame.frame.form.as_ref(), frame.frame.inlines)
+        {
             match self.fields.last_mut() {
                 Some(f) if !f.frame.in_result => {}
                 Some(f) => f.frame.inlines.push(inline),
@@ -1159,6 +1162,11 @@ impl Assembler<'_> {
                 // writes a picture; its file holds no picture data, so it
                 // reads as nothing instead of a visible stray character, and
                 // a file that does hold the data gives the picture.
+                '\u{1}' if !para.shows_text() => {
+                    if let Some(field) = para.fields.last_mut() {
+                        field.frame.form = self.form_at(i);
+                    }
+                }
                 '\u{1}' | '\u{fffc}' => {
                     if let Some(image) = self.picture_at(fc)? {
                         para.push_inline(image);

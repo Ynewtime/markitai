@@ -1803,12 +1803,26 @@ pub(crate) fn assign_items_to_grid(
                 let refs: Vec<&TextItem> = col_items.iter().map(|(_, item)| *item).collect();
                 super::cell_text::join_cell_items(&refs)
             } else {
-                col_items
-                    .iter()
-                    .map(|(_, item)| item.text.trim())
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                let mut text = String::new();
+                let mut previous: Option<f32> = None;
+                for (_, item) in col_items.iter() {
+                    let run = item.text.trim();
+                    if run.is_empty() {
+                        continue;
+                    }
+                    if let Some(y) = previous {
+                        if y - item.line_y() > item.font_size.abs() * 0.5
+                            && super::cell_text::bullet(run)
+                        {
+                            text.push_str("<br>");
+                        } else {
+                            text.push(' ');
+                        }
+                    }
+                    text.push_str(run);
+                    previous = Some(item.line_y());
+                }
+                text
             };
             let text = remove_inner_delimiter_spaces(&text);
             row_cells.push(text);
@@ -4636,6 +4650,21 @@ mod tests {
         let row_edges = vec![90.0, 70.0];
         let (_, indices) = assign_items_to_grid(&items, &col_edges, &row_edges, 1);
         assert_eq!(indices.len(), 2);
+    }
+
+    #[test]
+    fn stacked_bullets_keep_their_lines_and_wrapped_text_in_the_same_cell() {
+        let items = [
+            make_item("• East", 15., 110., 10.),
+            make_item("harbour", 21., 97., 10.),
+            make_item("• West", 15., 84., 10.),
+            make_item("One", 105., 110., 10.),
+            make_item("• Two", 135., 110., 10.),
+            make_item("•x", 105., 97., 10.),
+        ];
+        let (cells, used) = assign_items_to_grid(&items, &[10., 95., 180.], &[125., 70.], 1);
+        assert_eq!(cells[0], ["• East harbour<br>• West", "One • Two •x"]);
+        assert_eq!(used.len(), items.len());
     }
 
     #[test]

@@ -157,41 +157,21 @@ impl Accelerator {
         width: u32,
         indices: &[usize],
     ) -> Option<Prediction> {
-        let name = recognizer.plan.cpu.graph.inputs.first()?;
         let shape = [indices.len(), 3, recognize::HEIGHT as usize, width as usize];
-        let mut input = qppocr_kernels::buf::F32Buf::with_zeroed(shape.iter().product());
-        let stride = input.len() / indices.len();
-        for (dst, &i) in input.chunks_exact_mut(stride).zip(indices) {
-            let line = &cuts[i].image;
+        let data = batch_input(indices.len(), shape[1..].iter().product(), |i, dst| {
+            let line = &cuts[indices[i]].image;
             let (_, scaled) = recognize::input_width(line, recognize::MIN_WIDTH);
             let pixels = super::resize(line, scaled, recognize::HEIGHT);
             super::write_planes(dst, &pixels, width, 0);
-        }
-        self.run(
-            || {
-                vec![(
-                    name.clone(),
-                    Tensor {
-                        name: name.clone(),
-                        dtype: DType::F32,
-                        shape: shape.map(|d| d as i64).to_vec(),
-                        f32: input,
-                        i64: Vec::new(),
-                    },
-                )]
-            },
-            &shape,
-        )
+        });
+        let input = super::model_input(&recognizer.plan, &shape, data, recognizer.name).ok()?;
+        self.run(input, &shape)
     }
 
-    pub(super) fn run(
-        &self,
-        input: impl FnOnce() -> Vec<(String, Tensor)>,
-        shape: &[usize],
-    ) -> Option<Prediction> {
+    pub(super) fn run(&self, input: Vec<(String, Tensor)>, shape: &[usize]) -> Option<Prediction> {
         let mut session = self.session.lock().ok()?;
         let device = session.as_ref()?;
-        let result = autoreleasepool(|_| device.run(input()));
+        let result = autoreleasepool(|_| device.run(input));
         if let Ok(outputs) = result
             && let Some(tensor) = outputs.into_iter().next()
             && self.output.valid(shape, &tensor)
@@ -220,6 +200,34 @@ impl Accelerator {
         ));
         None
     }
+}
+
+/// Write independent inputs into a single padded tensor. Large groups of
+/// same-width lines can use idle workers even when there is just one batch.
+pub(super) fn batch_input(
+    count: usize,
+    stride: usize,
+    write: impl Fn(usize, &mut [f32]) + Sync,
+) -> super::F32Buf {
+    let mut data = super::F32Buf::with_zeroed(count * stride);
+    if count >= 8
+        && let Some(pool) = super::pool()
+    {
+        use rayon::prelude::*;
+        pool.install(|| {
+            data.par_chunks_exact_mut(stride)
+                .enumerate()
+                .for_each(|(i, dst)| {
+                    let _serial = super::SerialScope::enter();
+                    write(i, dst);
+                });
+        });
+    } else {
+        for (i, dst) in data.chunks_exact_mut(stride).enumerate() {
+            write(i, dst);
+        }
+    }
+    data
 }
 
 /// Bound the work and intermediate buffers per submission so the shared

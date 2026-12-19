@@ -18,6 +18,14 @@ pub(crate) fn cell_fragment(item: &TextItem, text: &str) -> String {
     fragment
 }
 
+/// A glyph at the start of a line can introduce a separate entry.
+/// A mid-line dot or a bullet used as an operator stays ordinary text.
+pub(super) fn bullet(text: &str) -> bool {
+    let mut chars = text.trim_start().chars();
+    matches!(chars.next(), Some('•' | '●' | '◦' | '▪' | '❖' | '➢'))
+        && chars.next().is_none_or(char::is_whitespace)
+}
+
 /// Join cell items with subscript/superscript-aware spacing
 /// Same logic as TextLine::text() but for table cells
 pub(crate) fn join_cell_items(items: &[&TextItem]) -> String {
