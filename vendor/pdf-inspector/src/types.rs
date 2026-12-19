@@ -843,6 +843,7 @@ fn is_inline_code(item: &TextItem, text: &str) -> bool {
         && !matches!(item.item_type, ItemType::Link(_))
         && !crate::markdown::classify::is_bare_url(text)
         && !text.contains('`')
+        && !crate::markdown::classify::is_cjk_print_run(&item.font, text)
 }
 
 /// Append an item's text, wrapping a super/subscript run in its tag.

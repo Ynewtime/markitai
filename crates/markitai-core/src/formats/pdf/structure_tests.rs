@@ -1213,3 +1213,171 @@ fn decimal_table_requires_intact_visible_digits_agreeing_with_the_surviving_suff
     paired_tables::decimal_rows(&mut md, &items);
     assert_eq!(md, source);
 }
+
+#[test]
+fn ordered_list_after_colon_and_tall_dash_opens_without_escaping() {
+    let f = faces();
+    let page_lines = lines(vec![
+        run(
+            "Intro text leading into two items：",
+            76.5,
+            500.0,
+            220.0,
+            10.0,
+            "Body",
+        ),
+        run("1. ", 76.5, 479.0, 10.0, 10.0, "Body"),
+        run("建構了甚麼", 96.4, 479.0, 55.5, 11.0, "DFKai"),
+        run("─", 153.2, 479.0, 20.0, 14.1, "Body"),
+        run(
+            "建構主義要探討的最根本問題。",
+            175.4,
+            479.0,
+            160.0,
+            10.0,
+            "Body",
+        ),
+    ]);
+    let md = flow(
+        &page_lines,
+        &[],
+        &f,
+        &Bullets(Vec::new()),
+        &Vocab::default(),
+    )
+    .unwrap();
+    assert!(
+        md.contains("1. 建構了甚麼 ─ 建構主義要探討的最根本問題。"),
+        "expected unescaped ordered item with symmetric dash: {md}"
+    );
+}
+
+#[test]
+fn hanging_indent_outdent_separates_adjacent_references() {
+    let f = faces();
+    let page_lines = lines(vec![
+        run(
+            "Collins, A. (1983). A cognitive theory of inquiry",
+            76.5,
+            500.0,
+            263.0,
+            10.0,
+            "Body",
+        ),
+        run(
+            "(pp. 247–278). Hillsdale, NJ: Lawrence Erlbaum Associates.",
+            96.4,
+            485.0,
+            241.0,
+            10.0,
+            "Body",
+        ),
+        run(
+            "Derry, S. J. (2007). Using contrasting case activities",
+            76.5,
+            470.0,
+            263.0,
+            10.0,
+            "Body",
+        ),
+        run(
+            "of algebraic thinking. Journal, 9(3), 301–329.",
+            96.4,
+            455.0,
+            180.0,
+            10.0,
+            "Body",
+        ),
+    ]);
+    let md = flow(
+        &page_lines,
+        &[],
+        &f,
+        &Bullets(Vec::new()),
+        &Vocab::default(),
+    )
+    .unwrap();
+    assert!(
+        md.contains("Lawrence Erlbaum Associates.\n\nDerry, S. J."),
+        "expected separate reference blocks: {md}"
+    );
+}
+
+#[test]
+fn centered_bold_diagram_label_separates_from_explanation() {
+    let f = faces();
+    let mut label = run("有關理解的表現", 110.8, 420.0, 63.0, 9.0, "Display");
+    label.is_bold = true;
+    let body_line = run(
+        "要求學生以新方式運用已有知識",
+        100.6,
+        408.0,
+        83.4,
+        9.0,
+        "Body",
+    );
+    let page_lines = lines(vec![label, body_line]);
+    let md = flow(
+        &page_lines,
+        &[],
+        &f,
+        &Bullets(Vec::new()),
+        &Vocab::default(),
+    )
+    .unwrap();
+    assert_eq!(md, "**有關理解的表現**\n\n要求學生以新方式運用已有知識");
+}
+
+#[test]
+fn dfyuan_and_cjk_punctuation_are_print_runs_not_code() {
+    let mut han = body("圖一：學習元素關係圖", 70., 430.);
+    han.font = "DFYuan-Md-HK-BF".into();
+    assert!(cjk_print_run(&han));
+    let mut punct = body("）。", 70., 430.);
+    punct.font = "ABC+Face-ETen-B5-H".into();
+    assert!(cjk_print_run(&punct));
+    let mut comment = body("// 測試註解", 70., 430.);
+    comment.font = "ABCDEF+TT1".into();
+    assert!(!cjk_print_run(&comment));
+}
+
+#[test]
+fn outline_matches_heading_with_parenthetical_duration_suffix() {
+    let mut f = faces();
+    f.outline.cover = Some("Teaching".into());
+    f.outline.add(14, "Matrix Game on World Knowledge", 2);
+    f.outline.add(18, "Process-Writing", 2);
+    let p14 = lines(vec![
+        {
+            let mut item = run(
+                "Matrix Game on World Knowledge",
+                60.,
+                500.,
+                180.,
+                10.5,
+                "Bold",
+            );
+            item.page = 14;
+            item
+        },
+        {
+            let mut item = run(" (about 50 minutes)", 240., 500., 90., 10.5, "Italic");
+            item.page = 14;
+            item
+        },
+    ]);
+    assert_eq!(f.outline.section(&p14, false), Some((3, 0)));
+    let p18 = lines(vec![
+        {
+            let mut item = run("Process-Writing", 60., 500., 80., 10.5, "Bold");
+            item.page = 18;
+            item
+        },
+        {
+            let mut item = run(" (4 × 50 minutes)", 142., 500., 80., 10.5, "Italic");
+            item.page = 18;
+            item
+        },
+    ]);
+    assert_eq!(f.outline.section(&p18, false), Some((3, 0)));
+}

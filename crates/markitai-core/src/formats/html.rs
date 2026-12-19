@@ -50,6 +50,7 @@ fn fragment_target(element: ElementRef<'_>) -> bool {
 
 /// `a[href], sup, span[data-definition], label.footref`: what can mark a
 /// note's reference.
+#[cfg(test)]
 fn reference_markup(element: ElementRef<'_>) -> bool {
     let value = element.value();
     link(element)
@@ -97,10 +98,17 @@ trait Attribute {
 }
 
 impl Attribute for scraper::node::Element {
+    #[inline]
     fn attribute(&self, name: &str) -> Option<&str> {
+        if self.attrs.is_empty() {
+            return None;
+        }
+        let target = name.as_bytes();
         self.attrs
             .iter()
-            .find(|(key, _)| &*key.local == name && key.prefix.is_none() && key.ns.is_empty())
+            .find(|(key, _)| {
+                key.local.as_bytes() == target && key.prefix.is_none() && key.ns.is_empty()
+            })
             .map(|(_, value)| &**value)
     }
 }
@@ -1059,7 +1067,19 @@ fn hidden_inline_style(style: &str) -> bool {
 
 fn is_hidden(element: ElementRef<'_>) -> bool {
     let value = element.value();
-    value.attribute("hidden").is_some() || value.attribute("style").is_some_and(hidden_inline_style)
+    if value.attrs.is_empty() {
+        return false;
+    }
+    for (key, val) in &value.attrs {
+        if key.prefix.is_none() && key.ns.is_empty() {
+            match &*key.local {
+                "hidden" => return true,
+                "style" if hidden_inline_style(val) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn has_class(element: ElementRef<'_>, class: &str) -> bool {
@@ -1703,34 +1723,51 @@ fn leading_note_marker(element: ElementRef<'_>) -> Option<(String, ElementRef<'_
 fn note_context(facts: &Facts, element: ElementRef<'_>) -> bool {
     facts.remember(element, Fact::NoteContext, || {
         let value = element.value();
-        value.attribute("role").is_some_and(|role| {
-            matches!(
-                role,
-                "doc-footnote" | "doc-endnote" | "doc-endnotes" | "doc-footnotes"
-            )
-        }) || value
-            .attribute("id")
-            .is_some_and(|id| matches!(id, "footnotes" | "endnotes"))
-            || value.attribute("data-footnotes").is_some()
-            || value.attribute("data-type") == Some("footnote")
-            || value.class_names().any(|class| {
-                matches!(
-                    class,
-                    "footnotes"
-                        | "footnote"
-                        | "footnotes-list"
-                        | "references"
-                        | "reflist"
-                        | "footnote-definition"
-                        | "footnote-definitions"
-                        | "footdef"
-                        | "footnotes-footer"
-                        | "footnote-footer"
-                        | "easy-footnotes-wrapper"
-                        | "wp-block-footnotes"
-                        | "footnotes-segment"
-                )
-            })
+        if value.attrs.is_empty() {
+            return false;
+        }
+        for (key, val) in &value.attrs {
+            if !key.prefix.is_none() || !key.ns.is_empty() {
+                continue;
+            }
+            match &*key.local {
+                "role"
+                    if matches!(
+                        &**val,
+                        "doc-footnote" | "doc-endnote" | "doc-endnotes" | "doc-footnotes"
+                    ) =>
+                {
+                    return true;
+                }
+                "id" if matches!(&**val, "footnotes" | "endnotes") => return true,
+                "data-footnotes" => return true,
+                "data-type" if &**val == "footnote" => return true,
+                "class"
+                    if val.split_ascii_whitespace().any(|class| {
+                        matches!(
+                            class,
+                            "footnotes"
+                                | "footnote"
+                                | "footnotes-list"
+                                | "references"
+                                | "reflist"
+                                | "footnote-definition"
+                                | "footnote-definitions"
+                                | "footdef"
+                                | "footnotes-footer"
+                                | "footnote-footer"
+                                | "easy-footnotes-wrapper"
+                                | "wp-block-footnotes"
+                                | "footnotes-segment"
+                        )
+                    }) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
     })
 }
 
@@ -2061,6 +2098,8 @@ struct Footnotes<'a> {
     facts: &'a Facts,
     prune_chrome: bool,
     definitions: Vec<Footnote<'a>>,
+    /// Keys of all elements registered as definition roots for O(depth) containment checks.
+    def_nodes: HashSet<usize>,
     references: HashMap<usize, usize>,
     removed: HashSet<usize>,
     markers: HashSet<usize>,
@@ -2094,13 +2133,13 @@ impl<'a> Footnotes<'a> {
             || !nodes
                 .iter()
                 .any(|node| note_has_content(*node, &markers, None, 0))
-            || self.definitions.iter().any(|note| {
-                note.nodes
-                    .iter()
-                    .any(|existing| nodes.iter().any(|node| contains_element(*existing, *node)))
-            })
+            || (!self.def_nodes.is_empty()
+                && nodes.iter().any(|node| self.inside_definition(*node)))
         {
             return;
+        }
+        for node in &nodes {
+            self.def_nodes.insert(element_key(*node));
         }
         self.definitions.push(Footnote {
             nodes,
@@ -2127,11 +2166,16 @@ impl<'a> Footnotes<'a> {
     }
 
     fn inside_definition(&self, element: ElementRef<'_>) -> bool {
-        self.definitions.iter().any(|note| {
-            note.nodes
-                .iter()
-                .any(|node| contains_element(*node, element))
-        })
+        if self.def_nodes.is_empty() {
+            return false;
+        }
+        if self.def_nodes.contains(&element_key(element)) {
+            return true;
+        }
+        element
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|parent| self.def_nodes.contains(&element_key(parent)))
     }
 
     fn collect(
@@ -2152,6 +2196,7 @@ impl<'a> Footnotes<'a> {
             facts,
             prune_chrome,
             definitions: Vec::new(),
+            def_nodes: HashSet::new(),
             references: HashMap::new(),
             removed: HashSet::new(),
             markers: HashSet::new(),
@@ -2198,44 +2243,104 @@ impl<'a> Footnotes<'a> {
         let mut targets = Vec::new();
         let mut fragments = HashSet::new();
         for element in inside(root) {
-            if article::heading(element)
-                && let Some(id) = element.value().attribute("id")
-            {
-                targets.push((id, element));
-            } else if prune_chrome && let Some(id) = semantic::legacy_target(element) {
-                targets.push((id, element));
-            } else if element.value().name() == "a"
-                && let Some(id) = element
-                    .value()
-                    .attribute("href")
-                    .and_then(semantic::fragment)
-                && !heading_permalink(element)
-                && !fragments.contains(id)
-                && !notes.inside_left_out(element)
-                && visible_reference(facts, element, prune_chrome)
-            {
-                fragments.insert(id);
-            }
-            if link(element)
-                && let Some(target) = block_link_target(element)
-            {
-                notes.block_links.insert(element_key(element));
-                notes.link_targets.insert(element_key(target), element);
-            }
-            if reference_markup(element) && reference_candidate(element) {
-                references.push(element);
-            }
-            if span_of(
-                element,
-                &[
-                    "footnote-container",
-                    "sidenote-container",
-                    "inline-footnote",
-                    // LaTeXML (arXiv): the note's text follows its mark.
-                    "ltx_note",
-                ],
-            ) {
-                inline.push(element);
+            let value = element.value();
+            let tag = value.name();
+            let has_attrs = !value.attrs.is_empty();
+            match tag {
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    if has_attrs && let Some(id) = value.attribute("id") {
+                        targets.push((id, element));
+                    }
+                }
+                "a" => {
+                    let mut href = None;
+                    let mut has_name = false;
+                    if has_attrs {
+                        for (key, val) in &value.attrs {
+                            if key.prefix.is_none() && key.ns.is_empty() {
+                                match &*key.local {
+                                    "href" if href.is_none() => href = Some(&**val),
+                                    "name" => has_name = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if prune_chrome
+                        && has_name
+                        && let Some(id) = semantic::legacy_target(element)
+                    {
+                        targets.push((id, element));
+                    } else if let Some(id) = href.and_then(semantic::fragment)
+                        && !heading_permalink(element)
+                        && !fragments.contains(id)
+                        && !notes.inside_left_out(element)
+                        && visible_reference(facts, element, prune_chrome)
+                    {
+                        fragments.insert(id);
+                    }
+                    if href.is_some() {
+                        if let Some(target) = block_link_target(element) {
+                            notes.block_links.insert(element_key(element));
+                            notes.link_targets.insert(element_key(target), element);
+                        }
+                        if reference_candidate(element) {
+                            references.push(element);
+                        }
+                    }
+                }
+                "sup" => {
+                    if reference_candidate(element) {
+                        references.push(element);
+                    }
+                }
+                "span" => {
+                    if has_attrs {
+                        let mut has_data_def = false;
+                        let mut class_val = None;
+                        for (key, val) in &value.attrs {
+                            if key.prefix.is_none() && key.ns.is_empty() {
+                                match &*key.local {
+                                    "data-definition" => has_data_def = true,
+                                    "class" if class_val.is_none() => class_val = Some(&**val),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if has_data_def && reference_candidate(element) {
+                            references.push(element);
+                        }
+                        if class_val.is_some_and(|classes| {
+                            classes.split_ascii_whitespace().any(|class| {
+                                matches!(
+                                    class,
+                                    "footnote-container"
+                                        | "sidenote-container"
+                                        | "inline-footnote"
+                                        | "ltx_note"
+                                )
+                            })
+                        }) {
+                            inline.push(element);
+                        }
+                    }
+                }
+                "label" => {
+                    if has_attrs
+                        && value.class_names().any(|class| class == "footref")
+                        && reference_candidate(element)
+                    {
+                        references.push(element);
+                    }
+                }
+                _ => {
+                    if prune_chrome
+                        && has_attrs
+                        && let Some(id) = semantic::legacy_target(element)
+                    {
+                        targets.push((id, element));
+                    }
+                }
             }
         }
         for (id, target) in targets {
@@ -2257,10 +2362,26 @@ impl<'a> Footnotes<'a> {
         let in_scope = |element| reach.in_scope(element);
         let mut ids = HashMap::new();
         for element in &elements {
-            for attribute in ["id", "name"] {
-                if let Some(id) = element.value().attribute(attribute) {
-                    ids.entry(id).or_insert(*element);
+            let value = element.value();
+            if value.attrs.is_empty() {
+                continue;
+            }
+            let mut id_val = None;
+            let mut name_val = None;
+            for (key, val) in &value.attrs {
+                if key.prefix.is_none() && key.ns.is_empty() {
+                    match &*key.local {
+                        "id" if id_val.is_none() => id_val = Some(&**val),
+                        "name" if name_val.is_none() => name_val = Some(&**val),
+                        _ => {}
+                    }
                 }
+            }
+            if let Some(id) = id_val {
+                ids.entry(id).or_insert(*element);
+            }
+            if let Some(name) = name_val {
+                ids.entry(name).or_insert(*element);
             }
         }
         let references = references
@@ -3168,7 +3289,6 @@ fn serialize_clean(
     } else {
         None
     };
-    let preformatted = in_code || matches!(name, "pre" | "code");
     let styled_code = name == "code"
         && value.attribute("style").is_some_and(|style| {
             style
@@ -3180,6 +3300,37 @@ fn serialize_clean(
             .ancestors()
             .filter_map(ElementRef::wrap)
             .any(|parent| parent.value().name() == "pre");
+    if name == "code"
+        && !in_code
+        && !styled_code
+        && let Some(parts) = code_link_parts(element, base, notes)
+    {
+        for part in parts {
+            match part {
+                CodePart::Space => output.text(" "),
+                CodePart::CodeText(text) => {
+                    output.start("code");
+                    output.text(text);
+                    output.end("code");
+                }
+                CodePart::Link(anchor, href) => {
+                    output.start("a");
+                    output.attribute("href", &href);
+                    if let Some(title) = anchor.value().attribute("title") {
+                        output.attribute("title", title);
+                    }
+                    output.start("code");
+                    serialize_children(
+                        anchor, "code", true, None, base, output, depth, notes, definition,
+                    )?;
+                    output.end("code");
+                    output.end("a");
+                }
+            }
+        }
+        return Ok(());
+    }
+    let preformatted = in_code || matches!(name, "pre" | "code");
     if styled_code {
         output.start("pre");
     }
@@ -3282,6 +3433,76 @@ fn serialize_clean(
         label_gap(element, output);
     }
     Ok(())
+}
+
+enum CodePart<'a> {
+    Space,
+    CodeText(&'a str),
+    Link(ElementRef<'a>, String),
+}
+
+/// When an inline `<code>` wraps one or more `<a href="...">` links (such as
+/// MDN `<code><a href="...">table</a></code>` or W3C grammar productions
+/// `<code>| <a href="#a">STag</a> <a href="#b">ETag</a></code>`), split each
+/// anchor out as `<a href="..."><code>...</code></a>` so Markdown emits real
+/// clickable links instead of literal `[label](url)` text inside backticks.
+fn code_link_parts<'a>(
+    element: ElementRef<'a>,
+    base: Option<&Url>,
+    notes: &Footnotes<'a>,
+) -> Option<Vec<CodePart<'a>>> {
+    let mut parts = Vec::new();
+    let mut has_link = false;
+    let mut pending_space = false;
+    for child in element.children() {
+        match child.value() {
+            scraper::Node::Text(text) => {
+                let raw: &str = text.as_ref();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    if !parts.is_empty() {
+                        pending_space = true;
+                    }
+                    continue;
+                }
+                let leading_ws = raw.len() != raw.trim_start().len();
+                let trailing_ws = raw.len() != raw.trim_end().len();
+                if (pending_space || leading_ws) && !parts.is_empty() {
+                    parts.push(CodePart::Space);
+                }
+                parts.push(CodePart::CodeText(trimmed));
+                pending_space = trailing_ws;
+            }
+            scraper::Node::Element(el) if el.name() == "a" => {
+                let anchor = ElementRef::wrap(child)?;
+                let Some(raw_href) = anchor.value().attribute("href") else {
+                    if anchor.text().all(|t| t.trim().is_empty()) {
+                        continue;
+                    }
+                    return None;
+                };
+                let href = if base.is_none() {
+                    saved_page_link(raw_href, notes.link_base.as_ref())?
+                } else {
+                    safe_url(raw_href, base)?
+                };
+                if !anchor.text().any(|t| !t.trim().is_empty())
+                    || inside(anchor)
+                        .any(|node| block_tag(node.value().name()) || node.value().name() == "code")
+                {
+                    return None;
+                }
+                if pending_space && !parts.is_empty() {
+                    parts.push(CodePart::Space);
+                }
+                pending_space = false;
+                has_link = true;
+                parts.push(CodePart::Link(anchor, href));
+            }
+            _ => return None,
+        }
+    }
+    has_link.then_some(parts)
 }
 
 /// Whether a paragraph has only white space (no-break spaces too) and no
@@ -3679,6 +3900,7 @@ fn shows_nothing(element: ElementRef<'_>, prune_chrome: bool) -> bool {
 /// page and are written as their cells' content.
 fn table_grid(table: ElementRef<'_>, rows: &[(ElementRef<'_>, bool)], prune_chrome: bool) -> bool {
     const MAX_CELL_WORDS: usize = 40;
+    const MAX_BORDERED_CELL_WORDS: usize = 120;
     if rows
         .iter()
         .any(|(row, head)| *head || table_cells(*row).any(|cell| cell.value().name() == "th"))
@@ -3691,6 +3913,21 @@ fn table_grid(table: ElementRef<'_>, rows: &[(ElementRef<'_>, bool)], prune_chro
     }) {
         return false;
     }
+    let bordered = table.value().attribute("border").is_some_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("none")
+    }) || table.value().attribute("frame").is_some_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && !v.eq_ignore_ascii_case("void")
+    }) || table.value().attribute("rules").is_some_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && !v.eq_ignore_ascii_case("none")
+    });
+    let max_cell_words = if bordered {
+        MAX_BORDERED_CELL_WORDS
+    } else {
+        MAX_CELL_WORDS
+    };
     let (mut filled_rows, mut width, mut cells, mut empty) = (0, 0, 0, 0);
     for (row, _) in rows {
         let (mut row_width, mut filled) = (0, false);
@@ -3715,7 +3952,7 @@ fn table_grid(table: ElementRef<'_>, rows: &[(ElementRef<'_>, bool)], prune_chro
                 || cell
                     .text()
                     .flat_map(str::split_whitespace)
-                    .nth(MAX_CELL_WORDS)
+                    .nth(max_cell_words)
                     .is_some()
             {
                 return false;
@@ -4107,7 +4344,23 @@ fn drop_empty_sections(markdown: &str) -> std::borrow::Cow<'_, str> {
                 let Line::Heading(level, false) = kinds[index] else {
                     return false;
                 };
-                if level == 1 && Some(index) == title {
+                if Some(index) == title
+                    && (level == 1
+                        || matches!(
+                            kinds[index + 1..].iter().find(|kind| **kind != Line::Blank),
+                            Some(Line::Heading(1, _))
+                        ))
+                {
+                    return false;
+                }
+                // A complete standalone factual announcement set as a panel
+                // heading (e.g. "The next bank holiday ... is 25 December")
+                // carries real content even when followed directly by the next
+                // same-level heading; empty section labels are short.
+                let heading_text = lines[index][level..].trim();
+                if heading_text.split_whitespace().count() >= 7
+                    && heading_text.bytes().any(|b| b.is_ascii_digit())
+                {
                     return false;
                 }
                 match kinds[index + 1..].iter().find(|kind| **kind != Line::Blank) {
@@ -6825,6 +7078,21 @@ map(callbackFn, thisArg)
         // Comment lines of a code block are not headings, whatever follows them.
         let code = "text\n\n```sh\n# one\n# two\n```\n\n~~~\n## three\n## four\n~~~";
         assert_eq!(drop_empty_sections(code), code);
+        // Standalone factual callout headings with dates/numbers survive.
+        let panel = "## The next bank holiday in England and Wales is 25 December Christmas Day\n\n## Upcoming bank holidays\n\nTable.";
+        assert_eq!(drop_empty_sections(panel), panel);
+    }
+
+    #[test]
+    fn inline_code_wrapping_single_link_renders_clickable_code_link() {
+        let html = r#"<main><table><tr><th>Role</th><td><code><a href="/en-US/docs/table">table</a></code></td></tr></table></main>"#;
+        let md = extract_html(html, Some("https://developer.mozilla.org/zh-CN/docs/table"))
+            .unwrap()
+            .markdown;
+        assert!(
+            md.contains("[`table`](https://developer.mozilla.org/en-US/docs/table)"),
+            "{md}"
+        );
     }
 
     #[test]
@@ -9095,6 +9363,51 @@ map(callbackFn, thisArg)
         assert_eq!(
             markdown,
             "# Rust\n\nRust is a language.\n\n```rust\nfn main() {}\n```"
+        );
+    }
+
+    #[test]
+    fn atx_headings_do_not_escape_leading_section_numbers() {
+        let markdown = body(
+            r#"<article><h1>1. Overview</h1><h2>9. Class</h2><h3>1\. Literal</h3><p>Body.</p></article>"#,
+        );
+        assert!(markdown.contains("# 1. Overview"), "{markdown}");
+        assert!(markdown.contains("## 9. Class"), "{markdown}");
+        assert!(markdown.contains("### 1\\\\. Literal"), "{markdown}");
+    }
+
+    #[test]
+    fn eyebrow_supertitle_before_h1_is_preserved() {
+        let markdown = body(
+            r#"<article><h2>Standard Annex #29</h2><h1>Text Segmentation</h1><p>Body text.</p></article>"#,
+        );
+        assert!(
+            markdown.contains("## Standard Annex #29\n\n# Text Segmentation"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn inline_code_with_multiple_links_preserves_clickable_links() {
+        let markdown = body(
+            r##"<article><table><tr><td>[39]</td><td><code>| <a href="#stag">STag</a> <a href="#content">content</a> <a href="#etag">ETag</a>*</code></td></tr></table></article>"##,
+        );
+        assert!(
+            markdown.contains("`|` [`STag`](#stag) [`content`](#content) [`ETag`](#etag)`*`"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn explicit_bordered_data_table_with_long_description_stays_table() {
+        let long_desc = "UCS-4 or other encoding with a 32-bit code unit and ASCII characters encoded as ASCII values, in respectively big-endian (1234), little-endian (4321) and two unusual byte orders (2143 and 3412). The encoding declaration must be read to determine which of UCS-4 or other supported 32-bit encodings applies.";
+        let html = format!(
+            r#"<article><table border="1" frame="border"><tbody><tr><td><code>00 00 00 3C</code></td><td>{long_desc}</td></tr><tr><td><code>4C 6F A7 94</code></td><td>EBCDIC</td></tr></tbody></table></article>"#
+        );
+        let markdown = body(&html);
+        assert!(
+            markdown.contains("| `4C 6F A7 94` | EBCDIC |"),
+            "{markdown}"
         );
     }
 }

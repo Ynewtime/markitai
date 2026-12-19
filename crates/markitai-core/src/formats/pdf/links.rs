@@ -813,6 +813,7 @@ pub(in super::super) struct DestAnchor {
 #[derive(Default)]
 pub(in super::super) struct InternalLinks {
     pub(in super::super) link_items: Vec<TextItem>,
+    pub(in super::super) untargeted_link_items: Vec<TextItem>,
     pub(in super::super) anchors: BTreeMap<u32, Vec<DestAnchor>>,
     pub(in super::super) outline: super::Outline,
 }
@@ -1786,9 +1787,6 @@ pub(in super::super) fn extract_internal_links(
                 }
             }
 
-            let Some(dest) = dest_target else {
-                continue;
-            };
             let rx = x1.min(x2) - frame.x;
             let ry = y1.min(y2) - frame.y;
             let rw = (x2 - x1).abs();
@@ -1796,10 +1794,52 @@ pub(in super::super) fn extract_internal_links(
             if ![rx, ry, rw, rh].iter().all(|v| v.is_finite()) || rw <= 0.0 || rh <= 0.0 {
                 continue;
             }
+            let push_link_box = |out: &mut InternalLinks, uri: String| {
+                let item = TextItem {
+                    text: uri.clone(),
+                    x: rx,
+                    y: ry,
+                    width: rw,
+                    height: rh,
+                    font: String::new(),
+                    font_tag: String::new(),
+                    legacy_symbol_rewrite: false,
+                    font_size: 0.0,
+                    page: page_num,
+                    is_bold: false,
+                    is_italic: false,
+                    font_weight: None,
+                    bold_source: None,
+                    fixed_pitch: None,
+                    fill_color: None,
+                    stroke_color: None,
+                    render_mode: None,
+                    is_underline: false,
+                    is_strikeout: false,
+                    rotation: 0.0,
+                    advance_known: false,
+                    item_type: ItemType::Link(uri),
+                    mcid: None,
+                    baseline_shift: 0.0,
+                };
+                if item.text.is_empty() {
+                    out.untargeted_link_items.push(item);
+                } else {
+                    out.link_items.push(item);
+                }
+            };
+            let Some(dest) = dest_target else {
+                // Keep the link annotation's bounding box with an empty target
+                // so `links::apply` clears hyperlink-styling underlines on
+                // unresolved internal/remote cross-reference annotations.
+                push_link_box(&mut out, String::new());
+                continue;
+            };
             let Some(dest_lines) = lines_by_page
                 .get_or_init(|| page_text_lines(items))
                 .get(&dest.page)
             else {
+                push_link_box(&mut out, String::new());
                 continue;
             };
             let dest_frame = page_frames.get(&dest.page);
@@ -1830,6 +1870,7 @@ pub(in super::super) fn extract_internal_links(
                         .map(|i| (dest.page, i, &dest_lines[i]))
                     })
             else {
+                push_link_box(&mut out, String::new());
                 continue;
             };
 
@@ -1848,6 +1889,7 @@ pub(in super::super) fn extract_internal_links(
                     rh,
                 )
             {
+                push_link_box(&mut out, String::new());
                 continue;
             }
             // Do not link a line back onto itself on the same page & column,
@@ -1857,6 +1899,7 @@ pub(in super::super) fn extract_internal_links(
                 && rx + rw >= target_line.x0 - 24.0
                 && rx <= target_line.x1 + 24.0
             {
+                push_link_box(&mut out, String::new());
                 continue;
             }
 
@@ -1889,34 +1932,7 @@ pub(in super::super) fn extract_internal_links(
                             ),
                     });
             }
-            let uri = format!("#{slug}");
-            out.link_items.push(TextItem {
-                text: uri.clone(),
-                x: rx,
-                y: ry,
-                width: rw,
-                height: rh,
-                font: String::new(),
-                font_tag: String::new(),
-                legacy_symbol_rewrite: false,
-                font_size: 0.0,
-                page: page_num,
-                is_bold: false,
-                is_italic: false,
-                font_weight: None,
-                bold_source: None,
-                fixed_pitch: None,
-                fill_color: None,
-                stroke_color: None,
-                render_mode: None,
-                is_underline: false,
-                is_strikeout: false,
-                rotation: 0.0,
-                advance_known: false,
-                item_type: ItemType::Link(uri),
-                mcid: None,
-                baseline_shift: 0.0,
-            });
+            push_link_box(&mut out, format!("#{slug}"));
         }
     }
     out
@@ -2041,6 +2057,15 @@ fn bracketed_text(
             }
         } else if text.len() <= 16 && text.bytes().all(|c| c.is_ascii_lowercase()) {
             labels.push((at..end, text));
+        } else if (2..=64).contains(&text.len())
+            && text.as_bytes()[0].is_ascii_uppercase()
+            && text.bytes().filter(u8::is_ascii_alphabetic).count() >= 2
+            && text.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b' ' | b'&' | b'-' | b'.' | b',' | b'/' | b'\'')
+            })
+        {
+            edits.push((at..end, format!("[{text}]")));
         }
     }
     if labels.windows(2).any(|v| v[0].1 != v[1].1) {

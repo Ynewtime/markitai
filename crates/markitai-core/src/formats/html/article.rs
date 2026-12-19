@@ -23,38 +23,75 @@ fn any_token(element: ElementRef<'_>, attribute: &str, expected: &[&str]) -> boo
 /// of a page is asked several times.
 fn named(element: ElementRef<'_>, names: &[&str]) -> bool {
     let value = element.value();
-    value
-        .attribute("class")
+    if value.attrs.is_empty() {
+        return false;
+    }
+    let mut class = None;
+    let mut id = None;
+    for (key, val) in &value.attrs {
+        if key.prefix.is_none() && key.ns.is_empty() {
+            match &*key.local {
+                "class" if class.is_none() => class = Some(&**val),
+                "id" if id.is_none() => id = Some(&**val),
+                _ => {}
+            }
+        }
+    }
+    class
         .into_iter()
         .flat_map(str::split_ascii_whitespace)
-        .chain(value.attribute("id"))
+        .chain(id)
         .any(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name)))
 }
 
 pub(super) fn note(facts: &Facts, element: ElementRef<'_>) -> bool {
     facts.remember(element, Fact::Note, || {
-        super::note_context(facts, element)
-            || any_token(
-                element,
-                "role",
-                &[
+        if element.value().attrs.is_empty() {
+            return false;
+        }
+        if super::note_context(facts, element) {
+            return true;
+        }
+        let mut role = None;
+        let mut class = None;
+        let mut id = None;
+        for (key, val) in &element.value().attrs {
+            if key.prefix.is_none() && key.ns.is_empty() {
+                match &*key.local {
+                    "role" if role.is_none() => role = Some(&**val),
+                    "class" if class.is_none() => class = Some(&**val),
+                    "id" if id.is_none() => id = Some(&**val),
+                    _ => {}
+                }
+            }
+        }
+        role.is_some_and(|r| {
+            r.split_ascii_whitespace().any(|part| {
+                [
                     "doc-footnote",
                     "doc-endnote",
                     "doc-endnotes",
                     "doc-bibliography",
-                ],
-            )
-            || named(
-                element,
-                &[
+                ]
+                .iter()
+                .any(|expected| part.eq_ignore_ascii_case(expected))
+            })
+        }) || class
+            .into_iter()
+            .flat_map(str::split_ascii_whitespace)
+            .chain(id)
+            .any(|word| {
+                [
                     "footnotes",
                     "endnotes",
                     "sidenote",
                     "sidenotes",
                     "footnote-content",
                     "footnoteContent",
-                ],
-            )
+                ]
+                .iter()
+                .any(|name| word.eq_ignore_ascii_case(name))
+            })
     })
 }
 
@@ -487,14 +524,43 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
         return true;
     }
     // A tooltip labels a control (a download button's "Save"); it is not text.
-    if token(element, "role", "tooltip") {
+    let value = element.value();
+    let tag_name = value.name();
+    let mut role_attr = None;
+    let mut has_popover = false;
+    let mut class_attr = None;
+    let mut id_attr = None;
+    let mut data_testid = None;
+    for (key, val) in &value.attrs {
+        if key.prefix.is_none() && key.ns.is_empty() {
+            match &*key.local {
+                "role" if role_attr.is_none() => role_attr = Some(&**val),
+                "popover" => has_popover = true,
+                "class" if class_attr.is_none() => class_attr = Some(&**val),
+                "id" if id_attr.is_none() => id_attr = Some(&**val),
+                "data-testid" if data_testid.is_none() => data_testid = Some(&**val),
+                _ => {}
+            }
+        }
+    }
+    if role_attr.is_some_and(|r| {
+        r.split_ascii_whitespace()
+            .any(|part| part.eq_ignore_ascii_case("tooltip"))
+    }) {
         return true;
     }
     // A popover is hidden until a script opens it (the browser's own style
     // sheet hides it), and a page's tooltips are written so.
-    if element.value().attribute("popover").is_some() || github_chrome(element) {
+    if has_popover || github_chrome(element) {
         return true;
     }
+    let has_named = |names: &[&str]| {
+        class_attr
+            .into_iter()
+            .flat_map(str::split_ascii_whitespace)
+            .chain(id_attr)
+            .any(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name)))
+    };
     // MediaWiki's section edit links, "From Wikipedia" tagline, redirect
     // note, skip links, the menu of the article in other languages (the
     // Vector 2022 skin writes it above the article, with its "30 languages"
@@ -502,9 +568,8 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     // about the article's state (`ambox`: "This article relies excessively on
     // references to primary sources… Find sources: …") and the closing
     // `Retrieved from "…"` line (`printfooter`).
-    if named(
-        element,
-        &[
+    if (class_attr.is_some() || id_attr.is_some())
+        && has_named(&[
             "ambox",
             "mw-editsection",
             "printfooter",
@@ -514,25 +579,59 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             "jump-to-nav",
             "mw-portlet-lang",
             "p-lang-btn",
-        ],
-    ) {
+        ])
+    {
         return true;
     }
-    if element.value().name() == "header" {
+    if tag_name == "header" {
         return banner(element);
     }
     if feed_icon(element) {
         return true;
     }
-    if note(facts, element)
-        || !matches!(
-            element.value().name(),
-            "div" | "section" | "aside" | "nav" | "ul" | "ol"
-        )
+    // Custom interactive button web components (e.g. `<mdn-button>`,
+    // `<mdn-language-always-redirect-button>`) whose flattened declarative
+    // shadow DOM wraps a `<button>` control leave stray slot labels behind
+    // once `<button>` is stripped. Drop them like native `<button>` controls
+    // when they carry no document blocks.
+    if tag_name.contains('-')
+        && tag_name.ends_with("-button")
+        && element
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|node| node.value().name() == "button")
+        && !element
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|node| {
+                matches!(
+                    node.value().name(),
+                    "h1" | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "p"
+                        | "table"
+                        | "ul"
+                        | "ol"
+                        | "article"
+                )
+            })
+    {
+        return true;
+    }
+    if !matches!(tag_name, "div" | "section" | "aside" | "nav" | "ul" | "ol")
+        || note(facts, element)
     {
         return false;
     }
-    if any_token(element, "role", &["doc-toc", "navigation"]) || poll(facts, element) {
+    if role_attr.is_some_and(|r| {
+        r.split_ascii_whitespace().any(|part| {
+            part.eq_ignore_ascii_case("doc-toc") || part.eq_ignore_ascii_case("navigation")
+        })
+    }) || poll(facts, element)
+    {
         return true;
     }
     if language_switcher(element)
@@ -542,9 +641,8 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     {
         return true;
     }
-    if named(
-        element,
-        &[
+    if (class_attr.is_some() || id_attr.is_some())
+        && has_named(&[
             "related-posts",
             "related-articles",
             "related-stories",
@@ -581,35 +679,30 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             "extra-services",
             "labstabs",
             "endorsers",
-        ],
-    ) {
-        return true;
-    }
-    if named(
-        element,
-        &["toc", "toc-container", "table-of-contents", "article-toc"],
-    ) && element
-        .child_elements()
-        .any(|child| matches!(child.value().name(), "ul" | "ol"))
+        ])
     {
         return true;
     }
-    if element
-        .value()
-        .attribute("data-testid")
-        .is_some_and(|value| {
-            matches!(
-                value,
-                "issue-metadata-sticky"
-                    | "issue-viewer-metadata-container"
-                    | "issue-viewer-metadata-pane"
-                    | "comment-header-right-side-items"
-            )
-        })
+    if (class_attr.is_some() || id_attr.is_some())
+        && has_named(&["toc", "toc-container", "table-of-contents", "article-toc"])
+        && element
+            .child_elements()
+            .any(|child| matches!(child.value().name(), "ul" | "ol"))
     {
         return true;
     }
-    matches!(element.value().name(), "div" | "section" | "aside") && related_cards(facts, element)
+    if data_testid.is_some_and(|value| {
+        matches!(
+            value,
+            "issue-metadata-sticky"
+                | "issue-viewer-metadata-container"
+                | "issue-viewer-metadata-pane"
+                | "comment-header-right-side-items"
+        )
+    }) {
+        return true;
+    }
+    matches!(tag_name, "div" | "section" | "aside") && related_cards(facts, element)
 }
 
 fn words(element: ElementRef<'_>) -> usize {
@@ -1168,6 +1261,7 @@ struct Scored<'a> {
     /// Score inside furniture-named subtrees and links, counted once per
     /// outermost one: what is never an introduction or a conclusion.
     furniture: usize,
+    has_h1: bool,
     kind: Kind,
 }
 
@@ -1203,6 +1297,9 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
             end: index + 1,
             score,
             furniture: 0,
+            has_h1: !ancillary
+                && element.value().name() == "h1"
+                && element.text().any(|t| !t.trim().is_empty()),
             kind,
         });
         if element.value().name() == "body" {
@@ -1231,6 +1328,7 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
             nodes[parent].furniture = nodes[parent]
                 .furniture
                 .saturating_add(nodes[index].furniture);
+            nodes[parent].has_h1 |= nodes[index].has_h1;
             nodes[parent].end = nodes[parent].end.max(nodes[index].end);
         }
     }
@@ -1291,6 +1389,17 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
     let weighed = candidate
         .score
         .saturating_add(outside.saturating_sub(outside_furniture));
+    // If an explicit `<main>` holds the document's only `<h1>` outside a
+    // nested `<article>` (common editorial/GOV.UK layout), keep `<main>` so
+    // the page title is not discarded, provided `<main>` is not mostly
+    // furniture outside the article.
+    if nodes[root].kind == Kind::Main
+        && !candidate.has_h1
+        && nodes[root].has_h1
+        && outside_furniture.saturating_mul(2) <= candidate.score
+    {
+        return nodes[root].element;
+    }
     if candidate.score.saturating_mul(5) >= weighed.saturating_mul(3) {
         candidate.element
     } else {
@@ -1659,6 +1768,26 @@ mod tests {
                 .name(),
             "main"
         );
+    }
+
+    #[test]
+    fn main_with_page_h1_above_headingless_article_is_kept() {
+        let body = prose(4);
+        let document = Html::parse_document(&format!(
+            r#"<main><div class="page-title"><h1>UK bank holidays</h1></div><section><article><h2>Upcoming</h2>{body}</article></section></main>"#
+        ));
+        assert_eq!(select(&document).value().name(), "main");
+    }
+
+    #[test]
+    fn custom_button_web_components_wrapping_button_are_chrome() {
+        let document = Html::parse_document(
+            r#"<main><mdn-language-always-redirect-button><button><span></span></button>Always switch to English</mdn-language-always-redirect-button><p>Body.</p></main>"#,
+        );
+        assert!(excluded(element(
+            &document,
+            "mdn-language-always-redirect-button"
+        )));
     }
 
     #[test]

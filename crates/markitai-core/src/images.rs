@@ -126,14 +126,302 @@ fn dimension(cfg: &Value, key: &str, fallback: u32) -> u32 {
         .min(u64::from(u32::MAX)) as u32
 }
 
-fn filtered(image: &DynamicImage, cfg: &Value) -> bool {
-    image.width() < dimension(cfg, "/image/filter/min_width", 50)
-        || image.height() < dimension(cfg, "/image/filter/min_height", 50)
-        || u64::from(image.width()) * u64::from(image.height())
+fn filtered_dims(width: u32, height: u32, cfg: &Value) -> bool {
+    width < dimension(cfg, "/image/filter/min_width", 50)
+        || height < dimension(cfg, "/image/filter/min_height", 50)
+        || u64::from(width) * u64::from(height)
             < cfg
                 .pointer("/image/filter/min_area")
                 .and_then(Value::as_u64)
                 .unwrap_or(5000)
+}
+
+fn filtered(image: &DynamicImage, cfg: &Value) -> bool {
+    filtered_dims(image.width(), image.height(), cfg)
+}
+
+/// Target extension when `encode_with_threads` is guaranteed to succeed for an
+/// already-validated image of displayed dimensions `(width, height)`. Used when
+/// encoded asset bytes will not be persisted, cached, or sent to a VLM, so
+/// Markdown rewrites, filtering, and warnings match 100% without dead resizing
+/// or re-encoding.
+fn fast_encodable_extension(
+    width: u32,
+    height: u32,
+    cfg: &Value,
+    force_png: bool,
+) -> Option<&'static str> {
+    let max_width = dimension(cfg, "/image/max_width", 1920).max(1);
+    let max_height = dimension(cfg, "/image/max_height", 99999).max(1);
+    let (out_w, out_h) = if !force_png && (width > max_width || height > max_height) {
+        resize::fit((width, height), max_width, max_height)
+    } else {
+        (width, height)
+    };
+    let format = if force_png {
+        "png"
+    } else {
+        cfg.pointer("/image/format")
+            .and_then(Value::as_str)
+            .unwrap_or("jpeg")
+    };
+    let pixels = u64::from(out_w).checked_mul(u64::from(out_h))?;
+    match format {
+        "png" => (pixels <= (tiff::MAX_ENCODED as u64) / 4).then_some("png"),
+        "webp" => (out_w <= 16_383 && out_h <= 16_383 && pixels <= (tiff::MAX_ENCODED as u64) / 4)
+            .then_some("webp"),
+        _ => (out_w <= 65_535 && out_h <= 65_535).then_some("jpg"),
+    }
+}
+
+const PNG_CRC_TABLES: [[u32; 256]; 4] = {
+    let mut tables = [[0u32; 256]; 4];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        tables[0][i] = c;
+        i += 1;
+    }
+    let mut t = 1;
+    while t < 4 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    for &chunk in chunks {
+        let word = crc ^ u32::from_le_bytes(chunk);
+        crc = PNG_CRC_TABLES[3][(word & 0xff) as usize]
+            ^ PNG_CRC_TABLES[2][((word >> 8) & 0xff) as usize]
+            ^ PNG_CRC_TABLES[1][((word >> 16) & 0xff) as usize]
+            ^ PNG_CRC_TABLES[0][(word >> 24) as usize];
+    }
+    for &b in remainder {
+        crc = PNG_CRC_TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// Validate complete PNG chunk framing and every critical chunk's CRC-32
+/// without inflating pixels when decoded pixels will not be retained.
+fn validate_png_structure(bytes: &[u8]) -> bool {
+    const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 8 + 12 + 13 + 12 || !bytes.starts_with(&SIG) {
+        return false;
+    }
+    let mut pos = 8usize;
+    let mut saw_ihdr = false;
+    let mut color_type = 0u8;
+    let mut has_plte = false;
+    let mut has_idat = false;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        if len > 0x7fff_ffff {
+            return false;
+        }
+        let Some(data_end) = pos.checked_add(8).and_then(|p| p.checked_add(len)) else {
+            return false;
+        };
+        let Some(chunk_end) = data_end.checked_add(4) else {
+            return false;
+        };
+        if chunk_end > bytes.len() {
+            return false;
+        }
+        let kind = &bytes[pos + 4..pos + 8];
+        if (kind[0] & 0x20) == 0 {
+            let expected_crc = u32::from_be_bytes(bytes[data_end..chunk_end].try_into().unwrap());
+            if png_crc32(&bytes[pos + 4..data_end]) != expected_crc {
+                return false;
+            }
+        }
+        if !saw_ihdr {
+            if kind != b"IHDR" || len != 13 {
+                return false;
+            }
+            color_type = bytes[pos + 8 + 9];
+            saw_ihdr = true;
+        } else if kind == b"PLTE" {
+            has_plte = true;
+        } else if kind == b"IDAT" {
+            has_idat = true;
+        } else if kind == b"IEND" {
+            return len == 0 && has_idat && (color_type != 3 || has_plte);
+        }
+        pos = chunk_end;
+    }
+    false
+}
+
+/// Validate complete JPEG marker framing (including progressive multi-scan
+/// streams) all the way to EOI (`FF D9`) after `JpegDecoder` header validation.
+fn validate_jpeg_structure(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return false;
+    }
+    let mut pos = 2usize;
+    let mut has_sof = false;
+    let mut has_sos = false;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return false;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return false;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        match marker {
+            0xD9 => return has_sof && has_sos,
+            0xD8 | 0x01 | 0xD0..=0xD7 => {}
+            0xDA => {
+                if pos + 2 > bytes.len() {
+                    return false;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return false;
+                }
+                pos += seg_len;
+                has_sos = true;
+                // Scan entropy-coded bytes using SIMD memchr until the next
+                // non-stuffed, non-restart marker.
+                loop {
+                    let Some(rel) = memchr::memchr(0xFF, &bytes[pos..]) else {
+                        return false;
+                    };
+                    let marker_start = pos + rel;
+                    let mut p = marker_start + 1;
+                    while p < bytes.len() && bytes[p] == 0xFF {
+                        p += 1;
+                    }
+                    if p >= bytes.len() {
+                        return false;
+                    }
+                    let next = bytes[p];
+                    if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                        pos = p + 1;
+                    } else {
+                        pos = marker_start;
+                        break;
+                    }
+                }
+            }
+            _ => {
+                if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+                    has_sof = true;
+                }
+                if pos + 2 > bytes.len() {
+                    return false;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return false;
+                }
+                pos += seg_len;
+            }
+        }
+    }
+    false
+}
+
+/// Fast header + structural integrity validation for JPEG and PNG when decoded
+/// pixel buffers will not be retained. Returns `None` for other formats so
+/// they take the full decode path.
+fn validate_fast_raster(bytes: &[u8]) -> Option<Result<(u32, u32, ImageFormat)>> {
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
+        return None;
+    }
+    let mut reader = ImageReader::with_format(ImageBytes::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PIXELS as u32);
+    limits.max_image_height = Some(MAX_PIXELS as u32);
+    limits.max_alloc = Some(MAX_DECODED);
+    reader.limits(limits);
+    let mut decoder = match reader.into_decoder() {
+        Ok(d) => d,
+        Err(e) => return Some(Err(error(e))),
+    };
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_PIXELS || decoder.total_bytes() > MAX_DECODED {
+        return Some(Err(error(
+            "decoded image exceeds native pixel/memory limits",
+        )));
+    }
+    let orientation = match decoder.orientation() {
+        Ok(o) => o,
+        Err(e) => return Some(Err(error(e))),
+    };
+    let intact = match format {
+        ImageFormat::Png => validate_png_structure(bytes),
+        ImageFormat::Jpeg => validate_jpeg_structure(bytes),
+        _ => unreachable!(),
+    };
+    if !intact {
+        // Fall back to full decode so any unusual or truncated file produces
+        // the exact same accept/reject verdict as `decode_without_orient`.
+        return None;
+    }
+    let (disp_w, disp_h) = if turned(orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Some(Ok((disp_w, disp_h, format)))
+}
+
+/// Decode and validate an image's pixel stream without applying pixel rotation
+/// when only its displayed dimensions, format, and validity are needed.
+fn decode_without_orient(bytes: &[u8]) -> Result<(DynamicImage, u32, u32, DecodedFormat)> {
+    if heif::signature(bytes) {
+        let decoded = heif::decode(bytes)?;
+        let (w, h) = (decoded.image.width(), decoded.image.height());
+        return Ok((decoded.image, w, h, DecodedFormat::Heif(decoded.info)));
+    }
+    let mut reader = ImageReader::new(ImageBytes::new(bytes)).with_guessed_format()?;
+    let format = reader
+        .format()
+        .ok_or_else(|| error("unrecognized image format"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PIXELS as u32);
+    limits.max_image_height = Some(MAX_PIXELS as u32);
+    limits.max_alloc = Some(MAX_DECODED);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(error)?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(error("decoded image exceeds 32 million pixels"));
+    }
+    let orientation = decoder.orientation().map_err(error)?;
+    let image = DynamicImage::from_decoder(decoder).map_err(error)?;
+    let (disp_w, disp_h) = if turned(orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Ok((image, disp_w, disp_h, DecodedFormat::Raster(format)))
 }
 
 /// Whether `image` is 8-bit RGBA with every pixel fully opaque.
@@ -431,7 +719,20 @@ fn notice(doc: &mut Document, message: &str) {
 /// Only an actual image use needs a separate preview of an original download;
 /// ordinary CID pictures still have one prepared asset. This provenance comes
 /// from the mail parser, never from a Markdown string or a filename suffix.
+#[cfg(test)]
 pub(crate) fn prepare_mail_assets(doc: &mut Document, cfg: &Value, originals: &HashSet<String>) {
+    prepare_mail_assets_with_mode(doc, cfg, originals, true);
+}
+
+pub(crate) fn prepare_mail_assets_with_mode(
+    doc: &mut Document,
+    cfg: &Value,
+    originals: &HashSet<String>,
+    retain_bytes: bool,
+) {
+    if doc.assets.is_empty() {
+        return;
+    }
     let references = output_profiles::image_references(&doc.markdown);
     let image_names: HashSet<_> = references
         .iter()
@@ -522,7 +823,7 @@ pub(crate) fn prepare_mail_assets(doc: &mut Document, cfg: &Value, originals: &H
         .collect();
     prepared.markdown =
         output_profiles::rewrite_image_uri_targets(&prepared.markdown, &image_copies);
-    prepare_assets(&mut prepared, cfg);
+    prepare_assets_with_mode(&mut prepared, cfg, retain_bytes);
     downloads.extend(prepared.assets);
     doc.assets = downloads;
     doc.markdown = prepared.markdown;
@@ -544,15 +845,72 @@ enum Outcome {
 }
 
 /// `None` when the image cannot be decoded within the native limits.
-fn convert(bytes: &[u8], cfg: &Value) -> Option<Converted> {
-    convert_with_threads(bytes, cfg, resize::Workers::Scoped(4))
+fn convert(bytes: &[u8], cfg: &Value, retain_bytes: bool) -> Option<Converted> {
+    convert_with_threads(bytes, cfg, resize::Workers::Scoped(4), retain_bytes)
 }
 
 fn convert_with_threads(
     bytes: &[u8],
     cfg: &Value,
     resize_threads: resize::Workers,
+    retain_bytes: bool,
 ) -> Option<Converted> {
+    if !retain_bytes {
+        if let Some(validated) = validate_fast_raster(bytes) {
+            let (width, height, format) = validated.ok()?;
+            if filtered_dims(width, height, cfg) {
+                return Some(Converted {
+                    heif: None,
+                    outcome: Outcome::Filtered,
+                });
+            }
+            let compress = config::enabled(cfg, "/image/compress");
+            if !compress {
+                return Some(Converted {
+                    heif: None,
+                    outcome: Outcome::Relabeled(format.extensions_str()[0]),
+                });
+            }
+            if let Some(ext) = fast_encodable_extension(width, height, cfg, false) {
+                return Some(Converted {
+                    heif: None,
+                    outcome: Outcome::Encoded(Vec::new(), ext),
+                });
+            }
+        }
+        let (image, width, height, format) = decode_without_orient(bytes).ok()?;
+        let (heif, raster) = match format {
+            DecodedFormat::Heif(info) => (Some(info), None),
+            DecodedFormat::Raster(format) => (None, Some(format)),
+        };
+        if filtered_dims(width, height, cfg) {
+            return Some(Converted {
+                heif,
+                outcome: Outcome::Filtered,
+            });
+        }
+        let compress = config::enabled(cfg, "/image/compress");
+        let outcome = match raster {
+            Some(format) if !compress => Outcome::Relabeled(format.extensions_str()[0]),
+            _ => {
+                if let Some(ext) = fast_encodable_extension(width, height, cfg, !compress) {
+                    Outcome::Encoded(Vec::new(), ext)
+                } else {
+                    match encode_with_threads(
+                        &image,
+                        cfg,
+                        !compress,
+                        tiff::MAX_ENCODED,
+                        resize_threads,
+                    ) {
+                        Ok((_, extension, _)) => Outcome::Encoded(Vec::new(), extension),
+                        Err(_) => Outcome::EncodeFailed,
+                    }
+                }
+            }
+        };
+        return Some(Converted { heif, outcome });
+    }
     let (image, format) = decode(bytes).ok()?;
     let (heif, raster) = match format {
         DecodedFormat::Heif(info) => (Some(info), None),
@@ -580,12 +938,28 @@ fn convert_with_threads(
 /// resampling of individual rows share this budget.
 const CONVERT_THREADS: usize = 8;
 
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+fn shared_image_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    static POOL: std::sync::OnceLock<Option<std::sync::Arc<rayon::ThreadPool>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let budget = crate::available_parallelism().min(CONVERT_THREADS);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(budget)
+            .build()
+            .ok()
+            .map(std::sync::Arc::new)
+    })
+    .clone()
+}
+
 /// The conversions of the assets that will reach [`convert`], by index, made
 /// on several threads, along with the SHA-256 digests already computed for
 /// deduplication so `prepare_assets` does not hash every image twice.
 fn convert_ahead(
     assets: &[Asset],
     cfg: &Value,
+    retain_bytes: bool,
 ) -> (HashMap<usize, Option<Converted>>, HashMap<usize, [u8; 32]>) {
     let deduplicate = config::enabled(cfg, "/image/filter/deduplicate");
     let mut seen = HashSet::new();
@@ -596,11 +970,16 @@ fn convert_ahead(
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        if !(is_image_extension(extension)
-            || image::guess_format(&asset.bytes).is_ok()
-            || heif::signature(&asset.bytes))
+        let guessed = image::guess_format(&asset.bytes).ok();
+        let is_heif = guessed.is_none() && heif::signature(&asset.bytes);
+        if !(is_image_extension(extension) || guessed.is_some() || is_heif)
             || tiff::signature(&asset.bytes)
         {
+            continue;
+        }
+        // Skip vector SVGs before spawning decode work; prepare_assets keeps
+        // them as-is without raster decoding.
+        if guessed.is_none() && !is_heif && svg::is_svg(&asset.bytes) {
             continue;
         }
         if deduplicate {
@@ -629,7 +1008,12 @@ fn convert_ahead(
     let done = std::sync::Mutex::new(HashMap::with_capacity(todo.len()));
     let work = |resize_threads: resize::Workers| {
         while let Some(&index) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            let converted = convert_with_threads(&assets[index].bytes, cfg, resize_threads.clone());
+            let converted = convert_with_threads(
+                &assets[index].bytes,
+                cfg,
+                resize_threads.clone(),
+                retain_bytes,
+            );
             done.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(index, converted);
@@ -647,13 +1031,16 @@ fn convert_ahead(
         });
     };
     #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
-    if config::enabled(cfg, "/image/compress")
-        && let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(budget).build()
-    {
-        let pool = std::sync::Arc::new(pool);
+    if let Some(pool) = shared_image_pool() {
+        let resize_mode = if retain_bytes && config::enabled(cfg, "/image/compress") {
+            resize::Workers::Pool(pool.clone())
+        } else {
+            resize::Workers::Scoped(1)
+        };
         pool.scope(|scope| {
             for _ in 0..workers {
-                scope.spawn(|_| work(resize::Workers::Pool(pool.clone())));
+                let resize_mode = resize_mode.clone();
+                scope.spawn(move |_| work(resize_mode));
             }
         });
     } else {
@@ -728,13 +1115,22 @@ fn trim_page(png: Vec<u8>) -> Vec<u8> {
 /// process of its own.
 const MAX_METAFILES: usize = 20;
 
+#[cfg(test)]
 pub(crate) fn prepare_assets(doc: &mut Document, cfg: &Value) {
-    let mut prepared = Vec::with_capacity(doc.assets.len());
+    prepare_assets_with_mode(doc, cfg, true);
+}
+
+pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_bytes: bool) {
+    if doc.assets.is_empty() {
+        return;
+    }
+    let mut prepared = Vec::with_capacity(if retain_bytes { doc.assets.len() } else { 0 });
     let mut seen: HashMap<_, String> = HashMap::new();
     let mut replacements = HashMap::with_capacity(doc.assets.len());
     let assets = std::mem::take(&mut doc.assets);
-    let (mut ahead, mut digests) = convert_ahead(&assets, cfg);
+    let (mut ahead, mut digests) = convert_ahead(&assets, cfg, retain_bytes);
     let mut metafiles = 0;
+    let mut libreoffice_available: Option<bool> = None;
     for (index, mut asset) in assets.into_iter().enumerate() {
         let from = format!(".markitai/assets/{}", asset.name);
         let mut metafile_rewritten = false;
@@ -743,7 +1139,7 @@ pub(crate) fn prepare_assets(doc: &mut Document, cfg: &Value) {
         // Without it the file is kept as it was, with no notice.
         if let Some(kind) = metafile(&asset.bytes)
             && metafiles < MAX_METAFILES
-            && crate::office_render::available()
+            && *libreoffice_available.get_or_insert_with(crate::office_render::available)
         {
             metafiles += 1;
             match crate::office_render::metafile_png(&asset.bytes, kind) {
@@ -816,7 +1212,7 @@ pub(crate) fn prepare_assets(doc: &mut Document, cfg: &Value) {
         }
         let converted = ahead
             .remove(&index)
-            .unwrap_or_else(|| convert(&asset.bytes, cfg));
+            .unwrap_or_else(|| convert(&asset.bytes, cfg, retain_bytes));
         let Some(Converted { heif, outcome }) = converted else {
             notice(
                 doc,
@@ -866,10 +1262,20 @@ pub(crate) fn prepare_assets(doc: &mut Document, cfg: &Value) {
     doc.assets = prepared;
 }
 
+#[cfg(test)]
 pub(crate) fn extract(
     path: &Path,
     cfg: &Value,
     local_ocr: bool,
+) -> Result<(Document, Vec<VisionImage>)> {
+    extract_with_mode(path, cfg, local_ocr, true)
+}
+
+pub(crate) fn extract_with_mode(
+    path: &Path,
+    cfg: &Value,
+    local_ocr: bool,
+    retain_bytes: bool,
 ) -> Result<(Document, Vec<VisionImage>)> {
     // The shared input policy bounds ordinary files. A growing input cannot
     // bypass that ceiling while being read.
@@ -879,7 +1285,7 @@ pub(crate) fn extract(
         return extract_tiff(path, bytes, cfg, local_ocr);
     }
     if heif::signature(&bytes) {
-        return extract_heif(path, &bytes, cfg, local_ocr);
+        return extract_heif(path, &bytes, cfg, local_ocr, retain_bytes);
     }
     let (mut doc, pixels, labels) = if vector(&bytes, path) {
         let mut doc = image_document(path, "image.svg", bytes);
@@ -893,6 +1299,45 @@ pub(crate) fn extract(
         // scale, without encoding a separate, unused vision-model PNG.
         let (pixels, labels) = svg::render_for_ocr(source)?;
         (doc, pixels, labels)
+    } else if local_ocr && !retain_bytes {
+        // When assets will not be written or enriched, local OCR only needs
+        // the decoded pixels and the resulting asset filename; skip dead
+        // Lanczos3 resizing and JPEG/PNG re-encoding.
+        let (pixels, format) = if tiff::signature(&bytes) {
+            (
+                tiff::Pages::new(&bytes)?.decode(0)?,
+                DecodedFormat::Raster(ImageFormat::Tiff),
+            )
+        } else {
+            decode(&bytes)?
+        };
+        if !tiff::signature(&bytes) {
+            crate::ocr::check_input_size(&bytes)?;
+        }
+        let preserve = !config::enabled(cfg, "/image/compress");
+        let ext = if preserve
+            && matches!(
+                format,
+                DecodedFormat::Raster(
+                    ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+                )
+            ) {
+            match format {
+                DecodedFormat::Raster(ImageFormat::Jpeg) => "jpg",
+                DecodedFormat::Raster(ImageFormat::WebP) => "webp",
+                DecodedFormat::Raster(ImageFormat::Gif) => "gif",
+                _ => "png",
+            }
+        } else if let Some(ext) =
+            fast_encodable_extension(pixels.width(), pixels.height(), cfg, preserve)
+        {
+            ext
+        } else {
+            let (_, _, mime) = encode(&pixels, cfg, preserve)?;
+            mime_extension(mime)
+        };
+        let name = format!("image.{ext}");
+        (image_document(path, &name, Vec::new()), pixels, Vec::new())
     } else {
         let (image, pixels) = raster_vision(&bytes, cfg)?;
         let name = format!("image.{}", mime_extension(image.mime));
@@ -1104,14 +1549,28 @@ fn extract_heif(
     bytes: &[u8],
     cfg: &Value,
     local_ocr: bool,
+    retain_bytes: bool,
 ) -> Result<(Document, Vec<VisionImage>)> {
     let decoded = heif::decode(bytes)?;
-    let (encoded, extension, mime) = encode(
-        &decoded.image,
-        cfg,
-        !config::enabled(cfg, "/image/compress"),
-    )?;
-    let mut doc = image_document(path, &format!("image.{extension}"), encoded.clone());
+    let preserve = !config::enabled(cfg, "/image/compress");
+    let (encoded, extension, mime) = if local_ocr
+        && !retain_bytes
+        && let Some(ext) =
+            fast_encodable_extension(decoded.image.width(), decoded.image.height(), cfg, preserve)
+    {
+        (Vec::new(), ext, "")
+    } else {
+        encode(&decoded.image, cfg, preserve)?
+    };
+    let vision = if local_ocr {
+        Vec::new()
+    } else {
+        vec![VisionImage {
+            mime,
+            bytes: encoded.clone(),
+        }]
+    };
+    let mut doc = image_document(path, &format!("image.{extension}"), encoded);
     doc.metadata
         .insert("format".into(), decoded.info.format.into());
     doc.metadata
@@ -1142,13 +1601,7 @@ fn extract_heif(
         ocr_metadata(&mut doc, cfg);
         Ok((doc, Vec::new()))
     } else {
-        Ok((
-            doc,
-            vec![VisionImage {
-                mime,
-                bytes: encoded,
-            }],
-        ))
+        Ok((doc, vision))
     }
 }
 
@@ -2337,6 +2790,48 @@ mod tests {
             assert_eq!(decoded, through_cursor, "{format:?}");
             assert_eq!((decoded.width(), decoded.height()), (37, 23), "{format:?}");
         }
+    }
+
+    #[test]
+    fn non_retaining_asset_preparation_matches_retaining_markdown_and_warnings() {
+        let cfg = config::defaults();
+        let big = DynamicImage::ImageRgb8(RgbImage::from_fn(200, 150, |x, y| {
+            Rgb([(x % 255) as u8, (y % 255) as u8, 42])
+        }));
+        let mut big_png = Cursor::new(Vec::new());
+        big.write_to(&mut big_png, ImageFormat::Png).unwrap();
+        let big_bytes = big_png.into_inner();
+
+        let tiny = DynamicImage::ImageRgb8(RgbImage::from_fn(10, 10, |_, _| Rgb([1, 2, 3])));
+        let mut tiny_png = Cursor::new(Vec::new());
+        tiny.write_to(&mut tiny_png, ImageFormat::Png).unwrap();
+        let tiny_bytes = tiny_png.into_inner();
+
+        let truncated = big_bytes[..big_bytes.len() / 2].to_vec();
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'></svg>".to_vec();
+
+        let make_doc = || {
+            Document {
+            markdown: "![](.markitai/assets/a.png)\n![](.markitai/assets/dup.png)\n![](.markitai/assets/tiny.png)\n![](.markitai/assets/bad.png)\n![](.markitai/assets/vec.svg)\n".into(),
+            assets: vec![
+                Asset { name: "a.png".into(), bytes: big_bytes.clone() },
+                Asset { name: "dup.png".into(), bytes: big_bytes.clone() },
+                Asset { name: "tiny.png".into(), bytes: tiny_bytes.clone() },
+                Asset { name: "bad.png".into(), bytes: truncated.clone() },
+                Asset { name: "vec.svg".into(), bytes: svg.clone() },
+            ],
+            ..Default::default()
+        }
+        };
+
+        let mut retained = make_doc();
+        prepare_assets_with_mode(&mut retained, &cfg, true);
+
+        let mut fast = make_doc();
+        prepare_assets_with_mode(&mut fast, &cfg, false);
+
+        assert_eq!(fast.markdown, retained.markdown);
+        assert_eq!(fast.warnings, retained.warnings);
     }
 }
 

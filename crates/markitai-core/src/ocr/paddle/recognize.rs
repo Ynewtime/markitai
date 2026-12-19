@@ -203,6 +203,36 @@ pub(super) fn cut(image: &RgbImage, corners: &[[f32; 2]; 4]) -> Result<RgbImage>
     if u64::from(width) * u64::from(height) > crate::images::MAX_PIXELS {
         return Err(failure("a text region exceeds the pixel limit"));
     }
+    let (iw, ih) = image.dimensions();
+    let [c0, c1, c2, c3] = *corners;
+    // Fast path for upright axis-aligned integer rectangles completely inside
+    // the image: bilinear sampling at exact integer pixel coordinates is a
+    // direct row copy with bit-for-bit identical output.
+    if c0[1] == c1[1]
+        && c2[1] == c3[1]
+        && c0[0] == c3[0]
+        && c1[0] == c2[0]
+        && c0[0] >= 0.0
+        && c0[1] >= 0.0
+        && c0[0].fract() == 0.0
+        && c0[1].fract() == 0.0
+        && c1[0] - c0[0] == width as f32
+        && c3[1] - c0[1] == height as f32
+    {
+        let (x0, y0) = (c0[0] as u32, c0[1] as u32);
+        if x0.saturating_add(width) <= iw && y0.saturating_add(height) <= ih {
+            let src = image.as_raw();
+            let src_stride = iw as usize * 3;
+            let dst_stride = width as usize * 3;
+            let mut out = vec![0u8; dst_stride * height as usize];
+            for y in 0..height as usize {
+                let s = (y0 as usize + y) * src_stride + x0 as usize * 3;
+                let d = y * dst_stride;
+                out[d..d + dst_stride].copy_from_slice(&src[s..s + dst_stride]);
+            }
+            return Ok(RgbImage::from_raw(width, height, out).expect("crop fills buffer"));
+        }
+    }
     let target = [
         [0.0, 0.0],
         [width as f32, 0.0],
@@ -211,7 +241,6 @@ pub(super) fn cut(image: &RgbImage, corners: &[[f32; 2]; 4]) -> Result<RgbImage>
     ];
     let transform = perspective(&target, corners)
         .ok_or_else(|| failure("a text region has degenerate corners"))?;
-    let (iw, ih) = image.dimensions();
     let pixels = image.as_raw().as_chunks::<3>().0;
     let sample = |x: f64, y: f64| -> Rgb<u8> {
         let x = x.clamp(0.0, f64::from(iw - 1));

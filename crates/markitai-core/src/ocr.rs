@@ -1038,8 +1038,44 @@ fn assemble_with(
         })
         .and_then(|pixels| Some((page::Page::new(pixels.image)?, pixels.figures)));
     if let Some((page, _)) = &page {
-        for line in &mut lines {
-            line.marks = page.marks(line);
+        let threads = crate::available_parallelism().min(8);
+        if lines.len() >= 16 && threads > 1 {
+            let chunk = lines.len().div_ceil(threads);
+            #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+            if let Some(pool) = paddle::pool() {
+                use rayon::prelude::*;
+                pool.install(|| {
+                    lines.par_chunks_mut(chunk).for_each(|slice| {
+                        for line in slice {
+                            line.marks = page.marks(line);
+                        }
+                    });
+                });
+            } else {
+                std::thread::scope(|scope| {
+                    for slice in lines.chunks_mut(chunk) {
+                        scope.spawn(move || {
+                            for line in slice {
+                                line.marks = page.marks(line);
+                            }
+                        });
+                    }
+                });
+            }
+            #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
+            std::thread::scope(|scope| {
+                for slice in lines.chunks_mut(chunk) {
+                    scope.spawn(move || {
+                        for line in slice {
+                            line.marks = page.marks(line);
+                        }
+                    });
+                }
+            });
+        } else {
+            for line in &mut lines {
+                line.marks = page.marks(line);
+            }
         }
     }
     let sizes = sizes(&lines);

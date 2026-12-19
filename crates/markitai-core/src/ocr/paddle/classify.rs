@@ -12,10 +12,20 @@ pub(super) const SURE: f32 = 0.9;
 
 /// The classifier's input for one line, as BGR planes normalized to [-1, 1]
 /// on a [`WIDTH`]-pixel input padded with zeros.
+#[cfg(test)]
 pub(super) fn input(line: &RgbImage) -> Vec<f32> {
+    let mut data = vec![0.0f32; (3 * HEIGHT * WIDTH) as usize];
+    write_input(&mut data, line);
+    data
+}
+
+/// Write one line's classifier input directly into a pre-zeroed BGR plane
+/// buffer of length `3 * HEIGHT * WIDTH`.
+pub(super) fn write_input(dst: &mut [f32], line: &RgbImage) {
     let (w, h) = line.dimensions();
     let scaled = ((HEIGHT as f32 * w as f32 / h.max(1) as f32).ceil() as u32).clamp(1, WIDTH);
-    super::planes(&super::resize(line, scaled, HEIGHT), WIDTH, HEIGHT)
+    let pixels = super::resize(line, scaled, HEIGHT);
+    super::write_planes(dst, &pixels, WIDTH, 0);
 }
 
 /// Whether each line of a batch is upside down, from the classifier's

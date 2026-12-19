@@ -111,22 +111,46 @@ fn write_planes(data: &mut [f32], image: &RgbImage, width: u32, top: u32) {
     if len == 0 {
         return;
     }
-    let rows = (plane / w).saturating_sub(top as usize);
-    for (y, row) in image
-        .as_raw()
-        .chunks_exact(image.width() as usize * 3)
-        .take(rows)
-        .enumerate()
-    {
-        let start = (top as usize + y) * w;
-        let b = &mut blue[start..start + len];
-        let g = &mut green[start..start + len];
-        let r = &mut red[start..start + len];
-        for (i, &[red, green, blue]) in row.as_chunks::<3>().0[..len].iter().enumerate() {
-            b[i] = detect::normalize(blue);
-            g[i] = detect::normalize(green);
-            r[i] = detect::normalize(red);
+    let src_stride = image.width() as usize * 3;
+    let avail_rows = (plane / w).saturating_sub(top as usize);
+    let rows = avail_rows.min(image.height() as usize);
+    if rows == 0 {
+        return;
+    }
+    let top_off = top as usize * w;
+    let b_slice = &mut blue[top_off..top_off + rows * w];
+    let g_slice = &mut green[top_off..top_off + rows * w];
+    let r_slice = &mut red[top_off..top_off + rows * w];
+    let raw = &image.as_raw()[..rows * src_stride];
+    let fill_rows = |src: &[u8], b_out: &mut [f32], g_out: &mut [f32], r_out: &mut [f32]| {
+        for (((row, b), g), r) in src
+            .chunks_exact(src_stride)
+            .zip(b_out.chunks_exact_mut(w))
+            .zip(g_out.chunks_exact_mut(w))
+            .zip(r_out.chunks_exact_mut(w))
+        {
+            for (i, &[red, green, blue]) in row.as_chunks::<3>().0[..len].iter().enumerate() {
+                b[i] = detect::normalize(blue);
+                g[i] = detect::normalize(green);
+                r[i] = detect::normalize(red);
+            }
         }
+    };
+    if rows * len >= 256 * 1024
+        && let Some(pool) = pool()
+    {
+        use rayon::prelude::*;
+        let bands = super::thread_budget().min(rows).max(1);
+        let band_rows = rows.div_ceil(bands);
+        pool.install(|| {
+            raw.par_chunks(band_rows * src_stride)
+                .zip(b_slice.par_chunks_mut(band_rows * w))
+                .zip(g_slice.par_chunks_mut(band_rows * w))
+                .zip(r_slice.par_chunks_mut(band_rows * w))
+                .for_each(|(((src, b), g), r)| fill_rows(src, b, g, r));
+        });
+    } else {
+        fill_rows(raw, b_slice, g_slice, r_slice);
     }
 }
 
@@ -274,27 +298,56 @@ fn run(plan: &Plan, shape: &[usize], data: Vec<f32>, name: &str) -> Result<Predi
             data.len()
         )));
     }
-    let input = || {
-        let tensor = Tensor {
-            name: input_name.clone(),
-            shape: shape.iter().map(|&d| d as i64).collect(),
-            dtype: DType::F32,
-            f32: F32Buf::from_vec(&data),
-            i64: Vec::new(),
-        };
-        vec![(input_name.clone(), tensor)]
-    };
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let Some(accelerator) = &plan.metal
-        && let Some(prediction) = accelerator.run(input, shape)
-    {
-        return Ok(prediction);
+    if let Some(accelerator) = &plan.metal {
+        let input = || {
+            let tensor = Tensor {
+                name: input_name.clone(),
+                shape: shape.iter().map(|&d| d as i64).collect(),
+                dtype: DType::F32,
+                f32: F32Buf::from_vec(&data),
+                i64: Vec::new(),
+            };
+            vec![(input_name.clone(), tensor)]
+        };
+        if let Some(prediction) = accelerator.run(input, shape) {
+            return Ok(prediction);
+        }
     }
-    let inputs = input();
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let _ = input_name;
+    let buf = F32Buf::from_vec(&data);
     drop(data);
+    run_cpu(plan, shape, buf, name)
+}
+
+/// Run a session directly on the CPU executor from an owned `F32Buf`.
+fn run_cpu(plan: &Plan, shape: &[usize], data: F32Buf, name: &str) -> Result<Prediction> {
+    init_threads();
+    let input_name = plan
+        .cpu
+        .graph
+        .inputs
+        .first()
+        .ok_or_else(|| failure(&format!("the model {name} declares no input")))?
+        .clone();
+    let expected_len: usize = shape.iter().product();
+    if data.len() != expected_len {
+        return Err(failure(&format!(
+            "cannot pass an input to {name}: shape {shape:?} expects {expected_len} floats, got {}",
+            data.len()
+        )));
+    }
+    let tensor = Tensor {
+        name: input_name.clone(),
+        shape: shape.iter().map(|&d| d as i64).collect(),
+        dtype: DType::F32,
+        f32: data,
+        i64: Vec::new(),
+    };
     let output = plan
         .cpu
-        .run(inputs)
+        .run(vec![(input_name, tensor)])
         .map_err(|error| engine_error(&format!("the model {name} failed"), error))?
         .into_iter()
         .next()
@@ -324,12 +377,50 @@ impl Detector {
         let _turn = DetectionTurn::take();
         let layout = detect::Layout::of(image.width(), image.height());
         let shape = [1, 3, layout.height as usize, layout.width as usize];
-        let data = detect::input(image, &layout);
+        let data = detect::input_buf(image, &layout);
+        let prediction = {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let mut metal_result = None;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let mut remaining = Some(data);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(accelerator) = &self.session.metal
+                && accelerator.active()
+                && let Some(input_name) = self.session.cpu.graph.inputs.first().cloned()
+            {
+                let buf = remaining.take().expect("buffer available");
+                metal_result = accelerator.run(
+                    || {
+                        vec![(
+                            input_name.clone(),
+                            Tensor {
+                                name: input_name,
+                                shape: shape.map(|d| d as i64).to_vec(),
+                                dtype: DType::F32,
+                                f32: buf,
+                                i64: Vec::new(),
+                            },
+                        )]
+                    },
+                    &shape,
+                );
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            match metal_result {
+                Some(pred) => pred,
+                None => {
+                    let buf = remaining.unwrap_or_else(|| detect::input_buf(image, &layout));
+                    run_cpu(&self.session, &shape, buf, DETECTOR)?
+                }
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            run_cpu(&self.session, &shape, data, DETECTOR)?
+        };
         let Prediction {
             values: map,
             shape: out,
             ..
-        } = run(&self.session, &shape, data, DETECTOR)?;
+        } = prediction;
         if !detection_shape(&out, map.len(), layout.width, layout.height) {
             return Err(failure("detection model returned a map of the wrong size"));
         }
@@ -343,7 +434,7 @@ impl Detector {
 
 /// The one pool of compute threads OCR uses for concurrent line/batch work,
 /// bounded by [`super::thread_budget`]. `None` on a single thread.
-fn pool() -> Option<&'static Arc<rayon::ThreadPool>> {
+pub(super) fn pool() -> Option<&'static Arc<rayon::ThreadPool>> {
     static POOL: OnceLock<Option<Arc<rayon::ThreadPool>>> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = super::thread_budget();
@@ -678,6 +769,14 @@ fn cuts(engine: &Engine, image: &RgbImage, reader: &'static str) -> Result<(Vec<
 /// `regions` of `image` cut out upright and direction-classified. Batches of
 /// lines are cut out and classified side by side.
 fn classified(classifier: &Plan, image: &RgbImage, regions: &[detect::Region]) -> Result<Vec<Cut>> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if !regions.is_empty()
+        && let Some(accelerator) = &classifier.metal
+        && accelerator.active()
+        && let Some(input_name) = classifier.cpu.graph.inputs.first().cloned()
+    {
+        return classified_metal(classifier, accelerator, &input_name, image, regions);
+    }
     let batches = spread(regions.len().div_ceil(classify::BATCH), |batch| {
         let start = batch * classify::BATCH;
         let regions = &regions[start..(start + classify::BATCH).min(regions.len())];
@@ -685,26 +784,111 @@ fn classified(classifier: &Plan, image: &RgbImage, regions: &[detect::Region]) -
             .iter()
             .map(|region| cut_of(image, region))
             .collect::<Result<Vec<Cut>>>()?;
-        let size = classify::BATCH * 3 * (classify::HEIGHT * classify::WIDTH) as usize;
-        let mut data = Vec::with_capacity(size);
-        for cut in &cuts {
-            data.extend(classify::input(&cut.image));
+        classify_cpu_cuts(classifier, &mut cuts)?;
+        Ok(cuts)
+    })?;
+    Ok(batches.into_iter().flatten().collect())
+}
+
+fn classify_cpu_cuts(classifier: &Plan, cuts: &mut [Cut]) -> Result<()> {
+    let stride = 3 * (classify::HEIGHT * classify::WIDTH) as usize;
+    let shape = [
+        classify::BATCH,
+        3,
+        classify::HEIGHT as usize,
+        classify::WIDTH as usize,
+    ];
+    for chunk in cuts.chunks_mut(classify::BATCH) {
+        let mut data = F32Buf::with_zeroed(classify::BATCH * stride);
+        for (dst, cut) in data.chunks_exact_mut(stride).zip(chunk.iter()) {
+            classify::write_input(dst, &cut.image);
         }
-        data.resize(size, 0.0);
+        let answers = run_cpu(classifier, &shape, data, CLASSIFIER)?.values;
+        let turned = classify::upside_down(&answers, chunk.len())?;
+        for (cut, over) in chunk.iter_mut().zip(turned) {
+            cut.flagged = over;
+        }
+    }
+    Ok(())
+}
+
+/// On Apple Silicon Metal, amortize GPU launch overhead by classifying up to 64
+/// lines per submission (~135 MiB arena, within the 192 MiB classifier budget)
+/// using exact chunk lengths so no padded rows waste GPU work.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn classified_metal(
+    classifier: &Plan,
+    accelerator: &metal::Accelerator,
+    input_name: &str,
+    image: &RgbImage,
+    regions: &[detect::Region],
+) -> Result<Vec<Cut>> {
+    const CLS_METAL_BATCH: usize = 64;
+    let mut cuts = spread(regions.len(), |i| cut_of(image, &regions[i]))?;
+    let stride = 3 * (classify::HEIGHT * classify::WIDTH) as usize;
+    let chunk_count = cuts.len().div_ceil(CLS_METAL_BATCH);
+    let mut prepared: Vec<F32Buf> = if chunk_count > 1 {
+        spread(chunk_count, |batch| {
+            let start = batch * CLS_METAL_BATCH;
+            let chunk = &cuts[start..(start + CLS_METAL_BATCH).min(cuts.len())];
+            let mut data = F32Buf::with_zeroed(chunk.len() * stride);
+            for (dst, cut) in data.chunks_exact_mut(stride).zip(chunk) {
+                classify::write_input(dst, &cut.image);
+            }
+            Ok(data)
+        })?
+    } else {
+        let mut data = F32Buf::with_zeroed(cuts.len() * stride);
+        if cuts.len() >= 8
+            && let Some(pool) = pool()
+        {
+            use rayon::prelude::*;
+            pool.install(|| {
+                data.par_chunks_exact_mut(stride)
+                    .zip(cuts.par_iter())
+                    .for_each(|(dst, cut)| {
+                        let _serial = SerialScope::enter();
+                        classify::write_input(dst, &cut.image);
+                    });
+            });
+        } else {
+            for (dst, cut) in data.chunks_exact_mut(stride).zip(&cuts) {
+                classify::write_input(dst, &cut.image);
+            }
+        }
+        vec![data]
+    };
+    for (chunk, data) in cuts.chunks_mut(CLS_METAL_BATCH).zip(prepared.drain(..)) {
         let shape = [
-            classify::BATCH,
+            chunk.len(),
             3,
             classify::HEIGHT as usize,
             classify::WIDTH as usize,
         ];
-        let answers = run(classifier, &shape, data, CLASSIFIER)?.values;
-        let turned = classify::upside_down(&answers, cuts.len())?;
-        for (cut, over) in cuts.iter_mut().zip(turned) {
-            cut.flagged = over;
+        if let Some(prediction) = accelerator.run(
+            || {
+                vec![(
+                    input_name.to_owned(),
+                    Tensor {
+                        name: input_name.to_owned(),
+                        shape: shape.map(|d| d as i64).to_vec(),
+                        dtype: DType::F32,
+                        f32: data,
+                        i64: Vec::new(),
+                    },
+                )]
+            },
+            &shape,
+        ) {
+            let turned = classify::upside_down(&prediction.values, chunk.len())?;
+            for (cut, over) in chunk.iter_mut().zip(turned) {
+                cut.flagged = over;
+            }
+        } else {
+            classify_cpu_cuts(classifier, chunk)?;
         }
-        Ok(cuts)
-    })?;
-    Ok(batches.into_iter().flatten().collect())
+    }
+    Ok(cuts)
 }
 
 /// One cut-out line read with `recognizer`: as cut, and also turned over

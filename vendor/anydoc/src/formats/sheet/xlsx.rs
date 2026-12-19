@@ -14,7 +14,7 @@ use crate::model::{
 };
 use crate::package::limits;
 use crate::package::relationships::{Relationships, read_rels, rel_type, rels_part_for};
-use crate::package::xml::{Element, ns};
+use crate::package::xml::{Element, FastMap, FastSet, ns};
 use crate::package::{Package, path};
 use crate::shared::assets::AssetSink;
 use crate::shared::header::resolve_header_rows;
@@ -379,10 +379,10 @@ pub(super) struct SheetContent {
     pub(super) drawings: Vec<u8>,
     /// Rendered text by zero-based (row, col); empty results are absent. A
     /// line break in a cell's text is `\n` (markitai).
-    pub(super) cells: HashMap<(u32, u32), String>,
+    pub(super) cells: FastMap<(u32, u32), String>,
     /// markitai: cells whose text is a formula, written because the cell
     /// caches no value.
-    pub(super) formulas: HashSet<(u32, u32)>,
+    pub(super) formulas: FastSet<(u32, u32)>,
     /// markitai: formulas without a cached value, shown or not (a shared
     /// formula's later cells carry no text of their own).
     pub(super) uncached_formulas: usize,
@@ -392,7 +392,7 @@ pub(super) struct SheetContent {
     pub(super) notes: Vec<(u32, u32, String)>,
     /// Form control checkboxes by the cell they are anchored in.
     pub(super) checkboxes: Checkboxes,
-    pub(super) hidden_rows: HashSet<u32>,
+    pub(super) hidden_rows: FastSet<u32>,
     /// Inclusive zero-based column ranges hidden by `cols/col` entries.
     pub(super) hidden_cols: Vec<(u32, u32)>,
     /// Inclusive zero-based merge regions (r1, c1, r2, c2), area > 1.
@@ -672,8 +672,8 @@ pub(super) fn build_table(mut sheet: SheetContent, slots: &mut u64) -> Result<Bu
         let b = map.partition_point(|&x| x <= hi);
         (a, b - a)
     };
-    let mut origins: HashMap<(usize, usize), (u32, u32)> = HashMap::new();
-    let mut covered: HashSet<(usize, usize)> = HashSet::new();
+    let mut origins: FastMap<(usize, usize), (u32, u32)> = FastMap::default();
+    let mut covered: FastSet<(usize, usize)> = FastSet::default();
     let mut expansion = 0u64;
     for &(mr1, mc1, mr2, mc2) in &sheet.merges {
         let (r0, rn) = visible_span(&row_map, mr1, mr2);
@@ -698,13 +698,18 @@ pub(super) fn build_table(mut sheet: SheetContent, slots: &mut u64) -> Result<Bu
         }
     }
 
-    let mut builder = GridBuilder::new();
+    let has_covered = !covered.is_empty();
+    let has_checkboxes = !sheet.checkboxes.is_empty();
+    let has_formulas = !sheet.formulas.is_empty();
+    let has_links = !sheet.links.is_empty();
+    let has_origins = !origins.is_empty();
+    let mut builder = GridBuilder::with_capacity(row_map.len());
     // A merge is real extent: trailing rows it covers stay in the grid.
     builder.keep_covered_tail();
     for (ri, &row) in row_map.iter().enumerate() {
-        builder.next_row();
+        builder.next_row_with_capacity(col_map.len());
         for (ci, &col) in col_map.iter().enumerate() {
-            if covered.contains(&(ri, ci)) {
+            if has_covered && covered.contains(&(ri, ci)) {
                 builder.covered();
                 continue;
             }
@@ -712,17 +717,17 @@ pub(super) fn build_table(mut sheet: SheetContent, slots: &mut u64) -> Result<Bu
             // table. A checkbox still owns the display of any shared cell.
             let at = (row, col);
             let value = sheet.cells.remove(&at);
-            let cell = if let Some(boxes) = sheet.checkboxes.remove(&at) {
+            let cell = if has_checkboxes && let Some(boxes) = sheet.checkboxes.remove(&at) {
                 Cell::from_inlines(cell_inlines(value, &boxes))
             } else if let Some(text) = value {
                 // markitai: a formula shown for its missing value reads as code, a
                 // line break stays one, and a linked cell is its link.
-                let mut inlines = if sheet.formulas.contains(&at) {
+                let mut inlines = if has_formulas && sheet.formulas.contains(&at) {
                     vec![Inline::Text { text, style: Style { code: true, ..Style::PLAIN } }]
                 } else {
                     cell_lines(text)
                 };
-                if let Some(url) = sheet.links.get(&at) {
+                if has_links && let Some(url) = sheet.links.get(&at) {
                     inlines = vec![Inline::Link {
                         content: inlines,
                         target: LinkTarget::External(url.clone()),
@@ -732,7 +737,7 @@ pub(super) fn build_table(mut sheet: SheetContent, slots: &mut u64) -> Result<Bu
             } else {
                 Cell::default()
             };
-            match origins.get(&(ri, ci)) {
+            match if has_origins { origins.get(&(ri, ci)) } else { None } {
                 Some(&(col_span, row_span)) => {
                     builder.place(Cell::spanning(cell.blocks, col_span, row_span))?
                 }

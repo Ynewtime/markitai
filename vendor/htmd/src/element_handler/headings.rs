@@ -24,7 +24,17 @@ pub(super) fn headings_handler(handlers: &dyn Handlers, element: Element) -> Opt
     } else {
         result.push_str(&"#".repeat(level as usize));
         result.push(' ');
-        result.push_str(content);
+        // Inside an ATX heading (`# ...`), a leading `1. ` can never start an
+        // ordered list, so undo the list-marker dot escape added by the text
+        // walker while leaving literally written `1\. ` (`1\\. `) intact.
+        let bytes = content.as_bytes();
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits) && content[digits..].starts_with("\\. ") {
+            result.push_str(&content[..digits]);
+            result.push_str(&content[digits + 1..]);
+        } else {
+            result.push_str(content);
+        }
         result.push_str("\n\n");
     }
     Some(result.into())

@@ -1264,64 +1264,78 @@ impl ToUnicodeCMap {
         }
     }
 
-    /// The destination the CMap holds for a code, whatever it says: a
-    /// `char_map` entry first, else the range the code falls in, else the
-    /// font's predefined reading of the code.
-    fn destination(&self, cid: u16) -> Option<String> {
-        // First check direct mappings
+    /// Zero-allocation version of [`Self::destination`] used in the hot
+    /// decode loops so decoding a PDF does not allocate a `String` per glyph.
+    fn destination_ref(&self, cid: u16) -> Option<DestRef<'_>> {
         if let Some(s) = self.char_map.get(&cid) {
-            return Some(s.clone());
+            return Some(DestRef::Str(s.as_str()));
         }
-
-        // Binary search through sorted ranges
         let idx = self
             .ranges
             .binary_search_by(|&(start, _, _)| start.cmp(&cid))
             .unwrap_or_else(|i| i);
-
-        // Check the range at idx (where start == cid)
         if idx < self.ranges.len() {
             let (start, end, base) = self.ranges[idx];
             if cid >= start && cid <= end {
                 let unicode = base + (cid - start) as u32;
                 if let Some(c) = char::from_u32(unicode) {
-                    return Some(c.to_string());
+                    return Some(DestRef::Char(c));
                 }
             }
         }
-
-        // Check the range before idx (cid may fall within a range that starts before it)
         if idx > 0 {
             let (start, end, base) = self.ranges[idx - 1];
             if cid >= start && cid <= end {
                 let unicode = base + (cid - start) as u32;
                 if let Some(c) = char::from_u32(unicode) {
-                    return Some(c.to_string());
+                    return Some(DestRef::Char(c));
                 }
             }
         }
-
         self.predefined
             .as_ref()
-            .and_then(|reading| reading.destination(u32::from(cid)))
+            .and_then(|reading| reading.destination_ref(u32::from(cid)))
     }
 
-    /// [`Self::lookup_code`] for a code of any length up to four bytes,
-    /// given by its value: a code past two bytes has no entry but the
-    /// font's predefined reading.
-    fn lookup_code_value(&self, value: u32) -> CodeMapping {
+    fn lookup_code_ref(&self, cid: u16) -> MappedRef<'_> {
+        match self.destination_ref(cid) {
+            Some(DestRef::Str(text)) if destination_is_control(text) => {
+                MappedRef::ControlDestination
+            }
+            Some(DestRef::Str(text)) => MappedRef::Str(text),
+            Some(DestRef::Char(ch)) if char_is_control_dest(ch) => MappedRef::ControlDestination,
+            Some(DestRef::Char(ch)) => MappedRef::Char(ch),
+            None => MappedRef::Unmapped,
+        }
+    }
+
+    fn lookup_code_value_ref(&self, value: u32) -> MappedRef<'_> {
         if let Ok(code) = u16::try_from(value) {
-            return self.lookup_code(code);
+            return self.lookup_code_ref(code);
         }
         match self
             .predefined
             .as_ref()
-            .and_then(|reading| reading.destination(value))
+            .and_then(|reading| reading.destination_ref(value))
         {
-            Some(text) if destination_is_control(&text) => CodeMapping::ControlDestination,
-            Some(text) => CodeMapping::Text(text),
-            None => CodeMapping::Unmapped,
+            Some(DestRef::Str(text)) if destination_is_control(text) => {
+                MappedRef::ControlDestination
+            }
+            Some(DestRef::Str(text)) => MappedRef::Str(text),
+            Some(DestRef::Char(ch)) if char_is_control_dest(ch) => MappedRef::ControlDestination,
+            Some(DestRef::Char(ch)) => MappedRef::Char(ch),
+            None => MappedRef::Unmapped,
         }
+    }
+
+    /// The destination the CMap holds for a code, whatever it says: a
+    /// `char_map` entry first, else the range the code falls in, else the
+    /// font's predefined reading of the code.
+    fn destination(&self, cid: u16) -> Option<String> {
+        self.destination_ref(cid).map(|d| match d {
+            DestRef::Str(s) => s.to_owned(),
+            DestRef::Char(c) => c.to_string(),
+        })
     }
 
     /// Per-byte CMap lookup without Latin-1 fallback.
@@ -1382,22 +1396,27 @@ impl ToUnicodeCMap {
         if let Some(reading) = self.predefined.as_deref() {
             return self.decode_codes(&reading.encoding.codespace, bytes, append);
         }
-        let mut result = String::new();
+        let mut result = String::with_capacity(bytes.len());
         let mut stats = CidDecodeStats::default();
         let mut contributing = 0usize;
         let mut control_destinations = 0u32;
+        let mut utf8_buf = [0u8; 4];
 
         if self.code_byte_length == 1 {
             // Single-byte codes: each byte is a code
             for &b in bytes {
                 stats.codes += 1;
                 let code = b as u16;
-                match self.lookup_code(code) {
-                    CodeMapping::Text(s) if !s.contains('\u{FFFD}') => {
-                        append(&mut result, &s);
+                match self.lookup_code_ref(code) {
+                    MappedRef::Str(s) if !s.contains('\u{FFFD}') => {
+                        append(&mut result, s);
                         contributing += 1;
                     }
-                    CodeMapping::ControlDestination => {
+                    MappedRef::Char(ch) if ch != '\u{FFFD}' => {
+                        append(&mut result, ch.encode_utf8(&mut utf8_buf));
+                        contributing += 1;
+                    }
+                    MappedRef::ControlDestination => {
                         result.push('\u{FFFD}');
                         contributing += 1;
                         stats.unmapped += 1;
@@ -1420,12 +1439,16 @@ impl ToUnicodeCMap {
                 if chunk.len() == 2 {
                     stats.codes += 1;
                     let cid = u16::from_be_bytes([chunk[0], chunk[1]]);
-                    match self.lookup_code(cid) {
-                        CodeMapping::Text(s) if !s.contains('\u{FFFD}') => {
-                            append(&mut result, &s);
+                    match self.lookup_code_ref(cid) {
+                        MappedRef::Str(s) if !s.contains('\u{FFFD}') => {
+                            append(&mut result, s);
                             contributing += 1;
                         }
-                        CodeMapping::ControlDestination => {
+                        MappedRef::Char(ch) if ch != '\u{FFFD}' => {
+                            append(&mut result, ch.encode_utf8(&mut utf8_buf));
+                            contributing += 1;
+                        }
+                        MappedRef::ControlDestination => {
                             result.push('\u{FFFD}');
                             contributing += 1;
                             stats.unmapped += 1;
@@ -1499,19 +1522,24 @@ impl ToUnicodeCMap {
         bytes: &[u8],
         mut append: impl FnMut(&mut String, &str),
     ) -> CidDecoding {
-        let mut text = String::new();
+        let mut text = String::with_capacity(bytes.len());
         let mut stats = CidDecodeStats::default();
         let mut contributing = 0usize;
+        let mut utf8_buf = [0u8; 4];
         for code in codespace.codes(bytes) {
             stats.codes += 1;
             let mapping = if code.valid {
-                self.lookup_code_value(code.value)
+                self.lookup_code_value_ref(code.value)
             } else {
-                CodeMapping::Unmapped
+                MappedRef::Unmapped
             };
             match mapping {
-                CodeMapping::Text(label) if !label.contains('\u{FFFD}') => {
-                    append(&mut text, &label);
+                MappedRef::Str(label) if !label.contains('\u{FFFD}') => {
+                    append(&mut text, label);
+                    contributing += 1;
+                }
+                MappedRef::Char(ch) if ch != '\u{FFFD}' => {
+                    append(&mut text, ch.encode_utf8(&mut utf8_buf));
                     contributing += 1;
                 }
                 _ => {
@@ -2839,10 +2867,28 @@ pub(crate) struct PredefinedReading {
 
 impl PredefinedReading {
     /// The destination of a code given by its value.
-    fn destination(&self, value: u32) -> Option<String> {
+    fn destination_ref(&self, value: u32) -> Option<DestRef<'_>> {
         let cid = *self.encoding.cids.get(&value)?;
-        self.collection.destination(cid)
+        self.collection.destination_ref(cid)
     }
+}
+
+enum DestRef<'a> {
+    Str(&'a str),
+    Char(char),
+}
+
+enum MappedRef<'a> {
+    Str(&'a str),
+    Char(char),
+    ControlDestination,
+    Unmapped,
+}
+
+#[inline]
+fn char_is_control_dest(ch: char) -> bool {
+    let code = ch as u32;
+    (code <= 0x1F && !matches!(code, 0x09 | 0x0A | 0x0D)) || code == 0x7F
 }
 
 /// A character collection's UCS2 CMap (CID to Unicode), held by CID: the
@@ -2858,15 +2904,23 @@ pub(crate) struct CollectionCMap {
 }
 
 impl CollectionCMap {
-    fn destination(&self, cid: u16) -> Option<String> {
+    fn destination_ref(&self, cid: u16) -> Option<DestRef<'_>> {
         if let Some(text) = self.sequences.get(&cid) {
-            return Some(text.clone());
+            return Some(DestRef::Str(text.as_str()));
         }
         self.chars
             .get(usize::from(cid))
             .copied()
             .filter(|&ch| ch != '\0')
-            .map(String::from)
+            .map(DestRef::Char)
+    }
+
+    #[cfg(test)]
+    fn destination(&self, cid: u16) -> Option<String> {
+        self.destination_ref(cid).map(|d| match d {
+            DestRef::Str(s) => s.to_owned(),
+            DestRef::Char(c) => c.to_string(),
+        })
     }
 
     fn set(&mut self, cid: u16, text: String) {

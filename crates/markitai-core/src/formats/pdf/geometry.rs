@@ -747,7 +747,7 @@ fn merge(mut edges: Vec<Edge>) -> Vec<Edge> {
     out
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Grid {
     /// Full-height borders for the top row only, if a second header
     /// row introduces additional divisions that run through the body.
@@ -759,7 +759,7 @@ pub(super) struct Grid {
 /// A table whose rows are bounded by matching horizontal rules (`ys`,
 /// ascending) across `[left, right]`, with optional internal full-height
 /// vertical dividers (`verticals`, ascending inside `(left, right)`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct HorizontalBand {
     pub left: f32,
     pub right: f32,
@@ -767,7 +767,7 @@ pub(super) struct HorizontalBand {
     pub verticals: Vec<f32>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct PageMarks {
     pub bullets: Vec<Mark>,
     /// Short, visible, horizontal rules in page coordinates (x0, x1, y).

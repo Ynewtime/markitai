@@ -130,8 +130,16 @@ impl GridBuilder {
         Self::default()
     }
 
+    pub fn with_capacity(rows: usize) -> Self {
+        Self { grid: Vec::with_capacity(rows), ..Self::default() }
+    }
+
     pub fn next_row(&mut self) {
         self.grid.push(Vec::new());
+    }
+
+    pub fn next_row_with_capacity(&mut self, cols: usize) {
+        self.grid.push(Vec::with_capacity(cols));
     }
 
     /// Treat covered positions as content when trimming trailing rows. A
@@ -152,6 +160,9 @@ impl GridBuilder {
     /// Materialize pending covered positions at the cursor, so the next
     /// placement lands on the first genuinely free column.
     fn skip_pending(&mut self, row: usize) {
+        if self.pending.is_empty() {
+            return;
+        }
         while let Some((origin_row, origin_col)) = self.pending.remove(&(row, self.grid[row].len()))
         {
             self.grid[row].push(CellSlot::Covered { origin_row, origin_col });
@@ -176,7 +187,17 @@ impl GridBuilder {
     /// The complete span area is charged against the expansion budget before
     /// any expansion happens; `ResourceLimit` when the budget is exceeded.
     pub fn place(&mut self, cell: Cell) -> Result<(), ConvertError> {
-        let area = (cell.col_span.max(1) as u64) * (cell.row_span.max(1) as u64);
+        let mut col_span = cell.col_span.max(1) as usize;
+        let mut row_span = cell.row_span.max(1) as usize;
+        if col_span == 1 && row_span == 1 {
+            let row = self.row_index();
+            if !self.pending.is_empty() {
+                self.skip_pending(row);
+            }
+            self.grid[row].push(CellSlot::Origin(Cell { col_span: 1, row_span: 1, ..cell }));
+            return Ok(());
+        }
+        let area = (col_span as u64) * (row_span as u64);
         self.expansion = self.expansion.saturating_add(area - 1);
         if self.expansion > limits::MAX_EXPANSION {
             return Err(ConvertError::ResourceLimit {
@@ -187,22 +208,22 @@ impl GridBuilder {
         let row = self.row_index();
         self.skip_pending(row);
         let col = self.grid[row].len();
-        let mut col_span = cell.col_span.max(1) as usize;
-        let mut row_span = cell.row_span.max(1) as usize;
         // Clamp the spans to positions this origin can actually own - an
         // overlap with an earlier span would break the exactly-once
         // invariant (the stored span must match the covered markers).
-        for dc in 1..col_span {
-            if self.pending.contains_key(&(row, col + dc)) {
-                col_span = dc;
-                break;
+        if !self.pending.is_empty() {
+            for dc in 1..col_span {
+                if self.pending.contains_key(&(row, col + dc)) {
+                    col_span = dc;
+                    break;
+                }
             }
-        }
-        'rows: for dr in 1..row_span {
-            for dc in 0..col_span {
-                if self.pending.contains_key(&(row + dr, col + dc)) {
-                    row_span = dr;
-                    break 'rows;
+            'rows: for dr in 1..row_span {
+                for dc in 0..col_span {
+                    if self.pending.contains_key(&(row + dr, col + dc)) {
+                        row_span = dr;
+                        break 'rows;
+                    }
                 }
             }
         }

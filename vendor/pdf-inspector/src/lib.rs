@@ -739,6 +739,36 @@ impl LoadedPdf {
         self.as_lopdf_loads.then_some(self.doc)
     }
 
+    /// Transfer the original objects together with cached font maps and
+    /// unchanged page runs so a follow-up pass after rewriting selected pages
+    /// does not serialize, re-parse, or re-decode untouched pages.
+    pub fn into_rewrite_parts(self) -> Option<RewriteParts> {
+        self.as_lopdf_loads.then(|| RewriteParts {
+            doc: self.doc,
+            page_count: self.page_count,
+            font_cmaps: self.font_cmaps.into_inner(),
+            runs: self.runs,
+        })
+    }
+
+    /// Reconstruct a [`LoadedPdf`] from rewritten [`RewriteParts`] (after
+    /// evicting every modified page via [`RewriteParts::evict_page`]).
+    pub fn from_rewrite_parts(parts: RewriteParts) -> Self {
+        let font_cmaps = std::cell::OnceCell::new();
+        if let Some(cmaps) = parts.font_cmaps {
+            let _ = font_cmaps.set(cmaps);
+        }
+        Self {
+            doc: parts.doc,
+            page_count: parts.page_count,
+            as_lopdf_loads: true,
+            font_cmaps,
+            runs: parts.runs,
+            styles: Default::default(),
+            pages: std::cell::OnceCell::new(),
+        }
+    }
+
     /// The document when it is exactly what `lopdf::Document::load_mem`
     /// makes of the same bytes, so a caller need not load them again for
     /// its own look at the objects. `None` when the loader read other
@@ -781,6 +811,35 @@ impl LoadedPdf {
             marks,
         )
         .map(|extraction| extraction.result)
+    }
+
+    /// Read the Markdown and diagnostics for only `pages` (0-indexed) while
+    /// still computing document-wide font statistics and folio decisions from
+    /// all pages' cached runs.
+    pub fn read_selected_pages_with_marks(
+        &self,
+        pages: &[u32],
+        marks: &dyn Fn(u32) -> Vec<painted_bullets::PaintedMark>,
+    ) -> Result<PageReadings, PdfError> {
+        let reading = extract_pages_markdown_from_doc(
+            &self.doc,
+            self.page_count,
+            self.font_cmaps(),
+            Some(&self.runs),
+            Some(pages),
+            &MarkdownOptions::default(),
+            false,
+            false,
+            false,
+            marks,
+        )?
+        .result;
+        Ok(PageReadings {
+            pages: reading.pages,
+            omitted_text_by_page: reading.omitted_text_by_page,
+            ocr_layer_by_page: reading.ocr_layer_by_page,
+            off_page_text_by_page: reading.off_page_text_by_page,
+        })
     }
 
     /// Read the full Markdown and diagnostics used by markitai's layout
@@ -904,6 +963,36 @@ impl LoadedPdf {
         prepared
             .text
             .is_some_and(|text| self.runs.keep_text(prepared.page, text))
+    }
+}
+
+/// Saved page-run cache temporarily detached from [`RewriteParts`] while a
+/// caller runs a probe extraction on modified pages.
+pub struct SavedPageRuns(extractor::PageRunCache);
+
+/// Cached document parts transferred from a first pass into a second pass
+/// after selective page rewrites.
+pub struct RewriteParts {
+    pub doc: Document,
+    page_count: u32,
+    font_cmaps: Option<FontCMaps>,
+    runs: extractor::PageRunCache,
+}
+
+impl RewriteParts {
+    /// Evict cached runs and OCR signals for a modified 1-indexed page.
+    pub fn evict_page(&self, page: u32) {
+        self.runs.remove_page(page);
+    }
+
+    /// Temporarily detach the cached Pass-1 runs, leaving an empty cache.
+    pub fn take_runs(&mut self) -> SavedPageRuns {
+        SavedPageRuns(std::mem::take(&mut self.runs))
+    }
+
+    /// Restore previously detached Pass-1 runs.
+    pub fn restore_runs(&mut self, saved: SavedPageRuns) {
+        self.runs = saved.0;
     }
 }
 
@@ -1810,11 +1899,24 @@ fn extract_pages_markdown_from_doc(
             (page_1idx, signals)
         })
         .collect();
-    let transcript_pages: HashSet<u32> = page_signals
+    let mut transcript_pages: HashSet<u32> = page_signals
         .iter()
         .filter(|(_, signals)| signals.ocr_layer.is_some())
         .map(|(&page, _)| page)
         .collect();
+    if pages.is_some() {
+        if let Some(runs) = runs {
+            for page_1idx in 1..=page_count {
+                if !transcript_pages.contains(&page_1idx)
+                    && runs
+                        .ocr_signals(page_1idx)
+                        .is_some_and(|signals| signals.ocr_layer.is_some())
+                {
+                    transcript_pages.insert(page_1idx);
+                }
+            }
+        }
+    }
     let ((all_items, all_rects, all_lines), page_thresholds, gid_pages, _page_rotations, _, off_page_text) =
         extractor::with_table_cells(table_cells, || {
             extractor::with_invisible_text_pages(transcript_pages.clone(), || {

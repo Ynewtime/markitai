@@ -141,9 +141,10 @@ impl<'a> Region<'a> {
             let index = region.nodes.len();
             let value = element.value();
             let name = value.name();
-            let title = heading(element) && plain;
-            let plain =
-                plain && !heading(element) && !(name == "a" && value.attribute("href").is_some());
+            let is_heading = heading(element);
+            let has_href = name == "a" && value.attribute("href").is_some();
+            let title = is_heading && plain;
+            let plain = plain && !is_heading && !has_href;
             let (mut text, mut total, mut paragraphs) = (0, 0, 0);
             for child in element.children() {
                 if let Node::Text(run) = child.value() {
@@ -160,11 +161,11 @@ impl<'a> Region<'a> {
                 parent,
                 text,
                 total,
-                links: usize::from(name == "a" && value.attribute("href").is_some()),
+                links: usize::from(has_href),
                 paragraphs,
                 keep: matches!(name, "pre" | "math")
                     || note(facts, element)
-                    || (heading(element) && scholarly_label(&super::plain(element))),
+                    || (is_heading && scholarly_label(&super::plain(element))),
                 grid: name == "table" && {
                     let (_, rows) = super::table_rows(element);
                     super::table_grid(element, &rows, true)

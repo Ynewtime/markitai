@@ -410,7 +410,9 @@ fn column_order(md: &str, items: &[TextItem], frame: Frame, tolerance: f32) -> O
                     && super::column_continuation(plain.strip_prefix("- ").unwrap_or(plain), line)
                 {
                     " "
-                } else if number == prev + 1 {
+                } else if number == prev + 1
+                    || (side == 1 && i == 0 && super::column_list_continuation(text, line))
+                {
                     "\n"
                 } else {
                     "\n\n"
@@ -550,5 +552,22 @@ mod tests {
         items[3].y = 700.;
         restore(&mut one_line, &items, frame());
         assert_eq!(one_line, original);
+    }
+
+    #[test]
+    fn reordered_columns_keep_split_bullet_list_tight() {
+        let (mut items, mut a, mut b) = columns();
+        a[11] = "- Reimburses you for actual lodging expenses.".into();
+        b[0] = "- Pays the hotel directly for your lodging.".into();
+        items[11].text = "• Reimburses you for actual lodging expenses.".into();
+        items[12].text = "• Pays the hotel directly for your lodging.".into();
+        let input = [&a[..8], &b, &a[8..]].concat().join("\n\n");
+        let output = column_order(&input, &items, frame(), 1.5).unwrap();
+        assert!(
+            output.contains(
+                "- Reimburses you for actual lodging expenses.\n- Pays the hotel directly for your lodging."
+            ),
+            "{output}"
+        );
     }
 }

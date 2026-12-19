@@ -723,6 +723,16 @@ impl PageRunCache {
         self.ocr_signals.borrow().get(&page).copied()
     }
 
+    /// Evict one page's cached runs and OCR signals (e.g. after rewriting
+    /// that page's content stream).
+    pub(crate) fn remove_page(&self, page: u32) {
+        if let Some(removed) = self.pages.borrow_mut().remove(&page) {
+            self.kept
+                .set(self.kept.get().saturating_sub(removed.items.len()));
+        }
+        self.ocr_signals.borrow_mut().remove(&page);
+    }
+
     /// Forget every page's runs and OCR signals.
     pub(crate) fn clear(&self) {
         self.pages.borrow_mut().clear();
@@ -3008,7 +3018,25 @@ fn merge_page_text_items(
                 if bold_boundary {
                     break;
                 }
-                text.push_str(next_text);
+                // markitai: MacRoman/PageMaker/Quark exports paint a single
+                // ligature glyph (`fi`/`fl`, ~0.556 em wide), advance only half
+                // its width, and then emit a literal space glyph (` `) inside
+                // the ligature's own box to reach its right edge before the
+                // rest of the word (`con` + `fi` + ` dent`). Strip that
+                // overlapping phantom space when the next run genuinely begins
+                // inside the ligature's bounding box and continues lowercase.
+                let ligature_overlap_space = matches!(
+                    group[j - 1].text.as_str(),
+                    "fi" | "fl" | "ff" | "ffi" | "ffl"
+                ) && gap < -group[j - 1].font_size * 0.12
+                    && next_text
+                        .strip_prefix(' ')
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_lowercase()));
+                if ligature_overlap_space {
+                    text.push_str(&next_text[1..]);
+                } else {
+                    text.push_str(next_text);
+                }
                 legacy_symbol_rewrite |= next.legacy_symbol_rewrite;
                 box_right = box_right.max(next.x + next.width);
                 box_left = box_left.min(next.x);

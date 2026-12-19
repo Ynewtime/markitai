@@ -10,10 +10,28 @@ pub(crate) fn han(character: char) -> bool {
     matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
 }
 
-// These guards scan whole documents, often repeatedly. Search for the
-// ASCII bytes directly before invoking the slower Markdown repairs.
-fn contains(text: &str, needle: &[u8]) -> bool {
-    memchr::memmem::find(text.as_bytes(), needle).is_some()
+// Pre-built SIMD substring finders so normalize() does not rebuild NEON
+// searchers on every document and every table row.
+static F_BACKTICKS: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"```"));
+static F_TILDES: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"~~~"));
+static F_LINK_JOIN: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"]("));
+static F_MARKITAI: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"__MARKITAI_"));
+static F_BANG_BRACKET: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"!["));
+static F_TRIPLE_DASH: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"---"));
+static F_HTML_COMMENT: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"<!-- "));
+static F_NONCHAR_LEAD: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"\xef\xb7"));
+
+#[inline]
+fn has(finder: &memchr::memmem::Finder<'static>, text: &str) -> bool {
+    finder.find(text.as_bytes()).is_some()
 }
 
 fn pattern(source: &str) -> Regex {
@@ -46,7 +64,7 @@ static DELIMITER_ROW: LazyLock<Regex> =
 /// pipe table has one, right after its header; a model rewriting a table
 /// sometimes repeats it, and the repeat would show as a row of dashes.
 fn without_stray_delimiters<'a>(text: &'a str) -> Cow<'a, str> {
-    if !contains(text, b"---") || !text.contains('|') {
+    if !has(&F_TRIPLE_DASH, text) || memchr::memchr(b'|', text.as_bytes()).is_none() {
         return Cow::Borrowed(text);
     }
     // The current line's place in its run of table lines.
@@ -61,7 +79,7 @@ fn without_stray_delimiters<'a>(text: &'a str) -> Cow<'a, str> {
             false
         } else {
             row += 1;
-            row > 2 && content.contains("---") && DELIMITER_ROW.is_match(content)
+            row > 2 && has(&F_TRIPLE_DASH, content) && DELIMITER_ROW.is_match(content)
         };
         if skip {
             let buf = output.get_or_insert_with(|| String::with_capacity(text.len()));
@@ -120,6 +138,15 @@ fn trimmed_lines(text: &str) -> impl Iterator<Item = &str> {
     let mut lines = text.split('\n').peekable();
     std::iter::from_fn(move || {
         let line = lines.next()?;
+        // Fast path: 99%+ of lines end with a non-whitespace ASCII byte (no
+        // trailing space, no CR, no two-space hard break).
+        if line
+            .as_bytes()
+            .last()
+            .is_some_and(|&b| b > b' ' && b < 0x80)
+        {
+            return Some(line);
+        }
         let content = line.trim_end();
         let line = line.strip_suffix('\r').unwrap_or(line);
         let trimmed = if line.ends_with("  ") && !content.is_empty() {
@@ -263,7 +290,7 @@ fn edge_indices(lines: &[&str]) -> Vec<usize> {
 /// [`RUNNING_MIN_PAGES`] pages, are left alone; nothing elsewhere in a page
 /// is removed.
 fn clean_running_lines<'a>(source: Cow<'a, str>) -> Cow<'a, str> {
-    if !contains(&source, b"<!-- ") {
+    if !has(&F_HTML_COMMENT, &source) {
         return source;
     }
     let markers: Vec<_> = PAGE.find_iter(&source).collect();
@@ -505,7 +532,7 @@ impl<'a> Literals<'a> {
         let mut ranges = Vec::new();
         let mut opened: Option<(usize, Fence)> = None;
         let mut offset = 0;
-        if contains(source, b"```") || contains(source, b"~~~") {
+        if has(&F_BACKTICKS, source) || has(&F_TILDES, source) {
             for line in source.split_inclusive('\n') {
                 let content = line.strip_suffix('\n').unwrap_or(line);
                 if let Some((start, fence)) = opened {
@@ -528,19 +555,25 @@ impl<'a> Literals<'a> {
         if ranges.is_empty() {
             return (Self { blocks: Vec::new() }, Cow::Borrowed(source));
         }
-        let mut counts = [0usize; 32];
-        for ch in source.chars() {
-            if (0xfdd0..=0xfdef).contains(&(ch as u32)) {
-                counts[ch as usize - 0xfdd0] += 1;
+        let delimiter = if has(&F_NONCHAR_LEAD, source) {
+            let mut counts = [0usize; 32];
+            for ch in source.chars() {
+                if (0xfdd0..=0xfdef).contains(&(ch as u32)) {
+                    counts[ch as usize - 0xfdd0] += 1;
+                }
             }
-        }
-        let (index, count) = counts.iter().enumerate().min_by_key(|(_, n)| **n).unwrap();
-        let delimiter = char::from_u32(0xfdd0 + index as u32)
-            .unwrap()
-            .to_string()
-            .repeat(count + 1);
+            let (index, count) = counts.iter().enumerate().min_by_key(|(_, n)| **n).unwrap();
+            char::from_u32(0xfdd0 + index as u32)
+                .unwrap()
+                .to_string()
+                .repeat(count + 1)
+        } else {
+            "\u{fdd0}".to_owned()
+        };
+        let protected_bytes: usize = ranges.iter().map(|r| r.len()).sum();
         let mut blocks = Vec::with_capacity(ranges.len());
-        let mut masked = String::with_capacity(source.len());
+        let mut masked =
+            String::with_capacity(source.len().saturating_sub(protected_bytes) + ranges.len() * 64);
         let mut offset = 0;
         for (index, range) in ranges.into_iter().enumerate() {
             // Longer than a footer candidate and free of Markdown syntax.
@@ -590,8 +623,9 @@ impl<'a> Literals<'a> {
         if self.blocks.is_empty() {
             return text;
         }
+        let extra: usize = self.blocks.iter().map(|(_, lit)| lit.len()).sum();
         let mut remaining = text.as_str();
-        let mut output = String::with_capacity(text.len());
+        let mut output = String::with_capacity(text.len() + extra);
         for (marker, literal) in &self.blocks {
             let (before, after) = remaining
                 .split_once(marker)
@@ -607,8 +641,23 @@ impl<'a> Literals<'a> {
 
 pub(crate) fn normalize(source: &str) -> String {
     let (literals, masked) = Literals::protect(source);
+    // Fast path: a document consisting solely of one fenced code block at
+    // byte 0 (e.g. JSON or XML output) needs no prose cleanup or double copy.
+    if literals.blocks.len() == 1 {
+        let (marker, literal) = &literals.blocks[0];
+        if let Some(tail) = masked.strip_prefix(marker.as_str())
+            && tail
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            let mut out = String::with_capacity(literal.len() + 1);
+            out.push_str(literal);
+            out.push('\n');
+            return out;
+        }
+    }
     let mut text = literals.prose(masked, |part| {
-        if !contains(part, b"](") {
+        if !has(&F_LINK_JOIN, part) {
             return Cow::Borrowed(part);
         }
         BROKEN_LINK.replace_all(part, |captures: &regex::Captures<'_>| {
@@ -639,15 +688,17 @@ pub(crate) fn normalize(source: &str) -> String {
             format!("[{title}]({})", &captures[3])
         })
     });
-    text = clean_running_lines(text);
+    if has(&F_HTML_COMMENT, &text) {
+        text = clean_running_lines(text);
+    }
     text = literals.prose(text, |part| {
         let mut text = Cow::Borrowed(part);
-        if contains(&text, b"__MARKITAI_") {
+        if has(&F_MARKITAI, &text) {
             text = Cow::Owned(PLACEHOLDER_LINE.replace_all(&text, "").into_owned());
             text = Cow::Owned(PLACEHOLDER_IMAGE.replace_all(&text, "").into_owned());
             text = Cow::Owned(PLACEHOLDER.replace_all(&text, "").into_owned());
         }
-        if contains(&text, b"![") {
+        if has(&F_BANG_BRACKET, &text) {
             text = Cow::Owned(DOUBLE_ALT.replace_all(&text, "$1").into_owned());
             text = Cow::Owned(EMPTY_IMAGE.replace_all(&text, "").into_owned());
             text = Cow::Owned(EXTRA_PAREN.replace_all(&text, "$1").into_owned());
@@ -668,13 +719,17 @@ pub(crate) fn normalize(source: &str) -> String {
             gap = true;
             return;
         }
-        let hashes = line.as_bytes().iter().take_while(|&&ch| ch == b'#').count();
-        let heading = (1..=6).contains(&hashes)
-            && line[hashes..]
-                .chars()
-                .next()
-                .is_none_or(char::is_whitespace)
-            || (line.starts_with("<!--") && SLIDE.is_match(line));
+        let first = line.as_bytes()[0];
+        let heading = if first == b'#' {
+            let hashes = line.as_bytes().iter().take_while(|&&ch| ch == b'#').count();
+            (1..=6).contains(&hashes)
+                && line[hashes..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
+        } else {
+            first == b'<' && line.starts_with("<!--") && SLIDE.is_match(line)
+        };
         if joined.is_empty() {
             joined.push_str(line.trim_start());
         } else {
@@ -687,7 +742,7 @@ pub(crate) fn normalize(source: &str) -> String {
         }
         gap = heading;
     };
-    if text.contains('\\') {
+    if memchr::memchr(b'\\', text.as_bytes()).is_some() {
         without_dangling_breaks(lines.collect())
             .into_iter()
             .for_each(write_line);

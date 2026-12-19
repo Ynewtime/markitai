@@ -437,6 +437,23 @@ pub(crate) fn is_monospace_font(font_name: &str) -> bool {
     patterns.iter().any(|p| lower.contains(p))
 }
 
+/// markitai: CJK publishing faces set every ideograph and full-width mark to
+/// one em and often declare FixedPitch in their descriptor or post table.
+/// That makes them prose, not inline source code, unless the font itself is a
+/// named monospace/code face or the run holds code syntax.
+pub(crate) fn is_cjk_print_run(font: &str, text: &str) -> bool {
+    !is_monospace_font(font)
+        && text.chars().any(|c| {
+            crate::text_utils::is_cjk_char(c)
+                || matches!(
+                    c,
+                    '\u{3000}'..='\u{303F}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}'
+                )
+        })
+        && !text.contains(['{', '}', '=', '`', '<', '>'])
+        && !text.trim_start().starts_with("//")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,5 +595,13 @@ mod tests {
         assert!(!reads_as_field(
             "这是一个很长很长的不像标签的句子开头部分：值"
         ));
+    }
+
+    #[test]
+    fn cjk_print_runs_are_not_inline_code() {
+        assert!(is_cjk_print_run("DFYuan-Md-HK-BF", "表一：統計結果"));
+        assert!(!is_cjk_print_run("Code Mono", "表一：統計結果"));
+        assert!(!is_cjk_print_run("MingLiU", "if (x==1) { // 測試"));
+        assert!(!is_cjk_print_run("ABCDEF+TT1", "// 註解"));
     }
 }

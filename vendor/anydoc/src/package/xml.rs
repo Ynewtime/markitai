@@ -12,7 +12,46 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, QName, ResolveResult};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
+
+/// Fast non-cryptographic 64-bit mixer for internal XML/grid lookup tables.
+#[derive(Default)]
+pub(crate) struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub(crate) type FastSet<T> = std::collections::HashSet<T, BuildHasherDefault<FastHasher>>;
 
 /// Well-known namespace URIs.
 pub mod ns {
@@ -255,7 +294,7 @@ pub fn parse_xml_with(
     let mut reader = Reader::from_reader(utf8.as_ref());
     reader.config_mut().check_end_names = false;
 
-    let mut names = Names::default();
+    let mut names = Names::new();
     let mut root =
         Element { ns: None, local: Local::default(), attrs: Vec::new(), children: Vec::new() };
     let mut stack: Vec<Element> = Vec::new();
@@ -293,12 +332,16 @@ pub fn parse_xml_with(
                     if elem.local != end.local_name().into_inner() {
                         recovered = true;
                     }
-                    // markitai: a closed element keeps no spare capacity; a
-                    // worksheet's cells each hold one or two children.
-                    elem.children = fitted(std::mem::take(&mut elem.children));
                     if detaches(detach, &stack, &elem) {
                         detached(elem);
                     } else {
+                        // markitai: trim only significantly over-allocated vectors
+                        // so 2-4 child nodes avoid a redundant alloc+copy+free.
+                        if elem.children.capacity() > 4
+                            && elem.children.capacity() > elem.children.len().saturating_mul(2)
+                        {
+                            elem.children = fitted(std::mem::take(&mut elem.children));
+                        }
                         attach(&mut stack, &mut root, Node::Elem(elem));
                     }
                 }
@@ -440,7 +483,7 @@ fn legacy_odf(uri: &str) -> Option<&'static str> {
     })
 }
 
-fn intern(interner: &mut HashMap<Vec<u8>, Rc<str>>, uri: &[u8]) -> Rc<str> {
+fn intern(interner: &mut FastMap<Vec<u8>, Rc<str>>, uri: &[u8]) -> Rc<str> {
     if let Some(rc) = interner.get(uri) {
         return rc.clone();
     }
@@ -454,30 +497,45 @@ fn intern(interner: &mut HashMap<Vec<u8>, Rc<str>>, uri: &[u8]) -> Rc<str> {
 }
 
 /// markitai: Within one scope, consecutive elements and qualified attributes often
-/// use the same prefix. Reuse its resolution until the binding set changes.
-/// The interner remains keyed by the full URI, never by the prefix.
-#[derive(Default)]
+/// use a handful of active prefixes. Reuse their resolutions until the binding set
+/// changes. The interner remains keyed by the full URI, never by the prefix.
 struct Names {
     resolver: NamespaceResolver,
     scopes: Vec<usize>,
-    interned: HashMap<Vec<u8>, Rc<str>>,
-    locals: [Option<Rc<str>>; 32],
-    last_prefix: String,
-    last_uri: Option<Rc<str>>,
+    interned: FastMap<Vec<u8>, Rc<str>>,
+    locals: Vec<Option<Rc<str>>>,
+    prefix_cache: Vec<(String, Rc<str>)>,
     default_uri: Option<Rc<str>>,
 }
 
 impl Names {
+    fn new() -> Self {
+        Self {
+            resolver: NamespaceResolver::default(),
+            scopes: Vec::new(),
+            interned: FastMap::default(),
+            locals: vec![None; 256],
+            prefix_cache: Vec::with_capacity(8),
+            default_uri: None,
+        }
+    }
+
     fn local(&mut self, value: &str) -> Local {
-        // Bounded per-part cache, even for many distinct or very long names.
-        // The index is just a hint; collisions never affect name identity.
-        if value.is_empty() || value.len() > 64 {
+        // Bounded 256-slot direct-mapped cache per part so OOXML/ODF
+        // vocabularies do not thrash `Rc<str>` allocations.
+        let bytes = value.as_bytes();
+        let len = bytes.len();
+        if len == 0 || len > 64 {
             return Local::from(value);
         }
-        let bytes = value.as_bytes();
-        let i = (bytes[0] as usize + 5 * value.len() + 2 * bytes[bytes.len() - 1] as usize)
-            % self.locals.len();
-        let slot = &mut self.locals[i];
+        let mid = bytes[len >> 1] as usize;
+        let h = ((bytes[0] as usize)
+            .wrapping_mul(31)
+            .wrapping_add(mid.wrapping_mul(17))
+            .wrapping_add((bytes[len - 1] as usize).wrapping_mul(7))
+            ^ len.wrapping_mul(13))
+            & 255;
+        let slot = &mut self.locals[h];
         if let Some(name) = slot
             && &**name == value
         {
@@ -492,12 +550,13 @@ impl Names {
         // Most starts have no namespace declarations. Avoid reading their
         // attributes twice. A possible declaration (even in a value) still
         // takes quick-xml's checked path, including its binding limit.
-        if tag.attributes_raw().len() >= 5 && tag.attributes_raw().contains("xmlns") {
+        let raw = tag.attributes_raw();
+        if raw.len() >= 5 && raw.as_bytes().contains(&b'x') && raw.contains("xmlns") {
             self.resolver
                 .push(tag)
                 .map_err(|e| ConvertError::malformed(format!("unparseable xml: {e}")))?;
             self.scopes.push(depth);
-            self.last_uri = None;
+            self.prefix_cache.clear();
             self.default_uri = None;
         }
         Ok(start_to_element(tag, self))
@@ -507,7 +566,7 @@ impl Names {
         if self.scopes.last() == Some(&depth) {
             self.scopes.pop();
             self.resolver.pop();
-            self.last_uri = None;
+            self.prefix_cache.clear();
             self.default_uri = None;
         }
     }
@@ -523,20 +582,22 @@ impl Names {
                 return (Some(uri.clone()), local);
             }
         }
-        if let Some(prefix) = prefix
-            && let Some(uri) = &self.last_uri
-            && prefix.into_inner() == self.last_prefix
-        {
-            return (Some(uri.clone()), local);
+        if let Some(prefix) = prefix {
+            let p = prefix.into_inner();
+            for (cached, uri) in &self.prefix_cache {
+                if cached == p {
+                    return (Some(uri.clone()), local);
+                }
+            }
         }
         let ResolveResult::Bound(ns) = self.resolver.resolve_prefix(prefix, element) else {
             return (None, local);
         };
         let uri = intern(&mut self.interned, ns.into_inner().as_bytes());
         if let Some(prefix) = prefix {
-            self.last_prefix.clear();
-            self.last_prefix.push_str(prefix.into_inner());
-            self.last_uri = Some(uri.clone());
+            if self.prefix_cache.len() < 16 {
+                self.prefix_cache.push((prefix.into_inner().to_owned(), uri.clone()));
+            }
         } else {
             self.default_uri = Some(uri.clone());
         }
@@ -614,7 +675,11 @@ fn start_to_element(e: &BytesStart, names: &mut Names) -> Element {
             .collect::<Vec<_>>()
             .join(" ");
     }
-    let attrs = fitted(attrs);
+    let attrs = if attrs.capacity() > 4 && attrs.capacity() > attrs.len().saturating_mul(2) {
+        fitted(attrs)
+    } else {
+        attrs
+    };
     Element { ns, local, attrs, children: Vec::new() }
 }
 

@@ -17,7 +17,7 @@ use super::content_resources::{
     numbers_of, pattern_type, resolve_pattern, resolve_xobject, stream_resources, XObjectDrawn,
 };
 use super::{
-    collect_text_chars_before, extract_font_name_before_tf, is_pdf_whitespace,
+    ByteSet, collect_text_chars_before, extract_font_name_before_tf, is_pdf_whitespace,
     preceding_operand_closer,
 };
 use crate::extractor::{visible_page_box, PageBox};
@@ -139,11 +139,11 @@ pub(super) struct ExecutedContent {
 pub(super) fn scan_page_content(
     doc: &Document,
     page_id: ObjectId,
-    unique_chars: &mut HashSet<u8>,
+    unique_chars: &mut ByteSet,
     used_font_names: &mut HashSet<Vec<u8>>,
     streams: Option<&[&[u8]]>,
 ) -> (ExecutedContent, ContentCounts) {
-    let (state, counts) = scan_page(doc, page_id, unique_chars, used_font_names, streams);
+    let (state, counts) = scan_page(doc, page_id, Some(unique_chars), Some(used_font_names), streams);
     (state.executed(), counts)
 }
 
@@ -152,7 +152,7 @@ pub(super) fn scan_page_content(
 /// `analyze_page_content`. For the pages a sample left out, whose OCR
 /// reason is reported all the same.
 pub(super) fn page_executed_content(doc: &Document, page_id: ObjectId) -> ExecutedContent {
-    scan_page(doc, page_id, &mut HashSet::new(), &mut HashSet::new(), None)
+    scan_page(doc, page_id, None, None, None)
         .0
         .executed()
 }
@@ -165,7 +165,7 @@ pub(super) fn page_executed_content(doc: &Document, page_id: ObjectId) -> Execut
 pub(super) fn scan_content_stream_alone<'a>(
     doc: &'a Document,
     content: &[u8],
-    unique_chars: &mut HashSet<u8>,
+    unique_chars: &mut ByteSet,
     used_font_names: &mut HashSet<Vec<u8>>,
     resources: &[&'a lopdf::Dictionary],
 ) -> ContentCounts {
@@ -173,8 +173,8 @@ pub(super) fn scan_content_stream_alone<'a>(
     state.follow_patterns = false;
     scan_content_stream(
         content,
-        unique_chars,
-        used_font_names,
+        Some(unique_chars),
+        Some(used_font_names),
         &mut state,
         resources,
     )
@@ -202,8 +202,8 @@ fn resource_chain<'a>(
 fn scan_page<'a>(
     doc: &'a Document,
     page_id: ObjectId,
-    unique_chars: &mut HashSet<u8>,
-    used_font_names: &mut HashSet<Vec<u8>>,
+    mut unique_chars: Option<&mut ByteSet>,
+    mut used_font_names: Option<&mut HashSet<Vec<u8>>>,
     streams: Option<&[&[u8]]>,
 ) -> (ContentScanState<'a>, ContentCounts) {
     let page_box = visible_page_box(doc, page_id).unwrap_or(PageBox::LETTER);
@@ -218,8 +218,8 @@ fn scan_page<'a>(
         for content in streams {
             counts.add(scan_content_stream(
                 content,
-                unique_chars,
-                used_font_names,
+                unique_chars.as_deref_mut(),
+                used_font_names.as_deref_mut(),
                 &mut state,
                 &resources,
             ));
@@ -233,8 +233,8 @@ fn scan_page<'a>(
                 .unwrap_or_else(|_| stream.content.clone());
             counts.add(scan_content_stream(
                 &content,
-                unique_chars,
-                used_font_names,
+                unique_chars.as_deref_mut(),
+                used_font_names.as_deref_mut(),
                 &mut state,
                 &resources,
             ));
@@ -891,8 +891,8 @@ impl<'a> ContentScanState<'a> {
                 cell_state.form_bytes_budget = self.form_bytes_budget;
                 scan_content_stream(
                     &content,
-                    &mut HashSet::new(),
-                    &mut HashSet::new(),
+                    None,
+                    None,
                     &mut cell_state,
                     &cell_resources,
                 );
@@ -1008,8 +1008,8 @@ impl<'a> ContentScanState<'a> {
                 scan_masked_content(
                     &content.content,
                     &content.masked,
-                    &mut HashSet::new(),
-                    &mut HashSet::new(),
+                    None,
+                    None,
                     self,
                     &resources,
                 );
@@ -1345,8 +1345,8 @@ fn xobject_id(doc: &Document, resources: &[&lopdf::Dictionary], name: &[u8]) -> 
 /// `unique_chars`.
 fn scan_content_stream<'a>(
     content: &[u8],
-    unique_chars: &mut HashSet<u8>,
-    used_font_names: &mut HashSet<Vec<u8>>,
+    unique_chars: Option<&mut ByteSet>,
+    used_font_names: Option<&mut HashSet<Vec<u8>>>,
     state: &mut ContentScanState<'a>,
     resources: &[&'a lopdf::Dictionary],
 ) -> ContentCounts {
@@ -1364,13 +1364,25 @@ fn scan_content_stream<'a>(
     )
 }
 
+/// First bytes that can start any operator handled by [`scan_masked_content`].
+const OP_START_TABLE: [bool; 256] = {
+    let mut table = [false; 256];
+    let bytes = b"BCDEFGKQRSTWbcfghklmnqrsvy'\"";
+    let mut i = 0;
+    while i < bytes.len() {
+        table[bytes[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
 /// [`scan_content_stream`] over `content` and `masked`, its masked copy —
 /// made once for a form however often it is invoked.
 fn scan_masked_content<'a>(
     content: &[u8],
     masked: &[u8],
-    unique_chars: &mut HashSet<u8>,
-    used_font_names: &mut HashSet<Vec<u8>>,
+    mut unique_chars: Option<&mut ByteSet>,
+    mut used_font_names: Option<&mut HashSet<Vec<u8>>>,
     state: &mut ContentScanState<'a>,
     resources: &[&'a lopdf::Dictionary],
 ) -> ContentCounts {
@@ -1406,6 +1418,10 @@ fn scan_masked_content<'a>(
     let mut i = 0;
     while i < ops.len() {
         let b = ops[i];
+        if !OP_START_TABLE[b as usize] {
+            i += 1;
+            continue;
+        }
 
         // Look for 'T' followed by 'j', 'J', 'f' or 'r'
         if b == b'T' && i + 1 < ops.len() {
@@ -1418,7 +1434,9 @@ fn scan_masked_content<'a>(
                 if bytes > 0 {
                     counts.text_ops += 1;
                     state.text_shown(bytes);
-                    collect_text_chars_before(content, i, unique_chars, operand_floor);
+                    if let Some(uc) = unique_chars.as_deref_mut() {
+                        collect_text_chars_before(content, i, uc, operand_floor);
+                    }
                 }
                 operand_floor = i;
             } else if next == b'f' && is_token_end(i + 1) {
@@ -1429,7 +1447,11 @@ fn scan_masked_content<'a>(
                     state.font_size = Some(size);
                 }
                 if let Some(name) = extract_font_name_before_tf(ops, i, operand_floor) {
-                    used_font_names.insert(name);
+                    if let Some(fonts) = used_font_names.as_deref_mut() {
+                        if !fonts.contains(name.as_ref()) {
+                            fonts.insert(name.into_owned());
+                        }
+                    }
                     counts.font_changes += 1;
                     operand_floor = i;
                 }
@@ -1481,7 +1503,9 @@ fn scan_masked_content<'a>(
             if bytes > 0 {
                 counts.text_ops += 1;
                 state.text_shown(bytes);
-                collect_text_chars_before(content, i, unique_chars, operand_floor);
+                if let Some(uc) = unique_chars.as_deref_mut() {
+                    collect_text_chars_before(content, i, uc, operand_floor);
+                }
             }
             operand_floor = i;
         } else {

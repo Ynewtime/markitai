@@ -32,7 +32,7 @@ pub(in super::super) fn matrix(m: [f32; 6], values: &[Object]) -> [f32; 6] {
 }
 
 /// Don't try to rasterize ordinary black-on-paper text or table rules.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in super::super) struct Panels(Vec<([f32; 4], Rgb)>);
 
 #[derive(Default)]

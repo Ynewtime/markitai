@@ -1856,7 +1856,8 @@ fn convert_items_with_rects_lines_and_table_output(
 
             // 2. Line-based detection on unclaimed items (when rects didn't find tables)
             if rect_claimed.is_empty() {
-                let line_tables = detect_tables_from_lines(band_items, band_lines, page);
+                let effective_lines = lines_with_enclosing_frames(band_lines, band_rects, page);
+                let line_tables = detect_tables_from_lines(band_items, &effective_lines, page);
                 for table in &line_tables {
                     for &idx in &table.item_indices {
                         rect_claimed.insert(idx);
@@ -2459,11 +2460,157 @@ fn struct_table_fills_its_region(items: &[TextItem], table: &crate::tables::Tabl
     members.len() as f32 >= MIN_REGION_SHARE * inside as f32
 }
 
+/// markitai: a table drawn with one stroked outer rectangle (`re S`) plus
+/// internal row/column dividers (`m l S`) leaves `band_lines` without the four
+/// outer walls, causing line-based table detection to swallow captions above
+/// the box and drop the bottom row. Add the four outer edges for any enclosing
+/// rectangle whose opposite sides are touched by at least two internal lines.
+fn lines_with_enclosing_frames<'a>(
+    band_lines: &'a [PdfLine],
+    band_rects: &[PdfRect],
+    page: u32,
+) -> std::borrow::Cow<'a, [PdfLine]> {
+    if band_lines.len() < 2 || band_rects.is_empty() {
+        return std::borrow::Cow::Borrowed(band_lines);
+    }
+    let mut extras: Vec<PdfLine> = Vec::new();
+    for rect in band_rects {
+        let x0 = rect.x.min(rect.x + rect.width);
+        let x1 = rect.x.max(rect.x + rect.width);
+        let y0 = rect.y.min(rect.y + rect.height);
+        let y1 = rect.y.max(rect.y + rect.height);
+        if x1 - x0 < 40.0 || y1 - y0 < 40.0 {
+            continue;
+        }
+        let mut touching_internal = 0usize;
+        let mut has_top = false;
+        let mut has_bottom = false;
+        let mut has_left = false;
+        let mut has_right = false;
+        let mut has_interior_vert = false;
+        let mut vert_reaches_top = false;
+        let mut vert_reaches_bottom = false;
+        let mut vert_y_min = f32::INFINITY;
+        let mut vert_y_max = f32::NEG_INFINITY;
+        for line in band_lines {
+            let lx0 = line.x1.min(line.x2);
+            let lx1 = line.x1.max(line.x2);
+            let ly0 = line.y1.min(line.y2);
+            let ly1 = line.y1.max(line.y2);
+            let horiz = (ly1 - ly0) <= 2.0 && (lx1 - lx0) >= 20.0;
+            let vert = (lx1 - lx0) <= 2.0 && (ly1 - ly0) >= 20.0;
+            if horiz && (lx0 - x0).abs() <= 6.0 && (lx1 - x1).abs() <= 6.0 {
+                let ym = (ly0 + ly1) * 0.5;
+                if (ym - y1).abs() <= 2.0 {
+                    has_top = true;
+                } else if (ym - y0).abs() <= 2.0 {
+                    has_bottom = true;
+                } else if ym > y0 + 2.0 && ym < y1 - 2.0 {
+                    touching_internal += 1;
+                }
+            } else if vert && ly0 >= y0 - 6.0 && ly1 <= y1 + 6.0 {
+                let xm = (lx0 + lx1) * 0.5;
+                let reaches_top = (ly1 - y1).abs() <= 6.0;
+                let reaches_bottom = (ly0 - y0).abs() <= 6.0;
+                if (xm - x0).abs() <= 2.0 && reaches_top && reaches_bottom {
+                    has_left = true;
+                } else if (xm - x1).abs() <= 2.0 && reaches_top && reaches_bottom {
+                    has_right = true;
+                } else if xm > x0 + 2.0 && xm < x1 - 2.0 {
+                    has_interior_vert = true;
+                    vert_y_min = vert_y_min.min(ly0);
+                    vert_y_max = vert_y_max.max(ly1);
+                    if reaches_top {
+                        vert_reaches_top = true;
+                    }
+                    if reaches_bottom {
+                        vert_reaches_bottom = true;
+                    }
+                    if reaches_top && reaches_bottom {
+                        touching_internal += 1;
+                    }
+                }
+            }
+        }
+        if touching_internal >= 2 {
+            // Only extend the outer top/bottom wall into the column grid when
+            // interior column dividers actually reach that wall; if they stop
+            // short (e.g. a full-width merged notes/footer band at the bottom
+            // of a table box), clip the outer side walls to the columned
+            // vertical extent so the column grid stays closed without chopping
+            // the unsplit band.
+            let emit_top = !has_top && (!has_interior_vert || vert_reaches_top);
+            let emit_bottom = !has_bottom && (!has_interior_vert || vert_reaches_bottom);
+            let side_y0 = if has_interior_vert && !vert_reaches_bottom {
+                vert_y_min.max(y0)
+            } else {
+                y0
+            };
+            let side_y1 = if has_interior_vert && !vert_reaches_top {
+                vert_y_max.min(y1)
+            } else {
+                y1
+            };
+            if emit_top {
+                extras.push(PdfLine { x1: x0, y1: y1, x2: x1, y2: y1, page });
+            }
+            if emit_bottom {
+                extras.push(PdfLine { x1: x0, y1: y0, x2: x1, y2: y0, page });
+            }
+            if !has_left && side_y1 - side_y0 >= 20.0 {
+                extras.push(PdfLine { x1: x0, y1: side_y0, x2: x0, y2: side_y1, page });
+            }
+            if !has_right && side_y1 - side_y0 >= 20.0 {
+                extras.push(PdfLine { x1: x1, y1: side_y0, x2: x1, y2: side_y1, page });
+            }
+        }
+    }
+    if extras.is_empty() {
+        std::borrow::Cow::Borrowed(band_lines)
+    } else {
+        let mut combined = Vec::with_capacity(band_lines.len() + extras.len());
+        combined.extend_from_slice(band_lines);
+        combined.extend(extras);
+        std::borrow::Cow::Owned(combined)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use analysis::detect_header_level;
     use classify::{is_code_like, is_list_item};
+
+    #[test]
+    fn enclosing_frame_respects_interior_vertical_divider_extent() {
+        let frame = PdfRect {
+            x: 60.0,
+            y: 65.0,
+            width: 480.0,
+            height: 300.0,
+            page: 1,
+        };
+        let row1 = PdfLine { x1: 60.0, y1: 350.0, x2: 540.0, y2: 350.0, page: 1 };
+        let row2 = PdfLine { x1: 60.0, y1: 250.0, x2: 540.0, y2: 250.0, page: 1 };
+        let row3 = PdfLine { x1: 60.0, y1: 150.0, x2: 540.0, y2: 150.0, page: 1 };
+        // Case 1: vertical divider stops at y=150 (full-width notes box in 65..150).
+        let short_vert = PdfLine { x1: 180.0, y1: 150.0, x2: 180.0, y2: 365.0, page: 1 };
+        let short_lines = [row1.clone(), row2.clone(), row3.clone(), short_vert];
+        let frames1 = [frame.clone()];
+        let out_short = lines_with_enclosing_frames(&short_lines, &frames1, 1);
+        assert!(out_short.iter().any(|l| (l.y1 - 365.0).abs() < 1.0 && (l.y2 - 365.0).abs() < 1.0));
+        assert!(!out_short.iter().any(|l| (l.y1 - 65.0).abs() < 1.0 && (l.y2 - 65.0).abs() < 1.0));
+        // Side walls clip to y=150..365 so the column grid stays closed without
+        // extending into the unsplit 65..150 band.
+        assert!(out_short.iter().any(|l| (l.x1 - 60.0).abs() < 1.0 && (l.x2 - 60.0).abs() < 1.0 && (l.y1 - 150.0).abs() < 1.0 && (l.y2 - 365.0).abs() < 1.0));
+        // Case 2: vertical divider reaches both top (365) and bottom (65).
+        let full_vert = PdfLine { x1: 180.0, y1: 65.0, x2: 180.0, y2: 365.0, page: 1 };
+        let full_lines = [row1, row2, row3, full_vert];
+        let frames2 = [frame];
+        let out_full = lines_with_enclosing_frames(&full_lines, &frames2, 1);
+        assert!(out_full.iter().any(|l| (l.y1 - 365.0).abs() < 1.0 && (l.y2 - 365.0).abs() < 1.0));
+        assert!(out_full.iter().any(|l| (l.y1 - 65.0).abs() < 1.0 && (l.y2 - 65.0).abs() < 1.0));
+    }
 
     #[cfg(feature = "ocr")]
     #[test]

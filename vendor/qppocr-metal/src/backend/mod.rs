@@ -207,8 +207,9 @@ impl DeviceContext for MetalContext {
         // Markitai: bound the shape cache separately for each model. A
         // single plan can exceed its budget and displaces the older ones.
         session.plan_budget_mb = match opts.model {
-            ModelRole::Det => 384,
-            _ => 192,
+            ModelRole::Det => 768,
+            ModelRole::Rec => 640,
+            _ => 320,
         };
         // rec 批维**补齐**默认关（=1）：计划按真实行数建。
         //

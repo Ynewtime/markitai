@@ -3,6 +3,7 @@
 use super::mail;
 use crate::{Asset, Document, Error, Result};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
@@ -23,7 +24,7 @@ fn error(message: impl std::fmt::Display) -> Error {
 #[derive(Default)]
 struct Properties {
     recipient_count: Option<u32>,
-    values: BTreeMap<u32, [u8; 8]>,
+    values: Vec<(u32, [u8; 8])>,
     ambiguous: HashSet<u16>,
 }
 
@@ -41,24 +42,34 @@ impl Properties {
             return Err(error("property stream is shorter than its header"));
         }
         let (entries, remainder) = bytes[header..].as_chunks::<16>();
-        let mut values = BTreeMap::new();
-        let mut ambiguous = HashSet::new();
+        let mut values: Vec<(u32, [u8; 8])> = Vec::with_capacity(entries.len());
         for entry in entries {
             let tag = u32::from_le_bytes(entry[..4].try_into().unwrap());
             let value: [u8; 8] = entry[8..16].try_into().unwrap();
-            if let Some(previous) = values.insert(tag, value)
-                && previous != value
-            {
-                let id = (tag >> 16) as u16;
-                if attachment && matches!(id, 0x7ffe | 0x3714) {
-                    // A damaged classification cannot authorize dropping an
-                    // original, but must not discard readable by-value data.
-                    ambiguous.insert(id);
-                } else {
-                    return Err(error(format!("conflicting property {tag:08X}")));
+            values.push((tag, value));
+        }
+        values.sort_unstable_by_key(|&(tag, _)| tag);
+        let mut ambiguous: HashSet<u16> = HashSet::new();
+        let mut write = 0usize;
+        for i in 0..values.len() {
+            let (tag, value) = values[i];
+            if write > 0 && values[write - 1].0 == tag {
+                if values[write - 1].1 != value {
+                    let id = (tag >> 16) as u16;
+                    if attachment && matches!(id, 0x7ffe | 0x3714) {
+                        // A damaged classification cannot authorize dropping an
+                        // original, but must not discard readable by-value data.
+                        ambiguous.insert(id);
+                    } else {
+                        return Err(error(format!("conflicting property {tag:08X}")));
+                    }
                 }
+            } else {
+                values[write] = (tag, value);
+                write += 1;
             }
         }
+        values.truncate(write);
         // Some producers pad the stream past its final complete entry.
         if remainder.iter().any(|byte| *byte != 0) {
             return Err(error("truncated property entry"));
@@ -72,24 +83,41 @@ impl Properties {
         })
     }
 
+    fn get(&self, tag: u32) -> Option<&[u8; 8]> {
+        self.values
+            .binary_search_by_key(&tag, |&(t, _)| t)
+            .ok()
+            .map(|i| &self.values[i].1)
+    }
+
     fn integer(&self, id: u16) -> Option<u32> {
-        let value = self.values.get(&((u32::from(id) << 16) | 0x0003))?;
+        let value = self.get((u32::from(id) << 16) | 0x0003)?;
         Some(u32::from_le_bytes(value[..4].try_into().unwrap()))
     }
 
     fn time(&self, id: u16) -> Option<u64> {
-        self.values
-            .get(&((u32::from(id) << 16) | 0x0040))
+        self.get((u32::from(id) << 16) | 0x0040)
             .map(|bytes| u64::from_le_bytes(*bytes))
     }
 
     fn typed(&self, id: u16, kind: u16) -> Option<&[u8; 8]> {
+        if self.ambiguous.contains(&id) {
+            return None;
+        }
         let first = u32::from(id) << 16;
-        if self.ambiguous.contains(&id) || self.values.range(first..=(first | 0xffff)).count() != 1
+        let i = self.values.partition_point(|&(t, _)| t < first);
+        let (tag, value) = self.values.get(i)?;
+        if (*tag >> 16) as u16 != id {
+            return None;
+        }
+        if self
+            .values
+            .get(i + 1)
+            .is_some_and(|&(t, _)| (t >> 16) as u16 == id)
         {
             return None;
         }
-        self.values.get(&(first | u32::from(kind)))
+        (*tag == (first | u32::from(kind))).then_some(value)
     }
 
     fn boolean(&self, id: u16) -> Option<bool> {
@@ -103,7 +131,10 @@ impl Properties {
 
     fn has_id(&self, id: u16) -> bool {
         let first = u32::from(id) << 16;
-        self.values.range(first..=(first | 0xffff)).next().is_some()
+        let i = self.values.partition_point(|&(t, _)| t < first);
+        self.values
+            .get(i)
+            .is_some_and(|&(t, _)| (t >> 16) as u16 == id)
     }
 
     fn inline_candidate(&self) -> (bool, bool) {
@@ -122,9 +153,66 @@ impl Properties {
     }
 }
 
+const PROP_STREAM_KEY: u32 = u32::MAX;
+
+fn parse_hex_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() != 8 {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        let d = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a' + 10),
+            b'A'..=b'F' => u32::from(b - b'A' + 10),
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+fn storage_key(dir: &str) -> Option<u32> {
+    let s = dir.strip_prefix('/').unwrap_or(dir);
+    let s = s.strip_suffix('/').unwrap_or(s);
+    if s.is_empty() {
+        return Some(0);
+    }
+    if s.len() == 28 && s.as_bytes()[..20].eq_ignore_ascii_case(b"__recip_version1.0_#") {
+        let n = parse_hex_u32(&s.as_bytes()[20..28])?;
+        return (n < 0x4000_0000).then_some(0x4000_0000 | n);
+    }
+    if s.len() == 29 && s.as_bytes()[..21].eq_ignore_ascii_case(b"__attach_version1.0_#") {
+        let n = parse_hex_u32(&s.as_bytes()[21..29])?;
+        return (n < 0x4000_0000).then_some(0x8000_0000 | n);
+    }
+    None
+}
+
+fn entry_name_key(name: &str) -> Option<u32> {
+    let b = name.as_bytes();
+    if b.len() == 20 && b[..12].eq_ignore_ascii_case(b"__substg1.0_") {
+        let tag = parse_hex_u32(&b[12..20])?;
+        return (tag != PROP_STREAM_KEY).then_some(tag);
+    }
+    if b.eq_ignore_ascii_case(PROPERTIES.as_bytes()) {
+        return Some(PROP_STREAM_KEY);
+    }
+    None
+}
+
+fn pack_entry_key(storage: u32, prop: u32) -> u64 {
+    (u64::from(storage) << 32) | u64::from(prop)
+}
+
 struct Reader<'a> {
     compound: cfb::CompoundFile<Cursor<&'a [u8]>>,
     total_read: u64,
+    /// Sorted compact `(storage_key << 32 | prop_key, is_stream)` index collected
+    /// during the entry-cap walk with zero per-entry String allocations.
+    entries: Vec<(u64, bool)>,
+    has_unindexed: bool,
+    path_buf: String,
 }
 
 impl<'a> Reader<'a> {
@@ -133,19 +221,123 @@ impl<'a> Reader<'a> {
             return Err(error("input exceeds the 256 MiB limit"));
         }
         let compound = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(error)?;
-        if !compound.is_stream(format!("/{PROPERTIES}")) {
-            return Err(error("compound file has no top-level message properties"));
+        let mut count = 0usize;
+        let mut entries = Vec::with_capacity(64);
+        let mut has_unindexed = false;
+        let mut has_top_properties = false;
+        for entry in compound.walk() {
+            count += 1;
+            if count > 16384 {
+                return Err(error("compound message exceeds the entry limit"));
+            }
+            let Some(path) = entry.path().to_str() else {
+                has_unindexed = true;
+                continue;
+            };
+            let rest = path.strip_prefix('/').unwrap_or(path);
+            if rest.is_empty() {
+                continue;
+            }
+            let (dir, name) = match rest.rsplit_once('/') {
+                Some((d, n)) => (d, n),
+                None => ("", rest),
+            };
+            if let Some(sk) = storage_key(dir) {
+                if let Some(pk) = entry_name_key(name) {
+                    if sk == 0 && pk == PROP_STREAM_KEY && entry.is_stream() {
+                        has_top_properties = true;
+                    }
+                    entries.push((pack_entry_key(sk, pk), entry.is_stream()));
+                } else if !name.is_ascii() {
+                    has_unindexed = true;
+                }
+            }
         }
-        if compound.walk().take(16385).count() > 16384 {
-            return Err(error("compound message exceeds the entry limit"));
+        entries.sort_unstable_by_key(|&(k, _)| k);
+        if !has_top_properties && !compound.is_stream(format!("/{PROPERTIES}")) {
+            return Err(error("compound file has no top-level message properties"));
         }
         Ok(Self {
             compound,
             total_read: 0,
+            entries,
+            has_unindexed,
+            path_buf: String::with_capacity(64),
         })
     }
 
+    fn lookup_entry(&self, key: u64) -> Option<bool> {
+        self.entries
+            .binary_search_by_key(&key, |&(k, _)| k)
+            .ok()
+            .map(|i| self.entries[i].1)
+    }
+
+    fn read_prop(
+        &mut self,
+        storage: &Path,
+        id: u16,
+        kind: u16,
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        if !self.has_unindexed
+            && let Some(dir) = storage.to_str()
+            && let Some(sk) = storage_key(dir)
+        {
+            let tag = (u32::from(id) << 16) | u32::from(kind);
+            match self.lookup_entry(pack_entry_key(sk, tag)) {
+                None => return Ok(None),
+                Some(false) => {
+                    return Err(error(format!(
+                        "{} is not a stream",
+                        storage
+                            .join(format!("__substg1.0_{id:04X}{kind:04X}"))
+                            .display()
+                    )));
+                }
+                Some(true) => {
+                    self.path_buf.clear();
+                    self.path_buf.push_str(dir);
+                    if !self.path_buf.ends_with('/') {
+                        self.path_buf.push('/');
+                    }
+                    let _ = write!(&mut self.path_buf, "__substg1.0_{id:04X}{kind:04X}");
+                    let path = std::mem::take(&mut self.path_buf);
+                    let res = self.read_unchecked(Path::new(&path), limit);
+                    self.path_buf = path;
+                    return res;
+                }
+            }
+        }
+        let path = storage.join(format!("__substg1.0_{id:04X}{kind:04X}"));
+        self.read_unchecked(&path, limit)
+    }
+
     fn read(&mut self, path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+        if !self.has_unindexed
+            && let Some(text) = path.to_str()
+        {
+            let rest = text.strip_prefix('/').unwrap_or(text);
+            let (dir, name) = match rest.rsplit_once('/') {
+                Some((d, n)) => (d, n),
+                None => ("", rest),
+            };
+            if let Some(sk) = storage_key(dir)
+                && let Some(pk) = entry_name_key(name)
+            {
+                match self.lookup_entry(pack_entry_key(sk, pk)) {
+                    None => return Ok(None),
+                    Some(false) => {
+                        return Err(error(format!("{} is not a stream", path.display())));
+                    }
+                    Some(true) => {}
+                }
+            }
+        }
+        self.read_unchecked(path, limit)
+    }
+
+    fn read_unchecked(&mut self, path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
         let mut stream = match self.compound.open_stream(path) {
             Ok(stream) => stream,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -166,7 +358,7 @@ impl<'a> Reader<'a> {
         }
         // CFB limits the direct read to the stream length just checked,
         // reserving at most the space backed by the chain.
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(stream.len() as usize);
         stream.read_to_end(&mut bytes).map_err(error)?;
         self.total_read += bytes.len() as u64;
         Ok(Some(bytes))
@@ -187,7 +379,7 @@ impl<'a> Reader<'a> {
     }
 
     fn binary(&mut self, storage: &Path, id: u16, limit: u64) -> Result<Option<Vec<u8>>> {
-        self.read(&storage.join(format!("__substg1.0_{id:04X}0102")), limit)
+        self.read_prop(storage, id, 0x0102, limit)
     }
 
     fn string(
@@ -197,17 +389,13 @@ impl<'a> Reader<'a> {
         codepage: Option<u32>,
         warnings: &mut Vec<String>,
     ) -> Result<String> {
-        if let Some(bytes) =
-            self.read(&storage.join(format!("__substg1.0_{id:04X}001F")), MAX_TEXT)?
-        {
+        if let Some(bytes) = self.read_prop(storage, id, 0x001F, MAX_TEXT)? {
             let text = unicode(&bytes)?;
             if !text.is_empty() {
                 return Ok(text);
             }
         }
-        let Some(bytes) =
-            self.read(&storage.join(format!("__substg1.0_{id:04X}001E")), MAX_TEXT)?
-        else {
+        let Some(bytes) = self.read_prop(storage, id, 0x001E, MAX_TEXT)? else {
             return Ok(String::new());
         };
         decode_ansi(&bytes, codepage, warnings)

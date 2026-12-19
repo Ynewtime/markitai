@@ -1219,7 +1219,7 @@ impl MetalSession {
         let limit = if p.buf.length() > budget.saturating_mul(1 << 20) {
             1
         } else {
-            64
+            256
         };
         if plans.len() > limit {
             let discard = plans.len() - limit;

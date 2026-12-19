@@ -83,8 +83,8 @@ struct Faces {
 }
 
 /// What a page passes to the next one it renders.
-#[derive(Default)]
-struct Carry {
+#[derive(Clone, Default)]
+pub(super) struct Carry {
     /// The prose line pitch, in em, of the last page that showed one.
     pitch: Option<f32>,
     /// The page whose last block was a table that may continue, with what
@@ -92,7 +92,14 @@ struct Carry {
     table: Option<(u32, Ending)>,
 }
 
+impl Carry {
+    pub(super) fn has_table(&self) -> bool {
+        self.table.is_some()
+    }
+}
+
 /// A table that ends a page, low enough on it to continue on the next.
+#[derive(Clone)]
 enum Ending {
     /// A ruled table's column borders, header cells, bottom Y and page height.
     Ruled {
@@ -357,6 +364,100 @@ impl Layout {
 
     pub(super) fn set_figures(&mut self, figures: Vec<super::figures::Figure>) {
         self.figures = figures;
+    }
+
+    pub(super) fn carry(&self) -> Carry {
+        self.carry.clone()
+    }
+
+    pub(super) fn set_carry(&mut self, carry: Carry) {
+        self.carry = carry;
+    }
+
+    /// Reconcile a page rendered by the fallback reader against document-wide
+    /// PDF outline bookmarks and running side-margin folios already proven by
+    /// the layout pass.
+    pub(super) fn reconcile_fallback_page(&self, page: u32, markdown: &mut String) {
+        if let Some(titles) = self.faces.outline.pages.get(&page) {
+            let offset =
+                usize::from(self.faces.outline.cover.is_some() || self.faces.outline.sidebar);
+            let mut changed = false;
+            let mut out = String::with_capacity(markdown.len() + 16);
+            for (idx, line) in markdown.split('\n').enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                let trimmed = line.trim_start();
+                let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+                if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+                    let rest = trimmed[hashes + 1..].trim();
+                    let plain = rest.replace("**", "").replace('*', "");
+                    let key = heading_key(plain.chars());
+                    let matched = titles.get(&key).or_else(|| {
+                        strip_parenthetical_suffix(&plain)
+                            .and_then(|base| titles.get(&heading_key(base.chars())))
+                    });
+                    if let Some(&level) = matched {
+                        let target = (level + offset).min(6);
+                        if target != hashes {
+                            for _ in 0..target {
+                                out.push('#');
+                            }
+                            out.push(' ');
+                            out.push_str(rest);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                out.push_str(line);
+            }
+            if changed {
+                *markdown = out;
+            }
+        }
+        // Strip running side-margin folios already proven by document-wide
+        // geometry on this page (e.g., `**13**` appended to a table caption
+        // when a table page fell back to the primary reader).
+        if !self.faces.side_folios.is_empty()
+            && let Some(items) = self.pages.get(&page)
+        {
+            let folio_texts: Vec<String> = items
+                .iter()
+                .filter(|i| self.faces.side_folios.contains(&folio_id(i)))
+                .map(|i| i.text.trim().to_owned())
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .collect();
+            if !folio_texts.is_empty() {
+                let mut lines_out: Vec<String> = Vec::new();
+                let mut changed = false;
+                for line in markdown.lines() {
+                    let trimmed = line.trim();
+                    let plain = trimmed.trim_matches('*').trim();
+                    if folio_texts.iter().any(|f| f == plain) {
+                        changed = true;
+                        continue;
+                    }
+                    let mut updated = line.to_owned();
+                    for f in &folio_texts {
+                        let bold_suffix = format!(" **{f}**");
+                        if let Some(stripped) = updated.strip_suffix(&bold_suffix) {
+                            updated = stripped.trim_end().to_owned();
+                            changed = true;
+                        }
+                        let bold_prefix = format!("**{f}** ");
+                        if let Some(stripped) = updated.strip_prefix(&bold_prefix) {
+                            updated = stripped.trim_start().to_owned();
+                            changed = true;
+                        }
+                    }
+                    lines_out.push(updated);
+                }
+                if changed {
+                    *markdown = lines_out.join("\n");
+                }
+            }
+        }
     }
 
     /// Borrow a non-rotated page's positioned text items retained after layout.
@@ -1426,10 +1527,25 @@ fn item_runs(items: &[TextItem]) -> Vec<Run> {
         if text.is_empty() {
             continue;
         }
+        let next_non_empty = items[index + 1..]
+            .iter()
+            .find(|n| !n.text.trim().is_empty());
+        let gap_space = |a: &TextItem, b: &TextItem| {
+            a.text.ends_with(char::is_whitespace)
+                || b.text.starts_with(char::is_whitespace)
+                || b.x - (a.x + a.width) > b.font_size.min(a.font_size) * 0.12
+        };
         let space = previous.is_some_and(|p| {
-            p.text.ends_with(char::is_whitespace)
-                || item.text.starts_with(char::is_whitespace)
-                || item.x - (p.x + p.width) > item.font_size.min(p.font_size) * 0.12
+            gap_space(p, item)
+                // A standalone horizontal dash (`─`) used as an inline em-dash
+                // separator gets symmetric spacing when one side already carries
+                // a word gap (e.g. a taller `─` overlapping the prior CJK run).
+                || (text == "─"
+                    && p.text.trim() != "─"
+                    && next_non_empty.is_some_and(|n| n.text.trim() != "─" && gap_space(item, n)))
+                || (p.text.trim() == "─"
+                    && text != "─"
+                    && out.last().is_some_and(|last| last.text.ends_with(" ─")))
         });
         let mut style = Style::from(item);
         // Use plain superscript digits in parenthesized powers.
@@ -1757,6 +1873,27 @@ fn heading_key(chars: impl Iterator<Item = char>) -> String {
     chars.filter(|c| !c.is_whitespace()).nfc().collect()
 }
 
+/// Strip a single short balanced trailing parenthetical annotation such as
+/// `(about 50 minutes)` or `(4 × 50 minutes)` so a bookmark heading matches
+/// its printed line when the printout appends a duration or subtitle note.
+fn strip_parenthetical_suffix(text: &str) -> Option<&str> {
+    let trimmed = text.trim_end();
+    let (open, close) = if trimmed.ends_with(')') {
+        ('(', ')')
+    } else if trimmed.ends_with('）') {
+        ('（', '）')
+    } else {
+        return None;
+    };
+    let start = trimmed.rfind(open)?;
+    let inside = &trimmed[start + open.len_utf8()..trimmed.len() - close.len_utf8()];
+    if inside.is_empty() || inside.chars().count() > 60 || inside.contains([open, close, '。']) {
+        return None;
+    }
+    let base = trimmed[..start].trim_end();
+    (!base.is_empty()).then_some(base)
+}
+
 impl Outline {
     fn add(&mut self, page: u32, title: &str, level: usize) {
         let key = heading_key(title.chars());
@@ -1860,6 +1997,7 @@ impl Outline {
             {
                 break;
             }
+            let prev_key_len = key.len();
             key.push_str(&line_key(line)?);
             if cover == Some(&key) && (page == 1 || lines.get(n + 1).is_some_and(starts_body)) {
                 return Some((1, n));
@@ -1869,6 +2007,20 @@ impl Outline {
                     (level + usize::from(self.cover.is_some() || self.sidebar)).min(6),
                     n,
                 ));
+            }
+            if let Some(set) = titles {
+                let raw_line: String = line.items.iter().map(|i| i.text.as_str()).collect();
+                if let Some(base) = strip_parenthetical_suffix(&raw_line) {
+                    let mut base_key = String::with_capacity(prev_key_len + base.len());
+                    base_key.push_str(&key[..prev_key_len]);
+                    base_key.push_str(&heading_key(base.chars()));
+                    if let Some(&level) = set.get(&base_key) {
+                        return Some((
+                            (level + usize::from(self.cover.is_some() || self.sidebar)).min(6),
+                            n,
+                        ));
+                    }
+                }
             }
             if !cover.is_some_and(|title| title.starts_with(&key))
                 && !titles.is_some_and(|set| {
@@ -1925,17 +2077,40 @@ fn is_compatibility_ideograph(c: char) -> bool {
     matches!(c, '\u{f900}'..='\u{faff}')
 }
 
+fn is_code_face_name(font: &str) -> bool {
+    let lower = font.to_ascii_lowercase();
+    if lower.contains("monotype") {
+        return false;
+    }
+    [
+        "courier",
+        "consolas",
+        "monaco",
+        "menlo",
+        "mono",
+        "fixed",
+        "terminal",
+        "typewriter",
+        "source code",
+        "fira code",
+        "jetbrains",
+        "inconsolata",
+        "dejavu sans mono",
+        "liberation mono",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
 fn cjk_print_run(i: &TextItem) -> bool {
-    // Bound this exception to printing faces: code containing CJK comments
+    // Bound this exception to non-code faces: code containing CJK comments
     // in a programming font still belongs inside its fence.
-    (i.font.contains("-ETen-")
-        || i.font.contains("-UniCNS-")
-        || i.font.contains("-GB-EUC-")
-        || i.font.ends_with("MingLiU"))
+    !is_code_face_name(&i.font)
         && i.text
             .chars()
             .any(|c| cjk_text(c) || is_compatibility_ideograph(c))
         && !i.text.contains(['{', '}', '=', '`', '<', '>'])
+        && !i.text.trim_start().starts_with("//")
 }
 
 fn folio_id(i: &TextItem) -> (u32, u32, u32) {
@@ -2655,6 +2830,7 @@ fn flow(
         symbols[index].filter(|symbol| symbols.iter().filter(|s| **s == Some(*symbol)).count() >= 2)
     };
     let mut previous_level = 0;
+    let mut paragraph_first_x: Option<f32> = None;
     let mut item: Option<String> = None;
     let mut list_left = 0f32;
     // A marker set on a line of its own, waiting for its item's text.
@@ -2862,14 +3038,23 @@ fn flow(
             })
         } else if let Some((number, rest)) = number_prefix(&current[0].text)
             // A number opens an item only where a new line of the text
-            // could: at the start, in a list, after a gap or a heading, or
-            // shifted off the text above. A wrapped line of prose that
-            // happens to start with "2. " stays prose.
+            // could: at the start, in a list, after a gap or a heading, after a
+            // line that ended early or introduced a list with a colon, or
+            // shifted off the text above. Measure against the marker's own size
+            // so a taller dash/symbol later on the line does not inflate the
+            // gap threshold. A wrapped line of prose that happens to start with
+            // "2. " stays prose.
             && previous.is_none_or(|prev| {
+                let marker_size = line.items[0].font_size;
                 item.is_some()
                     || previous_level > 0
-                    || prev.y - line.y > prev.size.max(line.size) * 1.8
-                    || (first_x - prev.items[0].x).abs() > line.size * 0.75
+                    || prev.y - line.y > prev.size.max(marker_size) * 1.8
+                    || (first_x - prev.items[0].x).abs() > marker_size * 0.75
+                    || ended_early(lines, previous_index, index, rights[previous_index], pitch)
+                    || prev
+                        .items
+                        .last()
+                        .is_some_and(|last| last.text.trim_end().ends_with([':', '：']))
             })
         {
             let number = number.to_owned();
@@ -2951,6 +3136,30 @@ fn flow(
             && previous.is_some_and(|prev| {
                 let gap = prev.y - line.y;
                 let wrapped = cjk_wrap(prev, line, flow_right);
+                let hanging_outdent = paragraph_first_x.is_some_and(|start_x| {
+                    prev.items[0].x > start_x + line.size * 0.8
+                        && (line.items[0].x - start_x).abs() <= line.size * 0.4
+                });
+                let centered_bold_label = {
+                    let prev_right = prev
+                        .items
+                        .iter()
+                        .map(|i| i.x + i.width)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let line_right = line
+                        .items
+                        .iter()
+                        .map(|i| i.x + i.width)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    prev.items.iter().all(|i| i.is_bold)
+                        && line.items.iter().all(|i| !i.is_bold)
+                        && prev.items[0].x > line.items[0].x + line.size * 0.5
+                        && prev_right < line_right - line.size * 0.5
+                        && prev
+                            .items
+                            .last()
+                            .is_some_and(|last| !last.text.trim_end().ends_with(['，', ',', '、']))
+                };
                 section.is_some()
                     || section_end == index.checked_sub(1)
                     || (on_cover
@@ -2966,11 +3175,14 @@ fn flow(
                         && !in_list
                         && !wrapped
                         && !hyphen_wrap
-                        && (line.items[0].x - prev.items[0].x).abs() > line.size * 2.5)
+                        && ((line.items[0].x - prev.items[0].x).abs() > line.size * 2.5
+                            || hanging_outdent))
+                    || (level == 0 && !in_list && centered_bold_label)
             });
         if new_block {
             flush(&mut blocks, &mut paragraph, previous_level, item.as_deref());
             item = None;
+            paragraph_first_x = None;
         }
         if let Some(marker) = marker {
             // Nesting is measured from the list's leftmost marker; a list
@@ -2993,6 +3205,7 @@ fn flow(
             });
         }
         if paragraph.is_empty() {
+            paragraph_first_x = Some(first_x);
             append_runs(&mut paragraph, current);
         } else {
             append_wrapped_with_vocab(&mut paragraph, current, vocab, false);
@@ -4425,10 +4638,7 @@ fn render(
         items.retain(|i| !faces.side_folios.contains(&folio_id(i)));
     }
     for i in &mut items {
-        if i.fixed_pitch != Some(true)
-            && i.text.as_bytes().contains(&0xef)
-            && i.text.chars().any(is_compatibility_ideograph)
-        {
+        if i.text.as_bytes().contains(&0xef) && i.text.chars().any(is_compatibility_ideograph) {
             let mut plain = String::with_capacity(i.text.len());
             for c in i.text.chars() {
                 if is_compatibility_ideograph(c) {
@@ -4579,21 +4789,28 @@ fn render(
     let mut blocks: Vec<String> = Vec::new();
     let mut continues = false;
     let mut ending = None;
-    let mut previous_column: Option<(f32, f32, f32, f32)> = None;
+    let mut previous_column: Option<(f32, f32, f32, f32, bool)> = None;
     for (index, (region_lines, region_tables)) in regions.into_iter().enumerate() {
         if on_cover_page && index != 1 {
             blocks.push(cover_text(&region_lines, faces.body));
             previous_column = None;
             continue;
         }
-        let column = if region_tables.is_empty() && region_lines.len() >= 8 {
+        let column = if !region_lines.is_empty() {
             let mut left = f32::INFINITY;
             let mut right = f32::NEG_INFINITY;
             for run in region_lines.iter().flat_map(|l| &l.items) {
                 left = left.min(run.x);
                 right = right.max(run.x + run.width);
             }
-            Some((left, right, region_lines[0].y, region_lines.last()?.y))
+            let full_prose = region_tables.is_empty() && region_lines.len() >= 8;
+            Some((
+                left,
+                right,
+                region_lines[0].y,
+                region_lines.last()?.y,
+                full_prose,
+            ))
         } else {
             None
         };
@@ -4612,16 +4829,30 @@ fn render(
         // A table continues on the next page from the last region only.
         ending = part.ending;
         let mut next = part.blocks.into_iter().filter(|b| !b.is_empty()).peekable();
-        // Continuous columns, unlike aligned cards, can divide a sentence.
-        if let (Some((_, right, top, bottom)), Some((left, _, y, low))) = (previous_column, column)
-            && left > right
-            && y > bottom + frame.height * 0.5
-            && top > low + frame.height * 0.5
+        // Continuous columns, unlike aligned cards, can divide a sentence or list.
+        if let (
+            Some((prev_left, right, top, bottom, prev_prose)),
+            Some((left, _, y, low, curr_prose)),
+        ) = (previous_column, column)
             && let (Some(last), Some(first)) = (blocks.last_mut(), next.peek())
-            && column_continuation(last, first)
         {
-            last.push(' ');
-            last.push_str(next.next()?.as_str());
+            if left > right
+                && prev_prose
+                && curr_prose
+                && y > bottom + frame.height * 0.5
+                && top > low + frame.height * 0.5
+                && column_continuation(last, first)
+            {
+                last.push(' ');
+                last.push_str(next.next()?.as_str());
+            } else if left > prev_left + frame.width * 0.25
+                && left + 12.0 >= right
+                && y > bottom + 24.0
+                && column_list_continuation(last, first)
+            {
+                last.push('\n');
+                last.push_str(next.next()?.as_str());
+            }
         }
         blocks.extend(next);
         previous_column = column;
@@ -5097,6 +5328,41 @@ enum Cut {
     Bands(Vec<Vec<usize>>),
     /// Not at all.
     Whole,
+}
+
+fn column_list_continuation(last: &str, first: &str) -> bool {
+    let Some(end) = last.lines().next_back() else {
+        return false;
+    };
+    let Some(start) = first.lines().next() else {
+        return false;
+    };
+    let end_indent = end.len() - end.trim_start_matches(' ').len();
+    let start_indent = start.len() - start.trim_start_matches(' ').len();
+    if end_indent != start_indent {
+        return false;
+    }
+    let end_t = &end[end_indent..];
+    let start_t = &start[start_indent..];
+    if end_t.starts_with("- ") && start_t.starts_with("- ") {
+        return true;
+    }
+    let parse_ord = |s: &str| -> Option<(u32, char)> {
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=3).contains(&digits) {
+            return None;
+        }
+        let rest = &s[digits..];
+        let delim = rest.as_bytes().first().copied()?;
+        if !matches!(delim, b'.' | b')') || !rest[1..].starts_with(' ') {
+            return None;
+        }
+        Some((s[..digits].parse().ok()?, delim as char))
+    };
+    matches!(
+        (parse_ord(end_t), parse_ord(start_t)),
+        (Some((n, d1)), Some((m, d2))) if d1 == d2 && m == n + 1
+    )
 }
 
 fn column_continuation(last: &str, first: &str) -> bool {

@@ -51,6 +51,13 @@ fn lenient_text(value: &Value) -> Option<String> {
 /// sequences, and the overwriting a carriage return does (a progress bar
 /// shows its last state).
 fn terminal_text(text: &str) -> String {
+    // Fast path: plain text with no ESC, CR, BS, C0/DEL, or non-ASCII C1 controls.
+    let maybe_control = text
+        .bytes()
+        .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n')) || b == 0x7f || b == 0xc2);
+    if !maybe_control {
+        return text.to_owned();
+    }
     let mut stripped = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {

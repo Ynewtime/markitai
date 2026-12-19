@@ -126,9 +126,7 @@ impl Accelerator {
         let groups = batches(widths);
         let read = spread(groups.len(), |j| {
             let (width, indices) = &groups[j];
-            if indices.len() > 1
-                && let Some(prediction) = self.batch(recognizer, cuts, *width, indices)
-            {
+            if let Some(prediction) = self.batch(recognizer, cuts, *width, indices) {
                 let steps = prediction.shape[1];
                 return indices
                     .iter()
@@ -224,8 +222,11 @@ impl Accelerator {
     }
 }
 
-/// Bound the work and intermediate buffers per submission. Even a group of
-/// eight short lines uses less width than one very long line.
+/// Bound the work and intermediate buffers per submission so the shared
+/// Metal arena stays comfortably within the 384 MiB recognizer plan budget.
+const MAX_BATCH_WIDTH: usize = 9600;
+const MAX_BATCH_LINES: usize = 32;
+
 fn batches(widths: impl Iterator<Item = u32>) -> Vec<(u32, Vec<usize>)> {
     let mut by_width = std::collections::BTreeMap::<u32, Vec<usize>>::new();
     for (i, w) in widths.enumerate() {
@@ -233,11 +234,14 @@ fn batches(widths: impl Iterator<Item = u32>) -> Vec<(u32, Vec<usize>)> {
     }
     let mut groups = Vec::new();
     for (w, indices) in by_width {
-        let count = (2560 / w as usize).clamp(1, 8);
+        let count = (MAX_BATCH_WIDTH / w as usize).clamp(1, MAX_BATCH_LINES);
         for group in indices.chunks(count) {
             groups.push((w, group.to_vec()));
         }
     }
+    // Submit the largest activation footprint first so the shared arena reaches
+    // its peak size up front instead of growing and invalidating cached plans.
+    groups.sort_unstable_by_key(|(w, ids)| std::cmp::Reverse(*w as usize * ids.len()));
     groups
 }
 
@@ -286,7 +290,10 @@ mod tests {
         let groups = batches(widths.into_iter());
         let mut indices = Vec::new();
         for (w, ids) in groups {
-            assert!(ids.len() <= 8 && (ids.len() == 1 || w as usize * ids.len() <= 2560));
+            assert!(
+                ids.len() <= MAX_BATCH_LINES
+                    && (ids.len() == 1 || w as usize * ids.len() <= MAX_BATCH_WIDTH)
+            );
             assert!(ids.iter().all(|&i| widths[i] == w));
             indices.extend(ids);
         }

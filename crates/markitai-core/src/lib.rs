@@ -743,7 +743,9 @@ fn convert_inner(
     } else if cloudflare_backend {
         fetch::cloudflare::convert_file(&input_path, cloudflare_extension, &cfg)?
     } else if image_input {
-        let (document, images) = images::extract(&input_path, &cfg, local_ocr)?;
+        let retain_image_bytes = has_asset_dest || image_enrichment::enabled(source, &cfg);
+        let (document, images) =
+            images::extract_with_mode(&input_path, &cfg, local_ocr, retain_image_bytes)?;
         vision = images;
         document
     } else if is_url {
@@ -964,11 +966,20 @@ fn convert_inner(
             output_dir.is_some() || stdout_assets.is_some(),
         )?;
     }
+    let retain_asset_bytes = output_dir.is_some()
+        || stdout_assets.is_some()
+        || image_enrichment::enabled(source, &cfg)
+        || (!local_cache_hit && !pre_asset_stage && local_cache_key.is_some());
     if !image_input && !skip_asset_pass {
         if original_attachments.is_empty() {
-            images::prepare_assets(&mut doc, &cfg);
+            images::prepare_assets_with_mode(&mut doc, &cfg, retain_asset_bytes);
         } else {
-            images::prepare_mail_assets(&mut doc, &cfg, &original_attachments);
+            images::prepare_mail_assets_with_mode(
+                &mut doc,
+                &cfg,
+                &original_attachments,
+                retain_asset_bytes,
+            );
         }
     }
     if !local_cache_hit

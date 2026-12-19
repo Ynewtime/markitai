@@ -173,13 +173,20 @@ const EDGE_PIXELS: u32 = 12;
 /// The detection input: the image scaled into `layout` on its background,
 /// as BGR planes normalized to [-1, 1], the order and range the model was
 /// trained on.
+#[cfg(test)]
 pub(super) fn input(image: &RgbImage, layout: &Layout) -> Vec<f32> {
+    input_buf(image, layout).to_vec()
+}
+
+/// Same as [`input`], written directly into an [`qppocr_kernels::buf::F32Buf`]
+/// so the inference engine receives the tensor without a second full-frame copy.
+pub(super) fn input_buf(image: &RgbImage, layout: &Layout) -> qppocr_kernels::buf::F32Buf {
     let (w, h) = (layout.width as usize, layout.height as usize);
     let plane = w * h;
     let inner_height = ((layout.image_height as f32 * layout.scale_y).round() as u32)
         .clamp(1, layout.height.saturating_sub(layout.top).max(1));
     let scaled = super::resize(image, layout.width, inner_height);
-    let mut data = vec![0.0f32; plane * 3];
+    let mut data = qppocr_kernels::buf::F32Buf::with_zeroed(plane * 3);
     if inner_height != layout.height || layout.top != 0 {
         let fill = background(image).map(normalize);
         let start = w * (layout.top as usize).min(h);

@@ -404,7 +404,11 @@ pub(super) fn numeric_operands_before<const N: usize>(
 /// The name operand (`/Name`, given without its slash, its escapes
 /// decoded) before the operator at `op_pos`; `None` when the token there
 /// is not a name or the lookback would cross `floor`.
-pub(super) fn name_operand_before(content: &[u8], op_pos: usize, floor: usize) -> Option<Vec<u8>> {
+pub(super) fn name_operand_before(
+    content: &[u8],
+    op_pos: usize,
+    floor: usize,
+) -> Option<std::borrow::Cow<'_, [u8]>> {
     let mut end = op_pos;
     while end > floor && is_pdf_whitespace(content[end - 1]) {
         end -= 1;
@@ -414,7 +418,15 @@ pub(super) fn name_operand_before(content: &[u8], op_pos: usize, floor: usize) -
         start -= 1;
     }
     (start > floor && start < end && content[start - 1] == b'/')
-        .then(|| decode_name_escapes(&content[start..end]))
+        .then(|| decode_name_escapes_cow(&content[start..end]))
+}
+
+pub(super) fn decode_name_escapes_cow(name: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !name.contains(&b'#') {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(decode_name_escapes(name))
+    }
 }
 
 /// The bytes a name written in a content stream stands for: each `#xx` —

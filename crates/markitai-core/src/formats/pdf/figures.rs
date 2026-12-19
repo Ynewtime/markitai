@@ -654,6 +654,9 @@ pub(super) struct Raster {
     pixels: u64,
 }
 
+pub(super) type PreRenderedCharts =
+    std::collections::BTreeMap<u32, std::result::Result<Vec<(Figure, Asset)>, &'static str>>;
+
 impl Raster {
     /// One lazy document session, one raster per candidate page. No screenshot
     /// option, OCR, provider call or external executable is involved.
@@ -692,40 +695,165 @@ impl Raster {
         let image = session
             .render(number as usize, dpi)
             .map_err(|_| "chart page rendering failed")?;
-        if image.dimensions() != (width, height) {
-            return Err("rendered page dimensions changed");
-        }
-        let mut output = Vec::new();
-        for (index, candidate) in candidates.iter().enumerate() {
-            let chart = candidate.chart;
-            let (x, y, w, h) = crop(chart, frame, width, height)
-                .ok_or("chart bounds do not fit the rendered page")?;
-            let pixels = image::imageops::crop_imm(&image, x, y, w, h).to_image();
-            let mut png = Vec::new();
-            {
-                let mut encoder = png::Encoder::new(&mut png, w, h);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                let mut writer = encoder
-                    .write_header()
-                    .map_err(|_| "chart PNG header failed")?;
-                writer
-                    .write_image_data(pixels.as_raw())
-                    .map_err(|_| "chart PNG encoding failed")?;
-            }
-            let name = format!("pdf-chart-{number}-{}.png", index + 1);
-            output.push((
-                Figure {
-                    bounds: chart,
-                    name: name.clone(),
-                    page: number,
-                    clipped_text: candidate.clipped_text.clone(),
-                },
-                Asset { name, bytes: png },
-            ));
-        }
-        Ok(output)
+        encode_crops(number, frame, width, height, candidates, &image)
     }
+
+    /// Pre-render multiple chart pages in parallel while enforcing the exact
+    /// same ascending-page pixel and candidate budgets as [`Self::render`].
+    pub(super) fn render_many(
+        &mut self,
+        bytes: &[u8],
+        pages: &[(u32, Frame, Vec<Candidate>)],
+    ) -> PreRenderedCharts {
+        let mut results = std::collections::BTreeMap::new();
+        if pages.is_empty() {
+            return results;
+        }
+        let session = self
+            .session
+            .get_or_insert_with(|| PdfRasterSession::open(bytes).map_err(|_| ()));
+        let Ok(session) = session.as_ref() else {
+            for &(number, _, _) in pages {
+                results.insert(number, Err("page renderer could not open the PDF"));
+            }
+            return results;
+        };
+        let dpi = 144.;
+        let mut jobs: Vec<(u32, Frame, u32, u32, &[Candidate])> = Vec::with_capacity(pages.len());
+        for (number, frame, candidates) in pages {
+            let (width, height) = match session.dimensions(*number as usize, dpi) {
+                Ok(dims) => dims,
+                Err(_) => {
+                    results.insert(*number, Err("page geometry could not be rendered"));
+                    continue;
+                }
+            };
+            let pixels = u64::from(width) * u64::from(height);
+            if pixels > 8_000_000 || self.pixels + pixels > 64_000_000 || candidates.len() > 6 {
+                results.insert(*number, Err("chart rendering exceeds the pixel budget"));
+                continue;
+            }
+            if width == 0
+                || height == 0
+                || frame.width <= 0.
+                || frame.height <= 0.
+                || (width as f64 / frame.width as f64 - height as f64 / frame.height as f64).abs()
+                    > 0.01
+            {
+                results.insert(*number, Err("chart and rendered page coordinates disagree"));
+                continue;
+            }
+            self.pixels += pixels;
+            jobs.push((*number, *frame, width, height, candidates.as_slice()));
+        }
+        if jobs.len() <= 1 {
+            for (number, frame, width, height, candidates) in jobs {
+                let outcome = session
+                    .render(number as usize, dpi)
+                    .map_err(|_| "chart page rendering failed")
+                    .and_then(|image| {
+                        encode_crops(number, frame, width, height, candidates, &image)
+                    });
+                results.insert(number, outcome);
+            }
+            return results;
+        }
+        let workers = crate::available_parallelism().min(4).min(jobs.len());
+        if workers <= 1 {
+            for (number, frame, width, height, candidates) in jobs {
+                let outcome = session
+                    .render(number as usize, dpi)
+                    .map_err(|_| "chart page rendering failed")
+                    .and_then(|image| {
+                        encode_crops(number, frame, width, height, candidates, &image)
+                    });
+                results.insert(number, outcome);
+            }
+            return results;
+        }
+        let chunks = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for worker in 0..workers {
+                let jobs = &jobs;
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::new();
+                    let worker_session = match PdfRasterSession::open(bytes) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            for &(number, _, _, _, _) in jobs.iter().skip(worker).step_by(workers) {
+                                out.push((number, Err("page renderer could not open the PDF")));
+                            }
+                            return out;
+                        }
+                    };
+                    for &(number, frame, width, height, candidates) in
+                        jobs.iter().skip(worker).step_by(workers)
+                    {
+                        let outcome = worker_session
+                            .render(number as usize, dpi)
+                            .map_err(|_| "chart page rendering failed")
+                            .and_then(|image| {
+                                encode_crops(number, frame, width, height, candidates, &image)
+                            });
+                        out.push((number, outcome));
+                    }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("chart raster worker"))
+                .collect::<Vec<_>>()
+        });
+        for (number, outcome) in chunks {
+            results.insert(number, outcome);
+        }
+        results
+    }
+}
+
+fn encode_crops(
+    number: u32,
+    frame: Frame,
+    width: u32,
+    height: u32,
+    candidates: &[Candidate],
+    image: &image::RgbImage,
+) -> std::result::Result<Vec<(Figure, Asset)>, &'static str> {
+    if image.dimensions() != (width, height) {
+        return Err("rendered page dimensions changed");
+    }
+    let mut output = Vec::with_capacity(candidates.len());
+    for (index, candidate) in candidates.iter().enumerate() {
+        let chart = candidate.chart;
+        let (x, y, w, h) =
+            crop(chart, frame, width, height).ok_or("chart bounds do not fit the rendered page")?;
+        let pixels = image::imageops::crop_imm(image, x, y, w, h).to_image();
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, w, h);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|_| "chart PNG header failed")?;
+            writer
+                .write_image_data(pixels.as_raw())
+                .map_err(|_| "chart PNG encoding failed")?;
+        }
+        let name = format!("pdf-chart-{number}-{}.png", index + 1);
+        output.push((
+            Figure {
+                bounds: chart,
+                name: name.clone(),
+                page: number,
+                clipped_text: candidate.clipped_text.clone(),
+            },
+            Asset { name, bytes: png },
+        ));
+    }
+    Ok(output)
 }
 
 fn crop(chart: Chart, frame: Frame, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {

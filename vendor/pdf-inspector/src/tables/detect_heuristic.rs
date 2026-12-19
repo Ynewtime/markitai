@@ -1660,6 +1660,7 @@ fn detect_table_in_region(
     );
 
     let mut table = Table::new(columns, rows, cells, item_indices);
+    merge_bullet_continuation_rows(&mut table);
     if first_table_row > 0
         && table.cells.len() == 2
         && super::format::byline_header(&table.cells[0])
@@ -1714,7 +1715,73 @@ fn recover_byline_column(
 }
 
 /// markitai: Reject 2-6 row borderless heuristic tables that are actually
-/// display-math equations (fractions, summation/product limits, or aligned
+/// markitai: in a multi-column bullet grid detected as a heuristic table, a
+/// wrapped continuation row (`|Chirac|& kilts|House|` directly beneath
+/// `|• French President|• Scottish bag-pipe|• Sydney Opera|`) has no bullets
+/// of its own and every non-empty cell sits under a bulleted cell in the prior
+/// row. Fold those continuations back into the preceding row.
+fn merge_bullet_continuation_rows(table: &mut Table) {
+    if table.cells.len() < 3 || table.columns.len() < 2 {
+        return;
+    }
+    let starts_bullet = |s: &str| {
+        let t = s.trim_start();
+        t.starts_with("• ") || t.starts_with("● ") || t.starts_with("▪ ") || t.starts_with("- ")
+    };
+    let mut non_empty = 0usize;
+    let mut bulleted = 0usize;
+    for row in &table.cells {
+        for cell in row {
+            if !cell.trim().is_empty() {
+                non_empty += 1;
+                if starts_bullet(cell) {
+                    bulleted += 1;
+                }
+            }
+        }
+    }
+    if non_empty < 6 || bulleted * 10 < non_empty * 6 {
+        return;
+    }
+    let mut merged_cells: Vec<Vec<String>> = Vec::with_capacity(table.cells.len());
+    let mut merged_rows: Vec<f32> = Vec::with_capacity(table.rows.len());
+    for (idx, row) in table.cells.iter().enumerate() {
+        let row_y = table.rows.get(idx).copied().unwrap_or(0.0);
+        let has_any = row.iter().any(|c| !c.trim().is_empty());
+        let has_bullet = row.iter().any(|c| starts_bullet(c));
+        let can_fold = !merged_cells.is_empty()
+            && has_any
+            && !has_bullet
+            && row.iter().enumerate().all(|(col, cell)| {
+                cell.trim().is_empty()
+                    || merged_cells
+                        .last()
+                        .and_then(|prev| prev.get(col))
+                        .is_some_and(|prev_cell| starts_bullet(prev_cell))
+            });
+        if can_fold {
+            let prev = merged_cells.last_mut().unwrap();
+            for (col, cell) in row.iter().enumerate() {
+                let part = cell.trim();
+                if !part.is_empty() {
+                    if !prev[col].ends_with(' ') {
+                        prev[col].push(' ');
+                    }
+                    prev[col].push_str(part);
+                }
+            }
+        } else {
+            merged_cells.push(row.clone());
+            merged_rows.push(row_y);
+        }
+    }
+    if merged_cells.len() < table.cells.len() {
+        table.cells = merged_cells;
+        table.rows = merged_rows;
+    }
+}
+
+/// Reject display-math equations whose fraction bars, summation limits, or aligned
 /// equation fragments) whose numerator/denominator baselines line up as
 /// pseudo-rows and whose terms split into fake columns.
 fn is_display_math_equation(cells: &[Vec<String>], cell_items: &[Vec<Vec<&TextItem>>]) -> bool {

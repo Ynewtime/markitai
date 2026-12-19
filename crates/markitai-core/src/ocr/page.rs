@@ -81,19 +81,13 @@ impl<'a> Page<'a> {
         if width < 8 || height < 8 {
             return None;
         }
-        let pixels = image.as_raw()[..width as usize * height as usize * 3]
-            .as_chunks::<3>()
-            .0;
-        let mut luma: Vec<u8> = pixels
-            .iter()
-            .map(|p| {
-                ((299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2])) / 1000)
-                    as u8
-            })
-            .collect();
+        let n = width as usize * height as usize;
+        let pixels = image.as_raw()[..n * 3].as_chunks::<3>().0;
         let mut histogram = [0u64; 256];
-        for &value in luma.iter().step_by(3) {
-            histogram[usize::from(value)] += 1;
+        for p in pixels.iter().step_by(3) {
+            let luma =
+                (299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2])) / 1000;
+            histogram[luma as usize] += 1;
         }
         let total: u64 = histogram.iter().sum();
         let mut seen = 0;
@@ -111,15 +105,48 @@ impl<'a> Page<'a> {
         }
         let ink = (INK * paper) as u8;
         let mark = (MARK * paper) as u8;
-        for (level, &[r, g, b]) in luma.iter_mut().zip(pixels) {
-            let color = r.max(g).max(b) - r.min(g).min(b);
-            *level = u8::from(*level < ink) + u8::from(*level < mark || color >= CHROMA);
+        let mut levels = vec![0u8; n];
+        let classify = |src: &[[u8; 3]], dst: &mut [u8]| {
+            for (level, &[r, g, b]) in dst.iter_mut().zip(src) {
+                let luma =
+                    ((299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000) as u8;
+                let color = r.max(g).max(b) - r.min(g).min(b);
+                *level = u8::from(luma < ink) + u8::from(luma < mark || color >= CHROMA);
+            }
+        };
+        let threads = crate::available_parallelism().min(8);
+        if n >= 262_144 && threads > 1 {
+            let chunk = n.div_ceil(threads);
+            #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+            if let Some(pool) = super::paddle::pool() {
+                use rayon::prelude::*;
+                pool.install(|| {
+                    pixels
+                        .par_chunks(chunk)
+                        .zip(levels.par_chunks_mut(chunk))
+                        .for_each(|(src, dst)| classify(src, dst));
+                });
+            } else {
+                std::thread::scope(|scope| {
+                    for (src, dst) in pixels.chunks(chunk).zip(levels.chunks_mut(chunk)) {
+                        scope.spawn(move || classify(src, dst));
+                    }
+                });
+            }
+            #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
+            std::thread::scope(|scope| {
+                for (src, dst) in pixels.chunks(chunk).zip(levels.chunks_mut(chunk)) {
+                    scope.spawn(move || classify(src, dst));
+                }
+            });
+        } else {
+            classify(pixels, &mut levels);
         }
         Some(Self {
             image,
             width,
             height,
-            levels: luma,
+            levels,
         })
     }
 
@@ -201,10 +228,17 @@ impl<'a> Page<'a> {
     /// by gaps of a fifth of the line's height or more.
     fn words_in(&self, [l, t, r, b]: [u32; 4]) -> Vec<[u32; 2]> {
         let gap = (((b - t) as f32 * 0.2).round() as u32).max(2);
+        let mut col_ink = vec![0u8; (r - l) as usize];
+        for y in t..b {
+            for (c, &pixel) in col_ink.iter_mut().zip(self.band(y, l, r)) {
+                *c |= u8::from(pixel == 2);
+            }
+        }
         let mut words: Vec<[u32; 2]> = Vec::new();
         let mut empty = 0;
-        for x in l..r {
-            if (t..b).any(|y| self.ink(x, y)) {
+        for (dx, &has_ink) in col_ink.iter().enumerate() {
+            let x = l + dx as u32;
+            if has_ink != 0 {
                 match words.last_mut() {
                     Some(word) if empty < gap => word[1] = x + 1,
                     _ => words.push([x, x + 1]),
@@ -281,6 +315,22 @@ impl<'a> Page<'a> {
             return None;
         }
         let area = self.area([l - 3.5 * h, t, l - 0.1 * h, b])?;
+        // Most prose lines have no mark in their left margin; count ink before
+        // allocating the connected-component mask.
+        let mut ink_count = 0u32;
+        'scan: for y in area[1]..area[3] {
+            for &pixel in self.band(y, area[0], area[2]) {
+                if pixel == 2 {
+                    ink_count += 1;
+                    if ink_count >= 4 {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if ink_count < 4 {
+            return None;
+        }
         let parts = self.parts(area, |page, x, y| page.ink(x, y), 4)?;
         let [part] = parts.as_slice() else {
             return None;
@@ -361,26 +411,22 @@ impl<'a> Page<'a> {
     /// unmarked pixels (a rule's JPEG noise, a crossing); runs on next rows
     /// that overlap are one rule, kept when at most `thick` pixels thick.
     fn rules(&self, across: bool, long: u32, thick: u32) -> Vec<[u32; 4]> {
-        let (lines, length) = if across {
-            (self.height, self.width)
-        } else {
-            (self.width, self.height)
-        };
-        let marked = |line: u32, at: u32| {
-            if across {
-                self.marked(at, line)
-            } else {
-                self.marked(line, at)
-            }
-        };
         // Open rules: [start, end, first line, last line].
         let mut open: Vec<[u32; 4]> = Vec::new();
         let mut done: Vec<[u32; 4]> = Vec::new();
-        for line in 0..lines {
-            let mut runs = Vec::new();
+        let mut runs: Vec<[u32; 2]> = Vec::new();
+        let mut next: Vec<[u32; 4]> = Vec::new();
+        let scan_line = |line: u32,
+                         slice: &[u8],
+                         runs: &mut Vec<[u32; 2]>,
+                         open: &mut Vec<[u32; 4]>,
+                         done: &mut Vec<[u32; 4]>,
+                         next: &mut Vec<[u32; 4]>| {
+            runs.clear();
             let (mut start, mut last) = (None::<u32>, 0u32);
-            for at in 0..length {
-                if marked(line, at) {
+            for (idx, &v) in slice.iter().enumerate() {
+                let at = idx as u32;
+                if v != 0 {
                     if start.is_none() {
                         start = Some(at);
                     }
@@ -399,8 +445,8 @@ impl<'a> Page<'a> {
             {
                 runs.push([s, last + 1]);
             }
-            let mut next = Vec::new();
-            for run in runs {
+            next.clear();
+            for &run in runs.iter() {
                 match open
                     .iter()
                     .position(|rule| rule[3] + 1 == line && run[0] < rule[1] && rule[0] < run[1])
@@ -413,10 +459,50 @@ impl<'a> Page<'a> {
                     None => next.push([run[0], run[1], line, line]),
                 }
             }
-            done.append(&mut open);
-            open = next;
-            if done.len() + open.len() > 4096 {
-                break;
+            done.append(open);
+            std::mem::swap(open, next);
+        };
+        if across {
+            for line in 0..self.height {
+                scan_line(
+                    line,
+                    self.band(line, 0, self.width),
+                    &mut runs,
+                    &mut open,
+                    &mut done,
+                    &mut next,
+                );
+                if done.len() + open.len() > 4096 {
+                    break;
+                }
+            }
+        } else {
+            // Transpose 128-column strips into L2-resident contiguous columns
+            // so vertical rule detection avoids row-stride cache misses.
+            const TILE: u32 = 128;
+            let (w, h) = (self.width as usize, self.height as usize);
+            let mut tile = vec![0u8; TILE as usize * h];
+            'strips: for x0 in (0..self.width).step_by(TILE as usize) {
+                let cols = (self.width - x0).min(TILE) as usize;
+                for y in 0..h {
+                    let row = &self.levels[y * w + x0 as usize..y * w + x0 as usize + cols];
+                    for (c, &v) in row.iter().enumerate() {
+                        tile[c * h + y] = v;
+                    }
+                }
+                for c in 0..cols {
+                    scan_line(
+                        x0 + c as u32,
+                        &tile[c * h..(c + 1) * h],
+                        &mut runs,
+                        &mut open,
+                        &mut done,
+                        &mut next,
+                    );
+                    if done.len() + open.len() > 4096 {
+                        break 'strips;
+                    }
+                }
             }
         }
         done.append(&mut open);

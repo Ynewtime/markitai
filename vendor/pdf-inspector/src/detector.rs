@@ -878,6 +878,53 @@ fn resolve_with_shadowing(
     }
 }
 
+/// Compact 256-bit set of byte values, avoiding `HashSet<u8>` SipHash and
+/// heap allocation in the hot content-stream scanner.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ByteSet([u64; 4]);
+
+impl ByteSet {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self([0; 4])
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, byte: u8) {
+        self.0[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn contains(&self, byte: &u8) -> bool {
+        (self.0[(*byte >> 6) as usize] & (1u64 << (*byte & 63))) != 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.0 = [0; 4];
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    #[inline]
+    pub(super) fn alphanum_count(&self) -> u32 {
+        const WORD0_DIGITS: u64 = 0x03FFu64 << 0x30;
+        const WORD1_LETTERS: u64 = (0x03FF_FFFFu64 << (0x41 - 64)) | (0x03FF_FFFFu64 << (0x61 - 64));
+        (self.0[0] & WORD0_DIGITS).count_ones() + (self.0[1] & WORD1_LETTERS).count_ones()
+    }
+}
+
 /// Analyze a page's content stream for text operators and images
 fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     analyze_page_content_from(doc, page_id, None)
@@ -892,7 +939,7 @@ fn analyze_page_content_from(
     streams: Option<&[&[u8]]>,
 ) -> PageAnalysis {
     let mut counts = ContentCounts::default();
-    let mut all_unique_chars: HashSet<u8> = HashSet::new();
+    let mut all_unique_chars = ByteSet::new();
     // Collect font ObjectIds (not names) to avoid cross-scope name collisions.
     // Each content stream resolves its Tf font names against its own resource
     // dictionary, producing the correct underlying font ObjectId.
@@ -990,10 +1037,7 @@ fn analyze_page_content_from(
     let form_bytes_exceeded = executed.form_bytes_exceeded;
     let ocr_layer = executed.transcript;
 
-    let unique_alphanum_chars = all_unique_chars
-        .iter()
-        .filter(|b| b.is_ascii_alphanumeric())
-        .count() as u32;
+    let unique_alphanum_chars = all_unique_chars.alphanum_count();
 
     // Vector-outlined text: massive path ops with minimal text ops.
     // Each outlined glyph needs ~10-30 path commands, so a page of
@@ -1811,7 +1855,7 @@ fn scan_xobjects_in_resources<'a>(
     doc: &'a Document,
     resources: &'a lopdf::Dictionary,
     visited: &mut HashSet<ObjectId>,
-    unique_chars: &mut HashSet<u8>,
+    unique_chars: &mut ByteSet,
     used_font_ids: &mut HashSet<ObjectId>,
     font_map: &mut HashMap<ObjectId, FontInfo<'a>>,
 ) -> ContentCounts {
@@ -1909,7 +1953,7 @@ fn scan_xobjects_in_resources<'a>(
 #[cfg(test)]
 fn scan_content_for_text_operators(
     content: &[u8],
-    unique_chars: &mut HashSet<u8>,
+    unique_chars: &mut ByteSet,
     used_font_names: &mut HashSet<Vec<u8>>,
 ) -> (u32, u32, u32, u32) {
     let doc = Document::new();
@@ -1948,7 +1992,11 @@ fn preceding_operand_closer(content: &[u8], op_pos: usize, floor: usize) -> bool
 /// or `/F#31`. `floor` is the start of the previous text/font operator (or
 /// 0); lookback must not cross it. Whitespace is the file format's, NUL
 /// included.
-fn extract_font_name_before_tf(content: &[u8], tf_pos: usize, floor: usize) -> Option<Vec<u8>> {
+fn extract_font_name_before_tf(
+    content: &[u8],
+    tf_pos: usize,
+    floor: usize,
+) -> Option<std::borrow::Cow<'_, [u8]>> {
     // Scan backward past whitespace before "Tf"
     let mut j = tf_pos;
     while j > floor && is_pdf_whitespace(content[j - 1]) {
@@ -1978,9 +2026,31 @@ fn extract_font_name_before_tf(content: &[u8], tf_pos: usize, floor: usize) -> O
     }
     // j-1 is the '/', font name is content[j..name_end]
     if j < name_end {
-        Some(content_mask::decode_name_escapes(&content[j..name_end]))
+        Some(content_mask::decode_name_escapes_cow(&content[j..name_end]))
     } else {
         None
+    }
+}
+
+/// Collect decoded non-whitespace bytes from a PDF hex string slice without
+/// heap allocation.
+#[inline]
+fn collect_hex_bytes(hex_slice: &[u8], unique_chars: &mut ByteSet) {
+    let mut pending_hi: Option<u8> = None;
+    for &b in hex_slice {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if let Some(hi) = pending_hi.take() {
+            if let (Some(h), Some(l)) = (hex_val(hi), hex_val(b)) {
+                let byte = (h << 4) | l;
+                if byte != 0 && byte != b' ' && byte != b'\t' && byte != b'\n' {
+                    unique_chars.insert(byte);
+                }
+            }
+        } else {
+            pending_hi = Some(b);
+        }
     }
 }
 
@@ -1993,7 +2063,7 @@ fn extract_font_name_before_tf(content: &[u8], tf_pos: usize, floor: usize) -> O
 fn collect_text_chars_before(
     content: &[u8],
     op_pos: usize,
-    unique_chars: &mut HashSet<u8>,
+    unique_chars: &mut ByteSet,
     floor: usize,
 ) {
     // Walk backward past whitespace (the file format's, NUL included) to
@@ -2042,25 +2112,7 @@ fn collect_text_chars_before(
             }
         }
         if content[k] == b'<' && k + 1 < j {
-            // Decode hex pairs and collect unique non-whitespace bytes
-            let hex_slice = &content[k + 1..j];
-            let hex_clean: Vec<u8> = hex_slice
-                .iter()
-                .copied()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect();
-            for pair in hex_clean.chunks(2) {
-                if pair.len() == 2 {
-                    let high = hex_val(pair[0]);
-                    let low = hex_val(pair[1]);
-                    if let (Some(h), Some(l)) = (high, low) {
-                        let byte = (h << 4) | l;
-                        if byte != 0 && byte != b' ' && byte != b'\t' && byte != b'\n' {
-                            unique_chars.insert(byte);
-                        }
-                    }
-                }
-            }
+            collect_hex_bytes(&content[k + 1..j], unique_chars);
         }
     } else if closing == b']' {
         // TJ array: scan backward for '[' and collect from all strings inside
@@ -2101,24 +2153,7 @@ fn collect_text_chars_before(
                     while m < j && content[m] != b'>' {
                         m += 1;
                     }
-                    let hex_slice = &content[hex_start..m];
-                    let hex_clean: Vec<u8> = hex_slice
-                        .iter()
-                        .copied()
-                        .filter(|b| !b.is_ascii_whitespace())
-                        .collect();
-                    for pair in hex_clean.chunks(2) {
-                        if pair.len() == 2 {
-                            let high = hex_val(pair[0]);
-                            let low = hex_val(pair[1]);
-                            if let (Some(h), Some(l)) = (high, low) {
-                                let byte = (h << 4) | l;
-                                if byte != 0 && byte != b' ' && byte != b'\t' && byte != b'\n' {
-                                    unique_chars.insert(byte);
-                                }
-                            }
-                        }
-                    }
+                    collect_hex_bytes(&content[hex_start..m], unique_chars);
                 }
                 m += 1;
             }
@@ -2619,7 +2654,7 @@ mod tests {
 
     #[test]
     fn test_scan_content_operators() {
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
 
         // Sample PDF content stream with text operators
         let content = b"BT /F1 12 Tf 100 700 Td (Hello World) Tj ET";
@@ -2654,7 +2689,7 @@ mod tests {
         // Lookback is floored at the previous Tj/TJ/Tf so later operators must
         // still see their own operands.
         let content = b"[(Hello)] TJ [(World)] TJ (More) Tj";
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
         let (ops, _, _, _) =
             scan_content_for_text_operators(content, &mut uchars, &mut HashSet::new());
         assert_eq!(ops, 3);
@@ -2668,7 +2703,7 @@ mod tests {
         // `Tj` followed by space inside a literal must not count as an operator
         // or pin the lookback floor; the real `Tj` still collects the string.
         let content = b"BT (Hello Tj World) Tj ET";
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
         let (ops, _, _, _) =
             scan_content_for_text_operators(content, &mut uchars, &mut HashSet::new());
         assert_eq!(ops, 1);
@@ -2688,7 +2723,7 @@ mod tests {
         for _ in 0..n {
             content.extend_from_slice(b"] TJ\n");
         }
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
         let (ops, _, _, _) =
             scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::new());
         assert_eq!(ops, 0);
@@ -2708,7 +2743,7 @@ mod tests {
         content.extend_from_slice(b"BT (x) Tj ET\n");
         content.extend_from_slice(b"BT (x) Tj ET\n");
 
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
         let (ops, imgs, _, _) =
             scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::new());
         assert_eq!(ops, 3);
@@ -2720,7 +2755,7 @@ mod tests {
     fn test_normal_text_not_image_dominated() {
         let content = b"BT /F1 12 Tf (The quick brown fox jumps over the lazy dog) Tj ET\n\
                          /Img1 Do\n/Img2 Do\n";
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
         let (ops, imgs, _, _) =
             scan_content_for_text_operators(content, &mut uchars, &mut HashSet::new());
         assert_eq!(ops, 1);
@@ -2741,7 +2776,7 @@ mod tests {
         }
         content.extend_from_slice(b"f\n");
 
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
         let (text, imgs, paths, _) =
             scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::new());
         assert_eq!(text, 1);
@@ -2767,7 +2802,7 @@ mod tests {
             content.extend_from_slice(b"100 200 m 150 250 l 200 200 c h f\n");
         }
 
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
         let (text, _, paths, _) =
             scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::new());
         assert_eq!(text, 20);
@@ -3011,7 +3046,7 @@ mod tests {
 
     #[test]
     fn test_scan_content_counts_tf_operators() {
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
         let content = b"BT /F1 12 Tf (Hello) Tj /F2 10 Tf (World) Tj ET";
         let (ops, _, _, fonts) =
             scan_content_for_text_operators(content, &mut uchars, &mut HashSet::new());
@@ -3023,7 +3058,7 @@ mod tests {
     fn test_tf_without_trailing_whitespace() {
         // Some PDFs concatenate Tf directly with the next operator's operand,
         // e.g. "25 Tf[<01>..." or "25 Tf(<text>..."
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
 
         // Tf followed by '[' (TJ array start)
         let content = b"BT /F1 25 Tf[<01>1<02>-1] TJ ET";
@@ -3454,19 +3489,19 @@ mod tests {
         // Standard pattern: /F1 12 Tf
         let content = b"/F1 12 Tf";
         let name = extract_font_name_before_tf(content, 6, 0); // 'T' is at index 6
-        assert_eq!(name, Some(b"F1".to_vec()));
+        assert_eq!(name.as_deref(), Some(b"F1".as_slice()));
     }
 
     #[test]
     fn test_extract_font_name_long_name() {
         let content = b"/ArialMT-Bold 9.5 Tf";
         let name = extract_font_name_before_tf(content, 18, 0);
-        assert_eq!(name, Some(b"ArialMT-Bold".to_vec()));
+        assert_eq!(name.as_deref(), Some(b"ArialMT-Bold".as_slice()));
     }
 
     #[test]
     fn test_scan_content_collects_used_font_names() {
-        let mut uchars = HashSet::new();
+        let mut uchars = ByteSet::new();
         let mut fonts = HashSet::new();
         let content = b"BT /F1 12 Tf (Hello) Tj /F2 10 Tf (World) Tj ET";
         scan_content_for_text_operators(content, &mut uchars, &mut fonts);

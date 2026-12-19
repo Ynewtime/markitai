@@ -123,6 +123,36 @@ fn take_nested<'x>(message: &mut Message<'x>, into: &mut Vec<Message<'x>>) {
     }
 }
 
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let len = needle_lower.len();
+    let mut pos = 0;
+    while pos + len <= haystack.len() {
+        let Some(rel) = memchr::memchr2(first, first_upper, &haystack[pos..]) else {
+            return false;
+        };
+        let at = pos + rel;
+        if at + len > haystack.len() {
+            return false;
+        }
+        if haystack[at..at + len].eq_ignore_ascii_case(needle_lower) {
+            return true;
+        }
+        pos = at + 1;
+    }
+    false
+}
+
+/// mail-parser creates nested `PartType::Message` parts only for
+/// `message/rfc822`, `message/global`, or `multipart/digest`. Ordinary emails
+/// without any of those three tokens cannot nest and skip the pre-parse walk.
+fn may_nest_message(bytes: &[u8]) -> bool {
+    contains_ascii_ci(bytes, b"rfc822")
+        || contains_ascii_ci(bytes, b"global")
+        || contains_ascii_ci(bytes, b"digest")
+}
+
 /// Refuses message nesting deeper than the limit, counted before the real
 /// parse. mail-parser nests raw messages without recursion, but it makes a
 /// nested message it decoded (base64 or quoted-printable) owned by
@@ -131,6 +161,12 @@ fn take_nested<'x>(message: &mut Message<'x>, into: &mut Vec<Message<'x>>) {
 /// parser decodes nothing; each message part the real parse would decode is
 /// decoded and counted here, to the layers the parser decodes.
 fn check_nesting(bytes: &[u8], layers: usize, above: usize) -> Result<()> {
+    if above > MAX_DEPTH {
+        return Err(error("nested message depth exceeds 64"));
+    }
+    if !may_nest_message(bytes) {
+        return Ok(());
+    }
     let parser = mail_parser::MessageParser::new()
         .with_mime_headers()
         .header_content_type(HeaderName::ContentTransferEncoding);
@@ -711,6 +747,61 @@ fn has_header(bytes: &[u8]) -> bool {
         })
 }
 
+/// Some mailers wrap multi-line RFC 2047 encoded-word headers without
+/// leading whitespace on continuation lines (`Subject: =?utf-8?B?...?=\n=?utf-8?B?...?=`).
+/// Because `=?` can never open a valid RFC 5322 header field name, insert a
+/// single space before such continuation lines inside the top header block so
+/// RFC 5322 unfolding restores the full header value.
+fn unfold_encoded_header_lines(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    // Locate the end of the top header block (first empty line).
+    let mut header_end = bytes.len();
+    let mut needs_fix = false;
+    let mut offset = 0usize;
+    let mut line_no = 0usize;
+    while offset < bytes.len() {
+        let rel_nl = memchr::memchr(b'\n', &bytes[offset..]);
+        let line_end = rel_nl.map_or(bytes.len(), |i| offset + i);
+        let raw_line = &bytes[offset..line_end];
+        let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if trimmed.is_empty() {
+            header_end = offset;
+            break;
+        }
+        if line_no > 0 && trimmed.starts_with(b"=?") && trimmed.windows(2).any(|w| w == b"?=") {
+            needs_fix = true;
+        }
+        line_no += 1;
+        offset = match rel_nl {
+            Some(i) => offset + i + 1,
+            None => bytes.len(),
+        };
+    }
+    if !needs_fix {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 16);
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    while pos < header_end {
+        let rel_nl = memchr::memchr(b'\n', &bytes[pos..header_end]);
+        let next = rel_nl.map_or(header_end, |i| pos + i + 1);
+        let line = &bytes[pos..next];
+        let stripped = line
+            .strip_suffix(b"\n")
+            .unwrap_or(line)
+            .strip_suffix(b"\r")
+            .unwrap_or(line.strip_suffix(b"\n").unwrap_or(line));
+        if idx > 0 && stripped.starts_with(b"=?") && stripped.windows(2).any(|w| w == b"?=") {
+            out.push(b' ');
+        }
+        out.extend_from_slice(line);
+        idx += 1;
+        pos = next;
+    }
+    out.extend_from_slice(&bytes[header_end..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Original downloads are identified by MIME/body provenance, before Markdown
 /// can contain literal or author-supplied references to an attachment path.
 pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSet<String>)> {
@@ -723,6 +814,8 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
             "missing message headers. Export the original email with its headers as an .eml file.",
         ));
     }
+    let unfolded = unfold_encoded_header_lines(bytes);
+    let bytes = unfolded.as_ref();
     check_nesting(bytes, ENCODED_LAYERS, 0)?;
     let mut message = mail_parser::MessageParser::default()
         .parse(bytes)
@@ -1685,5 +1778,25 @@ mod tests {
         }
         let error = extract(&message(body)).unwrap_err();
         assert!(error.to_string().contains("nesting exceeds 64"), "{error}");
+    }
+
+    #[test]
+    fn unindented_rfc2047_subject_continuation_lines_are_unfolded() {
+        let raw = concat!(
+            "From: sender@example.com\n",
+            "Subject: =?utf-8?B?44CQ6KaB56K66KqN44CR4peP5pmu6YCa6Ieq6Lui6LuK77yI?=\n",
+            "=?utf-8?B?44OO44O844OR44Oz44Kv44K/44Kk44Ok77yJIOWGjeS6iOe0hOmAmuef?=\n",
+            "=?utf-8?B?pSAyMDIzLzExLzI5IDEyOjAwIC0gMTM6MDA=?=\n",
+            "To: test@example.com\n",
+            "Content-Type: text/plain; charset=utf-8\n\n",
+            "Hello body.\n"
+        );
+        let doc = extract(raw.as_bytes()).unwrap();
+        assert!(
+            doc.markdown
+                .contains("**Subject:** 【要確認】●普通自転車（ノーパンクタイヤ） 再予約通知 2023/11/29 12:00 - 13:00"),
+            "{}",
+            doc.markdown
+        );
     }
 }

@@ -49,6 +49,7 @@ pub(crate) fn without_markers(source: &str, pages: &[crate::PageSource]) -> Stri
     let mut previous_page = None;
     let mut across_page = false;
     let mut continued_contents = None;
+    let mut pending_ordered_next: Option<(String, u32, char)> = None;
     while let Some((line, literal)) = next_content(source, &mut cursor, &mut context) {
         if !literal
             && let Some(number) = line
@@ -62,6 +63,7 @@ pub(crate) fn without_markers(source: &str, pages: &[crate::PageSource]) -> Stri
         {
             removed = true;
             continued_contents = None;
+            pending_ordered_next = None;
             let page = number.parse::<usize>().ok().filter(|&n| {
                 line.starts_with("<!-- Page number:")
                     && pages
@@ -74,6 +76,27 @@ pub(crate) fn without_markers(source: &str, pages: &[crate::PageSource]) -> Stri
             previous_page = page;
             skip_blank = at_break(&output);
         } else if !(skip_blank && !literal && line.trim().is_empty()) {
+            // If the previous line was prose stitched onto an ordered list item
+            // across a page break, and the next block on this page is the
+            // consecutive ordered list item (e.g. `1. ...` -> `2. ...`), drop
+            // the single blank line between them so the list remains tight.
+            if !literal
+                && line.trim().is_empty()
+                && let Some((ref exp_indent, exp_num, exp_delim)) = pending_ordered_next
+            {
+                let next_non_blank = source[cursor..].lines().find(|l| !l.trim().is_empty());
+                if next_non_blank.is_some_and(|next_line| {
+                    ordered_marker(next_line).is_some_and(|(ind, m, d)| {
+                        ind == exp_indent.as_str() && m == exp_num && d == exp_delim
+                    })
+                }) {
+                    pending_ordered_next = None;
+                    continue;
+                }
+                pending_ordered_next = None;
+            } else if !line.trim().is_empty() {
+                pending_ordered_next = None;
+            }
             let mut line = line;
             if across_page && skip_blank && !literal {
                 continued_contents = output
@@ -88,7 +111,7 @@ pub(crate) fn without_markers(source: &str, pages: &[crate::PageSource]) -> Stri
                     output.truncate(end);
                     output.push_str(if crlf { "\r\n" } else { "\n" });
                 } else {
-                    join_pdf_break(&mut output, line, &source[cursor..]);
+                    pending_ordered_next = join_pdf_break(&mut output, line, &source[cursor..]);
                 }
             }
             // Each marked page has to form a valid list on its own. Once
@@ -151,25 +174,100 @@ fn contents_depth(line: &str) -> Option<usize> {
     Some(depth)
 }
 
-fn join_pdf_break(output: &mut String, next: &str, rest: &str) {
+fn ordered_marker(line: &str) -> Option<(&str, u32, char)> {
+    let indent_len = line.len() - line.trim_start_matches(' ').len();
+    let indent = &line[..indent_len];
+    let rest = &line[indent_len..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=3).contains(&digits) {
+        return None;
+    }
+    let after = &rest[digits..];
+    let delim = after.as_bytes().first().copied()?;
+    if !matches!(delim, b'.' | b')') || !after[1..].starts_with(' ') {
+        return None;
+    }
+    Some((indent, rest[..digits].parse().ok()?, delim as char))
+}
+
+fn split_reference(last: &str, next: &str) -> bool {
+    let last = last.trim_end();
+    let next = next.trim();
+    if !last.starts_with(|c: char| c.is_ascii_uppercase())
+        || !last.ends_with('.')
+        || last.len() < 30
+    {
+        return false;
+    }
+    // Completed entries usually end with page numbers (`305–343.`) or a
+    // short publisher name (`Author.`, `Press.`).
+    let last_word = last.trim_end_matches('.').rsplit(' ').next().unwrap_or("");
+    if last_word.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    // Author-year header near the start of the entry: `Surname, I. (YYYY).`
+    let head = &last[..last.floor_char_boundary(140.min(last.len()))];
+    let has_author_year = head.find('(').is_some_and(|at| {
+        head[..at].contains(',')
+            && head[at + 1..].len() >= 5
+            && head[at + 1..at + 5].bytes().all(|b| b.is_ascii_digit())
+            && head[at + 5..].starts_with(')')
+    });
+    if !has_author_year {
+        return false;
+    }
+    // Continuation opens with an italicized publication title (`*Title...*`)
+    // carrying volume/issue/page numbers rather than a figure/table caption.
+    let Some(after_star) = next.strip_prefix('*') else {
+        return false;
+    };
+    if after_star.starts_with(['*', ' ']) {
+        return false;
+    }
+    let lower_start =
+        after_star[..after_star.floor_char_boundary(10.min(after_star.len()))].to_ascii_lowercase();
+    if lower_start.starts_with("figure")
+        || lower_start.starts_with("table")
+        || lower_start.starts_with("note")
+        || lower_start.starts_with("source")
+    {
+        return false;
+    }
+    after_star.contains('*') && next.ends_with('.') && next.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn join_pdf_break(output: &mut String, next: &str, rest: &str) -> Option<(String, u32, char)> {
     let before = output.trim_end_matches(['\r', '\n']);
     let mut lines = before.lines().rev();
-    let Some(last) = lines.next() else {
-        return;
+    let last = lines.next()?;
+    let newline = if output.ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
     };
-    if last.starts_with("- ")
-        && next.starts_with("- ")
-        && (lines.next().is_some_and(|s| s.starts_with("- ")) || rest.starts_with("- "))
+    let last_indent = last.len() - last.trim_start_matches(' ').len();
+    let next_indent = next.len() - next.trim_start_matches(' ').len();
+    if last_indent == next_indent
+        && last[last_indent..].starts_with("- ")
+        && next[next_indent..].starts_with("- ")
     {
-        // The same marker on both sides and a tight list on at least one.
-        let newline = if output.ends_with("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
+        let marker = &last[..last_indent + 2];
+        if lines.next().is_some_and(|s| s.starts_with(marker)) || rest.starts_with(marker) {
+            // The same marker on both sides and a tight list on at least one.
+            output.truncate(before.len());
+            output.push_str(newline);
+            return None;
+        }
+    }
+    if let (Some((ind1, n, d1)), Some((ind2, m, d2))) = (ordered_marker(last), ordered_marker(next))
+        && ind1 == ind2
+        && d1 == d2
+        && m == n + 1
+    {
+        // Consecutive ordered-list items split only by a PDF page break.
         output.truncate(before.len());
         output.push_str(newline);
-        return;
+        return None;
     }
     // A citation or a quoted phrase can begin the paragraph even when the
     // page ends halfway through a Han word. Require substantial prose on
@@ -195,9 +293,13 @@ fn join_pdf_break(output: &mut String, next: &str, rest: &str) {
             })
     };
     let numbered = || {
-        last.split_once("\\. ").is_some_and(|(n, s)| {
-            (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) && starts_prose(s)
-        })
+        last.split_once("\\. ")
+            .or_else(|| last.split_once(". "))
+            .is_some_and(|(n, s)| {
+                (1..=3).contains(&n.len())
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && starts_prose(s)
+            })
     };
     if (last.ends_with(crate::markdown::han) || last.ends_with('，'))
         && (starts_prose(last) || author_year() || numbered())
@@ -207,8 +309,15 @@ fn join_pdf_break(output: &mut String, next: &str, rest: &str) {
         && (last.contains(['，', '。', '；', '？', '！'])
             || next.contains(['，', '。', '；', '？', '！']))
     {
+        let next_expected = ordered_marker(last).map(|(ind, n, d)| (ind.to_owned(), n + 1, d));
         output.truncate(before.len());
+        return next_expected;
     }
+    if split_reference(last, next) {
+        output.truncate(before.len());
+        output.push(' ');
+    }
+    None
 }
 
 /// Replace a complete asset destination, retaining link titles and wiki aliases.
@@ -3297,5 +3406,39 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("line 1"));
         assert!(warnings[0].contains("line 4: 3"));
+    }
+
+    #[test]
+    fn without_markers_joins_split_ordered_lists_and_references_across_pages() {
+        let pages = vec![
+            crate::PageSource {
+                page: 1,
+                source: "text".into(),
+                reason: String::new(),
+            },
+            crate::PageSource {
+                page: 2,
+                source: "text".into(),
+                reason: String::new(),
+            },
+        ];
+        // Tight ordered list split directly at a page break (`7.` -> `8.`).
+        let tight = "<!-- Page number: 1 -->\n\n7. 第七項內容。\n\n<!-- Page number: 2 -->\n\n8. 第八項內容。\n";
+        assert_eq!(
+            without_markers(tight, &pages),
+            "7. 第七項內容。\n8. 第八項內容。\n"
+        );
+        // Item `1.` split mid-sentence across page break, followed immediately by `2.`.
+        let split_item = "<!-- Page number: 1 -->\n\n1. 建構了甚麼 ─ 建構主義要探討的最根本問題是建構了甚麼，這裏發展\n\n<!-- Page number: 2 -->\n\n表現能力與持續學習的目標。\n\n2. 建構如何進展 ─ 第二項說明。\n";
+        assert_eq!(
+            without_markers(split_item, &pages),
+            "1. 建構了甚麼 ─ 建構主義要探討的最根本問題是建構了甚麼，這裏發展表現能力與持續學習的目標。\n2. 建構如何進展 ─ 第二項說明。\n"
+        );
+        // APA reference split across page break before italicized journal title.
+        let split_ref = "<!-- Page number: 1 -->\n\nEmpson, S. B. (2003). Low-performing students and teaching fractions: An analysis.\n\n<!-- Page number: 2 -->\n\n*Journal for Research in Mathematics Education, 34*(4), 305–343.\n";
+        assert_eq!(
+            without_markers(split_ref, &pages),
+            "Empson, S. B. (2003). Low-performing students and teaching fractions: An analysis. *Journal for Research in Mathematics Education, 34*(4), 305–343.\n"
+        );
     }
 }

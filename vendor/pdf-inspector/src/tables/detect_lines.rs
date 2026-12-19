@@ -948,6 +948,25 @@ fn build_open_edge_grid_table_for_rules(
         return None;
     }
 
+    // Closed boxed grids already have both outer vertical walls drawn and
+    // must not be treated as open-edge presentation tables that pull prose
+    // from above the top horizontal rule into a synthetic header row.
+    let has_left_wall = verticals.iter().any(|(x, y_min, y_max)| {
+        (*x - x_min).abs() <= RULE_JOIN_GAP
+            && *y_min <= y_bottom + RULE_Y_TOLERANCE
+            && *y_max >= y_top - RULE_Y_TOLERANCE
+            && *y_max - *y_min >= height * 0.8
+    });
+    let has_right_wall = verticals.iter().any(|(x, y_min, y_max)| {
+        (*x - x_max).abs() <= RULE_JOIN_GAP
+            && *y_min <= y_bottom + RULE_Y_TOLERANCE
+            && *y_max >= y_top - RULE_Y_TOLERANCE
+            && *y_max - *y_min >= height * 0.8
+    });
+    if has_left_wall && has_right_wall {
+        return None;
+    }
+
     let scoped_vertical_xs: Vec<f32> = verticals
         .iter()
         .filter(|(x, y_min, y_max)| {

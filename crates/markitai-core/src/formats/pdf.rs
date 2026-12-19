@@ -295,6 +295,7 @@ fn image_bytes(
         let mut encoder = png::Encoder::new(&mut bytes, width, height);
         encoder.set_color(color);
         encoder.set_depth(depth);
+        encoder.set_compression(png::Compression::Fast);
         if let Space::Indexed(palette) = &space {
             // Indices above the maximum take its colour, as PDF clamps them;
             // entries the sample depth cannot address are not written.
@@ -509,7 +510,7 @@ impl<'a> Background<'a> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PageInspection {
     images: Vec<ObjectId>,
     panels: sanitize::contrast::Panels,
@@ -2022,6 +2023,8 @@ pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
             | "nesses"
             | "ity"
             | "ities"
+            | "sity"
+            | "sities"
             | "ality"
             | "alities"
             | "ility"
@@ -2034,6 +2037,44 @@ pub(super) fn is_bound_dehyphen_pair(prefix_lc: &str, suffix_lc: &str) -> bool {
             | "bilities"
             | "ivity"
             | "ivities"
+            | "cation"
+            | "cations"
+            | "cated"
+            | "cating"
+            | "tial"
+            | "tially"
+            | "cial"
+            | "cially"
+            | "rized"
+            | "rizing"
+            | "rizes"
+            | "rization"
+            | "rizations"
+            | "turer"
+            | "turers"
+            | "tured"
+            | "eterization"
+            | "eterizations"
+            | "erization"
+            | "erizations"
+            | "pretation"
+            | "pretations"
+            | "prehension"
+            | "onstrate"
+            | "onstrated"
+            | "onstrates"
+            | "onstrating"
+            | "onstration"
+            | "guish"
+            | "guished"
+            | "guishing"
+            | "guishes"
+            | "tributor"
+            | "tributors"
+            | "tributing"
+            | "tributed"
+            | "tribution"
+            | "tributions"
             | "ency"
             | "encies"
             | "ancy"
@@ -2712,7 +2753,7 @@ fn extract_pages_policy(
         let mut background = Background::new(bytes);
         background.ink_enabled = mode != sanitize::Mode::Off;
         let (mut pages, source) =
-            extract_pages_inner(bytes, max_pages, Some(&mut background), None, trust)?;
+            extract_pages_inner(bytes, max_pages, Some(&mut background), None, trust, None)?;
         sanitize::apply(background, max_pages, mode, &mut pages, trust, source)?;
         if !pages.anchors.is_empty() {
             let mut page_refs: Vec<(u32, &mut String)> = pages
@@ -2799,6 +2840,36 @@ fn prepare_in_order<T: Send, W: FnMut(u32, ObjectId) -> T + Send>(
     })
 }
 
+struct PreRunningPage {
+    markdown: String,
+    needs_ocr: bool,
+    ocr_reason: Option<String>,
+    layout_eligible: bool,
+}
+
+pub(super) struct Pass1ReuseData {
+    inspections: BTreeMap<u32, PageInspection>,
+    shapes: BTreeMap<u32, geometry::PageGeometry>,
+    layer_checks: BTreeMap<u32, ocr_layer::LayerCheck>,
+    pre_running_pages: BTreeMap<u32, PreRunningPage>,
+    carry_after: BTreeMap<u32, layout::Carry>,
+}
+
+pub(super) struct Pass1Reuse {
+    pub(super) parts: pdf_inspector::RewriteParts,
+    pub(super) data: Pass1ReuseData,
+}
+
+pub(super) struct Pass2Preloaded {
+    pub(super) loaded: pdf_inspector::LoadedPdf,
+    pub(super) reuse: Pass1ReuseData,
+}
+
+pub(super) enum Pass1Source {
+    Reuse(Box<Pass1Reuse>),
+    Document(Box<lopdf::Document>),
+}
+
 /// The first read checks the title against the original page. The second
 /// read of filtered pages uses neither its background nor its assets.
 /// Keep the whole book as context for titles, folios and table carry.
@@ -2808,39 +2879,46 @@ fn extract_pages_inner(
     mut title_background: Option<&mut Background<'_>>,
     filtered: Option<&BTreeSet<u32>>,
     trust: &Trust,
-) -> Result<(PdfPages, Option<lopdf::Document>)> {
+    preloaded: Option<Pass2Preloaded>,
+) -> Result<(PdfPages, Option<Pass1Source>)> {
     // One parse of the file serves the page reader, the layout reader and,
     // when the reader's document is what lopdf alone makes of the bytes,
     // this module's own inspection; otherwise that inspection loads the
     // bytes itself, unrepaired, as it always has.
     let first_read = filtered.is_none();
-    let mut loaded = pdf_inspector::LoadedPdf::load_mem(bytes);
-    // lopdf's resource helper misses direct Resources dictionaries on Pages.
-    // Normalize only that valid inherited case, into the page's nearest entry.
-    // Ordinary documents reuse their first parse and every original asset byte.
     let mut normalized_input = false;
     let mut normalization_warning = None;
-    if let Ok(original) = &loaded {
-        match sanitize::normalize_inherited_resources(original.document(), bytes.len()) {
-            Ok(Some(normalized)) => match pdf_inspector::LoadedPdf::load_mem(&normalized) {
-                Ok(normalized) => {
-                    normalized_input = true;
-                    loaded = Ok(normalized);
+    let (loaded, mut pre_reuse) = match preloaded {
+        Some(Pass2Preloaded { loaded, reuse }) => (Ok(loaded), Some(reuse)),
+        None => {
+            let mut loaded = pdf_inspector::LoadedPdf::load_mem(bytes);
+            // lopdf's resource helper misses direct Resources dictionaries on Pages.
+            // Normalize only that valid inherited case, into the page's nearest entry.
+            // Ordinary documents reuse their first parse and every original asset byte.
+            if let Ok(original) = &loaded {
+                match sanitize::normalize_inherited_resources(original.document(), bytes.len()) {
+                    Ok(Some(normalized)) => match pdf_inspector::LoadedPdf::load_mem(&normalized) {
+                        Ok(normalized) => {
+                            normalized_input = true;
+                            loaded = Ok(normalized);
+                        }
+                        Err(_) => {
+                            normalization_warning = Some(
+                                "Inherited direct PDF resources could not be normalized for the native reader; the original reading is retained.",
+                            )
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(_) => {
+                        normalization_warning = Some(
+                            "Inherited direct PDF resources exceeded their in-memory normalization bound; the original reading is retained.",
+                        )
+                    }
                 }
-                Err(_) => {
-                    normalization_warning = Some(
-                        "Inherited direct PDF resources could not be normalized for the native reader; the original reading is retained.",
-                    )
-                }
-            },
-            Ok(None) => {}
-            Err(_) => {
-                normalization_warning = Some(
-                    "Inherited direct PDF resources exceeded their in-memory normalization bound; the original reading is retained.",
-                )
             }
+            (loaded, None)
         }
-    }
+    };
     let mut unrepaired = None;
     // The reader whose document this module inspects: it is then given each
     // page's content as inspection decoded it, and does not decode it again.
@@ -2962,6 +3040,56 @@ fn extract_pages_inner(
         } else {
             1
         };
+    let mut needed_pages: Option<BTreeSet<u32>> = None;
+    let mut re_inspect_ids: Option<BTreeMap<u32, ObjectId>> = None;
+    if let (Some(reuse), Some(changed)) = (pre_reuse.as_mut(), filtered) {
+        // Re-inspect only rewritten pages plus any untouched page whose sole
+        // Pass-1 signal was invisible rendering (now eligible for layout).
+        let mut to_re_inspect = BTreeMap::new();
+        for (&number, &id) in &page_ids {
+            let needs_re_inspect = changed.contains(&number)
+                || (!reuse.shapes.contains_key(&number)
+                    && reuse.inspections.get(&number).is_some_and(|insp| {
+                        insp.signals.len() == 1
+                            && insp.signals.contains(INVISIBLE_RENDERING)
+                            && !insp.incomplete
+                            && insp.visibility_unknown.is_empty()
+                            && insp.warnings.is_empty()
+                    }));
+            if needs_re_inspect {
+                to_re_inspect.insert(number, id);
+            } else {
+                if let Some(insp) = reuse.inspections.remove(&number) {
+                    inspections.insert(number, insp);
+                }
+                if let Some(page_shapes) = reuse.shapes.remove(&number) {
+                    shapes.insert(number, page_shapes);
+                }
+            }
+        }
+        // Only render rewritten/re-inspected pages plus any untouched pages
+        // bridging a continuing table between two rewritten pages.
+        let mut needed: BTreeSet<u32> = to_re_inspect.keys().copied().collect();
+        for &c in changed {
+            let mut chain = Vec::new();
+            let mut k = c.saturating_sub(1);
+            while k >= 1
+                && reuse
+                    .carry_after
+                    .get(&k)
+                    .is_some_and(layout::Carry::has_table)
+            {
+                if changed.contains(&k) || needed.contains(&k) {
+                    needed.extend(chain.drain(..));
+                    break;
+                }
+                chain.push(k);
+                k -= 1;
+            }
+        }
+        needed_pages = Some(needed);
+        re_inspect_ids = Some(to_re_inspect);
+    }
     let mut consume = |page: InspectedPage| {
         if let (Some(loaded), Some(content)) = (shared, page.content.as_ref()) {
             loaded.keep_page_runs(page.number, page.id, &content.streams, &content.operations);
@@ -2976,7 +3104,46 @@ fn extract_pages_inner(
         // expanded streams or parsed operation trees.
         inspections.insert(page.number, page.inspection);
     };
-    if parallel_workers > 1 {
+    if let Some(re_inspect_ids) = re_inspect_ids {
+        let re_workers = if re_inspect_ids.len() >= 4 {
+            crate::available_parallelism()
+                .min(4)
+                .min(re_inspect_ids.len().div_ceil(2))
+        } else {
+            1
+        };
+        if re_workers > 1 {
+            prepare_in_order(
+                &re_inspect_ids,
+                re_workers,
+                2.min(12 / re_workers - 1),
+                || {
+                    let mut reader = shared.map(pdf_inspector::LoadedPdf::page_run_reader);
+                    let inspect = &inspect_one;
+                    move |number, id| {
+                        let mut page = inspect(number, id);
+                        let runs = page.content.take().and_then(|content| {
+                            reader
+                                .as_mut()?
+                                .read(number, id, &content.streams, &content.operations)
+                        });
+                        (page, runs)
+                    }
+                },
+                |(page, runs)| {
+                    if let (Some(loaded), Some(runs)) = (shared, runs) {
+                        loaded.keep_prepared_runs(runs);
+                    }
+                    consume(page);
+                    Ok(())
+                },
+            )?;
+        } else {
+            for (&number, &id) in &re_inspect_ids {
+                consume(inspect_one(number, id));
+            }
+        }
+    } else if parallel_workers > 1 {
         prepare_in_order(
             &page_ids,
             parallel_workers,
@@ -3015,11 +3182,17 @@ fn extract_pages_inner(
             .unwrap_or_default()
     };
     // A file the reader cannot load fails each reading with the load's error.
-    let whole = match &loaded {
-        Ok(loaded) => loaded
+    let whole = match (&loaded, &needed_pages) {
+        (Ok(loaded), Some(needed)) => {
+            let selected_0idx: Vec<u32> = needed.iter().map(|&n| n - 1).collect();
+            loaded
+                .read_selected_pages_with_marks(&selected_0idx, &painted)
+                .map_err(|error| error.to_string())
+        }
+        (Ok(loaded), None) => loaded
             .read_pages_with_marks(&painted)
             .map_err(|error| error.to_string()),
-        Err(error) => Err(error.to_string()),
+        (Err(error), _) => Err(error.to_string()),
     };
     // What each page's reading left out, by page number.
     let mut omitted = BTreeMap::new();
@@ -3048,9 +3221,13 @@ fn extract_pages_inner(
             document.warnings.push(format!(
                 "Whole-document extraction failed ({error}); pages were retried independently."
             ));
-            page_ids
-                .keys()
-                .map(|&page| {
+            let retry_pages: Vec<u32> = match &needed_pages {
+                Some(needed) => needed.iter().copied().collect(),
+                None => page_ids.keys().copied().collect(),
+            };
+            retry_pages
+                .into_iter()
+                .map(|page| {
                     loaded
                         .as_ref()
                         .ok()
@@ -3154,6 +3331,19 @@ fn extract_pages_inner(
             }
             if !page.needs_ocr
                 && !page.markdown.trim().is_empty()
+                && let Some(geometry) = shapes.remove(&number)
+            {
+                layout_pages.insert(number);
+                page_geometry.insert(number, geometry);
+            }
+        } else if let Some(reuse) = pre_reuse.as_mut() {
+            if let Some(check) = reuse.layer_checks.remove(&number) {
+                layer_checks.insert(number, check);
+            }
+            if reuse
+                .pre_running_pages
+                .get(&number)
+                .is_some_and(|p| p.layout_eligible)
                 && let Some(geometry) = shapes.remove(&number)
             {
                 layout_pages.insert(number);
@@ -3310,7 +3500,7 @@ fn extract_pages_inner(
                 .collect();
             image_places = placement::places(pdf, &page_ids, &image_items);
         }
-        if let Some(background) = title_background
+        if let Some(background) = title_background.as_deref_mut()
             && !title_pages.is_empty()
         {
             let title_items: Vec<pdf_inspector::TextItem> = all_items
@@ -3351,6 +3541,7 @@ fn extract_pages_inner(
                 internal
                     .link_items
                     .into_iter()
+                    .chain(internal.untargeted_link_items)
                     .filter(|item| layout_pages.contains(&item.page)),
             );
             match layout::Layout::from_items(layout_items, &rotations, &page_geometry) {
@@ -3386,19 +3577,114 @@ fn extract_pages_inner(
     }
     // Read only when a page shows a table drawn without rules.
     let tagged_tables = std::cell::OnceCell::new();
-    let unverified_visibility = inspections
+    let unverified_visibility: BTreeSet<u32> = inspections
         .iter()
         .filter_map(|(&number, inspection)| {
             (inspection.incomplete || !inspection.visibility_unknown.is_empty()).then_some(number)
         })
         .collect();
+    let save_reuse = first_read
+        && !normalized_input
+        && shared.is_some()
+        && title_background.is_some()
+        && (!unverified_visibility.is_empty()
+            || title_background
+                .as_ref()
+                .is_some_and(|b| !b.ink_pages.is_empty())
+            || inspections
+                .iter()
+                .any(|(n, i)| !i.signals.is_empty() && !layer_checks.contains_key(n)));
+    let mut saved_inspections = BTreeMap::new();
+    let mut saved_shapes = BTreeMap::new();
+    let mut saved_layer_checks = BTreeMap::new();
+    let mut saved_carry_after = BTreeMap::new();
+    if save_reuse {
+        saved_inspections = inspections.clone();
+        saved_shapes = shapes.clone();
+        for (&number, geometry) in &page_geometry {
+            saved_shapes.insert(number, geometry.clone());
+        }
+        saved_layer_checks = layer_checks.clone();
+    }
     let mut image_names = BTreeMap::<ObjectId, Option<String>>::new();
     let mut total_asset_bytes: usize = 0;
     let mut chart_raster = figures::Raster::default();
+    let mut pre_chart_meta: BTreeMap<u32, (Vec<figures::Candidate>, bool)> = BTreeMap::new();
+    let mut pre_rendered_charts = figures::PreRenderedCharts::new();
+    if first_read
+        && chart_candidates.len() >= 2
+        && let Some(layout_ref) = layout.as_ref()
+    {
+        let mut batch: Vec<(u32, geometry::Frame, Vec<figures::Candidate>)> = Vec::new();
+        for &number in page_ids.keys() {
+            let Some((frame, _, _, _)) = page_geometry.get(&number) else {
+                continue;
+            };
+            let Some(candidates) = chart_candidates.remove(&number) else {
+                continue;
+            };
+            let regions = layout_ref.chart_regions(number, &candidates);
+            let all_covered = candidates.iter().all(|c| {
+                regions.iter().any(|r| {
+                    c.chart.x0 >= r.chart.x0 - 1.5
+                        && c.chart.x1 <= r.chart.x1 + 1.5
+                        && c.chart.y0 >= r.chart.y0 - 1.5
+                        && c.chart.y1 <= r.chart.y1 + 1.5
+                })
+            });
+            if !regions.is_empty() {
+                batch.push((number, *frame, regions.clone()));
+            }
+            pre_chart_meta.insert(number, (regions, all_covered));
+        }
+        if !batch.is_empty() {
+            pre_rendered_charts = chart_raster.render_many(bytes, &batch);
+        }
+    }
     // Where each placed chart is on its page ([`FIGURES`]).
     let mut chart_pages: Vec<serde_json::Value> = Vec::new();
     let mut extracted_pages = Vec::with_capacity(page_ids.len());
+    let mut last_ran_layout = true;
     for &number in page_ids.keys() {
+        if let Some(reuse) = pre_reuse.as_mut()
+            && needed_pages
+                .as_ref()
+                .is_some_and(|needed| !needed.contains(&number))
+        {
+            inspections.remove(&number);
+            page_geometry.remove(&number);
+            let pre = reuse
+                .pre_running_pages
+                .remove(&number)
+                .unwrap_or(PreRunningPage {
+                    markdown: String::new(),
+                    needs_ocr: true,
+                    ocr_reason: Some("page absent from extraction result".into()),
+                    layout_eligible: false,
+                });
+            extracted_pages.push(PdfPage {
+                number: number as usize,
+                markdown: pre.markdown,
+                needs_ocr: pre.needs_ocr,
+                ocr_reason: pre.ocr_reason,
+                asset_names: Vec::new(),
+                image_places: BTreeMap::new(),
+                asset_ocr: BTreeMap::new(),
+                screenshot_name: None,
+                visibility_suspect: false,
+                ocr_completed: false,
+                omitted_text: None,
+                warning_index: document.warnings.len(),
+                continues_table: false,
+                ocr_layer: layer_checks.remove(&number),
+                layer_failure: None,
+                layer_kept: None,
+                ocr_note: None,
+                vision_read: false,
+            });
+            last_ran_layout = false;
+            continue;
+        }
         let mut page = pages
             .remove(&number)
             .unwrap_or(pdf_inspector::PageMarkdown {
@@ -3420,10 +3706,23 @@ fn extract_pages_inner(
         if let Some((frame, grids, bands, marks)) = page_geometry.remove(&number)
             && let Some(layout) = layout.as_mut()
         {
+            if let Some(reuse) = pre_reuse.as_ref()
+                && !last_ran_layout
+            {
+                let restored = reuse
+                    .carry_after
+                    .range(..number)
+                    .next_back()
+                    .map(|(_, carry)| carry.clone())
+                    .unwrap_or_default();
+                layout.set_carry(restored);
+            }
             let mut chart_assets = Vec::new();
             let mut chart_boxes = Vec::new();
             let mut pending_covered: Vec<ObjectId> = Vec::new();
-            if let Some(candidates) = chart_candidates.remove(&number) {
+            let chart_step = if let Some((regions, all_covered)) = pre_chart_meta.remove(&number) {
+                Some((regions, all_covered, pre_rendered_charts.remove(&number)))
+            } else if let Some(candidates) = chart_candidates.remove(&number) {
                 let regions = layout.chart_regions(number, &candidates);
                 let all_covered = candidates.iter().all(|c| {
                     regions.iter().any(|r| {
@@ -3433,11 +3732,18 @@ fn extract_pages_inner(
                             && c.chart.y1 <= r.chart.y1 + 1.5
                     })
                 });
+                Some((regions, all_covered, None))
+            } else {
+                None
+            };
+            if let Some((regions, all_covered, pre_rendered)) = chart_step {
                 if !all_covered {
                     document.warnings.push(format!("PDF page {number}: some vector charts could not be isolated safely; those labels are retained without a chart image."));
                 }
                 if !regions.is_empty() {
-                    match chart_raster.render(bytes, number, frame, &regions) {
+                    let rendered = pre_rendered
+                        .unwrap_or_else(|| chart_raster.render(bytes, number, frame, &regions));
+                    match rendered {
                         Ok(rendered) if rendered.iter().map(|(_, a)| a.bytes.len()).sum::<usize>()
                             <= MAX_ASSET_BYTES.saturating_sub(total_asset_bytes) => {
                             let (figures, assets): (Vec<_>, Vec<_>) = rendered.into_iter().unzip();
@@ -3457,6 +3763,10 @@ fn extract_pages_inner(
             if let Some((refined, continues)) =
                 layout.page(number, frame, grids, bands, &marks, &page.markdown, &tagged)
             {
+                if save_reuse {
+                    saved_carry_after.insert(number, layout.carry());
+                }
+                last_ran_layout = true;
                 page.markdown = refined;
                 continues_table = continues;
                 covered_masked_images.extend(pending_covered);
@@ -3470,6 +3780,10 @@ fn extract_pages_inner(
                 }
                 document.assets.extend(chart_assets);
             } else {
+                if save_reuse {
+                    saved_carry_after.insert(number, layout.carry());
+                }
+                last_ran_layout = true;
                 if !chart_assets.is_empty() {
                     document.warnings.push(format!("PDF page {number}: chart placement could not be verified; original text is retained."));
                 }
@@ -3479,6 +3793,25 @@ fn extract_pages_inner(
                         items,
                         frame,
                     );
+                }
+                layout.reconcile_fallback_page(number, &mut page.markdown);
+                if page.markdown.as_bytes().contains(&0xef)
+                    && page
+                        .markdown
+                        .chars()
+                        .any(|c| matches!(c, '\u{f900}'..='\u{faff}'))
+                {
+                    let mut normalized = String::with_capacity(page.markdown.len());
+                    for c in page.markdown.chars() {
+                        if matches!(c, '\u{f900}'..='\u{faff}') {
+                            unicode_normalization::char::decompose_canonical(c, |u| {
+                                normalized.push(u)
+                            });
+                        } else {
+                            normalized.push(c);
+                        }
+                    }
+                    page.markdown = normalized;
                 }
             }
         }
@@ -3630,6 +3963,25 @@ fn extract_pages_inner(
                 .collect()
         }
     };
+    let saved_pre_running: BTreeMap<u32, PreRunningPage> = if save_reuse {
+        extracted_pages
+            .iter()
+            .map(|page| {
+                let n = page.number as u32;
+                (
+                    n,
+                    PreRunningPage {
+                        markdown: page.markdown.clone(),
+                        needs_ocr: page.needs_ocr,
+                        ocr_reason: page.ocr_reason.clone(),
+                        layout_eligible: layout_pages.contains(&n),
+                    },
+                )
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     for edge in [running::Edge::Top, running::Edge::Bottom] {
         let text_pages: Vec<(u32, &str)> = extracted_pages
             .iter()
@@ -3694,8 +4046,9 @@ fn extract_pages_inner(
     } else {
         BTreeMap::new()
     };
-    // All positioned-text readers are finished; release cached decoded runs.
-    if let Ok(loaded) = &loaded {
+    // All positioned-text readers are finished; release cached decoded runs
+    // unless transferring them to the sanitize pass.
+    if !save_reuse && let Ok(loaded) = &loaded {
         loaded.forget_page_runs();
     }
     document
@@ -3741,13 +4094,33 @@ fn extract_pages_inner(
         .collect();
     // The operator filter must see the original document. Never hand
     // over a normalization, a repair, or a decrypted object graph.
-    let source = unrepaired.or_else(|| {
-        if first_read && !normalized_input {
-            loaded.ok()?.into_lopdf_document()
-        } else {
-            None
-        }
-    });
+    let source = if save_reuse {
+        loaded
+            .ok()
+            .and_then(pdf_inspector::LoadedPdf::into_rewrite_parts)
+            .map(|parts| {
+                Pass1Source::Reuse(Box::new(Pass1Reuse {
+                    parts,
+                    data: Pass1ReuseData {
+                        inspections: saved_inspections,
+                        shapes: saved_shapes,
+                        layer_checks: saved_layer_checks,
+                        pre_running_pages: saved_pre_running,
+                        carry_after: saved_carry_after,
+                    },
+                }))
+            })
+    } else {
+        unrepaired
+            .or_else(|| {
+                if first_read && !normalized_input {
+                    loaded.ok()?.into_lopdf_document()
+                } else {
+                    None
+                }
+            })
+            .map(|doc| Pass1Source::Document(Box::new(doc)))
+    };
     let pages = PdfPages {
         anchors: internal_anchors,
         pages: extracted_pages,
