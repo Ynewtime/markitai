@@ -65,6 +65,8 @@ impl Output {
     }
 }
 
+type PreparedBatch = (Vec<(String, Tensor)>, [usize; 4]);
+
 impl Accelerator {
     pub(super) fn load(graph: &Graph, name: &str) -> Option<Self> {
         if std::env::var("MARKITAI_OCR_DEVICE").as_deref() == Ok("cpu") {
@@ -124,9 +126,20 @@ impl Accelerator {
             .iter()
             .map(|cut| recognize::input_width(&cut.image, recognize::MIN_WIDTH).0);
         let groups = batches(widths);
+        // Prepare batch inputs in parallel, then submit to Metal in sorted
+        // descending footprint order so the shared arena reaches peak size on
+        // the first batch instead of growing and invalidating cached plans.
+        let prepared = spread(groups.len(), |j| {
+            let (width, indices) = &groups[j];
+            Ok(self.prepare_batch(recognizer, cuts, *width, indices))
+        })?;
+        let predictions: Vec<Option<Prediction>> = prepared
+            .into_iter()
+            .map(|item| item.and_then(|(input, shape)| self.run(input, &shape)))
+            .collect();
         let read = spread(groups.len(), |j| {
             let (width, indices) = &groups[j];
-            if let Some(prediction) = self.batch(recognizer, cuts, *width, indices) {
+            if let Some(prediction) = predictions[j].as_ref() {
                 let steps = prediction.shape[1];
                 return indices
                     .iter()
@@ -150,13 +163,13 @@ impl Accelerator {
         Ok(ordered.into_iter().map(|(_, line)| line).collect())
     }
 
-    fn batch(
+    fn prepare_batch(
         &self,
         recognizer: &Recognizer,
         cuts: &[&Cut],
         width: u32,
         indices: &[usize],
-    ) -> Option<Prediction> {
+    ) -> Option<PreparedBatch> {
         let shape = [indices.len(), 3, recognize::HEIGHT as usize, width as usize];
         let data = batch_input(indices.len(), shape[1..].iter().product(), |i, dst| {
             let line = &cuts[indices[i]].image;
@@ -165,7 +178,7 @@ impl Accelerator {
             super::write_planes(dst, &pixels, width, 0);
         });
         let input = super::model_input(&recognizer.plan, &shape, data, recognizer.name).ok()?;
-        self.run(input, &shape)
+        Some((input, shape))
     }
 
     pub(super) fn run(&self, input: Vec<(String, Tensor)>, shape: &[usize]) -> Option<Prediction> {

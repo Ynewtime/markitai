@@ -8,7 +8,7 @@ impl Assembler<'_> {
         let &(begin, kind) = self.fields.forms.get(&anchor)?;
         let props = |i: usize| self.object_props(self.text.fcs[i], i);
         let offset = props(anchor).form_offset()?;
-        if (begin..=anchor + 1).any(|i| props(i).hidden) {
+        if (begin..=anchor + 1).any(|i| props(i).is_hidden()) {
             return None;
         }
         let record = self.data.get(offset..)?;

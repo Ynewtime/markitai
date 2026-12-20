@@ -25,11 +25,12 @@ Each change is marked `markitai` in a comment.
   zopfli and miniz_oxide); omitted `[[bin]]`, `[[example]]` and `[[test]]`
   targets for the removed non-library files.
 
-- `src/iwa.rs` and `src/document.rs` expose the existing object reader and
-  a package loader with a stream callback. Markitai validates and retains
-  each object once. The default loader still decompresses each stream, and
-  both loaders check encryption and detect document kind. Message lengths
-  that cannot fit a platform index are rejected before allocation.
+- `src/iwa.rs`, `src/pb.rs`, and `src/document.rs` expose the existing object
+  reader and a package loader with a stream callback. Markitai validates and
+  retains each object once. The default loader still decompresses each stream,
+  and both loaders check encryption and detect document kind. Message, object
+  header, and protobuf field lengths that cannot fit a platform index are
+  rejected before allocation.
 
 ## Its own workspace
 

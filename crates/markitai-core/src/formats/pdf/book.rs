@@ -69,12 +69,13 @@ fn heading(s: &str) -> Option<(&str, &str)> {
 
 /// The underlying reader can emit a footer as several blocks in
 /// alternating orders. Remove only a complete match of a geometrically
-/// verified repeat, never a substring of a body paragraph.
+/// verified repeat at the trailing edge of the page, never body headings.
 fn strip_tail(md: &mut String, items: &[&TextItem], page: u32) {
     let count = items.len();
     if !(2..=12).contains(&count) {
         return;
     }
+    let page_text = page.to_string();
     let mut tokens: Vec<_> = items
         .iter()
         .filter_map(|i| (i.text.trim().parse::<u32>() != Ok(page)).then_some(i.text.trim()))
@@ -84,34 +85,54 @@ fn strip_tail(md: &mut String, items: &[&TextItem], page: u32) {
     }
     let mut remove = Vec::new();
     let mut end = md.trim_end().len();
-    for line in md.trim_end().rsplit('\n').take(96) {
+    for line in md.trim_end().rsplit('\n').take(24) {
         let start = end - line.len();
+        if line.trim().is_empty() {
+            end = start.saturating_sub(1);
+            continue;
+        }
         let mut shown = line.trim_start_matches('#').trim_start();
+        let mut matched = false;
+        let mut standalone_page = false;
         if !shown.is_empty() && !shown.contains(['|', '<', '>', '[', ']', '`']) {
-            let mut rest = tokens.clone();
-            while !shown.is_empty() {
-                shown = shown.trim_start_matches('*').trim_start();
-                if shown.is_empty() {
-                    break;
+            if shown.trim_matches('*').trim() == page_text {
+                standalone_page = true;
+            } else {
+                let mut rest = tokens.clone();
+                while !shown.is_empty() {
+                    shown = shown.trim_start_matches('*').trim_start();
+                    if shown.is_empty() {
+                        break;
+                    }
+                    if let Some(after) = shown.strip_prefix(&page_text)
+                        && (after.is_empty() || after.starts_with([' ', '*']))
+                    {
+                        shown = after.trim_start_matches('*').trim_start();
+                        continue;
+                    }
+                    let Some(i) = rest.iter().position(|t| {
+                        shown
+                            .strip_prefix(t)
+                            .is_some_and(|after| after.is_empty() || after.starts_with([' ', '*']))
+                    }) else {
+                        break;
+                    };
+                    shown = shown[rest.swap_remove(i).len()..]
+                        .trim_start_matches('*')
+                        .trim_start();
                 }
-                let Some(i) = rest.iter().position(|t| {
-                    shown
-                        .strip_prefix(t)
-                        .is_some_and(|after| after.is_empty() || after.starts_with([' ', '*']))
-                }) else {
-                    break;
-                };
-                shown = shown[rest.swap_remove(i).len()..]
-                    .trim_start_matches('*')
-                    .trim_start();
-            }
-            if shown.is_empty() && rest.len() < tokens.len() {
-                tokens = rest;
-                remove.push(start..end);
-                if tokens.is_empty() {
-                    break;
+                if shown.is_empty() && rest.len() < tokens.len() {
+                    tokens = rest;
+                    remove.push(start..end);
+                    matched = true;
+                    if tokens.is_empty() {
+                        break;
+                    }
                 }
             }
+        }
+        if !matched && !standalone_page {
+            break;
         }
         end = start.saturating_sub(1);
     }
@@ -511,25 +532,57 @@ fn section_prefixes(page: &[TextItem], faces: &Faces, md: &mut String) {
         .cloned()
         .collect();
     for line in super::lines(items) {
-        for pair in line.items.windows(2) {
-            let prefix = pair[0].text.trim();
+        for i in 0..line.items.len() {
+            let number = &line.items[i];
+            let prefix = number.text.trim();
             if !prefix.contains('.')
                 || prefix.len() > 8
                 || !prefix.ends_with(|c: char| c.is_ascii_digit())
             {
                 continue;
             }
-            let title = pair[1].text.trim();
-            if title.len() > 160
-                || title.is_empty()
-                || title.contains(['<', '>', '|', '[', ']', '*', '`'])
-            {
+            let mut end = i + 1;
+            let mut title = String::new();
+            while end < line.items.len() && end - i < 12 {
+                let prev = &line.items[end - 1];
+                let next = &line.items[end];
+                let gap = next.x - (prev.x + prev.width);
+                let max_gap = if end == i + 1 {
+                    number.font_size.max(8.0) * 1.75
+                } else {
+                    number.font_size.max(8.0) * 1.5
+                };
+                if gap > max_gap
+                    || next.font != number.font
+                    || (next.font_size - number.font_size).abs() >= 0.5
+                    || next.is_italic
+                    || next.fixed_pitch == Some(true)
+                    || next.baseline_shift != 0.
+                    || next.is_underline
+                {
+                    break;
+                }
+                let piece = next.text.trim();
+                if piece.is_empty() || piece.contains(['<', '>', '|', '[', ']', '*', '`']) {
+                    break;
+                }
+                if !title.is_empty() && gap > number.font_size * 0.1 {
+                    title.push(' ');
+                }
+                title.push_str(piece);
+                if title.len() > 160 {
+                    title.clear();
+                    break;
+                }
+                end += 1;
+            }
+            if title.is_empty() {
                 continue;
             }
             let check = Line {
                 y: line.y,
-                size: pair[0].font_size,
-                items: pair.to_vec(),
+                size: number.font_size,
+                items: line.items[i..end].to_vec(),
             };
             if let Some(level) = numbered(&check, faces) {
                 let printed = format!("{prefix} {title}");
@@ -545,11 +598,41 @@ fn section_prefixes(page: &[TextItem], faces: &Faces, md: &mut String) {
     }
     titles.retain(|key, _| md.matches(key.as_str()).take(2).count() == 1);
     let mut out = String::with_capacity(md.len());
+    let mut fence: Option<(u8, usize)> = None;
+    let mut at_paragraph_start = true;
     for line in md.split_inclusive('\n') {
-        if let Some((key, level)) = titles.iter().find(|(k, _)| {
-            line.strip_prefix(*k)
-                .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
-        }) {
+        let trimmed = line.trim_start();
+        if let Some((fc, flen)) = fence {
+            out.push_str(line);
+            let run = trimmed.bytes().take_while(|&b| b == fc).count();
+            if run >= flen && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+            at_paragraph_start = false;
+            continue;
+        }
+        if let Some(&fc) = trimmed.as_bytes().first()
+            && (fc == b'`' || fc == b'~')
+        {
+            let run = trimmed.bytes().take_while(|&b| b == fc).count();
+            if run >= 3 {
+                fence = Some((fc, run));
+                out.push_str(line);
+                at_paragraph_start = false;
+                continue;
+            }
+        }
+        if line.trim().is_empty() {
+            out.push_str(line);
+            at_paragraph_start = true;
+            continue;
+        }
+        if at_paragraph_start
+            && let Some((key, level)) = titles.iter().find(|(k, _)| {
+                line.strip_prefix(*k)
+                    .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+            })
+        {
             out.push_str(&"#".repeat(*level));
             out.push(' ');
             out.push_str(key);
@@ -563,6 +646,7 @@ fn section_prefixes(page: &[TextItem], faces: &Faces, md: &mut String) {
         } else {
             out.push_str(line);
         }
+        at_paragraph_start = false;
     }
     *md = out;
 }
@@ -791,5 +875,60 @@ mod tests {
         items[0].is_bold = true;
         titles.insert("WhoMayJoin?Other".to_owned(), 3);
         assert_eq!(question_level(&titles, "WhoMayJoin?", &items, 11.), None);
+    }
+
+    #[test]
+    fn section_prefixes_keep_multi_run_headings_intact_and_skip_mid_paragraph_lines() {
+        use super::super::structure_tests::run;
+        let faces = Faces {
+            body: 10.0,
+            body_font: Some("Body".into()),
+            ..Faces::default()
+        };
+        let mut num = run("2.1", 50., 700., 18., 12., "HeadBold");
+        let mut w1 = run("System", 80., 700., 40., 12., "HeadBold");
+        let mut w2 = run("Architecture", 125., 700., 70., 12., "HeadBold");
+        num.is_bold = true;
+        w1.is_bold = true;
+        w2.is_bold = true;
+        let page = vec![num, w1, w2];
+
+        let mut md = String::from("2.1 System Architecture\n\nBody text.\n");
+        section_prefixes(&page, &faces, &mut md);
+        assert_eq!(md, "### 2.1 System Architecture\n\nBody text.\n");
+
+        // Mid-paragraph wrapped line must not be turned into an ATX heading.
+        let mut mid = String::from("As explained in section\n2.1 System Architecture below.\n");
+        let orig = mid.clone();
+        section_prefixes(&page, &faces, &mut mid);
+        assert_eq!(mid, orig);
+    }
+
+    #[test]
+    fn strip_tail_does_not_climb_past_body_to_delete_top_chapter_headings() {
+        use super::super::structure_tests::run;
+        let p = run("10", 50., 30., 12., 9., "Body");
+        let c = run("Chapter 2", 70., 30., 45., 9., "Body");
+        let t = run("Travel", 120., 30., 30., 9., "Body");
+        let pub_item = run("Publication 463", 450., 30., 70., 9., "Body");
+        let items = [&p, &c, &t, &pub_item];
+
+        // Footer contains merged page number + chapter + travel, followed by Publication 463.
+        let mut md = String::from(
+            "## Chapter 2\n\n### Travel\n\nBody paragraph about expenses.\n\n10 Chapter 2 Travel\n\nPublication 463",
+        );
+        strip_tail(&mut md, &items, 10);
+        assert_eq!(
+            md,
+            "## Chapter 2\n\n### Travel\n\nBody paragraph about expenses."
+        );
+
+        // If the footer line isn't matched at the bottom, top headings must never be stripped.
+        let mut unmatched = String::from(
+            "## Chapter 2\n\n### Travel\n\nBody paragraph about expenses.\n\nUnrelated tail\n\nPublication 463",
+        );
+        let before = unmatched.clone();
+        strip_tail(&mut unmatched, &items, 10);
+        assert_eq!(unmatched, before);
     }
 }

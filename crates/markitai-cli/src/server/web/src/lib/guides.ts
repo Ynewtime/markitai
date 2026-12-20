@@ -2,7 +2,7 @@
 // the live site in the page's language (Chinese under /zh/, English otherwise:
 // the site has no Japanese pages), whatever backend serves the workbench. The
 // sections carry explicit anchors on both locales' pages (`## 登录 {#sign-in}`),
-// and website/tests checks every address `guideLinks` lists against the site.
+// and docs/tests checks every address `guideLinks` lists against the site.
 import type { Locale } from "../i18n/locale.ts";
 import type { RuntimeReason } from "./model-test.ts";
 import { RUNTIME_REASONS } from "./model-test.ts";

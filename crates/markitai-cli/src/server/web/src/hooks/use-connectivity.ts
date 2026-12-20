@@ -1,7 +1,7 @@
 // Whether the service answers. A request that cannot reach it reports
 // `markitai:offline`; from then on the page asks again every five seconds and
 // calls `onBack` once it answers.
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import { fetchCapabilities } from "../api/client.ts";
 
 export const RECONNECT_MS = 5000;
@@ -12,7 +12,7 @@ export function useConnectivity(onBack: () => void): boolean {
   back.current = onBack;
   const offlineRef = useRef(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     let timer: ReturnType<typeof setInterval> | null = null;
     let checking = false;
     const probe = async () => {

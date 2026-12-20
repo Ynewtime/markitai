@@ -3,7 +3,7 @@
 ## What keeps a run fast
 
 - **One native program**: no interpreter to start and no worker processes; readers, OCR and the browser driver run inside markitai (Chrome, when a page needs it, runs beside it).
-- **URLs run local-first**: most articles finish in the static strategy, without a browser; X posts read from X's static page in a second or two ([Fetch Policy](./fetch-policy)).
+- **URLs run local-first**: most articles finish in the static strategy, without a browser; X posts read from X's static page in a second or two ([Fetch Policy](./fetch-policy.md)).
 - **Three separate limits**, so slow model calls never starve file conversion:
 
 | Limit | Default | Set with |
@@ -12,7 +12,7 @@
 | URLs converted at once | 5 | `--url-concurrency`, `batch.url_concurrency` |
 | LLM requests in flight | 10 | `--llm-concurrency`, `llm.concurrency` |
 
-- **Repeat conversions** can reuse local extraction results in `conversion_cache.db`, model answers and image analyses in `cache.db`, and pages in `fetch_cache.db`. [Learned browser domains](./fetch-policy#spa-learning) skip the static attempt.
+- **Repeat conversions** can reuse local extraction results in `conversion_cache.db`, model answers and image analyses in `cache.db`, and pages in `fetch_cache.db`. [Learned browser domains](./fetch-policy.md#spa-learning) skip the static attempt.
 
 ```mermaid
 flowchart LR

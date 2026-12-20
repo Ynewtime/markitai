@@ -1381,3 +1381,92 @@ fn outline_matches_heading_with_parenthetical_duration_suffix() {
     ]);
     assert_eq!(f.outline.section(&p18, false), Some((3, 0)));
 }
+
+#[test]
+fn reconcile_fallback_page_skips_code_fences_and_caps_folio_removal() {
+    let mut folio = run("13", 540., 400., 12., 10., "Bold");
+    folio.page = 13;
+    folio.is_bold = true;
+    let mut body_item = run("Overview", 60., 700., 50., 12., "Body");
+    body_item.page = 13;
+    let mut layout = Layout::from_items(
+        vec![folio.clone(), body_item],
+        &std::collections::HashMap::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    layout.faces.outline.add(13, "Summary", 2);
+    layout.faces.side_folios.insert(folio_id(&folio));
+
+    let mut md = concat!(
+        "# Summary\n\n",
+        "```python\n",
+        "# Summary\n",
+        "13\n",
+        "```\n\n",
+        "Table 1 caption **13**\n\n",
+        "Total errors: **13**\n"
+    )
+    .to_owned();
+    layout.reconcile_fallback_page(13, &mut md);
+    assert!(md.starts_with("## Summary\n\n"), "{md}");
+    assert!(md.contains("```python\n# Summary\n13\n```"), "{md}");
+    assert!(
+        md.contains("Table 1 caption\n\nTotal errors: **13**"),
+        "{md}"
+    );
+}
+
+#[test]
+fn imprint_page_keeps_wrapped_author_biography_as_one_paragraph() {
+    let mut f = faces();
+    f.outline.cover = Some("Manual".into());
+    f.outline.add(4, "Chapter 1", 1);
+    let mut h = run("About the authors", 50., 740., 140., 14., "Book");
+    h.page = 2;
+    let mut l1 = run(
+        "Alice writes systems software and has contributed to compilers",
+        50.,
+        710.,
+        360.,
+        10.5,
+        "Book",
+    );
+    l1.page = 2;
+    let mut l2 = run(
+        "and document parsers across several open-source projects.",
+        50.,
+        696.,
+        340.,
+        10.5,
+        "Book",
+    );
+    l2.page = 2;
+    let mut c = run("© 2026 Press", 50., 660., 80., 10.5, "Book");
+    c.page = 2;
+    let mut i = run("ISBN 000", 50., 640., 60., 10.5, "Book");
+    i.page = 2;
+    let imprint = lines(vec![h, l1, l2, c, i]);
+    let md = flow(&imprint, &[], &f, &Bullets(Vec::new()), &Vocab::default()).unwrap();
+    assert!(
+        md.contains(
+            "Alice writes systems software and has contributed to compilers and document parsers across several open-source projects."
+        ),
+        "{md}"
+    );
+}
+
+#[test]
+fn grouped_header_cell_padding_uses_merged_group_width() {
+    let xs = vec![40., 200., 350., 500.];
+    let group_xs = vec![40., 200., 500.];
+    // Row 0 has a centered group header crossing x=350 inside [200, 500];
+    // Row 1 has padded data cells with 12pt padding on all sides.
+    let mut cells: Vec<Vec<TextItem>> = vec![Vec::new(); 6];
+    cells[1].push(run("Readings", 325., 700., 50., 10., "Bold"));
+    cells[3].push(run("Sample", 52., 680., 40., 10., "Book"));
+    cells[4].push(run("12.3", 212., 680., 24., 10., "Book"));
+    cells[5].push(run("45.6", 362., 680., 24., 10., "Book"));
+    let pad = cell_padding(&xs, &group_xs, &cells);
+    assert!((pad - 12.0).abs() < 0.1, "expected 12pt padding, got {pad}");
+}

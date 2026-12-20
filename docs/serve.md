@@ -2,7 +2,7 @@
 
 `markitai serve` opens a web workbench on your machine: drop in files or a folder, paste links, watch progress, compare each result with its original and download everything. It speaks English, Chinese and Japanese and works on a phone.
 
-Jobs and history stay on disk. Nothing leaves the machine except what goes to the fetch strategies and LLM providers you configure.
+Jobs and history stay on disk. Nothing leaves the machine except what goes to the fetch strategies, the default public X tombstone fallback unless disabled ([Fetch Policy](./fetch-policy.md#remote-readers-and-local-only-urls)), and the LLM providers you configure.
 
 ![The markitai web workbench: a converted one-page PDF open in a window centred over the dimmed list of conversions, on its Compare tab. The original page on the left and its Markdown on the right both outline the same diagram: Files and URLs, markitai, Markdown.](./images/workbench.png){.light-only}
 ![The markitai web workbench: a converted one-page PDF open in a window centred over the dimmed list of conversions, on its Compare tab. The original page on the left and its Markdown on the right both outline the same diagram: Files and URLs, markitai, Markdown.](./images/workbench.dark.png){.dark-only}

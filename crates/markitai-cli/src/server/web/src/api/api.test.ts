@@ -339,6 +339,22 @@ test("a direct settings visit waits for capabilities and primes only the permitt
     setToken("", null);
     await fetchConfigDocument();
     assert.equal(settings().length, 2, "changing the token invalidates a primed result even for the same role");
+
+    // Navigating away (clearPrimed) cancels an in-flight settings prefetch and drops unconsumed ones.
+    const { clearPrimed } = await import("./client.ts");
+    setToken("", null);
+    details = { access: { role: "admin" }, features: { config_edit: true } };
+    requested.length = 0;
+    const inflight = primeBoot("config");
+    clearPrimed();
+    await inflight;
+    assert.deepEqual(settings(), [], "clearPrimed must cancel pending settings prefetch after navigation");
+
+    await primeBoot("config");
+    assert.deepEqual(settings(), ["/api/settings/config"]);
+    clearPrimed();
+    await fetchConfigDocument();
+    assert.equal(settings().length, 2, "clearPrimed must drop unconsumed primed config data");
   } finally {
     setToken("", null);
     globalThis.fetch = original;

@@ -477,13 +477,17 @@ impl<'a> Page<'a> {
                 }
             }
         } else {
-            // Transpose 128-column strips into L2-resident contiguous columns
-            // so vertical rule detection avoids row-stride cache misses.
-            const TILE: u32 = 128;
+            // Transpose column strips into an L2-resident buffer (<= 256 KiB,
+            // never wider than the image itself) so vertical rule detection
+            // avoids row-stride cache misses without memory amplification on
+            // tall narrow strips.
+            const TILE: usize = 128;
+            const MAX_TILE_BYTES: usize = 256 * 1024;
             let (w, h) = (self.width as usize, self.height as usize);
-            let mut tile = vec![0u8; TILE as usize * h];
-            'strips: for x0 in (0..self.width).step_by(TILE as usize) {
-                let cols = (self.width - x0).min(TILE) as usize;
+            let strip = (MAX_TILE_BYTES / h.max(1)).clamp(1, TILE).min(w.max(1));
+            let mut tile = vec![0u8; strip * h];
+            'strips: for x0 in (0..self.width).step_by(strip) {
+                let cols = (self.width - x0).min(strip as u32) as usize;
                 for y in 0..h {
                     let row = &self.levels[y * w + x0 as usize..y * w + x0 as usize + cols];
                     for (c, &v) in row.iter().enumerate() {

@@ -12,46 +12,88 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, QName, ResolveResult};
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
 
-/// Fast non-cryptographic 64-bit mixer for internal XML/grid lookup tables.
-#[derive(Default)]
-pub(crate) struct FastHasher(u64);
+/// markitai: Per-map randomized non-cryptographic 64-bit mixer (128-bit folded
+/// multiply) for internal XML/grid lookup tables. Randomizing `(seed, secret)`
+/// per map from `std::collections::hash_map::RandomState` prevents offline
+/// O(N^2) HashDoS on attacker-controlled `(r, c)` coordinates or XML URIs.
+#[derive(Clone)]
+pub(crate) struct FastBuildHasher {
+    seed: u64,
+    secret: u64,
+}
+
+impl Default for FastBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        let state = RandomState::new();
+        let seed = state.hash_one(0x9e37_79b9_7f4a_7c15u64);
+        let secret = state.hash_one(0xbf58_476d_1ce4_e5b9u64) | 1;
+        Self { seed, secret }
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher { state: self.seed, secret: self.secret }
+    }
+}
+
+pub(crate) struct FastHasher {
+    state: u64,
+    secret: u64,
+}
+
+#[inline]
+fn folded_mul(a: u64, b: u64) -> u64 {
+    let full = u128::from(a).wrapping_mul(u128::from(b));
+    (full as u64) ^ ((full >> 64) as u64)
+}
 
 impl Hasher for FastHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        folded_mul(self.state, self.secret)
     }
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
+        let mut h = folded_mul(self.state ^ (bytes.len() as u64), self.secret);
         let mut chunks = bytes.chunks_exact(8);
         for chunk in chunks.by_ref() {
             let word = u64::from_ne_bytes(chunk.try_into().unwrap());
-            h = (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+            h = folded_mul(h ^ word, self.secret);
         }
-        for &b in chunks.remainder() {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h = folded_mul(h ^ tail, self.secret);
         }
-        self.0 = h;
+        self.state = h;
     }
 
     #[inline]
     fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.state = folded_mul(self.state ^ u64::from(i), self.secret);
     }
 
     #[inline]
     fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.state = folded_mul(self.state ^ (i as u64), self.secret);
     }
 }
 
-pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
-pub(crate) type FastSet<T> = std::collections::HashSet<T, BuildHasherDefault<FastHasher>>;
+pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastSet<T> = std::collections::HashSet<T, FastBuildHasher>;
 
 /// Well-known namespace URIs.
 pub mod ns {

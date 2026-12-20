@@ -3,7 +3,7 @@
 // keeps the selected item and the open preview in its address, so reloads and
 // Back return to them. Notices sit in the page, never over its buttons.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiError, documentPath, fetchBlob, fetchCapabilities, fetchOriginal, filePath, itemArchivePath, NetworkError, NoAnswerError, primeBoot, setItemAssets, setTicketDownloads } from "./api/client.ts";
+import { ApiError, clearPrimed, documentPath, fetchBlob, fetchCapabilities, fetchOriginal, filePath, itemArchivePath, NetworkError, NoAnswerError, primeBoot, setItemAssets, setTicketDownloads } from "./api/client.ts";
 import { setToken } from "./api/token.ts";
 import type { Capabilities, ConvertDefaultsView, JobOptions } from "./api/types.ts";
 import { CloudflareDialog } from "./components/cloudflare-dialog.tsx";
@@ -211,7 +211,6 @@ export function App() {
       },
     );
   }, []);
-  useLayoutEffect(refreshCaps, [refreshCaps]);
   useLayoutEffect(() => {
     const onUnauthorized = () => setUnauthorized(true);
     window.addEventListener("markitai:unauthorized", onUnauthorized);
@@ -301,6 +300,9 @@ export function App() {
     dismiss("offline");
     note({ tone: "success", text: dicts[localeRef.current].reconnected });
   });
+  // Run after `useConnectivity` and `onUnauthorized` attach their synchronous
+  // layout-phase listeners so an immediate boot-time failure cannot be missed.
+  useLayoutEffect(refreshCaps, [refreshCaps]);
   // An unreachable server is a lasting condition, not a notice: the list's panel
   // says it when nothing could be loaded, and a failed action says it in its
   // conversion's inspector. The connectivity hook asks again every few seconds.
@@ -311,6 +313,7 @@ export function App() {
   const settingsChunk = settings.useChunk(route.view === "settings");
   const viewersChunk = viewers.useChunk(route.view === "jobs");
   const navigate = useCallback((next: Route) => {
+    clearPrimed();
     const path = routePath(next);
     const narrowed = next.view === "jobs" ? onlyRef.current : null;
     if (location.pathname !== path || location.search) history.pushState(narrowed ? { wb: ONLY_ENTRY, only: narrowed } : null, "", path);
@@ -320,6 +323,7 @@ export function App() {
   }, []);
   useEffect(() => {
     const onPop = () => {
+      clearPrimed();
       setRoute(parseRoute(location.pathname));
       setListState(parseListState(location.search));
       setOnly(location.pathname === "/jobs" ? entryOnly(listEntry()) : null);

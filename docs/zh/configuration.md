@@ -516,18 +516,18 @@ flowchart TD
   U[URL] --> P{"私有、内网或带凭据？"}
   P -->|是| L[只用本地策略]
   P -->|否| C{"你写下的 remote_consent"}
-  C -->|"没写（默认）"| L
+  C -->|"没写（默认）"| D["本地策略（公开 X 占位页可回退 api.vxtwitter.com）"]
   C -->|always| R[允许远程回退]
   C -->|ask| A["每次运行问一次"]
-  C -->|never| N["只用本地，-s 也被拒绝"]
+  C -->|never| N["只用本地，-s 与 vxtwitter 均拒绝"]
 ```
 
 | 设置 | 默认值 | 说明 |
 |------|--------|------|
 | `fetch.strategy` | `auto` | `-s` |
-| `fetch.remote_consent` | `always` | 显示为 `always`，但只有你自己写下的 `always` 才开启回退；`ask` 在终端上询问；`never` 还会拒绝 `-s` 指定的远程读取服务 |
+| `fetch.remote_consent` | `always` | 显示为 `always`，但只有你自己写下的 `always` 才开启通用远程读取服务（`defuddle`、`jina`、`cloudflare`）；`ask` 在终端上询问；`never` 还会拒绝 `-s` 远程读取服务、`-b cloudflare` 与默认的公开 X `api.vxtwitter.com` 回退 |
 
-`markitai config set fetch.remote_consent always` 开启回退。详见[抓取策略](./fetch-policy.md#remote-readers-and-local-only-urls)。
+`markitai config set fetch.remote_consent always` 开启通用远程回退；设为 `never` 或设置 `MARKITAI_NO_REMOTE_FETCH=1` 也会关闭默认的公开 X 登录占位页回退。详见[抓取策略](./fetch-policy.md#remote-readers-and-local-only-urls)。
 
 ### 浏览器设置 {#browser-settings}
 

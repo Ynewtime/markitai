@@ -3068,14 +3068,16 @@ fn extract_pages_inner(
         for &c in changed {
             let mut chain = Vec::new();
             let mut k = c.saturating_sub(1);
-            while k >= 1
-                && reuse
+            while k >= 1 {
+                if changed.contains(&k) || needed.contains(&k) {
+                    needed.extend(chain.drain(..));
+                    break;
+                }
+                if !reuse
                     .carry_after
                     .get(&k)
                     .is_some_and(layout::Carry::has_table)
-            {
-                if changed.contains(&k) || needed.contains(&k) {
-                    needed.extend(chain.drain(..));
+                {
                     break;
                 }
                 chain.push(k);
@@ -3495,21 +3497,21 @@ fn extract_pages_inner(
                 .collect();
             image_places = placement::places(pdf, &page_ids, &image_items);
         }
-        if let Some(background) = title_background.as_deref_mut()
-            && !title_pages.is_empty()
-        {
-            let title_items: Vec<pdf_inspector::TextItem> = all_items
-                .iter()
-                .filter(|item| {
-                    title_pages.contains(&item.page) && !rotations.contains_key(&item.page)
-                })
-                .cloned()
-                .collect();
-            prominent_title = layout::title(title_items, &mut |item| {
-                title_frames
-                    .get(&item.page)
-                    .is_some_and(|frame| !background.hides(item, frame))
-            });
+        if let Some(background) = title_background.as_deref_mut() {
+            if !title_pages.is_empty() {
+                let title_items: Vec<pdf_inspector::TextItem> = all_items
+                    .iter()
+                    .filter(|item| {
+                        title_pages.contains(&item.page) && !rotations.contains_key(&item.page)
+                    })
+                    .cloned()
+                    .collect();
+                prominent_title = layout::title(title_items, &mut |item| {
+                    title_frames
+                        .get(&item.page)
+                        .is_some_and(|frame| !background.hides(item, frame))
+                });
+            }
             background.finish_title();
         }
         if !layout_pages.is_empty() {

@@ -326,6 +326,13 @@ export async function downloadTicket(path: string): Promise<string> {
 // A retry or a refresh always asks the server again.
 const initial = new Map<string, Promise<unknown>>();
 let primedRevision = -1;
+let primedGeneration = 0;
+
+/** Drop any unconsumed startup prefetches (e.g. after navigation or settings writes). */
+export function clearPrimed(): void {
+  primedGeneration++;
+  initial.clear();
+}
 
 function prime<T>(path: string): Promise<T> {
   const request = (initial.get(path) as Promise<T> | undefined) ?? json<T>(path);
@@ -357,13 +364,14 @@ export function primeBoot(section: Section | null = null): Promise<unknown> | un
   if (primedRevision !== tokenRevision) initial.clear();
   primedRevision = tokenRevision;
   const session = tokenRevision;
+  const generation = primedGeneration;
   const caps = prime<Capabilities>(CAPS);
   prime<HistoryEntry[]>(HISTORY);
   prime<ConvertDefaultsView>(DEFAULTS);
   if (section === "config" || section === "models") {
     return caps.then(
       (value) => {
-        if (session !== tokenRevision || !settingsSections(value).includes(section)) return;
+        if (session !== tokenRevision || generation !== primedGeneration || !settingsSections(value).includes(section)) return;
         const role = value.access?.role ?? "admin";
         return prime(section === "config" ? CONFIG_PATH[role] : MODELS_BASE[role]);
       },
@@ -456,12 +464,16 @@ export const revokeUserToken = (id: string) => json<null>(`/api/access-tokens/${
 export type ConfigScope = "admin" | "user";
 const CONFIG_PATH: Record<ConfigScope, string> = { admin: "/api/settings/config", user: "/api/me/config" };
 /** `defaults: null` (a user only): follow the server's defaults again. */
-export const saveConvertDefaults = (revision: string, defaults: ConvertDefaults | null) =>
-  json<ConvertDefaultsView>("/api/convert-defaults", { method: "PUT", body: { expected_revision: revision, defaults } });
+export const saveConvertDefaults = (revision: string, defaults: ConvertDefaults | null) => {
+  clearPrimed();
+  return json<ConvertDefaultsView>("/api/convert-defaults", { method: "PUT", body: { expected_revision: revision, defaults } });
+};
 
 export const fetchConfigDocument = (scope: ConfigScope = "admin") => firstRead<ConfigDocument>(CONFIG_PATH[scope]);
-export const saveConfigDocument = (revision: string, text: string, scope: ConfigScope = "admin") =>
-  json<ConfigDocument>(CONFIG_PATH[scope], { method: "PUT", body: { expected_revision: revision, text } });
+export const saveConfigDocument = (revision: string, text: string, scope: ConfigScope = "admin") => {
+  clearPrimed();
+  return json<ConfigDocument>(CONFIG_PATH[scope], { method: "PUT", body: { expected_revision: revision, text } });
+};
 
 /** Whose models a Models page manages: the admin's (`/api/settings/llm`) or, v1.15, a user token's own
  * (`/api/me/models`, the same routes under another prefix; no config file to open). */
@@ -479,22 +491,34 @@ export function modelsApi(scope: ModelsScope) {
     discoverModels: (body: Record<string, unknown>) => json<DiscoveryResult>(`${base}/model-discovery`, { method: "POST", body }),
     probeModel: (body: Record<string, unknown>) => json<ProbeResult>(`${base}/test`, { method: "POST", body }),
     /** Round 18: `remove` (saved ids, as this revision names them) goes in the same change; only when the view says `batch_remove`. */
-    addDeployments: (revision: string, deployments: NewDeployment[], remove: string[] = []) =>
-      json<SettingsView | UserModelsView>(`${base}/deployments/batch`, {
+    addDeployments: (revision: string, deployments: NewDeployment[], remove: string[] = []) => {
+      clearPrimed();
+      return json<SettingsView | UserModelsView>(`${base}/deployments/batch`, {
         method: "POST",
         body: { expected_revision: revision, ...(deployments.length ? { deployments } : {}), ...(remove.length ? { remove } : {}) },
-      }),
-    updateDeployment: (id: string, body: Record<string, unknown>) =>
-      json<SettingsView | UserModelsView>(`${base}/deployments/${enc(id)}`, { method: "PATCH", body }),
-    deleteDeployment: (id: string, revision: string) =>
-      json<SettingsView | UserModelsView>(`${base}/deployments/${enc(id)}?expected_revision=${enc(revision)}`, { method: "DELETE" }),
-    updateProvider: (id: string, body: Record<string, unknown>) =>
-      json<SettingsView | UserModelsView>(`${base}/providers/${enc(id)}`, { method: "PATCH", body }),
-    deleteProvider: (id: string, revision: string) =>
-      json<SettingsView | UserModelsView>(`${base}/providers/${enc(id)}?expected_revision=${enc(revision)}`, { method: "DELETE" }),
+      });
+    },
+    updateDeployment: (id: string, body: Record<string, unknown>) => {
+      clearPrimed();
+      return json<SettingsView | UserModelsView>(`${base}/deployments/${enc(id)}`, { method: "PATCH", body });
+    },
+    deleteDeployment: (id: string, revision: string) => {
+      clearPrimed();
+      return json<SettingsView | UserModelsView>(`${base}/deployments/${enc(id)}?expected_revision=${enc(revision)}`, { method: "DELETE" });
+    },
+    updateProvider: (id: string, body: Record<string, unknown>) => {
+      clearPrimed();
+      return json<SettingsView | UserModelsView>(`${base}/providers/${enc(id)}`, { method: "PATCH", body });
+    },
+    deleteProvider: (id: string, revision: string) => {
+      clearPrimed();
+      return json<SettingsView | UserModelsView>(`${base}/providers/${enc(id)}?expected_revision=${enc(revision)}`, { method: "DELETE" });
+    },
     /** v1.16, user only: this user's weight for a shared model (null = the admin's again). */
-    updateShared: (id: string, revision: string, weight: number | null) =>
-      json<UserModelsView>(`${MODELS_BASE.user}/shared/${enc(id)}`, { method: "PATCH", body: { expected_revision: revision, weight } }),
+    updateShared: (id: string, revision: string, weight: number | null) => {
+      clearPrimed();
+      return json<UserModelsView>(`${MODELS_BASE.user}/shared/${enc(id)}`, { method: "PATCH", body: { expected_revision: revision, weight } });
+    },
   };
 }
 export type ModelsApi = ReturnType<typeof modelsApi>;

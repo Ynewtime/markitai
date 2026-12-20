@@ -97,7 +97,7 @@ markitai config set fetch.remote_consent always   # 1.x 默认就有的远程回
 - 带凭据的 URL：userinfo；名字像机密的查询或片段参数（`token`、`key`、`password`、`pass`、`pw`、`passphrase`、`sig`、`code`、`session`、`apiKey` 等）；JWT 或看起来随机的长路径段；`/reset/`、`/verify/`、`/token/`、`/invite/` 等路由后面的 token（带数字的短码如 `/verify/123456` 也算）
 - 设置了 `MARKITAI_NO_REMOTE_FETCH=1` 时的一切
 
-消息、`--json`、frontmatter、报告、历史记录和网页工作台显示这类 URL 时去掉 userinfo，每个机密路径段和机密查询值都显示为 `REDACTED`；日志显示为 `[REDACTED]`，并且不保留查询和片段。`fetch.policy.local_only_patterns` 和 `NO_PROXY` 同样让匹配的域名只走本地；对公网 URL，单次运行的 `-s` 可以覆盖它们。在 `markitai serve` 里，只有你写下的 `always` 才会开启回退，[用户令牌](./serve-reference.md#user-tokens)的任务从不使用远程阅读服务；MCP 和各语言绑定从不回退到通用远程阅读服务。
+消息、`--json`、frontmatter、报告、历史记录和网页工作台显示这类 URL 时去掉 userinfo，每个机密路径段和机密查询值都显示为 `REDACTED`；日志显示为 `[REDACTED]`，并且不保留查询和片段。`fetch.policy.local_only_patterns` 和 `NO_PROXY` 同样让匹配的域名只走本地；对公网 URL，单次运行的 `-s` 可以覆盖它们。在 `markitai serve` 里，只有你写下的 `always` 才会开启通用远程回退，[用户令牌](./serve-reference.md#user-tokens)的任务从不使用远程阅读服务；MCP 和各语言绑定从不回退到通用远程阅读服务（`defuddle`、`jina`、`cloudflare`），但在管理员 `serve`、MCP 和各语言绑定中，遇到登录墙占位页的公开、无凭据 X 帖子仍遵循上文相同的 `api.vxtwitter.com` 回退与关闭规则。
 
 ## 拒绝自动化客户端的站点 {#sites-that-refuse-automated-clients}
 

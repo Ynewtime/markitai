@@ -74,7 +74,7 @@ claude mcp add markitai -- markitai-mcp
 
 `warnings` 列出没让调用失败、但需要留意的情况：疑似扫描页（加 `ocr: true` 重试）、PDF 隐藏文字（可能是提示注入）、OCR 没识别出文字、没有 LibreOffice 而无法渲染的幻灯片、URL 截图没拍到、图片分析失败，或 LLM 增强失败（返回未增强的结果；设 `llm.on_failure = "fail"` 则调用失败）。
 
-可预期的失败以 `isError: true` 的工具结果返回（而非 JSON-RPC 错误），并写明原因：文件不存在、传了目录、相对路径（服务的工作目录不是客户端的）、URL 不可达、转换失败、图片既没开 OCR 也没开 LLM，或没配模型却传了 `llm: true`（错误里会说明如何配置）。错误中不包含原始密钥或服务商错误正文；若失败前已运行过 LLM，`structuredContent` 会包含 `{error, diagnostics}` 与 `status: "error"`。在 MCP 里，`auto` 从不把 URL 发给远程阅读服务。
+可预期的失败以 `isError: true` 的工具结果返回（而非 JSON-RPC 错误），并写明原因：文件不存在、传了目录、相对路径（服务的工作目录不是客户端的）、URL 不可达、转换失败、图片既没开 OCR 也没开 LLM，或没配模型却传了 `llm: true`（错误里会说明如何配置）。错误中不包含原始密钥或服务商错误正文；若失败前已运行过 LLM，`structuredContent` 会包含 `{error, diagnostics}` 与 `status: "error"`。在 MCP 里，`auto` 从不回退到通用远程阅读服务（`defuddle`、`jina`、`cloudflare`）；遇到登录墙占位页的公开、无凭据 X 帖子遵循与 CLI 相同的 `api.vxtwitter.com` 回退与关闭规则（`fetch.remote_consent: "never"` 或 `MARKITAI_NO_REMOTE_FETCH=1`，见[抓取策略](./fetch-policy.md#remote-readers-and-local-only-urls)）。
 
 ### 批量任务
 

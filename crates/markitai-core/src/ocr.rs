@@ -2053,7 +2053,7 @@ fn columns(mut lines: Vec<Line>, depth: usize) -> Vec<Vec<Line>> {
     }
     flush(&mut left_lines, &mut right_lines, &mut blocks);
     if !footer.is_empty() {
-        blocks.push(footer);
+        blocks.extend(columns(footer, depth + 1));
     }
     blocks
 }

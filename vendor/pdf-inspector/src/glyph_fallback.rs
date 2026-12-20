@@ -85,7 +85,19 @@ pub(crate) fn from_program(font: &lopdf::Dictionary, data: &[u8]) -> Option<ToUn
         for gid in 1..cff.number_of_glyphs() {
             let id = GlyphId(gid);
             let slot = cff.glyph_cid(id)?;
-            let cp = character(slot, |pen| cff.outline(id, pen).is_ok())?;
+            if slot == 0 {
+                return None;
+            }
+            // Skip blank retained glyphs (e.g. space / ZWSP with ZeroBBox),
+            // matching the TrueType UKai branch's drawn-glyph contract.
+            let mut pen = Shape::new(slot);
+            match cff.outline(id, &mut pen) {
+                Ok(_) => {}
+                Err(ttf_parser::CFFError::ZeroBBox) => continue,
+                Err(_) => return None,
+            }
+            let cp = lookup(pen.finish()?)
+                .or_else(|| ligature(|p| cff.outline(id, p).is_ok()))?;
             if map.char_map.insert(slot, cp.to_string()).is_some() {
                 return None;
             }

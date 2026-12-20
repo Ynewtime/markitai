@@ -6,8 +6,13 @@ on:
     paths: &paths
       - 'docs/**'
       - 'scripts/install/**'
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'llms.txt'
+      - 'llms-full.txt'
       - 'CHANGELOG.md'
       - 'CHANGELOG.zh.md'
+      - 'Cargo.toml'
       - 'crates/markitai-cli/**'
       - 'crates/markitai-core/**'
       - 'Cargo.lock'

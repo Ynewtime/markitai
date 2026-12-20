@@ -344,9 +344,9 @@ impl<'a> Reader<'a> {
         if stream.len() > remaining {
             return Err(error("message exceeds the total decoded-stream budget"));
         }
-        // CFB limits the direct read to the stream length just checked,
-        // reserving at most the space backed by the chain.
-        let mut bytes = Vec::with_capacity(stream.len() as usize);
+        // Let CFB's direct read_to_end reserve only what the physical FAT/miniFAT
+        // chain actually backs, never an unchecked directory-entry length.
+        let mut bytes = Vec::new();
         stream.read_to_end(&mut bytes).map_err(error)?;
         self.total_read += bytes.len() as u64;
         Ok(Some(bytes))

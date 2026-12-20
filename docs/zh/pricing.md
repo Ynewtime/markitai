@@ -27,7 +27,9 @@ markitai 没有设置自己价格的选项。费用显示在汇总、`--json`、
 
 源自经审校的服务商公开定价（`licenses/pricing/provenance.json`、`source-rows.json`、`LiteLLM-LICENSE`）。以下费率单位均为 **美元 / 百万 token**（标准档；OpenAI 与 Anthropic 的 Batch API 按 **50%** 计价），且仅适用于官方默认端点（`api.openai.com`、`api.anthropic.com`、`generativelanguage.googleapis.com`、`api.deepseek.com`、`openrouter.ai`）：
 
-::: details 价格明细表与服务商计费口径
+<details>
+<summary>价格明细表与服务商计费口径</summary>
+
 | 模型系列 | 输入 | 缓存读取 | 输出 | 缓存写入 | 说明 |
 |---|---:|---:|---:|---:|---|
 | OpenAI `gpt-6-astra` | 10 / 20 | 1 / 2 | 50 / 75 | 12.50 / 25 | 提示词 `> 272K` 时用第二档 |
@@ -53,4 +55,5 @@ markitai 没有设置自己价格的选项。费用显示在汇总、`--json`、
 - **Anthropic：** 基础输入不含缓存读写；缓存写入需匹配 5 分钟 / 1 小时 TTL 分项；思考 token 计入输出；服务端工具请求不计价。
 - **Gemini：** 思考 token（`total_tokens - prompt - completion`）按输出计价。
 - **DeepSeek：** 区分缓存命中与未命中输入 token；峰谷计价要求请求起止位于同一时段且命中已知节假日日历。
-:::
+
+</details>

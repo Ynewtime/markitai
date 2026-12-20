@@ -1714,19 +1714,18 @@ fn recover_byline_column(
     table.item_indices.sort_unstable();
 }
 
-/// markitai: Reject 2-6 row borderless heuristic tables that are actually
 /// markitai: in a multi-column bullet grid detected as a heuristic table, a
 /// wrapped continuation row (`|Chirac|& kilts|House|` directly beneath
 /// `|• French President|• Scottish bag-pipe|• Sydney Opera|`) has no bullets
 /// of its own and every non-empty cell sits under a bulleted cell in the prior
-/// row. Fold those continuations back into the preceding row.
+/// row. Fold those continuations back into the preceding row without collapsing
+/// the table below the two-row minimum.
 fn merge_bullet_continuation_rows(table: &mut Table) {
     if table.cells.len() < 3 || table.columns.len() < 2 {
         return;
     }
     let starts_bullet = |s: &str| {
-        let t = s.trim_start();
-        t.starts_with("• ") || t.starts_with("● ") || t.starts_with("▪ ") || t.starts_with("- ")
+        super::cell_text::bullet(s) || s.trim_start().starts_with("- ")
     };
     let mut non_empty = 0usize;
     let mut bulleted = 0usize;
@@ -1775,13 +1774,14 @@ fn merge_bullet_continuation_rows(table: &mut Table) {
             merged_rows.push(row_y);
         }
     }
-    if merged_cells.len() < table.cells.len() {
+    if merged_cells.len() >= 2 && merged_cells.len() < table.cells.len() {
         table.cells = merged_cells;
         table.rows = merged_rows;
     }
 }
 
-/// Reject display-math equations whose fraction bars, summation limits, or aligned
+/// markitai: Reject 2-6 row borderless heuristic tables that are actually
+/// display-math equations (fraction bars, summation limits, or aligned
 /// equation fragments) whose numerator/denominator baselines line up as
 /// pseudo-rows and whose terms split into fake columns.
 fn is_display_math_equation(cells: &[Vec<String>], cell_items: &[Vec<Vec<&TextItem>>]) -> bool {
@@ -4612,5 +4612,46 @@ mod tests {
         ];
         let empty_items_3: Vec<Vec<Vec<&TextItem>>> = vec![vec![Vec::new(); 3]; 3];
         assert!(!is_display_math_equation(&real_table_cells, &empty_items_3));
+    }
+
+    #[test]
+    fn merge_bullet_continuation_rows_keeps_two_row_minimum() {
+        // Folding rows 1 and 2 into row 0 would leave only 1 row, violating the 2-row minimum.
+        let mut table = Table::new(
+            vec![50.0, 120.0, 190.0, 260.0, 330.0, 400.0],
+            vec![700.0, 685.0, 670.0],
+            vec![
+                vec![
+                    "◦ First".into(),
+                    "◦ Second".into(),
+                    "◦ Third".into(),
+                    "◦ Fourth".into(),
+                    "◦ Fifth".into(),
+                    "◦ Sixth".into(),
+                ],
+                vec!["wrapped a".into(), String::new(), String::new(), String::new(), String::new(), String::new()],
+                vec!["wrapped b".into(), String::new(), String::new(), String::new(), String::new(), String::new()],
+            ],
+            vec![],
+        );
+        merge_bullet_continuation_rows(&mut table);
+        assert_eq!(table.cells.len(), 3);
+
+        // When at least two bulleted rows remain, wrapped continuations fold cleanly (including `◦`).
+        let mut valid = Table::new(
+            vec![50.0, 200.0, 350.0],
+            vec![700.0, 685.0, 660.0],
+            vec![
+                vec!["◦ French President".into(), "◦ Scottish bag-pipe".into(), "◦ Sydney Opera".into()],
+                vec!["Chirac".into(), "& kilts".into(), "House".into()],
+                vec!["◦ Row 2 A".into(), "◦ Row 2 B".into(), "◦ Row 2 C".into()],
+            ],
+            vec![],
+        );
+        merge_bullet_continuation_rows(&mut valid);
+        assert_eq!(valid.cells.len(), 2);
+        assert_eq!(valid.cells[0][0], "◦ French President Chirac");
+        assert_eq!(valid.cells[0][1], "◦ Scottish bag-pipe & kilts");
+        assert_eq!(valid.cells[0][2], "◦ Sydney Opera House");
     }
 }

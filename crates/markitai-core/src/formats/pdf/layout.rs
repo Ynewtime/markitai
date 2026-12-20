@@ -312,7 +312,11 @@ impl Layout {
                 &lines(
                     items
                         .iter()
-                        .filter(|i| matches!(i.item_type, ItemType::Text))
+                        .filter(|i| {
+                            matches!(i.item_type, ItemType::Text)
+                                && !i.text.trim().is_empty()
+                                && !icon(i, self.faces.body)
+                        })
                         .cloned()
                         .collect(),
                 ),
@@ -378,14 +382,39 @@ impl Layout {
     /// PDF outline bookmarks and running side-margin folios already proven by
     /// the layout pass.
     pub(super) fn reconcile_fallback_page(&self, page: u32, markdown: &mut String) {
+        let step_fence = |line: &str, fence: &mut Option<(u8, usize)>| -> bool {
+            let trimmed = line.trim_start();
+            if let Some((fc, flen)) = *fence {
+                let run = trimmed.bytes().take_while(|&b| b == fc).count();
+                if run >= flen && trimmed[run..].trim().is_empty() {
+                    *fence = None;
+                }
+                return true;
+            }
+            if let Some(&fc) = trimmed.as_bytes().first()
+                && (fc == b'`' || fc == b'~')
+            {
+                let run = trimmed.bytes().take_while(|&b| b == fc).count();
+                if run >= 3 {
+                    *fence = Some((fc, run));
+                    return true;
+                }
+            }
+            false
+        };
         if let Some(titles) = self.faces.outline.pages.get(&page) {
             let offset =
                 usize::from(self.faces.outline.cover.is_some() || self.faces.outline.sidebar);
             let mut changed = false;
             let mut out = String::with_capacity(markdown.len() + 16);
+            let mut fence = None;
             for (idx, line) in markdown.split('\n').enumerate() {
                 if idx > 0 {
                     out.push('\n');
+                }
+                if step_fence(line, &mut fence) {
+                    out.push_str(line);
+                    continue;
                 }
                 let trimmed = line.trim_start();
                 let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
@@ -418,43 +447,73 @@ impl Layout {
         }
         // Strip running side-margin folios already proven by document-wide
         // geometry on this page (e.g., `**13**` appended to a table caption
-        // when a table page fell back to the primary reader).
+        // when a table page fell back to the primary reader), at most once per
+        // proven physical folio item and never inside fenced code blocks.
         if !self.faces.side_folios.is_empty()
             && let Some(items) = self.pages.get(&page)
         {
-            let folio_texts: Vec<String> = items
+            let mut remaining: Vec<(String, bool)> = items
                 .iter()
                 .filter(|i| self.faces.side_folios.contains(&folio_id(i)))
-                .map(|i| i.text.trim().to_owned())
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .filter_map(|i| {
+                    let text = i.text.trim();
+                    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| (text.to_owned(), i.is_bold))
+                })
                 .collect();
-            if !folio_texts.is_empty() {
+            if !remaining.is_empty() {
                 let mut lines_out: Vec<String> = Vec::new();
                 let mut changed = false;
+                let mut fence = None;
+                let mut skip_blank = false;
                 for line in markdown.lines() {
+                    if skip_blank && line.trim().is_empty() {
+                        skip_blank = false;
+                        continue;
+                    }
+                    skip_blank = false;
+                    if step_fence(line, &mut fence) || remaining.is_empty() {
+                        lines_out.push(line.to_owned());
+                        continue;
+                    }
                     let trimmed = line.trim();
                     let plain = trimmed.trim_matches('*').trim();
-                    if folio_texts.iter().any(|f| f == plain) {
+                    if let Some(pos) = remaining.iter().position(|(f, _)| f == plain) {
+                        remaining.remove(pos);
                         changed = true;
+                        if lines_out.last().is_some_and(|l| l.trim().is_empty()) {
+                            skip_blank = true;
+                        }
                         continue;
                     }
                     let mut updated = line.to_owned();
-                    for f in &folio_texts {
+                    let mut idx = 0;
+                    while idx < remaining.len() {
+                        let (ref f, is_bold) = remaining[idx];
+                        if !is_bold {
+                            idx += 1;
+                            continue;
+                        }
                         let bold_suffix = format!(" **{f}**");
                         if let Some(stripped) = updated.strip_suffix(&bold_suffix) {
                             updated = stripped.trim_end().to_owned();
+                            remaining.remove(idx);
                             changed = true;
+                            continue;
                         }
                         let bold_prefix = format!("**{f}** ");
                         if let Some(stripped) = updated.strip_prefix(&bold_prefix) {
                             updated = stripped.trim_start().to_owned();
+                            remaining.remove(idx);
                             changed = true;
+                            continue;
                         }
+                        idx += 1;
                     }
                     lines_out.push(updated);
                 }
                 if changed {
-                    *markdown = lines_out.join("\n");
+                    *markdown = lines_out.join("\n").trim_matches('\n').to_owned();
                 }
             }
         }
@@ -2939,7 +2998,9 @@ fn flow(
                 .or_else(|| book::numbered(line, faces).map(|tier| (tier, 0)))
                 .or_else(|| matter.as_ref()?.section(index))
                 .map(|(level, more)| {
-                    section_end = Some(index + more);
+                    if level > 0 {
+                        section_end = Some(index + more);
+                    }
                     level
                 })
         };
@@ -3160,8 +3221,21 @@ fn flow(
                             .last()
                             .is_some_and(|last| !last.text.trim_end().ends_with(['，', ',', '、']))
                 };
-                section.is_some()
+                let imprint_break =
+                    matches!(matter, Some(Matter::Imprint { .. })) && !wrapped && !hyphen_wrap && {
+                        let prev_right = prev
+                            .items
+                            .iter()
+                            .map(|i| i.x + i.width)
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let prev_width = prev_right - prev.items[0].x;
+                        prev.size > faces.body * 1.15
+                            || prev_width < prev.size * 18.
+                            || line.items[0].text.trim_start().starts_with(['©', '℗'])
+                    };
+                section.is_some_and(|level| level > 0)
                     || section_end == index.checked_sub(1)
+                    || imprint_break
                     || (on_cover
                         && line.size > faces.body
                         && line.items.len() == 1
@@ -3406,27 +3480,30 @@ fn split_body_rows(
 /// Adjacent count headings ("#Items #Units ...") sometimes arrive as
 /// one text run. Use the *data* gutters only with at least two complete
 /// numeric rows and a one-to-one match to these visibly marked headings.
-fn separate_count_headings(band: &HorizontalBand, items: &mut Vec<TextItem>) {
+/// Returns `(at, original, piece_count)` so the caller can revert the split
+/// if the band fails table validation.
+fn separate_count_headings(
+    band: &HorizontalBand,
+    items: &mut Vec<TextItem>,
+) -> Option<(usize, TextItem, usize)> {
     if band.ys.len() < 3 {
-        return;
+        return None;
     }
     let mid = band.ys[band.ys.len() - 2];
     let top = band.ys[band.ys.len() - 1];
-    let Some((at, head)) = items.iter().enumerate().find(|(_, t)| {
+    let (at, head) = items.iter().enumerate().find(|(_, t)| {
         t.y > mid
             && t.y < top
             && t.x >= band.left - 1.
             && t.x + t.width <= band.right + 1.
             && t.text.trim_start().starts_with('#')
             && t.text.contains(" #")
-    }) else {
-        return;
-    };
+    })?;
     let labels = head.text.split_whitespace().collect::<Vec<_>>();
     if !(2..=12).contains(&labels.len())
         || !labels.iter().all(|w| w.starts_with('#') && w.len() > 1)
     {
-        return;
+        return None;
     }
     let mut data: Vec<_> = items
         .iter()
@@ -3442,12 +3519,12 @@ fn separate_count_headings(band: &HorizontalBand, items: &mut Vec<TextItem>) {
     let mut rows = 0;
     for row in data.chunk_by_mut(|a, b| (a.y - b.y).abs() < 1.) {
         if row.len() != labels.len() {
-            return;
+            return None;
         }
         row.sort_by(|a, b| a.x.total_cmp(&b.x));
         for ((x0, x1), run) in columns.iter_mut().zip(row) {
             if !run.text.trim().starts_with(|c: char| c.is_ascii_digit()) {
-                return;
+                return None;
             }
             *x0 = x0.min(run.x);
             *x1 = x1.max(run.x + run.width);
@@ -3459,20 +3536,23 @@ fn separate_count_headings(band: &HorizontalBand, items: &mut Vec<TextItem>) {
             .windows(2)
             .any(|w| w[1].0 - w[0].1 < head.font_size * 0.45)
     {
-        return;
+        return None;
     }
+    let original = head.clone();
     let pieces: Vec<_> = labels
         .into_iter()
         .zip(columns)
         .map(|(label, (left, right))| {
-            let mut t = head.clone();
+            let mut t = original.clone();
             t.text = label.to_owned();
             t.x = left;
             t.width = right - left;
             t
         })
         .collect();
+    let piece_count = pieces.len();
     items.splice(at..=at, pieces);
+    Some((at, original, piece_count))
 }
 
 /// Booktabs often draws only the outer edges, a header rule and a
@@ -3863,7 +3943,7 @@ fn table(
     {
         return None;
     }
-    let padding = cell_padding(&grid.xs, &cells);
+    let padding = cell_padding(&grid.xs, &grid.group_xs, &cells);
     // Each row's cells, and whether its text is bold throughout.
     let mut rendered: Vec<(Vec<String>, bool)> = Vec::with_capacity(rows);
     for row in 0..rows {
@@ -3871,7 +3951,8 @@ fn table(
         let mut bold = true;
         for column in 0..columns {
             let cell = lines(std::mem::take(&mut cells[row * columns + column]));
-            let measure = grid.xs[column + 1] - grid.xs[column] - 2. * padding;
+            let (col_left, col_right) = cell_bounds(&grid.xs, &grid.group_xs, row, column);
+            let measure = col_right - col_left - 2. * padding;
             let (mut value, cell_bold) = ruled_cell(&cell, measure, vocab);
             if row == 0
                 && cell_bold
@@ -3879,9 +3960,12 @@ fn table(
                 && cell.iter().all(|l| {
                     l.items.len() == 1 && l.items[0].text.trim().chars().all(char::is_alphabetic)
                 })
-                && value.contains("**<br>**")
             {
-                value = value.replace("**<br>**", " ");
+                if cell.iter().all(|l| l.items[0].is_italic) && value.contains("***<br>***") {
+                    value = value.replace("***<br>***", " ");
+                } else if cell.iter().all(|l| !l.items[0].is_italic) && value.contains("**<br>**") {
+                    value = value.replace("**<br>**", " ");
+                }
             }
             bold &= cell_bold;
             values.push(value);
@@ -3992,18 +4076,29 @@ fn markdown_cell(runs: &[Run]) -> String {
     markdown(runs).replace('|', "\\|")
 }
 
+fn cell_bounds(xs: &[f32], group_xs: &[f32], row: usize, column: usize) -> (f32, f32) {
+    if row == 0
+        && !group_xs.is_empty()
+        && let Some(slot) = group_xs.windows(2).position(|w| w[0] == xs[column])
+    {
+        return (group_xs[slot], group_xs[slot + 1]);
+    }
+    (xs[column], xs[column + 1])
+}
+
 /// The padding of a ruled table's cells: the narrowest gap any of its text
-/// leaves to a border of its cell (`cells` in rows of `xs.len() - 1`). A
-/// cell's text is set left, right or centred between equal paddings, so the
-/// closest edge of some run shows it; text touching a border (none) makes it
-/// zero, which only keeps line breaks.
-fn cell_padding(xs: &[f32], cells: &[Vec<TextItem>]) -> f32 {
+/// leaves to a border of its cell (`cells` in rows of `xs.len() - 1`, using
+/// `group_xs` spans for merged top-row group headers). A cell's text is set
+/// left, right or centred between equal paddings, so the closest edge of some
+/// run shows it; text touching a border (none) makes it zero, which only keeps
+/// line breaks.
+fn cell_padding(xs: &[f32], group_xs: &[f32], cells: &[Vec<TextItem>]) -> f32 {
     let columns = xs.len() - 1;
     cells
         .iter()
         .enumerate()
         .flat_map(|(index, cell)| {
-            let (left, right) = (xs[index % columns], xs[index % columns + 1]);
+            let (left, right) = cell_bounds(xs, group_xs, index / columns, index % columns);
             cell.iter()
                 .map(move |item| (item.x - left).min(right - (item.x + item.width)))
         })
@@ -4238,7 +4333,13 @@ fn append_wrapped_with_vocab(
             link: Some(link),
         });
         if !next.text.is_empty() {
-            output.push(next);
+            if next.text.trim().is_empty() {
+                if let Some(url_run) = output.last_mut() {
+                    url_run.text.push(' ');
+                }
+            } else {
+                output.push(next);
+            }
         }
         output.extend(remaining);
         return;
@@ -4702,15 +4803,20 @@ fn render(
         .flat_map(|b| split_bands(b, &items))
         .collect::<Vec<_>>()
     {
-        separate_count_headings(&band, &mut items);
-        if let Some(grid) = resolve_horizontal_band(&band, &items) {
+        let split = separate_count_headings(&band, &mut items);
+        let built = resolve_horizontal_band(&band, &items).and_then(|grid| {
             if grid.xs.len() == 3
                 && let Some(wide) = paired_tables::grouped(&band, &mut items)
             {
-                tables.push(wide);
-            } else if let Some(table) = table(&grid, &mut items, context.vocab, true) {
-                tables.push(table);
+                Some(wide)
+            } else {
+                table(&grid, &mut items, context.vocab, true)
             }
+        });
+        if let Some(built_table) = built {
+            tables.push(built_table);
+        } else if let Some((at, original, piece_count)) = split {
+            items.splice(at..at + piece_count, std::iter::once(original));
         }
     }
     tables.sort_by(|a, b| b.top.total_cmp(&a.top));
@@ -5483,13 +5589,15 @@ fn cover_text(lines: &[Line], em: f32) -> String {
                 .map(|part| format!("- {}", markdown(&item_runs(part))))
                 .collect::<Vec<_>>()
                 .join("\n");
-            if let Some(last) = blocks.last_mut()
-                && last.starts_with("- ")
-            {
-                last.push('\n');
-                last.push_str(&list);
-            } else {
-                blocks.push(list);
+            if !list.is_empty() {
+                if let Some(last) = blocks.last_mut()
+                    && last.starts_with("- ")
+                {
+                    last.push('\n');
+                    last.push_str(&list);
+                } else {
+                    blocks.push(list);
+                }
             }
             previous_title = false;
             continue;

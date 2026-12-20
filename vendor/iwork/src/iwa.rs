@@ -126,7 +126,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<ArchiveObject>, String> {
     let mut objects = Vec::new();
 
     while !reader.done() {
-        let info_len = reader.varint()? as usize;
+        // markitai: reject object header lengths that overflow usize on 32-bit targets.
+        let info_len =
+            usize::try_from(reader.varint()?).map_err(|_| "IWA object header length overflow")?;
         let info = Message::decode(reader.take(info_len)?)?;
 
         objects.push(read_object(&mut reader, &info)?);

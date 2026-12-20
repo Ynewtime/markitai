@@ -16,8 +16,10 @@ upstream files:
   embedded font-file declarations. Scope `\cchsN` overrides to character
   runs and restore the font encoding for `\plain` and the default charset.
 - `src/package/xml.rs` lets quick-xml resolve namespaces on elements
-  that can declare bindings. It reuses the last bound prefix and
-  default namespace only within the current scope. A bounded table
+  that can declare bindings. It caches up to 16 bound prefixes and the
+  default namespace only within the current scope, using per-map randomized
+  `FastMap`/`FastSet` tables (`FastBuildHasher` seeded from `RandomState`)
+  also shared with `src/formats/sheet/xlsx.rs`. A bounded table
   shares short local names independently of namespace bindings. A second
   per-part table shares immutable attributes from up to 128 short start
   tags, each at most 256 bytes. Entering or leaving a namespace
@@ -27,6 +29,9 @@ upstream files:
   Empty tags without attributes skip the attribute loop. Short printable
   ASCII literals without whitespace or ampersands need no normalization.
   Escapes, whitespace and other values still use quick-xml normalization.
+- `src/model/table.rs` adds `GridBuilder::with_capacity`,
+  `next_row_with_capacity`, a 1x1 `place` fast path, and empty-`pending` guards
+  preserving span-placement invariants and expansion budgets.
 - `src/package/archive.rs` bounds the initial ZIP read reservation at
   256 KiB plus one byte. The per-entry and combined read caps still apply.
   XML children start with a single slot and attribute counts serve as
@@ -474,7 +479,7 @@ upstream files:
   unreadable parts add nothing and a warning; resource limits stay errors.
   `Ctx` gains `chunk_depth` and `embedded`.
 - `src/shared/fields.rs`, `src/formats/docx/content.rs`, `src/formats/rtf/mod.rs`
-  and `src/formats/doc/forms.rs` use the state of a legacy form field,
+  and `src/formats/doc/{forms,mod,objects,objects_tests,sprm}.rs` use the state of a legacy form field,
   which Word keeps in the field data and
   not in the empty result: `FormField` (kind, state, default, entries) and
   `FormField::shown` give `☒`/`☐` for a check box (state 0/1, else the

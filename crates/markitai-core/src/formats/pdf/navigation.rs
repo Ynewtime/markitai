@@ -167,7 +167,7 @@ fn prepare(source: &str) -> String {
         })
         .peekable();
     let mut out = String::with_capacity(source.len());
-    let mut references = false;
+    let mut references: Option<usize> = None;
     let mut level = 1;
     let mut at = 0;
     let mut skip = 0;
@@ -195,9 +195,11 @@ fn prepare(source: &str) -> String {
                 name.trim_matches('*'),
                 "References" | "Bibliography" | "Works Cited" | "Literature Cited"
             ) {
-                references = true;
-            } else if hash.len() == 1 || name.starts_with("Appendix ") {
-                references = false;
+                references = Some(hash.len());
+            } else if references.is_some_and(|ref_level| hash.len() <= ref_level)
+                || name.starts_with("Appendix ")
+            {
+                references = None;
             }
             if let Some(simple) = name.strip_prefix("**").and_then(|s| s.strip_suffix("**"))
                 && !simple.is_empty()
@@ -214,7 +216,9 @@ fn prepare(source: &str) -> String {
         let (place, name) = anchors(line);
         if !place.is_empty() {
             let subheading = "#".repeat((level + 1).min(6));
-            if references && let Some((label, tail)) = author_year(name) {
+            if references.is_some()
+                && let Some((label, tail)) = author_year(name)
+            {
                 out.push_str(&format!("{subheading} {place}{label}\n\n{tail}"));
                 continue;
             }
@@ -222,7 +226,7 @@ fn prepare(source: &str) -> String {
             // the year. Only accept a complete, strictly delimited record.
             // A page boundary must stay in place for page attribution.
             // Leave any further co-authors with the year on the next page.
-            if references
+            if references.is_some()
                 && name.ends_with(',')
                 && name.len() < 768
                 && lines
@@ -233,7 +237,7 @@ fn prepare(source: &str) -> String {
                 out.push_str(&format!("{subheading} {place}{name}"));
                 continue;
             }
-            if references
+            if references.is_some()
                 && name.ends_with([',', '.'])
                 && name.len() < 768
                 && lines.get(i + 1) == Some(&"")
@@ -338,6 +342,7 @@ pub(super) fn portable_links(markdown: &mut String) {
     let mut links = Vec::new();
     let mut edits = BTreeMap::<usize, (usize, String)>::new();
     let mut current = None;
+    let mut in_heading = false;
     let mut title = String::new();
     for (event, span) in Parser::new_ext(
         &source,
@@ -349,14 +354,16 @@ pub(super) fn portable_links(markdown: &mut String) {
         match event {
             Event::Start(Tag::Heading { .. }) => {
                 title.clear();
+                in_heading = true;
                 current = heading(raw).map(|(hash, t)| {
                     let (targets, _) = anchors(t);
                     let at = span.start + hash.len() + 1;
                     (at, targets)
                 });
             }
-            Event::Text(text) | Event::Code(text) if current.is_some() => title.push_str(&text),
+            Event::Text(text) | Event::Code(text) if in_heading => title.push_str(&text),
             Event::End(TagEnd::Heading(_)) => {
+                in_heading = false;
                 let slug = headings.next(&title);
                 if let Some((start, targets)) = current.take()
                     && !targets.is_empty()
@@ -395,15 +402,29 @@ pub(super) fn portable_links(markdown: &mut String) {
         let mut range = span.clone();
         let mut replacement = None;
         if let Some((target, title)) = url.strip_prefix('#').and_then(|name| ids.get(name)) {
-            let (part, value) = precise_link(&source, range, target, Some(title));
-            replacement = Some(value);
-            range = part;
-        } else if url.contains("#section-") {
-            let (part, value) = precise_link(&source, range, url, None);
-            if value != source[part.clone()] {
+            let (part, value) = precise_link(&source, range.clone(), target, Some(title));
+            let overlaps_prior = part.start < last_end
+                || edits
+                    .range(..=part.start)
+                    .next_back()
+                    .is_some_and(|(_, (end, _))| *end > part.start);
+            if overlaps_prior {
+                replacement = Some(format!("[{label}]({target})"));
+            } else {
                 replacement = Some(value);
+                range = part;
             }
-            range = part;
+        } else if url.contains("#section-") {
+            let (part, value) = precise_link(&source, range.clone(), url, None);
+            let overlaps_prior = part.start < last_end
+                || edits
+                    .range(..=part.start)
+                    .next_back()
+                    .is_some_and(|(_, (end, _))| *end > part.start);
+            if !overlaps_prior && value != source[part.clone()] {
+                replacement = Some(value);
+                range = part;
+            }
         } else if label.starts_with(r"\<") {
             if !label.ends_with('>')
                 && let Some(after) = source[range.end..].strip_prefix(" >")
@@ -501,7 +522,11 @@ fn precise_link(
             && n.bytes().all(|b| b == b'.' || b.is_ascii_digit())
             && !n.is_empty()
             && after.starts_with(&format!(" {n}"))
-            && !after[n.len() + 1..].starts_with(|c: char| c.is_ascii_digit())
+            && let rest_after = &after[n.len() + 1..]
+            && !rest_after.starts_with(|c: char| c.is_ascii_digit())
+            && !rest_after
+                .strip_prefix('.')
+                .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit() || c == '['))
         {
             return (
                 span.start..span.end + 1 + n.len(),
@@ -520,7 +545,11 @@ fn precise_link(
         if let Some(suffix) = number.strip_prefix(shown)
             && suffix.starts_with('.')
             && after.starts_with(suffix)
-            && !after[suffix.len()..].starts_with(|c: char| c.is_ascii_digit())
+            && let rest_after = &after[suffix.len()..]
+            && !rest_after.starts_with(|c: char| c.is_ascii_digit())
+            && !rest_after
+                .strip_prefix('.')
+                .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit() || c == '['))
         {
             return (
                 span.start..span.end + suffix.len(),
@@ -663,5 +692,41 @@ See 2.[3](#pdf-topic), not 4.[3](#pdf-topic), [Section 4](https://example.org/#s
             "{md}"
         );
         assert!(md.contains("[\\<https://a.com](https://b.com) >."));
+    }
+
+    #[test]
+    fn adjacent_links_never_leave_dead_pdf_anchor_and_sibling_headings_exit_references() {
+        let mut md = concat!(
+            "Summary\n---\n\n",
+            "## <a id=\"pdf-sum\"></a>Summary\n\n",
+            "## <a id=\"pdf-s1\"></a>Section 1\n\n",
+            "## <a id=\"pdf-s12\"></a>1.2 Details\n\n",
+            "See [Summary](#pdf-sum) and [Section](#pdf-s1) 1.[2](#pdf-s12).\n\n",
+            "## References\n\n",
+            "<a id=\"pdf-r1\"></a>A. Roe. 2020. Paper.\n\n",
+            "## Acknowledgements\n\n",
+            "<a id=\"pdf-bio\"></a>Jane Doe. 2021. She helped with experiments.\n\n",
+            "Back to [Roe](#pdf-r1) and [note](#pdf-bio)."
+        )
+        .to_owned();
+        portable_links(&mut md);
+        // Setext heading `Summary` must count so the second `## Summary` becomes `#summary-1`.
+        assert!(md.contains("[Summary](#summary-1)"), "{md}");
+        // Neither `[Section](#pdf-s1)` nor `[2](#pdf-s12)` may drop its rewrite or mis-widen over `1.2`.
+        assert!(!md.contains("#pdf-s1"), "{md}");
+        assert!(!md.contains("#pdf-s12"), "{md}");
+        assert!(
+            md.contains("[Section](#section-1) [1.2](#12-details)."),
+            "{md}"
+        );
+        // Sibling `## Acknowledgements` exits `references` mode so Jane Doe's bio is not split into a heading.
+        assert!(
+            !md.contains("### <a id=\"pdf-bio\"></a>Jane Doe. 2021."),
+            "{md}"
+        );
+        assert!(
+            md.contains("<a id=\"pdf-bio\"></a>Jane Doe. 2021. She helped with experiments."),
+            "{md}"
+        );
     }
 }

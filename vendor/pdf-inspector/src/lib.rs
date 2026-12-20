@@ -1881,9 +1881,13 @@ fn extract_pages_markdown_from_doc(
             let signals = runs
                 .and_then(|runs| runs.ocr_signals(page_1idx))
                 .or_else(|| {
-                    lopdf_pages
-                        .get(&page_1idx)
-                        .map(|&page_id| detector::page_ocr_signals(doc, page_id))
+                    lopdf_pages.get(&page_1idx).map(|&page_id| {
+                        let signals = detector::page_ocr_signals(doc, page_id);
+                        if let Some(runs) = runs {
+                            runs.keep_ocr_signals(page_1idx, signals);
+                        }
+                        signals
+                    })
                 })
                 .unwrap_or_default();
             (page_1idx, signals)
@@ -1895,15 +1899,25 @@ fn extract_pages_markdown_from_doc(
         .map(|(&page, _)| page)
         .collect();
     if pages.is_some() {
-        if let Some(runs) = runs {
-            for page_1idx in 1..=page_count {
-                if !transcript_pages.contains(&page_1idx)
-                    && runs
-                        .ocr_signals(page_1idx)
-                        .is_some_and(|signals| signals.ocr_layer.is_some())
-                {
-                    transcript_pages.insert(page_1idx);
-                }
+        // markitai: unselected pages still inform document-wide typography, so
+        // discover and cache their OCR-layer signals if not already populated.
+        for page_1idx in 1..=page_count {
+            if transcript_pages.contains(&page_1idx) {
+                continue;
+            }
+            let signals = runs
+                .and_then(|runs| runs.ocr_signals(page_1idx))
+                .or_else(|| {
+                    lopdf_pages.get(&page_1idx).map(|&page_id| {
+                        let signals = detector::page_ocr_signals(doc, page_id);
+                        if let Some(runs) = runs {
+                            runs.keep_ocr_signals(page_1idx, signals);
+                        }
+                        signals
+                    })
+                });
+            if signals.is_some_and(|signals| signals.ocr_layer.is_some()) {
+                transcript_pages.insert(page_1idx);
             }
         }
     }

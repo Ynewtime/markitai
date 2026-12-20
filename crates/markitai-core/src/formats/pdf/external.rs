@@ -392,6 +392,7 @@ pub(in super::super::super) fn restore(md: &mut String, items: &[TextItem]) {
         // The same destination may be annotated twice, on a phrase and
         // on a short address in parentheses. Match whole addresses, never
         // a fragment of a wrapped annotation in the surrounding prose.
+        let mut underlined_edit: Option<Range<usize>> = None;
         if let [.., a, end] = labels.as_slice()
             && a.ends_with('/')
             && !end.contains(char::is_whitespace)
@@ -412,7 +413,9 @@ pub(in super::super::super) fn restore(md: &mut String, items: &[TextItem]) {
                     .iter()
                     .any(|p| !p.code && p.span.end + 4 == start + text.len())
             {
-                possible.push((start..start + text.len(), format!("[{a}{end}]({target})")));
+                let range = start..start + text.len();
+                underlined_edit = Some(range.clone());
+                possible.push((range, format!("[{a}{end}]({target})")));
             }
         }
         if url {
@@ -450,23 +453,27 @@ pub(in super::super::super) fn restore(md: &mut String, items: &[TextItem]) {
             }
         }
         for name in names {
-            let edits = locate(md, &regions, &name, target, count);
+            let mut edits = locate(md, &regions, &name, target, count);
+            if let Some(ref u) = underlined_edit {
+                edits.retain(|(r, _)| r.end <= u.start || r.start >= u.end);
+            }
             if !edits.is_empty() {
                 possible.extend(edits);
                 break;
             }
         }
     }
-    possible.sort_by_key(|(r, _)| r.start);
+    possible.sort_by(|(a, _), (b, _)| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
     let mut last = 0;
+    let mut max_end = 0;
     let mut out = String::new();
     for (n, (r, repl)) in possible.iter().enumerate() {
-        if r.start < last
-            || (n > 0 && possible[n - 1].0.end > r.start)
-            || possible
-                .get(n + 1)
-                .is_some_and(|(next, _)| next.start < r.end)
-        {
+        let overlaps_prev = r.start < max_end;
+        let overlaps_next = possible
+            .get(n + 1)
+            .is_some_and(|(next, _)| next.start < r.end);
+        max_end = max_end.max(r.end);
+        if r.start < last || overlaps_prev || overlaps_next {
             continue;
         }
         out.push_str(&md[last..r.start]);

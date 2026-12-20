@@ -16,6 +16,7 @@ pub(super) fn annotated(tag: &str, value: Option<&str>, body: &str) -> Option<St
     let value = value?.trim();
     if value.is_empty()
         || body.trim().is_empty()
+        || body.contains('\n')
         || value == body
         || value.len() > 1024
         || value.chars().any(char::is_control)

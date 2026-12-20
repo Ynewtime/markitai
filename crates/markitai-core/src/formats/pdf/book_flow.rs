@@ -370,13 +370,16 @@ fn column_order(md: &str, items: &[TextItem], frame: Frame, tolerance: f32) -> O
             // A header cell may wrap above its neighbor. Check all
             // header letters, then the entire table body in order.
             let head = block.lines().next().unwrap_or_default();
-            if head.contains(['[', '<']) {
+            if head.contains(['[', '<', '&']) {
                 return false;
             }
             let mut expected: Vec<char> = head.chars().filter(|c| c.is_alphabetic()).collect();
             let count = expected.iter().map(|c| c.len_utf8()).sum::<usize>();
-            if count < 8 || key.len() < count + 32 || tail.get(count..key.len()) != key.get(count..)
-            {
+            let (Some(tail_body), Some(key_body)) = (tail.get(count..key.len()), key.get(count..))
+            else {
+                return false;
+            };
+            if count < 8 || key.len() < count + 32 || tail_body != key_body {
                 return false;
             }
             let Some(prefix) = tail.get(..count) else {
@@ -569,5 +572,19 @@ mod tests {
             ),
             "{output}"
         );
+    }
+
+    #[test]
+    fn column_order_does_not_panic_on_html_entity_header_with_multibyte_body() {
+        let (mut items, a, b) = columns();
+        // Pipe table with an HTML entity in header and multibyte UTF-8 text in body.
+        let table = "| Alpha &amp; Beta | Gamma |\n|---|---|\n| résumé café naïve résumé café naïve | résumé café naïve résumé |\n| über façade über façade | über façade |";
+        items[0].text = "Alpha Beta Gamma".into();
+        let input = format!(
+            "{table}\n\n{}",
+            [&a[..8], &b, &a[8..]].concat().join("\n\n")
+        );
+        // Must never panic on non-char-boundary or out-of-bounds slicing.
+        let _ = column_order(&input, &items, frame(), 1.5);
     }
 }

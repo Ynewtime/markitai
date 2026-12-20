@@ -64,7 +64,7 @@ function discoverDocs(root: string): {
       const full = join(dir, entry.name)
       const rel = toPosix(relative(root, full))
       if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name) || rel === 'validation/drivers') {
+        if ((dir === root && IGNORED_DIRS.has(entry.name)) || rel === 'validation/drivers') {
           continue
         }
         walk(full)
@@ -255,6 +255,8 @@ export default defineConfig({
   // Exclude non-page directories and every Markdown file marked `website: false`.
   srcExclude: [
     'changelog/**',
+    'images/**',
+    'public/**',
     'schema/**',
     'scripts/**',
     'tests/**',
@@ -445,7 +447,10 @@ export default defineConfig({
           copyright: 'Copyright © 2026-present',
         },
         editLink: {
-          pattern: 'https://github.com/Ynewtime/markitai/edit/main/docs/:path',
+          pattern: ({ filePath }) =>
+            filePath === 'zh/changelog.md'
+              ? 'https://github.com/Ynewtime/markitai/edit/main/CHANGELOG.zh.md'
+              : `https://github.com/Ynewtime/markitai/edit/main/docs/${filePath}`,
           text: '在 GitHub 上编辑此页',
         },
       },
@@ -552,7 +557,10 @@ export default defineConfig({
     },
 
     editLink: {
-      pattern: 'https://github.com/Ynewtime/markitai/edit/main/docs/:path',
+      pattern: ({ filePath }) =>
+        filePath === 'changelog.md'
+          ? 'https://github.com/Ynewtime/markitai/edit/main/CHANGELOG.md'
+          : `https://github.com/Ynewtime/markitai/edit/main/docs/${filePath}`,
       text: 'Edit this page on GitHub',
     },
   },

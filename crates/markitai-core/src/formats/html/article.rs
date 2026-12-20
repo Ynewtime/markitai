@@ -621,6 +621,9 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     {
         return true;
     }
+    if tag_name == "dialog" {
+        return subscription_dialog(element);
+    }
     if !matches!(tag_name, "div" | "section" | "aside" | "nav" | "ul" | "ol")
         || note(facts, element)
     {

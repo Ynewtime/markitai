@@ -102,7 +102,8 @@ def main(argv=None):
     if expected_arch not in {*MACHO.values(), *ELF.values()}:
         raise SystemExit(f"Unsupported architecture: {expected_arch}")
     host = next(line.split(": ", 1)[1] for line in
-                subprocess.check_output(["rustc", "-vV"], text=True).splitlines() if line.startswith("host: "))
+                subprocess.check_output(["rustc", "-vV"], text=True, encoding="utf-8").splitlines()
+                if line.startswith("host: "))
     windows = validate_target(args.target, host, sys.platform)
 
     output = args.output.resolve()
@@ -166,9 +167,9 @@ def main(argv=None):
 
     try:
         record["source_revision"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root,
-                                                            text=True).strip()
+                                                            text=True, encoding="utf-8").strip()
         record["source_status_before"] = subprocess.check_output(["git", "status", "--porcelain"], cwd=root,
-                                                                 text=True).strip()
+                                                                 text=True, encoding="utf-8").strip()
         if record["source_status_before"]:
             raise RuntimeError("Target packaging requires a clean source checkout")
         record["source_before"] = snapshot()

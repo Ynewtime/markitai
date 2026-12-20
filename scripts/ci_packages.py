@@ -378,7 +378,9 @@ def build_bundle(root, target, output):
               "release_overrides": release_overrides(environment),
               "macos_minimum": environment["MACOSX_DEPLOYMENT_TARGET"]}
     try:
-        record["source_revision"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+        record["source_revision"] = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, text=True, encoding="utf-8"
+        ).strip()
         record["compiler"] = run("compiler", ["rustc", "-vV"], root)
         run("build", ["cargo", "build", "--workspace", "--release", "--locked",
                       "--features", "pyo3/extension-module", "--target", target], root)
@@ -1084,7 +1086,7 @@ def main():
         record["limitations"].append("Not the shipped optimization: the release workflow builds and exercises that.")
 
     def git(*arguments):
-        return subprocess.check_output(["git", *arguments], cwd=root, text=True).strip()
+        return subprocess.check_output(["git", *arguments], cwd=root, text=True, encoding="utf-8").strip()
 
     def snapshot():
         names = subprocess.check_output(

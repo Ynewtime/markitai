@@ -1165,3 +1165,33 @@ second. Ruled tables use the same check for separate bulleted lines
 whether the boundaries come from strokes or filled rectangles.
 
 Text extraction shares its page map with the marked-content reader.
+
+### Incremental rewrite reuse, zero-alloc scans, and table/glyph fidelity
+
+- `src/lib.rs`, `src/extractor/mod.rs`: `RewriteParts`, `SavedPageRuns`,
+  `into_rewrite_parts`, `from_rewrite_parts`, `read_selected_pages_with_marks`,
+  and `PageRunCache::remove_page` let Pass 2 reuse unchanged parsed pages.
+  `extract_pages_markdown_from_doc` caches computed `PageOcrSignals` in `runs`
+  and discovers/caches unselected OCR-transcript pages when `pages.is_some()`
+  so partial re-reads stay consistent with full-document typography.
+- `src/detector.rs`, `src/detector/content_mask.rs`,
+  `src/detector/content_scan.rs`: `ByteSet` lookup masks, `OP_START_TABLE`,
+  zero-alloc `collect_hex_bytes`, `decode_name_escapes_cow`, and optional
+  vector-output skipping in `scan_masked_content`.
+- `src/tounicode.rs`: zero-alloc `destination_ref` / `lookup_code_ref` /
+  `lookup_code_value_ref` / `CollectionCMap::destination_ref` and
+  `char_is_control_dest`.
+- `src/extractor/content_stream.rs`, `src/extractor/fonts.rs`,
+  `src/extractor/mod.rs`: `shown_extent` for wide-`Tc` blank+mark runs,
+  Wingdings `0x9F => '•'`, and `ligature_overlap_space` phantom-space stripping.
+- `src/glyph_fallback.rs`: skip retained blank Latin Modern CFF glyphs
+  (`CFFError::ZeroBBox`), matching the `UKai` TrueType drawn-glyph contract.
+- `src/markdown/classify.rs`, `src/types.rs`, `src/markdown/mod.rs`:
+  `is_cjk_print_run` keeps CJK publishing faces out of inline code;
+  `lines_with_enclosing_frames` synthesizes missing outer walls for enclosing
+  table rectangles with finite/deduplicated rects and bounded axis-line scans.
+- `src/tables/detect_heuristic.rs`, `src/tables/detect_lines.rs`,
+  `src/tables/detect_rects.rs`: `merge_bullet_continuation_rows` folds wrapped
+  continuations in bullet grids while preserving the 2-row table minimum;
+  `build_open_edge_grid_table_for_rules` enforces closed-box outer wall checks;
+  `assign_items_to_grid` sorts within baseline bands.

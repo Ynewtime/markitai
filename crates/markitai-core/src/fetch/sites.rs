@@ -704,6 +704,9 @@ impl<'a> Shown<'a> {
         if let Some(refusal) = self.refusal() {
             return Some(refusal.read_by(service));
         }
+        if let Some(error) = self.error_page() {
+            return Some(error);
+        }
         let site = self.url.host_str().and_then(site_of);
         let said = json_error(self.json.as_deref()?, site)?;
         let shown = match site {

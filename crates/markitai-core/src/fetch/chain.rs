@@ -53,7 +53,15 @@ fn is_shell(outcome: &FetchOutcome) -> bool {
 fn remote_may_help(error: &Error) -> bool {
     match error {
         Error::Fetch(message) => {
-            !(message.starts_with("HTTP 404 ") || message.starts_with("HTTP 410 "))
+            !(message.starts_with("HTTP 404 ")
+                || message.starts_with("HTTP 410 ")
+                || message.starts_with(
+                    "The server returned an HTTP success response containing a 404 error page.",
+                )
+                || message.starts_with(
+                    "The server returned an HTTP success response containing a 410 error page.",
+                )
+                || message.starts_with("Invalid text response."))
         }
         Error::Conversion(message) => message == NO_CONTENT,
         _ => false,
@@ -683,6 +691,24 @@ mod tests {
                 run.asked.borrow().is_empty(),
                 "remote fallback must be blocked after browser {status}"
             );
+        }
+    }
+
+    #[test]
+    fn soft_404_and_invalid_text_block_remote_fallback() {
+        for message in [
+            "The server returned an HTTP success response containing a 404 error page. Check the URL or request a new link.",
+            "The server returned an HTTP success response containing a 410 error page. Check the URL or request a new link.",
+            "Invalid text response. Expected text but found binary data.",
+        ] {
+            let run = Run::new(Err(Error::Fetch(message.into()))).remote_ok(Service::Defuddle);
+            let error = run.go(&DEFAULT).err().unwrap().to_string();
+            assert_eq!(error, message);
+            assert!(
+                run.asked.borrow().is_empty(),
+                "remote fallback must be blocked for: {message}"
+            );
+            assert!(!remote_may_help(&Error::Fetch(message.into())));
         }
     }
 }

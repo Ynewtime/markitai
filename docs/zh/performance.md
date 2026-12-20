@@ -3,7 +3,7 @@
 ## 转换为什么快
 
 - **一个原生程序**：没有要启动的解释器，也没有工作进程；读取器、OCR 和浏览器驱动都在 markitai 内部运行（需要时 Chrome 在旁边单独运行）。
-- **URL 本地优先**：大多数文章在 static 策略内完成，不启动浏览器；X 帖子从 X 的静态页面读取，一两秒即可（[抓取策略](./fetch-policy)）。
+- **URL 本地优先**：大多数文章在 static 策略内完成，不启动浏览器；X 帖子从 X 的静态页面读取，一两秒即可（[抓取策略](./fetch-policy.md)）。
 - **三个独立的上限**，慢速的模型调用不会挤占文件转换：
 
 | 上限 | 默认 | 设置方式 |
@@ -12,7 +12,7 @@
 | 同时转换的 URL 数 | 5 | `--url-concurrency`、`batch.url_concurrency` |
 | 同时进行的 LLM 请求数 | 10 | `--llm-concurrency`、`llm.concurrency` |
 
-- **重复转换**可以复用 `conversion_cache.db` 里的本地提取结果、`cache.db` 里的模型应答和图片分析，以及 `fetch_cache.db` 里的网页。[已学习的浏览器域名](./fetch-policy#spa-learning)会跳过 static 尝试。
+- **重复转换**可以复用 `conversion_cache.db` 里的本地提取结果、`cache.db` 里的模型应答和图片分析，以及 `fetch_cache.db` 里的网页。[已学习的浏览器域名](./fetch-policy.md#spa-learning)会跳过 static 尝试。
 
 ```mermaid
 flowchart LR

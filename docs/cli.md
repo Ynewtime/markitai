@@ -262,18 +262,18 @@ A URL pattern matches the full URL, the URL without scheme, the host or the last
 |--------|--------|
 | `-s, --strategy <name>` | How URLs are fetched (below; order on [Fetch Policy](./fetch-policy.md)) |
 | `-b, --backend <name>` | Files: `native` (default) or `cloudflare` (Workers AI `toMarkdown` in your Cloudflare account; the file is uploaded) |
-| `--no-remote-fetch` | Never send URLs to Defuddle, Jina or Cloudflare (`MARKITAI_NO_REMOTE_FETCH=1`) |
+| `--no-remote-fetch` | Never send URLs or files to remote extraction services (`defuddle`, `jina`, `cloudflare`, `-b cloudflare`, or the `api.vxtwitter.com` X fallback; `MARKITAI_NO_REMOTE_FETCH=1`) |
 
 | Strategy | What it does |
 |----------|--------------|
-| `auto` (default) | Static, then the local browser; remote readers only after you [opt in](./fetch-policy.md#remote-readers-and-local-only-urls) |
+| `auto` (default) | Static, then the local browser; general remote readers only after you [opt in](./fetch-policy.md#remote-readers-and-local-only-urls) (public X login tombstones may fall back to `api.vxtwitter.com` unless disabled) |
 | `static` | Plain HTTP; no JavaScript, stays local |
 | `playwright` | Renders the page in a local Chrome or Chromium |
 | `defuddle` | Defuddle API, free, no key |
 | `jina` | Jina Reader; `JINA_API_KEY` optional (higher rate limit) |
 | `cloudflare` | Browser Rendering, needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` ([setup](./configuration.md#cloudflare-settings)) |
 
-`--no-remote-fetch` keeps URLs away from extraction services; markitai still fetches the URL itself and sends enabled LLM requests.
+`--no-remote-fetch` keeps URLs and `-b cloudflare` files away from remote extraction services (including `api.vxtwitter.com`); markitai still fetches the URL itself and sends enabled LLM requests.
 
 ### Removed per-backend flags
 
@@ -338,7 +338,7 @@ markitai doctor | Out-File -Encoding utf8 doctor.txt
 
 ### `markitai init`
 
-Writes a config file with the models it detects: API key variables, `MODEL`, and the subscriptions signed in here (Claude Code, Copilot, Codex). It sends no request, saves no key and leaves LLM off.
+Writes a config file with the models it detects: API key variables, `MODEL`, and the subscriptions signed in here (Claude Code, Copilot, Codex, Cursor CLI, Antigravity CLI). It sends no request, saves no key and leaves LLM off.
 
 | Command | Effect |
 |---------|--------|
@@ -386,7 +386,7 @@ It exits `1` only when the configuration asks for something this machine cannot 
 
 ### `markitai auth`
 
-`markitai auth` alone shows every subscription.
+`markitai auth` alone shows the status of Claude Code, Copilot, and ChatGPT (Codex); check Cursor CLI and Antigravity CLI with `agent status --format json` / `agy usage --json` ([Subscriptions](./subscriptions.md)).
 
 | Command | Effect |
 |---------|--------|

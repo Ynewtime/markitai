@@ -2,7 +2,7 @@
 
 `markitai serve` 在本机打开一个网页工作台：拖入文件或文件夹、粘贴链接、看进度，把每个结果和原件对照查看，再下载全部输出。支持中文、英文和日文，手机上也能用。
 
-任务和历史保存在磁盘上。除了发给你配置的抓取策略和 LLM 提供商的内容，不会有任何东西离开本机。
+任务和历史保存在磁盘上。除了发给你配置的抓取策略、默认开启的公开 X 登录占位页回退（可关闭，见[抓取策略](./fetch-policy.md#remote-readers-and-local-only-urls)）和 LLM 提供商的内容，不会有任何东西离开本机。
 
 ![markitai 网页工作台：一个已转换的单页 PDF 在窗口中打开，窗口居中于变暗的转换任务列表上方，位于「对照」标签。左侧的原件页面和右侧的 Markdown 同时框出同一张图：文件和网页、markitai、Markdown。](../images/workbench.zh.png){.light-only}
 ![markitai 网页工作台：一个已转换的单页 PDF 在窗口中打开，窗口居中于变暗的转换任务列表上方，位于「对照」标签。左侧的原件页面和右侧的 Markdown 同时框出同一张图：文件和网页、markitai、Markdown。](../images/workbench.zh.dark.png){.dark-only}

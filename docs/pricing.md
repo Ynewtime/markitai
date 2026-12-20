@@ -27,7 +27,9 @@ markitai has no setting for your own prices. Costs appear in the summary, `--jso
 
 Derived from reviewed provider pricing (`licenses/pricing/provenance.json`, `source-rows.json`, `LiteLLM-LICENSE`). All rates are **USD per 1M tokens** (Standard class; Batch API is **50%** for OpenAI and Anthropic) and apply only to official default endpoints (`api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `api.deepseek.com`, `openrouter.ai`):
 
-::: details Price table and provider accounting rules
+<details>
+<summary>Price table and provider accounting rules</summary>
+
 | Model family | Input | Cached read | Output | Cache write | Notes |
 |---|---:|---:|---:|---:|---|
 | OpenAI `gpt-6-astra` | 10 / 20 | 1 / 2 | 50 / 75 | 12.50 / 25 | 2nd rate if prompt `> 272K` |
@@ -53,4 +55,5 @@ Derived from reviewed provider pricing (`licenses/pricing/provenance.json`, `sou
 - **Anthropic:** Base input excludes cache reads/writes; cache creation must match 5m/1h TTL breakdown; thinking tokens are part of output; server-tool requests stay unpriced.
 - **Gemini:** Thinking tokens (`total_tokens - prompt - completion`) are billed as output.
 - **DeepSeek:** Splits cache-hit vs cache-miss prompt tokens; peak/off-peak requires request start and end within one period and known holiday calendar.
-:::
+
+</details>

@@ -85,7 +85,9 @@ impl<'a> Reader<'a> {
             0 => Value::Varint(self.varint()?),
             1 => Value::Fixed64(self.take(8)?.try_into().unwrap()),
             2 => {
-                let len = self.varint()? as usize;
+                // markitai: reject length-delimited field lengths that overflow usize on 32-bit targets.
+                let len =
+                    usize::try_from(self.varint()?).map_err(|_| "protobuf field length overflow")?;
                 Value::Bytes(self.take(len)?.to_vec())
             }
             5 => Value::Fixed32(self.take(4)?.try_into().unwrap()),

@@ -156,9 +156,13 @@ fn filtered_dims(width: u32, height: u32, cfg: &Value) -> bool {
 fn fast_encodable_extension(
     width: u32,
     height: u32,
+    color: image::ColorType,
     cfg: &Value,
     force_png: bool,
 ) -> Option<&'static str> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     let max_width = dimension(cfg, "/image/max_width", 1920).max(1);
     let max_height = dimension(cfg, "/image/max_height", 99999).max(1);
     let (out_w, out_h) = if !force_png && (width > max_width || height > max_height) {
@@ -166,6 +170,9 @@ fn fast_encodable_extension(
     } else {
         (width, height)
     };
+    if out_w == 0 || out_h == 0 {
+        return None;
+    }
     let format = if force_png {
         "png"
     } else {
@@ -175,7 +182,17 @@ fn fast_encodable_extension(
     };
     let pixels = u64::from(out_w).checked_mul(u64::from(out_h))?;
     match format {
-        "png" => (pixels <= (tiff::MAX_ENCODED as u64) / 4).then_some("png"),
+        "png" => {
+            if matches!(color, image::ColorType::Rgb32F | image::ColorType::Rgba32F) {
+                return None;
+            }
+            // Worst-case PNG raw scanline payload (bpp * pixels + 1 filter byte/row)
+            // plus generous zlib/chunk framing margin must fit within MAX_ENCODED.
+            let bpp = u64::from(color.bytes_per_pixel()).max(1);
+            let raw = pixels.checked_mul(bpp)?.checked_add(u64::from(out_h))?;
+            let bound = raw.checked_add(raw / 16 + 4096)?;
+            (bound <= tiff::MAX_ENCODED as u64).then_some("png")
+        }
         "webp" => (out_w <= 16_383 && out_h <= 16_383 && pixels <= (tiff::MAX_ENCODED as u64) / 4)
             .then_some("webp"),
         _ => (out_w <= 65_535 && out_h <= 65_535).then_some("jpg"),
@@ -638,7 +655,8 @@ fn convert_with_threads(
             // Skip rotation, resizing and encoding if only the resulting
             // Markdown target will be used. Unusual sizes still try the encoder.
             if !retain_bytes
-                && let Some(ext) = fast_encodable_extension(width, height, cfg, !compress)
+                && let Some(ext) =
+                    fast_encodable_extension(width, height, image.color(), cfg, !compress)
             {
                 Outcome::Encoded(Vec::new(), ext)
             } else {
@@ -1029,9 +1047,13 @@ pub(crate) fn extract_with_mode(
                 DecodedFormat::Raster(ImageFormat::Gif) => "gif",
                 _ => "png",
             }
-        } else if let Some(ext) =
-            fast_encodable_extension(pixels.width(), pixels.height(), cfg, preserve)
-        {
+        } else if let Some(ext) = fast_encodable_extension(
+            pixels.width(),
+            pixels.height(),
+            pixels.color(),
+            cfg,
+            preserve,
+        ) {
             ext
         } else {
             let (_, _, mime) = encode(&pixels, cfg, preserve)?;
@@ -1256,9 +1278,13 @@ fn extract_heif(
     let preserve = !config::enabled(cfg, "/image/compress");
     let (encoded, extension, mime) = if local_ocr
         && !retain_bytes
-        && let Some(ext) =
-            fast_encodable_extension(decoded.image.width(), decoded.image.height(), cfg, preserve)
-    {
+        && let Some(ext) = fast_encodable_extension(
+            decoded.image.width(),
+            decoded.image.height(),
+            decoded.image.color(),
+            cfg,
+            preserve,
+        ) {
         (Vec::new(), ext, "")
     } else {
         encode(&decoded.image, cfg, preserve)?
@@ -2592,6 +2618,28 @@ mod tests {
 
         assert_eq!(fast.markdown, retained.markdown);
         assert_eq!(fast.warnings, retained.warnings);
+    }
+
+    #[test]
+    fn fast_encodable_extension_rejects_zero_dims_and_float32_png() {
+        let mut cfg = config::defaults();
+        cfg["image"]["format"] = serde_json::json!("png");
+        assert_eq!(
+            fast_encodable_extension(0, 100, image::ColorType::Rgb8, &cfg, false),
+            None
+        );
+        assert_eq!(
+            fast_encodable_extension(100, 100, image::ColorType::Rgb32F, &cfg, false),
+            None
+        );
+        assert_eq!(
+            fast_encodable_extension(100, 100, image::ColorType::Rgba32F, &cfg, true),
+            None
+        );
+        assert_eq!(
+            fast_encodable_extension(100, 100, image::ColorType::Rgb8, &cfg, false),
+            Some("png")
+        );
     }
 }
 

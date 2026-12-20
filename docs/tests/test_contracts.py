@@ -311,7 +311,7 @@ def _all_content_md() -> list[Path]:
     out: list[Path] = []
     for path in sorted(_DOCS.rglob("*.md")):
         rel = path.relative_to(_DOCS)
-        if any(part in _NON_CONTENT_DIRS for part in rel.parts[:-1]):
+        if len(rel.parts) >= 2 and rel.parts[0] in _NON_CONTENT_DIRS:
             continue
         if len(rel.parts) >= 2 and rel.parts[0] == "validation" and rel.parts[1] == "drivers":
             continue
@@ -426,11 +426,11 @@ def test_en_and_zh_cli_guides_document_the_same_options() -> None:
     english = _flags_in(_EN_GUIDE / "cli.md")
     chinese = _flags_in(_ZH_GUIDE / "cli.md")
     assert not sorted(english - chinese), (
-        f"documented in guide/cli.md but not in zh/guide/cli.md: "
+        f"documented in docs/cli.md but not in docs/zh/cli.md: "
         f"{sorted(english - chinese)}"
     )
     assert not sorted(chinese - english), (
-        f"documented in zh/guide/cli.md but not in guide/cli.md: "
+        f"documented in docs/zh/cli.md but not in docs/cli.md: "
         f"{sorted(chinese - english)}"
     )
 
@@ -678,6 +678,7 @@ def test_setup_scripts_have_one_source() -> None:
         ["git", "ls-files", "docs/public"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=_REPO,
         check=True,
     ).stdout.split()
@@ -952,8 +953,20 @@ def test_all_repo_markdown_links_and_anchors_resolve() -> None:
                         candidate = _EN_GUIDE / f"{path_part.removeprefix('/guide/').removesuffix('.md')}.md"
                     else:
                         continue
+                    if candidate.is_file() and _is_hidden(candidate):
+                        offenders.append(
+                            f"{_relative(source)}:{lineno} -> {raw_target} "
+                            f"(points to hidden `website: false` doc {_relative(candidate)})"
+                        )
+                        continue
                 else:
                     if not path_part.endswith(".md"):
+                        maybe_md = (source.parent / f"{path_part}.md").resolve()
+                        if "." not in Path(path_part).name and maybe_md.is_file():
+                            offenders.append(
+                                f"{_relative(source)}:{lineno} -> {raw_target} "
+                                f"(extensionless relative link breaks on GitHub; use {path_part}.md)"
+                            )
                         continue
                     candidate = (source.parent / path_part).resolve()
                 if not candidate.is_file():
@@ -997,6 +1010,12 @@ def test_internal_anchors_resolve(guide: Path) -> None:
             if not candidate.exists():
                 offenders.append(
                     f"{_relative(page)} -> {target} (target page does not exist)"
+                )
+                continue
+            if target.startswith(("/guide/", "/zh/guide/")) and _is_hidden(candidate):
+                offenders.append(
+                    f"{_relative(page)} -> {target} "
+                    f"(published /guide/ link points to hidden `website: false` doc)"
                 )
                 continue
             if anchor is not None and unquote(anchor) not in _heading_slugs(candidate):
@@ -1156,12 +1175,25 @@ def test_hidden_docs_are_excluded_from_built_site() -> None:
         stem = rel.removesuffix(".md")
         # docs/index.md is excluded; built index.html comes from docs/home.md.
         if rel != "index.md":
-            for candidate in (f"{stem}.html", f"guide/{stem}.html"):
+            html_candidates = [f"{stem}.html", f"guide/{stem}.html"]
+            sitemap_candidates = [f"/{stem}<", f"/guide/{stem}<"]
+            route_candidates = [f"/{stem}", f"/guide/{stem}", f"/zh/{stem}", f"/zh/guide/{stem}"]
+            if stem.startswith("zh/"):
+                zh_name = stem.removeprefix("zh/")
+                html_candidates.append(f"zh/guide/{zh_name}.html")
+                sitemap_candidates.append(f"/zh/guide/{zh_name}<")
+                route_candidates.append(f"/zh/guide/{zh_name}")
+            if stem.endswith("/index"):
+                dir_route = f"/{stem.removesuffix('/index')}/"
+                sitemap_candidates.append(f"{dir_route}<")
+                route_candidates.append(dir_route)
+            for candidate in html_candidates:
                 if candidate in html_files:
                     leaks.append(f"HTML leak: {candidate} (from docs/{rel})")
-            if f"/{stem}<" in sitemap or f"/guide/{stem}<" in sitemap:
-                leaks.append(f"sitemap leak: {stem} (from docs/{rel})")
-            for route in (f"/{stem}", f"/guide/{stem}", f"/zh/{stem}", f"/zh/guide/{stem}"):
+            for marker in sitemap_candidates:
+                if marker in sitemap:
+                    leaks.append(f"sitemap leak: {marker} (from docs/{rel})")
+            for route in route_candidates:
                 if route in indexed_paths:
                     leaks.append(f"search index path leak: {route} (from docs/{rel})")
         heading = next(

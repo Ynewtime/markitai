@@ -249,8 +249,8 @@ def probe_version(program, version):
         environment = dict(os.environ, HOME=work, USERPROFILE=work, APPDATA=work, LOCALAPPDATA=work, TEMP=work,
                            TMP=work, MARKITAI_HOME=str(Path(work) / "state"), MARKITAI_LANG="en")
         try:
-            result = subprocess.run([str(program), "--version"], capture_output=True, text=True, timeout=60,
-                                    env=environment, cwd=work)
+            result = subprocess.run([str(program), "--version"], capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace", timeout=60, env=environment, cwd=work)
         except subprocess.TimeoutExpired:
             raise SystemExit(f"{program} --version did not answer within 60 s") from None
     printed = result.stdout.strip()
@@ -466,7 +466,8 @@ def write_ar(members):
 
 def run_cmd(command, cwd=None, environment=None):
     print("+ " + " ".join(str(part) for part in command), flush=True)
-    result = subprocess.run([str(part) for part in command], cwd=cwd, env=environment, check=False, text=True)
+    result = subprocess.run([str(part) for part in command], cwd=cwd, env=environment, check=False,
+                            text=True, encoding="utf-8", errors="replace")
     if result.returncode:
         raise SystemExit(f"{' '.join(str(part) for part in command)} exited {result.returncode}")
 
@@ -547,7 +548,7 @@ def macos_info_plist(config, version, e2e=False):
 
 def _run_retrying_busy(cmd, attempts=5):
     for attempt in range(attempts):
-        res = subprocess.run([str(p) for p in cmd], capture_output=True, text=True)
+        res = subprocess.run([str(p) for p in cmd], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0:
             return
         combined = (res.stdout + res.stderr).lower()
@@ -1338,7 +1339,7 @@ def find_vcvars64():
             [str(vswhere), "-latest", "-products", "*",
              "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
              "-property", "installationPath"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
         )
         lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
         if lines:

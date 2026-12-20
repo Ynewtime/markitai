@@ -1581,7 +1581,9 @@ fn finish_raw(
     unread: bool,
     score: f32,
 ) -> Result<OcrResult> {
-    lines.retain(|line| line.confidence >= score);
+    lines.retain(|line| {
+        line.confidence.is_finite() && line.confidence >= score && !line.text.trim().is_empty()
+    });
     let confidence = lines
         .iter()
         .map(|line| line.confidence)
@@ -1589,6 +1591,7 @@ fn finish_raw(
         / lines.len().max(1) as f32;
     Ok(OcrResult {
         confidence,
+        scale: 1.0,
         language: language.to_owned(),
         unread,
         raw: lines,
@@ -2184,5 +2187,55 @@ mod tests {
         .unwrap();
         assert_eq!(shape, vec![1, 4]);
         assert_eq!(output.as_slice(), &[3.5, 6.5, 9.5, 12.5]);
+    }
+
+    #[test]
+    fn finish_raw_sets_unit_scale_and_ignores_whitespace_only_lines() {
+        let img = RgbImage::new(100, 40);
+        let lines = vec![
+            Line {
+                text: "   ".into(),
+                bounds: [0.0, 0.0, 20.0, 10.0],
+                confidence: 0.99,
+                direction: [1.0, 0.0],
+                marks: Default::default(),
+            },
+            Line {
+                text: "hello".into(),
+                bounds: [0.0, 12.0, 50.0, 24.0],
+                confidence: 0.80,
+                direction: [1.0, 0.0],
+                marks: Default::default(),
+            },
+            Line {
+                text: "inf".into(),
+                bounds: [0.0, 25.0, 50.0, 35.0],
+                confidence: f32::INFINITY,
+                direction: [1.0, 0.0],
+                marks: Default::default(),
+            },
+        ];
+        let result = finish_raw(lines, &img, "en", false, 0.5).unwrap();
+        assert_eq!(result.scale, 1.0);
+        assert_eq!(result.raw.len(), 1);
+        assert!((result.confidence - 0.80).abs() < 1e-6);
+
+        let blank = finish_raw(
+            vec![Line {
+                text: " ".into(),
+                bounds: [0.0, 0.0, 20.0, 10.0],
+                confidence: 0.95,
+                direction: [1.0, 0.0],
+                marks: Default::default(),
+            }],
+            &img,
+            "en",
+            false,
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(blank.scale, 1.0);
+        assert!(blank.raw.is_empty());
+        assert_eq!(blank.confidence, 0.0);
     }
 }

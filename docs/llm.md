@@ -56,8 +56,9 @@ Use `--keep-base` to keep `report.pdf.md`; `--alt`/`--desc` for [image enrichmen
 | `deepseek/` | `thinking: {"type": "disabled"}` | `none` disables; others enable & send `reasoning_effort` |
 | `openai/` models supporting `none` (GPT-5.1+, `gpt-6-luna`, `gpt-6-sol`) | `reasoning_effort: "none"` | Sent verbatim |
 | `anthropic/` | Claude Haiku 5.5 sends `thinking: {"type": "disabled"}` (except forced tools); others unset | Only `none` accepted (others error) |
-| `azure_ai/` Claude | Unset | Only `none` accepted |
-| Other OpenAI-compatible / Subscriptions | Provider default | Sent verbatim (`none\|minimal\|low\|medium\|high\|xhigh\|max`) |
+| `azure_ai/` Claude, `bedrock/` Claude, `kimi_code/` | Unset | Only `none` accepted |
+| Other OpenAI-compatible | Provider default | Sent verbatim (`none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra`) |
+| Subscriptions (`claude-agent/`, `copilot/`, `chatgpt/`, `cursor-agent/`, `agy/`) | CLI/model default | Validated against each runtime's supported subset ([subscriptions](subscriptions.md)) |
 
 ### OpenAI-compatible prefixes
 

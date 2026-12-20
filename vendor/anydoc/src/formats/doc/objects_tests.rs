@@ -985,6 +985,11 @@ fn standalone_form_requires_matching_field_controls_and_visible_data() {
     assert_eq!(read(0x47, 0, marker, &data), "A☐B\n");
     // CFFldVanish hides instructions in a normal field, not the displayed answer.
     assert_eq!(read(0x47, 0, &[6, 8, 1, 2, 8, 1], &data), "A☐B\n");
+    // ToggleOperand 0x80 (inherit style default=false) stays visible, and a later 0x00 clears 0x01.
+    assert_eq!(read(0x47, 0, &[6, 8, 1, 0x3c, 8, 0x80], &data), "A☐B\n");
+    assert_eq!(read(0x47, 0, &[6, 8, 1, 0x3c, 8, 1, 0x3c, 8, 0], &data), "A☐B\n");
+    // ToggleOperand 0x81 (invert default=false -> true) hides the form field.
+    assert_eq!(read(0x47, 0, &[6, 8, 1, 0x3c, 8, 0x81], &data), "AB\n");
     for invalid in [
         &[][..],
         &[6, 8, 1, 0x3c, 8, 1],

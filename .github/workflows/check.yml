@@ -83,7 +83,7 @@ jobs:
                 && [ -n "$files" ] && [ "$(wc -l <<<"$files")" -lt 300 ] \
                 && ! grep -q '/fixtures/' <<<"$files" \
                 && ! grep -q '^docs/\(schema\|validation\)/' <<<"$files" \
-                && ! grep -qvE '\.md$|^docs/|^llms(-full)?\.txt$' <<<"$files"; then
+                && ! grep -qvE '^[^/]+\.md$|^docs/|^llms(-full)?\.txt$' <<<"$files"; then
               echo "Only documentation changed: Linux only"
               list='["ubuntu-24.04"]'
             fi

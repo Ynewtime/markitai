@@ -69,13 +69,15 @@ pub fn chpx_pic_location(grpprl: &[u8]) -> Option<u32> {
     location
 }
 
-/// An OLE separator's character properties. Unlike picture offsets,
+/// markitai: An OLE separator's character properties. Unlike picture offsets,
 /// PicLocation here is a signed decimal ObjectPool storage name.
 #[derive(Default)]
 pub(super) struct ObjectProps {
     special: bool,
     data: bool,
-    pub(super) hidden: bool,
+    deleted: bool,
+    web_hidden: bool,
+    vanish: bool,
     ole: bool,
     object: bool,
     location: Option<i32>,
@@ -84,7 +86,11 @@ pub(super) struct ObjectProps {
 impl ObjectProps {
     pub(super) fn apply(&mut self, grpprl: &[u8]) {
         walk_sprms(grpprl, |sprm, operand| match sprm {
-            0x0800 | 0x0811 | 0x083C if operand.first() != Some(&0) => self.hidden = true,
+            // [MS-DOC] §2.6.1 ToggleOperand: 0x00=false, 0x01=true, 0x80=inherit (false), 0x81=invert (true).
+            // Track each flag separately so later SPRMs or piece Prms with 0x00 can clear an earlier flag.
+            0x0800 => self.deleted = toggle(operand, false).unwrap_or(false),
+            0x0811 => self.web_hidden = toggle(operand, false).unwrap_or(false),
+            0x083C => self.vanish = toggle(operand, false).unwrap_or(false),
             0x0806 => self.data = operand.first() == Some(&1),
             0x0855 => self.special = toggle(operand, false).unwrap_or(false),
             0x080A => self.ole = operand.first() == Some(&1),
@@ -94,12 +100,16 @@ impl ObjectProps {
         });
     }
 
+    pub(super) fn is_hidden(&self) -> bool {
+        self.deleted || self.web_hidden || self.vanish
+    }
+
     pub(super) fn is_special(&self) -> bool {
         self.special
     }
 
     pub(super) fn form_offset(&self) -> Option<usize> {
-        if !self.special || !self.data || self.hidden || self.ole || self.object {
+        if !self.special || !self.data || self.is_hidden() || self.ole || self.object {
             return None;
         }
         usize::try_from(self.location?).ok()

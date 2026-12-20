@@ -70,7 +70,9 @@ impl Path {
                     (x.as_float(), y.as_float(), w.as_float(), h.as_float())
                 {
                     self.point(m, x, y);
+                    self.point(m, x + w, y);
                     self.point(m, x + w, y + h);
+                    self.point(m, x, y + h);
                 }
             }
             "c" | "v" | "y" => {

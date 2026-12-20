@@ -149,9 +149,9 @@ pub(super) fn grouped(
         runs.sort_by(|a, b| a.x.total_cmp(&b.x));
         runs
     };
-    let (heads, body) = selected.split_at(selected.partition_point(|t| t.y >= rule));
+    let (heads, body) = selected.split_at(selected.partition_point(|t| line_y(t) >= rule));
     let mut levels = heads
-        .chunk_by(|a, b| (a.y - b.y).abs() < em * 0.2)
+        .chunk_by(|a, b| (line_y(a) - line_y(b)).abs() < em * 0.2)
         .map(row_at);
     let group = levels.next()?;
     let fixed = levels.next()?;

@@ -65,9 +65,14 @@ def cargo_metadata(root, *arguments):
     """`cargo metadata --no-deps`: no dependency is resolved, so it needs no crate this host's build left out
     (resolving every platform's dependencies offline fails on any runner)."""
     command = ["cargo", "metadata", "--no-deps", "--format-version", "1", "--offline", *arguments]
-    run = subprocess.run(command, cwd=root, capture_output=True, text=True, encoding="utf-8")
+    run = subprocess.run(
+        command, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
     if run.returncode != 0:
-        sys.stderr.write(run.stderr)
+        try:
+            sys.stderr.write(run.stderr)
+        except UnicodeEncodeError:
+            sys.stderr.buffer.write(run.stderr.encode("utf-8", "replace"))
         raise SystemExit(f"ci_cache: {' '.join(command)} exited with {run.returncode}")
     return json.loads(run.stdout)
 

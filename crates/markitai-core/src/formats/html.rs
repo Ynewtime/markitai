@@ -2159,10 +2159,11 @@ impl<'a> Footnotes<'a> {
     /// The element or a block around it is left out.
     fn inside_left_out(&self, element: ElementRef<'_>) -> bool {
         (!self.contents.is_empty() || !self.furniture.is_empty())
-            && element
-                .ancestors()
-                .filter_map(ElementRef::wrap)
-                .any(|parent| self.left_out(parent))
+            && (self.left_out(element)
+                || element
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|parent| self.left_out(parent)))
     }
 
     fn inside_definition(&self, element: ElementRef<'_>) -> bool {
@@ -2322,7 +2323,11 @@ impl<'a> Footnotes<'a> {
             }
         }
         for (id, target) in targets {
-            if fragments.remove(id) && !id.eq_ignore_ascii_case(&plain(target).replace(' ', "-")) {
+            if !notes.inside_left_out(target)
+                && visible_reference(facts, target, prune_chrome)
+                && fragments.remove(id)
+                && !id.eq_ignore_ascii_case(&plain(target).replace(' ', "-"))
+            {
                 notes.anchors.insert(element_key(target), id);
             }
         }
@@ -3288,7 +3293,7 @@ fn serialize_clean(
                 CodePart::Space => output.text(" "),
                 CodePart::CodeText(text) => {
                     output.start("code");
-                    output.text(text);
+                    output.text(&text);
                     output.end("code");
                 }
                 CodePart::Link(anchor, href) => {
@@ -3415,8 +3420,34 @@ fn serialize_clean(
 
 enum CodePart<'a> {
     Space,
-    CodeText(&'a str),
+    CodeText(std::borrow::Cow<'a, str>),
     Link(ElementRef<'a>, String),
+}
+
+fn has_visible_code_text(element: ElementRef<'_>, notes: &Footnotes<'_>) -> bool {
+    for child in element.children() {
+        match child.value() {
+            scraper::Node::Text(text) => {
+                if !text.trim().is_empty() {
+                    return true;
+                }
+            }
+            scraper::Node::Element(_) => {
+                if let Some(el) = ElementRef::wrap(child)
+                    && !notes.facts.hidden(el)
+                    && !(notes.prune_chrome && article::excluded(notes.facts, el))
+                    && !notes.left_out(el)
+                    && !notes.removed.contains(&element_key(el))
+                    && !boxes::left_out(el)
+                    && has_visible_code_text(el, notes)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// When an inline `<code>` wraps one or more `<a href="...">` links (such as
@@ -3448,7 +3479,11 @@ fn code_link_parts<'a>(
                 if (pending_space || leading_ws) && !parts.is_empty() {
                     parts.push(CodePart::Space);
                 }
-                parts.push(CodePart::CodeText(trimmed));
+                if let Some(CodePart::CodeText(prev)) = parts.last_mut() {
+                    prev.to_mut().push_str(trimmed);
+                } else {
+                    parts.push(CodePart::CodeText(std::borrow::Cow::Borrowed(trimmed)));
+                }
                 pending_space = trailing_ws;
             }
             scraper::Node::Element(el) if el.name() == "a" => {
@@ -3456,7 +3491,8 @@ fn code_link_parts<'a>(
                 // Promoting a link serializes its children directly, bypassing
                 // the normal visibility checks on the anchor itself.
                 if notes.facts.hidden(anchor)
-                    || (notes.prune_chrome && article::excluded(notes.facts, anchor))
+                    || (notes.prune_chrome
+                        && (article::excluded(notes.facts, anchor) || heading_permalink(anchor)))
                     || notes.left_out(anchor)
                     || notes.removed.contains(&element_key(anchor))
                     || boxes::left_out(anchor)
@@ -3464,19 +3500,21 @@ fn code_link_parts<'a>(
                     continue;
                 }
                 let Some(raw_href) = anchor.value().attribute("href") else {
-                    if anchor.text().all(|t| t.trim().is_empty()) {
+                    if !has_visible_code_text(anchor, notes) {
                         continue;
                     }
                     return None;
                 };
+                if !has_visible_code_text(anchor, notes) {
+                    continue;
+                }
                 let href = if base.is_none() {
                     saved_page_link(raw_href, notes.link_base.as_ref())?
                 } else {
                     safe_url(raw_href, base)?
                 };
-                if !anchor.text().any(|t| !t.trim().is_empty())
-                    || inside(anchor)
-                        .any(|node| block_tag(node.value().name()) || node.value().name() == "code")
+                if inside(anchor)
+                    .any(|node| block_tag(node.value().name()) || node.value().name() == "code")
                 {
                     return None;
                 }
@@ -4573,9 +4611,26 @@ fn cell_example(node: htmd::NodeRef<'_>) -> Option<String> {
     if !matches!(break_place(node), BreakPlace::Cell) {
         return None;
     }
-    let code = ElementRef::wrap(node)?.child_elements().next()?;
+    let pre = ElementRef::wrap(node)?;
+    let mut code = None;
+    for child in pre.children() {
+        match child.value() {
+            scraper::Node::Element(el) if el.name() == "code" && code.is_none() => {
+                code = ElementRef::wrap(child);
+            }
+            scraper::Node::Text(text) if text.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+    let code = code?;
     let class = code.value().attribute("class")?;
-    if code.value().name() != "code" || !class.starts_with("language-") {
+    let lang = class.strip_prefix("language-")?;
+    if lang.is_empty()
+        || lang.len() > 64
+        || !lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'.' | b'#' | b'-'))
+    {
         return None;
     }
     let mut out = String::from("\n\n<pre><code class=\"");
@@ -4587,8 +4642,8 @@ fn cell_example(node: htmd::NodeRef<'_>) -> Option<String> {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '\r' | '\u{2028}' | '\u{2029}' | '|' | '\\' | '`' | '*' | '_' | '~' | '[' | ']'
-            | '@' | ':' | '.' => {
+            '\r' | '\u{0b}' | '\u{85}' | '\u{2028}' | '\u{2029}' | '|' | '\\' | '`' | '*' | '_'
+            | '~' | '[' | ']' | '@' | ':' | '.' => {
                 use std::fmt::Write;
                 let _ = write!(out, "&#x{:x};", ch as u32);
             }
@@ -4967,7 +5022,10 @@ fn sanitized_converter() -> htmd::HtmlToMarkdown {
             vec!["del", "ins", "s", "strike"],
             |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
                 let body = handlers.walk_children(element.node);
-                let value = body.content.trim();
+                let trimmed_start = body.content.trim_start();
+                let leading = &body.content[..body.content.len() - trimmed_start.len()];
+                let value = trimmed_start.trim_end();
+                let trailing = &trimmed_start[value.len()..];
                 if value.is_empty() {
                     return Some(body);
                 }
@@ -4978,19 +5036,19 @@ fn sanitized_converter() -> htmd::HtmlToMarkdown {
                 // A change can contain a complete block. Keep the
                 // annotation on its own lines so it cannot swallow the
                 // first list marker or turn a heading into prose.
-                let block = element
-                    .node
-                    .children()
-                    .filter_map(ElementRef::wrap)
-                    .any(|child| {
-                        block_tag(child.value().name()) || child.value().name() == semantic::BLOCK
+                let block = value.contains("\n\n")
+                    || ElementRef::wrap(element.node).is_some_and(|el| {
+                        inside(el).any(|child| {
+                            block_tag(child.value().name())
+                                || child.value().name() == semantic::BLOCK
+                        })
                     });
                 let md = if block {
                     format!("\n\n<{tag}>\n\n{value}\n\n</{tag}>\n\n")
                 } else if tag == "del" && !value.contains(['~', '\n']) {
-                    format!("~~{value}~~")
+                    format!("{leading}~~{value}~~{trailing}")
                 } else {
-                    format!("<{tag}>{value}</{tag}>")
+                    format!("{leading}<{tag}>{value}</{tag}>{trailing}")
                 };
                 Some(md.into())
             },
@@ -9490,5 +9548,60 @@ map(callbackFn, thisArg)
             markdown.contains("| `4C 6F A7 94` | EBCDIC |"),
             "{markdown}"
         );
+    }
+
+    #[test]
+    fn code_links_merge_adjacent_text_and_skip_hidden_empty_anchors() {
+        let md1 = body(
+            r#"<article><p><code>foo<a hidden href="/x">secret</a>bar <a href="/api">api</a></code></p></article>"#,
+        );
+        assert!(md1.contains("`foobar` [`api`](/api)"), "{md1}");
+        assert!(!md1.contains("``"), "{md1}");
+
+        let md2 = body(
+            r#"<article><p><code><a href="/x"><span hidden>secret</span></a> <a href="/api">api</a></code></p></article>"#,
+        );
+        assert!(!md2.contains("[``](/x)"), "{md2}");
+        assert!(md2.contains("[`api`](/api)"), "{md2}");
+    }
+
+    #[test]
+    fn native_dialog_subscription_modal_is_pruned() {
+        let md = body(
+            r#"<main><article><h1>News</h1><p>Main story text here.</p></article><dialog><p>Notifications</p><button>Subscribe</button></dialog></main>"#,
+        );
+        assert!(md.contains("Main story text here."), "{md}");
+        assert!(!md.contains("Subscribe"), "{md}");
+    }
+
+    #[test]
+    fn hidden_heading_does_not_steal_in_page_fragment_anchor() {
+        let md = body(
+            r##"<main><p>See <a href="#field-2">Totals</a>.</p><div hidden><h2 id="field-2">Totals (mobile)</h2></div><h2 id="field-2">Totals</h2><p>Forty three.</p></main>"##,
+        );
+        assert!(md.contains("<a id=\"field-2\"></a>\n\n## Totals"), "{md}");
+    }
+
+    #[test]
+    fn inline_revisions_preserve_boundary_spaces_and_cell_example_sanitizes_class() {
+        let md =
+            body(r#"<article><p>The quick<del> brown</del><ins> red</ins> fox.</p></article>"#);
+        assert!(
+            md.contains("The quick ~~brown~~ <ins>red</ins> fox."),
+            "{md}"
+        );
+
+        let table_md = body(
+            r#"<article><table><tr><th>Col</th><th>Val</th></tr><tr><td><code style="white-space: pre-line" class="language-rust|evil">let x = 1;</code></td><td>ok</td></tr></table></article>"#,
+        );
+        assert!(!table_md.contains("language-rust|evil"), "{table_md}");
+        assert!(table_md.contains("| ok |"), "{table_md}");
+    }
+
+    #[test]
+    fn annotated_abbr_declines_multiline_block_content() {
+        let md = body(r#"<article><abbr title="Example"><p>One</p><p>Two</p></abbr></article>"#);
+        assert!(!md.contains("<abbr"), "{md}");
+        assert!(md.contains("One") && md.contains("Two"), "{md}");
     }
 }

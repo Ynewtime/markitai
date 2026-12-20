@@ -1037,7 +1037,7 @@ class SetupPs1Tests(unittest.TestCase):
                 env.pop(name, None)
             result = bounded_run.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(harness),
                                       "-Script", str(SETUP_PS1), "-Base", releases.base, "-Work", str(work / "scratch")],
-                                     text=True, timeout=120, env=env)
+                                     text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout.strip().splitlines()[-1], "ok")
 
@@ -1077,7 +1077,7 @@ class SetupPs1Tests(unittest.TestCase):
 
             def run(*arguments):
                 result = bounded_run.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", *arguments],
-                                         text=True, timeout=120, env=env)
+                                         text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
                 shown = result.stdout + result.stderr
                 for raw in ["Exception", "Line |", "CategoryInfo", "FullyQualifiedErrorId", "markitai setup:"]:
                     self.assertNotIn(raw, shown)
@@ -1129,7 +1129,8 @@ class SetupPs1Tests(unittest.TestCase):
             for name in ["MARKITAI_VERSION", "MARKITAI_INSTALL_DIR", "MARKITAI_UNINSTALL"]:
                 env.pop(name, None)
             result = bounded_run.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(harness),
-                                      "-Script", str(SETUP_PS1)], text=True, timeout=120, env=env)
+                                      "-Script", str(SETUP_PS1)], text=True, encoding="utf-8", errors="replace",
+                                     timeout=120, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout.strip().splitlines()[-1], "ok")
 
@@ -1153,7 +1154,8 @@ class UserPathKindTests(unittest.TestCase):
                 if sys.platform == "win32":
                     arguments += ["-TestKey", f"Software\\markitai-setup-test-{os.getpid()}-{shell}"]
                 result = bounded_run.run([shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                                          "-File", str(harness), *arguments], text=True, timeout=120)
+                                          "-File", str(harness), *arguments], text=True, encoding="utf-8",
+                                         errors="replace", timeout=120)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(result.stdout.strip().splitlines()[-1], "ok")
 

@@ -54,6 +54,14 @@ class CrateNamesTests(unittest.TestCase):
         self.assertIn("failed to download `x v1.0.0`", stderr.getvalue())
         self.assertIn("exited with 101", str(raised.exception))
 
+    def test_cargo_metadata_and_git_force_utf8_encoding(self):
+        ok = subprocess.CompletedProcess([], 0, stdout='{"packages":[]}\n', stderr="")
+        with mock.patch.object(ci_cache.subprocess, "run", return_value=ok) as patched:
+            ci_cache.cargo_metadata(Path("."))
+            ci_cache.git(Path("."), "rev-parse", "HEAD")
+        for call in patched.call_args_list:
+            self.assertEqual(call.kwargs.get("encoding"), "utf-8", call)
+
 
 LOCK = """version = 4
 

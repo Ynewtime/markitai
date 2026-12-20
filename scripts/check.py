@@ -56,7 +56,7 @@ def unshimmed_path(path):
             continue
         try:
             real = subprocess.run([found, *arguments], capture_output=True, text=True,
-                                  timeout=120, check=True).stdout.strip()
+                                  encoding="utf-8", errors="replace", timeout=120, check=True).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             continue
         if real and Path(real).resolve() != Path(found).resolve():
@@ -356,7 +356,7 @@ def manifest_path(archive):
 
 def head_commit(root):
     return subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True,
-                          check=True).stdout.strip()
+                          encoding="utf-8", check=True).stdout.strip()
 
 
 def file_digest(path):
@@ -393,7 +393,8 @@ def verify_archive(archive, root):
 
 def merge_base(root, base):
     for candidate in ([base] if base else ["origin/main", "main"]):
-        found = subprocess.run(["git", "merge-base", "HEAD", candidate], cwd=root, capture_output=True, text=True)
+        found = subprocess.run(["git", "merge-base", "HEAD", candidate], cwd=root, capture_output=True,
+                               text=True, encoding="utf-8")
         if found.returncode == 0:
             return found.stdout.strip()
     raise SystemExit(f"check.py --quick: no merge base with {base or 'origin/main or main'}; pass --base REF")
@@ -403,7 +404,7 @@ def changed_files(root, base):
     """Files that differ from the merge base with `base` (committed, staged, unstaged or untracked)."""
     def lines(*arguments):
         return subprocess.run(["git", *arguments], cwd=root, capture_output=True, text=True,
-                              check=True).stdout.splitlines()
+                              encoding="utf-8", check=True).stdout.splitlines()
     return sorted(set(lines("diff", "--name-only", merge_base(root, base)) +
                       lines("ls-files", "--others", "--exclude-standard")))
 
@@ -411,7 +412,8 @@ def changed_files(root, base):
 def workspace_crates(root):
     """`{name: (directory, [workspace crates it depends on])}` from `cargo metadata`."""
     metadata = json.loads(subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
-                                         cwd=root, capture_output=True, text=True, check=True).stdout)
+                                         cwd=root, capture_output=True, text=True, encoding="utf-8",
+                                         check=True).stdout)
     names = {package["name"] for package in metadata["packages"]}
     return {package["name"]: (Path(package["manifest_path"]).parent.relative_to(root.resolve()).as_posix() + "/",
                               [dependency["name"] for dependency in package["dependencies"]

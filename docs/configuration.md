@@ -516,18 +516,18 @@ flowchart TD
   U[URL] --> P{"Private, intranet or credentials?"}
   P -->|yes| L[Local strategies only]
   P -->|no| C{"remote_consent you wrote"}
-  C -->|"nothing (default)"| L
+  C -->|"nothing (default)"| D["Local strategies (public X tombstones may use api.vxtwitter.com)"]
   C -->|always| R[Remote fallback allowed]
   C -->|ask| A["Ask once per run"]
-  C -->|never| N["Local only, -s refused too"]
+  C -->|never| N["Local only, -s and vxtwitter refused too"]
 ```
 
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `fetch.strategy` | `auto` | `-s` |
-| `fetch.remote_consent` | `always` | Shown as `always`, but only an `always` you write enables the fallback; `ask` asks on a terminal; `never` also refuses `-s` remote readers |
+| `fetch.remote_consent` | `always` | Shown as `always`, but only an `always` you write enables general remote readers (`defuddle`, `jina`, `cloudflare`); `ask` asks on a terminal; `never` also refuses `-s` remote readers, `-b cloudflare`, and the default public X `api.vxtwitter.com` fallback |
 
-`markitai config set fetch.remote_consent always` turns the fallback on. Details: [Fetch Policy](./fetch-policy.md#remote-readers-and-local-only-urls).
+`markitai config set fetch.remote_consent always` turns the general remote fallback on; `fetch.remote_consent: "never"` or `MARKITAI_NO_REMOTE_FETCH=1` also turns off the default public X tombstone fallback. Details: [Fetch Policy](./fetch-policy.md#remote-readers-and-local-only-urls).
 
 ### Browser Settings
 

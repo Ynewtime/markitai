@@ -2462,6 +2462,7 @@ fn struct_table_fills_its_region(items: &[TextItem], table: &crate::tables::Tabl
 
 /// markitai: a table drawn with one stroked outer rectangle (`re S`) plus
 /// internal row/column dividers (`m l S`) leaves `band_lines` without the four
+/// markitai: PDF boxes around tables sometimes use a stroked rectangle as the
 /// outer walls, causing line-based table detection to swallow captions above
 /// the box and drop the bottom row. Add the four outer edges for any enclosing
 /// rectangle whose opposite sides are touched by at least two internal lines.
@@ -2470,18 +2471,79 @@ fn lines_with_enclosing_frames<'a>(
     band_rects: &[PdfRect],
     page: u32,
 ) -> std::borrow::Cow<'a, [PdfLine]> {
+    // Bound worst-case frame x line scans so CAD/chart vector pages cannot go quadratic.
+    const MAX_FRAME_AXIS_LINES: usize = 2048;
+    const MAX_FRAME_RECTS: usize = 512;
+    const MAX_FRAME_PAIR_WORK: usize = 250_000;
+
     if band_lines.len() < 2 || band_rects.is_empty() {
         return std::borrow::Cow::Borrowed(band_lines);
     }
-    let mut extras: Vec<PdfLine> = Vec::new();
+
+    // Pre-classify axis-aligned lines once in O(L).
+    let mut horizontals: Vec<(f32, f32, f32)> = Vec::new(); // (lx0, lx1, ym)
+    let mut verticals: Vec<(f32, f32, f32)> = Vec::new(); // (xm, ly0, ly1)
+    for line in band_lines {
+        if !(line.x1.is_finite()
+            && line.x2.is_finite()
+            && line.y1.is_finite()
+            && line.y2.is_finite())
+        {
+            continue;
+        }
+        let lx0 = line.x1.min(line.x2);
+        let lx1 = line.x1.max(line.x2);
+        let ly0 = line.y1.min(line.y2);
+        let ly1 = line.y1.max(line.y2);
+        if (ly1 - ly0) <= 2.0 && (lx1 - lx0) >= 20.0 {
+            horizontals.push((lx0, lx1, (ly0 + ly1) * 0.5));
+        } else if (lx1 - lx0) <= 2.0 && (ly1 - ly0) >= 20.0 {
+            verticals.push(((lx0 + lx1) * 0.5, ly0, ly1));
+        }
+        if horizontals.len() + verticals.len() > MAX_FRAME_AXIS_LINES {
+            return std::borrow::Cow::Borrowed(band_lines);
+        }
+    }
+    let axis_total = horizontals.len() + verticals.len();
+    if axis_total < 2 {
+        return std::borrow::Cow::Borrowed(band_lines);
+    }
+
+    // Deduplicate finite candidate rectangles so duplicate strokes/fills do not
+    // amplify edge output or repeat identical scans.
+    let mut seen_rects: HashSet<(i32, i32, i32, i32)> = HashSet::new();
+    let mut unique_rects: Vec<(f32, f32, f32, f32)> = Vec::new();
     for rect in band_rects {
+        if !(rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite())
+        {
+            continue;
+        }
         let x0 = rect.x.min(rect.x + rect.width);
         let x1 = rect.x.max(rect.x + rect.width);
         let y0 = rect.y.min(rect.y + rect.height);
         let y1 = rect.y.max(rect.y + rect.height);
-        if x1 - x0 < 40.0 || y1 - y0 < 40.0 {
+        if !(x1 - x0 >= 40.0 && y1 - y0 >= 40.0) {
             continue;
         }
+        let quant = |v: f32| (v * 2.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+        if seen_rects.insert((quant(x0), quant(y0), quant(x1), quant(y1))) {
+            unique_rects.push((x0, y0, x1, y1));
+            if unique_rects.len() > MAX_FRAME_RECTS
+                || unique_rects.len().saturating_mul(axis_total) > MAX_FRAME_PAIR_WORK
+            {
+                return std::borrow::Cow::Borrowed(band_lines);
+            }
+        }
+    }
+    if unique_rects.is_empty() {
+        return std::borrow::Cow::Borrowed(band_lines);
+    }
+
+    let mut extras: Vec<PdfLine> = Vec::new();
+    for (x0, y0, x1, y1) in unique_rects {
         let mut touching_internal = 0usize;
         let mut has_top = false;
         let mut has_bottom = false;
@@ -2492,15 +2554,8 @@ fn lines_with_enclosing_frames<'a>(
         let mut vert_reaches_bottom = false;
         let mut vert_y_min = f32::INFINITY;
         let mut vert_y_max = f32::NEG_INFINITY;
-        for line in band_lines {
-            let lx0 = line.x1.min(line.x2);
-            let lx1 = line.x1.max(line.x2);
-            let ly0 = line.y1.min(line.y2);
-            let ly1 = line.y1.max(line.y2);
-            let horiz = (ly1 - ly0) <= 2.0 && (lx1 - lx0) >= 20.0;
-            let vert = (lx1 - lx0) <= 2.0 && (ly1 - ly0) >= 20.0;
-            if horiz && (lx0 - x0).abs() <= 6.0 && (lx1 - x1).abs() <= 6.0 {
-                let ym = (ly0 + ly1) * 0.5;
+        for &(lx0, lx1, ym) in &horizontals {
+            if (lx0 - x0).abs() <= 6.0 && (lx1 - x1).abs() <= 6.0 {
                 if (ym - y1).abs() <= 2.0 {
                     has_top = true;
                 } else if (ym - y0).abs() <= 2.0 {
@@ -2508,8 +2563,10 @@ fn lines_with_enclosing_frames<'a>(
                 } else if ym > y0 + 2.0 && ym < y1 - 2.0 {
                     touching_internal += 1;
                 }
-            } else if vert && ly0 >= y0 - 6.0 && ly1 <= y1 + 6.0 {
-                let xm = (lx0 + lx1) * 0.5;
+            }
+        }
+        for &(xm, ly0, ly1) in &verticals {
+            if ly0 >= y0 - 6.0 && ly1 <= y1 + 6.0 {
                 let reaches_top = (ly1 - y1).abs() <= 6.0;
                 let reaches_bottom = (ly0 - y0).abs() <= 6.0;
                 if (xm - x0).abs() <= 2.0 && reaches_top && reaches_bottom {
@@ -2610,6 +2667,44 @@ mod tests {
         let out_full = lines_with_enclosing_frames(&full_lines, &frames2, 1);
         assert!(out_full.iter().any(|l| (l.y1 - 365.0).abs() < 1.0 && (l.y2 - 365.0).abs() < 1.0));
         assert!(out_full.iter().any(|l| (l.y1 - 65.0).abs() < 1.0 && (l.y2 - 65.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn enclosing_frame_deduplicates_rects_ignores_nan_and_caps_dense_vector_input() {
+        let frame = PdfRect {
+            x: 60.0,
+            y: 65.0,
+            width: 480.0,
+            height: 300.0,
+            page: 1,
+        };
+        let nan_frame = PdfRect {
+            x: f32::NAN,
+            y: 65.0,
+            width: 480.0,
+            height: 300.0,
+            page: 1,
+        };
+        let row1 = PdfLine { x1: 60.0, y1: 350.0, x2: 540.0, y2: 350.0, page: 1 };
+        let row2 = PdfLine { x1: 60.0, y1: 250.0, x2: 540.0, y2: 250.0, page: 1 };
+        let lines = [row1, row2];
+        // Duplicate identical frames + a NaN frame should emit only one set of 4 walls.
+        let rects = [frame.clone(), frame.clone(), frame, nan_frame];
+        let out = lines_with_enclosing_frames(&lines, &rects, 1);
+        assert_eq!(out.len(), lines.len() + 4);
+
+        // Extreme dense vector pages bail out without allocating extras.
+        let many_lines: Vec<PdfLine> = (0..2100)
+            .map(|i| PdfLine {
+                x1: 60.0,
+                y1: 100.0 + i as f32,
+                x2: 540.0,
+                y2: 100.0 + i as f32,
+                page: 1,
+            })
+            .collect();
+        let dense_out = lines_with_enclosing_frames(&many_lines, &rects, 1);
+        assert!(matches!(dense_out, std::borrow::Cow::Borrowed(_)));
     }
 
     #[cfg(feature = "ocr")]

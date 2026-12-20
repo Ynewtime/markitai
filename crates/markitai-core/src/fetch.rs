@@ -1550,16 +1550,20 @@ fn attach_screenshot(
     runtime: Option<&crate::BrowserRuntime>,
 ) -> Result<()> {
     match browser::fetch_with_runtime(source, cfg, true, runtime) {
-        // A verification page is not the page: no screenshot of it.
+        // A verification or error page is not the page: no screenshot of it.
         Ok(browser::BrowserResponse::Page(page)) if browser_refusal(&page).is_some() => {
+            let refusal = browser_refusal(&page).expect("a refusal");
             if visual_only(cfg) {
-                return Err(Error::Fetch(
-                    browser_refusal(&page).expect("a refusal"),
-                ));
+                return Err(Error::Fetch(refusal));
             }
-            outcome.content.warnings_mut().push(
-                "The browser was shown a verification page instead of the page, so no screenshot was kept; open the page itself to compare.".into(),
-            );
+            let warning = if refusal
+                .starts_with("The server returned an HTTP success response containing a ")
+            {
+                "The browser was shown an error page instead of the page, so no screenshot was kept; open the page itself to compare."
+            } else {
+                "The browser was shown a verification page instead of the page, so no screenshot was kept; open the page itself to compare."
+            };
+            outcome.content.warnings_mut().push(warning.into());
         }
         Ok(browser::BrowserResponse::Page(page)) => {
             outcome.screenshots = page.screenshots;
@@ -2710,7 +2714,9 @@ impl StaticResponse {
         // An authoritative MIME is a representation change even when its bytes
         // are malformed. Its later reader failure must not replay cached HTML
         // or cause another download of the same accepted response.
-        if matches!(self.mime.as_str(), "application/pdf" | "application/x-pdf") {
+        if matches!(self.mime.as_str(), "application/pdf" | "application/x-pdf")
+            || (!self.mime.starts_with("text/") && self.mime.contains("pdf"))
+        {
             return true;
         }
         let generic = matches!(
@@ -2939,7 +2945,8 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                     response.mime
                 )));
             }
-            let doc = if is_pdf {
+            let pdf_doc = is_pdf || extension.eq_ignore_ascii_case("pdf");
+            let doc = if pdf_doc {
                 // The response is already bounded and in memory. Apply the
                 // same native reader as local .pdf extraction without a
                 // second copy on disk or temporary source path in metadata.
@@ -2956,7 +2963,7 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                 original_attachments = originals;
                 doc
             };
-            if is_pdf && response.bytes.len() <= crate::page_capture::MAX_CAPTURED_PDF_BYTES {
+            if pdf_doc && response.bytes.len() <= crate::page_capture::MAX_CAPTURED_PDF_BYTES {
                 converted_pdf = Some(response.bytes);
             }
             doc

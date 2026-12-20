@@ -869,6 +869,56 @@ pub(super) fn apply(
                     quoted.remove(&number);
                 }
             }
+            // Merge anchors placed on unchanged destination pages by links from
+            // newly layout-eligible rewritten pages without disturbing Pass-1 slugs.
+            if !reread.anchors.is_empty() {
+                let mut existing: std::collections::HashMap<String, (u32, String)> = pages
+                    .anchors
+                    .iter()
+                    .flat_map(|(&page_num, list)| {
+                        list.iter()
+                            .map(move |a| (a.slug.clone(), (page_num, a.line_text.clone())))
+                    })
+                    .collect();
+                let mut renames: Vec<(String, String)> = Vec::new();
+                for (number, targets) in reread.anchors {
+                    if changed.contains(&number) {
+                        continue;
+                    }
+                    let dest = pages.anchors.entry(number).or_default();
+                    for mut target in targets {
+                        if let Some((prev_page, prev_line)) = existing.get(&target.slug) {
+                            if *prev_page == number && *prev_line == target.line_text {
+                                continue;
+                            }
+                            let old = target.slug.clone();
+                            let mut suffix = 2u32;
+                            let mut fresh = format!("{old}-r{suffix}");
+                            while existing.contains_key(&fresh) {
+                                suffix += 1;
+                                fresh = format!("{old}-r{suffix}");
+                            }
+                            target.slug = fresh.clone();
+                            renames.push((old, fresh));
+                        }
+                        existing.insert(target.slug.clone(), (number, target.line_text.clone()));
+                        dest.push(target);
+                    }
+                }
+                if !renames.is_empty() {
+                    for page in &mut pages.pages {
+                        if changed.contains(&(page.number as u32)) {
+                            for (old, fresh) in &renames {
+                                let from = format!("](#pdf-{old})");
+                                if page.markdown.contains(&from) {
+                                    let to = format!("](#pdf-{fresh})");
+                                    page.markdown = page.markdown.replace(&from, &to);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } else {
             for number in &changed {
                 let report = reports.get_mut(number).unwrap();
@@ -1060,7 +1110,7 @@ fn muted_form_labels(
             .iter()
             .map(|&i| (i, Edit::Hide))
             .collect::<BTreeMap<_, _>>();
-        let (content, changed) = Rewriter::new(
+        let Ok((content, changed)) = Rewriter::new(
             source,
             draft,
             &mut rewritten,
@@ -1075,28 +1125,45 @@ fn muted_form_labels(
             GraphicsState::default(),
             &mut BTreeSet::new(),
             0,
-        )
-        .ok()?;
+        ) else {
+            continue;
+        };
         if !changed || report.filtered != edits.len() || !report.notes.is_empty() {
             continue;
         }
-        let stream = draft
-            .try_add_object(Stream::new(Dictionary::new(), content.encode().ok()?))
-            .ok()?;
-        let view = draft.get_dictionary_mut(id).ok()?;
+        let Ok(encoded) = content.encode() else {
+            continue;
+        };
+        let Ok(stream) = draft.try_add_object(Stream::new(Dictionary::new(), encoded)) else {
+            continue;
+        };
+        let Ok(view) = draft.get_dictionary_mut(id) else {
+            continue;
+        };
         view.set("Rotate", 0i64);
         view.set("Contents", stream);
         view.set("Resources", resources);
-        let slot = u32::try_from(views.len()).ok()?.checked_add(1)?;
+        let Some(slot) = u32::try_from(views.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+        else {
+            continue;
+        };
         views.insert(slot, id);
         labels.push((number, slot, frame));
+    }
+    if views.is_empty() {
+        return None;
     }
     let bytes = probe_bytes(draft?, input_bytes, &views)?;
     let mut background = super::Background::new(&bytes);
     let mut means = BTreeMap::new();
     for (number, slot, frame) in labels {
         for &index in &probed[&number].form_labels {
-            let mut item = runs.get(&number)?.get(&index)?.clone();
+            let Some(mut item) = runs.get(&number).and_then(|page| page.get(&index)).cloned()
+            else {
+                continue;
+            };
             item.page = slot;
             let value = if probed[&number].captions.contains(&index)
                 && super::geometry::rotation(source, ids[&number]).unwrap_or(0) == 0

@@ -260,18 +260,18 @@ URL 模式匹配完整 URL、去掉协议的 URL、主机名或最后一段路�
 |------|------|
 | `-s, --strategy <name>` | 怎么抓 URL（见下表；顺序见[抓取策略](./fetch-policy.md)） |
 | `-b, --backend <name>` | 文件：`native`（默认）或 `cloudflare`（用你 Cloudflare 账户里的 Workers AI `toMarkdown`；文件会被上传） |
-| `--no-remote-fetch` | 绝不把 URL 发给 Defuddle、Jina 或 Cloudflare（`MARKITAI_NO_REMOTE_FETCH=1`） |
+| `--no-remote-fetch` | 绝不把 URL 或文件发给远程抽取服务（`defuddle`、`jina`、`cloudflare`、`-b cloudflare` 以及 `api.vxtwitter.com` X 回退；`MARKITAI_NO_REMOTE_FETCH=1`） |
 
 | 策略 | 做什么 |
 |------|--------|
-| `auto`（默认） | 先 static，再本机浏览器；[同意](./fetch-policy.md#remote-readers-and-local-only-urls)之后才用远程读取服务 |
+| `auto`（默认） | 先 static，再本机浏览器；[同意](./fetch-policy.md#remote-readers-and-local-only-urls)之后才用通用远程读取服务（公开 X 登录占位页默认可回退 `api.vxtwitter.com`，可关闭） |
 | `static` | 普通 HTTP；不跑 JavaScript，不出本机 |
 | `playwright` | 在本机的 Chrome 或 Chromium 里渲染页面 |
 | `defuddle` | Defuddle API，免费，无需 key |
 | `jina` | Jina Reader；`JINA_API_KEY` 可选（提高速率上限） |
 | `cloudflare` | Browser Rendering，需要 `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`（[设置](./configuration.md#cloudflare-settings)） |
 
-`--no-remote-fetch` 让 URL 不经过抽取服务；markitai 仍会自己抓取 URL，并照常发出已开启的 LLM 请求。
+`--no-remote-fetch` 让 URL 和 `-b cloudflare` 文件都不经过远程抽取服务（含 `api.vxtwitter.com`）；markitai 仍会自己抓取 URL，并照常发出已开启的 LLM 请求。
 
 ### 已移除的按后端开关
 
@@ -336,7 +336,7 @@ markitai doctor | Out-File -Encoding utf8 doctor.txt
 
 ### `markitai init`
 
-写出一个配置文件，填入检测到的模型：API key 变量、`MODEL` 和本机已登录的订阅（Claude Code、Copilot、Codex）。不发请求、不保存 key，LLM 保持关闭。
+写出一个配置文件，填入检测到的模型：API key 变量、`MODEL` 和本机已登录的订阅（Claude Code、Copilot、Codex、Cursor CLI、Antigravity CLI）。不发请求、不保存 key，LLM 保持关闭。
 
 | 命令 | 作用 |
 |------|------|
@@ -384,7 +384,7 @@ markitai doctor | Out-File -Encoding utf8 doctor.txt
 
 ### `markitai auth`
 
-单独运行 `markitai auth` 显示所有订阅。
+单独运行 `markitai auth` 显示 Claude Code、Copilot 和 ChatGPT（Codex）的状态；Cursor CLI 与 Antigravity CLI 可使用 `agent status --format json` / `agy usage --json` 查看（见[订阅模型](./subscriptions.md)）。
 
 | 命令 | 作用 |
 |------|------|

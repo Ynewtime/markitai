@@ -18,7 +18,7 @@ Six-platform PyPI wheels ship for macOS 11+ (arm64/x86_64), Linux glibc 2.28+ (x
 
 ## Shared contract and adapter differences
 
-All adapters exchange the core conversion envelope (`source`, `markdown`, `llm_markdown`, `metadata`, `assets`, `screenshots`, `images`, `cost_usd`, `llm_usage`, `warnings`, `skip_reason`, `duration_s`). Bindings do not run `auto` remote fetch fallbacks or CLI batch resume state.
+All adapters exchange the core conversion envelope (`source`, `markdown`, `llm_markdown`, `metadata`, `assets`, `screenshots`, `images`, `cost_usd`, `llm_usage`, `warnings`, `skip_reason`, `duration_s`). Bindings do not run general `auto` remote reader fallbacks (`defuddle`, `jina`, `cloudflare`) or CLI batch resume state; public, non-credentialed X status login tombstones follow the `api.vxtwitter.com` fallback and opt-out rules in [Fetch Policy](fetch-policy.md#remote-readers-and-local-only-urls).
 
 | Concern | Python | Node.js | Go |
 |---|---|---|---|

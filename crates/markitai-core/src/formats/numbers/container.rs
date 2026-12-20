@@ -218,10 +218,16 @@ fn decode_iwa(data: &[u8], budget: &mut Budget) -> Result<CheckedStream> {
         if object.identifier != id {
             return Err(error("inconsistent IWA object identity"));
         }
+        if !object.messages.is_empty() {
+            let total_payload = object
+                .messages
+                .iter()
+                .fold(0usize, |acc, m| acc.saturating_add(m.payload.len()));
+            budget.payload_sizes.insert(id, total_payload);
+        }
         for message in &object.messages {
             let kind = message.message_type;
             let payload = &message.payload;
-            budget.payload_sizes.insert(id, payload.len());
             if kind == 6000 {
                 let info =
                     Message::decode(payload).map_err(|_| error("invalid table reference"))?;
@@ -547,5 +553,33 @@ mod tests {
                 .to_string()
                 .contains("too many messages")
         );
+    }
+
+    #[test]
+    fn trailing_empty_message_cannot_zero_out_object_payload_budget() {
+        // Object id=9 with two messages: first has 10-byte payload, second has 0-byte payload.
+        // `budget.payload_sizes[&9]` must accumulate all messages (>= 10), not be overwritten by 0.
+        let mut info = Vec::new();
+        // field 1 (identifier) = 9
+        info.extend([8, 9]);
+        // field 2 (message_info 0): type=6005 (varint 0xf5 0x2e), length=10
+        let mi0 = [8, 0xf5, 0x2e, 24, 10];
+        info.push(18);
+        info.push(mi0.len() as u8);
+        info.extend(mi0);
+        // field 2 (message_info 1): type=9999 (varint 0x8f 0x4e), length=0
+        let mi1 = [8, 0x8f, 0x4e, 24, 0];
+        info.push(18);
+        info.push(mi1.len() as u8);
+        info.extend(mi1);
+
+        let mut raw = Vec::new();
+        iwork::pb::write_varint(&mut raw, info.len() as u64);
+        raw.extend(info);
+        raw.extend([0x55; 10]);
+
+        let mut budget = Budget::default();
+        checked_entry("Index/Multi.iwa", frame(&raw), &mut budget).unwrap();
+        assert_eq!(budget.payload_sizes[&9], 10);
     }
 }
