@@ -1095,12 +1095,12 @@ pub(super) fn read(image: &RgbImage, spelling: &str) -> Result<OcrResult> {
         && let Some(((lines, language, unread), capped)) = tiled(image, choice)?
     {
         let tile_ms = lap.ms();
-        let mut result = finish(lines, image, language, unread, TILE_TEXT_SCORE)?;
+        let mut result = finish_raw(lines, image, language, unread, TILE_TEXT_SCORE)?;
         result.capped = capped;
         super::trace::line(format_args!("tiled={tile_ms:.0}ms post={:.0}ms", lap.ms()));
         return Ok(result);
     }
-    let mut result = finish(lines, image, language, unread, TEXT_SCORE)?;
+    let mut result = finish_raw(lines, image, language, unread, TEXT_SCORE)?;
     result.capped = capped;
     super::trace::line(format_args!("post={:.0}ms", lap.ms()));
     Ok(result)
@@ -1132,7 +1132,7 @@ fn read_qpp(
         };
         if let Some(((lines, language, unread), capped)) = retried {
             let tile_ms = lap.ms();
-            let mut result = finish(lines, image, language, unread, TILE_TEXT_SCORE)?;
+            let mut result = finish_raw(lines, image, language, unread, TILE_TEXT_SCORE)?;
             result.capped = capped;
             super::trace::line(format_args!(
                 "engine=qppocr second={second_ms:.0}ms tiled={tile_ms:.0}ms post={:.0}ms",
@@ -1141,7 +1141,7 @@ fn read_qpp(
             return Ok(result);
         }
     }
-    let mut result = finish(lines, image, language, unread, TEXT_SCORE)?;
+    let mut result = finish_raw(lines, image, language, unread, TEXT_SCORE)?;
     result.capped = capped;
     super::trace::line(format_args!(
         "engine=qppocr second={second_ms:.0}ms post={:.0}ms",
@@ -1572,9 +1572,9 @@ fn unread(lines: &[Line], read: &[bool]) -> bool {
     !lines.is_empty() && doubtful.len() * 2 >= lines.len() && doubtful.iter().any(wide)
 }
 
-/// The result of the reading used: lines below `score` dropped, the rest
-/// laid out.
-fn finish(
+/// Drop low-confidence lines while leaving layout to `ocr::with_pixels`.
+/// That caller has the source pixels, so this avoids a discarded first pass.
+fn finish_raw(
     mut lines: Vec<Line>,
     image: &RgbImage,
     language: &str,
@@ -1582,10 +1582,19 @@ fn finish(
     score: f32,
 ) -> Result<OcrResult> {
     lines.retain(|line| line.confidence >= score);
-    let mut result = super::assemble(lines, image.width(), image.height())?;
-    result.language = language.to_owned();
-    result.unread = unread;
-    Ok(result)
+    let confidence = lines
+        .iter()
+        .map(|line| line.confidence)
+        .fold(0.0, |sum, confidence| sum + confidence)
+        / lines.len().max(1) as f32;
+    Ok(OcrResult {
+        confidence,
+        language: language.to_owned(),
+        unread,
+        raw: lines,
+        size: image.dimensions(),
+        ..Default::default()
+    })
 }
 
 /// The engine this process reads with (`qppocr`, which falls back to tract, or
@@ -1899,8 +1908,8 @@ mod tests {
         let rgb = super::super::pixels::upright(fixture).unwrap();
         for image in [rgb.clone(), image::imageops::rotate180(&rgb)] {
             let found = qpp.read(&image).unwrap();
-            let (lines, language, unread) = qpp_default(&image, found).unwrap();
-            let result = finish(lines, &image, language, unread, TEXT_SCORE).unwrap();
+            let (lines, _, _) = qpp_default(&image, found).unwrap();
+            let result = crate::ocr::assemble(lines, image.width(), image.height()).unwrap();
             assert_eq!(words(&result.text), words(expected), "{}", result.text);
             assert!(!result.unread && result.confidence > 0.9);
             assert_eq!(result.boxes.len(), 3);

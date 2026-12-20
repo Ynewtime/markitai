@@ -985,6 +985,7 @@ pub(super) struct Pixels<'a> {
     pub figures: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn assemble(lines: Vec<Line>, width: u32, height: u32) -> Result<OcrResult> {
     assemble_with(lines, width, height, None)
 }
