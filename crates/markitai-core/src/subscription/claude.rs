@@ -67,6 +67,9 @@ impl Config {
     pub fn executable(&self) -> &Path {
         &self.executable
     }
+    pub(crate) fn into_executable(self) -> PathBuf {
+        self.executable
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -131,6 +134,7 @@ static RUNTIME: Runtime = Runtime {
         timeout: "Claude runtime deadline exceeded; completion is unknown",
         malformed: "Claude output is malformed or exceeds its limits",
         limit: "Claude runtime resource limit exceeded",
+        request_limit: "Claude request or response exceeds its resource limits",
         transport: "Claude runtime process communication failed",
     },
     admission: Admission::new(),
@@ -143,10 +147,7 @@ fn protocol() -> Failure {
     )
 }
 fn limit() -> Failure {
-    Failure::new(
-        FailureKind::ResourceLimit,
-        "Claude request or response exceeds its resource limits",
-    )
+    Failure::new(FailureKind::ResourceLimit, RUNTIME.messages.request_limit)
 }
 fn text(value: &Value, max: usize) -> Result<&str, Failure> {
     let s = value.as_str().ok_or_else(protocol)?;
@@ -178,24 +179,15 @@ fn small_command(
     cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<u8>, std::process::ExitStatus), Failure> {
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let mut process = RUNTIME.spawn(
+    let output = RUNTIME.capture(
         &config.executable,
         &config.environment,
         &args,
-        RUNTIME.workspace()?,
         deadline,
         cancel,
+        64 * 1024,
     )?;
-    process.send(None, cancel)?;
-    let mut output = Vec::new();
-    while let Some(line) = process.next(cancel)? {
-        if output.len().saturating_add(line.len()) > 64 * 1024 {
-            return Err(limit());
-        }
-        output.extend_from_slice(&line);
-    }
-    let status = process.finish(cancel)?;
-    Ok((output, status))
+    Ok((output.stdout, output.status))
 }
 /// How `version` (`2.1.285` or `2.1.285 (Claude Code)`) compares with the
 /// pinned 2.1.284: a later patch of the 2.1 line is verified (the official

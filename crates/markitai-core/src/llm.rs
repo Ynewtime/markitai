@@ -5,6 +5,7 @@ pub(crate) mod batch;
 mod chatgpt;
 mod chunks;
 mod claude;
+mod cli;
 mod cloud;
 mod copilot;
 mod cursor_agent;
@@ -1230,17 +1231,8 @@ fn collect(cfg: &Value, env: &HashMap<String, String>) -> Result<Collected> {
             }
             continue;
         }
-        if matches!(
-            provider,
-            "copilot" | "claude-agent" | "chatgpt" | "cursor-agent" | "agy"
-        ) {
-            let deployment = match provider {
-                "copilot" => copilot::deployment(entry, env, grouped),
-                "claude-agent" => claude::deployment(entry, env, grouped),
-                "chatgpt" => chatgpt::deployment(entry, env, grouped),
-                "cursor-agent" => cursor_agent::deployment(entry, env, grouped),
-                _ => agy::deployment(entry, env, grouped),
-            };
+        if let Some(runtime) = cli::find(provider) {
+            let deployment = runtime.deployment(entry, env, grouped, model);
             match deployment {
                 Ok(deployment) => result.push(deployment),
                 Err(error) => last_error = Some(error),
@@ -1900,56 +1892,17 @@ fn run_mode(
                     );
                 }
                 let mut observation = routing::Observation::default();
-                let response = if entries[selected].provider == "copilot" {
-                    copilot::request(
-                        &entries[selected],
+                let entry = &entries[selected];
+                let response = if let Some(runtime) = cli::find(&entry.provider) {
+                    (runtime.request)(cli::Call {
+                        entry,
                         prompts,
                         env,
-                        Duration::from_secs(timeout),
+                        timeout: Duration::from_secs(timeout),
                         stop,
-                        &mut usage,
-                        strategy.measured().then_some(&mut observation),
-                    )
-                } else if entries[selected].provider == "claude-agent" {
-                    claude::request(
-                        &entries[selected],
-                        prompts,
-                        env,
-                        Duration::from_secs(timeout),
-                        stop,
-                        &mut usage,
-                        strategy.measured().then_some(&mut observation),
-                    )
-                } else if entries[selected].provider == "chatgpt" {
-                    chatgpt::request(
-                        &entries[selected],
-                        prompts,
-                        env,
-                        Duration::from_secs(timeout),
-                        stop,
-                        &mut usage,
-                        strategy.measured().then_some(&mut observation),
-                    )
-                } else if entries[selected].provider == "cursor-agent" {
-                    cursor_agent::request(
-                        &entries[selected],
-                        prompts,
-                        env,
-                        Duration::from_secs(timeout),
-                        stop,
-                        &mut usage,
-                        strategy.measured().then_some(&mut observation),
-                    )
-                } else if entries[selected].provider == "agy" {
-                    agy::request(
-                        &entries[selected],
-                        prompts,
-                        env,
-                        Duration::from_secs(timeout),
-                        stop,
-                        &mut usage,
-                        strategy.measured().then_some(&mut observation),
-                    )
+                        usage: &mut usage,
+                        observation: strategy.measured().then_some(&mut observation),
+                    })
                 } else {
                     request_with_mode(
                         match &public_client {

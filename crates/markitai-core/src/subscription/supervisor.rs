@@ -186,6 +186,7 @@ pub(super) struct Messages {
     pub(super) timeout: &'static str,
     pub(super) malformed: &'static str,
     pub(super) limit: &'static str,
+    pub(super) request_limit: &'static str,
     pub(super) transport: &'static str,
 }
 
@@ -227,6 +228,44 @@ impl Runtime {
     pub(super) fn workspace(&self) -> Result<Workspace, ProcessFailure> {
         Workspace::create(self.name).map_err(|_| self.transport())
     }
+    /// Version, login status and model listings close stdin immediately.
+    /// Limit their combined stdout as well as the individual lines.
+    pub(super) fn capture(
+        &'static self,
+        executable: &Path,
+        environment: &HashMap<String, String>,
+        args: &[OsString],
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+        bound: usize,
+    ) -> Result<std::process::Output, ProcessFailure> {
+        let mut child = self.spawn(
+            executable,
+            environment,
+            args,
+            self.workspace()?,
+            deadline,
+            cancel,
+        )?;
+        child.send(None, cancel)?;
+        let mut stdout = Vec::new();
+        while let Some(line) = child.next(cancel)? {
+            if stdout.len().saturating_add(line.len()) > bound {
+                return Err(fail(
+                    FailureKind::ResourceLimit,
+                    self.messages.request_limit,
+                ));
+            }
+            stdout.extend_from_slice(&line);
+        }
+        let status = child.finish(cancel)?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr: child.stderr(),
+        })
+    }
+
     pub(super) fn spawn(
         &'static self,
         executable: &Path,

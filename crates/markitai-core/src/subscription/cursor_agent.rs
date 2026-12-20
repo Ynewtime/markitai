@@ -103,6 +103,10 @@ impl Config {
     pub fn executable(&self) -> &Path {
         &self.executable
     }
+    pub(crate) fn into_executable(self) -> PathBuf {
+        self.executable
+    }
+
     #[cfg(test)]
     pub(crate) fn environment(&self) -> &HashMap<String, String> {
         &self.environment
@@ -157,6 +161,7 @@ static RUNTIME: Runtime = Runtime {
         timeout: "Cursor CLI runtime deadline exceeded; completion is unknown",
         malformed: "Cursor CLI output is malformed or exceeds its limits",
         limit: "Cursor CLI runtime resource limit exceeded",
+        request_limit: "Cursor CLI request or response exceeds its resource limits",
         transport: "Cursor CLI runtime process communication failed",
     },
     admission: Admission::new(),
@@ -169,10 +174,7 @@ fn protocol() -> Failure {
     )
 }
 fn limit() -> Failure {
-    Failure::new(
-        FailureKind::ResourceLimit,
-        "Cursor CLI request or response exceeds its resource limits",
-    )
+    Failure::new(FailureKind::ResourceLimit, RUNTIME.messages.request_limit)
 }
 
 fn bounded_command(
@@ -182,24 +184,15 @@ fn bounded_command(
     cancel: Option<&AtomicBool>,
     bound: usize,
 ) -> Result<(Vec<u8>, std::process::ExitStatus), Failure> {
-    let mut child = RUNTIME.spawn(
+    let output = RUNTIME.capture(
         &config.executable,
         &config.environment,
         args,
-        RUNTIME.workspace()?,
         deadline,
         cancel,
+        bound,
     )?;
-    child.send(None, cancel)?;
-    let mut output = Vec::new();
-    while let Some(line) = child.next(cancel)? {
-        if output.len().saturating_add(line.len()) > bound {
-            return Err(limit());
-        }
-        output.extend_from_slice(&line);
-    }
-    let exit = child.finish(cancel)?;
-    Ok((output, exit))
+    Ok((output.stdout, output.status))
 }
 
 fn small_command(

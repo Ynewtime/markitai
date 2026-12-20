@@ -138,6 +138,9 @@ impl CopilotConfig {
     pub fn executable(&self) -> &std::path::Path {
         &self.executable
     }
+    pub(crate) fn into_executable(self) -> PathBuf {
+        self.executable
+    }
 }
 
 /// The value of `name` in `env`, matched as the platform matches variable

@@ -53,6 +53,11 @@ fn main() {
     println!("cargo:rerun-if-changed=../markitai-core/build.rs");
     println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
     build_metadata();
+    link_executable();
+}
+
+/// Linux and macOS link options shared by the core targets and the CLI.
+pub fn link_executable() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") && packs_relocations() {
             println!("cargo:rustc-link-arg=-Wl,-z,pack-relative-relocs");

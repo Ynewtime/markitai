@@ -65,6 +65,9 @@ impl Config {
     pub fn executable(&self) -> &Path {
         &self.executable
     }
+    pub(crate) fn into_executable(self) -> PathBuf {
+        self.executable
+    }
 }
 
 /// Official exec reports turn totals, not a reliable underlying request count.
@@ -118,6 +121,7 @@ static RUNTIME: Runtime = Runtime {
         timeout: "ChatGPT runtime deadline exceeded; completion is unknown",
         malformed: "ChatGPT output is malformed or exceeds its limits",
         limit: "ChatGPT runtime resource limit exceeded",
+        request_limit: "Codex request or response exceeds its resource limits",
         transport: "ChatGPT runtime process communication failed",
     },
     admission: Admission::new(),
@@ -129,10 +133,7 @@ fn protocol() -> Failure {
     )
 }
 fn limit() -> Failure {
-    Failure::new(
-        FailureKind::ResourceLimit,
-        "Codex request or response exceeds its resource limits",
-    )
+    Failure::new(FailureKind::ResourceLimit, RUNTIME.messages.request_limit)
 }
 
 fn private_file(workspace: &Workspace, name: &str, bytes: &[u8]) -> Result<PathBuf, Failure> {
@@ -157,24 +158,15 @@ fn bounded_command(
     cancel: Option<&AtomicBool>,
     bound: usize,
 ) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus), Failure> {
-    let mut child = RUNTIME.spawn(
+    let output = RUNTIME.capture(
         &config.executable,
         &config.environment,
         args,
-        RUNTIME.workspace()?,
         deadline,
         cancel,
+        bound,
     )?;
-    child.send(None, cancel)?;
-    let mut output = Vec::new();
-    while let Some(line) = child.next(cancel)? {
-        if output.len().saturating_add(line.len()) > bound {
-            return Err(limit());
-        }
-        output.extend_from_slice(&line);
-    }
-    let exit = child.finish(cancel)?;
-    Ok((output, child.stderr(), exit))
+    Ok((output.stdout, output.stderr, output.status))
 }
 /// The installed Codex release: the verified 0.159.0, or a newer one, which
 /// is used with a one-time warning (its events are still validated one by

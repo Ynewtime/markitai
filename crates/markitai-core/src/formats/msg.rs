@@ -5,7 +5,7 @@ use crate::{Asset, Document, Error, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, is_separator};
 
 const PROPERTIES: &str = "__properties_version1.0";
 const MAX_INPUT: usize = 256 * 1024 * 1024;
@@ -173,8 +173,7 @@ fn parse_hex_u32(bytes: &[u8]) -> Option<u32> {
 }
 
 fn storage_key(dir: &str) -> Option<u32> {
-    let s = dir.strip_prefix('/').unwrap_or(dir);
-    let s = s.strip_suffix('/').unwrap_or(s);
+    let s = dir.trim_matches(is_separator);
     if s.is_empty() {
         return Some(0);
     }
@@ -187,6 +186,13 @@ fn storage_key(dir: &str) -> Option<u32> {
         return (n < 0x4000_0000).then_some(0x8000_0000 | n);
     }
     None
+}
+
+/// CFB returns native paths. On Windows the root can be `/` while
+/// the separator between a recipient or attachment and its stream is `\`.
+fn split_entry(path: &str) -> Option<(u32, &str)> {
+    let (dir, name) = path.rsplit_once(is_separator).unwrap_or(("", path));
+    Some((storage_key(dir)?, name))
 }
 
 fn entry_name_key(name: &str) -> Option<u32> {
@@ -234,15 +240,7 @@ impl<'a> Reader<'a> {
                 has_unindexed = true;
                 continue;
             };
-            let rest = path.strip_prefix('/').unwrap_or(path);
-            if rest.is_empty() {
-                continue;
-            }
-            let (dir, name) = match rest.rsplit_once('/') {
-                Some((d, n)) => (d, n),
-                None => ("", rest),
-            };
-            if let Some(sk) = storage_key(dir) {
+            if let Some((sk, name)) = split_entry(path) {
                 if let Some(pk) = entry_name_key(name) {
                     if sk == 0 && pk == PROP_STREAM_KEY && entry.is_stream() {
                         has_top_properties = true;
@@ -298,7 +296,7 @@ impl<'a> Reader<'a> {
                 Some(true) => {
                     self.path_buf.clear();
                     self.path_buf.push_str(dir);
-                    if !self.path_buf.ends_with('/') {
+                    if !self.path_buf.ends_with(is_separator) {
                         self.path_buf.push('/');
                     }
                     let _ = write!(&mut self.path_buf, "__substg1.0_{id:04X}{kind:04X}");
@@ -315,23 +313,13 @@ impl<'a> Reader<'a> {
 
     fn read(&mut self, path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
         if !self.has_unindexed
-            && let Some(text) = path.to_str()
+            && let Some((sk, name)) = path.to_str().and_then(split_entry)
+            && let Some(pk) = entry_name_key(name)
         {
-            let rest = text.strip_prefix('/').unwrap_or(text);
-            let (dir, name) = match rest.rsplit_once('/') {
-                Some((d, n)) => (d, n),
-                None => ("", rest),
-            };
-            if let Some(sk) = storage_key(dir)
-                && let Some(pk) = entry_name_key(name)
-            {
-                match self.lookup_entry(pack_entry_key(sk, pk)) {
-                    None => return Ok(None),
-                    Some(false) => {
-                        return Err(error(format!("{} is not a stream", path.display())));
-                    }
-                    Some(true) => {}
-                }
+            match self.lookup_entry(pack_entry_key(sk, pk)) {
+                None => return Ok(None),
+                Some(false) => return Err(error(format!("{} is not a stream", path.display()))),
+                Some(true) => {}
             }
         }
         self.read_unchecked(path, limit)
@@ -1348,6 +1336,22 @@ fn parse_rtf_ansicpg(header: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn compound_streams_use_the_same_keys_after_native_joins() {
+        let entry = "__substg1.0_37010102";
+        for (dir, key) in [
+            ("", 0),
+            ("__attach_version1.0_#0000001C", 0x8000_001c),
+            ("__recip_version1.0_#00000001", 0x4000_0001),
+        ] {
+            let native = Path::new("/").join(dir).join(entry);
+            assert_eq!(native.to_str().and_then(split_entry), Some((key, entry)));
+            assert_eq!(split_entry(&format!("{dir}/{entry}")), Some((key, entry)));
+            let nested = Path::new("/nested").join(dir).join(entry);
+            assert_eq!(nested.to_str().and_then(split_entry), None);
+        }
+    }
 
     fn property_stream(header: usize, properties: &[(u32, u64)]) -> Vec<u8> {
         let mut bytes = vec![0; header];
