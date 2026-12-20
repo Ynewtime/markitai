@@ -31,6 +31,7 @@ Releases 1.x were the Python implementation; their notes are in the
 
 ### Fixed
 
+- **Windows ARM CI metadata decoding** — Read Git and Cargo metadata as UTF-8 so the cache helper does not fail under the Windows ARM cp1252 locale when Cargo emits non-ASCII diagnostics.
 - **Batch deletion count & selection recovery:** Expanded failed whole-submission deletions across all member items (including chunk network failures) so failure summaries report exact item counts, and retained failed items in the selection set instead of clearing all checks unconditionally.
 - **Desktop PDF zoom & form validation fixes:** Added a `data-zoom-owner` contract so Linux/Windows desktop preload zoom handlers (`Ctrl+wheel`, `Ctrl+=/-/0`) yield to the PDF viewer instead of double-zooming or hijacking PDF shortcuts; fixed CSS specificity on Models batch weight `aria-invalid` fields so error borders and focus rings stay visible; prevented row warning tooltips from propagating Space/Delete to parent tree items.
 - **Workbench interaction & Config status fixes:** Reset `optionsRequest` once consumed so clicking sidebar `+ Convert` no longer auto-reopens Conversion Options; brightened composer toolbar icons on hover alongside labels; replaced misleading green `JSON valid` with a neutral uncreated-config hint when `config.json` does not yet exist and has no edits; constrained summary modal grid tracks (`minmax(0, 1fr)`) so long batch commands scroll internally without pushing the modal or copy button sideways.

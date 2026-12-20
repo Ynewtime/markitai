@@ -52,7 +52,9 @@ def dependency_key(root):
 
 
 def git(root, *arguments):
-    return subprocess.run(["git", *arguments], cwd=root, capture_output=True, text=True, check=True).stdout
+    return subprocess.run(
+        ["git", *arguments], cwd=root, capture_output=True, text=True, encoding="utf-8", check=True
+    ).stdout
 
 
 def vendor_tree(root):
@@ -63,7 +65,7 @@ def cargo_metadata(root, *arguments):
     """`cargo metadata --no-deps`: no dependency is resolved, so it needs no crate this host's build left out
     (resolving every platform's dependencies offline fails on any runner)."""
     command = ["cargo", "metadata", "--no-deps", "--format-version", "1", "--offline", *arguments]
-    run = subprocess.run(command, cwd=root, capture_output=True, text=True)
+    run = subprocess.run(command, cwd=root, capture_output=True, text=True, encoding="utf-8")
     if run.returncode != 0:
         sys.stderr.write(run.stderr)
         raise SystemExit(f"ci_cache: {' '.join(command)} exited with {run.returncode}")
