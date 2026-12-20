@@ -60,7 +60,7 @@ Written alongside per-file JSONs in directory/URL batches (resumed runs update n
 ```json
 {
   "schema_version": "1.0",
-  "tool": {"name": "markitai", "version": "2.5.1", "commit": "3efaa92"},
+  "tool": {"name": "markitai", "version": "2.6.0", "commit": "3efaa92"},
   "items": [
     {"source": "a.pdf", "status": "completed", "document": "a.pdf.json",
      "markdown": "a.pdf.md", "error": null, "skip_reason": null}
