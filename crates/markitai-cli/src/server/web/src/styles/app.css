@@ -1413,6 +1413,9 @@ main:focus {
   font-weight: 600;
   color: var(--text-1);
 }
+.seg button.is-on .tab-count {
+  color: var(--text-2);
+}
 .filter-chip.is-on::after,
 .seg button.is-on::after,
 .choice button.is-on::after {
@@ -3004,9 +3007,21 @@ main:focus {
   gap: 4px;
 }
 /* One rhythm on the right: 4 px between the bare icons, and the framed button
-   kept as far from the first icon as the icons are from each other. */
+   kept as far from the first icon as the icons are from each other. When the
+   header holds the primary view switcher (.peek-views), it claims the flex gap
+   so views sit right beside the window actions. */
+.peek-views {
+  flex: none;
+  margin-left: auto;
+}
+.peek-views button {
+  gap: 5px;
+}
 .peek-tools {
   margin-left: auto;
+}
+.peek-views + .peek-tools {
+  margin-left: 4px;
 }
 .peek-tools > .btn + :not(.btn) {
   margin-left: 6px;
@@ -3062,37 +3077,43 @@ main:focus {
 .peek .action-error {
   margin: 12px 20px 0;
 }
-/* One tab row: Details, Preview, Compare at the start; on Preview its own views
-   (Rendered, Source, Diff, Files, the contents and Base | LLM) at the end, or one
-   compact switch when they do not fit (peek.tsx measures). */
+/* Phone view strip: Preview, Compare, Files and Details on one scrollable tab row. */
 .peek-tabs {
   display: flex;
   flex: none;
-  gap: 24px;
+  gap: 20px;
   height: 40px;
   padding: 0 16px;
   border-bottom: 1px solid var(--hairline);
+  overflow-x: auto;
+  scrollbar-width: none;
 }
-.peek-tablist,
-.peek-tabs-side {
+.peek-tabs::-webkit-scrollbar {
+  display: none;
+}
+.peek-tablist {
   display: flex;
   flex: none;
   align-items: center;
-}
-.peek-tablist {
   gap: 20px;
   align-self: stretch;
 }
-.peek-tabs-side {
-  gap: 12px;
-  margin-left: auto;
-  align-self: stretch;
-}
-.peek-tabs-side > .tabs {
-  height: 100%;
-}
-.peek-tabs-side:empty {
-  display: none;
+@media screen and (max-width: 960px) {
+  .peek:not(.is-phone) .peek-head {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .peek:not(.is-phone) .peek-title {
+    flex: 1 1 180px;
+    max-width: none;
+  }
+  .peek:not(.is-phone) .peek-views {
+    order: 2;
+    margin-left: 0;
+  }
+  .peek:not(.is-phone) .peek-views + .peek-tools {
+    margin-left: auto;
+  }
 }
 .peek-body {
   display: flex;
@@ -6635,12 +6656,43 @@ input[type="password"],
 .viewer-bar {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  height: 44px;
-  padding: 0 16px;
+  gap: 8px 12px;
+  min-height: 40px;
+  padding: 6px 16px;
   border-bottom: 1px solid var(--hairline);
+  background: var(--surface-bar);
+}
+.viewer.is-compact .viewer-bar {
+  min-height: 44px;
+  padding: 6px 12px 6px 16px;
+}
+.viewer-bar-start {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+.viewer-copy {
+  gap: 5px;
+  padding: 0 9px;
+}
+.viewer-copy.is-copied {
+  border-color: var(--success);
+  color: var(--success);
+}
+.viewer-copy-short {
+  display: none;
+}
+@container (max-width: 560px) {
+  .viewer-copy-label {
+    display: none;
+  }
+  .viewer-copy-short {
+    display: inline;
+  }
 }
 .tabs {
   display: flex;
@@ -8335,7 +8387,7 @@ input[type="password"],
     padding: 16px;
   }
   .viewer-bar {
-    padding: 0 12px;
+    padding: 6px 12px;
   }
   .tabs {
     gap: 14px;

@@ -68,7 +68,6 @@ import { FrontCard } from "./front-matter.tsx";
 import { Icon, Logo } from "./icons.tsx";
 import { Skeleton } from "./skeleton.tsx";
 import { TocAside, TocSheet } from "./toc.tsx";
-import { ViewMenu } from "./view-menu.tsx";
 
 /** Larger sides are offered as downloads instead of being compared in the page. */
 const DIFF_BYTES = 8 * 1024 * 1024;
@@ -175,8 +174,7 @@ export function MarkdownView({
   rendered,
   onRendered,
   onError,
-  barHost = null,
-  compactBar = false,
+  onCopy,
   originals = false,
   onDownloadAll = null,
 }: {
@@ -191,9 +189,6 @@ export function MarkdownView({
   /** Compare: only Rendered and Source, no notices. */
   compact?: boolean;
   rendered?: RefObject<RenderedState>;
-  /** The window's tab row lends this element to the view switch (and says when it must be compact). */
-  barHost?: HTMLElement | null;
-  compactBar?: boolean;
   /** Files lists the item's original too (the server keeps originals). */
   originals?: boolean;
   /** Files' Download all .zip; null hides it. */
@@ -201,6 +196,8 @@ export function MarkdownView({
   /** Called with the rendered body once its content is in place (and with null when it goes). */
   onRendered?: (root: HTMLElement | null) => void;
   onError?: (message: string) => void;
+  /** Copy the currently active Markdown source (resolves true on success). */
+  onCopy?: () => Promise<boolean>;
 }) {
   const { result, pair, shown, path, markdown } = doc;
   const { descriptor: original } = useOriginal(item, originals && !compact);
@@ -217,8 +214,22 @@ export function MarkdownView({
   const capped = useRef<CappedTable[]>([]);
   /** The caption placeholder of each capped table, by index: never looked up in a large document. */
   const capHosts = useRef<HTMLElement[]>([]);
-  const order: Tab[] = compact ? ["rendered", "source"] : pair ? ["rendered", "source", "diff", "files"] : ["rendered", "source", "files"];
-  const active = order.includes(tab) ? tab : "rendered";
+  const filesOnly = !compact && tab === "files";
+  const order: Tab[] = compact ? ["rendered", "source"] : pair ? ["rendered", "source", "diff"] : ["rendered", "source"];
+  const active: Tab = filesOnly ? "files" : order.includes(tab) ? tab : "rendered";
+  const [copied, setCopied] = useState(false);
+  useEffect(() => setCopied(false), [item.key, path]);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1600);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const copySource = () => {
+    if (!onCopy || markdown === null) return;
+    void onCopy().then((ok) => {
+      if (ok) setCopied(true);
+    });
+  };
   const viewer = useRef<HTMLDivElement>(null);
   const pane = useRef<HTMLDivElement>(null);
   /** Draws every chunk up to the given one now (a contents jump past the drawn part). */
@@ -743,7 +754,7 @@ export function MarkdownView({
       aria-selected={active === value}
       aria-controls={`${prefix}-pane-${value}`}
       tabIndex={active === value ? 0 : -1}
-      class={active === value ? "tab is-on" : "tab"}
+      class={active === value ? "is-on" : undefined}
       onClick={() => onTab(value)}
       onKeyDown={onTabKey}
     >
@@ -906,33 +917,35 @@ export function MarkdownView({
   const sideBySideDiff = wide;
   const contentsToggle = entries.length > 0 && wide && active === "rendered";
   const tabLabels: Record<Tab, string> = { rendered: t.rendered, source: t.source, diff: t.diffTab, files: t.filesTab };
-  // A pane is the tabpanel of its tab; with the compact view switch (a phone) there are no tabs to
-  // name it, so it is a region named by its view.
-  const panel = (tab: Tab) =>
-    barHost && compactBar ? { role: "region" as const, "aria-label": tabLabels[tab] } : { role: "tabpanel" as const, "aria-labelledby": `${prefix}-tab-${tab}` };
-  // Rendered | Source | Diff | Files with Base | LLM: in the window's tab row when it lends one (barHost).
+  // Document views belong to the context bar's tablist; top-level Files has no context bar, so it is a named region.
+  const panel = (view: Tab) =>
+    view === "files"
+      ? { role: "region" as const, "aria-label": tabLabels[view] }
+      : { role: "tabpanel" as const, "aria-labelledby": `${prefix}-tab-${view}` };
+  // Context bar: document presentation on the left (Rendered | Source [| Diff] + TOC), version switch and Copy Markdown on the right.
   const bar = (
     <>
-      <div class="tabs" role="tablist" aria-label={t.previewAria}>
-        {tabButton("rendered", t.rendered)}
-        {tabButton("source", t.source)}
-        {!compact && pair && tabButton("diff", t.diffTab)}
-        {!compact && tabButton("files", t.filesTab, fileCount)}
-      </div>
-      {contentsToggle || versioned ? (
+      <span class="viewer-bar-start">
+        <div class="seg viewer-modes" role="tablist" aria-label={t.previewAria}>
+          {tabButton("rendered", t.rendered)}
+          {tabButton("source", t.source)}
+          {!compact && pair && tabButton("diff", t.diffTab)}
+        </div>
+        {contentsToggle && (
+          <button
+            type="button"
+            class={showAside ? "icon-btn toc-toggle is-on" : "icon-btn toc-toggle"}
+            aria-label={t.tocTitle}
+            title={tocOpen ? t.tocHide : t.tocShow}
+            aria-pressed={tocOpen}
+            onClick={toggleToc}
+          >
+            <Icon name="ListBullets" size={16} />
+          </button>
+        )}
+      </span>
+      {versioned || onCopy ? (
         <span class="viewer-side">
-          {contentsToggle && (
-            <button
-              type="button"
-              class={showAside ? "icon-btn toc-toggle is-on" : "icon-btn toc-toggle"}
-              aria-label={t.tocTitle}
-              title={tocOpen ? t.tocHide : t.tocShow}
-              aria-pressed={tocOpen}
-              onClick={toggleToc}
-            >
-              <Icon name="ListBullets" size={16} />
-            </button>
-          )}
           {versioned && (
             <span class="seg" role="group" aria-label={t.versionAria}>
               {(["base", "llm"] as const).map((value) => (
@@ -951,28 +964,30 @@ export function MarkdownView({
               ))}
             </span>
           )}
+          {onCopy && (
+            <button
+              type="button"
+              class={copied ? "btn viewer-copy is-copied" : "btn viewer-copy"}
+              title={t.copyMarkdown}
+              aria-label={copied ? t.copied : t.copyMarkdown}
+              disabled={markdown === null}
+              onClick={copySource}
+            >
+              <Icon name={copied ? "Check" : "Copy"} size={14} />
+              <span class="viewer-copy-label">{copied ? t.copied : compact ? t.copy : t.copyMarkdown}</span>
+              <span class="viewer-copy-short" aria-hidden="true">
+                {copied ? t.copied : t.copy}
+              </span>
+            </button>
+          )}
         </span>
       ) : null}
     </>
   );
-  // A row too narrow for all of them: one button naming the view, with the views and versions in its menu.
-  const viewMenu = (
-    <ViewMenu
-      label={t.previewAria}
-      views={order.map((value) => ({ value, label: tabLabels[value], count: value === "files" ? fileCount : undefined }))}
-      view={active}
-      onView={onTab}
-      versions={pair ? [{ value: "base", label: t.baseTag }, { value: "llm", label: t.llmTag }] : []}
-      versionLabel={t.versionAria}
-      version={versioned && !comparing ? shown : null}
-      onVersion={(value) => doc.setVersion(value as "base" | "llm")}
-      contents={contentsToggle ? { label: t.tocTitle, on: tocOpen, toggle: toggleToc } : null}
-    />
-  );
 
   return (
     <div ref={viewer} class={compact ? "viewer is-compact" : "viewer"}>
-      {barHost ? createPortal(compactBar ? viewMenu : bar, barHost) : <div class="viewer-bar">{bar}</div>}
+      {!filesOnly && <div class="viewer-bar">{bar}</div>}
 
       <div class="viewer-main">
       {showAside && <TocAside t={t} entries={entries} active={readingEntry} onPick={goTo} />}

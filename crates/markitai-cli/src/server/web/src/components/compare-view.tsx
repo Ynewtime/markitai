@@ -46,6 +46,7 @@ export function CompareView({
   describe,
   phone,
   originalCapture = false,
+  onCopy,
 }: {
   t: Dict;
   locale: Locale;
@@ -55,6 +56,7 @@ export function CompareView({
   describe: (error: unknown) => { text: string; detail: string };
   phone: boolean;
   originalCapture?: boolean;
+  onCopy?: () => Promise<boolean>;
 }) {
   const { descriptor, error, capturing, captureError, capture } = useOriginal(item, true, originalCapture);
   const [tab, setTab] = useState<Tab>("rendered");
@@ -294,7 +296,7 @@ export function CompareView({
     >
       {original}
       <div class="compare-doc" onMouseOver={onMarkdownOver} onClick={onMarkdownTap}>
-        <MarkdownView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} tab={tab} onTab={setTab} compact onRendered={onRendered} />
+        <MarkdownView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} tab={tab} onTab={setTab} compact onRendered={onRendered} onCopy={onCopy} />
       </div>
     </div>
   );

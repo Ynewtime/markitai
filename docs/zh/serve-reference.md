@@ -32,7 +32,7 @@
 | **转换与选项** | 文件/文件夹/`.urls` 暂存至点**转换**才提交。选项继承服务器默认值（`llm.enabled`、`ocr.enabled`、`image.alt_enabled`、`image.desc_enabled`、`screenshot.enabled`、`screenshot.screenshot_only`、`llm.pure`、`cache.no_cache`、`image.compress`、`output.profile`、`fetch.strategy`、`output.format`、`ocr.lang`、`ocr.per_page_routing`、`output.page_markers`）。**选项**圆点表示已改默认值；底部可复制命令行或**设为默认**（管理员写 `config.json`，用户写自己的文件；Cloudflare 永不为默认）。 |
 | **转换任务列表** | 按来源文件夹/`.urls` 命名；勾选已完成行（`空格`勾选、`Shift`连选、`Ctrl/⌘+A`全选、`Esc`清除）批量删除；**停止剩余**取消排队项；后台标签页完成时发通知。 |
 | **转换窗口** | `↑`/`↓` 切换条目，**F** 全屏。标题栏含**下载**（Markdown、PDF…、[JSON](./cli.md#format)、`.zip`、文件列表）及快捷修复（**重试**、**添加模型**、**启用 OCR 并重试**）；“⋯”含复制、**重新转换…**、不用 LLM 重试、删除。**查看请求参数**显示等效命令行（开 LLM 时带 `--keep-base`）与无参数标签（`--config-json`）。 |
-| **预览** | **PDF…** 可选页眉页脚打印；**文件**列出原件、输出与 `.zip`。`https://` 图片不发来源页；视频封面图点击才加载播放；超 500 行表格分段加载（**显示全部行**）。 |
+| **预览与文件** | **预览**配备独立文档工具栏，提供**渲染** / **源码**（及**差异**）、目录开关、**Base** / **LLM** 与一键**复制 Markdown**；**PDF…** 可选页眉页脚打印；一级**文件**视图列出原件、输出与 `.zip`。`https://` 图片不发来源页；视频封面图点击才加载播放；超 500 行表格分段加载（**显示全部行**）。 |
 | **提示** | 按条目归类并以区间合并页码（`pages 3–5, 9`）：疑似扫描件（≥90% 合并为单条提示）、PDF 隐藏文字、OCR 无文字、幻灯片/截图/图片分析失败、LLM 回退，或被拒的模型回答（重试成功的回答不算提示）。 |
 
 **对照**在 Markdown 旁并排显示原件：

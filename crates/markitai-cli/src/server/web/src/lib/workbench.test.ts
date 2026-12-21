@@ -198,11 +198,13 @@ test("views and the list selection are real addresses", () => {
   assert.equal(routePath({ view: "missing", path: "/anything" }), "/anything");
   assert.equal(routePath({ view: "settings", section: "access" }), "/settings/access");
   assert.deepEqual(parseListState("?sel=0123456789ab/i3&view=compare"), { selected: "0123456789ab/i3", mode: "compare" });
-  // A conversion opens on its Preview; Details has its own address.
+  assert.deepEqual(parseListState("?sel=0123456789ab/i3&view=files"), { selected: "0123456789ab/i3", mode: "files" });
+  // A conversion opens on its Preview; Details and Files have their own addresses.
   assert.deepEqual(parseListState("?sel=job:0123456789ab"), { selected: "job:0123456789ab", mode: "preview" });
   assert.deepEqual(parseListState("?sel=0123456789ab/i3&view=details"), { selected: "0123456789ab/i3", mode: "inspector" });
   assert.deepEqual(parseListState("?sel=../../x&view=other"), { selected: null, mode: "preview" });
   assert.equal(listQuery({ selected: "a/i1", mode: "preview" }), "?sel=a%2Fi1");
+  assert.equal(listQuery({ selected: "a/i1", mode: "files" }), "?sel=a%2Fi1&view=files");
   assert.equal(listQuery({ selected: "a/i1", mode: "inspector" }), "?sel=a%2Fi1&view=details");
   assert.equal(listQuery({ selected: null, mode: "preview" }), "");
 });

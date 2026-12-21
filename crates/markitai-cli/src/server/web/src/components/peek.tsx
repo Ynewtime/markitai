@@ -1,12 +1,14 @@
 // The peek window: a click on a conversion opens one window over the dimmed
-// list, with Details, Preview and Compare as tabs, previous/next with its
-// position, the one or two actions that matter and "⋯" for the rest. The
-// expand button (or F) grows it to the whole viewport and back, remembered per
-// browser; on a phone it always fills the screen. Up/Down move between items
-// (outside the scrolling document), C switches Compare, Escape closes.
+// list, with Preview, Compare, Files and Details in the header (a clean tab row
+// on phones), previous/next with its position, the one or two actions that
+// matter and "⋯" for the rest. The expand button (or F) grows it to the whole
+// viewport and back, remembered per browser; on a phone it always fills the
+// screen. Up/Down move between items (outside the scrolling document), C
+// switches Compare, Escape closes.
 import type { ComponentChildren } from "preact";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { useModal } from "../hooks/use-modal.ts";
+import { useOriginal } from "../hooks/use-original.ts";
 import { useResultDocument } from "../hooks/use-result-document.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { headerActs } from "../lib/acts.ts";
@@ -25,7 +27,7 @@ import { MarkdownView, type RenderedState, type Tab } from "./markdown-view.tsx"
 import { PdfExportCard, readFurniture, storeFurniture } from "./pdf-settings.tsx";
 import { SplitDownload, type DownloadEntry } from "./pick-menu.tsx";
 
-export type PeekTab = "details" | "preview" | "compare";
+export type PeekTab = "details" | "preview" | "compare" | "files";
 
 const DOC_TOAST = "document";
 
@@ -78,8 +80,9 @@ export interface PeekProps {
 export function Peek(props: PeekProps) {
   const { t, item, title, position, phone, compareAvailable, acts, url, failure, onTab, onPrevious, onNext, onClose } = props;
   const frame = useRef<HTMLDivElement>(null);
-  const tabRefs = useRef<Record<PeekTab, HTMLButtonElement | null>>({ details: null, preview: null, compare: null });
+  const tabRefs = useRef<Record<PeekTab, HTMLButtonElement | null>>({ details: null, preview: null, compare: null, files: null });
   const [tools, setTools] = useState<DocTools | null>(null);
+  const [fileCount, setFileCount] = useState<number | undefined>(undefined);
   const [pdfOpen, setPdfOpen] = useState(false);
   const menuButton = useRef<HTMLButtonElement | null>(null);
   // Export PDF's card points at what opened it: Download's caret, or "⋯".
@@ -90,11 +93,12 @@ export function Peek(props: PeekProps) {
   );
   const closePdf = useCallback(() => setPdfOpen(false), []);
   useEffect(() => setPdfOpen(false), [item?.key, tools === null]);
+  useEffect(() => setFileCount(undefined), [item?.key]);
   const previewable = item !== null && item.status === "done" && item.output !== null && !item.skipped;
-  // Preview first: a conversion opens on its document; Details is last.
-  const tabs: PeekTab[] = previewable ? (compareAvailable ? ["preview", "compare", "details"] : ["preview", "details"]) : ["details"];
+  // Preview first, then Compare, Files (the item's output inventory), and Details last.
+  const tabs: PeekTab[] = previewable ? (compareAvailable ? ["preview", "compare", "files", "details"] : ["preview", "files", "details"]) : ["details"];
   const tab = tabs.includes(props.tab) ? props.tab : "details";
-  const labels: Record<PeekTab, string> = { details: t.peekDetails, preview: t.preview, compare: t.compare };
+  const labels: Record<PeekTab, string> = { details: t.peekDetails, preview: t.preview, compare: t.compare, files: t.filesTab };
   const summary = item === null;
   const [full, setFull] = useState(readFull);
   const wide = !summary && full && !phone;
@@ -104,44 +108,6 @@ export function Peek(props: PeekProps) {
       return !value;
     });
   }, []);
-  // The header's Download opens Preview's Files, where each file and the whole
-  // item can be downloaded; the document switches to it and clears the request.
-  const [wantFiles, setWantFiles] = useState(false);
-  // Preview's own views share this row, at its end: as tabs when they fit beside
-  // the window's tabs, else as one compact switch. `needed` is the width the tabs took.
-  const row = useRef<HTMLDivElement>(null);
-  const [slot, setSlot] = useState<HTMLElement | null>(null);
-  const [compactBar, setCompactBar] = useState(false);
-  const needed = useRef(0);
-  useEffect(() => setCompactBar(false), [item?.key, t]);
-  useLayoutEffect(() => {
-    const element = row.current;
-    if (!element || typeof ResizeObserver !== "function") return;
-    const check = () => {
-      if (!compactBar) {
-        if (element.scrollWidth > element.clientWidth + 1) {
-          needed.current = element.scrollWidth;
-          setCompactBar(true);
-        }
-      } else if (element.clientWidth >= needed.current) setCompactBar(false);
-    };
-    check();
-    // Switching between tabs and the compact switch resizes what is observed
-    // (and renews this observer), so a size change is judged in the next
-    // frame, never inside the observer's own pass: WebKit reports that as a
-    // loop with undelivered notifications.
-    let frame = 0;
-    const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(check);
-    });
-    observer.observe(element);
-    if (slot) observer.observe(slot);
-    return () => {
-      cancelAnimationFrame(frame);
-      observer.disconnect();
-    };
-  }, [compactBar, slot, tab]);
 
   // Keys that work anywhere in the window.
   useEffect(() => {
@@ -183,10 +149,7 @@ export function Peek(props: PeekProps) {
   // is the first group; a phone folds it into "⋯" with the other secondary buttons, keeping the
   // ones that must stay in reach (Retry and the other fixes, Stop while items wait).
   const { inline, folded } = headerActs(acts?.shown ?? [], phone);
-  const openFiles = () => {
-    setWantFiles(true);
-    onTab("preview");
-  };
+  const openFiles = () => onTab("files");
   // PDF… after Markdown (it asks about the header and footer, then prints), and last the
   // result's file list, Preview's Files, where each file has its own download.
   const formats = (act: ActSet["shown"][number], from: "split" | "menu"): DownloadEntry[] => {
@@ -224,6 +187,31 @@ export function Peek(props: PeekProps) {
     ...(acts?.more ?? []).map((act) => ({ key: act.key, label: act.label, icon: act.icon, run: act.run, disabled: act.disabled, group: "again" })),
   ];
 
+  const viewTabs = tabs.length > 1 && (
+    <div class={phone ? "peek-tablist" : "seg peek-views"} role="tablist" aria-label={t.peekViews}>
+      {tabs.map((value) => (
+        <button
+          key={value}
+          ref={(node) => {
+            tabRefs.current[value] = node;
+          }}
+          type="button"
+          role="tab"
+          id={`peek-tab-${value}`}
+          aria-selected={tab === value}
+          aria-controls="peek-panel"
+          tabIndex={tab === value ? 0 : -1}
+          class={phone ? (tab === value ? "tab is-on" : "tab") : tab === value ? "is-on" : undefined}
+          onClick={() => onTab(value)}
+          onKeyDown={onTabKey}
+        >
+          {labels[value]}
+          {value === "files" && fileCount !== undefined && <span class="tab-count">{fileCount}</span>}
+        </button>
+      ))}
+    </div>
+  );
+
   const header = (
     <header class="peek-head">
       {phone && (
@@ -246,6 +234,7 @@ export function Peek(props: PeekProps) {
       <h2 id="peek-title" class="peek-title" title={item ? undefined : title}>
         {item ? <FileName name={title} url={url !== null} /> : title}
       </h2>
+      {!phone && viewTabs}
       <span class="peek-tools">
         {position && phone && (
           <>
@@ -304,37 +293,12 @@ export function Peek(props: PeekProps) {
     >
       {header}
       <ActionError t={t} failure={failure} />
-      {tabs.length > 1 && (
-        <div ref={row} class="peek-tabs">
-          <div class="peek-tablist" role="tablist" aria-label={t.peekViews}>
-          {tabs.map((value) => (
-            <button
-              key={value}
-              ref={(node) => {
-                tabRefs.current[value] = node;
-              }}
-              type="button"
-              role="tab"
-              id={`peek-tab-${value}`}
-              aria-selected={tab === value}
-              aria-controls="peek-panel"
-              tabIndex={tab === value ? 0 : -1}
-              class={tab === value ? "tab is-on" : "tab"}
-              onClick={() => onTab(value)}
-              onKeyDown={onTabKey}
-            >
-              {labels[value]}
-            </button>
-          ))}
-          </div>
-          {tab === "preview" && <div ref={setSlot} class="peek-tabs-side" />}
-        </div>
-      )}
+      {phone && tabs.length > 1 && <div class="peek-tabs">{viewTabs}</div>}
       <div id="peek-panel" class="peek-body" role={tabs.length > 1 ? "tabpanel" : undefined} aria-labelledby={tabs.length > 1 ? `peek-tab-${tab}` : undefined}>
         {tab === "details" || item === null ? (
           <div class="peek-details">{props.details}</div>
         ) : (
-          <PeekDocument {...props} item={item} mode={tab === "compare" ? "compare" : "preview"} onTools={setTools} barHost={tab === "preview" ? slot : null} compactBar={compactBar} wantFiles={wantFiles} onFilesShown={() => setWantFiles(false)} />
+          <PeekDocument {...props} item={item} mode={tab} onTools={setTools} onFileCount={setFileCount} />
         )}
       </div>
       {!phone && !summary && (
@@ -384,7 +348,7 @@ function PeekVeil({ frame, phone, full, onClose, children }: { frame: { current:
   );
 }
 
-/** Preview and Compare: the whole result, read once and kept while the tabs switch. */
+/** Preview, Compare and Files: the whole result, read once and kept while the views switch. */
 function PeekDocument({
   t,
   locale,
@@ -394,19 +358,17 @@ function PeekDocument({
   phone,
   onTab,
   onTools,
+  onFileCount,
   onCopied,
   onCopyFailed,
   announce,
   describe,
-  barHost,
-  compactBar,
-  wantFiles,
-  onFilesShown,
   originals,
   originalCapture = false,
   onDownloadAll,
-}: PeekProps & { item: SessionItem; mode: "preview" | "compare"; onTools: (tools: DocTools | null) => void; barHost: HTMLElement | null; compactBar: boolean; wantFiles: boolean; onFilesShown: () => void }) {
+}: PeekProps & { item: SessionItem; mode: "preview" | "compare" | "files"; onTools: (tools: DocTools | null) => void; onFileCount: (count: number | undefined) => void }) {
   const doc = useResultDocument(item);
+  const { descriptor: original } = useOriginal(item, originals);
   // Rendered, or Source when Details' result start asked for it
   const [tab, setTab] = useState<Tab>(takePreviewView);
   const shownKey = useRef(item.key);
@@ -422,6 +384,10 @@ function PeekDocument({
     setError(null);
   }, [item.key]);
   useEffect(() => {
+    const kept = original?.download ? original : null;
+    onFileCount(doc.result ? doc.result.artifacts.length + (kept ? 1 : 0) : undefined);
+  }, [doc.result, original?.download, onFileCount]);
+  useEffect(() => {
     exportGen.current += 1;
     printing.current?.cancel();
     printing.current = null;
@@ -431,11 +397,16 @@ function PeekDocument({
       printing.current = null;
     };
   }, [item.key, doc.path]);
-  useEffect(() => {
-    if (!wantFiles || mode !== "preview") return;
-    setTab("files");
-    onFilesShown();
-  }, [wantFiles, mode]);
+
+  const copyMarkdown = useCallback(async (): Promise<boolean> => {
+    if (doc.markdown === null) return false;
+    const ok = await copyText(doc.markdown);
+    if (ok) {
+      announce(t.copied);
+      onCopied();
+    } else onCopyFailed();
+    return ok;
+  }, [doc.markdown, announce, t.copied, onCopied, onCopyFailed]);
 
   const exportPdf = useCallback(async () => {
     if (doc.markdown === null) return;
@@ -479,13 +450,7 @@ function PeekDocument({
   useEffect(() => {
     onTools({
       ready: doc.markdown !== null,
-      copy: () =>
-        void copyText(doc.markdown ?? "").then((ok) => {
-          if (ok) {
-            announce(t.copied);
-            onCopied();
-          } else onCopyFailed();
-        }),
+      copy: () => void copyMarkdown(),
       exportPdf: () => void exportPdf(),
       furniture,
       toggleFurniture: () => {
@@ -494,15 +459,35 @@ function PeekDocument({
         storeFurniture(next);
       },
     });
-  }, [doc.path, doc.markdown, exportPdf, furniture]);
+  }, [doc.path, doc.markdown, copyMarkdown, exportPdf, furniture]);
   useEffect(() => () => onTools(null), []);
 
   return (
     <>
       {mode === "compare" ? (
-        <CompareView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} phone={phone} originalCapture={originalCapture} />
+        <CompareView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} phone={phone} originalCapture={originalCapture} onCopy={copyMarkdown} />
       ) : (
-        <MarkdownView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} tab={tab} onTab={setTab} rendered={rendered} onError={setError} barHost={barHost} compactBar={compactBar} originals={originals} onDownloadAll={onDownloadAll} />
+        <MarkdownView
+          t={t}
+          locale={locale}
+          item={item}
+          doc={doc}
+          createdAt={createdAt}
+          describe={describe}
+          tab={mode === "files" ? "files" : tab}
+          onTab={(next) => {
+            if (next === "files") onTab("files");
+            else {
+              if (mode === "files") onTab("preview");
+              setTab(next);
+            }
+          }}
+          rendered={rendered}
+          onError={setError}
+          onCopy={copyMarkdown}
+          originals={originals}
+          onDownloadAll={onDownloadAll}
+        />
       )}
     </>
   );

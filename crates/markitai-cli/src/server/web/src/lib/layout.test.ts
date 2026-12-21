@@ -60,3 +60,23 @@ test("on a phone the tap area of Full details stays below the clickable notice n
   // Together with the line itself it is still a finger's height (44 px): 18 px of text and the margins.
   assert.ok(Number(area[1]) + Number(area[2]) + 18 >= 44);
 });
+
+test("peek header hosts the primary view switch and Markdown context bar exposes Copy Markdown", () => {
+  const peek = readFileSync(new URL("../components/peek.tsx", import.meta.url), "utf8");
+  const view = readFileSync(new URL("../components/markdown-view.tsx", import.meta.url), "utf8");
+  const compare = readFileSync(new URL("../components/compare-view.tsx", import.meta.url), "utf8");
+  // Primary views sit in the header on desktop with Files elevated as a top-level view.
+  assert.match(peek, /\["preview", "compare", "files", "details"\]/);
+  assert.match(peek, /class=\{phone \? "peek-tablist" : "seg peek-views"\}/);
+  assert.match(peek, /\{!phone && viewTabs\}/);
+  assert.match(peek, /\{phone && tabs\.length > 1 && <div class="peek-tabs">\{viewTabs\}<\/div>\}/);
+  // MarkdownView owns the context bar (suppressed on top-level Files) with segmented presentation + Copy Markdown.
+  assert.match(view, /\{!filesOnly && <div class="viewer-bar">\{bar\}<\/div>\}/);
+  assert.match(view, /class="seg viewer-modes" role="tablist"/);
+  assert.match(view, /class=\{copied \? "btn viewer-copy is-copied" : "btn viewer-copy"\}/);
+  assert.match(compare, /onCopy=\{onCopy\}/);
+  // Context bar height aligns with Compare's OriginalHeader (44 px) and uses declared surface/success tokens.
+  assert.match(rule(".viewer-bar"), /background: var\(--surface-bar\);/);
+  assert.match(rule(".viewer.is-compact .viewer-bar"), /min-height: 44px;/);
+  assert.match(rule(".viewer-copy.is-copied"), /color: var\(--success\);/);
+});

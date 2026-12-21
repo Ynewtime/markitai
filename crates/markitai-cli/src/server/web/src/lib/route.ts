@@ -50,7 +50,7 @@ export function routePath(route: Route): string {
   return "/";
 }
 
-export type PaneMode = "inspector" | "preview" | "compare";
+export type PaneMode = "inspector" | "preview" | "compare" | "files";
 /** A conversion opens on its Preview (Details for a submission, or a conversion without a result). */
 export const OPEN_MODE: PaneMode = "preview";
 
@@ -65,7 +65,7 @@ export function parseListState(search: string): ListState {
   const view = params.get("view");
   return {
     selected: selected && /^(?:job:)?[\w-]{1,64}(?:\/[\w-]{1,64})?$/.test(selected) ? selected : null,
-    mode: view === "details" ? "inspector" : view === "compare" ? "compare" : OPEN_MODE,
+    mode: view === "details" ? "inspector" : view === "compare" ? "compare" : view === "files" ? "files" : OPEN_MODE,
   };
 }
 

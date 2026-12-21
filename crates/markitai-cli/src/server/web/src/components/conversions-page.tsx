@@ -85,7 +85,7 @@ function summaryText(t: Dict, items: SessionItem[]): string {
   return t.summaryDone(tally.done, tally.total, tally.failed, tally.stopped, tally.skipped);
 }
 
-const TAB_MODE: Record<PeekTab, PaneMode> = { details: "inspector", preview: "preview", compare: "compare" };
+const TAB_MODE: Record<PeekTab, PaneMode> = { details: "inspector", preview: "preview", compare: "compare", files: "files" };
 
 export function ConversionsPage(props: ConversionsPageProps) {
   const { t, locale, phone, jobs, items, loaded, selected, mode, filter, query, collapsed, ctx } = props;
@@ -175,7 +175,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
 
   const counters: Record<Filter, number> = { all: tally.total, failed: tally.failed, notices: tally.notices };
   const filterLabels: Record<Filter, string> = { all: t.filterAll, failed: t.filterFailed, notices: t.filterNotices };
-  const tab: PeekTab = mode === "compare" ? "compare" : mode === "preview" ? "preview" : "details";
+  const tab: PeekTab = mode === "compare" ? "compare" : mode === "files" ? "files" : mode === "preview" ? "preview" : "details";
   const url = selectedItem && selectedItem.kind === "url" && /^https?:\/\//i.test(selectedItem.name) ? selectedItem.name : null;
 
   // The full-screen window on a phone covers the list's Stop: an item's window

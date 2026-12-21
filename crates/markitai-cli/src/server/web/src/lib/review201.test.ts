@@ -80,9 +80,9 @@ test("L9: every label a screen reader is given is one it reads", () => {
   // a duration's spoken form is sr-only text, not a label on a plain span
   const bits = read("../components/item-bits.tsx");
   assert.match(bits, /<span aria-hidden="true">\{fmtDur\(ms\)\}<\/span>\s*<span class="sr-only">\{t\.ariaDuration\(minutes, seconds\)\}<\/span>/);
-  // with the phone's view switch there are no tabs: a pane is a region named by its view
+  // document views belong to the context bar's tablist; top-level Files has no context bar, so it is a named region
   const view = read("../components/markdown-view.tsx");
-  assert.match(view, /barHost && compactBar \? \{ role: "region" as const, "aria-label": tabLabels\[tab\] \} : \{ role: "tabpanel" as const, "aria-labelledby": `\$\{prefix\}-tab-\$\{tab\}` \}/);
+  assert.match(view, /view === "files"\s*\?\s*\{ role: "region" as const, "aria-label": tabLabels\[view\] \}\s*:\s*\{ role: "tabpanel" as const, "aria-labelledby": `\$\{prefix\}-tab-\$\{view\}` \}/);
   assert.equal((view.match(/\{\.\.\.panel\("(rendered|source|diff|files)"\)\}/g) ?? []).length, 4);
   assert.ok(!/role="tabpanel" aria-labelledby/.test(view));
 });
