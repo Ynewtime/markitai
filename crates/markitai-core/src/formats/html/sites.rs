@@ -198,7 +198,7 @@ fn is_substack_cdn_url(raw: &str) -> bool {
         .is_some_and(|h| h == "substackcdn.com" || h.ends_with(".substackcdn.com"))
 }
 
-fn script_text_matches(element: ElementRef<'_>, check: impl Fn(&str) -> bool) -> bool {
+fn script_text_matches(element: ElementRef<'_>, mut check: impl FnMut(&str) -> bool) -> bool {
     let mut chunks = element.children().filter_map(|child| match child.value() {
         Node::Text(text) => Some(&**text),
         _ => None,
@@ -232,9 +232,12 @@ struct SiteSignals {
     android_app_name: Option<String>,
     ios_app_name: Option<String>,
     has_topic_post: bool,
+    /// Discourse's server-rendered crawler view (`.topic-body.crawler-post`).
+    has_crawler_post: bool,
     mastodon_status: bool,
     mastodon_id: bool,
     mastodon_initial_state: bool,
+    mastodon_statuses_state: bool,
     mastodon_stylesheet: bool,
     has_medium_article: bool,
     has_article: bool,
@@ -261,6 +264,9 @@ struct SiteSignals {
     lwn_headline: bool,
     lwn_text: bool,
     leetcode: bool,
+    mastodon_display_name: bool,
+    has_social_posting_ld: bool,
+    has_og_article: bool,
 }
 
 impl SiteSignals {
@@ -286,6 +292,9 @@ impl SiteSignals {
 
             let mut next_in_gemini = in_gemini_container;
             if value.attrs.is_empty() {
+                if tag == "math" {
+                    continue;
+                }
                 if tag == "script" && !s.has_substack_preloads {
                     s.has_substack_preloads = script_text_matches(element, |t| {
                         t.contains("window._preloads") && t.contains("body_html")
@@ -301,7 +310,9 @@ impl SiteSignals {
                 continue;
             }
 
-            // Single scan over this element's attributes.
+            // Single scan over this element's attributes. Most elements on large
+            // pages (`span`, `td`, `mrow`, `mi`, `p`, `a`) are not `meta`/`link`/
+            // `script`, so avoid matching metadata-only attribute names on them.
             let mut id_val: Option<&str> = None;
             let mut class_val: Option<&str> = None;
             let mut href_val: Option<&str> = None;
@@ -310,11 +321,13 @@ impl SiteSignals {
             let mut name_val: Option<&str> = None;
             let mut prop_val: Option<&str> = None;
             let mut content_val: Option<&str> = None;
+            let mut type_val: Option<&str> = None;
             let mut data_testid: Option<&str> = None;
             let mut data_pagelet: Option<&str> = None;
             let mut data_track_load: Option<&str> = None;
             let mut role_val: Option<&str> = None;
 
+            let is_meta_like = matches!(tag, "meta" | "link" | "script");
             for (key, val) in &value.attrs {
                 if key.prefix.is_some() || !key.ns.is_empty() {
                     continue;
@@ -322,12 +335,13 @@ impl SiteSignals {
                 match &*key.local {
                     "id" => id_val = Some(&**val),
                     "class" => class_val = Some(&**val),
-                    "href" => href_val = Some(&**val),
-                    "src" => src_val = Some(&**val),
-                    "rel" => rel_val = Some(&**val),
-                    "name" => name_val = Some(&**val),
-                    "property" => prop_val = Some(&**val),
-                    "content" => content_val = Some(&**val),
+                    "href" if is_meta_like => href_val = Some(&**val),
+                    "src" if is_meta_like => src_val = Some(&**val),
+                    "rel" if is_meta_like => rel_val = Some(&**val),
+                    "name" if is_meta_like => name_val = Some(&**val),
+                    "property" if is_meta_like => prop_val = Some(&**val),
+                    "content" if is_meta_like => content_val = Some(&**val),
+                    "type" if is_meta_like => type_val = Some(&**val),
                     "data-testid" if collect_addressless => data_testid = Some(&**val),
                     "data-pagelet" if collect_addressless => data_pagelet = Some(&**val),
                     "data-track-load" if collect_addressless => data_track_load = Some(&**val),
@@ -370,6 +384,12 @@ impl SiteSignals {
                                 s.ios_app_name = Some(collapsed);
                             }
                         }
+                        if !s.has_og_article
+                            && matches_key("og:type")
+                            && raw_content.trim().eq_ignore_ascii_case("article")
+                        {
+                            s.has_og_article = true;
+                        }
                     }
                 }
                 "link" => {
@@ -394,13 +414,25 @@ impl SiteSignals {
                     if collect_addressless && id_val == Some("js-initialData") {
                         s.zhihu_data = true;
                     }
-                    if !s.mastodon_initial_state
-                        && id_val == Some("initial-state")
-                        && script_text_matches(element, |t| {
-                            t.contains("mastodon/mastodon") || t.contains("\"mastodon\"")
-                        })
+                    if id_val == Some("initial-state")
+                        && (!s.mastodon_initial_state || !s.mastodon_statuses_state)
                     {
-                        s.mastodon_initial_state = true;
+                        script_text_matches(element, |t| {
+                            if t.contains("mastodon/mastodon") || t.contains("\"mastodon\"") {
+                                s.mastodon_initial_state = true;
+                            }
+                            if t.contains("\"statuses\"") {
+                                s.mastodon_statuses_state = true;
+                            }
+                            false
+                        });
+                    }
+                    if !s.has_social_posting_ld
+                        && type_val
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"))
+                        && script_text_matches(element, |t| t.contains("SocialMediaPosting"))
+                    {
+                        s.has_social_posting_ld = true;
                     }
                     if let Some(src) = src_val {
                         if !s.has_substack_cdn && is_substack_cdn_url(src) {
@@ -434,7 +466,9 @@ impl SiteSignals {
                 for class in classes.split_ascii_whitespace() {
                     match class {
                         "topic-post" => s.has_topic_post = true,
+                        "crawler-post" => s.has_crawler_post = true,
                         "detailed-status__wrapper" => s.mastodon_status = true,
+                        "detailed-status__display-name" => s.mastodon_display_name = true,
                         "meteredContent" if tag == "article" => s.has_medium_article = true,
                         "body" if tag == "div" => has_body = true,
                         "markup" if tag == "div" => has_markup = true,
@@ -486,6 +520,9 @@ impl SiteSignals {
                 }
             }
 
+            if tag == "math" {
+                continue;
+            }
             stack.extend(
                 element
                     .children()
@@ -498,7 +535,7 @@ impl SiteSignals {
     }
 
     fn custom_domain_site(&self, document: &Html) -> Option<Site> {
-        if self.has_topic_post
+        if (self.has_topic_post || self.has_crawler_post)
             && self
                 .generator
                 .as_deref()
@@ -506,14 +543,18 @@ impl SiteSignals {
         {
             return Some(Site::Discourse);
         }
-        if self.mastodon_status
-            && (self.mastodon_id
-                || self
-                    .generator
-                    .as_deref()
-                    .is_some_and(|g| g.to_ascii_lowercase().starts_with("mastodon"))
-                || self.mastodon_initial_state
-                || self.mastodon_stylesheet)
+        let is_mastodon_instance = self.mastodon_id
+            || self
+                .generator
+                .as_deref()
+                .is_some_and(|g| g.to_ascii_lowercase().starts_with("mastodon"))
+            || self.mastodon_initial_state
+            || self.mastodon_stylesheet;
+        if (self.mastodon_status && (is_mastodon_instance || self.mastodon_display_name))
+            || (is_mastodon_instance
+                && (self.has_social_posting_ld
+                    || self.has_og_article
+                    || self.mastodon_statuses_state))
         {
             return Some(Site::Mastodon);
         }
@@ -1039,6 +1080,22 @@ fn is_code_wrapper(element: ElementRef<'_>) -> bool {
         })
 }
 
+/// SyntaxHighlighter's `class="brush:csharp;gutter:true;"` (also written
+/// `brush: csharp; gutter: true`) names the language up to the first `;`.
+fn syntaxhighlighter_brush(class: &str) -> Option<String> {
+    let (at, _) = class.match_indices("brush:").find(|&(at, _)| {
+        class[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c == ';' || c.is_whitespace())
+    })?;
+    let rest = class[at + "brush:".len()..].trim_start();
+    let end = rest
+        .find(|c: char| c == ';' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    validated_code_language(&rest[..end])
+}
+
 fn code_language_on(element: ElementRef<'_>, allow_plain_lang: bool) -> Option<String> {
     let value = element.value();
     let attrs: &[&str] = if allow_plain_lang {
@@ -1063,6 +1120,9 @@ fn code_language_on(element: ElementRef<'_>, allow_plain_lang: bool) -> Option<S
         if let Some(lang) = value.attribute(name).and_then(validated_code_language) {
             return Some(lang);
         }
+    }
+    if let Some(lang) = value.attribute("class").and_then(syntaxhighlighter_brush) {
+        return Some(lang);
     }
     value.class_names().find_map(|class| {
         class
@@ -1218,8 +1278,18 @@ impl Cleaner {
             Dialect::WeChat => has_class(element, "code-snippet__line-index"),
             Dialect::Jianshu => has_class(element, "image-container-fill"),
             // The outlining icons of a collapsed code listing.
+            // and the copy-button toolbar / "View Code" collapse label.
             Dialect::Cnblogs => {
-                has_class(element, "code_img_closed") || has_class(element, "code_img_opened")
+                has_class(element, "code_img_closed")
+                    || has_class(element, "code_img_opened")
+                    || has_class(element, "cnblogs_code_toolbar")
+                    || (has_class(element, "cnblogs_code_collapse") && {
+                        let label = super::plain(element);
+                        let trimmed = label.trim();
+                        trimmed.is_empty()
+                            || trimmed.eq_ignore_ascii_case("view code")
+                            || trimmed == "查看代码"
+                    })
             }
             Dialect::ChatGpt => {
                 (matches!(name, "h4" | "h5" | "h6") && has_class(element, "sr-only"))

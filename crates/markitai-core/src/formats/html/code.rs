@@ -211,11 +211,22 @@ fn styled_block(element: ElementRef<'_>) -> bool {
 /// or a comment): a table with a row per line, the line's code in
 /// `td.blob-code` beside its `td.blob-num`.
 fn blob_table(element: ElementRef<'_>) -> bool {
-    element.value().name() == "table"
-        && element
-            .descendants()
-            .filter_map(ElementRef::wrap)
-            .any(|cell| cell.value().name() == "td" && has_class(cell, "blob-code"))
+    if element.value().name() != "table" {
+        return false;
+    }
+    let row_has_blob_code = |row: ElementRef<'_>| {
+        row.value().name() == "tr"
+            && row
+                .child_elements()
+                .any(|cell| cell.value().name() == "td" && has_class(cell, "blob-code"))
+    };
+    element
+        .child_elements()
+        .any(|child| match child.value().name() {
+            "tr" => row_has_blob_code(child),
+            "tbody" | "thead" | "tfoot" => child.child_elements().any(row_has_blob_code),
+            _ => false,
+        })
 }
 fn target(element: ElementRef<'_>) -> bool {
     element.value().name() == "pre"
@@ -378,46 +389,70 @@ fn brush_language(element: ElementRef<'_>) -> Option<String> {
 /// The longest text [`language_label`] knows ("shell script").
 const MAX_LABEL: usize = 12;
 
-fn header_label(element: ElementRef<'_>) -> Option<String> {
+fn copy_header_language(element: ElementRef<'_>) -> Option<String> {
+    // Single-pass DFS: bail out immediately once non-control text exceeds
+    // MAX_LABEL (12 bytes), avoiding full-subtree scans on large 2-child divs.
     let mut text = String::new();
-    for node in element.descendants() {
-        if let Node::Text(value) = node.value() {
-            if node
-                .ancestors()
-                .filter_map(ElementRef::wrap)
-                .take_while(|parent| *parent != element)
-                .any(|parent| control(parent) || target(parent))
-            {
-                continue;
+    let mut saw_button = element.value().name() == "button";
+    let mut stack: Vec<(_, bool)> = element
+        .children()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|n| (n, false))
+        .collect();
+    while let Some((node, excluded)) = stack.pop() {
+        match node.value() {
+            Node::Text(value) => {
+                if !excluded {
+                    text.push_str(value);
+                    if !value.trim().is_empty() && text.trim().len() > MAX_LABEL {
+                        return None;
+                    }
+                }
             }
-            text.push_str(value);
-            // A longer header (a page's whole banner) names no language,
-            // whatever follows; only text that is not blank lengthens it.
-            if !value.trim().is_empty() && text.trim().len() > MAX_LABEL {
-                return None;
+            Node::Element(el) => {
+                let Some(el_ref) = ElementRef::wrap(node) else {
+                    continue;
+                };
+                let name = el.name();
+                if name == "svg" {
+                    continue;
+                }
+                if name == "math" {
+                    // Visible MathML beside a button is substantive content, never a
+                    // plain language-only copy header.
+                    if !excluded {
+                        return None;
+                    }
+                    continue;
+                }
+                if name == "button" {
+                    saw_button = true;
+                }
+                let next_excluded = excluded || control(el_ref) || target(el_ref);
+                if next_excluded && saw_button {
+                    continue;
+                }
+                let children: Vec<_> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push((child, next_excluded));
+                }
             }
+            _ => {}
         }
     }
-    language_label(&text)
-}
-fn copy_header_language(element: ElementRef<'_>) -> Option<String> {
-    // Most ordinary elements contain no controls; avoid collecting their text.
-    element
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .any(|child| child.value().name() == "button")
-        .then(|| header_label(element))
-        .flatten()
+    saw_button.then(|| language_label(&text)).flatten()
 }
 fn header_with_copy(element: ElementRef<'_>) -> bool {
     copy_header_language(element).is_some()
 }
 fn isolated_header(element: ElementRef<'_>) -> bool {
-    !element
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .any(target)
-        && header_with_copy(element)
+    header_with_copy(element)
+        && !element
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .any(target)
 }
 /// A `div` holding a code block and a bar with its language and a copy
 /// button, above it (X's Articles) or below it (nodejs.org's `CodeBox`, whose
@@ -832,6 +867,11 @@ fn excerpt_lines(text: &str) -> String {
 }
 
 fn confirmed_targets(element: ElementRef<'_>, depth: usize) -> Result<Option<Vec<CodeTarget<'_>>>> {
+    let value = element.value();
+    let name = value.name();
+    if !matches!(name, "pre" | "code" | "table" | "div" | "figure") && value.attrs.is_empty() {
+        return Ok(None);
+    }
     let is_target = target(element);
     if !is_target && !explicit_wrapper(element) && !inferred_wrapper(element) {
         return Ok(None);
@@ -1295,6 +1335,14 @@ mod tests {
                 "pre"
             ),
             "1 + 2"
+        );
+        // Visible MathML beside a Copy button is substantive content, never a language-only copy header.
+        assert_eq!(
+            normalized(
+                "<div><div>Rust<math><mi>x</mi></math><button>Copy</button></div><pre>fn main() {}</pre></div>",
+                "div"
+            ),
+            (false, String::new())
         );
     }
 }

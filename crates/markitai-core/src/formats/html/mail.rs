@@ -45,6 +45,13 @@ pub(super) fn quoted_history(root: ElementRef<'_>) -> Vec<ElementRef<'_>> {
     let mut found = Vec::new();
     let mut stack = vec![root];
     while let Some(element) = stack.pop() {
+        let name = element.value().name();
+        if matches!(
+            name,
+            "math" | "svg" | "script" | "style" | "pre" | "code" | "template"
+        ) {
+            continue;
+        }
         if !class(element, BODY) {
             stack.extend(element.child_elements());
             continue;

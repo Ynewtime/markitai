@@ -3,7 +3,7 @@
 //! Jianshu (简书), OSCHINA (开源中国) and 36Kr (36氪).
 
 use super::{Article, Dialect, Reading, clean_children, first, iso_from_text, iso_from_unix};
-use super::{show_time, substantial, text_at};
+use super::{clean_fragment, show_time, substantial, text_at};
 use scraper::Html;
 use serde_json::{Map, Value};
 
@@ -139,28 +139,96 @@ pub(super) fn jianshu(document: &Html) -> Option<Article> {
 }
 
 /// 36Kr: the page's `article:published_time` is the moment the server wrote
-/// the page, not the article's. The article's own time is the
-/// `publishTime` of the state its script embeds, next to its content.
+/// the page, not the article's. The article's own time is the `publishTime`
+/// of the `window.initialState` its script embeds, read as JSON so the order
+/// of its keys does not matter. A page whose article is only in that state
+/// (the static markup has no article text yet) is read from the state's
+/// `widgetTitle`, `authorName` and `widgetContent`.
 pub(super) fn kr36(document: &Html) -> Option<Reading> {
-    static PUBLISHED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let pattern = PUBLISHED.get_or_init(|| {
-        regex::Regex::new(r#""publishTime"\s*:\s*(\d{10,13})\s*,\s*"widgetContent""#)
-            .expect("static pattern")
-    });
-    let published = document
+    let state = document
         .select(&super::super::selector("script"))
         .filter(|script| script.value().attr("src").is_none())
-        .find_map(|script| {
-            let text = script.text().collect::<String>();
-            let found = pattern.captures(&text)?;
-            iso_from_unix(found[1].parse().ok()?)
-        })?;
+        .find_map(|script| kr36_article_state(&script.text().collect::<String>()))?;
+    let published = state.get("publishTime").and_then(kr36_time);
+    let root = document.root_element();
+    let static_words = ["article", ".articleDetailContent", ".article-content"]
+        .iter()
+        .filter_map(|query| first(root, query))
+        .map(|content| super::super::count_words(&super::super::plain(content)))
+        .max()
+        .unwrap_or(0);
+    if let Some(content) = state.get("widgetContent").and_then(Value::as_str) {
+        let body = clean_fragment(content, Dialect::Plain);
+        let hydrated_words = super::super::count_words(
+            &super::super::parse::fragment(&body)
+                .root_element()
+                .text()
+                .collect::<String>(),
+        );
+        let prefer_hydrated =
+            static_words == 0 || (static_words < 40 && hydrated_words >= static_words * 2 + 20);
+        let text = |key: &str| {
+            state
+                .get(key)?
+                .as_str()
+                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|text| !text.is_empty())
+        };
+        if prefer_hydrated
+            && substantial(&body)
+            && let Some(title) = text("widgetTitle").or_else(|| text_at(root, "title"))
+        {
+            let author = text("authorName");
+            let day = published.as_deref().map(show_time).unwrap_or_default();
+            return Some(
+                Article {
+                    reader: "36kr",
+                    title,
+                    byline: vec![author.clone().unwrap_or_default(), day],
+                    author,
+                    published,
+                    site: Some("36氪".into()),
+                    body,
+                    ..Article::default()
+                }
+                .build(),
+            );
+        }
+    }
     let mut metadata = Map::new();
-    metadata.insert("published".into(), published.into());
+    metadata.insert("published".into(), published?.into());
     Some(Reading {
         page: None,
         metadata,
     })
+}
+
+/// The article object of a script's `window.initialState = {...}`.
+fn kr36_article_state(script: &str) -> Option<Map<String, Value>> {
+    let after = &script[script.find("initialState")? + "initialState".len()..];
+    let after = after.trim_start().strip_prefix('=')?.trim_start();
+    if !after.starts_with('{') {
+        return None;
+    }
+    // The object is followed by `;` and possibly more script: read one value.
+    let state: Value = serde_json::Deserializer::from_str(after)
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    match state.pointer("/articleDetail/articleDetailData/data")? {
+        Value::Object(data) => Some(data.clone()),
+        _ => None,
+    }
+}
+
+/// `publishTime` in milliseconds or seconds, as a number or a string of digits.
+fn kr36_time(value: &Value) -> Option<String> {
+    let raw = match value {
+        Value::Number(number) => number.as_i64()?,
+        Value::String(text) => text.trim().parse().ok()?,
+        _ => return None,
+    };
+    (raw > 0).then(|| iso_from_unix(raw)).flatten()
 }
 
 #[cfg(test)]
@@ -328,5 +396,113 @@ mod tests {
         let without = page.replace("publishTime", "other");
         let document = extract_html(&without, Some("https://www.36kr.com/p/1")).unwrap();
         assert_eq!(document.metadata["published"], "2026-10-02T15:17:51+08:00");
+    }
+
+    #[test]
+    fn a_36kr_state_is_read_whatever_the_order_of_its_keys() {
+        // `publishTime` before, after or far from `widgetContent`, as a number or a string.
+        for data in [
+            r#"{"widgetContent":"<p>x</p>","authorName":"A","publishTime":1788516721882}"#,
+            r#"{"publishTime":"1788516721882","widgetTitle":"Story","widgetContent":"<p>x</p>"}"#,
+            r#"{"publishTime":1788516721,"widgetContent":"<p>x</p>"}"#,
+        ] {
+            let page = format!(
+                r#"<html><head><title>Story-36Kr</title></head>
+                <body><article><h1>Story</h1><p>The story text is long enough to be an article on its own.</p></article>
+                <script>window.initialState = {{"articleDetail":{{"articleDetailData":{{"data":{data}}}}}}};var other=1;</script></body></html>"#
+            );
+            let document = extract_html(&page, Some("https://36kr.com/p/1")).unwrap();
+            assert_eq!(
+                document.metadata["published"], "2026-09-04T18:12:01+08:00",
+                "{data}"
+            );
+            assert!(
+                document.markdown.contains("long enough"),
+                "{}",
+                document.markdown
+            );
+        }
+    }
+
+    #[test]
+    fn a_36kr_page_hydrated_by_script_is_read_from_its_state() {
+        let page = r#"<!DOCTYPE html><html><head><title>AI 基础设施演进观察 - 36氪</title></head><body>
+<div id="app"></div>
+<script>window.initialState={"articleDetail":{"articleDetailData":{"data":{
+"widgetTitle":"AI 基础设施演进观察",
+"authorName":"36氪研究院",
+"widgetContent":"<p>近年来本地文档解析引擎正在从 Python 迁移至原生 Rust。</p><h2>核心收益</h2><p>吞吐量提升 10 倍。</p>\u003cscript>alert(1)\u003c/script>",
+"publishTime":1735689600000
+}}}};</script></body></html>"#;
+        let document = extract_html(page, Some("https://36kr.com/p/2800000123456")).unwrap();
+        let markdown = &document.markdown;
+        assert!(markdown.starts_with("# AI 基础设施演进观察"), "{markdown}");
+        assert!(markdown.contains("36氪研究院 · 2025-01-01"), "{markdown}");
+        assert!(markdown.contains("## 核心收益"), "{markdown}");
+        assert!(markdown.contains("迁移至原生 Rust"), "{markdown}");
+        assert!(!markdown.contains("alert"), "{markdown}");
+        assert_eq!(document.metadata["author"], "36氪研究院");
+        assert_eq!(document.metadata["published"], "2025-01-01T08:00:00+08:00");
+    }
+
+    #[test]
+    fn a_cnblogs_code_block_drops_its_toolbar_and_keeps_its_brush_language() {
+        let page = r#"<!DOCTYPE html><html><head><title>Rust HTML - 博客园</title></head><body>
+<h1 id="cb_post_title_url">Rust HTML</h1>
+<div id="cnblogs_post_body">
+  <p>Intro text.</p>
+  <div class="cnblogs_code">
+    <div class="cnblogs_code_toolbar"><span class="cnblogs_code_copy"><a href="javascript:void(0);"><img src="//assets.cnblogs.com/images/copycode.gif" alt="复制代码" /></a></span></div>
+    <pre class="brush:csharp;gutter:true;">public class Parser {}</pre>
+    <div class="cnblogs_code_toolbar"><span class="cnblogs_code_copy"><a href="javascript:void(0);"><img src="//assets.cnblogs.com/images/copycode.gif" alt="复制代码" /></a></span></div>
+  </div>
+  <div class="cnblogs_code_collapse">View Code</div>
+  <pre class="brush: python; gutter: false">print(1)</pre>
+  <pre class="toothbrush:rust">plain()</pre>
+  <p>Outro text.</p>
+</div></body></html>"#;
+        let document = extract_html(page, Some("https://www.cnblogs.com/demo/p/1.html")).unwrap();
+        let markdown = &document.markdown;
+        assert!(
+            markdown.contains("```csharp\npublic class Parser {}\n```"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("```python\nprint(1)\n```"), "{markdown}");
+        assert!(markdown.contains("```\nplain()\n```"), "{markdown}");
+        for chrome in ["复制代码", "copycode.gif", "View Code"] {
+            assert!(!markdown.contains(chrome), "{chrome}: {markdown}");
+        }
+
+        // Filename captions in `.cnblogs_code_collapse` must be kept.
+        let named = r#"<!DOCTYPE html><html><head><title>Named - 博客园</title></head><body>
+<h1 id="cb_post_title_url">Named</h1>
+<div id="cnblogs_post_body">
+  <div class="cnblogs_code_collapse">main.c</div>
+  <pre class="brush:c">int main(void) { return 0; }</pre>
+</div></body></html>"#;
+        let doc = extract_html(named, Some("https://www.cnblogs.com/demo/p/2.html")).unwrap();
+        assert!(doc.markdown.contains("main.c"), "{}", doc.markdown);
+    }
+
+    #[test]
+    fn kr36_title_only_article_shell_falls_back_to_hydrated_widget_content() {
+        let html = r#"<!DOCTYPE html><html><head><title>36Kr Story</title></head><body>
+            <article><h1>Story</h1></article>
+            <script>window.initialState = {"articleDetail":{"articleDetailData":{"data":{
+                "widgetTitle":"Full Hydrated Story",
+                "authorName":"Reporter",
+                "publishTime":1735689600000,
+                "widgetContent":"<p>This hydrated paragraph contains far more than forty words of genuine reporting about developer tools, benchmarks, compiler pipelines, memory safety, and production reliability across modern cloud and desktop systems so that a title-only server shell never suppresses the actual article body when rendering 36Kr pages.</p>"
+            }}}};</script>
+        </body></html>"#;
+        let doc = extract_html(html, Some("https://36kr.com/p/999999")).unwrap();
+        assert!(
+            doc.markdown.contains("Full Hydrated Story")
+                && doc
+                    .markdown
+                    .contains("genuine reporting about developer tools"),
+            "{}",
+            doc.markdown
+        );
     }
 }

@@ -35,89 +35,150 @@ fn is_visible_in_tree(element: ElementRef<'_>) -> bool {
         .any(is_non_content_or_hidden)
 }
 
+fn is_visible_top_pre(pre: ElementRef<'_>) -> bool {
+    !is_non_content_or_hidden(pre)
+        && !pre
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .enumerate()
+            .any(|(depth, a)| {
+                is_non_content_or_hidden(a) || (depth >= 1 && a.value().name() == "pre")
+            })
+}
+
+/// Whether some ancestor of `element` (skipping the nearest `skip` ones) is a `<pre>`.
+fn has_pre_ancestor(element: ElementRef<'_>, skip: usize) -> bool {
+    element
+        .ancestors()
+        .skip(skip)
+        .filter_map(ElementRef::wrap)
+        .any(|a| a.value().name() == "pre")
+}
+
+fn selector_once(
+    cell: &'static std::sync::OnceLock<scraper::Selector>,
+    query: &str,
+) -> &'static scraper::Selector {
+    cell.get_or_init(|| super::super::selector(query))
+}
+
 /// Structural check: a document whose body is `<pre>` + `<pre class="newpage">`
 /// containing `rfcmarkup` `<span class="h1..h6">` headings, no normal
 /// `<h1>`/`<h2>` article headings outside `<pre>`, and no substantial visible
 /// article prose outside `<pre>`.
 pub(super) fn is_rfcmarkup_document(document: &Html) -> bool {
+    static NEWPAGE: std::sync::OnceLock<scraper::Selector> = std::sync::OnceLock::new();
+    static TOP_HEADINGS: std::sync::OnceLock<scraper::Selector> = std::sync::OnceLock::new();
+    static PRE_HEADINGS: std::sync::OnceLock<scraper::Selector> = std::sync::OnceLock::new();
+    static PRE_GREY: std::sync::OnceLock<scraper::Selector> = std::sync::OnceLock::new();
     let root = document.root_element();
     if !root
-        .select(&super::super::selector("pre.newpage"))
+        .select(selector_once(&NEWPAGE, "pre.newpage"))
         .any(is_visible_in_tree)
     {
         return false;
     }
     // Normal HTML articles with visible `<h1>`/`<h2>` outside `<pre>` are not rfcmarkup.
-    for el in root.select(&super::super::selector("h1, h2")) {
-        if !is_visible_in_tree(el) {
-            continue;
-        }
-        if !el
-            .ancestors()
-            .filter_map(ElementRef::wrap)
-            .any(|a| a.value().name() == "pre")
-        {
+    // Headings inside `<pre>` never decide this, so test that cheap walk first
+    // and only check visibility for the rare heading outside every `<pre>`.
+    for el in root.select(selector_once(&TOP_HEADINGS, "h1, h2")) {
+        if !has_pre_ancestor(el, 0) && is_visible_in_tree(el) {
             return false;
         }
     }
-    let mut heading_spans = 0usize;
+    // Headings are legacy `<span class="h1..h6">` or, on `datatracker.ietf.org`,
+    // real `<h1>`..`<h6>` elements inside the `<pre>`. Running page footers
+    // (`<span class="grey">… [Page N]</span>`) also mark an RFC whose pages
+    // carry few or only deep headings (RFC 791 has only `<h3>`s).
+    let mut headings = 0usize;
     let mut has_top_heading = false;
-    for span in root.select(&super::super::selector(
-        "pre span.h1, pre span.h2, pre span.h3, pre span.h4, pre span.h5, pre span.h6",
+    for heading in root.select(selector_once(
+        &PRE_HEADINGS,
+        "pre span.h1, pre span.h2, pre span.h3, pre span.h4, pre span.h5, pre span.h6, \
+         pre h1, pre h2, pre h3, pre h4, pre h5, pre h6",
     )) {
-        if !is_visible_in_tree(span) {
+        if !is_visible_in_tree(heading) {
             continue;
         }
-        heading_spans += 1;
-        if span.value().class_names().any(|c| matches!(c, "h1" | "h2")) {
+        headings += 1;
+        if matches!(heading_level(heading), Some(1 | 2)) {
             has_top_heading = true;
         }
-        if heading_spans >= 2 && has_top_heading {
+        if headings >= 2 && has_top_heading {
             break;
         }
     }
-    if heading_spans < 2 || !has_top_heading {
-        return false;
+    if headings < 2 || !has_top_heading {
+        let page_footers = root
+            .select(selector_once(&PRE_GREY, "pre span.grey"))
+            .filter(|span| is_page_footer(span) && is_visible_in_tree(*span))
+            .take(2)
+            .count();
+        if page_footers < 2 {
+            return false;
+        }
     }
     // Reject ordinary articles that embed an RFC excerpt alongside substantial
     // visible body prose outside `<pre>`.
+    // Count the prose outside `<pre>` first: it is usually tiny, and only when
+    // it reaches 40 words do the `<pre>` words need counting at all, and then
+    // only until they reach four times the outside prose.
     if let Some(body) = first(root, "body") {
-        let mut pre_words = 0usize;
         let mut outside_words = 0usize;
-        let mut stack: Vec<(ElementRef<'_>, bool)> = vec![(body, false)];
-        while let Some((el, in_pre)) = stack.pop() {
+        let mut pres: Vec<ElementRef<'_>> = Vec::new();
+        let mut stack: Vec<ElementRef<'_>> = vec![body];
+        while let Some(el) = stack.pop() {
             if is_non_content_or_hidden(el) {
                 continue;
             }
             let tag = el.value().name();
-            if !in_pre && (matches!(tag, "nav" | "header" | "footer") || has_class(el, "noprint")) {
+            if matches!(tag, "nav" | "header" | "footer") || has_class(el, "noprint") {
                 continue;
             }
-            let now_in_pre = in_pre || tag == "pre";
+            if tag == "pre" {
+                pres.push(el);
+                continue;
+            }
             for child in el.children() {
                 match child.value() {
-                    Node::Text(text) => {
-                        let words = super::super::count_words(text);
-                        if now_in_pre {
-                            pre_words += words;
-                        } else {
-                            outside_words += words;
-                        }
-                    }
-                    Node::Element(_) => {
-                        if let Some(child_el) = ElementRef::wrap(child) {
-                            stack.push((child_el, now_in_pre));
-                        }
-                    }
+                    Node::Text(text) => outside_words += super::super::count_words(text),
+                    Node::Element(_) => stack.extend(ElementRef::wrap(child)),
                     _ => {}
                 }
             }
         }
-        if outside_words >= 40 && outside_words.saturating_mul(4) > pre_words {
-            return false;
+        if outside_words >= 40 {
+            let needed = outside_words.saturating_mul(4);
+            if count_pre_words_up_to(&pres, needed) < needed {
+                return false;
+            }
         }
     }
     true
+}
+
+/// Visible words inside the given `<pre>` subtrees, counted until `limit`.
+fn count_pre_words_up_to(pres: &[ElementRef<'_>], limit: usize) -> usize {
+    let mut words = 0usize;
+    let mut stack: Vec<ElementRef<'_>> = pres.to_vec();
+    while let Some(el) = stack.pop() {
+        if is_non_content_or_hidden(el) {
+            continue;
+        }
+        for child in el.children() {
+            match child.value() {
+                Node::Text(text) => {
+                    words += super::super::count_words(text);
+                    if words >= limit {
+                        return words;
+                    }
+                }
+                Node::Element(_) => stack.extend(ElementRef::wrap(child)),
+                _ => {}
+            }
+        }
+    }
+    words
 }
 
 #[derive(Debug, Default)]
@@ -135,8 +196,10 @@ struct RfcLine {
 }
 
 impl RfcLine {
+    /// Every text path marks `saw_grey`/`saw_non_grey` exactly when it
+    /// appends non-whitespace, so a line with neither is all whitespace.
     fn is_blank(&self) -> bool {
-        self.raw.trim().is_empty()
+        !(self.saw_grey || self.saw_non_grey)
     }
 
     fn is_running_chrome(&self) -> bool {
@@ -145,6 +208,145 @@ impl RfcLine {
 
     fn indent(&self) -> usize {
         self.raw.bytes().take_while(|&b| b == b' ').count()
+    }
+}
+
+/// A running page footer such as `Shafranovich   Informational   [Page 2]`.
+fn is_page_footer(span: &ElementRef<'_>) -> bool {
+    let mut text = String::new();
+    for piece in span.text() {
+        text.push_str(piece);
+        if text.len() > 512 {
+            return false;
+        }
+    }
+    ends_with_page_marker(&text)
+}
+
+/// Whether a line ends with an RFC page marker such as `[Page 12]` or `[Page iii]`.
+fn ends_with_page_marker(text: &str) -> bool {
+    let text = text.trim_end();
+    text.ends_with(']')
+        && text.rfind("[Page ").is_some_and(|at| {
+            let number = &text[at + "[Page ".len()..text.len() - 1];
+            !number.is_empty() && number.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
+/// Lines of running page chrome that `<span class="grey">` does not mark.
+/// Older RFCs (RFC 791) alternate left/right page headers, and the HTML greys
+/// only some of them: a page's last line ending in `[Page N]` is its footer,
+/// and a short block opening a page (or repeating a page opening elsewhere) is
+/// its header when its first line is grey or opens other pages too.
+fn unmarked_page_chrome(lines: &[RfcLine], page_starts: &[usize]) -> Vec<bool> {
+    let mut drop = vec![false; lines.len()];
+    let first_non_blank = |from: usize, to: usize| (from..to).find(|&i| !lines[i].is_blank());
+    let key = |line: &RfcLine| collapse_internal_spaces(&line.raw);
+    // The first line of every page, and how many pages open with it.
+    let mut openers: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let bounds: Vec<(usize, usize)> = page_starts
+        .iter()
+        .enumerate()
+        .map(|(n, &start)| {
+            (
+                start,
+                page_starts.get(n + 1).copied().unwrap_or(lines.len()),
+            )
+        })
+        .collect();
+    for &(start, end) in &bounds {
+        if let Some(i) = first_non_blank(start, end)
+            && lines[i].heading_level.is_none()
+        {
+            *openers.entry(key(&lines[i])).or_default() += 1;
+        }
+        // Footer: the page's last non-blank line.
+        if let Some(i) = (start..end).rev().find(|&i| !lines[i].is_blank())
+            && lines[i].heading_level.is_none()
+            && ends_with_page_marker(&lines[i].raw)
+        {
+            drop[i] = true;
+        }
+    }
+    // Looked up for every block start: reuse one key buffer, and skip the
+    // lookup entirely when no page opener repeats.
+    let any_repeat = openers.values().any(|&count| count >= 2);
+    let key_buf = std::cell::RefCell::new(String::new());
+    let repeats = |line: &RfcLine| {
+        if !any_repeat {
+            return false;
+        }
+        let mut buf = key_buf.borrow_mut();
+        collapse_internal_spaces_into(&line.raw, &mut buf);
+        openers.get(buf.as_str()).is_some_and(|&count| count >= 2)
+    };
+    // A blank-delimited block of at most three plain lines within `limit`,
+    // bounded to 4 lines so pathological `<pre class="newpage">` inputs stay O(n).
+    let header_block = |first: usize, limit: usize| -> Option<usize> {
+        let scan_end = limit.min(first.saturating_add(4));
+        let end = (first..scan_end).find(|&i| lines[i].is_blank())?;
+        (end - first <= 3
+            && (first..end).all(|i| lines[i].heading_level.is_none() && !is_toc_line(&lines[i])))
+        .then_some(end)
+    };
+    for &(start, end) in &bounds {
+        let Some(first) = first_non_blank(start, end) else {
+            continue;
+        };
+        let first_grey = lines[first].is_running_chrome();
+        let first_repeats = repeats(&lines[first]);
+        if !first_grey && !first_repeats {
+            continue;
+        }
+        if let Some(block_end) = header_block(first, end) {
+            if first_repeats {
+                drop[first..block_end].fill(true);
+            } else {
+                // Only drop subsequent non-grey lines after a grey page opener when
+                // they are also grey or repeating page-header lines, never prose.
+                for i in first..block_end {
+                    if lines[i].is_running_chrome() || repeats(&lines[i]) {
+                        drop[i] = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if first_grey {
+            drop[first] = true;
+        }
+    }
+    // A page break inside one `<pre>`: a block of two or three lines that
+    // opens with a repeating page header.
+    let mut i = 0;
+    while i < lines.len() {
+        let starts_block = !lines[i].is_blank() && (i == 0 || lines[i - 1].is_blank());
+        if starts_block
+            && !drop[i]
+            && repeats(&lines[i])
+            && let Some(block_end) = header_block(i, lines.len())
+            && block_end - i >= 2
+        {
+            drop[i..block_end].fill(true);
+            i = block_end;
+            continue;
+        }
+        i += 1;
+    }
+    drop
+}
+
+/// The level of an `<h1>`..`<h6>` element or a `<span class="h1..h6">`.
+fn heading_level(element: ElementRef<'_>) -> Option<u8> {
+    match element.value().name() {
+        "h1" => Some(1),
+        "h2" => Some(2),
+        "h3" => Some(3),
+        "h4" => Some(4),
+        "h5" => Some(5),
+        "h6" => Some(6),
+        "span" => span_heading_level(element),
+        _ => None,
     }
 }
 
@@ -210,6 +412,15 @@ impl WalkBudget {
     }
 }
 
+/// RFC lines run to 72 columns: size a fresh line once instead of growing it
+/// through several reallocations.
+fn reserve_line(line: &mut RfcLine, incoming: usize) {
+    if line.raw.capacity() == 0 {
+        line.raw.reserve(incoming.max(80));
+        line.html.reserve(incoming.max(96));
+    }
+}
+
 fn push_text_lines(
     lines: &mut Vec<RfcLine>,
     text: &str,
@@ -225,6 +436,7 @@ fn push_text_lines(
             continue;
         }
         let line = lines.last_mut().expect("at least one line");
+        reserve_line(line, seg.len());
         let before = line.html.len();
         line.raw.push_str(seg);
         escaped(seg, &mut line.html);
@@ -326,8 +538,10 @@ fn walk_pre_children(
                         walk_pre_children(el, lines, next, base, budget);
                     }
                     "a" => {
-                        let is_selflink =
-                            has_class(el, "selflink") || state.heading_level.is_some();
+                        let raw_href = el.value().attribute("href").map(str::trim);
+                        let is_selflink = has_class(el, "selflink")
+                            || (state.heading_level.is_some()
+                                && raw_href.is_none_or(|h| h.is_empty() || h.starts_with('#')));
                         if is_selflink {
                             if let Some(id) = el.value().attribute("id") {
                                 let line = lines.last_mut().expect("at least one line");
@@ -370,6 +584,7 @@ fn walk_pre_children(
                                     continue;
                                 }
                                 let line = lines.last_mut().expect("at least one line");
+                                reserve_line(line, seg.len());
                                 line.raw.push_str(seg);
                                 if !seg.trim().is_empty() {
                                     if state.in_grey {
@@ -402,6 +617,21 @@ fn walk_pre_children(
                     "br" => {
                         let _ = budget.push_line(lines, RfcLine::default());
                     }
+                    // `datatracker.ietf.org` writes headings as real elements in the
+                    // `<pre>`: each one is a line of its own.
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        if !lines.last().is_some_and(RfcLine::is_blank)
+                            && !budget.push_line(lines, RfcLine::default())
+                        {
+                            return;
+                        }
+                        let mut next = state;
+                        next.heading_level = heading_level(el);
+                        walk_pre_children(el, lines, next, base, budget);
+                        if !budget.exceeded {
+                            let _ = budget.push_line(lines, RfcLine::default());
+                        }
+                    }
                     _ => walk_pre_children(el, lines, state, base, budget),
                 }
             }
@@ -411,7 +641,19 @@ fn walk_pre_children(
 }
 
 fn collapse_internal_spaces(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    collapse_internal_spaces_into(s, &mut out);
+    out
+}
+
+fn collapse_internal_spaces_into(s: &str, out: &mut String) {
+    out.clear();
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
 }
 
 fn is_unnumbered_section_heading(line: &RfcLine) -> bool {
@@ -467,32 +709,33 @@ fn looks_like_preformatted_block(block: &[&RfcLine]) -> bool {
     if block.is_empty() || block.iter().any(|l| l.has_link) {
         return false;
     }
-    let non_empty: Vec<&RfcLine> = block.iter().copied().filter(|l| !l.is_blank()).collect();
-    if non_empty.is_empty() {
+    let non_empty = || block.iter().copied().filter(|l| !l.is_blank());
+    let non_empty_count = non_empty().count();
+    if non_empty_count == 0 {
         return false;
     }
     // ASCII diagrams / tables / borders.
-    let diagram_lines = non_empty
-        .iter()
+    let diagram_lines = non_empty()
         .filter(|l| {
             let t = l.raw.trim();
-            t.contains("+---")
-                || t.contains("---+")
-                || t.contains("+===")
+            // Every diagram marker needs a `+` or a `|`: most prose has neither.
+            let (plus, pipes) = t.bytes().fold((false, 0usize), |(plus, pipes), b| {
+                (plus || b == b'+', pipes + usize::from(b == b'|'))
+            });
+            (plus && (t.contains("+---") || t.contains("---+") || t.contains("+===")))
                 || (t.starts_with('|') && t.ends_with('|'))
-                || t.chars().filter(|&c| c == '|').count() >= 2
+                || pipes >= 2
         })
         .count();
     if diagram_lines >= 2 {
         return true;
     }
     // Indented code / JSON / ABNF / grammar examples (indent >= 6 or ABNF `rule = ...`).
-    let min_indent = non_empty.iter().map(|l| l.indent()).min().unwrap_or(0);
+    let min_indent = non_empty().map(|l| l.indent()).min().unwrap_or(0);
     if min_indent >= 6 {
         return true;
     }
-    let abnf_or_code = non_empty
-        .iter()
+    let abnf_or_code = non_empty()
         .filter(|l| {
             let t = l.raw.trim();
             (t.contains(" = ") && !t.ends_with('.'))
@@ -502,20 +745,18 @@ fn looks_like_preformatted_block(block: &[&RfcLine]) -> bool {
                 || t.contains("DQUOTE")
         })
         .count();
-    abnf_or_code >= 2 && abnf_or_code * 2 >= non_empty.len()
+    abnf_or_code >= 2 && abnf_or_code * 2 >= non_empty_count
 }
 
 fn looks_like_header_metadata_block(block: &[&RfcLine]) -> bool {
-    let non_empty: Vec<&RfcLine> = block.iter().copied().filter(|l| !l.is_blank()).collect();
-    !non_empty.is_empty()
-        && non_empty.iter().any(|l| {
-            let t = l.raw.trim();
-            t.starts_with("Request for Comments:")
-                || t.starts_with("Category:")
-                || t.starts_with("Network Working Group")
-                || t.starts_with("Internet Engineering Task Force")
-                || t.starts_with("ISSN:")
-        })
+    block.iter().filter(|l| !l.is_blank()).any(|l| {
+        let t = l.raw.trim();
+        t.starts_with("Request for Comments:")
+            || t.starts_with("Category:")
+            || t.starts_with("Network Working Group")
+            || t.starts_with("Internet Engineering Task Force")
+            || t.starts_with("ISSN:")
+    })
 }
 
 fn should_bridge_page_break(prev: &RfcLine, next: &RfcLine) -> bool {
@@ -529,7 +770,8 @@ fn should_bridge_page_break(prev: &RfcLine, next: &RfcLine) -> bool {
     {
         return false;
     }
-    if prev.indent() != 3 || next.indent() != 3 {
+    // Body text is indented three spaces (two in some older RFCs such as RFC 791).
+    if prev.indent() != next.indent() || !matches!(prev.indent(), 2 | 3) {
         return false;
     }
     let pt = prev.raw.trim_end();
@@ -552,41 +794,79 @@ fn emit_heading(out: &mut String, level: u8, id: Option<&str>, html: &str) {
     }
     out.push('>');
     // Collapse multiple spaces (e.g. `1.  Introduction` -> `1. Introduction`) while preserving HTML tags.
-    let collapsed = collapse_html_spaces(html.trim());
-    out.push_str(&collapsed);
+    push_collapsed_html(html.trim(), out);
     out.push_str("</h");
     out.push((b'0' + lvl) as char);
     out.push('>');
 }
 
-fn collapse_html_spaces(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
+/// Append `html` with runs of whitespace outside tags collapsed to one space,
+/// trimmed at both ends; returns whether anything was appended.
+fn push_collapsed_html(html: &str, out: &mut String) -> bool {
+    /// `char::is_whitespace` over ASCII (it includes vertical tab).
+    fn ascii_space(b: u8) -> bool {
+        matches!(b, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ')
+    }
+    let start = out.len();
+    let bytes = html.as_bytes();
     let mut in_tag = false;
     let mut prev_space = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                prev_space = false;
-                out.push(ch);
+    // A collapsed space is written only once a later character follows it,
+    // so leading and trailing spaces never reach `out`.
+    let mut pending_space = false;
+    let flush = |out: &mut String, pending: &mut bool| {
+        if std::mem::take(pending) && out.len() > start {
+            out.push(' ');
+        }
+    };
+    let mut at = 0;
+    while at < bytes.len() {
+        let b = bytes[at];
+        match b {
+            b'<' | b'>' => {
+                flush(out, &mut pending_space);
+                in_tag = b == b'<';
+                if in_tag {
+                    prev_space = false;
+                }
+                out.push(b as char);
+                at += 1;
             }
-            '>' => {
-                in_tag = false;
-                out.push(ch);
-            }
-            c if !in_tag && c.is_whitespace() => {
-                if !prev_space {
-                    out.push(' ');
+            0x80.. => {
+                let ch = html[at..].chars().next().unwrap_or_default();
+                at += ch.len_utf8();
+                if !in_tag && ch.is_whitespace() {
+                    pending_space |= !prev_space;
                     prev_space = true;
+                } else {
+                    flush(out, &mut pending_space);
+                    prev_space = false;
+                    out.push(ch);
                 }
             }
-            c => {
+            _ if !in_tag && ascii_space(b) => {
+                pending_space |= !prev_space;
+                prev_space = true;
+                at += 1;
+            }
+            _ => {
+                // Copy the whole run of plain ASCII up to the next byte that
+                // changes state; runs end on ASCII, so on char boundaries.
+                let end = bytes[at..]
+                    .iter()
+                    .position(|&b| matches!(b, b'<' | b'>' | 0x80..) || (!in_tag && ascii_space(b)))
+                    .map_or(bytes.len(), |n| at + n);
+                flush(out, &mut pending_space);
                 prev_space = false;
-                out.push(c);
+                out.push_str(&html[at..end]);
+                at = end;
             }
         }
     }
-    out.trim().to_owned()
+    // Whitespace kept verbatim inside an unterminated tag is trimmed too.
+    let kept = out[start..].trim_end().len();
+    out.truncate(start + kept);
+    out.len() > start
 }
 
 fn emit_block(out: &mut String, block: &[&RfcLine]) {
@@ -603,7 +883,7 @@ fn emit_block(out: &mut String, block: &[&RfcLine]) {
             if i > 0 {
                 out.push_str("<br>");
             }
-            out.push_str(&collapse_html_spaces(&line.html));
+            push_collapsed_html(&line.html, out);
         }
         out.push_str("</p>");
         return;
@@ -614,7 +894,7 @@ fn emit_block(out: &mut String, block: &[&RfcLine]) {
             if i > 0 {
                 out.push_str("<br>");
             }
-            out.push_str(&collapse_html_spaces(&line.html));
+            push_collapsed_html(&line.html, out);
         }
         out.push_str("</p>");
         return;
@@ -635,14 +915,14 @@ fn emit_block(out: &mut String, block: &[&RfcLine]) {
         }
         if !lead.is_empty() {
             out.push_str("<p>");
-            out.push_str(&collapse_html_spaces(&lead.join(" ")));
+            push_collapsed_html(&lead.join(" "), out);
             out.push_str("</p>");
         }
         if !items.is_empty() {
             out.push_str("<ul>");
             for item in items {
                 out.push_str("<li>");
-                out.push_str(&collapse_html_spaces(&item));
+                push_collapsed_html(&item, out);
                 out.push_str("</li>");
             }
             out.push_str("</ul>");
@@ -673,22 +953,21 @@ fn emit_block(out: &mut String, block: &[&RfcLine]) {
     }
     // Standard prose paragraph (join soft line wraps; preserve hyphenated line breaks cleanly).
     out.push_str("<p>");
-    let mut joined = String::new();
+    let start = out.len();
     for line in block {
-        let piece = collapse_html_spaces(&line.html);
-        if piece.is_empty() {
-            continue;
-        }
-        if !joined.is_empty() {
-            if joined.ends_with('-') && !joined.ends_with(" -") && !joined.ends_with("--") {
-                // Keep RFC hyphenated terms like `comma-` + `separated` without introducing a space.
-            } else {
-                joined.push(' ');
+        let mark = out.len();
+        if mark > start {
+            let joined = &out[start..];
+            // Keep RFC hyphenated terms like `comma-` + `separated` without introducing a space.
+            if !(joined.ends_with('-') && !joined.ends_with(" -") && !joined.ends_with("--")) {
+                out.push(' ');
             }
         }
-        joined.push_str(&piece);
+        if !push_collapsed_html(&line.html, out) {
+            // An empty piece adds neither itself nor a separator.
+            out.truncate(mark);
+        }
     }
-    out.push_str(&joined);
     out.push_str("</p>");
 }
 
@@ -698,25 +977,22 @@ pub(super) fn read(document: &Html, address: Option<&Url>) -> Option<Article> {
     }
     let root = document.root_element();
     let mut all_lines: Vec<RfcLine> = Vec::new();
+    let mut page_starts: Vec<usize> = Vec::new();
     let mut budget = WalkBudget::new();
-    for pre in root.select(&super::super::selector("pre")) {
+    static PRE: std::sync::OnceLock<scraper::Selector> = std::sync::OnceLock::new();
+    for pre in root.select(selector_once(&PRE, "pre")) {
         if budget.exceeded {
             return None;
         }
-        if !is_visible_in_tree(pre) {
-            continue;
-        }
-        // Ignore nested `<pre>` if any ever appeared.
-        if pre
-            .ancestors()
-            .skip(1)
-            .filter_map(ElementRef::wrap)
-            .any(|a| a.value().name() == "pre")
-        {
+        // One walk to the root decides both: the `<pre>` and every ancestor are
+        // visible, and it is not nested in another `<pre>` (beyond its parent).
+        // Descendants are then checked one element at a time while walking.
+        if !is_visible_top_pre(pre) {
             continue;
         }
         let is_newpage = has_class(pre, "newpage");
         let start_idx = all_lines.len();
+        page_starts.push(start_idx);
         if !budget.push_line(
             &mut all_lines,
             RfcLine {
@@ -745,11 +1021,12 @@ pub(super) fn read(document: &Html, address: Option<&Url>) -> Option<Article> {
     let mut title_parts: Vec<String> = Vec::new();
     let mut cleaned: Vec<RfcLine> = Vec::with_capacity(all_lines.len().min(4096));
     let mut pending_page_break = false;
-    for mut line in all_lines {
+    let unmarked_chrome = unmarked_page_chrome(&all_lines, &page_starts);
+    for (mut line, chrome) in all_lines.into_iter().zip(unmarked_chrome) {
         if line.starts_page {
             pending_page_break = true;
         }
-        if line.is_running_chrome() {
+        if chrome || line.is_running_chrome() {
             continue;
         }
         if line.heading_level == Some(1) {
@@ -784,7 +1061,13 @@ pub(super) fn read(document: &Html, address: Option<&Url>) -> Option<Article> {
         super::text_at(root, "title")?
     };
 
-    let mut body = String::with_capacity(cleaned.len().saturating_mul(64).min(256 * 1024));
+    // Markup adds little to the lines' own HTML: size the body for all of it.
+    let body_estimate = cleaned
+        .iter()
+        .map(|l| l.html.len() + 1)
+        .sum::<usize>()
+        .saturating_add(4096);
+    let mut body = String::with_capacity(body_estimate);
     let mut block: Vec<&RfcLine> = Vec::new();
     for line in &cleaned {
         if let Some(level) = line.heading_level {
@@ -819,6 +1102,105 @@ pub(super) fn read(document: &Html, address: Option<&Url>) -> Option<Article> {
 mod tests {
     use super::*;
     use crate::formats::html::extract_html;
+
+    /// The original allocate-then-trim collapse, kept as the reference.
+    fn reference_collapse(html: &str) -> String {
+        let mut out = String::new();
+        let (mut in_tag, mut prev_space) = (false, false);
+        for ch in html.chars() {
+            match ch {
+                '<' => {
+                    in_tag = true;
+                    prev_space = false;
+                    out.push(ch);
+                }
+                '>' => {
+                    in_tag = false;
+                    out.push(ch);
+                }
+                c if !in_tag && c.is_whitespace() => {
+                    if !prev_space {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                }
+                c => {
+                    prev_space = false;
+                    out.push(c);
+                }
+            }
+        }
+        out.trim().to_owned()
+    }
+
+    #[test]
+    fn streaming_html_space_collapse_matches_reference() {
+        let cases = [
+            "",
+            "   ",
+            "  1.  Introduction  ",
+            "a \u{a0}\u{2003} b\u{a0}",
+            "x\u{0b}\u{0c}\r\n\ty",
+            "<a href=\"#s 1\">  RFC  3261 </a>  and   <a href=\"x\">y</a> ",
+            "a > b  >  c",
+            "comma-  separated\u{3000}全角  文字",
+            "<a href=\"x\n\">",
+            "  <b>bold</b>  ",
+        ];
+        for case in cases {
+            let mut out = String::from("prefix ");
+            let wrote = push_collapsed_html(case, &mut out);
+            let expected = reference_collapse(case);
+            assert_eq!(&out["prefix ".len()..], expected, "{case:?}");
+            assert_eq!(wrote, !expected.is_empty(), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn prose_gate_counts_pre_words_only_as_far_as_needed() {
+        let prose = "word ".repeat(50);
+        let rfc = |pre_words: usize| {
+            format!(
+                r#"<html><body><p>{prose}</p>
+<pre><span class="h1">Title</span>
+<span class="h2">1. Intro</span> {}</pre>
+<pre class="newpage"><span class="h2">2. More</span></pre></body></html>"#,
+                "w ".repeat(pre_words)
+            )
+        };
+        // Outside prose (50 words) beats a quarter of the `<pre>` words.
+        assert!(!is_rfcmarkup_document(&Html::parse_document(&rfc(100))));
+        // `<pre>` words reach four times the outside prose: still an RFC.
+        assert!(is_rfcmarkup_document(&Html::parse_document(&rfc(400))));
+    }
+
+    #[test]
+    fn hidden_descendants_of_a_visible_pre_stay_out() {
+        let html = r##"<!doctype html><html><head><title>RFC 9998</title></head><body>
+<pre><span class="h1">Visible Title</span>
+
+   Visible lead <span hidden>secret-span</span>text.
+   More <span aria-hidden="true">secret-aria</span>prose <script>secret()</script>here.
+</pre>
+<pre class="newpage"><span class="h2"><a class="selflink" id="section-1" href="#section-1">1</a>. Section</span>
+
+   Body.</pre>
+</body></html>"##;
+        let doc = extract_html(html, Some("https://www.rfc-editor.org/rfc/rfc9998.html")).unwrap();
+        assert!(
+            doc.markdown.contains("Visible lead text."),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("More prose here."),
+            "{}",
+            doc.markdown
+        );
+        for secret in ["secret-span", "secret-aria", "secret()"] {
+            assert!(!doc.markdown.contains(secret), "{}", doc.markdown);
+        }
+    }
 
     #[test]
     fn converts_rfcmarkup_pre_document_with_headings_links_and_bridged_pages() {
@@ -976,5 +1358,127 @@ Abstract
             "{}",
             doc.markdown
         );
+    }
+
+    #[test]
+    fn converts_datatracker_heading_elements_inside_pre() {
+        // `datatracker.ietf.org/doc/html/rfcNNNN`: headings are real `<h1>`..`<h6>`
+        // elements inside the `<pre>`, around page chrome outside it.
+        let html = r##"<!doctype html><html><head><title>RFC 2045 - MIME Part One</title></head><body>
+<nav class="navbar"><a href="/">Datatracker</a></nav>
+<div class="rfcmarkup"><pre>Network Working Group                                          N. Freed
+Request for Comments: 2045                                     Innosoft
+
+                 <h1>Multipurpose Internet Mail Extensions</h1>
+                            <h1>(MIME) Part One:</h1>
+
+<h2><a class="selflink" id="section-1" href="#section-1">1</a>.  Introduction</h2>
+
+   This document references <a href="/doc/html/rfc822">RFC 822</a> and continues
+
+<span class="grey">Freed &amp; Borenstein          Standards Track                     [Page 1]</span></pre>
+<pre class="newpage"><hr class="noprint" id="page-2"><span class="grey"><a href="/doc/html/rfc2045">RFC 2045</a>                Internet Message Bodies            November 1996</span>
+
+   across the page boundary.
+
+<h3><a class="selflink" id="section-1.1" href="#section-1.1">1.1</a>.  Motivation</h3>
+
+   Motivation text.
+<h3 style="display:none">Hidden Heading</h3>
+<span class="grey">Freed &amp; Borenstein          Standards Track                     [Page 2]</span></pre></div>
+<div class="d-print-none">Sidebar</div>
+</body></html>"##;
+        let parsed = Html::parse_document(html);
+        assert!(is_rfcmarkup_document(&parsed));
+        let doc = extract_html(html, Some("https://datatracker.ietf.org/doc/html/rfc2045"))
+            .expect("convert datatracker rfc");
+        let md = &doc.markdown;
+        assert!(
+            md.starts_with("# Multipurpose Internet Mail Extensions (MIME) Part One:"),
+            "{md}"
+        );
+        assert!(md.contains("\n## 1. Introduction\n"), "{md}");
+        assert!(md.contains("\n### 1.1. Motivation\n"), "{md}");
+        assert!(
+            md.contains("[RFC 822](https://datatracker.ietf.org/doc/html/rfc822) and continues across the page boundary."),
+            "{md}"
+        );
+        assert!(md.contains("Motivation text."), "{md}");
+        assert!(!md.contains("[Page"), "{md}");
+        assert!(!md.contains("November 1996"), "{md}");
+        assert!(!md.contains("Hidden Heading"), "{md}");
+        assert!(!md.contains("```"), "{md}");
+
+        // RFC 791 has only `<h3>`s: its running `[Page N]` footers mark it. Its
+        // even pages carry unmarked (not grey) running headers and footers.
+        let deep_only = r##"<html><head><title>RFC 791 - Internet Protocol</title></head><body><div class="rfcmarkup"><pre>
+  Intro text of an old RFC.
+
+<span class="grey">                                                                [Page 1]</span></pre>
+<pre class="newpage"><hr class="noprint" id="page-2"><span class="grey">                                   September 1981</span>
+Internet Protocol
+Introduction
+
+
+<h3><a class="selflink" id="section-1.1" href="#section-1.1">1.1</a>.  Motivation</h3>
+
+  The Internet Protocol is designed for use in interconnected systems
+  of networks and continues on
+
+[Page 2]</pre>
+<pre class="newpage"><hr class="noprint" id="page-3">
+September 1981
+                                                       Internet Protocol
+                                                            Introduction
+
+
+  the next page without a break.
+
+<span class="grey">                                                                [Page 3]</span></pre></div></body></html>"##;
+        let parsed = Html::parse_document(deep_only);
+        assert!(is_rfcmarkup_document(&parsed));
+        let doc = extract_html(
+            deep_only,
+            Some("https://datatracker.ietf.org/doc/html/rfc791"),
+        )
+        .expect("convert rfc 791");
+        let md = &doc.markdown;
+        assert!(md.contains("### 1.1. Motivation"), "{md}");
+        assert!(
+            md.contains("systems of networks and continues on the next page without a break."),
+            "{md}"
+        );
+        assert!(!md.contains("[Page"), "{md}");
+        assert!(!md.contains("September 1981"), "{md}");
+        assert!(!md.contains("Introduction"), "{md}");
+    }
+
+    #[test]
+    fn rfc_headings_keep_external_links_and_grey_openers_preserve_prose() {
+        let html = r##"<!DOCTYPE html><html><head><title>RFC 2046</title></head><body><div class="content">
+<pre>
+<span class="h1">Multipurpose Internet Mail Extensions</span>
+
+<span class="h4"><a class="selflink" id="section-5.2.1" href="#section-5.2.1">5.2.1</a>.  <a href="./rfc822">RFC822</a> Subtype</span>
+
+   Opening paragraph of section 5.2.1.
+
+<span class="grey">Freed &amp; Borenstein          Standards Track                     [Page 1]</span></pre>
+<pre class="newpage"><hr class="noprint" id="page-2"><span class="grey">RFC 2046                   Media Types                     November 1996</span>
+   Ordinary prose immediately after a grey page opener must survive.
+
+<span class="grey">Freed &amp; Borenstein          Standards Track                     [Page 2]</span></pre></div></body></html>"##;
+        let doc = extract_html(html, Some("https://datatracker.ietf.org/doc/html/rfc2046"))
+            .expect("convert rfc 2046");
+        let md = &doc.markdown;
+        assert!(
+            md.contains("[RFC822](https://datatracker.ietf.org/doc/html/rfc822)"),
+            "external link inside RFC heading must be preserved:\n{md}"
+        );
+        assert!(
+            md.contains("Ordinary prose immediately after a grey page opener must survive."),
+            "ordinary prose after a grey page opener must survive:\n{md}"
+        );
+        assert!(!md.contains("[Page"), "{md}");
     }
 }

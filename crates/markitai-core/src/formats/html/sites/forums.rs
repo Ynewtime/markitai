@@ -503,8 +503,37 @@ pub(super) fn read_discourse(document: &Html, address: Option<&Url>) -> Option<A
     if !generator.starts_with("Discourse") {
         return None;
     }
-    let post_sel = super::super::selector(".topic-post");
-    let posts: Vec<ElementRef<'_>> = root.select(&post_sel).collect();
+    fn is_visible(el: ElementRef<'_>) -> bool {
+        !std::iter::once(el)
+            .chain(el.ancestors().filter_map(ElementRef::wrap))
+            .any(super::super::is_hidden)
+    }
+    fn first_visible<'a>(scope: ElementRef<'a>, query: &str) -> Option<ElementRef<'a>> {
+        scope
+            .select(&super::super::selector(query))
+            .find(|el| is_visible(*el))
+    }
+    // The Ember app's `.topic-post`s, or, in the server-rendered crawler view,
+    // `.topic-body.crawler-post`s (meta in `.crawler-post-meta`, text in
+    // `.post[itemprop="text"]`).
+    let mut posts: Vec<ElementRef<'_>> = root
+        .select(&super::super::selector(".topic-post"))
+        .filter(|post| is_visible(*post))
+        .collect();
+    let crawler = posts.is_empty();
+    if crawler {
+        posts = root
+            .select(&super::super::selector(".crawler-post"))
+            .filter(|post| {
+                // Visible and not a post quoted or nested in another.
+                is_visible(*post)
+                    && !post
+                        .ancestors()
+                        .filter_map(ElementRef::wrap)
+                        .any(|a| has_class(a, "crawler-post"))
+            })
+            .collect();
+    }
     if posts.is_empty() {
         return None;
     }
@@ -522,11 +551,13 @@ pub(super) fn read_discourse(document: &Html, address: Option<&Url>) -> Option<A
             })
         })
         .filter(|t| !t.is_empty())
+        .or_else(|| text_at(root, "#topic-title h1"))
         .or_else(|| text_at(root, "h1"))
         .or_else(|| meta_content(document, "og:title"))?;
 
     let site_name = meta_content(document, "og:site_name").unwrap_or_else(|| "Discourse".into());
-    let category = text_at(root, ".badge-category__name");
+    let category = text_at(root, ".badge-category__name")
+        .or_else(|| text_at(root, "#topic-title .category-name"));
     let tags: Vec<String> = root
         .select(&super::super::selector("a.discourse-tag"))
         .filter_map(|el| {
@@ -557,6 +588,8 @@ pub(super) fn read_discourse(document: &Html, address: Option<&Url>) -> Option<A
                     })
             })
             .or_else(|| text_at(post, ".names .username"))
+            .or_else(|| text_at(post, "[itemprop=\"author\"] [itemprop=\"name\"]"))
+            .or_else(|| text_at(post, ".crawler-post-meta .creator"))
             .unwrap_or_default()
     };
 
@@ -578,7 +611,9 @@ pub(super) fn read_discourse(document: &Html, address: Option<&Url>) -> Option<A
     };
 
     let content_of = |post: ElementRef<'_>| -> String {
-        first(post, ".cooked")
+        first_visible(post, ".cooked")
+            .or_else(|| first_visible(post, ".post[itemprop=\"text\"]"))
+            .or_else(|| crawler.then(|| first_visible(post, ".post")).flatten())
             .map(|cooked| clean_children(cooked, Dialect::Discourse))
             .unwrap_or_default()
     };
@@ -588,6 +623,14 @@ pub(super) fn read_discourse(document: &Html, address: Option<&Url>) -> Option<A
         .copied()
         .find(|p| has_class(*p, "topic-owner"))
         .or_else(|| posts.first().copied());
+
+    let published = published.or_else(|| {
+        op.and_then(|op_post| first(op_post, "time[datetime]"))
+            .and_then(|t| t.value().attribute("datetime"))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    });
 
     let mut body = String::new();
     let mut op_author = None;
@@ -608,12 +651,29 @@ pub(super) fn read_discourse(document: &Html, address: Option<&Url>) -> Option<A
         if !substantial(&content_html) {
             continue;
         }
+        // The crawler view names a post's address and likes in `meta`s that
+        // are its own children (the author's `meta[itemprop=url]` is nested).
+        let own_meta = |prop: &str| {
+            post.children()
+                .filter_map(ElementRef::wrap)
+                .filter(|child| child.value().name() == "meta")
+                .find(|child| child.value().attribute("itemprop") == Some(prop))
+                .and_then(|child| child.value().attribute("content"))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
         let permalink = first(*post, "a.post-date[href]")
             .and_then(|a| a.value().attribute("href"))
+            .or_else(|| own_meta("url"))
             .map(|href| resolve_href(href, address, ""))
             .unwrap_or_default();
         let likes = text_at(*post, "button.like-count")
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                own_meta("upvoteCount")
+                    .filter(|count| *count != "0")
+                    .map(str::to_owned)
+            })
             .map(|s| format!("{s} likes"))
             .unwrap_or_default();
         replies.push(CommentEntry {
@@ -716,12 +776,12 @@ pub(super) fn read_lwn(document: &Html) -> Option<Article> {
             .or_else(|| byline_text.split_once("By "))
             .map(|(_, rest)| rest)?;
         let cut = after_by
-            .split(['—', '–', '\n', '(', ';'])
+            .split(['—', '–', '\n', '(', ';', '[', ']'])
             .next()
             .unwrap_or(after_by);
         let cut = cut.split("Posted").next().unwrap_or(cut);
         let cut = cut.split(" - ").next().unwrap_or(cut);
-        let cleaned = cut.trim().trim_matches(['.', ',', ':']).trim();
+        let cleaned = cut.trim().trim_matches(['.', ',', ':', '[', ']']).trim();
         (!cleaned.is_empty()).then(|| cleaned.to_owned())
     });
     let published = parse_lwn_date(&byline_text);
@@ -968,6 +1028,75 @@ mod tests {
     }
 
     #[test]
+    fn discourse_crawler_view_extracts_op_and_replies_with_authors_and_dates() {
+        // The server-rendered page Discourse sends to clients without JavaScript.
+        let html = r##"<!DOCTYPE html><html><head><title>HTML parser benchmarks - Forum</title>
+            <meta name="generator" content="Discourse 2026.12.0-latest - https://github.com/discourse/discourse">
+            <meta property="og:site_name" content="Rust Users Forum"></head><body>
+            <header><a href="/">Forum home chrome</a></header>
+            <div id="main-outlet" class="wrap" role="main">
+              <div id="topic-title"><h1><a href="/t/html-parser-benchmarks/123456">HTML parser benchmarks</a></h1>
+                <div class="topic-category"><span class='category-name' itemprop='name'>help</span></div></div>
+              <div itemscope itemtype="https://schema.org/DiscussionForumPosting">
+                <div id='post_1' class='topic-body crawler-post'>
+                  <div class='crawler-post-meta'>
+                    <span class="creator" itemprop="author" itemscope><a rel='nofollow' href='https://forum.test/u/ferris'><span itemprop="name">ferris</span></a>
+                      <meta itemprop='url' content='https://forum.test/u/ferris'></span>
+                    <span class="crawler-post-infos"><time datetime='2026-03-10T08:30:00Z' class='post-time'>March 10, 2026</time><span itemprop="position">1</span></span>
+                  </div>
+                  <div class='post' itemprop="text"><p>How fast is html5ever on large documents?</p>
+                    <pre><code class="lang-rust">let doc = Html::parse_document(input);</code></pre></div>
+                  <div class='crawler-linkback-list'><div><a href="https://forum.test/t/other/1">Linkback chrome</a></div></div>
+                </div>
+                <div id='post_2' itemprop="comment" class='topic-body crawler-post'>
+                  <div class='crawler-post-meta'>
+                    <span class="creator" itemprop="author" itemscope><a rel='nofollow' href='https://forum.test/u/corrode'><span itemprop="name">corrode</span></a>
+                      <meta itemprop='url' content='https://forum.test/u/corrode'></span>
+                    <span class="crawler-post-infos"><time itemprop="datePublished" datetime='2026-03-11T09:15:00Z' class='post-time'>March 11, 2026</time><span itemprop="position">2</span></span>
+                  </div>
+                  <div class='post' itemprop="text"><p>Avoiding repeated selector scans doubles throughput.</p></div>
+                  <meta itemprop='upvoteCount' content='4'><meta itemprop='url' content='https://forum.test/t/html-parser-benchmarks/123456/2'>
+                </div>
+              </div>
+              <div id="related-topics"><h3>Related topics</h3><table><tr><td>Related chrome</td></tr></table></div>
+            </div></body></html>"##;
+        let doc = extract_html(
+            html,
+            Some("https://forum.test/t/html-parser-benchmarks/123456"),
+        )
+        .unwrap();
+        let md = &doc.markdown;
+        assert!(md.starts_with("# HTML parser benchmarks"), "{md}");
+        assert!(md.contains("ferris · help · 2026-03-10"), "{md}");
+        assert!(
+            md.contains("How fast is html5ever on large documents?"),
+            "{md}"
+        );
+        assert!(
+            md.contains("```rust\nlet doc = Html::parse_document(input);\n```"),
+            "{md}"
+        );
+        assert!(md.contains("## Replies"), "{md}");
+        assert!(md.contains("**corrode**"), "{md}");
+        assert!(md.contains("2026-03-11"), "{md}");
+        assert!(md.contains("4 likes"), "{md}");
+        assert!(
+            md.contains("https://forum.test/t/html-parser-benchmarks/123456/2"),
+            "{md}"
+        );
+        assert!(
+            md.contains("Avoiding repeated selector scans doubles throughput."),
+            "{md}"
+        );
+        for chrome in ["Forum home chrome", "Linkback chrome", "Related chrome"] {
+            assert!(!md.contains(chrome), "{chrome}: {md}");
+        }
+        assert_eq!(doc.metadata["author"], "ferris");
+        assert_eq!(doc.metadata["category"], "help");
+        assert_eq!(doc.metadata["site"], "Rust Users Forum");
+    }
+
+    #[test]
     fn lwn_article_and_nested_comment_boxes_render_cleanly() {
         let html = r#"<html><body>
             <div class="PageHeadline"><h1>Linux Scheduler Improvements</h1></div>
@@ -1016,6 +1145,83 @@ mod tests {
         );
         assert_eq!(doc.metadata["author"], "Jonathan Corbet");
         assert_eq!(doc.metadata["site"], "LWN.net");
+    }
+
+    #[test]
+    fn discourse_hidden_crawler_posts_and_hidden_post_bodies_are_omitted() {
+        let html = r#"<html><head><meta name="generator" content="Discourse 3.4.0"></head><body>
+            <div id="topic-title"><h1>Visible topic</h1></div>
+            <div class="topic-body crawler-post" hidden>
+              <div class="crawler-post-meta"><span itemprop="author"><span itemprop="name">ghost</span></span></div>
+              <div class="post" itemprop="text"><p>Secret hidden OP</p></div>
+            </div>
+            <div class="topic-body crawler-post">
+              <div class="crawler-post-meta"><span itemprop="author"><span itemprop="name">alice</span></span></div>
+              <div class="post" itemprop="text" style="display:none"><p>Secret hidden body</p></div>
+              <div class="post" itemprop="text"><p>Public post body</p></div>
+            </div>
+        </body></html>"#;
+        let doc = extract_html(html, Some("https://forum.example.org/t/visible/1")).unwrap();
+        assert!(
+            doc.markdown.contains("Public post body"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("Secret hidden OP"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("Secret hidden body"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("ghost"), "{}", doc.markdown);
+    }
+
+    #[test]
+    fn lwn_bracketed_posted_byline_strips_brackets_and_keeps_version_links() {
+        // Long enough (>70 words) to exercise `furniture::beside_body` pruning
+        // for both leading and trailing inline links inside direct prose.
+        let html = r#"<html><body>
+            <div class="PageHeadline"><h1>Stable kernel updates</h1></div>
+            <div class="Byline">[Posted December 19, 2026 by corbet]</div>
+            <div class="ArticleText"><main>
+              Greg Kroah-Hartman has released the
+              <a href="/Articles/1115167/">7.3.10</a> and
+              <a href="/Articles/1115168/">6.18.69</a> stable kernel updates.
+              <p>These maintenance releases include important fixes across networking, filesystems,
+              memory management, block storage, scheduling, architecture support, and device drivers
+              for production deployments. Maintainers recommend upgrading promptly after testing on
+              representative hardware, especially for systems running long-term support branches
+              with untrusted network workloads and multi-tenant container environments. Detailed
+              shortlogs and individual subsystem patches are available through the kernel archive
+              and mailing list summaries for every supported stable tree this week.</p>
+              See also <a href="/Articles/1115169/">6.12.71</a> for older branches.
+            </main></div>
+        </body></html>"#;
+        let doc = extract_html(html, Some("https://lwn.net/Articles/1115200/")).unwrap();
+        assert_eq!(doc.metadata["author"], "corbet");
+        assert!(
+            doc.markdown
+                .contains("[7.3.10](https://lwn.net/Articles/1115167/)"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("[6.18.69](https://lwn.net/Articles/1115168/)"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("[6.12.71](https://lwn.net/Articles/1115169/)"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("corbet]"), "{}", doc.markdown);
     }
 
     #[test]

@@ -347,7 +347,7 @@ pub(super) fn feed_link(link: ElementRef<'_>) -> bool {
 fn feed_icon(element: ElementRef<'_>) -> bool {
     element.value().name() == "a"
         && feed_link(element)
-        && super::count_words(&super::plain(element)) == 0
+        && super::count_element_words_capped(element, 1) == 0
 }
 
 /// The most words a poll's prompt has ("Was this page helpful?").
@@ -715,7 +715,152 @@ fn boilerplate_ui_leaf(element: ElementRef<'_>) -> bool {
     if !matches!(element.value().name(), "p" | "div" | "span") {
         return false;
     }
-    if element
+    // Zero-allocation fast path: normalize trimmed text directly into a stack
+    // buffer and reject on the very first non-whitespace character if it cannot
+    // open any known UI boilerplate phrase or numeric social counter.
+    let mut buf = [0u8; 256];
+    let mut len = 0usize;
+    let mut need_space = false;
+    for chunk in element.text() {
+        for ch in chunk.chars() {
+            if ch.is_whitespace() {
+                if len > 0 {
+                    need_space = true;
+                }
+                continue;
+            }
+            if len == 0 {
+                let valid_first = matches!(
+                    ch,
+                    '0'..='9'
+                        | ','
+                        | 'a'
+                        | 'A'
+                        | 'c'
+                        | 'C'
+                        | 'l'
+                        | 'L'
+                        | 'o'
+                        | 'O'
+                        | 'p'
+                        | 'P'
+                        | 'r'
+                        | 'R'
+                        | 's'
+                        | 'S'
+                        | 't'
+                        | 'T'
+                        | '©'
+                );
+                if !valid_first {
+                    return false;
+                }
+            } else if need_space {
+                if len + 1 > 220 {
+                    return false;
+                }
+                buf[len] = b' ';
+                len += 1;
+                need_space = false;
+            }
+            if ch.is_ascii() {
+                if len + 1 > 220 {
+                    return false;
+                }
+                buf[len] = (ch as u8).to_ascii_lowercase();
+                len += 1;
+            } else {
+                let mut enc = [0u8; 4];
+                let s = ch.encode_utf8(&mut enc);
+                if len + s.len() > 220 {
+                    return false;
+                }
+                buf[len..len + s.len()].copy_from_slice(s.as_bytes());
+                len += s.len();
+            }
+        }
+    }
+    if len == 0 {
+        return false;
+    }
+    // SAFETY: `buf[..len]` was written exclusively from ASCII bytes and `char::encode_utf8`.
+    let norm = std::str::from_utf8(&buf[..len]).unwrap_or_default();
+    let matched = if matches!(
+        norm,
+        "loading..."
+            | "loading…"
+            | "leave a comment"
+            | "leave a reply"
+            | "share this article"
+            | "share this post"
+            | "copy link"
+            | "copied!"
+            | "copied to clipboard"
+            | "sign in to comment"
+            | "log in to comment"
+            | "listen to this article"
+            | "listen to this story"
+            | "audio version"
+            | "read our comment policy"
+            | "pinned"
+    ) {
+        true
+    } else {
+        let word_count = norm.split(' ').count();
+        if word_count <= 32
+            && (norm.starts_with("this article originally appeared in ")
+                || norm.starts_with("this story originally appeared in ")
+                || norm.starts_with("this piece originally appeared in ")
+                || norm.starts_with("a version of this article appeared in ")
+                || norm.starts_with("a version of this story appeared in ")
+                || norm.starts_with("originally published in ")
+                || norm.starts_with("originally published on ")
+                || norm.starts_with("originally appeared in ")
+                || norm.starts_with("originally appeared on ")
+                || norm.starts_with("thank you for being part of our community")
+                || norm.starts_with("thank you for joining our community")
+                || (norm.starts_with("affiliate links")
+                    && (norm.contains("earn") || norm.contains("commission")))
+                || (word_count <= 16
+                    && (norm.starts_with("© ")
+                        || norm.starts_with("©20")
+                        || norm.starts_with("copyright ©")
+                        || norm.starts_with("copyright 20")
+                        || norm.starts_with("copyright 19"))))
+        {
+            true
+        } else if len <= 64 {
+            // Pure social engagement counter: `<digits> likes|comments|shares|retweets|reposts|restacks`.
+            let mut parts = norm.split(' ');
+            matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(num), Some(unit), None)
+                    if !num.is_empty()
+                        && num.bytes().all(|b| b.is_ascii_digit() || b == b',')
+                        && matches!(
+                            unit,
+                            "like"
+                                | "likes"
+                                | "comment"
+                                | "comments"
+                                | "share"
+                                | "shares"
+                                | "retweet"
+                                | "retweets"
+                                | "repost"
+                                | "reposts"
+                                | "restack"
+                                | "restacks"
+                        )
+            )
+        } else {
+            false
+        }
+    };
+    if !matched {
+        return false;
+    }
+    !element
         .descendants()
         .skip(1)
         .filter_map(ElementRef::wrap)
@@ -744,91 +889,6 @@ fn boilerplate_ui_leaf(element: ElementRef<'_>) -> bool {
                     | "math"
             )
         })
-    {
-        return false;
-    }
-    let raw: String = element.text().collect();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 220 {
-        return false;
-    }
-    let norm = trimmed
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    if matches!(
-        norm.as_str(),
-        "loading..."
-            | "loading…"
-            | "leave a comment"
-            | "leave a reply"
-            | "share this article"
-            | "share this post"
-            | "copy link"
-            | "copied!"
-            | "copied to clipboard"
-            | "sign in to comment"
-            | "log in to comment"
-            | "listen to this article"
-            | "listen to this story"
-            | "audio version"
-            | "read our comment policy"
-            | "pinned"
-    ) {
-        return true;
-    }
-    let word_count = norm.split_whitespace().count();
-    if word_count <= 32
-        && (norm.starts_with("this article originally appeared in ")
-            || norm.starts_with("this story originally appeared in ")
-            || norm.starts_with("this piece originally appeared in ")
-            || norm.starts_with("a version of this article appeared in ")
-            || norm.starts_with("a version of this story appeared in ")
-            || norm.starts_with("originally published in ")
-            || norm.starts_with("originally published on ")
-            || norm.starts_with("originally appeared in ")
-            || norm.starts_with("originally appeared on ")
-            || norm.starts_with("thank you for being part of our community")
-            || norm.starts_with("thank you for joining our community")
-            || (norm.starts_with("affiliate links")
-                && (norm.contains("earn") || norm.contains("commission")))
-            || (word_count <= 16
-                && (norm.starts_with("© ")
-                    || norm.starts_with("©20")
-                    || norm.starts_with("copyright ©")
-                    || norm.starts_with("copyright 20")
-                    || norm.starts_with("copyright 19"))))
-    {
-        return true;
-    }
-    if trimmed.len() > 64 {
-        return false;
-    }
-    // Pure social engagement counter: `<digits> likes|comments|shares|retweets|reposts|restacks`.
-    let mut parts = norm.split_whitespace();
-    if let (Some(num), Some(unit), None) = (parts.next(), parts.next(), parts.next())
-        && !num.is_empty()
-        && num.bytes().all(|b| b.is_ascii_digit() || b == b',')
-        && matches!(
-            unit,
-            "like"
-                | "likes"
-                | "comment"
-                | "comments"
-                | "share"
-                | "shares"
-                | "retweet"
-                | "retweets"
-                | "repost"
-                | "reposts"
-                | "restack"
-                | "restacks"
-        )
-    {
-        return true;
-    }
-    false
 }
 
 fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
@@ -1367,56 +1427,86 @@ pub(super) fn discarded(facts: &Facts, element: ElementRef<'_>) -> bool {
 /// recommendation and share rails, newsletter and cookie boxes, tables of
 /// contents, disclaimers. They only weigh the choice of region; nothing is
 /// removed for its name.
-const FURNITURE_WORDS: &[&str] = &[
-    "recommend",
-    "recommended",
-    "recommendations",
-    "related",
-    "share",
-    "sharing",
-    "social",
-    "newsletter",
-    "newsletters",
-    "subscribe",
-    "subscription",
-    "disclaimer",
-    "disclaimers",
-    "promo",
-    "sponsor",
-    "sponsored",
-    "advert",
-    "advertisement",
-    "cookie",
-    "cookies",
-    "toc",
-    "breadcrumb",
-    "breadcrumbs",
-    "pagination",
-    "sidebar",
-    "widget",
-    "footer",
-    "signup",
-    // A comment thread beside an article (`#comments`, `comments-area`).
-    "comment",
-    "comments",
-    // Google's and Yahoo's markers for text that is not the page's content.
-    "nocontent",
-];
+#[inline]
+fn is_furniture_word(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let len = bytes.len();
+    if !(3..=15).contains(&len) {
+        return false;
+    }
+    match bytes[0].to_ascii_lowercase() {
+        b'a' => {
+            (len == 6 && word.eq_ignore_ascii_case("advert"))
+                || (len == 13 && word.eq_ignore_ascii_case("advertisement"))
+        }
+        b'b' => {
+            (len == 10 && word.eq_ignore_ascii_case("breadcrumb"))
+                || (len == 11 && word.eq_ignore_ascii_case("breadcrumbs"))
+        }
+        b'c' => {
+            (len == 6 && word.eq_ignore_ascii_case("cookie"))
+                || (len == 7
+                    && (word.eq_ignore_ascii_case("cookies")
+                        || word.eq_ignore_ascii_case("comment")))
+                || (len == 8 && word.eq_ignore_ascii_case("comments"))
+        }
+        b'd' => {
+            (len == 10 && word.eq_ignore_ascii_case("disclaimer"))
+                || (len == 11 && word.eq_ignore_ascii_case("disclaimers"))
+        }
+        b'f' => len == 6 && word.eq_ignore_ascii_case("footer"),
+        b'n' => {
+            (len == 9 && word.eq_ignore_ascii_case("nocontent"))
+                || (len == 10 && word.eq_ignore_ascii_case("newsletter"))
+                || (len == 11 && word.eq_ignore_ascii_case("newsletters"))
+        }
+        b'p' => {
+            (len == 5 && word.eq_ignore_ascii_case("promo"))
+                || (len == 10 && word.eq_ignore_ascii_case("pagination"))
+        }
+        b'r' => {
+            (len == 7 && word.eq_ignore_ascii_case("related"))
+                || (len == 9 && word.eq_ignore_ascii_case("recommend"))
+                || (len == 11 && word.eq_ignore_ascii_case("recommended"))
+                || (len == 15 && word.eq_ignore_ascii_case("recommendations"))
+        }
+        b's' => match len {
+            5 => word.eq_ignore_ascii_case("share"),
+            6 => word.eq_ignore_ascii_case("social") || word.eq_ignore_ascii_case("signup"),
+            7 => {
+                word.eq_ignore_ascii_case("sharing")
+                    || word.eq_ignore_ascii_case("sponsor")
+                    || word.eq_ignore_ascii_case("sidebar")
+            }
+            9 => word.eq_ignore_ascii_case("subscribe") || word.eq_ignore_ascii_case("sponsored"),
+            12 => word.eq_ignore_ascii_case("subscription"),
+            _ => false,
+        },
+        b't' => len == 3 && word.eq_ignore_ascii_case("toc"),
+        b'w' => len == 6 && word.eq_ignore_ascii_case("widget"),
+        _ => false,
+    }
+}
 
 /// Whether a class or id name, split into words at `-`, `_` and spaces,
 /// names page furniture.
 pub(super) fn furniture(element: ElementRef<'_>) -> bool {
-    ["class", "id"].iter().any(|attribute| {
-        element.value().attribute(attribute).is_some_and(|value| {
-            value
+    let value = element.value();
+    if value.attrs.is_empty() {
+        return false;
+    }
+    for (key, val) in &value.attrs {
+        if key.prefix.is_none()
+            && key.ns.is_empty()
+            && matches!(&*key.local, "class" | "id")
+            && val
                 .split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_'))
-                .any(|word| {
-                    FURNITURE_WORDS
-                        .iter()
-                        .any(|furniture| word.eq_ignore_ascii_case(furniture))
-                })
-        })
-    })
+                .any(is_furniture_word)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a class or id names a featured comment set into an article: a top,
@@ -1674,6 +1764,13 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
         let ancillary = ancillary_parent || ancillary(facts, element);
         let score = if ancillary {
             0
+        } else if element.value().name() == "math" {
+            // Treat MathML equations as atomic scored leaves without pushing
+            // tens of thousands of `<mrow>`/`<mi>`/`<mo>` nodes onto `nodes`.
+            element
+                .text()
+                .map(|text| text.trim().len())
+                .fold(0usize, usize::saturating_add)
         } else {
             element
                 .children()
@@ -1698,6 +1795,9 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
         });
         if element.value().name() == "body" {
             body = Some(index);
+        }
+        if element.value().name() == "math" {
+            continue;
         }
         let content_parent = if matches!(kind, Kind::Content | Kind::Readme | Kind::Discussion) {
             Some(index)
@@ -1737,7 +1837,8 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
         .map_or(fallback, |(index, _)| index);
     let in_root = |index: usize| index >= root && index < nodes[root].end;
     // Explicit repository documentation and the complete issue viewer keep
-    // their content together; an isolated comment's markdown-body is not one.
+    // their content together; an isolated comment's markdown-body or a small
+    // embedded repo card nested inside a larger `<article>` is not one.
     if let Some((_, node)) = nodes
         .iter()
         .enumerate()
@@ -1745,6 +1846,10 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
             in_root(*index)
                 && node.score > 0
                 && matches!(node.kind, Kind::Readme | Kind::Discussion)
+                && node.content_parent.is_none_or(|parent| {
+                    !in_root(parent)
+                        || nodes[parent].score.saturating_mul(2) <= node.score.saturating_mul(3)
+                })
         })
         .max_by_key(|(_, node)| node.score)
     {
@@ -1914,6 +2019,18 @@ mod tests {
         assert_eq!(select(&document).value().attribute("id"), Some("story"));
         assert!(excluded(element(&document, ".injected-story-block")));
         assert!(!excluded(element(&document, "#story")));
+    }
+
+    #[test]
+    fn embedded_markdown_body_card_inside_larger_article_does_not_hijack_selection() {
+        let body = prose(8);
+        let document = Html::parse_document(&format!(
+            r#"<body><main><article id="article-show-container"><h1>Help us build a resource API</h1>{body}<div class="ltag_github-readme-tag"><article class="markdown-body entry-content" itemprop="text"><h2>Repo</h2><p>Short readme card.</p></article></div><p>Closing call for contributors.</p></article></main></body>"#
+        ));
+        assert_eq!(
+            select(&document).value().attribute("id"),
+            Some("article-show-container")
+        );
     }
 
     #[test]

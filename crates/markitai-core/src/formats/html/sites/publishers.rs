@@ -22,10 +22,10 @@ use url::Url;
 pub(super) fn read_medium(document: &Html, address: Option<&Url>) -> Option<Article> {
     let root = document.root_element();
     let metered = first(root, "article.meteredContent");
-    let has_story_title = first(root, r#"[data-testid="storyTitle"]"#).is_some();
+    let story_title = text_at(root, r#"[data-testid="storyTitle"]"#);
     // Do not hijack Medium profile/tag listing pages carrying multiple `<article>` preview cards.
     if metered.is_none()
-        && !has_story_title
+        && story_title.is_none()
         && root
             .select(&super::super::selector("article"))
             .nth(1)
@@ -50,7 +50,7 @@ pub(super) fn read_medium(document: &Html, address: Option<&Url>) -> Option<Arti
         return None;
     }
 
-    let title = text_at(root, r#"[data-testid="storyTitle"]"#)
+    let title = story_title
         .or_else(|| text_at(article, "h1"))
         .or_else(|| meta_content(document, "og:title"))?;
     let subtitle = text_at(root, ".pw-subtitle-paragraph");
@@ -135,50 +135,103 @@ pub(super) fn is_medium_chrome(element: ElementRef<'_>) -> bool {
     {
         return true;
     }
-    // Topic tag pills ("Claude Code +", "Genai +", ...) outside prose paragraphs.
-    if is_medium_tag_pill(element) {
-        return true;
+    // Only inspect a link's surroundings if its destination looks like a widget.
+    match value.name() {
+        "a" => {
+            return value.attribute("href").is_some_and(|href| {
+                href.contains("medium.com/plans")
+                    || (is_medium_tag_href(href) && is_medium_tag_pill(element))
+            });
+        }
+        "h1" => {
+            // Article::build emits the title. Keep later headings, and a first
+            // section heading that differs from a separately supplied story title.
+            let Some(article) = element
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .find(|a| a.value().name() == "article")
+            else {
+                return false;
+            };
+            if super::super::inside(article).find(|el| el.value().name() == "h1") != Some(element) {
+                return false;
+            }
+            let root = article
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .last()
+                .unwrap_or(article);
+            return text_at(root, r#"[data-testid="storyTitle"]"#)
+                .is_none_or(|title| title == text_of(element));
+        }
+        "p" | "span" | "label" | "h2" | "h3" => return medium_leaf_label(element),
+        "div" | "section" | "aside" => {}
+        _ => return false,
     }
-    // Subscription promo links & their tight div wrappers.
-    if value.name() == "a"
-        && value
-            .attribute("href")
-            .is_some_and(|h| h.contains("medium.com/plans"))
-    {
-        return true;
+
+    // Look for immediate widget signals before running subtree checks. Ordinary
+    // article wrappers and prose should cost only a walk of their direct children.
+    let mut subscribe = false;
+    for child in element.child_elements() {
+        match child.value().name() {
+            "a" if value.name() == "div"
+                && child
+                    .value()
+                    .attribute("href")
+                    .is_some_and(|href| href.contains("medium.com/plans")) =>
+            {
+                return is_isolated_medium_plans_wrapper(element);
+            }
+            "form" | "input" | "button" => subscribe = true,
+            "h2" | "h3" | "p"
+                if child
+                    .text()
+                    .any(|text| text.contains("stories in your inbox")) =>
+            {
+                subscribe = true
+            }
+            _ => {}
+        }
     }
-    if value.name() == "div"
-        && first(element, r#"a[href*="medium.com/plans"]"#).is_some()
-        && is_isolated_medium_plans_wrapper(element)
-    {
-        return true;
-    }
-    // In-article email subscribe / newsletter box (e.g. "Get <Author>'s stories
-    // in your inbox" + email input + Subscribe button + "Remember me for faster sign in").
-    if matches!(value.name(), "div" | "section" | "aside")
-        && element
-            .select(&super::super::selector(
-                "pre, table, blockquote, img, figure, ul, ol, h1",
-            ))
-            .next()
-            .is_none()
+    if subscribe
+        && first(element, "pre, table, blockquote, img, figure, ul, ol, h1").is_none()
         && is_medium_subscribe_box(element)
     {
         return true;
     }
-    // Leaf UI labels (Member-only story, Listen, Share, N min read, short date stamps).
-    if matches!(value.name(), "p" | "span" | "div" | "h2" | "h3" | "label")
-        && element
-            .select(&super::super::selector("img, pre, table, blockquote"))
-            .next()
-            .is_none()
-    {
-        let text = text_of(element);
-        if is_medium_ui_text(&text) {
-            return true;
-        }
+    value.name() == "div" && medium_leaf_label(element)
+}
+
+fn medium_leaf_label(element: ElementRef<'_>) -> bool {
+    if element.child_elements().next().is_some() {
+        return false;
     }
-    false
+    let mut parts = element.text();
+    let Some(text) = parts.next() else {
+        return false;
+    };
+    let text = text.trim();
+    if text.len() > 96 || parts.next().is_some() {
+        return false;
+    }
+    if is_medium_ui_text(text) {
+        return true;
+    }
+    // A date can be a changelog heading, including inside a nested span.
+    is_medium_date(text)
+        && !std::iter::once(element)
+            .chain(element.ancestors().filter_map(ElementRef::wrap))
+            .any(|el| matches!(el.value().name(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
+}
+
+fn is_medium_date(text: &str) -> bool {
+    static DATE: OnceLock<regex::Regex> = OnceLock::new();
+    (11..=12).contains(&text.len())
+        && DATE
+            .get_or_init(|| {
+                regex::Regex::new(r"^[A-Z][a-z]{2} \d{1,2}, \d{4}$").expect("static regex")
+            })
+            .is_match(text)
 }
 
 fn is_isolated_medium_plans_wrapper(element: ElementRef<'_>) -> bool {
@@ -352,7 +405,6 @@ fn has_non_link_prose(element: ElementRef<'_>) -> bool {
 }
 
 fn is_medium_tag_pill(element: ElementRef<'_>) -> bool {
-    let name = element.value().name();
     // Never strip inline links inside real prose contexts.
     if element.ancestors().filter_map(ElementRef::wrap).any(|anc| {
         matches!(
@@ -371,50 +423,11 @@ fn is_medium_tag_pill(element: ElementRef<'_>) -> bool {
     }) {
         return false;
     }
-    if name == "a"
-        && element
-            .value()
-            .attribute("href")
-            .is_some_and(is_medium_tag_href)
-    {
-        if element
-            .parent()
-            .and_then(ElementRef::wrap)
-            .is_some_and(has_non_link_prose)
-        {
-            return false;
-        }
-        let words = text_of(element).split_whitespace().count();
-        return words <= 5;
-    }
-    if matches!(name, "div" | "ul" | "li" | "section")
-        && element
-            .select(&super::super::selector(
-                "p, h1, h2, h3, h4, h5, h6, pre, table, blockquote, img, figure",
-            ))
-            .next()
-            .is_none()
-        && !has_non_link_prose(element)
-    {
-        let mut tag_links = 0usize;
-        let mut other_links = 0usize;
-        for a in element.select(&super::super::selector("a[href]")) {
-            if a.value().attribute("href").is_some_and(is_medium_tag_href)
-                && text_of(a).split_whitespace().count() <= 5
-            {
-                tag_links += 1;
-            } else {
-                other_links += 1;
-            }
-        }
-        if tag_links > 0
-            && other_links == 0
-            && text_of(element).split_whitespace().count() <= tag_links * 5 + 4
-        {
-            return true;
-        }
-    }
-    false
+    !element
+        .parent()
+        .and_then(ElementRef::wrap)
+        .is_some_and(has_non_link_prose)
+        && text_of(element).split_whitespace().count() <= 5
 }
 
 fn is_medium_ui_text(text: &str) -> bool {
@@ -451,7 +464,7 @@ fn is_medium_ui_text(text: &str) -> bool {
     if t.len() < 32 {
         static READ_TIME: OnceLock<regex::Regex> = OnceLock::new();
         let read_time = READ_TIME.get_or_init(|| {
-            regex::Regex::new(r"^(?:·\s*)?\d+\s+min\s+read$|^·\s*\d+\s*\w+\s+ago$|^[A-Z][a-z]{2}\s+\d{1,2},\s+\d{4}$")
+            regex::Regex::new(r"^(?:·\s*)?\d+\s+min\s+read$|^·\s*\d+\s*\w+\s+ago$")
                 .expect("static regex")
         });
         if read_time.is_match(t) {
@@ -790,6 +803,9 @@ pub(super) fn is_wikipedia_chrome(element: ElementRef<'_>) -> bool {
     ) {
         return true;
     }
+    if is_wikipedia_title_caption(element) {
+        return true;
+    }
     // Keep `.infobox` explicitly! Only strip Wikipedia editing, notice, navbox, and TOC chrome.
     let is_infobox = value.class_names().any(|c| c == "infobox");
     if is_infobox {
@@ -802,6 +818,9 @@ pub(super) fn is_wikipedia_chrome(element: ElementRef<'_>) -> bool {
                 | "navbox"
                 | "vertical-navbox"
                 | "sistersitebox"
+                | "side-box"
+                | "mw-authority-control"
+                | "dablink"
                 | "ambox"
                 | "mbox-small"
                 | "metadata"
@@ -814,8 +833,47 @@ pub(super) fn is_wikipedia_chrome(element: ElementRef<'_>) -> bool {
                 | "shortdescription"
                 | "mw-cite-backlink"
                 | "mw-indicators"
+                // Template navbar (`v · t · e` / `查 · 论 · 编`) links to the
+                // template's view, talk and edit pages, never article content.
+                | "navbar"
+                | "navbar-mini"
+                | "nv-view"
+                | "nv-talk"
+                | "nv-edit"
         )
     })
+}
+
+/// An infobox caption that only repeats the page title (`<caption
+/// class="infobox-title">XHBCD-FM</caption>` under `# XHBCD-FM`). Captions
+/// carrying footnote references stay so their notes keep an anchor.
+fn is_wikipedia_title_caption(element: ElementRef<'_>) -> bool {
+    let value = element.value();
+    if value.name() != "caption" {
+        return false;
+    }
+    // Modern infoboxes class the caption; older templates only class the table.
+    let in_infobox = value.class_names().any(|c| c == "infobox-title")
+        || element
+            .parent()
+            .and_then(ElementRef::wrap)
+            .is_some_and(|table| table.value().class_names().any(|c| c == "infobox"));
+    if !in_infobox {
+        return false;
+    }
+    if first(element, "sup").is_some() {
+        return false;
+    }
+    let caption = text_of(element);
+    if caption.is_empty() {
+        return false;
+    }
+    element
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .last()
+        .and_then(|root| text_at(root, "h1#firstHeading"))
+        .is_some_and(|title| title == caption)
 }
 
 // ---- NYTimes (`window.__preloadedData`) --------------------------------
@@ -865,42 +923,35 @@ fn sanitize_js_undefined_to_null(input: &str) -> String {
     String::from_utf8(out).expect("only ASCII tokens were spliced inside valid UTF-8")
 }
 
-fn render_nyt_inlines(inlines: Option<&Value>) -> String {
-    let Some(arr) = inlines.and_then(Value::as_array) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    for item in arr {
-        let raw = item.get("text").and_then(Value::as_str).unwrap_or("");
-        if raw.is_empty() {
-            continue;
-        }
-        let mut frag = String::new();
-        escaped(raw, &mut frag);
-        if let Some(formats) = item.get("formats").and_then(Value::as_array) {
-            for fmt in formats {
-                match fmt.get("__typename").and_then(Value::as_str).unwrap_or("") {
-                    "BoldFormat" => frag = format!("<strong>{frag}</strong>"),
-                    "ItalicFormat" => frag = format!("<em>{frag}</em>"),
-                    "LinkFormat" => {
-                        if let Some(url) = fmt
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                        {
-                            let mut href = String::new();
-                            escaped(url, &mut href);
-                            frag = format!("<a href=\"{href}\">{frag}</a>");
-                        }
+fn render_nyt_inline(item: &Value, out: &mut String) {
+    let raw = item.get("text").and_then(Value::as_str).unwrap_or("");
+    if raw.is_empty() {
+        return;
+    }
+    let mut frag = String::new();
+    escaped(raw, &mut frag);
+    if let Some(formats) = item.get("formats").and_then(Value::as_array) {
+        for fmt in formats {
+            match fmt.get("__typename").and_then(Value::as_str).unwrap_or("") {
+                "BoldFormat" => frag = format!("<strong>{frag}</strong>"),
+                "ItalicFormat" => frag = format!("<em>{frag}</em>"),
+                "LinkFormat" => {
+                    if let Some(url) = fmt
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    {
+                        let mut href = String::new();
+                        escaped(url, &mut href);
+                        frag = format!("<a href=\"{href}\">{frag}</a>");
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
-        out.push_str(&frag);
     }
-    out
+    out.push_str(&frag);
 }
 
 fn best_nyt_image_url(media: &Value) -> Option<&str> {
@@ -939,78 +990,14 @@ fn best_nyt_image_url(media: &Value) -> Option<&str> {
     None
 }
 
-pub(super) fn read_nytimes(document: &Html) -> Option<Article> {
-    let mut article_val = None;
-    for script in document.select(&super::super::selector("script:not([src])")) {
-        let raw: String = script.text().collect();
-        let mut cursor = raw.as_str();
-        while let Some(pos) = cursor.find("window.__preloadedData") {
-            let after_var = &cursor[pos + "window.__preloadedData".len()..];
-            let trimmed_eq = after_var.trim_start();
-            let Some(after_eq) = trimmed_eq.strip_prefix('=') else {
-                cursor = after_var;
-                continue;
-            };
-            let rhs = after_eq.trim_start();
-            if !rhs.starts_with('{') {
-                cursor = after_eq;
-                continue;
-            }
-            let sanitized = sanitize_js_undefined_to_null(rhs);
-            let mut stream = serde_json::Deserializer::from_str(&sanitized).into_iter::<Value>();
-            if let Some(Ok(json)) = stream.next()
-                && let Some(article) = json.pointer("/initialData/data/article")
-            {
-                article_val = Some(article.clone());
-                break;
-            }
-            cursor = after_eq;
-        }
-        if article_val.is_some() {
-            break;
-        }
-    }
-    let article = article_val?;
-    let blocks = article
-        .pointer("/sprinkledBody/content")
-        .or_else(|| article.pointer("/body/content"))
-        .and_then(Value::as_array)?;
-    if blocks.is_empty() {
-        return None;
-    }
-
+fn render_nyt_blocks(blocks: &[Value]) -> String {
     let mut body = String::new();
     for block in blocks {
-        let typename = block
+        let kind = block
             .get("__typename")
             .and_then(Value::as_str)
             .unwrap_or("");
-        match typename {
-            "ParagraphBlock" => {
-                let inner = render_nyt_inlines(block.get("content"));
-                if !inner.trim().is_empty() {
-                    body.push_str("<p>");
-                    body.push_str(&inner);
-                    body.push_str("</p>");
-                }
-            }
-            "Heading2Block" | "Heading3Block" | "Heading4Block" => {
-                let tag = match typename {
-                    "Heading2Block" => "h2",
-                    "Heading3Block" => "h3",
-                    _ => "h4",
-                };
-                let inner = render_nyt_inlines(block.get("content"));
-                if !inner.trim().is_empty() {
-                    body.push('<');
-                    body.push_str(tag);
-                    body.push('>');
-                    body.push_str(&inner);
-                    body.push_str("</");
-                    body.push_str(tag);
-                    body.push('>');
-                }
-            }
+        match kind {
             "ImageBlock" => {
                 if let Some(media) = block.get("media")
                     && let Some(src) = best_nyt_image_url(media)
@@ -1059,16 +1046,100 @@ pub(super) fn read_nytimes(document: &Html) -> Option<Article> {
                 }
             }
             "HeaderBasicBlock" | "Dropzone" => {}
+            _ if block["text"].is_string() && !block["content"].is_array() => {
+                render_nyt_inline(block, &mut body)
+            }
             _ => {
-                let inner = render_nyt_inlines(block.get("content"));
+                let tag = match kind {
+                    "Heading1Block" => "h1",
+                    "Heading2Block" => "h2",
+                    "Heading3Block" => "h3",
+                    "Heading4Block" => "h4",
+                    "Heading5Block" => "h5",
+                    "Heading6Block" => "h6",
+                    "ListBlock"
+                        if block["ordered"] == true
+                            || block["isOrdered"] == true
+                            || block["listType"]
+                                .as_str()
+                                .is_some_and(|t| t.eq_ignore_ascii_case("ordered")) =>
+                    {
+                        "ol"
+                    }
+                    "ListBlock" => "ul",
+                    "ListItemBlock" => "li",
+                    "BlockquoteBlock" | "PullquoteBlock" => "blockquote",
+                    _ => "p",
+                };
+                let Some(content) = block.get("content").and_then(Value::as_array) else {
+                    continue;
+                };
+                // List items and quotes can hold inline runs, nested blocks, or both.
+                let inner = if matches!(tag, "li" | "ul" | "ol" | "blockquote") {
+                    render_nyt_blocks(content)
+                } else {
+                    let mut text = String::new();
+                    for item in content {
+                        render_nyt_inline(item, &mut text);
+                    }
+                    text
+                };
                 if !inner.trim().is_empty() {
-                    body.push_str("<p>");
+                    body.push('<');
+                    body.push_str(tag);
+                    body.push('>');
                     body.push_str(&inner);
-                    body.push_str("</p>");
+                    body.push_str("</");
+                    body.push_str(tag);
+                    body.push('>');
                 }
             }
         }
     }
+    body
+}
+
+pub(super) fn read_nytimes(document: &Html) -> Option<Article> {
+    let mut article_val = None;
+    for script in document.select(&super::super::selector("script:not([src])")) {
+        let raw: String = script.text().collect();
+        let mut cursor = raw.as_str();
+        while let Some(pos) = cursor.find("window.__preloadedData") {
+            let after_var = &cursor[pos + "window.__preloadedData".len()..];
+            let trimmed_eq = after_var.trim_start();
+            let Some(after_eq) = trimmed_eq.strip_prefix('=') else {
+                cursor = after_var;
+                continue;
+            };
+            let rhs = after_eq.trim_start();
+            if !rhs.starts_with('{') {
+                cursor = after_eq;
+                continue;
+            }
+            let sanitized = sanitize_js_undefined_to_null(rhs);
+            let mut stream = serde_json::Deserializer::from_str(&sanitized).into_iter::<Value>();
+            if let Some(Ok(json)) = stream.next()
+                && let Some(article) = json.pointer("/initialData/data/article")
+            {
+                article_val = Some(article.clone());
+                break;
+            }
+            cursor = after_eq;
+        }
+        if article_val.is_some() {
+            break;
+        }
+    }
+    let article = article_val?;
+    let blocks = article
+        .pointer("/sprinkledBody/content")
+        .or_else(|| article.pointer("/body/content"))
+        .and_then(Value::as_array)?;
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let body = render_nyt_blocks(blocks);
     if !substantial(&body) {
         return None;
     }
@@ -1092,7 +1163,16 @@ pub(super) fn read_nytimes(document: &Html) -> Option<Article> {
                 .collect()
         })
         .unwrap_or_default();
-    let author = (!authors.is_empty()).then(|| authors.join(", "));
+    let author = (!authors.is_empty())
+        .then(|| authors.join(", "))
+        .or_else(|| {
+            let rendered = article
+                .pointer("/bylines/0/renderedRepresentation")?
+                .as_str()?
+                .trim();
+            let name = rendered.strip_prefix("By ").unwrap_or(rendered).trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        });
     let published = article
         .get("firstPublished")
         .and_then(Value::as_str)
@@ -1174,6 +1254,40 @@ pub(super) fn read_leetcode(document: &Html) -> Option<Article> {
 #[cfg(test)]
 mod tests {
     use crate::formats::html::extract_html;
+
+    #[test]
+    fn medium_deduplicates_only_the_leading_matching_heading() {
+        let html = r#"<article><section><h1>Release <em>notes</em></h1>
+            <p>Release details and migration steps.</p><h1>Appendix</h1></section></article>"#;
+        let doc = extract_html(html, Some("https://medium.com/@writer/notes")).unwrap();
+        assert_eq!(
+            doc.markdown.matches("# Release").count(),
+            1,
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.starts_with("# Release notes"));
+        assert!(doc.markdown.contains("# Appendix"));
+        let different = format!(r#"<div data-testid="storyTitle">Guide</div>{html}"#);
+        let doc = extract_html(&different, Some("https://medium.com/@writer/guide")).unwrap();
+        assert!(doc.markdown.starts_with("# Guide"));
+        assert!(doc.markdown.contains("# Release"), "{}", doc.markdown);
+    }
+
+    #[test]
+    fn medium_preserves_date_headings_but_removes_ui_dates() {
+        let html = r#"<article><h1>Changelog</h1><span>Mar 1, 2024</span>
+            <div><h2>Mar 3, 2024</h2></div><p>First release.</p>
+            <h3><span>Mar 10, 2024</span></h3><p>Follow-up release.</p></article>"#;
+        let doc = extract_html(html, Some("https://medium.com/@writer/releases")).unwrap();
+        assert!(!doc.markdown.contains("Mar 1, 2024"));
+        assert!(doc.markdown.contains("## Mar 3, 2024"), "{}", doc.markdown);
+        assert!(
+            doc.markdown.contains("### Mar 10, 2024"),
+            "{}",
+            doc.markdown
+        );
+    }
 
     #[test]
     fn medium_article_cleans_ui_chrome_and_preserves_zoomable_figure_images() {
@@ -1412,6 +1526,79 @@ mod tests {
     }
 
     #[test]
+    fn wikipedia_removes_sister_projects_authority_and_disambiguation_but_keeps_infobox() {
+        let html = r#"<h1 id="firstHeading">Example</h1><div id="mw-content-text">
+            <div class="side-box">Commons media</div>
+            <div class="mw-authority-control">Authority links</div>
+            <div class="dablink">Other meanings</div>
+            <table class="infobox"><tr><th>Founded</th><td>1990</td></tr></table>
+            <p>Example article text.</p></div>"#;
+        let doc = extract_html(html, Some("https://en.wikipedia.org/wiki/Example")).unwrap();
+        assert!(doc.markdown.contains("Founded") && doc.markdown.contains("1990"));
+        for label in ["Commons media", "Authority links", "Other meanings"] {
+            assert!(!doc.markdown.contains(label), "{}", doc.markdown);
+        }
+    }
+
+    #[test]
+    fn wikipedia_strips_template_navbar_and_title_caption_but_keeps_infobox() {
+        let html = r#"<html><head><title>元素周期表 - 维基百科</title></head><body>
+            <h1 id="firstHeading">元素周期表</h1>
+            <div id="mw-content-text"><div class="mw-parser-output">
+              <table class="infobox"><caption class="infobox-title">元素周期表</caption>
+                <tr><th>提出者</th><td>门捷列夫</td></tr></table>
+              <p>元素周期表是根据原子序数从小至大排序的化学元素列表。</p>
+              <div class="navbar plainlinks hlist"><span>本模板：</span><ul>
+                <li class="nv-view"><a href="/wiki/Template:X" title="Template:X"><span>查看</span></a></li>
+                <li class="nv-talk"><a href="/wiki/Template_talk:X"><span>讨论</span></a></li>
+                <li class="nv-edit"><a href="/wiki/Special:EditPage/Template:X"><span>编辑</span></a></li>
+              </ul></div>
+              <table><tr><th class="navbox-title"><div class="navbar plainlinks hlist navbar-mini"><ul>
+                <li class="nv-view"><a href="/wiki/Template:Y"><abbr>查</abbr></a></li>
+                <li class="nv-edit"><a href="/wiki/Special:EditPage/Template:Y"><abbr>编</abbr></a></li>
+              </ul></div><div class="navbar-ct-mini">元素分类</div></th></tr>
+              <tr><td>氢</td><td>氦</td></tr></table>
+            </div></div>
+        </body></html>"#;
+        let doc = extract_html(
+            html,
+            Some("https://zh.wikipedia.org/wiki/%E5%85%83%E7%B4%A0%E5%91%A8%E6%9C%9F%E8%A1%A8"),
+        )
+        .unwrap();
+        assert!(doc.markdown.starts_with("# 元素周期表"), "{}", doc.markdown);
+        assert_eq!(
+            doc.markdown.matches("元素周期表").count(),
+            2,
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.contains("门捷列夫"), "{}", doc.markdown);
+        assert!(doc.markdown.contains("原子序数"), "{}", doc.markdown);
+        assert!(doc.markdown.contains("元素分类"), "{}", doc.markdown);
+        assert!(doc.markdown.contains("氦"), "{}", doc.markdown);
+        for chrome in ["EditPage", "Template_talk", "本模板", "查看", "编辑"] {
+            assert!(!doc.markdown.contains(chrome), "{chrome}: {}", doc.markdown);
+        }
+
+        // Older templates leave the caption unclassed; a caption that differs
+        // from the title, or anchors a footnote, stays.
+        let legacy = r#"<h1 id="firstHeading">LP 658-2</h1><div id="mw-content-text">
+            <table class="infobox"><caption>LP 658-2  </caption><tr><th>星座</th><td>天鸽座</td></tr></table>
+            <table class="infobox"><caption>Other star</caption><tr><td>x</td></tr></table>
+            <table class="infobox"><caption class="infobox-title">LP 658-2<sup class="reference"><a href="/n1">[a]</a></sup></caption><tr><td>y</td></tr></table>
+            <p>LP 658-2是一颗白矮星，距离太阳约二十七光年，位于天鸽座。</p></div>"#;
+        let doc = extract_html(legacy, Some("https://zh.wikipedia.org/wiki/LP_658-2")).unwrap();
+        assert!(doc.markdown.contains("天鸽座"), "{}", doc.markdown);
+        assert!(doc.markdown.contains("Other star"), "{}", doc.markdown);
+        assert_eq!(
+            doc.markdown.matches("LP 658-2").count(),
+            3,
+            "{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
     fn wikipedia_preserves_math_and_drops_small_icons() {
         let html = r#"<html><head><meta property="og:title" content="Mass–energy equivalence - Wikipedia"></head><body>
             <h1 id="firstHeading">Mass–energy equivalence</h1>
@@ -1426,6 +1613,41 @@ mod tests {
         .unwrap();
         assert!(doc.markdown.contains("$E=mc^2$"), "{}", doc.markdown);
         assert!(!doc.markdown.contains("lock.png"), "{}", doc.markdown);
+    }
+
+    #[test]
+    fn nytimes_renders_nested_lists_quotes_headings_and_rendered_byline() {
+        let html = r#"<script>window.__preloadedData = {"initialData":{"data":{"article":{
+            "headline":{"default":"Field notes"},"bylines":[{"renderedRepresentation":"By Jane Reporter"}],
+            "body":{"content":[
+                {"__typename":"Heading1Block","content":[{"text":"Observations"}]},
+                {"__typename":"ListBlock","content":[{"__typename":"ListItemBlock","content":[
+                    {"__typename":"ParagraphBlock","content":[{"text":"First item"}]},
+                    {"__typename":"ListBlock","ordered":true,"content":[
+                        {"__typename":"ListItemBlock","content":[{"text":"Nested item"}]}]}
+                ]}]},
+                {"__typename":"BlockquoteBlock","content":[
+                    {"__typename":"ParagraphBlock","content":[{"text":"Quoted paragraph"}]}]},
+                {"__typename":"PullquoteBlock","content":[{"text":"Pull quote"}]},
+                {"__typename":"Heading6Block","content":[{"text":"Sources"}]}
+            ]}
+        }}}};</script>"#;
+        let doc = extract_html(html, Some("https://www.nytimes.com/example.html")).unwrap();
+        assert_eq!(doc.metadata["author"], "Jane Reporter");
+        for expected in [
+            "# Observations",
+            "* First item",
+            "1. Nested item",
+            "> Quoted paragraph",
+            "> Pull quote",
+            "###### Sources",
+        ] {
+            assert!(
+                doc.markdown.contains(expected),
+                "missing {expected} in {}",
+                doc.markdown
+            );
+        }
     }
 
     #[test]

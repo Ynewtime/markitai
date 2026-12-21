@@ -10,8 +10,8 @@ use super::forums::{
     resolve_href,
 };
 use super::{
-    Article, Dialect, clean_children, escaped, first, has_class, meta_content, substantial,
-    text_at, text_of,
+    Article, Dialect, clean_children, clean_fragment, escaped, first, has_class, meta_content,
+    substantial, text_at, text_of,
 };
 use scraper::{ElementRef, Html, Node};
 use serde_json::{Map, Value};
@@ -68,6 +68,76 @@ fn social_text_paragraphs(element: ElementRef<'_>, default_origin: &str) -> Stri
     } else {
         format!("<p>{trimmed}</p>")
     }
+}
+
+fn finish_social_post(mut article: Article, handle: &str) -> Option<Article> {
+    if !substantial(&article.body) {
+        return None;
+    }
+    let handle = handle.trim().trim_start_matches('@');
+    article.author = article
+        .author
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| (!handle.is_empty()).then(|| format!("@{handle}")));
+    let author = article.author.as_deref().unwrap_or_default();
+    article.title = post_title(author, article.site.as_deref()?);
+    if !author.is_empty() {
+        article.byline.push(author.to_owned());
+    }
+    if !handle.is_empty() && !author.contains(handle) {
+        article.byline.push(format!("@{handle}"));
+    }
+    if let Some(published) = &article.published {
+        let day = iso_date_prefix(published);
+        if !day.is_empty() {
+            article.byline.push(day);
+        }
+    }
+    article.canonical = article
+        .canonical
+        .filter(|s| super::web_address(s).is_some());
+    Some(article)
+}
+
+fn append_post_image(body: &mut String, src: &str, alt: &str) {
+    let src = src.trim();
+    if super::web_address(src).is_none() {
+        return;
+    }
+    body.push_str("<p><img src=\"");
+    escaped(src, body);
+    body.push_str("\" alt=\"");
+    escaped(alt, body);
+    body.push_str("\"></p>");
+}
+
+fn append_open_graph_images(document: &Html, body: &mut String) {
+    let mut seen = HashSet::new();
+    for meta in document.select(&super::super::selector(r#"meta[property="og:image"]"#)) {
+        let Some(src) = meta.value().attribute("content") else {
+            continue;
+        };
+        if src.contains("/avatar_thumbnail/") || src.contains("/avatars/") || !seen.insert(src) {
+            continue;
+        }
+        let full = src.replace("/feed_thumbnail/", "/feed_fullsize/");
+        append_post_image(body, &full, "");
+    }
+}
+
+fn plain_post_body(text: &str) -> String {
+    let mut body = String::new();
+    for paragraph in text.split("\n\n").map(str::trim).filter(|s| !s.is_empty()) {
+        body.push_str("<p>");
+        for (index, line) in paragraph.lines().enumerate() {
+            if index > 0 {
+                body.push_str("<br>");
+            }
+            escaped(line, &mut body);
+        }
+        body.push_str("</p>");
+    }
+    body
 }
 
 // ---- Bluesky -----------------------------------------------------------
@@ -241,7 +311,9 @@ fn bsky_post_content(item: ElementRef<'_>) -> String {
 
 pub(super) fn read_bluesky(document: &Html) -> Option<Article> {
     let root = document.root_element();
-    let screen = first(root, r#"[data-testid="postThreadScreen"]"#)?;
+    let Some(screen) = first(root, r#"[data-testid="postThreadScreen"]"#) else {
+        return read_static_bluesky(document);
+    };
     let items = outermost(
         screen
             .select(&super::super::selector(
@@ -249,7 +321,9 @@ pub(super) fn read_bluesky(document: &Html) -> Option<Article> {
             ))
             .collect(),
     );
-    let first_item = *items.first()?;
+    let Some(&first_item) = items.first() else {
+        return read_static_bluesky(document);
+    };
     let main_handle = bsky_handle(first_item);
     let display_name = bsky_display_name(first_item);
 
@@ -312,54 +386,74 @@ pub(super) fn read_bluesky(document: &Html) -> Option<Article> {
     }
     append_comment_tree(&mut body, "Replies", &comments);
 
-    if !substantial(&body) {
-        return None;
-    }
+    bluesky_article(document, display_name, main_handle, body, None)
+}
 
-    let published = meta_content(document, "twitter:value1")
-        .or_else(|| meta_content(document, "article:published_time"));
-    let author = if !display_name.is_empty() {
-        display_name
-    } else if !main_handle.is_empty() {
-        format!("@{main_handle}")
+fn read_static_bluesky(document: &Html) -> Option<Article> {
+    // html5ever can expose the noscript contents as elements or raw text.
+    let fragment;
+    let summary = if let Some(summary) = first(document.root_element(), "#bsky_post_summary") {
+        summary
     } else {
-        String::new()
+        let markup = document
+            .select(&super::super::selector("noscript"))
+            .flat_map(|el| el.text())
+            .find(|text| text.contains("bsky_post_summary"))?;
+        fragment = super::super::parse::fragment(markup);
+        first(fragment.root_element(), "#bsky_post_summary")?
     };
-    let title = post_title(&author, "Bluesky");
-    let mut byline = Vec::new();
-    if !author.is_empty() {
-        byline.push(author.clone());
-    }
-    if !main_handle.is_empty() && !author.contains(&main_handle) {
-        byline.push(format!("@{main_handle}"));
-    }
-    if let Some(pub_iso) = &published {
-        let day = iso_date_prefix(pub_iso);
-        if !day.is_empty() {
-            byline.push(day);
-        }
-    }
-
-    Some(Article {
-        reader: "bluesky",
-        title,
-        author: (!author.is_empty()).then_some(author),
-        published,
-        site: Some("Bluesky".into()),
-        byline,
+    let display = text_at(summary, "#bsky_display_name").unwrap_or_default();
+    let handle = text_at(summary, "#bsky_handle").unwrap_or_default();
+    let text = first(summary, "#bsky_post_text")?;
+    let mut body = if text.child_elements().next().is_some() {
+        social_text_paragraphs(text, "https://bsky.app")
+    } else {
+        plain_post_body(&clean_bidi(&text.text().collect::<String>()))
+    };
+    append_open_graph_images(document, &mut body);
+    bluesky_article(
+        document,
+        display,
+        handle,
         body,
-        ..Article::default()
-    })
+        text_at(summary, "#bsky_post_indexedat"),
+    )
+}
+
+fn bluesky_article(
+    document: &Html,
+    display_name: String,
+    main_handle: String,
+    body: String,
+    indexed_at: Option<String>,
+) -> Option<Article> {
+    let published = meta_content(document, "twitter:value1")
+        .or_else(|| meta_content(document, "article:published_time"))
+        .or(indexed_at);
+    finish_social_post(
+        Article {
+            reader: "bluesky",
+            author: Some(display_name),
+            site: Some("Bluesky".into()),
+            published,
+            canonical: meta_content(document, "og:url"),
+            body,
+            ..Article::default()
+        },
+        &main_handle,
+    )
 }
 
 // ---- Mastodon ----------------------------------------------------------
 
 pub(super) fn is_mastodon_document(document: &Html) -> bool {
     let root = document.root_element();
-    if first(root, ".detailed-status__wrapper").is_none() {
-        return false;
-    }
-    if first(root, "#mastodon").is_some() {
+    if first(
+        root,
+        "#mastodon, .detailed-status__wrapper .detailed-status__display-name",
+    )
+    .is_some()
+    {
         return true;
     }
     if meta_content(document, "generator")
@@ -382,13 +476,16 @@ pub(super) fn is_mastodon_document(document: &Html) -> bool {
 }
 
 fn mastodon_full_handle(container: ElementRef<'_>) -> String {
-    text_at(container, ".display-name__account")
-        .map(|s| s.trim_start_matches('@').to_owned())
+    text_at(container, ".display-name__account, .detailed-status__display-name > span, .status__display-name > span")
+        .map(|s| clean_bidi(&s).trim_start_matches('@').to_owned())
         .unwrap_or_default()
 }
 
 fn mastodon_display_name(container: ElementRef<'_>) -> String {
-    let Some(el) = first(container, ".display-name__html") else {
+    let Some(el) = first(
+        container,
+        ".display-name__html, .detailed-status__display-name > strong, .status__display-name > strong",
+    ) else {
         return String::new();
     };
     let cleaned = clean_children(el, Dialect::Mastodon);
@@ -476,14 +573,136 @@ fn mastodon_post_content(container: ElementRef<'_>) -> String {
     parts.join("\n")
 }
 
+fn normalized_mastodon_handle(handle: &str, address: Option<&Url>) -> String {
+    let mut handle = handle.trim().to_ascii_lowercase();
+    // Instances sometimes abbreviate a local account to just @user.
+    if !handle.is_empty()
+        && !handle.contains('@')
+        && let Some(host) = address.and_then(Url::host_str)
+    {
+        handle.push('@');
+        handle.push_str(host);
+    }
+    handle
+}
+
+fn mastodon_images(post: &Value, body: &mut String) {
+    let mut seen = HashSet::new();
+    for key in ["image", "attachment", "media_attachments"] {
+        let Some(media) = post.get(key) else { continue };
+        let items = media
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(media));
+        for image in items {
+            if matches!(image["type"].as_str(), Some("video" | "audio" | "gifv"))
+                || image["mediaType"]
+                    .as_str()
+                    .is_some_and(|t| !t.starts_with("image/"))
+                || matches!(image["@type"].as_str(), Some("VideoObject" | "AudioObject"))
+            {
+                continue;
+            }
+            let src = image.as_str().or_else(|| {
+                ["contentURL", "contentUrl", "url"]
+                    .iter()
+                    .find_map(|key| image.get(key)?.as_str())
+            });
+            if let Some(src) = src
+                && seen.insert(src)
+            {
+                let alt = image["description"]
+                    .as_str()
+                    .or_else(|| image["name"].as_str())
+                    .unwrap_or("");
+                append_post_image(body, src, alt);
+            }
+        }
+    }
+}
+
+fn read_static_mastodon(document: &Html, address: Option<&Url>) -> Option<Article> {
+    let post = document
+        .select(&super::super::selector(
+            r#"script[type="application/ld+json"]"#,
+        ))
+        .filter_map(|script| serde_json::from_str::<Value>(&script.text().collect::<String>()).ok())
+        .find(|data| data["@type"] == "SocialMediaPosting");
+    let mut site = meta_content(document, "og:site_name");
+    let mut published = meta_content(document, "og:published_time");
+    let mut canonical = meta_content(document, "og:url");
+    let mut handle = meta_content(document, "profile:username").unwrap_or_default();
+    let mut name = None;
+    let mut body = String::new();
+    if let Some(post) = post {
+        if let Some(text) = post["text"].as_str() {
+            body = clean_fragment(text, Dialect::Mastodon);
+        }
+        mastodon_images(&post, &mut body);
+        let author = &post["author"];
+        name = author["name"].as_str().map(str::to_owned);
+        if let Some(account) = author["alternateName"].as_str() {
+            handle = account.to_owned();
+        }
+        published = post["datePublished"]
+            .as_str()
+            .map(str::to_owned)
+            .or(published);
+        canonical = post["url"].as_str().map(str::to_owned).or(canonical);
+    } else {
+        let script = first(document.root_element(), "script#initial-state")?;
+        let state: Value = serde_json::from_str(&script.text().collect::<String>()).ok()?;
+        site = site.or_else(|| state.pointer("/meta/title")?.as_str().map(str::to_owned));
+        let status = state.get("status").or_else(|| {
+            let id = address?.path_segments()?.next_back()?;
+            state.get("statuses")?.get(id)
+        });
+        if let Some(status) = status {
+            body = clean_fragment(status["content"].as_str().unwrap_or(""), Dialect::Mastodon);
+            mastodon_images(status, &mut body);
+            let account = &status["account"];
+            name = account["display_name"].as_str().map(str::to_owned);
+            if let Some(acct) = account["acct"].as_str() {
+                handle = acct.to_owned();
+            }
+            published = status["created_at"]
+                .as_str()
+                .map(str::to_owned)
+                .or(published);
+        } else if meta_content(document, "og:type").as_deref() == Some("article") {
+            // Some servers only bootstrap instance settings. Never treat an
+            // instance description or an account biography as a status.
+            body = plain_post_body(&meta_content(document, "og:description")?);
+            append_open_graph_images(document, &mut body);
+            name = meta_content(document, "og:title")
+                .map(|title| title.split(" (@").next().unwrap_or_default().to_owned());
+        }
+    }
+    finish_social_post(
+        Article {
+            reader: "mastodon",
+            author: name,
+            site: Some(site.unwrap_or_else(|| "Mastodon".into())),
+            published,
+            canonical,
+            body,
+            ..Article::default()
+        },
+        &handle,
+    )
+}
+
 pub(super) fn read_mastodon(document: &Html, address: Option<&Url>) -> Option<Article> {
-    if !is_mastodon_document(document) {
+    let root = document.root_element();
+    if !is_mastodon_document(document) && address.and_then(Url::host_str) != Some("mastodon.social")
+    {
         return None;
     }
-    let root = document.root_element();
-    let main_post = first(root, ".detailed-status__wrapper")?;
+    let Some(main_post) = first(root, ".detailed-status__wrapper") else {
+        return read_static_mastodon(document, address);
+    };
     let main_full_handle = mastodon_full_handle(main_post);
-    let main_handle = main_full_handle.split('@').next().unwrap_or("").to_owned();
+    let main_handle = normalized_mastodon_handle(&main_full_handle, address);
     let display_name = mastodon_display_name(main_post);
 
     // Only treat `.status__wrapper` items that appear AFTER `main_post` in document
@@ -497,7 +716,7 @@ pub(super) fn read_mastodon(document: &Html, address: Option<&Url>) -> Option<Ar
             seen_main = true;
             continue;
         }
-        if seen_main && first(el, ".status[data-id]").is_some() {
+        if seen_main && first(el, ".status[data-id], .status .status__display-name").is_some() {
             reply_wrappers.push(el);
         }
     }
@@ -506,11 +725,7 @@ pub(super) fn read_mastodon(document: &Html, address: Option<&Url>) -> Option<Ar
     let mut reply_items = Vec::new();
     let mut thread_ended = false;
     for wrapper in reply_wrappers {
-        let handle = mastodon_full_handle(wrapper)
-            .split('@')
-            .next()
-            .unwrap_or("")
-            .to_owned();
+        let handle = normalized_mastodon_handle(&mastodon_full_handle(wrapper), address);
         if !thread_ended && !main_handle.is_empty() && handle == main_handle {
             thread_items.push(wrapper);
         } else {
@@ -571,10 +786,6 @@ pub(super) fn read_mastodon(document: &Html, address: Option<&Url>) -> Option<Ar
     }
     append_comment_tree(&mut body, "Replies", &comments);
 
-    if !substantial(&body) {
-        return None;
-    }
-
     let site_name = meta_content(document, "og:site_name").unwrap_or_else(|| "Mastodon".into());
     let author = if !display_name.is_empty() {
         display_name
@@ -588,28 +799,17 @@ pub(super) fn read_mastodon(document: &Html, address: Option<&Url>) -> Option<Ar
             .and_then(|t| t.value().attribute("datetime"))
             .map(|s| s.trim().to_owned())
     });
-    let title = post_title(&author, &site_name);
-    let mut byline = Vec::new();
-    if !author.is_empty() {
-        byline.push(author.clone());
-    }
-    if let Some(p) = &published {
-        let day = iso_date_prefix(p);
-        if !day.is_empty() {
-            byline.push(day);
-        }
-    }
-
-    Some(Article {
-        reader: "mastodon",
-        title,
-        author: (!author.is_empty()).then_some(author),
-        published,
-        site: Some(site_name),
-        byline,
-        body,
-        ..Article::default()
-    })
+    finish_social_post(
+        Article {
+            reader: "mastodon",
+            author: Some(author),
+            site: Some(site_name),
+            published,
+            body,
+            ..Article::default()
+        },
+        "",
+    )
 }
 
 // ---- Threads -----------------------------------------------------------
@@ -1384,6 +1584,134 @@ pub(super) fn read_linkedin(document: &Html) -> Option<Article> {
 #[cfg(test)]
 mod tests {
     use crate::formats::html::extract_html;
+
+    #[test]
+    fn bluesky_reads_noscript_summary_and_post_images_without_avatars() {
+        let html = r#"<html><head>
+            <meta property="og:url" content="https://bsky.app/profile/ada.example/post/42">
+            <meta property="og:image" content="https://cdn.bsky.app/img/avatar_thumbnail/face.jpg">
+            <meta property="og:image" content="https://cdn.bsky.app/img/feed_thumbnail/photo.jpg">
+            </head><body><noscript><div id="bsky_post_summary">
+            <h3>Post</h3><p id="bsky_display_name">Ada</p><p id="bsky_handle">@ada.example</p>
+            <p id="bsky_post_text">Rain &amp; sunshine.
+
+A second paragraph.</p>
+            <p id="bsky_post_indexedat">2026-12-19T01:27:46.153Z</p></div>
+            <div>Enable JavaScript to use Bluesky.</div></noscript></body></html>"#;
+        let doc = extract_html(html, None).unwrap();
+        assert_eq!(doc.metadata["author"], "Ada");
+        assert_eq!(doc.metadata["site"], "Bluesky");
+        for expected in [
+            "@ada.example",
+            "2026-12-19",
+            "Rain & sunshine.\n\nA second paragraph.",
+            "/feed_fullsize/photo.jpg",
+        ] {
+            assert!(
+                doc.markdown.contains(expected),
+                "missing {expected} in {}",
+                doc.markdown
+            );
+        }
+        assert!(!doc.markdown.contains("face.jpg") && !doc.markdown.contains("Enable JavaScript"));
+    }
+
+    #[test]
+    fn mastodon_same_local_part_on_another_host_starts_replies() {
+        let html = r#"<div id="mastodon">
+            <div class="detailed-status__wrapper"><span class="display-name__account">@Alice@Mastodon.Social</span>
+                <div class="status__content"><p>Original post</p></div></div>
+            <div class="status__wrapper"><div class="status" data-id="2">
+                <span class="display-name__account">@alice</span>
+                <div class="status__content"><p>Local continuation</p></div></div></div>
+            <div class="status__wrapper"><div class="status" data-id="3">
+                <span class="display-name__account">@alice@other.social</span>
+                <div class="status__content"><p>Remote comment</p></div></div></div>
+            </div>"#;
+        let doc = extract_html(html, Some("https://mastodon.social/@alice/1")).unwrap();
+        let (thread, replies) = doc.markdown.split_once("Replies").unwrap();
+        assert!(thread.contains("Local continuation") && !thread.contains("Remote comment"));
+        assert!(replies.contains("@alice@other.social") && replies.contains("Remote comment"));
+    }
+
+    #[test]
+    fn mastodon_reads_static_json_ld_with_html_author_date_and_attachments() {
+        let html = r#"<meta property="og:site_name" content="Example Social">
+            <script type="application/ld+json">{"@type":"WebSite"}</script>
+            <script type="application/ld+json">{"@type":"SocialMediaPosting",
+            "author":{"name":"Ada","alternateName":"@ada@example.social"},
+            "datePublished":"2026-04-05T09:00:00Z","url":"https://example.social/@ada/1",
+            "text":"<p>Hello <a href=\"https://example.org/\">friends</a><span class=\"invisible\">hidden</span></p>",
+            "image":[{"@type":"ImageObject","contentURL":"https://example.org/a.png","description":"Chart"}],
+            "attachment":[{"type":"image","url":"https://example.org/b.png","name":"Map"}]}
+            </script><div id="mastodon"></div>"#;
+        let article = super::read_mastodon(&scraper::Html::parse_document(html), None).unwrap();
+        assert_eq!(article.author.as_deref(), Some("Ada"));
+        assert_eq!(article.published.as_deref(), Some("2026-04-05T09:00:00Z"));
+        assert_eq!(
+            article.canonical.as_deref(),
+            Some("https://example.social/@ada/1")
+        );
+        let doc = extract_html(&article.build().page.unwrap(), None).unwrap();
+        assert_eq!(doc.metadata["site"], "Example Social");
+        for expected in [
+            "@ada@example.social",
+            "[friends](https://example.org/)",
+            "![Chart](https://example.org/a.png)",
+            "![Map](https://example.org/b.png)",
+        ] {
+            assert!(
+                doc.markdown.contains(expected),
+                "missing {expected} in {}",
+                doc.markdown
+            );
+        }
+        assert!(!doc.markdown.contains("hidden"));
+    }
+
+    #[test]
+    fn mastodon_initial_state_selects_only_the_requested_status() {
+        let html = r#"<div id="mastodon"></div><script id="initial-state" type="application/json">
+            {"statuses":{"1":{"content":"<p>Another status</p>"},
+              "2":{"content":"<p>Current status</p>","account":{"acct":"ada@example.social"},
+                   "created_at":"2026-11-06T05:00:00Z","media_attachments":[
+                     {"type":"image","url":"https://example.social/photo.jpg","description":"Clouds"}]}}}
+            </script>"#;
+        let url = url::Url::parse("https://example.social/@ada/2").unwrap();
+        let article =
+            super::read_mastodon(&scraper::Html::parse_document(html), Some(&url)).unwrap();
+        assert_eq!(article.author.as_deref(), Some("@ada@example.social"));
+        assert_eq!(article.published.as_deref(), Some("2026-11-06T05:00:00Z"));
+        assert!(article.body.contains("Current status") && article.body.contains("photo.jpg"));
+        assert!(!article.body.contains("Another status"));
+
+        // Also verify end-to-end routing via `extract_html` (not only direct `read_mastodon`).
+        let doc = extract_html(html, Some("https://example.social/@ada/2")).unwrap();
+        assert_eq!(doc.metadata["author"], "@ada@example.social");
+        assert!(doc.markdown.contains("Current status"), "{}", doc.markdown);
+        assert!(
+            doc.markdown
+                .contains("![Clouds](https://example.social/photo.jpg)"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("Another status"), "{}", doc.markdown);
+    }
+
+    #[test]
+    fn mastodon_settings_only_state_requires_post_metadata() {
+        let html = r#"<script id="initial-state" type="application/json">{"meta":{
+            "repository":"mastodon/mastodon","title":"Local Server"}}</script>
+            <meta property="og:type" content="article">
+            <meta property="og:title" content="Alice (@alice@example.social)">
+            <meta property="og:description" content="Some &lt;code&gt; &amp; text.">"#;
+        let read = |s: &str| super::read_mastodon(&scraper::Html::parse_document(s), None);
+        let article = read(html).unwrap();
+        assert_eq!(article.author.as_deref(), Some("Alice"));
+        assert_eq!(article.site.as_deref(), Some("Local Server"));
+        assert!(article.body.contains("Some &lt;code&gt; &amp; text."));
+        assert!(read(&html.replace("article", "profile")).is_none());
+    }
 
     #[test]
     fn bluesky_thread_upgrades_images_and_nests_replies() {

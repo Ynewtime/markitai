@@ -118,12 +118,35 @@ impl Attribute for scraper::node::Element {
 }
 
 fn plain(element: ElementRef<'_>) -> String {
-    element
-        .text()
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::new();
+    let mut need_space = false;
+    for chunk in element.text() {
+        let mut run_start: Option<usize> = None;
+        for (i, ch) in chunk.char_indices() {
+            if ch.is_whitespace() {
+                if let Some(start) = run_start.take() {
+                    if need_space {
+                        out.push(' ');
+                        need_space = false;
+                    }
+                    out.push_str(&chunk[start..i]);
+                }
+                if !out.is_empty() {
+                    need_space = true;
+                }
+            } else if run_start.is_none() {
+                run_start = Some(i);
+            }
+        }
+        if let Some(start) = run_start {
+            if need_space {
+                out.push(' ');
+                need_space = false;
+            }
+            out.push_str(&chunk[start..]);
+        }
+    }
+    out
 }
 
 /// What the page's metadata and the site readers' tests look for on every
@@ -2375,9 +2398,15 @@ impl<'a> Footnotes<'a> {
         let mut inline = Vec::new();
         let mut targets = Vec::new();
         let mut fragments = HashSet::new();
-        for element in inside(root) {
+        let mut scan_stack: Vec<ElementRef<'a>> =
+            root.children().rev().filter_map(ElementRef::wrap).collect();
+        while let Some(element) = scan_stack.pop() {
             let value = element.value();
             let tag = value.name();
+            if matches!(tag, "math" | "svg" | "script" | "style") {
+                continue;
+            }
+            scan_stack.extend(element.children().rev().filter_map(ElementRef::wrap));
             let has_attrs = !value.attrs.is_empty();
             match tag {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -2475,10 +2504,17 @@ impl<'a> Footnotes<'a> {
         if references.is_empty() && inline.is_empty() {
             return notes;
         }
-        let elements = document
-            .descendants()
-            .filter_map(ElementRef::wrap)
-            .collect::<Vec<_>>();
+        // Collect document elements in preorder while skipping atomic MathML/SVG/script/style
+        // subtrees (which on scientific papers can contain tens of thousands of `<mrow>`/`<mi>`
+        // nodes with synthetic IDs that can never hold footnote definitions).
+        let mut elements = Vec::new();
+        let mut doc_stack = vec![document];
+        while let Some(el) = doc_stack.pop() {
+            elements.push(el);
+            if !matches!(el.value().name(), "math" | "svg" | "script" | "style") {
+                doc_stack.extend(el.children().rev().filter_map(ElementRef::wrap));
+            }
+        }
         let reach = Reach::read(root, document, &elements, facts);
         let in_literal = |element| reach.literal(element);
         let in_scope = |element| reach.in_scope(element);
@@ -2586,12 +2622,14 @@ impl<'a> Footnotes<'a> {
 
         // Known definition structures are accepted even when there is one note.
         // Their bodies are retained unless a real reference can be resolved.
-        for element in elements
-            .iter()
-            .copied()
-            .filter(|element| in_scope(*element) && !in_literal(*element))
-        {
+        for &element in &elements {
             let name = element.value().name();
+            if !matches!(name, "ol" | "p" | "li" | "div" | "aside") {
+                continue;
+            }
+            if !in_scope(element) || in_literal(element) {
+                continue;
+            }
             let parent = element.parent().and_then(ElementRef::wrap);
             if name == "ol"
                 && element.value().attribute("start").is_some()
@@ -2692,11 +2730,10 @@ impl<'a> Footnotes<'a> {
 
         // Word exports omit target IDs but identify each definition with a
         // generated _ftnref backlink. Keep surrounding prose and external links.
-        for paragraph in elements
-            .iter()
-            .copied()
-            .filter(|element| in_scope(*element) && element.value().name() == "p")
-        {
+        for &paragraph in &elements {
+            if paragraph.value().name() != "p" || !in_scope(paragraph) {
+                continue;
+            }
             if notes.inside_definition(paragraph) {
                 continue;
             }
@@ -6692,6 +6729,15 @@ fn flatten_shadow_roots(source: &str) -> std::borrow::Cow<'_, str> {
 /// Count words in an element's text descendants without allocating a `String`,
 /// preserving cross-node word boundaries exactly like `count_words(&plain(el))`.
 pub(super) fn count_element_words(element: ElementRef<'_>) -> usize {
+    count_element_words_capped(element, usize::MAX)
+}
+
+/// Streaming zero-allocation word counter over an element's text nodes that
+/// stops as soon as `cap` words are reached.
+pub(super) fn count_element_words_capped(element: ElementRef<'_>, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
     let cjk = |ch: char| {
         matches!(
             ch as u32,
@@ -6718,12 +6764,20 @@ pub(super) fn count_element_words(element: ElementRef<'_>) -> usize {
                 at += ch.len_utf8();
                 if cjk(ch) {
                     words += 1;
+                    if words >= cap {
+                        return words;
+                    }
                     in_word = false;
                     continue;
                 }
                 ch.is_alphanumeric()
             };
-            words += usize::from(word && !in_word);
+            if word && !in_word {
+                words += 1;
+                if words >= cap {
+                    return words;
+                }
+            }
             in_word = word;
         }
     }
@@ -7473,21 +7527,23 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
             metadata.insert("domain".into(), host.into());
         }
     }
-    let markdown = if let Some(announcement) = structured_announcement(&landmarks, base.as_ref())? {
+    let (markdown, cached_words) = if let Some(announcement) =
+        structured_announcement(&landmarks, base.as_ref())?
+    {
         metadata.extend(announcement.metadata);
-        announcement.markdown
+        (announcement.markdown, None)
     } else if let Some(note) = substack_note(&document, &landmarks, base.as_ref())? {
         metadata.extend(note.metadata);
-        note.markdown
+        (note.markdown, None)
     } else if let Some(post) = social::post(&document, &landmarks, base.as_ref())? {
         metadata.extend(post.metadata);
-        post.markdown
+        (post.markdown, None)
     } else if let Some(page) = hacker_news::page(&document, &landmarks, base.as_ref())? {
         metadata.extend(page.metadata);
-        page.markdown
+        (page.markdown, None)
     } else if let Some(gh) = github::page(&document, &landmarks, base.as_ref())? {
         metadata.extend(gh.metadata);
-        gh.markdown
+        (gh.markdown, None)
     } else {
         let mut body = clean_markdown_edges(without_repeated_blocks(render_with_footnotes(
             root,
@@ -7500,6 +7556,7 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
         // On full web pages, if aggressive chrome pruning yielded very little
         // text, retry once without chrome pruning and keep it only when it
         // recovers substantially more real prose.
+        let mut known_words = None;
         if base.is_some() {
             let mut current_words = count_words(&body);
             if current_words < 200
@@ -7519,6 +7576,7 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
                     current_words = relaxed_words;
                 }
             }
+            known_words = Some(current_words);
             // If JSON-LD carries a significantly longer `articleBody` than our
             // DOM extraction, locate its DOM container (or format its prose only
             // when the DOM extraction was genuinely degraded).
@@ -7537,15 +7595,20 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
                             )
                             .ok()
                             .map(|md| clean_markdown_edges(without_repeated_blocks(md)))
-                            .filter(|md| count_words(md) > current_words)
+                            .and_then(|md| {
+                                let w = count_words(&md);
+                                (w > current_words).then_some((md, w))
+                            })
                         });
-                    if let Some(recovered) = recovered {
+                    if let Some((recovered, w)) = recovered {
                         body = recovered;
+                        known_words = Some(w);
                     } else if current_words < 200 {
                         body = format_schema_body(
                             &schema_text,
                             metadata.get("title").and_then(Value::as_str),
                         );
+                        known_words = None;
                     }
                 }
             }
@@ -7578,8 +7641,9 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
             && heading.trim().lines().count() == 1
         {
             body.insert_str(0, &format!("{}\n\n", heading.trim()));
+            known_words = None;
         }
-        body
+        (body, known_words)
     };
     if markdown.is_empty() {
         return Err(Error::Conversion(
@@ -7588,7 +7652,8 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
     }
     if base.is_some() {
         // A web page's extraction fact, as the reference reports it.
-        metadata.insert("word_count".into(), count_words(&markdown).into());
+        let words = cached_words.unwrap_or_else(|| count_words(&markdown));
+        metadata.insert("word_count".into(), words.into());
     }
     metadata.insert("converter".into(), "native-html".into());
     metadata.extend(site_metadata);
@@ -11692,5 +11757,40 @@ map(callbackFn, thisArg)
             "ancestor-hidden caption must not populate alt:\n{}",
             doc.markdown
         );
+    }
+
+    #[test]
+    fn plain_and_capped_word_count_match_reference_semantics_across_unicode_and_split_nodes() {
+        let cases = [
+            "<div><span>foo</span><span>bar</span></div>",
+            "<div><span>foo </span><span>bar</span></div>",
+            "<div>  \u{00A0}hello\u{2003}world\n\t!  </div>",
+            "<div>中文<span>字数</span> and English 🚀 test</div>",
+            "<div>   </div>",
+            "<div>a<span>b</span>c <span>d</span>e</div>",
+        ];
+        for html in cases {
+            let frag = Html::parse_fragment(html);
+            let el = frag
+                .root_element()
+                .child_elements()
+                .next()
+                .expect("root div");
+            let expected_plain = el
+                .text()
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(plain(el), expected_plain, "plain mismatch for {html}");
+            let full = count_words(&expected_plain);
+            for cap in [0, 1, 2, 4, 10, 100] {
+                assert_eq!(
+                    count_element_words_capped(el, cap),
+                    full.min(cap),
+                    "capped word count mismatch for {html} cap={cap}"
+                );
+            }
+        }
     }
 }

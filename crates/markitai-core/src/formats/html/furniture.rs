@@ -188,13 +188,19 @@ impl<'a> Region<'a> {
                 inline,
             });
             let inline = inline || sentence_or_cell(element);
-            stack.extend(
-                element
-                    .children()
-                    .rev()
-                    .filter_map(ElementRef::wrap)
-                    .map(|child| (child, Some(index), plain, inline)),
-            );
+            // MathML subtrees (`<mrow>`, `<mi>`, `<mo>`, `<msub>`, ...) can
+            // hold tens of thousands of nodes on scientific papers and are
+            // always kept atomically (`keep: true`); never scan them for
+            // page furniture.
+            if name != "math" {
+                stack.extend(
+                    element
+                        .children()
+                        .rev()
+                        .filter_map(ElementRef::wrap)
+                        .map(|child| (child, Some(index), plain, inline)),
+                );
+            }
         }
         // Children follow their parent, so each subtree is complete on its turn.
         for index in (1..region.nodes.len()).rev() {
@@ -314,6 +320,31 @@ impl<'a> Region<'a> {
                 .iter()
                 .position(|child| *child == pair[1])
                 .unwrap_or_default();
+            // Never drop bare inline links/spans that are part of direct text
+            // prose inside the parent container (e.g. LWN brief notices with
+            // `"The <a href=...>7.3.10</a>, <a href=...>6.18.69</a> updates"`).
+            let parent_has_direct_text = self.nodes[pair[0]].element.children().any(
+                |c| matches!(c.value(), Node::Text(t) if t.chars().any(|ch| ch.is_alphanumeric())),
+            );
+            let is_inline_prose_node = |node: &Mass<'_>| {
+                parent_has_direct_text
+                    && matches!(
+                        node.element.value().name(),
+                        "a" | "span"
+                            | "em"
+                            | "strong"
+                            | "code"
+                            | "b"
+                            | "i"
+                            | "sup"
+                            | "sub"
+                            | "cite"
+                            | "abbr"
+                            | "time"
+                            | "small"
+                            | "mark"
+                    )
+            };
             found.extend(
                 siblings[..at]
                     .iter()
@@ -325,6 +356,7 @@ impl<'a> Region<'a> {
                             && !node.title
                             && !node.media
                             && !index_of_data(node)
+                            && !is_inline_prose_node(node)
                     })
                     .map(|node| node.element),
             );
@@ -354,7 +386,7 @@ impl<'a> Region<'a> {
                     after
                         .iter()
                         .map(|child| &self.nodes[*child])
-                        .filter(|node| !node.keep)
+                        .filter(|node| !node.keep && !is_inline_prose_node(node))
                         .map(|node| node.element),
                 );
             }
@@ -1177,87 +1209,105 @@ pub(super) fn trailing_chrome_sections<'a>(
             .child_elements()
             .filter(|el| !facts.hidden(*el))
             .collect();
+        // Find the first child index with at least 60 preceding words without
+        // counting words past the threshold.
         let mut preceding_words = 0usize;
+        let mut first_eligible = children.len();
         for (idx, child) in children.iter().enumerate() {
+            if preceding_words >= 60 {
+                first_eligible = idx;
+                break;
+            }
+            preceding_words += super::count_element_words(*child);
+        }
+        if first_eligible >= children.len() {
+            continue;
+        }
+
+        // Single-pass right-to-left suffix scan: each sibling subtree is
+        // inspected at most once, and we stop immediately as soon as any
+        // protected article content appears in the suffix.
+        let mut suffix_hard_protected = false;
+        let mut suffix_prose_words = 0usize;
+        let mut suffix_max_p_non_link = 0usize;
+        let mut earliest_match: Option<usize> = None;
+
+        for idx in (first_eligible..children.len()).rev() {
+            if suffix_hard_protected {
+                break;
+            }
+            let child = children[idx];
             let tag = child.value().name();
-            if preceding_words >= 60 && matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6") {
-                let heading_text = super::plain(*child);
+            if matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6") {
+                let heading_text = super::plain(child);
                 if trailing_chrome_heading(&heading_text) {
-                    // Walk ALL descendants of trailing siblings so wrapped chapters/prose
-                    // inside `<div>`/`<section>` are never accidentally pruned.
-                    let tail = &children[idx + 1..];
                     let generic_heading = is_generic_section_heading(&heading_text);
-                    let mut tail_prose_words = 0usize;
-                    let mut has_later_article_section = false;
-                    for el in tail {
-                        for node in el
-                            .descendants()
-                            .filter_map(ElementRef::wrap)
-                            .filter(|n| !facts.hidden(*n))
-                        {
-                            let t = node.value().name();
-                            if matches!(t, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-                                && !trailing_chrome_heading(&super::plain(node))
-                            {
-                                has_later_article_section = true;
-                                break;
-                            }
-                            if matches!(t, "article" | "pre" | "table" | "blockquote" | "math") {
-                                has_later_article_section = true;
-                                break;
-                            }
-                            if t == "p" {
-                                let pt = super::plain(node);
-                                let lower = pt.trim().to_ascii_lowercase();
-                                if lower.starts_with("for more ") {
-                                    continue;
-                                }
-                                let link_words: usize = node
-                                    .descendants()
-                                    .filter_map(ElementRef::wrap)
-                                    .filter(|d| d.value().name() == "a")
-                                    .map(super::count_element_words)
-                                    .sum();
-                                let non_link = super::count_words(&pt).saturating_sub(link_words);
-                                tail_prose_words += non_link;
-                                if non_link >= 45 || (generic_heading && non_link >= 15) {
-                                    has_later_article_section = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if has_later_article_section || tail_prose_words >= 45 {
-                            has_later_article_section = true;
-                            break;
-                        }
+                    if !(generic_heading && suffix_max_p_non_link >= 15) {
+                        earliest_match = Some(idx);
                     }
-                    if has_later_article_section {
-                        continue;
-                    }
-                    let mut removed = Vec::new();
-                    // Also remove an immediately preceding `<hr>` or short `"For more on/about ..."` lead-in.
-                    if idx > 0 {
-                        let prev = children[idx - 1];
-                        let prev_tag = prev.value().name();
-                        if prev_tag == "hr" {
-                            removed.push(prev);
-                        } else if matches!(prev_tag, "p" | "div") {
-                            let pt = super::plain(prev).trim().to_ascii_lowercase();
-                            if super::count_words(&pt) <= 20
-                                && (pt.starts_with("for more on ")
-                                    || pt.starts_with("for more about "))
-                            {
-                                removed.push(prev);
-                            }
-                        }
-                    }
-                    removed.extend_from_slice(&children[idx..]);
-                    return removed;
                 }
             }
-            if preceding_words < 60 {
-                preceding_words += super::count_element_words(*child);
+            // Fold `child` into the suffix summary for any earlier candidate.
+            for node in child
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .filter(|n| !facts.hidden(*n))
+            {
+                let t = node.value().name();
+                if matches!(t, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                    && !trailing_chrome_heading(&super::plain(node))
+                {
+                    suffix_hard_protected = true;
+                    break;
+                }
+                if matches!(t, "article" | "pre" | "table" | "blockquote" | "math") {
+                    suffix_hard_protected = true;
+                    break;
+                }
+                if t == "p" {
+                    let pt = super::plain(node);
+                    let lower = pt.trim().to_ascii_lowercase();
+                    if lower.starts_with("for more ") {
+                        continue;
+                    }
+                    let link_words: usize = node
+                        .descendants()
+                        .filter_map(ElementRef::wrap)
+                        .filter(|d| d.value().name() == "a")
+                        .map(super::count_element_words)
+                        .sum();
+                    let non_link = super::count_words(&pt).saturating_sub(link_words);
+                    suffix_prose_words += non_link;
+                    if non_link > suffix_max_p_non_link {
+                        suffix_max_p_non_link = non_link;
+                    }
+                    if non_link >= 45 || suffix_prose_words >= 45 {
+                        suffix_hard_protected = true;
+                        break;
+                    }
+                }
             }
+        }
+
+        if let Some(idx) = earliest_match {
+            let mut removed = Vec::new();
+            // Also remove an immediately preceding `<hr>` or short `"For more on/about ..."` lead-in.
+            if idx > 0 {
+                let prev = children[idx - 1];
+                let prev_tag = prev.value().name();
+                if prev_tag == "hr" {
+                    removed.push(prev);
+                } else if matches!(prev_tag, "p" | "div") {
+                    let pt = super::plain(prev).trim().to_ascii_lowercase();
+                    if super::count_words(&pt) <= 20
+                        && (pt.starts_with("for more on ") || pt.starts_with("for more about "))
+                    {
+                        removed.push(prev);
+                    }
+                }
+            }
+            removed.extend_from_slice(&children[idx..]);
+            return removed;
         }
     }
     Vec::new()
@@ -1470,27 +1520,28 @@ pub(super) fn h1_metadata_block<'a>(facts: &Facts, root: ElementRef<'a>) -> Vec<
                         | "h4"
                         | "h5"
                         | "h6"
-                ) || (n.value().name() == "p" && super::count_words(&super::plain(n)) >= 18)
+                ) || (n.value().name() == "p" && super::count_element_words_capped(n, 18) >= 18)
             });
-        let wrapper_words = super::count_words(&super::plain(wrapper));
-        let root_words = super::count_words(&super::plain(root));
-        let h1_words = super::count_words(&super::plain(h1));
-        if !has_rich_content
-            && root_words > wrapper_words + 15
-            && wrapper_words.saturating_sub(h1_words) < 30
-        {
-            for child in wrapper.child_elements() {
-                if child.id() == h1.id()
-                    || child
-                        .descendants()
-                        .filter_map(ElementRef::wrap)
-                        .any(|d| d.id() == h1.id())
-                {
-                    continue;
-                }
-                if looks_like_metadata_child(child) && !removed.iter().any(|r| r.id() == child.id())
-                {
-                    removed.push(child);
+        if !has_rich_content {
+            let h1_words = super::count_element_words(h1);
+            let wrapper_words = super::count_element_words_capped(wrapper, h1_words + 30);
+            if wrapper_words.saturating_sub(h1_words) < 30
+                && super::count_element_words_capped(root, wrapper_words + 16) > wrapper_words + 15
+            {
+                for child in wrapper.child_elements() {
+                    if child.id() == h1.id()
+                        || child
+                            .descendants()
+                            .filter_map(ElementRef::wrap)
+                            .any(|d| d.id() == h1.id())
+                    {
+                        continue;
+                    }
+                    if looks_like_metadata_child(child)
+                        && !removed.iter().any(|r| r.id() == child.id())
+                    {
+                        removed.push(child);
+                    }
                 }
             }
         }

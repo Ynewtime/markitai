@@ -239,8 +239,22 @@ fn inline_initial_state_video(
         .get("desc")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .filter(|s| !matches!(*s, "" | "-"))
+        .map(str::to_owned)
+        .or_else(|| {
+            let mut text = String::new();
+            for part in vdata.get("desc_v2")?.as_array()? {
+                if let Some(raw) = part.get("raw_text").and_then(Value::as_str) {
+                    // Type 2 stores a mention without its leading @.
+                    if part["type"] == 2 && !raw.is_empty() && !raw.starts_with('@') {
+                        text.push('@');
+                    }
+                    text.push_str(raw);
+                }
+            }
+            let text = text.trim();
+            (!matches!(text, "" | "-")).then(|| text.to_owned())
+        });
     let pubdate = vdata.get("pubdate").and_then(Value::as_i64);
     let part = vdata
         .get("pages")
@@ -514,6 +528,35 @@ mod tests {
             "{md}"
         );
         assert_eq!(doc.metadata["video_id"], "BV1xx411c7mD");
+    }
+
+    #[test]
+    fn inline_description_falls_back_to_rich_segments_only_for_placeholders() {
+        let url = Url::parse("https://www.bilibili.com/video/BV1xx411c7mD").unwrap();
+        for (desc, expected) in [
+            ("", "Thanks @Ada!"),
+            (" - ", "Thanks @Ada!"),
+            ("Original", "Original"),
+        ] {
+            let state = serde_json::json!({"videoData": {"title": "Demo", "desc": desc,
+                "desc_v2": [{"type":1,"raw_text":"Thanks "},{"type":2,"raw_text":"Ada"},{"type":1,"raw_text":"!"}]
+            }});
+            let html = Html::parse_document(&format!(
+                "<script>window.__INITIAL_STATE__={state};</script>"
+            ));
+            let video = inline_initial_state_video(&html, Some(&url)).unwrap();
+            assert_eq!(video.description.as_deref(), Some(expected));
+        }
+        let html = Html::parse_document(
+            r#"<script>window.__INITIAL_STATE__={"videoData":{
+            "title":"Demo","desc":"-","desc_v2":[{"raw_text":"-"}]}};</script>"#,
+        );
+        assert!(
+            inline_initial_state_video(&html, Some(&url))
+                .unwrap()
+                .description
+                .is_none()
+        );
     }
 
     #[test]
