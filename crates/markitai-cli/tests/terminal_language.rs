@@ -395,8 +395,12 @@ fn lc_all_precedes_lc_messages_and_lang_and_markitai_lang_wins() {
         valid(&[("LC_ALL", "POSIX"), ("LANG", "zh_CN.UTF-8")]),
         "✓ 配置有效\n"
     );
-    // Alone it falls through to the system language, which Windows has.
-    #[cfg(not(windows))]
+    assert_eq!(
+        valid(&[("LC_ALL", "UTF-8"), ("LANG", "zh_CN.UTF-8")]),
+        "✓ 配置有效\n"
+    );
+    // Alone it falls through to the system language, which Windows and macOS have.
+    #[cfg(not(any(windows, target_os = "macos")))]
     assert_eq!(valid(&[("LANG", "C")]), "✓ Configuration is valid\n");
     // On Unix a terminal set to another character set cannot draw Chinese (or
     // the marks): English and the ASCII marks, unless MARKITAI_LANG asks.

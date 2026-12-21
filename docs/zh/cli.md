@@ -316,7 +316,7 @@ URL 模式匹配完整 URL、去掉协议的 URL、主机名或最后一段路�
 
 符号：`✓` 成功、`!` 警告、`✗` 错误、`•` 信息、`→` 下一步、`○` 有意跳过。管道输出和 `NO_COLOR` 去掉颜色，保留符号；`FORCE_COLOR` 在管道里也保留颜色。显示不了这些符号时改用 ASCII 符号（`+ ! x - > o`）。
 
-消息为英文或中文：看 `MARKITAI_LANG=zh`（其他值为英文），没设时依次看 `LC_ALL`、`LC_MESSAGES`、`LANG`，Windows 上再看显示语言（非 UTF-8 区域会自动回退到英文；stdout 数据、`--json` 错误、技术细节与日志文件保持英文）。`--help` 末尾附带版本、提交、目标平台、构建配置与本机时区构建时间（可用 `SOURCE_DATE_EPOCH` 固定）。
+消息为英文或中文：看 `MARKITAI_LANG=zh`（其他值为英文），没设时依次看 `LC_ALL`、`LC_MESSAGES`、`LANG`，在 Windows 和 macOS 上当这些变量未设置或不含语言前缀（`C`、`POSIX`、纯 `UTF-8`）时再回退读取系统首选语言（非 UTF-8 区域会自动回退到英文；stdout 数据、`--json` 错误、技术细节与日志文件保持英文）。`--help` 末尾附带版本、提交、目标平台、构建配置与本机时区构建时间（可用 `SOURCE_DATE_EPOCH` 固定）。
 
 <details>
 <summary>何时用 ASCII，以及 Windows PowerShell 5.1</summary>

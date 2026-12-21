@@ -3,13 +3,14 @@
 //! diagnostics on stderr (see `reasons` for the ones built without a language).
 //!
 //! A nonempty `MARKITAI_LANG` decides on its own; otherwise the first of
-//! `LC_ALL`, `LC_MESSAGES` and `LANG` that is set to something other than the
-//! `C`/`POSIX` locale decides, in the order POSIX gives them (the reference
-//! reads `LANG` before `LC_ALL`, so a user who exports `LC_ALL` got English).
-//! A value that starts with `zh` in any case selects Chinese; every other
-//! value selects English. With no language environment setting, Windows uses
-//! its display language, then its user locale; other systems use English.
-//! Variables come from the process first
+//! `LC_ALL`, `LC_MESSAGES` and `LANG` that is set to something other than a
+//! language-neutral locale (`C`, `POSIX`, or bare `UTF-8`) decides, in the
+//! order POSIX gives them (the reference reads `LANG` before `LC_ALL`, so a
+//! user who exports `LC_ALL` got English). A value that starts with `zh` in
+//! any case selects Chinese; every other value selects English. With no
+//! language environment setting, Windows uses its display language, then its
+//! user locale; macOS uses its preferred languages list (`AppleLanguages`);
+//! other systems use English. Variables come from the process first
 //! and then from the same `.env` files that configuration selection reads.
 //!
 //! Chinese chosen by the locale or the system falls back to English where the
@@ -71,7 +72,70 @@ fn system_locale() -> Option<String> {
         .flatten()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn system_locale() -> Option<String> {
+    use std::ffi::{CStr, c_char, c_void};
+
+    type CFArrayRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFIndex = isize;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> CFArrayRef;
+        fn CFArrayGetCount(array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
+        fn CFStringGetCString(
+            string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    // SAFETY: `CFLocaleCopyPreferredLanguages` returns an owned CFArray of
+    // CFString BCP-47 language tags (or null). `CFArrayGetValueAtIndex` returns
+    // a borrowed element valid while `languages` is alive, and `languages` is
+    // unconditionally released before returning.
+    unsafe {
+        let languages = CFLocaleCopyPreferredLanguages();
+        if languages.is_null() {
+            return None;
+        }
+        let result = if CFArrayGetCount(languages) > 0 {
+            let first = CFArrayGetValueAtIndex(languages, 0);
+            if first.is_null() {
+                None
+            } else {
+                let mut buffer = [0 as c_char; 128];
+                if CFStringGetCString(
+                    first,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as CFIndex,
+                    K_CF_STRING_ENCODING_UTF8,
+                ) != 0
+                {
+                    CStr::from_ptr(buffer.as_ptr())
+                        .to_str()
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        CFRelease(languages);
+        result
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn system_locale() -> Option<String> {
     None
 }
@@ -104,9 +168,15 @@ fn detect_with_locale(vars: &HashMap<String, String>, fallback: Option<&str>) ->
     }
 }
 
-/// `C`, `POSIX` and their encoding variants such as `C.UTF-8`.
+/// `C`, `POSIX`, their encoding variants such as `C.UTF-8`, and bare `UTF-8`
+/// (which macOS terminals often set without a language prefix).
 fn is_c_locale(value: &str) -> bool {
-    value == "C" || value == "POSIX" || value.starts_with("C.") || value.starts_with("POSIX.")
+    value == "C"
+        || value == "POSIX"
+        || value.starts_with("C.")
+        || value.starts_with("POSIX.")
+        || value.eq_ignore_ascii_case("UTF-8")
+        || value.eq_ignore_ascii_case("UTF8")
 }
 
 /// Formats the English or the Chinese literal for the active language, or for
@@ -152,6 +222,14 @@ mod tests {
         assert_eq!(detect_with_locale(&vars(&[]), Some("zh-Hans-CN")), Lang::Zh);
         assert_eq!(
             detect_with_locale(&vars(&[("LANG", "C.UTF-8")]), Some("zh-TW")),
+            Lang::Zh
+        );
+        assert_eq!(
+            detect_with_locale(&vars(&[("LANG", "UTF-8")]), Some("zh-Hans-CN")),
+            Lang::Zh
+        );
+        assert_eq!(
+            detect_with_locale(&vars(&[("LC_ALL", "utf8")]), Some("zh-Hans-CN")),
             Lang::Zh
         );
         assert_eq!(
@@ -239,5 +317,15 @@ mod tests {
         assert_eq!(detected(&[("MARKITAI_LANG", " zh")]), Lang::En);
         assert_eq!(detected(&[("MARKITAI_LANG", "z")]), Lang::En);
         assert_eq!(detected(&[("MARKITAI_LANG", "中文")]), Lang::En);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_preferred_language_returns_nonempty_bcp47_tag() {
+        let locale = system_locale().expect("macOS always reports at least one preferred language");
+        assert!(
+            locale.len() >= 2 && locale.is_ascii(),
+            "unexpected macOS preferred language tag: {locale:?}"
+        );
     }
 }

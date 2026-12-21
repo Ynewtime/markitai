@@ -318,7 +318,7 @@ Removed in 1.0 and still refused (exit `2`), with the replacement named:
 
 Marks: `✓` success, `!` warning, `✗` error, `•` information, `→` next step, `○` skipped on purpose. Piped output and `NO_COLOR` drop the colour, not the marks; `FORCE_COLOR` keeps colour in a pipe. The ASCII set (`+ ! x - > o`) replaces them where they would not show.
 
-Messages are in English or Chinese: `MARKITAI_LANG=zh` (anything else: English), otherwise `LC_ALL`, `LC_MESSAGES`, `LANG`, and on Windows the display language (non-UTF-8 locales fall back from auto-Chinese to English; stdout data, `--json` errors, technical details, and file logs remain English). `--help` ends with version, commit, target, build profile, and local build timestamp (`SOURCE_DATE_EPOCH` fixes it).
+Messages are in English or Chinese: `MARKITAI_LANG=zh` (anything else: English), otherwise `LC_ALL`, `LC_MESSAGES`, `LANG`, and on Windows and macOS the system display/preferred language when those are unset or language-neutral (`C`, `POSIX`, bare `UTF-8`) (non-UTF-8 locales fall back from auto-Chinese to English; stdout data, `--json` errors, technical details, and file logs remain English). `--help` ends with version, commit, target, build profile, and local build timestamp (`SOURCE_DATE_EPOCH` fixes it).
 
 <details>
 <summary>When ASCII is used, and Windows PowerShell 5.1</summary>
