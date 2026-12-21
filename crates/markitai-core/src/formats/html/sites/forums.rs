@@ -497,21 +497,56 @@ pub(super) fn read_reddit(document: &Html, address: Option<&Url>) -> Option<Arti
 
 // ---- Discourse ---------------------------------------------------------
 
+fn discourse_visible(el: ElementRef<'_>) -> bool {
+    !std::iter::once(el)
+        .chain(el.ancestors().filter_map(ElementRef::wrap))
+        .any(super::super::is_hidden)
+}
+
+/// The crawler view modern Discourse serves inside `<noscript data-path="/t/...">`.
+/// A parser with scripting on (as browsers and this one parse) keeps a
+/// `noscript`'s content as text, so the posts are its markup, not elements.
+fn discourse_noscript_crawler(document: &Html) -> Option<String> {
+    let mut candidates: Vec<(bool, String)> = document
+        .select(&super::super::selector("noscript"))
+        .filter(|noscript| discourse_visible(*noscript))
+        .filter_map(|noscript| {
+            let markup: String = noscript.text().collect();
+            markup
+                .contains("crawler-post")
+                .then(|| (noscript.value().attribute("data-path").is_some(), markup))
+        })
+        .collect();
+    // The page's own `noscript data-path` first.
+    candidates.sort_by_key(|(has_path, _)| !*has_path);
+    candidates.into_iter().next().map(|(_, markup)| markup)
+}
+
 pub(super) fn read_discourse(document: &Html, address: Option<&Url>) -> Option<Article> {
-    let root = document.root_element();
     let generator = meta_content(document, "generator").unwrap_or_default();
     if !generator.starts_with("Discourse") {
         return None;
     }
-    fn is_visible(el: ElementRef<'_>) -> bool {
-        !std::iter::once(el)
-            .chain(el.ancestors().filter_map(ElementRef::wrap))
-            .any(super::super::is_hidden)
+    if let Some(article) = read_discourse_in(document, document.root_element(), address) {
+        return Some(article);
     }
+    let markup = discourse_noscript_crawler(document)?;
+    let fragment = super::super::parse::fragment(&markup);
+    read_discourse_in(document, fragment.root_element(), address)
+}
+
+/// The topic whose posts are in `root`: the page itself, or the crawler view
+/// parsed out of its `noscript` (head metadata still comes from `document`).
+fn read_discourse_in(
+    document: &Html,
+    root: ElementRef<'_>,
+    address: Option<&Url>,
+) -> Option<Article> {
+    let is_visible = discourse_visible;
     fn first_visible<'a>(scope: ElementRef<'a>, query: &str) -> Option<ElementRef<'a>> {
         scope
             .select(&super::super::selector(query))
-            .find(|el| is_visible(*el))
+            .find(|el| discourse_visible(*el))
     }
     // The Ember app's `.topic-post`s, or, in the server-rendered crawler view,
     // `.topic-body.crawler-post`s (meta in `.crawler-post-meta`, text in
@@ -723,6 +758,181 @@ pub(super) fn read_discourse(document: &Html, address: Option<&Url>) -> Option<A
         body,
         metadata,
         ..Article::default()
+    })
+}
+
+// ---- V2EX --------------------------------------------------------------
+
+/// A V2EX time as it writes it in a `title` (`2026-12-21 21:51:41 +08:00`),
+/// as ISO 8601.
+fn v2ex_time(raw: &str) -> Option<String> {
+    chrono::DateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S %z")
+        .ok()
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+}
+
+/// A V2EX topic (`/t/<id>`): its title, author, node and date, the topic text
+/// and its supplements, and the replies on the page — without the sidebar
+/// (`#Rightbar`: campaigns, node notes), ads or sign-in prompts.
+pub(super) fn read_v2ex(document: &Html, address: Option<&Url>) -> Option<Article> {
+    let root = document.root_element();
+    let main = first(root, "#Main")?;
+    let visible = discourse_visible;
+    // The topic's own box is the one with the title.
+    let topic = main
+        .select(&super::super::selector(".box"))
+        .find(|candidate| first(*candidate, ".header h1").is_some())?;
+    let header = first(topic, ".header")?;
+    let title = text_at(header, "h1")?;
+
+    let author = header
+        .select(&super::super::selector("small.gray a[href*=\"/member/\"]"))
+        .map(text_of)
+        .find(|name| !name.is_empty());
+    let published = first(header, "small.gray span[title]")
+        .and_then(|span| span.value().attribute("title"))
+        .and_then(v2ex_time);
+    let node = header
+        .select(&super::super::selector("a[href^=\"/go/\"]"))
+        .map(text_of)
+        .find(|name| !name.is_empty());
+    let tags: Vec<String> = root
+        .select(&super::super::selector("#topic-replies a.tag, #Main a.tag"))
+        .map(text_of)
+        .filter(|tag| !tag.is_empty())
+        .fold(Vec::new(), |mut tags, tag| {
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+            tags
+        });
+
+    let mut body = String::new();
+    // The topic text, and each supplement under its own heading.
+    for content in topic
+        .select(&super::super::selector(".topic_content"))
+        .filter(|content| {
+            visible(*content)
+                && !content
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|a| has_class(a, "subtle"))
+        })
+    {
+        body.push_str(&clean_children(content, Dialect::Plain));
+    }
+    for supplement in topic
+        .select(&super::super::selector(".subtle"))
+        .filter(|el| visible(*el))
+    {
+        let Some(content) = first(supplement, ".topic_content").filter(|el| visible(*el)) else {
+            continue;
+        };
+        let markup = clean_children(content, Dialect::Plain);
+        if !substantial(&markup) {
+            continue;
+        }
+        if let Some(label) = first(supplement, ".fade") {
+            let name = label
+                .children()
+                .filter_map(|child| child.value().as_text().map(|t| t.to_string()))
+                .collect::<String>();
+            let name = name
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim_end_matches(['·', ' '])
+                .to_owned();
+            let when = first(label, "span[title]")
+                .and_then(|span| span.value().attribute("title"))
+                .and_then(v2ex_time)
+                .map(|iso| super::show_time(&iso));
+            let heading = match (name.is_empty(), when) {
+                (false, Some(when)) => format!("{name} · {when}"),
+                (false, None) => name,
+                (true, Some(when)) => when,
+                (true, None) => String::new(),
+            };
+            if !heading.is_empty() {
+                body.push_str("<h2>");
+                escaped(&heading, &mut body);
+                body.push_str("</h2>");
+            }
+        }
+        body.push_str(&markup);
+    }
+
+    let mut replies = Vec::new();
+    for reply in main
+        .select(&super::super::selector(
+            "#topic-replies .cell[data-reply-id], .cell[id^=\"r_\"]",
+        ))
+        .filter(|el| visible(*el))
+    {
+        let Some(content) = first(reply, ".reply_content").filter(|el| visible(*el)) else {
+            continue;
+        };
+        let content_html = clean_children(content, Dialect::Plain);
+        if !substantial(&content_html) {
+            continue;
+        }
+        let mut author = text_at(reply, "strong a[href*=\"/member/\"]").unwrap_or_default();
+        if !author.is_empty() && first(reply, ".badge.op").is_some() {
+            author.push_str(" (OP)");
+        }
+        let date = first(reply, "span.ago[title]")
+            .and_then(|span| span.value().attribute("title"))
+            .and_then(v2ex_time)
+            .map(|iso| super::show_time(&iso))
+            .unwrap_or_default();
+        let floor = text_at(reply, "span.no")
+            .map(|no| format!("#{no}"))
+            .unwrap_or_default();
+        let url = reply
+            .value()
+            .attribute("id")
+            .map(|id| resolve_href(&format!("#{id}"), address, ""))
+            .unwrap_or_default();
+        replies.push(CommentEntry {
+            author,
+            date,
+            score: floor,
+            url,
+            depth: 0,
+            content_html,
+        });
+    }
+    append_comment_tree(&mut body, "Replies", &replies);
+
+    let mut byline = Vec::new();
+    byline.extend(author.clone());
+    byline.extend(node.clone());
+    byline.extend(published.as_deref().map(super::show_time));
+    if body.is_empty() && byline.is_empty() {
+        return None;
+    }
+
+    let mut metadata = Map::new();
+    if let Some(node) = node {
+        metadata.insert("category".into(), node.into());
+    }
+    if !tags.is_empty() {
+        metadata.insert("tags".into(), tags.into());
+    }
+    Some(Article {
+        reader: "v2ex",
+        title,
+        author,
+        published,
+        site: Some("V2EX".into()),
+        canonical: address.map(|url| {
+            let mut url = url.clone();
+            url.set_fragment(None);
+            url.to_string()
+        }),
+        byline,
+        body,
+        metadata,
     })
 }
 
@@ -1178,6 +1388,167 @@ mod tests {
             doc.markdown
         );
         assert!(!doc.markdown.contains("ghost"), "{}", doc.markdown);
+    }
+
+    #[test]
+    fn discourse_noscript_crawler_view_extracts_op_and_replies_without_hidden_posts() {
+        // Modern Discourse serves the crawler view only inside
+        // `<noscript data-path>`, which a scripting parser keeps as text.
+        let html = r##"<!DOCTYPE html><html><head>
+            <meta name="generator" content="Discourse 2026.12.0-latest - https://github.com/discourse/discourse">
+            <meta property="og:site_name" content="Discussions on Python.org">
+            <noscript><style>#d-splash { display: none; }</style></noscript>
+            </head><body>
+            <section id="d-splash"><div class="preloader-text">Loading</div></section>
+            <noscript data-path="/t/steve-stepping-away/110381">
+              <header><a href="/">Discussions on Python.org</a></header>
+              <div id="main-outlet" class="wrap" role="main">
+                <div id="topic-title"><h1><a href="/t/steve-stepping-away/110381">Steve stepping away</a></h1>
+                  <div class="topic-category"><span class='category-name' itemprop='name'>Core Development</span></div></div>
+                <div itemscope itemtype="http://schema.org/DiscussionForumPosting">
+                  <div id='post_1' class='topic-body crawler-post'>
+                    <div class='crawler-post-meta'><span class="creator" itemprop="author"><a href='/u/steve.dower'><span itemprop="name">steve.dower</span></a></span>
+                      <span class="crawler-post-infos"><time datetime='2026-11-30T15:19:12Z' class='post-time'>November 30, 2026</time></span></div>
+                    <div class='post' itemprop='text'><p>After many years I am stepping away from core work &amp; triage.</p></div>
+                  </div>
+                  <div id='post_2' itemprop='comment' class='topic-body crawler-post'>
+                    <div class='crawler-post-meta'><span class="creator" itemprop="author"><a href='/u/guido'><span itemprop="name">guido</span></a></span>
+                      <span class="crawler-post-infos"><time itemprop='datePublished' datetime='2026-12-01T09:00:00Z' class='post-time'>December 1, 2026</time></span></div>
+                    <div class='post' itemprop='text'><p>Thank you for everything you did for Windows support.</p></div>
+                    <meta itemprop='url' content='https://discuss.python.org/t/steve-stepping-away/110381/2'>
+                  </div>
+                  <div id='post_3' itemprop='comment' class='topic-body crawler-post' hidden>
+                    <div class='crawler-post-meta'><span itemprop="author"><span itemprop="name">ghost</span></span></div>
+                    <div class='post' itemprop='text'><p>Secret hidden reply</p></div>
+                  </div>
+                  <div id='post_4' itemprop='comment' class='topic-body crawler-post'>
+                    <div class='crawler-post-meta'><span itemprop="author"><span itemprop="name">alice</span></span></div>
+                    <div class='post' itemprop='text' style='display:none'><p>Secret hidden body</p></div>
+                    <div class='post' itemprop='text'><p>Public reply body.</p></div>
+                  </div>
+                </div>
+              </div>
+              <footer class="noscript-footer-nav"><a href="/privacy">Privacy chrome</a></footer>
+            </noscript>
+        </body></html>"##;
+        let doc = extract_html(
+            html,
+            Some("https://discuss.python.org/t/steve-stepping-away/110381"),
+        )
+        .unwrap();
+        let md = &doc.markdown;
+        assert!(md.starts_with("# Steve stepping away"), "{md}");
+        assert!(
+            md.contains("steve.dower · Core Development · 2026-11-30"),
+            "{md}"
+        );
+        assert!(
+            md.contains("stepping away from core work & triage."),
+            "{md}"
+        );
+        assert!(md.contains("## Replies"), "{md}");
+        assert!(md.contains("**guido**"), "{md}");
+        assert!(md.contains("Windows support"), "{md}");
+        assert!(md.contains("Public reply body."), "{md}");
+        for gone in [
+            "Secret hidden reply",
+            "Secret hidden body",
+            "ghost",
+            "Privacy chrome",
+            "Loading",
+        ] {
+            assert!(!md.contains(gone), "{gone}: {md}");
+        }
+        assert_eq!(doc.metadata["author"], "steve.dower");
+        assert_eq!(doc.metadata["site"], "Discussions on Python.org");
+    }
+
+    #[test]
+    fn a_hidden_discourse_noscript_is_not_read() {
+        let html = r#"<html><head><meta name="generator" content="Discourse 3.4.0"></head><body>
+            <main><h1>Fallback page</h1><p>Visible page text that the generic reader keeps.</p></main>
+            <noscript data-path="/t/x/1" hidden><div class="topic-body crawler-post">
+              <div class="post" itemprop="text"><p>Secret noscript post</p></div></div></noscript>
+        </body></html>"#;
+        let doc = extract_html(html, Some("https://forum.example.org/t/x/1")).unwrap();
+        assert!(
+            !doc.markdown.contains("Secret noscript post"),
+            "{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
+    fn v2ex_topic_extracts_body_supplements_and_replies_without_sidebar_ads() {
+        let html = r#"<!DOCTYPE html><html><head><title>Fast HTML reader - V2EX</title></head><body>
+            <div id="Wrapper"><div class="content">
+              <div id="Rightbar">
+                <div class="box"><div class="inner"><a href="/advertise">Advertisement</a><p>Sidebar node promo text</p></div></div>
+              </div>
+              <div id="Main">
+                <div class="box">
+                  <div class="header">
+                    <div><a href="/">V2EX</a> &rsaquo; <a href="/go/create">分享创造</a></div>
+                    <h1>做了个轻量的文档转换工具</h1>
+                    <small class="gray"><a href="/member/alice">alice</a> · <span title="2026-12-21 09:04:51 +08:00">14h ago</span> · 123 views</small>
+                  </div>
+                  <div class="cell">
+                    <div class="topic_content"><div class="markdown_body"><p>支持常见论坛和百科站点的干净提取。</p></div></div>
+                  </div>
+                  <div class="subtle">
+                    <span class="fade">Supplement 1 &nbsp;·&nbsp; <span title="2026-12-21 12:19:32 +08:00">11h ago</span></span>
+                    <div class="topic_content"><div class="markdown_body"><p>已补充支持增量更新。</p></div></div>
+                  </div>
+                </div>
+                <div id="topic-replies">
+                  <div class="box">
+                    <div class="cell"><a href="/tag/rust" class="tag">rust</a><a href="/tag/html" class="tag">html</a></div>
+                    <div id="r_101" class="cell" data-reply-id="101">
+                      <strong><a href="/member/bob">bob</a></strong>
+                      <span class="ago" title="2026-12-21 13:00:00 +08:00">10h ago</span>
+                      <span class="no">1</span>
+                      <div class="reply_content"><p>用起来很顺手，速度很快。</p></div>
+                    </div>
+                    <div id="r_102" class="cell" data-reply-id="102">
+                      <strong><a href="/member/alice">alice</a></strong>
+                      <span class="badge op">OP</span>
+                      <span class="ago" title="2026-12-21 13:15:00 +08:00">9h ago</span>
+                      <span class="no">2</span>
+                      <div class="reply_content"><p>谢谢支持！</p></div>
+                    </div>
+                    <div id="r_103" class="cell" data-reply-id="103" hidden>
+                      <strong><a href="/member/ghost">ghost</a></strong>
+                      <div class="reply_content"><p>Hidden spam reply</p></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div></div>
+        </body></html>"#;
+        let doc = extract_html(html, Some("https://www.v2ex.com/t/1266151#reply2")).unwrap();
+        let md = &doc.markdown;
+        assert!(md.starts_with("# 做了个轻量的文档转换工具"), "{md}");
+        assert!(md.contains("alice · 分享创造 · 2026-12-21 09:04"), "{md}");
+        assert!(md.contains("支持常见论坛和百科站点的干净提取。"), "{md}");
+        assert!(md.contains("## Supplement 1 · 2026-12-21 12:19"), "{md}");
+        assert!(md.contains("已补充支持增量更新。"), "{md}");
+        assert!(md.contains("## Replies"), "{md}");
+        assert!(md.contains("**bob**"), "{md}");
+        assert!(md.contains("#1"), "{md}");
+        assert!(md.contains("用起来很顺手，速度很快。"), "{md}");
+        assert!(md.contains("**alice (OP)**"), "{md}");
+        assert!(md.contains("谢谢支持！"), "{md}");
+        for gone in [
+            "Advertisement",
+            "Sidebar node promo text",
+            "Hidden spam reply",
+            "ghost",
+        ] {
+            assert!(!md.contains(gone), "{gone}: {md}");
+        }
+        assert_eq!(doc.metadata["site"], "V2EX");
+        assert_eq!(doc.metadata["author"], "alice");
+        assert_eq!(doc.metadata["category"], "分享创造");
     }
 
     #[test]

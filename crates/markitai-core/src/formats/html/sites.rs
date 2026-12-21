@@ -58,6 +58,7 @@ enum Site {
     Grok,
     Reddit,
     Discourse,
+    V2ex,
     Medium,
     Substack,
     Wikipedia,
@@ -113,7 +114,11 @@ fn site_of(host: &str) -> Option<Site> {
         Some(Site::Medium)
     } else if within("substack.com") {
         Some(Site::Substack)
-    } else if within("wikipedia.org") {
+    } else if within("wikipedia.org")
+        || within("wikisource.org")
+        || within("wikibooks.org")
+        || within("wiktionary.org")
+    {
         Some(Site::Wikipedia)
     } else if within("bsky.app") {
         Some(Site::Bluesky)
@@ -150,6 +155,11 @@ fn site_for_url(url: &Url) -> Option<Site> {
         && (path == "/i/grok" || path.starts_with("/i/grok/"))
     {
         return Some(Site::Grok);
+    }
+    // V2EX topic pages (`/t/<id>`); its node lists and member pages are left
+    // to the generic reader.
+    if (lower == "v2ex.com" || lower.ends_with(".v2ex.com")) && path.starts_with("/t/") {
+        return Some(Site::V2ex);
     }
     if (lower == "c2.com" || lower == "www.c2.com")
         && (path == "/cgi/wiki" || path.starts_with("/cgi/wiki/"))
@@ -234,6 +244,9 @@ struct SiteSignals {
     has_topic_post: bool,
     /// Discourse's server-rendered crawler view (`.topic-body.crawler-post`).
     has_crawler_post: bool,
+    /// The crawler view inside a `<noscript>` (modern Discourse serves it as
+    /// `<noscript data-path="/t/...">`, which a scripting parser keeps as text).
+    has_noscript_crawler_post: bool,
     mastodon_status: bool,
     mastodon_id: bool,
     mastodon_initial_state: bool,
@@ -288,6 +301,11 @@ impl SiteSignals {
                     "user-query" if in_gemini_container => s.gemini = true,
                     _ => {}
                 }
+            }
+
+            if tag == "noscript" && !s.has_noscript_crawler_post {
+                s.has_noscript_crawler_post =
+                    script_text_matches(element, |t| t.contains("crawler-post"));
             }
 
             let mut next_in_gemini = in_gemini_container;
@@ -535,7 +553,7 @@ impl SiteSignals {
     }
 
     fn custom_domain_site(&self, document: &Html) -> Option<Site> {
-        if (self.has_topic_post || self.has_crawler_post)
+        if (self.has_topic_post || self.has_crawler_post || self.has_noscript_crawler_post)
             && self
                 .generator
                 .as_deref()
@@ -703,9 +721,10 @@ pub(super) fn read(document: &Html, base: Option<&Url>) -> Option<Reading> {
         Site::Grok => conversations::read_grok(document).map(Article::build),
         Site::Reddit => forums::read_reddit(document, address).map(Article::build),
         Site::Discourse => forums::read_discourse(document, address).map(Article::build),
+        Site::V2ex => forums::read_v2ex(document, address).map(Article::build),
         Site::Medium => publishers::read_medium(document, address).map(Article::build),
         Site::Substack => publishers::read_substack(document, address).map(Article::build),
-        Site::Wikipedia => publishers::read_wikipedia(document).map(Article::build),
+        Site::Wikipedia => publishers::read_wikipedia(document, address).map(Article::build),
         Site::Bluesky => social_feeds::read_bluesky(document).map(Article::build),
         Site::Mastodon => social_feeds::read_mastodon(document, address).map(Article::build),
         Site::Threads => social_feeds::read_threads(document).map(Article::build),
@@ -1378,9 +1397,19 @@ impl Cleaner {
         }
         // A custom element (WeChat's cards and players) has no markup to keep,
         // except MathJax containers (`mjx-container`, `mjx-assistive-mml`);
-        // a `picture` is its image.
+        // a `picture` is its image. Parsoid MediaWiki wraps each heading and
+        // its paragraphs in `<section data-mw-section-id="…">`, which otherwise
+        // lets `furniture::beside_body` pick one large section as the body and
+        // prune shorter sibling sections.
         let keep_math_custom = matches!(name, "mjx-container" | "mjx-assistive-mml");
-        if (!keep_math_custom && name.contains('-')) || name == "noscript" || name == "picture" {
+        let unwrap_parsoid_section = self.dialect == Dialect::Wikipedia
+            && name == "section"
+            && element.value().attribute("data-mw-section-id").is_some();
+        if (!keep_math_custom && name.contains('-'))
+            || name == "noscript"
+            || name == "picture"
+            || unwrap_parsoid_section
+        {
             self.children(element);
             if entered_math {
                 self.in_math = false;
@@ -1665,6 +1694,12 @@ mod tests {
             ("my.oschina.net", Some(Site::Oschina)),
             ("book.douban.com", Some(Site::Douban)),
             ("movie.douban.com", Some(Site::Douban)),
+            ("en.wikipedia.org", Some(Site::Wikipedia)),
+            ("fr.wikipedia.org", Some(Site::Wikipedia)),
+            ("en.wikisource.org", Some(Site::Wikipedia)),
+            ("en.wikibooks.org", Some(Site::Wikipedia)),
+            ("en.wiktionary.org", Some(Site::Wikipedia)),
+            ("wikisource.org.example.test", None),
             ("notzhihu.com", None),
             ("zhihu.com.example.test", None),
             ("weixin.qq.com", None),

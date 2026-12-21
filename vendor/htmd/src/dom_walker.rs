@@ -5,7 +5,10 @@ use phf::phf_set;
 use scraper::Node;
 use std::borrow::Cow;
 
-use crate::{NodeRef, element_handler::Walker};
+use crate::{
+    Element, NodeRef,
+    element_handler::{Handler, Walker},
+};
 
 use super::{
     options::TranslationMode,
@@ -15,119 +18,144 @@ use super::{
     },
 };
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Leading {
+    Keep,
+    /// Suppress an initial collapsed space in a block's text.
+    Spaces,
+    /// The start of a streamed wrapper's trimmed body, across child boundaries.
+    Whitespace,
+}
+
+impl Leading {
+    pub(crate) fn for_parent(is_block: bool) -> Self {
+        if is_block { Self::Spaces } else { Self::Keep }
+    }
+
+    fn trim(self, text: &str) -> &str {
+        if self == Self::Whitespace {
+            text.trim_start()
+        } else {
+            text
+        }
+    }
+}
+
 pub(crate) fn walk_node(
     node: NodeRef<'_>,
     output: &mut String,
     handlers: &Walker<'_>,
     parent_tag: Option<&str>,
-    trim_leading_spaces: bool,
+    leading: Leading,
     is_pre: bool,
 ) -> bool {
     let mut markdown_translated = true;
     match node.value() {
         // markitai: a fragment root (a parsed fragment) walks as a document.
         Node::Document | Node::Fragment => {
-            let _ = walk_children(node, output, handlers, true, false);
+            let _ = walk_children(node, output, handlers, Leading::Spaces, false);
             trim_output_end(output);
         }
 
         Node::Text(_) => {
             let text = handlers.text(node);
-            let text = text.as_ref();
             if is_pre {
-                // Handle pre and code
-                let text = if parent_tag.is_some_and(|t| t == "pre") {
-                    escape_pre_text_if_needed(Cow::Borrowed(text))
-                } else {
-                    Cow::Borrowed(text)
-                };
-                output.push_str(text.as_ref());
+                if parent_tag == Some("pre") && text.starts_with(['`', '~']) {
+                    output.push('\\');
+                }
+                output.push_str(leading.trim(&text));
             } else {
-                let last_ends_with_space = output.ends_with(' ');
-                if is_plain_text(text) {
-                    let text =
-                        if trim_leading_spaces || (text.starts_with(' ') && last_ends_with_space) {
-                            text.trim_start_matches(' ')
-                        } else {
-                            text
-                        };
-                    if !text.is_empty() {
-                        output.push_str(text);
-                    }
-                    return markdown_translated;
-                }
-
-                // Handle other elements or texts
-                let text = escape_if_needed(Cow::Borrowed(text));
-                let text = compress_whitespace(text.as_ref());
-
-                let to_add = if trim_leading_spaces
-                    || (text.chars().next().is_some_and(|ch| ch == ' ') && last_ends_with_space)
-                {
-                    // We can't compress spaces between two text blocks/elements, so we
-                    // compress them here by trimming the leading space of current text
-                    // content.
-                    text.trim_start_matches(' ')
-                } else {
-                    text.as_ref()
-                };
-                if !to_add.is_empty() {
-                    output.push_str(to_add);
-                }
+                append_text(output, &text, leading);
             }
         }
 
         Node::Element(element) => {
             // Visit this element.
             let tag = element.name();
-            let is_head = tag == "head";
             let attrs = &element.attrs;
+            let registered = handlers.handlers.by_tag.get(tag);
+            let handler = registered.and_then(|handlers| handlers.last()).copied();
+            let child_pre =
+                || is_pre || (parent_tag.is_none() && crate::element_handler::is_inside_pre(node));
+
+            if matches!(handler, Some(Handler::BlockWrapper)) {
+                walk_block_wrapper(node, output, handlers, tag, child_pre());
+                // Like HandlerResult::from(String), even with HTML children.
+                return true;
+            }
 
             if tag == "span"
                 && handlers.handlers.options.translation_mode == TranslationMode::Pure
-                && handlers
-                    .handlers
-                    .tag_to_handler_indices
-                    .get("span")
-                    .is_some_and(|indices| indices.len() == 1)
+                && registered.is_some_and(|handlers| handlers.len() == 1)
                 && !is_math_span(attrs)
             {
-                let mut content = String::new();
-                let is_pre =
-                    is_pre || (parent_tag.is_none() && crate::element_handler::is_inside_pre(node));
-                let markdown_translated =
-                    walk_children(node, &mut content, handlers, false, is_pre);
-
-                let start = content.len() - content.trim_start_matches('\n').len();
-                if start > 0 {
-                    content.drain(..start);
+                let is_pre = child_pre();
+                // A span around a single text node needs no child buffer.
+                // Read through the walker to include any merged siblings.
+                if let Some(child) = node.first_child()
+                    && child.next_sibling().is_none()
+                    && child.value().is_text()
+                {
+                    let text = handlers.text(child);
+                    if is_pre {
+                        output.push_str(leading.trim(text.trim_matches('\n')));
+                    } else {
+                        let leading = if leading == Leading::Spaces {
+                            Leading::Keep
+                        } else {
+                            leading
+                        };
+                        append_text(output, &text, leading);
+                    }
+                    return true;
                 }
+                let mut content = String::new();
+                let markdown_translated =
+                    walk_children(node, &mut content, handlers, Leading::Keep, is_pre);
                 let end = content.trim_end_matches('\n').len();
                 content.truncate(end);
-
-                append_normalized_content(output, content, is_pre);
+                if content.starts_with('\n') {
+                    append_normalized_slice(
+                        output,
+                        leading.trim(content.trim_start_matches('\n')),
+                        is_pre,
+                    );
+                } else {
+                    append_normalized_content(output, content, is_pre, leading);
+                }
                 return markdown_translated;
             }
 
             if handlers.handlers.options.translation_mode == TranslationMode::Pure
-                && !handlers.handlers.tag_to_handler_indices.contains_key(tag)
+                && handler.is_none()
             {
                 let mut content = String::new();
-                let is_pre =
-                    is_pre || (parent_tag.is_none() && crate::element_handler::is_inside_pre(node));
-                let markdown_translated =
-                    walk_children(node, &mut content, handlers, is_block_element(tag), is_pre);
-                append_normalized_content(output, content, is_pre);
+                let is_pre = child_pre();
+                let markdown_translated = walk_children(
+                    node,
+                    &mut content,
+                    handlers,
+                    Leading::for_parent(is_block_element(tag)),
+                    is_pre,
+                );
+                append_normalized_content(output, content, is_pre, leading);
                 return markdown_translated;
             }
 
-            let res = handlers.handle_element(node, tag, attrs, true, 0);
+            let res = handlers.handle_element(
+                handler,
+                Element {
+                    node,
+                    tag,
+                    attrs,
+                    markdown_translated: true,
+                    skipped_handlers: 0,
+                },
+            );
 
             if let Some(res) = res {
                 markdown_translated = res.markdown_translated;
-                if !res.content.is_empty() || !is_head {
-                    append_normalized_content(output, res.content, is_pre);
-                }
+                append_normalized_content(output, res.content, is_pre, leading);
             }
         }
 
@@ -154,17 +182,8 @@ fn is_math_span(attrs: &scraper::node::Attributes) -> bool {
 }
 
 fn is_plain_text(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return true;
-    };
-
-    if matches!(first, b'=' | b'~' | b'>' | b'-' | b'+' | b'#' | b'0'..=b'9') {
-        return false;
-    }
-
     let mut previous_was_space = false;
-    for &byte in bytes {
+    for byte in text.bytes() {
         match byte {
             b'\\' | b'*' | b'_' | b'`' | b'[' | b']' | b'<' => return false,
             b' ' => {
@@ -173,7 +192,7 @@ fn is_plain_text(text: &str) -> bool {
                 }
                 previous_was_space = true;
             }
-            b'\t' | b'\n' | b'\r' | 0x0C | 0x0B => return false,
+            b'\t' | b'\n' | b'\r' | 0x0C => return false,
             _ => previous_was_space = false,
         }
     }
@@ -181,11 +200,40 @@ fn is_plain_text(text: &str) -> bool {
     true
 }
 
+/// The prefix leaves two line feeds immediately before the body. While
+/// the body is empty, joining or collapsing whitespace can only affect
+/// bytes that trim_start would discard. Once text arrives the usual
+/// sibling rules apply, and only the body's suffix needs truncating.
+pub(crate) fn walk_block_wrapper(
+    node: NodeRef<'_>,
+    output: &mut String,
+    handlers: &Walker<'_>,
+    tag: &str,
+    is_pre: bool,
+) {
+    let first = output.is_empty();
+    if !output.ends_with('\n') {
+        output.push_str("\n\n");
+    } else if !output.ends_with("\n\n") {
+        output.push('\n');
+    }
+    let start = output.len();
+    let is_pre = is_pre || matches!(tag, "pre" | "code");
+    walk_children(node, output, handlers, Leading::Whitespace, is_pre);
+    let end = start + output[start..].trim_end().len();
+    output.truncate(end);
+    // An empty wrapper's four newlines are one run, normalized as a
+    // whole unless this is the first result in an empty buffer.
+    if first || end > start {
+        output.push_str("\n\n");
+    }
+}
+
 pub(crate) fn walk_children(
     node: NodeRef<'_>,
     output: &mut String,
     handlers: &Walker<'_>,
-    is_parent_block_element: bool,
+    mut leading: Leading,
     is_pre: bool,
     // Return value: `markdown_translated`.
 ) -> bool {
@@ -193,8 +241,6 @@ pub(crate) fn walk_children(
     // markitai: recorded by the walker rather than edited into the tree.
     handlers.combine_children(node);
 
-    // Trim leading spaces of the first element/text in block elements (except pre/code)
-    let mut trim_leading_spaces = !is_pre && is_parent_block_element;
     let tag = crate::node_util::get_node_tag_name(node);
     let mut markdown_translated = true;
     for child in handlers.children(node) {
@@ -210,11 +256,11 @@ pub(crate) fn walk_children(
 
         let output_len = output.len();
 
-        markdown_translated &= walk_node(child, output, handlers, tag, trim_leading_spaces, is_pre);
+        markdown_translated &= walk_node(child, output, handlers, tag, leading, is_pre);
 
         if output.len() > output_len {
             // Something was appended, update the flag
-            trim_leading_spaces = is_block;
+            leading = Leading::for_parent(is_block);
         }
     }
 
@@ -224,34 +270,33 @@ pub(crate) fn walk_children(
 /// Normalizes content before adding to output by:
 /// 1. Collapsing excessive newlines (max 2 consecutive newlines)
 /// 2. Collapsing adjacent spaces between inline elements (when not in pre context)
-fn append_normalized_content(output: &mut String, mut content: String, is_pre: bool) {
+fn append_normalized_content(output: &mut String, content: String, is_pre: bool, leading: Leading) {
     if output.is_empty() {
         *output = content;
-        return;
+    } else {
+        append_normalized_slice(output, leading.trim(&content), is_pre);
     }
+}
 
-    // Same newline-count idiom as `join_blocks`: len after trim_matches.
-    let last_newlines = output.len() - output.trim_end_matches('\n').len();
-    let content_newlines = content.len() - content.trim_start_matches('\n').len();
-    let total_newlines = last_newlines + content_newlines;
-
-    // Collapse excessive newlines (max 2)
-    if total_newlines > 2 {
-        let to_remove = std::cmp::min(total_newlines - 2, content_newlines);
-        content.drain(..to_remove);
-    }
-
-    // Collapse adjacent spaces between inline elements (not in pre context)
-    if !is_pre
-        && last_newlines == 0
-        && content_newlines == 0
-        && output.ends_with(' ')
-        && content.starts_with(' ')
-    {
-        content.remove(0);
-    }
-
-    output.push_str(&content);
+fn append_normalized_slice(output: &mut String, content: &str, is_pre: bool) {
+    // Only skip the overlapping prefix. Removing it from an owned String
+    // would shift the whole child subtree before copying it into output.
+    let content = if content.starts_with('\n') {
+        let available = if output.ends_with("\n\n") {
+            0
+        } else if output.ends_with('\n') {
+            1
+        } else {
+            2
+        };
+        let leading = content.len() - content.trim_start_matches('\n').len();
+        &content[leading.saturating_sub(available)..]
+    } else if !is_pre && output.ends_with(' ') {
+        content.strip_prefix(' ').unwrap_or(content)
+    } else {
+        content
+    };
+    output.push_str(content);
 }
 
 fn trim_output_end(output: &mut String) {
@@ -264,88 +309,70 @@ fn trim_output_end_spaces(output: &mut String) {
     output.truncate(trimmed_len);
 }
 
-/// Cases:
-/// '\'        -> '\\'
-/// '==='      -> '\==='      // h1
-/// '---'      -> '\---'      // h2
-/// '```'      -> '\```'       // code fence
-/// '~~~'      -> '\~~~'       // code fence
-/// '# Not h1' -> '\\# Not h1' // markdown heading in html
-/// '1. Item'  -> '1\\. Item'  // ordered list item
-/// '- Item'   -> '\\- Item'   // unordered list item
-/// '+ Item'   -> '\\+ Item'   // unordered list item
-/// '> Quote'  -> '\\> Quote'  // quote
-fn escape_if_needed(text: Cow<'_, str>) -> Cow<'_, str> {
-    let Some(first) = text.chars().next() else {
-        return text;
+/// Append non-preformatted text. Structural Markdown escapes depend on the
+/// original prefix: "1. " starts a list, but "1.\t" and " 1. " do not.
+fn append_text(output: &mut String, text: &str, leading: Leading) {
+    let Some(&first) = text.as_bytes().first() else {
+        return;
+    };
+    let escape_at = match first {
+        b'=' | b'~' | b'>' => Some(0),
+        b'-' | b'+' if text.as_bytes().get(1) == Some(&b' ') => Some(0),
+        b'#' if is_markdown_atx_heading(text) => Some(0),
+        b'0'..=b'9' => index_of_markdown_ordered_item_dot(text),
+        _ => None,
     };
 
-    let mut need_escape = matches!(first, '=' | '~' | '>' | '-' | '+' | '#' | '0'..='9');
-
-    if !need_escape {
-        // Markdown specials are all ASCII; byte scan avoids UTF-8 decoding.
-        need_escape = text
-            .bytes()
-            .any(|b| matches!(b, b'\\' | b'*' | b'_' | b'`' | b'[' | b']'));
+    // Indentation between elements often makes up an entire text node.
+    // Collapse it without allocating a temporary single-space String.
+    let text = if leading == Leading::Whitespace {
+        // Structural escapes are decided on the original prefix above.
+        text.trim_start()
+    } else if first.is_ascii_whitespace() {
+        if leading == Leading::Keep && !output.ends_with(' ') {
+            output.push(' ');
+        }
+        text.trim_ascii_start()
+    } else {
+        text
+    };
+    if text.is_empty() {
+        return;
+    }
+    if escape_at.is_none() && is_plain_text(text) {
+        output.push_str(text);
+        return;
     }
 
-    if !need_escape {
-        return crate::html_escape::escape_html(text);
-    }
-
-    // Decide structural leading escapes on the raw input before rewriting
-    // specials: the specials pass does not alter ATX `#` prefixes or the
-    // second-char space of list markers, so pre-escape checks match the old
-    // post-escape behavior without `insert(0, ...)`.
-    let needs_leading_backslash = match first {
-        '=' | '~' | '>' => true,
-        '-' | '+' => text.chars().nth(1) == Some(' '),
-        '#' => is_markdown_atx_heading(text.as_ref()),
-        _ => false,
+    // The part before a structural escape has no whitespace or Markdown
+    // specials, so the byte offset survives whitespace compression.
+    let text = compress_whitespace(text);
+    output.reserve(text.len() + 8);
+    let text = if let Some(index) = escape_at {
+        output.push_str(&text[..index]);
+        output.push('\\');
+        &text[index..]
+    } else {
+        text.as_ref()
     };
 
-    let mut escaped = String::with_capacity(text.len() + 8 + usize::from(needs_leading_backslash));
-    if needs_leading_backslash {
-        escaped.push('\\');
-    }
-    for ch in text.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '*' => escaped.push_str("\\*"),
-            '_' => escaped.push_str("\\_"),
-            '`' => escaped.push_str("\\`"),
-            '[' => escaped.push_str("\\["),
-            ']' => escaped.push_str("\\]"),
-            _ => escaped.push(ch),
+    // Write unchanged UTF-8 runs directly into the destination.
+    let before = output.len();
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        if matches!(byte, b'\\' | b'*' | b'_' | b'`' | b'[' | b']') {
+            output.push_str(&text[start..index]);
+            output.push('\\');
+            start = index;
         }
     }
+    output.push_str(&text[start..]);
 
-    if first.is_ascii_digit()
-        && let Some(dot_idx) = index_of_markdown_ordered_item_dot(&escaped)
-    {
-        escaped.replace_range(dot_idx..(dot_idx + 1), "\\.");
-    }
-
-    // Perform the HTML escape after the other escapes, so that the \\
-    // characters inserted here don't get escaped again.
-    crate::html_escape::escape_html(escaped.into())
-}
-
-/// Cases:
-/// '```' -> '\```' // code fence
-/// '~~~' -> '\~~~' // code fence
-fn escape_pre_text_if_needed(text: Cow<'_, str>) -> Cow<'_, str> {
-    let Some(first) = text.chars().next() else {
-        return text;
-    };
-    match first {
-        '`' | '~' => {
-            let mut escaped = String::with_capacity(text.len() + 1);
-            escaped.push('\\');
-            escaped.push_str(text.as_ref());
-            Cow::Owned(escaped)
-        }
-        _ => text,
+    // HTML escaping must follow Markdown escaping so its inserted
+    // backslashes aren't escaped again. Only rewrite affected nodes.
+    if let Cow::Owned(escaped) = crate::html_escape::escape_html(Cow::Borrowed(&output[before..])) {
+        output.truncate(before);
+        output.push_str(&escaped);
     }
 }
 
@@ -422,4 +449,31 @@ static BLOCK_ELEMENTS: phf::Set<&'static str> = phf_set! {
 
 pub(crate) fn is_block_element(tag: &str) -> bool {
     BLOCK_ELEMENTS.contains(tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Leading, append_text};
+
+    #[test]
+    fn text_escapes_use_the_original_prefix_before_collapsing_whitespace() {
+        for (input, expected) in [
+            ("2½.  *item* \t<tag>", r"2½\. \*item\* \<tag>"),
+            ("2.\titem", "2. item"),
+            (" \t# heading", "# heading"),
+            ("# heading", r"\# heading"),
+            ("<![CDATA[π]]>", r"<!\[CDATA\[π\]\]>"),
+            ("\n\t\u{000b}\u{a0} \u{000c}é", "\u{000b}\u{a0} é"),
+        ] {
+            let mut output = String::new();
+            append_text(&mut output, input, Leading::Spaces);
+            assert_eq!(output, expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn single_text_spans_join_at_spaces_and_preserve_preformatted_content() {
+        let html = "<p>a <span>\n\tb*</span>  c</p><pre>x<span>\n  *raw*  \n</span>y</pre>";
+        assert_eq!(crate::convert(html).unwrap(), "a b\\* c\n\nx  *raw*  y");
+    }
 }

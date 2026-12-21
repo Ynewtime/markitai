@@ -7,7 +7,7 @@ pub(crate) mod text_util;
 // markitai: builds the tree of markup from its parts as they are written.
 mod tree_writer;
 
-use dom_walker::walk_node;
+use dom_walker::{Leading, walk_node};
 use element_handler::{ElementHandler, ElementHandlers, Walker};
 use options::Options;
 use scraper::Html;
@@ -165,7 +165,7 @@ impl HtmlToMarkdown {
         let mut content = String::new();
 
         let walker = Walker::new(&self.handlers);
-        walk_node(tree, &mut content, &walker, None, true, false);
+        walk_node(tree, &mut content, &walker, None, Leading::Spaces, false);
 
         // Trim leading/trailing newlines in place instead of allocating a copy.
         let start = content.len() - content.trim_start_matches('\n').len();
@@ -228,6 +228,27 @@ impl HtmlToMarkdownBuilder {
         self.add_handler(tags, |_: &dyn Handlers, _: Element| None)
     }
 
+    /// Wrap the trimmed Markdown of each matching element in two newlines
+    /// on each side. Equivalent to registering a handler that returns
+    /// `Some(format!("\n\n{}\n\n", handlers.walk_children(element.node).content.trim()).into())`,
+    /// but nested wrappers write directly into the same output buffer.
+    ///
+    /// Registration order and [fallback](Handlers::fallback) work as for
+    /// [`add_handler`](Self::add_handler). This does not change which tags
+    /// are classified as block elements for whitespace between siblings.
+    ///
+    /// ```
+    /// let converter = htmd::HtmlToMarkdown::builder()
+    ///     .add_block_wrapper_tags(vec!["div", "section"])
+    ///     .build();
+    /// assert_eq!(converter.convert("a<div><section> b </section></div>c").unwrap(),
+    ///            "a\n\nb\n\nc");
+    /// ```
+    pub fn add_block_wrapper_tags(mut self, tags: Vec<&str>) -> Self {
+        self.handlers.add_block_wrapper_tags(tags);
+        self
+    }
+
     /// Apply a custom element handler for a group of tags.
     ///
     /// # Example
@@ -265,5 +286,89 @@ impl HtmlToMarkdownBuilder {
     /// Create a new [HtmlToMarkdown].
     pub fn build(self) -> HtmlToMarkdown {
         HtmlToMarkdown::from_params(self.handlers, self.scripting_enabled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{element_handler::HandlerResult, options::TranslationMode};
+
+    fn wrappers(stream: bool, mode: TranslationMode) -> HtmlToMarkdown {
+        let builder = HtmlToMarkdown::builder()
+            .options(Options {
+                translation_mode: mode,
+                ..Options::default()
+            })
+            .add_handler(vec!["raw"], |_: &dyn Handlers, _: Element| {
+                Some(HandlerResult {
+                    content: "\n \u{a0}raw \t\n".into(),
+                    markdown_translated: false,
+                })
+            });
+        let tags = vec!["div", "section", "x-wrap", "summary"];
+        let builder = if stream {
+            builder.add_block_wrapper_tags(tags)
+        } else {
+            builder.add_handler(tags, |h: &dyn Handlers, e: Element| {
+                Some(format!("\n\n{}\n\n", h.walk_children(e.node).content.trim()).into())
+            })
+        };
+        builder.build()
+    }
+
+    #[test]
+    fn wrappers_match_owned_results_before_document_trimming() {
+        for mode in [TranslationMode::Pure, TranslationMode::Faithful] {
+            let old = wrappers(false, mode);
+            let new = wrappers(true, mode);
+            for html in [
+                "<div></div> x<div></div> y",
+                "a<br><section> \u{2003} <div></div></section> b",
+                "<div>\u{a0}<span> </span><section> \t# heading</section> z </div>",
+                "<div><span>\u{a0}# heading</span> <raw></raw></div><div> 2. x</div>",
+                "<div><raw></raw></div><section><!--note--><p>x</p></section>",
+                "<div><x-wrap> </x-wrap><x-wrap>text</x-wrap></div> tail",
+                "<div><span><b> α </b></span><span>β</span><span>γ</span></div>",
+                "<pre> a  <div> \n b\t c  <section>  ~d  </section></div>  e</pre>",
+                "<code> <x-wrap> \n<span>\n  a  *b*  \n</span> </x-wrap> </code>",
+            ] {
+                let tree = new.html_to_tree(html).unwrap();
+                let body = tree
+                    .tree
+                    .nodes()
+                    .find(|node| {
+                        node.value()
+                            .as_element()
+                            .is_some_and(|e| e.name() == "body")
+                    })
+                    .unwrap();
+                let before = Walker::new(&old.handlers).walk_children(body);
+                let after = Walker::new(&new.handlers).walk_children(body);
+                assert_eq!(after.content, before.content, "{mode:?} {html}");
+                assert_eq!(
+                    after.markdown_translated, before.markdown_translated,
+                    "{html}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrappers_respect_overrides_skips_and_owned_fallback() {
+        let converter = HtmlToMarkdown::builder()
+            .add_block_wrapper_tags(vec!["div", "summary", "section"])
+            .add_handler(vec!["summary"], |_: &dyn Handlers, _: Element| {
+                Some("term".into())
+            })
+            .skip_tags(vec!["section"])
+            .add_handler(vec!["div"], |h: &dyn Handlers, e: Element| {
+                let wrapped = h.fallback(e)?;
+                assert!(wrapped.markdown_translated);
+                Some(format!("({})", wrapped.content).into())
+            })
+            .build();
+        let html = "<div> <section>hidden</section></div><div><summary>x</summary></div>";
+        assert_eq!(converter.convert(html).unwrap(), "(\n\n\n\n)(\n\nterm\n\n)");
     }
 }

@@ -12,35 +12,28 @@ pub(super) fn list_item_handler(
     element: Element,
 ) -> Option<HandlerResult> {
     serialize_if_faithful!(handlers, element, 0);
-    let mut content = handlers.walk_children(element.node).content;
-    let start = content.len() - content.trim_start_document_whitespace().len();
-    if start > 0 {
-        content.drain(..start);
-    }
-
-    let ul_li = || {
-        let marker = if handlers.options().bullet_list_marker == BulletListMarker::Asterisk {
-            "*"
-        } else {
-            "-"
-        };
-        let spacing = " ".repeat(handlers.options().ul_bullet_spacing.into());
-        let content = indent_text_except_first_line(&content, marker.len() + spacing.len(), true);
-
-        Some(concat_strings!("\n", marker, spacing, content).into())
-    };
-
-    let ol_li = || {
-        // Marker will be added in the ol handler
-        Some(concat_strings!("\n", content, "\n").into())
-    };
-
+    let content = handlers.walk_children(element.node).content;
+    let content = content.trim_start_document_whitespace();
     if let Some(parent) = get_parent_node(element.node)
-        && let Some(parent_tag_name) = get_node_tag_name(parent)
-        && parent_tag_name == "ol"
+        && get_node_tag_name(parent) == Some("ol")
     {
-        ol_li()
-    } else {
-        ul_li()
+        // Marker will be added in the ol handler.
+        return Some(concat_strings!("\n", content, "\n").into());
     }
+
+    let marker = match handlers.options().bullet_list_marker {
+        BulletListMarker::Asterisk => '*',
+        BulletListMarker::Dash => '-',
+    };
+    let spacing = usize::from(handlers.options().ul_bullet_spacing);
+    let mut item = String::with_capacity(2 + spacing + content.len());
+    item.push('\n');
+    item.push(marker);
+    item.extend(std::iter::repeat_n(' ', spacing));
+    if content.contains('\n') {
+        item.push_str(&indent_text_except_first_line(content, 1 + spacing, true));
+    } else {
+        item.push_str(content.trim_end_document_whitespace());
+    }
+    Some(item.into())
 }

@@ -115,6 +115,7 @@ fn gutter(element: ElementRef<'_>) -> bool {
             "linenos",
             "linenodiv",
             "line-numbers-rows",
+            "line-numbers-wrapper",
             // GitHub's file excerpt draws its numbers from an attribute.
             "blob-num",
         ],
@@ -234,6 +235,14 @@ fn target(element: ElementRef<'_>) -> bool {
         || styled_block(element)
         || blob_table(element)
 }
+fn has_language_class(element: ElementRef<'_>) -> bool {
+    element.value().classes().any(|class| {
+        class
+            .strip_prefix("language-")
+            .and_then(safe_language)
+            .is_some()
+    })
+}
 pub(super) fn explicit_wrapper(element: ElementRef<'_>) -> bool {
     matches!(element.value().name(), "div" | "figure" | "table" | "code")
         && (any_class(
@@ -252,11 +261,15 @@ pub(super) fn explicit_wrapper(element: ElementRef<'_>) -> bool {
                 "CodeMirror",
                 // MediaWiki's SyntaxHighlight (`mw-highlight-lang-rust`).
                 "mw-highlight",
+                // VitePress adaptive Shiki theme wrapper.
+                "vp-adaptive-theme",
             ],
-        ) || element
-            .value()
-            .attribute("data-rehype-pretty-code-figure")
-            .is_some()
+        ) || (matches!(element.value().name(), "div" | "figure")
+            && has_language_class(element))
+            || element
+                .value()
+                .attribute("data-rehype-pretty-code-figure")
+                .is_some()
             || (element.value().name() == "code"
                 && element
                     .descendants()
@@ -588,6 +601,42 @@ fn collect_targets<'a>(
     }
     Ok(())
 }
+/// A standalone language badge inside an explicit code wrapper, such as
+/// VitePress's `<span class="lang">ts</span>` beside `<button class="copy">`.
+fn lang_badge(element: ElementRef<'_>) -> Option<String> {
+    if !matches!(element.value().name(), "span" | "div")
+        || super::is_hidden(element)
+        || !any_class(element, &["lang", "language-name", "code-lang"])
+        || element.child_elements().next().is_some()
+    {
+        return None;
+    }
+    let mut text = String::new();
+    let mut saw_non_ws = false;
+    for piece in element.text() {
+        let s = if saw_non_ws {
+            piece
+        } else {
+            let t = piece.trim_start();
+            if t.is_empty() {
+                continue;
+            }
+            saw_non_ws = true;
+            t
+        };
+        if text.len() + s.len() > 4 * MAX_LABEL
+            && text.trim_end().len() + s.trim_end().len() > 2 * MAX_LABEL
+        {
+            return None;
+        }
+        text.push_str(s);
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 2 * MAX_LABEL {
+        return None;
+    }
+    language_label(trimmed).or_else(|| safe_language(trimmed))
+}
 fn only_code_and_controls(
     element: ElementRef<'_>,
     is_target: &impl Fn(ElementRef<'_>) -> bool,
@@ -598,7 +647,11 @@ fn only_code_and_controls(
             "HTML code nesting exceeds 256 elements".into(),
         ));
     }
-    if is_target(element) || excluded(element) || isolated_header(element) {
+    if is_target(element)
+        || excluded(element)
+        || isolated_header(element)
+        || lang_badge(element).is_some()
+    {
         return Ok(true);
     }
     for child in element.children() {
@@ -641,6 +694,11 @@ impl<'a> LanguageScope<'a> {
                     .descendants()
                     .filter_map(ElementRef::wrap)
                     .find_map(copy_header_language)
+                    .or_else(|| {
+                        (self.element.value().name() != "pre")
+                            .then(|| self.element.child_elements().find_map(lang_badge))
+                            .flatten()
+                    })
             })
             .as_deref()
     }
@@ -1340,6 +1398,42 @@ mod tests {
         assert_eq!(
             normalized(
                 "<div><div>Rust<math><mi>x</mi></math><button>Copy</button></div><pre>fn main() {}</pre></div>",
+                "div"
+            ),
+            (false, String::new())
+        );
+    }
+
+    #[test]
+    fn vitepress_shiki_wrapper_recovers_language_and_strips_copy_and_lang_controls() {
+        let source = r#"<div class="language-ts" dir="ltr"><button title="Copy code" data-copied="Copied" class="copy"></button><span class="lang">ts</span><pre class="shiki shiki-themes github-light github-dark twoslash lsp" style="--shiki-light:#24292e"><code><span class="line"><span>import.meta.hot?.accept()</span></span></code></pre></div>"#;
+        assert_eq!(
+            code(source, "div"),
+            "<pre><code class=\"language-ts\">import.meta.hot?.accept()</code></pre>"
+        );
+        // Active tab in a VitePress code group.
+        let active = r#"<div class="language-js active" dir="ltr"><button title="Copy code" class="copy"></button><span class="lang">js</span><pre class="shiki"><code><span class="line">export default {}</span></code></pre></div>"#;
+        assert_eq!(
+            code(active, "div"),
+            "<pre><code class=\"language-js\">export default {}</code></pre>"
+        );
+        // Adaptive theme wrapper without a `language-*` class falls back to `<span class="lang">`.
+        let adaptive = r#"<div class="vp-adaptive-theme"><button class="copy"></button><span class="lang">bash</span><pre class="shiki"><code><span class="line">npm run dev</span></code></pre></div>"#;
+        assert_eq!(
+            code(adaptive, "div"),
+            "<pre><code class=\"language-bash\">npm run dev</code></pre>"
+        );
+        // Ordinary prose or mixed content inside `div.language-*` is never captured.
+        assert_eq!(
+            normalized(
+                "<div class='language-ts'><p>Explanation</p><pre>const x = 1</pre></div>",
+                "div"
+            ),
+            (false, String::new())
+        );
+        assert_eq!(
+            normalized(
+                "<div class='language-en'><p>Ordinary prose.</p></div>",
                 "div"
             ),
             (false, String::new())

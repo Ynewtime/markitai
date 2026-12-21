@@ -437,14 +437,18 @@ pub(super) fn excluded(facts: &Facts, element: ElementRef<'_>) -> bool {
 /// of buttons that are not drawn (`Copy link`, `Issue body actions`,
 /// `Reactions are currently unavailable`). The state, labels, opener and date
 /// around them are content and stay.
-fn github_chrome(element: ElementRef<'_>) -> bool {
+fn github_chrome(
+    element: ElementRef<'_>,
+    class_attr: Option<&str>,
+    href_attr: Option<&str>,
+) -> bool {
     const LABELS: [&str; 3] = [
         "Copy link",
         "Issue body actions",
         "Reactions are currently unavailable",
     ];
     // CSS-module class names end in a hash that changes with the build.
-    if element.value().attribute("class").is_some_and(|classes| {
+    if class_attr.is_some_and(|classes| {
         classes.split_ascii_whitespace().any(|class| {
             class.starts_with("SignedOutBanner-module__signedOutBanner")
                 || class.starts_with("prc-TooltipV2-Tooltip")
@@ -463,7 +467,7 @@ fn github_chrome(element: ElementRef<'_>) -> bool {
     // A link that asks a signed-out reader to sign in (`New issue`, `Sign in
     // to comment`).
     if element.value().name() == "a"
-        && element.value().attribute("href").is_some_and(|href| {
+        && href_attr.is_some_and(|href| {
             ["/login?return_to=", "/signup?return_to="]
                 .iter()
                 .any(|path| href.contains(path))
@@ -475,7 +479,13 @@ fn github_chrome(element: ElementRef<'_>) -> bool {
     let (Some(only), None) = (children.next(), children.next()) else {
         return false;
     };
-    matches!(only.value(), Node::Text(text) if LABELS.contains(&text.trim())) && in_viewer()
+    let Node::Text(text) = only.value() else {
+        return false;
+    };
+    let trimmed = text.trim();
+    matches!(trimmed.as_bytes().first(), Some(b'C' | b'I' | b'R'))
+        && LABELS.contains(&trimmed)
+        && in_viewer()
 }
 
 /// A `header` that is the page's banner, not the head of an article: its
@@ -565,25 +575,20 @@ fn link_annotation(element: ElementRef<'_>) -> bool {
 }
 
 /// Skip-to-content or back-to-top utility anchor (`<a href="#main-content">Skip to main content</a>`).
-fn skip_link(element: ElementRef<'_>) -> bool {
-    if element.value().name() != "a" {
-        return false;
-    }
-    let Some(href) = element.value().attribute("href").map(str::trim) else {
+fn skip_link(element: ElementRef<'_>, href_attr: Option<&str>) -> bool {
+    let Some(href) = href_attr.map(str::trim) else {
         return false;
     };
-    let lower_href = href.to_ascii_lowercase();
-    if !matches!(
-        lower_href.as_str(),
-        "#top"
-            | "#content"
-            | "#main"
-            | "#main-content"
-            | "#site-content"
-            | "#page-header"
-            | "#skip-to-content"
-            | "#primary"
-    ) {
+    if !href.starts_with('#')
+        || !(href.eq_ignore_ascii_case("#top")
+            || href.eq_ignore_ascii_case("#content")
+            || href.eq_ignore_ascii_case("#main")
+            || href.eq_ignore_ascii_case("#main-content")
+            || href.eq_ignore_ascii_case("#site-content")
+            || href.eq_ignore_ascii_case("#page-header")
+            || href.eq_ignore_ascii_case("#skip-to-content")
+            || href.eq_ignore_ascii_case("#primary"))
+    {
         return false;
     }
     let text = element
@@ -716,12 +721,71 @@ fn boilerplate_ui_leaf(element: ElementRef<'_>) -> bool {
         return false;
     }
     // Zero-allocation fast path: normalize trimmed text directly into a stack
-    // buffer and reject on the very first non-whitespace character if it cannot
-    // open any known UI boilerplate phrase or numeric social counter.
+    // buffer with a pure ASCII byte loop, rejecting on the first 1-2 characters
+    // if they cannot open any known UI boilerplate phrase or social counter.
     let mut buf = [0u8; 256];
     let mut len = 0usize;
     let mut need_space = false;
     for chunk in element.text() {
+        if chunk.is_ascii() {
+            for &raw_b in chunk.as_bytes() {
+                if raw_b.is_ascii_whitespace() {
+                    if len > 0 {
+                        need_space = true;
+                    }
+                    continue;
+                }
+                let b = raw_b.to_ascii_lowercase();
+                if len == 0 {
+                    if !matches!(
+                        b,
+                        b'0'..=b'9' | b',' | b'a' | b'c' | b'l' | b'o' | b'p' | b'r' | b's' | b't'
+                    ) {
+                        return false;
+                    }
+                } else {
+                    if need_space {
+                        if len + 1 > 220 {
+                            return false;
+                        }
+                        buf[len] = b' ';
+                        len += 1;
+                        need_space = false;
+                    }
+                    if len == 1 {
+                        // Reject the vast majority of English prose openings after 2 bytes.
+                        let ok2 = matches!(
+                            (buf[0], b),
+                            (b'0'..=b'9' | b',', _)
+                                | (b'a', b' ' | b'f' | b'u')
+                                | (b'c', b'o')
+                                | (b'l', b'e' | b'i' | b'o')
+                                | (b'o', b'r')
+                                | (b'p', b'i')
+                                | (b'r', b'e')
+                                | (b's', b'h' | b'i')
+                                | (b't', b'h')
+                        );
+                        if !ok2 {
+                            return false;
+                        }
+                    } else if len == 2
+                        && buf[0] == b't'
+                        && buf[1] == b'h'
+                        && !matches!(b, b'a' | b'i')
+                    {
+                        // Reject `"the ..."` immediately on byte 3.
+                        return false;
+                    }
+                }
+                if len + 1 > 220 {
+                    return false;
+                }
+                buf[len] = b;
+                len += 1;
+            }
+            continue;
+        }
         for ch in chunk.chars() {
             if ch.is_whitespace() {
                 if len > 0 {
@@ -892,31 +956,88 @@ fn boilerplate_ui_leaf(element: ElementRef<'_>) -> bool {
 }
 
 fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
-    if hidden_class(element) && !contains_math(element) {
-        return true;
-    }
-    // A tooltip labels a control (a download button's "Save"); it is not text.
     let value = element.value();
     let tag_name = value.name();
-    // Visually-hidden landmark subheadings (e.g. GitHub's `<h2 class="prc-src-InternalVisuallyHidden-...">Repository navigation</h2>`,
-    // `<h2 class="sr-only">Footer navigation</h2>`) are navigation landmarks, never article headings.
-    if matches!(tag_name, "h2" | "h3" | "h4" | "h5" | "h6")
-        && super::screen_reader_label(element)
-        && !contains_math(element)
-    {
+    let has_attrs = !value.attrs.is_empty();
+    if has_attrs {
+        if hidden_class(element) && !contains_math(element) {
+            return true;
+        }
+        // Visually-hidden landmark subheadings (e.g. GitHub's `<h2 class="prc-src-InternalVisuallyHidden-...">Repository navigation</h2>`,
+        // `<h2 class="sr-only">Footer navigation</h2>`) are navigation landmarks, never article headings.
+        if matches!(tag_name, "h2" | "h3" | "h4" | "h5" | "h6")
+            && super::screen_reader_label(element)
+            && !contains_math(element)
+        {
+            return true;
+        }
+        if link_annotation(element) {
+            return true;
+        }
+    }
+    if boilerplate_ui_leaf(element) {
         return true;
     }
-    if link_annotation(element) || skip_link(element) || boilerplate_ui_leaf(element) {
-        return true;
-    }
-    if breadcrumb_bar(element) {
-        return true;
+    if !has_attrs {
+        if github_chrome(element, None, None) {
+            return true;
+        }
+        if tag_name == "header" {
+            return banner(element);
+        }
+        if tag_name == "dialog" {
+            return subscription_dialog(element);
+        }
+        if tag_name.contains('-')
+            && tag_name.ends_with("-button")
+            && element
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .any(|node| node.value().name() == "button")
+            && !element
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .any(|node| {
+                    matches!(
+                        node.value().name(),
+                        "h1" | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "p"
+                            | "table"
+                            | "ul"
+                            | "ol"
+                            | "article"
+                    )
+                })
+        {
+            return true;
+        }
+        if !matches!(
+            tag_name,
+            "div" | "section" | "aside" | "nav" | "ul" | "ol" | "ads-breadcrumbs"
+        ) || note(facts, element)
+        {
+            return false;
+        }
+        if tag_name == "ads-breadcrumbs" && breadcrumb_bar(element) {
+            return true;
+        }
+        return poll(facts, element)
+            || language_switcher(element)
+            || share_bar(element)
+            || promo_box(element)
+            || subscription_dialog(element)
+            || (matches!(tag_name, "div" | "section" | "aside") && related_cards(facts, element));
     }
     let mut role_attr = None;
     let mut has_popover = false;
     let mut has_ad_wrapper = false;
     let mut class_attr = None;
     let mut id_attr = None;
+    let mut href_attr = None;
     let mut data_testid = None;
     let mut data_component = None;
     let mut data_print_layout = None;
@@ -930,6 +1051,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
                 "data-ad-wrapper" => has_ad_wrapper = true,
                 "class" if class_attr.is_none() => class_attr = Some(&**val),
                 "id" if id_attr.is_none() => id_attr = Some(&**val),
+                "href" if href_attr.is_none() => href_attr = Some(&**val),
                 "data-testid" | "data-test-id" | "data-test" | "data-qa" | "data-cy"
                     if data_testid.is_none() =>
                 {
@@ -946,6 +1068,16 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
                 _ => {}
             }
         }
+    }
+    if tag_name == "a" && skip_link(element, href_attr) {
+        return true;
+    }
+    if matches!(
+        tag_name,
+        "ads-breadcrumbs" | "nav" | "div" | "ol" | "ul" | "section"
+    ) && breadcrumb_bar(element)
+    {
+        return true;
     }
     if role_attr.is_some_and(|r| {
         r.split_ascii_whitespace()
@@ -986,7 +1118,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     }
     // A popover is hidden until a script opens it (the browser's own style
     // sheet hides it), and a page's tooltips are written so.
-    if has_popover || github_chrome(element) {
+    if has_popover || github_chrome(element, class_attr, href_attr) {
         return true;
     }
     let has_named = |names: &[&str]| {
@@ -1536,11 +1668,21 @@ pub(super) fn featured_comment(element: ElementRef<'_>) -> bool {
 /// Whether an article is a teaser card: its title is a link to another page
 /// (a linked heading, or a heading inside a link).
 pub(super) fn teaser(element: ElementRef<'_>) -> bool {
-    element
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .any(|node| {
-            heading(node)
+    // A teaser card is a brief preview card, never a full multi-section article
+    // that happens to carry a linked kicker heading (such as Go Blog's
+    // `<h1 class="small"><a href="/blog/">The Go Blog</a></h1>` above 30 KB of prose).
+    if super::count_element_words_capped(element, 121) > 120 {
+        return false;
+    }
+    let mut heading_count = 0usize;
+    let mut has_outward_heading = false;
+    for node in element.descendants().filter_map(ElementRef::wrap) {
+        if heading(node) {
+            heading_count += 1;
+            if heading_count > 2 {
+                return false;
+            }
+            if !has_outward_heading
                 && (node.select(&TEASER_LINK).next().is_some()
                     || node
                         .ancestors()
@@ -1548,7 +1690,12 @@ pub(super) fn teaser(element: ElementRef<'_>) -> bool {
                         .take_while(|parent| *parent != element)
                         .any(|parent| parent.value().name() == "a" && outward(parent)))
                 && node.select(&TEASER_LINK).all(outward)
-        })
+            {
+                has_outward_heading = true;
+            }
+        }
+    }
+    has_outward_heading
 }
 
 /// A link to another page, not a fragment of this one.
@@ -1871,7 +2018,7 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
     let (teasers, articles): (Vec<&Scored<'_>>, Vec<&Scored<'_>>) = candidates
         .iter()
         .copied()
-        .partition(|node| teaser(node.element));
+        .partition(|node| node.score < 1200 && teaser(node.element));
     let (candidate, teaser_score) = match (articles.as_slice(), candidates.len()) {
         (_, 0) => return nodes[root].element,
         (_, 1) => (candidates[0], 0),
@@ -2427,5 +2574,30 @@ mod tests {
         assert!(excluded(element(&document, "#likes")));
         assert!(!excluded(element(&document, "#prose-likes")));
         assert!(excluded(element(&document, "#copy")));
+    }
+
+    #[test]
+    fn full_article_with_linked_kicker_heading_beats_prevnext_sibling() {
+        let prose = "This paragraph explains how the new streaming JSON encoder and decoder improve performance and ergonomics across production services. ".repeat(15);
+        let document = Html::parse_document(&format!(
+            r#"<body><main><div id="content">
+                <div class="Article" data-slug="/blog/jsonv2">
+                    <h1 class="small"><a href="/blog/">The Go Blog</a></h1>
+                    <h1>A new Go API for JSON</h1>
+                    <h2>Introduction</h2>
+                    <p>{prose}</p>
+                </div>
+                <div class="Article prevnext">
+                    <p><b>Next article:</b> <a href="/blog/next">Next Post</a></p>
+                </div>
+            </div></main></body>"#
+        ));
+        let chosen = select(&document);
+        let chosen_text: String = chosen.text().collect();
+        assert!(
+            chosen_text.contains("A new Go API for JSON")
+                && chosen_text.contains("streaming JSON encoder"),
+            "full article must not be dropped in favor of tiny prevnext sibling; got: {chosen_text}"
+        );
     }
 }

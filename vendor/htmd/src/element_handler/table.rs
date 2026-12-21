@@ -164,17 +164,24 @@ pub(crate) fn table_handler(handlers: &dyn Handlers, element: Element) -> Option
     let mut table_md = String::from("\n\n");
 
     for caption in captions {
-        table_md.push_str(&format!("{caption}\n"));
+        table_md.push_str(&caption);
+        table_md.push('\n');
     }
 
     let col_widths = compute_column_widths(&headers, &rows, num_columns);
 
     if !headers.is_empty() {
-        table_md.push_str(&format_row_padded(&headers, num_columns, &col_widths));
-        table_md.push_str(&format_separator_padded(num_columns, &col_widths));
+        append_row(&mut table_md, &headers, &col_widths);
+        table_md.push('|');
+        for &width in &col_widths {
+            table_md.push(' ');
+            table_md.extend(std::iter::repeat_n('-', width));
+            table_md.push_str(" |");
+        }
+        table_md.push('\n');
     }
     for row in rows {
-        table_md.push_str(&format_row_padded(&row, num_columns, &col_widths));
+        append_row(&mut table_md, &row, &col_widths);
     }
 
     table_md.push('\n');
@@ -237,44 +244,39 @@ fn extract_row_cells(
             if !res.markdown_translated {
                 all_translated = false;
             }
-            let cell_content = res.content.trim_document_whitespace().to_string();
-            cells.push(cell_content);
+            cells.push(res.content);
         }
     }
 
     (cells, all_translated)
 }
 
-/// Normalize cell content for Markdown table representation
-fn normalize_cell_content(content: &str) -> String {
-    let content = content
-        .replace('\n', " ")
-        .replace('\r', "")
-        .replace('|', "&#124;");
-    content.trim_document_whitespace().to_string()
-}
-
-fn format_row_padded(row: &[String], num_columns: usize, col_widths: &[usize]) -> String {
-    let mut line = String::from("|");
-    for (i, col_width) in col_widths.iter().enumerate().take(num_columns) {
-        let cell = row
-            .get(i)
-            .map(|s| normalize_cell_content(s))
-            .unwrap_or_default();
-        let pad = col_width.saturating_sub(cell.chars().count());
-        line.push_str(&concat_strings!(" ", cell, " ".repeat(pad), " |"));
+/// Column widths use the original trimmed cells. Padding uses the number
+/// of characters actually written, after expanding pipes and folding lines.
+fn append_row(output: &mut String, row: &[String], col_widths: &[usize]) {
+    output.push('|');
+    for (i, &width) in col_widths.iter().enumerate() {
+        let cell = row.get(i).map_or("", |s| s.trim_document_whitespace());
+        output.push(' ');
+        let mut written = cell.chars().count();
+        let mut start = 0;
+        for (idx, byte) in cell.bytes().enumerate() {
+            let replacement = match byte {
+                b'\n' => " ",
+                b'\r' => "",
+                b'|' => "&#124;",
+                _ => continue,
+            };
+            output.push_str(&cell[start..idx]);
+            output.push_str(replacement);
+            written = written - 1 + replacement.len();
+            start = idx + 1;
+        }
+        output.push_str(&cell[start..]);
+        output.extend(std::iter::repeat_n(' ', width.saturating_sub(written)));
+        output.push_str(" |");
     }
-    line.push('\n');
-    line
-}
-
-fn format_separator_padded(num_columns: usize, col_widths: &[usize]) -> String {
-    let mut line = String::from("|");
-    for (_, col_width) in col_widths.iter().enumerate().take(num_columns) {
-        line.push_str(&concat_strings!(" ", "-".repeat(*col_width), " |"));
-    }
-    line.push('\n');
-    line
+    output.push('\n');
 }
 
 fn compute_column_widths(
@@ -284,15 +286,30 @@ fn compute_column_widths(
 ) -> Vec<usize> {
     let mut widths = vec![0; num_columns];
     for (i, header) in headers.iter().enumerate() {
-        widths[i] = header.chars().count();
+        widths[i] = header.trim_document_whitespace().chars().count();
     }
     for row in rows {
         for (i, cell) in row.iter().enumerate().take(num_columns) {
-            let len = cell.chars().count();
+            let len = cell.trim_document_whitespace().chars().count();
             if len > widths[i] {
                 widths[i] = len;
             }
         }
     }
     widths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append_row, compute_column_widths};
+
+    #[test]
+    fn padding_uses_rendered_lengths_but_widths_use_unescaped_cells() {
+        let row = vec!["\t猫|x \n".into(), " a\r\nb ".into(), "é".into()];
+        let widths = compute_column_widths(&row, &[], 4);
+        assert_eq!(widths, [3, 4, 1, 0]);
+        let mut output = String::new();
+        append_row(&mut output, &row, &widths);
+        assert_eq!(output, "| 猫&#124;x | a b  | é |  |\n");
+    }
 }

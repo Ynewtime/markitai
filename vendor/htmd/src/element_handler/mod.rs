@@ -23,7 +23,7 @@ mod tr;
 
 use crate::{
     NodeRef,
-    dom_walker::walk_node,
+    dom_walker::{Leading, walk_block_wrapper, walk_node},
     element_handler::element_util::serialize_element,
     options::{Options, TranslationMode},
     text_util::concat_strings,
@@ -105,10 +105,18 @@ where
     }
 }
 
+/// A wrapper participates in the same registration and fallback order as
+/// an ordinary handler, but can write directly into the walker's buffer.
+#[derive(Clone, Copy)]
+pub(crate) enum Handler {
+    Registered(usize),
+    BlockWrapper,
+}
+
 /// Builtin element handlers
 pub(crate) struct ElementHandlers {
     pub(crate) handlers: Vec<Box<dyn ElementHandler>>,
-    pub(crate) tag_to_handler_indices: HashMap<String, Vec<usize>>,
+    pub(crate) by_tag: HashMap<String, Vec<Handler>>,
     pub(crate) options: Options,
 }
 
@@ -116,7 +124,7 @@ impl ElementHandlers {
     pub fn new(options: Options) -> Self {
         let mut handlers = Self {
             handlers: Vec::new(),
-            tag_to_handler_indices: HashMap::new(),
+            by_tag: HashMap::new(),
             options,
         };
 
@@ -239,31 +247,24 @@ impl ElementHandlers {
         handlers
     }
 
-    pub fn add_handler<Handler>(&mut self, tags: Vec<&str>, handler: Handler)
+    pub fn add_handler<H>(&mut self, tags: Vec<&str>, handler: H)
     where
-        Handler: ElementHandler + 'static,
+        H: ElementHandler + 'static,
     {
-        assert!(!tags.is_empty(), "tags cannot be empty.");
         let handler_idx = self.handlers.len();
         self.handlers.push(Box::new(handler));
-        // Update tag to handler indices
-        for tag in tags {
-            let indices = self
-                .tag_to_handler_indices
-                .entry(tag.to_owned())
-                .or_default();
-            indices.push(handler_idx);
-        }
+        self.register(tags, Handler::Registered(handler_idx));
     }
 
-    pub(crate) fn find_handler(
-        &self,
-        tag: &str,
-        skipped_handlers: usize,
-    ) -> Option<&dyn ElementHandler> {
-        let handler_indices = self.tag_to_handler_indices.get(tag)?;
-        let idx = handler_indices.iter().rev().nth(skipped_handlers)?;
-        Some(self.handlers[*idx].as_ref())
+    pub(crate) fn add_block_wrapper_tags(&mut self, tags: Vec<&str>) {
+        self.register(tags, Handler::BlockWrapper);
+    }
+
+    fn register(&mut self, tags: Vec<&str>, handler: Handler) {
+        assert!(!tags.is_empty(), "tags cannot be empty.");
+        for tag in tags {
+            self.by_tag.entry(tag.to_owned()).or_default().push(handler);
+        }
     }
 }
 
@@ -332,26 +333,31 @@ impl<'h> Walker<'h> {
             return;
         };
         for child in children {
-            let Some(text) = self.can_combine(previous, child) else {
+            let Some((target, text)) = self.can_combine(previous, child) else {
                 previous = child;
                 continue;
             };
-            let target = self
-                .children(previous)
-                .next()
-                .expect("a combined element holds one text node");
-            let mut combined = self.text(target).into_owned();
-            combined.push_str(&text);
+            let Node::Text(original) = target.value() else {
+                unreachable!("a combined element holds one text node");
+            };
+            // Keep extending the same allocation across a run of spans.
+            self.texts
+                .borrow_mut()
+                .entry(target.id())
+                .or_insert_with(|| original.text.to_string())
+                .push_str(&text);
             self.removed.borrow_mut().insert(child.id());
-            self.texts.borrow_mut().insert(target.id(), combined);
             self.edited.set(true);
         }
     }
 
     // Determine if the two nodes are similar, and should therefore be
-    // combined. If so, return the text of the second node to simplify the
-    // combining process.
-    fn can_combine<'a>(&self, n1: NodeRef<'a>, n2: NodeRef<'a>) -> Option<Cow<'a, str>> {
+    // combined. If so, return the first text node and the text to append.
+    fn can_combine<'a>(
+        &self,
+        n1: NodeRef<'a>,
+        n2: NodeRef<'a>,
+    ) -> Option<(NodeRef<'a>, Cow<'a, str>)> {
         // To be combined, both nodes must be elements.
         let Node::Element(element1) = n1.value() else {
             return None;
@@ -360,21 +366,12 @@ impl<'h> Walker<'h> {
             return None;
         };
 
-        // Only combine inline content; block content (for example, one
-        // paragraph following another) repetition is expected and should not
-        // be combined.
-        if crate::dom_walker::is_block_element(element1.name()) {
-            return None;
-        }
-
         // Their children must be a single text element.
         let only_text = |node: NodeRef<'a>| {
             let mut children = self.children(node);
             let first = children.next()?;
             (children.next().is_none() && first.value().is_text()).then_some(first)
         };
-        let _text1 = only_text(n1)?;
-        let text2 = only_text(n2)?;
         let (name1, name2) = (&element1.name, &element2.name);
         // markup5ever_rcdom gave an HTML `template` element template contents.
         let template = |name: &html5ever::QualName| {
@@ -389,6 +386,8 @@ impl<'h> Walker<'h> {
                 || *name1.local == *"em" && *name2.local == *"i"
                 || *name1.local == *"b" && *name2.local == *"strong"
                 || *name1.local == *"strong" && *name2.local == *"b")
+            // Repetition of block elements (e.g. paragraphs) is expected.
+            && !crate::dom_walker::is_block_element(element1.name())
             && !template(name1)
             && !template(name2)
             // Scraper sorts attributes by name: equal sets compare equal
@@ -397,49 +396,46 @@ impl<'h> Walker<'h> {
             // and attributes, so equal ones carry equal flags.)
             && element1.attrs == element2.attrs
         {
-            Some(self.text(text2))
+            Some((only_text(n1)?, self.text(only_text(n2)?)))
         } else {
             None
         }
     }
 
-    pub(crate) fn handle_element<'a>(
+    pub(crate) fn handle_element(
         &self,
-        node: NodeRef<'a>,
-        tag: &'a str,
-        attrs: &'a scraper::node::Attributes,
-        markdown_translated: bool,
-        skipped_handlers: usize,
+        handler: Option<Handler>,
+        element: Element<'_>,
     ) -> Option<HandlerResult> {
-        match self.handlers.find_handler(tag, skipped_handlers) {
-            Some(handler) => handler.handle(
-                self,
-                Element {
-                    node,
-                    tag,
-                    attrs,
-                    markdown_translated,
-                    skipped_handlers,
-                },
-            ),
+        match handler {
+            Some(Handler::Registered(index)) => self.handlers.handlers[index].handle(self, element),
+            Some(Handler::BlockWrapper) => {
+                // A custom handler explicitly requested an owned fallback.
+                let mut output = String::new();
+                walk_block_wrapper(
+                    element.node,
+                    &mut output,
+                    self,
+                    element.tag,
+                    is_inside_pre(element.node),
+                );
+                Some(output.into())
+            }
             None => {
                 if self.handlers.options.translation_mode == TranslationMode::Faithful {
                     Some(HandlerResult {
                         content: serialize_element(
                             self,
                             &Element {
-                                node,
-                                tag,
-                                attrs,
-                                markdown_translated,
                                 skipped_handlers: 0,
+                                ..element
                             },
                         ),
                         markdown_translated: false,
                     })
                 } else {
                     // Default behavior: walk children and return their content
-                    Some(self.walk_children(node))
+                    Some(self.walk_children(element.node))
                 }
             }
         }
@@ -473,19 +469,19 @@ pub trait Handlers {
 }
 
 impl Handlers for Walker<'_> {
-    fn fallback(&self, element: Element) -> Option<HandlerResult> {
-        self.handle_element(
-            element.node,
-            element.tag,
-            element.attrs,
-            element.markdown_translated,
-            element.skipped_handlers + 1,
-        )
+    fn fallback(&self, mut element: Element) -> Option<HandlerResult> {
+        element.skipped_handlers += 1;
+        let handler = self
+            .handlers
+            .by_tag
+            .get(element.tag)
+            .and_then(|handlers| handlers.iter().rev().nth(element.skipped_handlers));
+        self.handle_element(handler.copied(), element)
     }
 
     fn handle(&self, node: NodeRef<'_>) -> Option<HandlerResult> {
         let mut output = String::new();
-        let markdown_translated = walk_node(node, &mut output, self, None, true, false);
+        let markdown_translated = walk_node(node, &mut output, self, None, Leading::Spaces, false);
         Some(HandlerResult {
             content: output,
             markdown_translated,
@@ -497,8 +493,13 @@ impl Handlers for Walker<'_> {
         let tag = crate::node_util::get_node_tag_name(node);
         let is_block = tag.is_some_and(crate::dom_walker::is_block_element);
         let is_pre = tag.is_some_and(|t| t == "pre" || t == "code") || is_inside_pre(node);
-        let markdown_translated =
-            crate::dom_walker::walk_children(node, &mut output, self, is_block, is_pre);
+        let markdown_translated = crate::dom_walker::walk_children(
+            node,
+            &mut output,
+            self,
+            Leading::for_parent(is_block),
+            is_pre,
+        );
         HandlerResult {
             content: output,
             markdown_translated,

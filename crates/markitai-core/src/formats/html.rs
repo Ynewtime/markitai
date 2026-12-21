@@ -184,6 +184,8 @@ struct Landmarks<'a> {
     /// GitHub: the issue viewer's opening post,
     /// `[data-testid="issue-viewer-issue-container"]`.
     issue: Option<ElementRef<'a>>,
+    /// Gmail: whether any element carries the `.a3s` message-body class.
+    has_gmail_body: bool,
 }
 
 impl<'a> Landmarks<'a> {
@@ -204,6 +206,7 @@ impl<'a> Landmarks<'a> {
             hn_main: false,
             hn_rows: false,
             issue: None,
+            has_gmail_body: false,
         };
         // `Html::select` leaves out an element without a parent (taken out of
         // the tree), but not the elements inside it.
@@ -251,6 +254,13 @@ impl<'a> Landmarks<'a> {
                     "data-engagement-action" => has_engagement = true,
                     _ => {}
                 }
+            }
+            if !found.has_gmail_body
+                && class_val.is_some_and(|c| {
+                    c.contains("a3s") && c.split_ascii_whitespace().any(|t| t == "a3s")
+                })
+            {
+                found.has_gmail_body = true;
             }
             match tag {
                 "script" => {
@@ -1710,16 +1720,22 @@ fn math_expression(element: ElementRef<'_>) -> Result<Option<(String, bool)>> {
 }
 
 fn duplicate_math_preview(element: ElementRef<'_>) -> bool {
-    has_any_class(
-        element,
-        &[
-            "MathJax_Preview",
-            "MathJax",
-            "MathJax_Display",
-            "MathJax_SVG",
-            "MathJax_MathML",
-        ],
-    ) && element
+    let value = element.value();
+    if value.attrs.is_empty() {
+        return false;
+    }
+    let Some(class_attr) = value.attribute("class") else {
+        return false;
+    };
+    if !class_attr.contains("MathJax") {
+        return false;
+    }
+    class_attr.split_ascii_whitespace().any(|class| {
+        matches!(
+            class,
+            "MathJax_Preview" | "MathJax" | "MathJax_Display" | "MathJax_SVG" | "MathJax_MathML"
+        )
+    }) && element
         .parent()
         .and_then(ElementRef::wrap)
         .is_some_and(|parent| {
@@ -2370,6 +2386,11 @@ impl<'a> Footnotes<'a> {
                 } else {
                     furniture::trailing_chrome_sections(facts, root)
                 };
+                let quoted_mail = if landmarks.is_none_or(|l| l.has_gmail_body) {
+                    mail::quoted_history(root)
+                } else {
+                    Vec::new()
+                };
                 furniture::beside_body(facts, root, title.as_deref())
                     .into_iter()
                     .chain(meta_blocks)
@@ -2378,7 +2399,7 @@ impl<'a> Footnotes<'a> {
                         root,
                         base.or(saved.as_ref().map(|(url, _)| url)),
                     ))
-                    .chain(mail::quoted_history(root))
+                    .chain(quoted_mail)
                     .map(element_key)
                     .collect()
             } else {
@@ -2393,11 +2414,50 @@ impl<'a> Footnotes<'a> {
         let note_base = base.or(saved_url.as_ref());
         notes.link_base = saved;
         // Links around blocks, reference candidates and inline popovers, in
-        // one walk over the region.
+        // one walk over the region. Memoize ancestor visibility in a flat
+        // node-indexed table (0=unknown, 1=hidden, 2=visible) with a single
+        // reusable scratch chain to avoid per-link hashing and Vec allocations.
         let mut references = Vec::new();
         let mut inline = Vec::new();
         let mut targets = Vec::new();
         let mut fragments = HashSet::new();
+        let mut vis_table: Vec<u8> = Vec::new();
+        let mut vis_chain: Vec<(usize, bool)> = Vec::new();
+        let is_visible_cached = |el: ElementRef<'a>,
+                                 notes: &Footnotes<'a>,
+                                 table: &mut Vec<u8>,
+                                 chain: &mut Vec<(usize, bool)>|
+         -> bool {
+            if table.is_empty() {
+                table.resize(document.tree().values().len(), 0);
+            }
+            chain.clear();
+            let mut cur = Some(el);
+            let mut ok = true;
+            while let Some(node) = cur {
+                let pos = facts::position(node.id());
+                let state = table[pos];
+                if state != 0 {
+                    ok = state == 2;
+                    break;
+                }
+                let self_ok = !notes.left_out(node)
+                    && !facts.hidden(node)
+                    && !(prune_chrome && article::excluded(facts, node))
+                    && !boxes::left_out(node);
+                chain.push((pos, self_ok));
+                if !self_ok {
+                    ok = false;
+                    break;
+                }
+                cur = node.parent().and_then(ElementRef::wrap);
+            }
+            for &(pos, self_ok) in chain.iter().rev() {
+                ok = ok && self_ok;
+                table[pos] = if ok { 2 } else { 1 };
+            }
+            ok
+        };
         let mut scan_stack: Vec<ElementRef<'a>> =
             root.children().rev().filter_map(ElementRef::wrap).collect();
         while let Some(element) = scan_stack.pop() {
@@ -2429,8 +2489,7 @@ impl<'a> Footnotes<'a> {
                     if let Some(id) = semantic::fragment(href)
                         && !heading_permalink(element)
                         && !fragments.contains(id)
-                        && !notes.inside_left_out(element)
-                        && visible_reference(facts, element, prune_chrome)
+                        && is_visible_cached(element, &notes, &mut vis_table, &mut vis_chain)
                     {
                         fragments.insert(id);
                     }
@@ -2489,11 +2548,11 @@ impl<'a> Footnotes<'a> {
             }
         }
         for (id, target, inline_anchor) in targets {
-            if !notes.inside_left_out(target)
-                && visible_reference(facts, target, prune_chrome)
-                && fragments.remove(id)
+            if fragments.contains(id)
+                && is_visible_cached(target, &notes, &mut vis_table, &mut vis_chain)
                 && (inline_anchor || !id.eq_ignore_ascii_case(&plain(target).replace(' ', "-")))
             {
+                fragments.remove(id);
                 notes
                     .anchors
                     .insert(element_key(target), (id, inline_anchor));
@@ -5288,6 +5347,8 @@ fn drop_empty_sections(markdown: &str) -> std::borrow::Cow<'_, str> {
         /// A heading's level, and whether it labels notes or sources, whose
         /// entries may have moved to the end as footnotes.
         Heading(usize, bool),
+        /// A bare empty ATX heading (`#`..`######`) left after dropping a logo/spacer image.
+        EmptyHeading,
         Content,
     }
     if !markdown.as_bytes().contains(&b'#') {
@@ -5322,6 +5383,8 @@ fn drop_empty_sections(markdown: &str) -> std::borrow::Cow<'_, str> {
                 let level = line.bytes().take_while(|&b| b == b'#').count();
                 if line.trim().is_empty() {
                     Line::Blank
+                } else if (1..=6).contains(&level) && line[level..].trim().is_empty() {
+                    Line::EmptyHeading
                 } else if (1..=6).contains(&level) && line[level..].starts_with(' ') {
                     Line::Heading(level, furniture::scholarly_label(&line[level..]))
                 } else {
@@ -5334,6 +5397,9 @@ fn drop_empty_sections(markdown: &str) -> std::borrow::Cow<'_, str> {
             .position(|kind| matches!(kind, Line::Heading(..)));
         let empty: HashSet<usize> = (0..lines.len())
             .filter(|&index| {
+                if kinds[index] == Line::EmptyHeading {
+                    return true;
+                }
                 let Line::Heading(level, false) = kinds[index] else {
                     return false;
                 };
@@ -5351,6 +5417,12 @@ fn drop_empty_sections(markdown: &str) -> std::borrow::Cow<'_, str> {
                 // carries real content even when followed directly by the next
                 // same-level heading; empty section labels are short.
                 let heading_text = lines[index][level..].trim();
+                // A heading carrying an outward Markdown hyperlink (e.g. Docsy /
+                // Kubernetes `.section-index` entry `##### [Guide](https://...)`)
+                // is itself a linked directory item, never an empty section label.
+                if heading_text.contains("](http") || heading_text.contains("](/") {
+                    return false;
+                }
                 if heading_text.split_whitespace().count() >= 7
                     && heading_text.bytes().any(|b| b.is_ascii_digit())
                 {
@@ -6127,30 +6199,19 @@ fn sanitized_converter() -> htmd::HtmlToMarkdown {
                 )
             },
         )
-        .add_handler(
-            vec![
-                "div",
-                "section",
-                "article",
-                "main",
-                "figure",
-                "figcaption",
-                "dl",
-                "dt",
-                "dd",
-                "details",
-                "summary",
-            ],
-            |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
-                Some(
-                    format!(
-                        "\n\n{}\n\n",
-                        handlers.walk_children(element.node).content.trim()
-                    )
-                    .into(),
-                )
-            },
-        )
+        .add_block_wrapper_tags(vec![
+            "div",
+            "section",
+            "article",
+            "main",
+            "figure",
+            "figcaption",
+            "dl",
+            "dt",
+            "dd",
+            "details",
+            "summary",
+        ])
         .add_handler(
             vec!["dt", "summary"],
             |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
@@ -6787,30 +6848,42 @@ pub(super) fn count_element_words_capped(element: ElementRef<'_>, cap: usize) ->
 /// Words as the reference counts them: each CJK character is a word; other
 /// text counts whitespace-separated runs after punctuation becomes space.
 pub(crate) fn count_words(text: &str) -> usize {
+    const ASCII_WORD: [u8; 256] = {
+        let mut table = [0u8; 256];
+        let mut i = 0usize;
+        while i < 128 {
+            let b = i as u8;
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                table[i] = 1;
+            }
+            i += 1;
+        }
+        table
+    };
     let cjk = |ch: char| matches!(ch as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0x20000..=0x2a6df);
     let bytes = text.as_bytes();
-    let mut words = 0;
+    let mut words = 0usize;
     let mut in_word = false;
-    let mut at = 0;
+    let mut at = 0usize;
     while at < bytes.len() {
-        // Most text is ASCII, read a byte at a time: no CJK range to test
-        // and no Unicode table to look up.
         let byte = bytes[at];
-        let word = if byte.is_ascii() {
+        if byte < 0x80 {
+            let word = ASCII_WORD[byte as usize] != 0;
+            words += usize::from(word && !in_word);
+            in_word = word;
             at += 1;
-            byte.is_ascii_alphanumeric() || byte == b'_'
         } else {
             let ch = text[at..].chars().next().unwrap_or_default();
             at += ch.len_utf8();
             if cjk(ch) {
                 words += 1;
                 in_word = false;
-                continue;
+            } else {
+                let word = ch.is_alphanumeric();
+                words += usize::from(word && !in_word);
+                in_word = word;
             }
-            ch.is_alphanumeric()
-        };
-        words += usize::from(word && !in_word);
-        in_word = word;
+        }
     }
     words
 }
@@ -7428,20 +7501,39 @@ fn fragment_with_text(root: ElementRef<'_>) -> Option<ElementRef<'_>> {
         .then_some(body)
 }
 
-fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<Document> {
+fn from_tree(document: Html, base_url: Option<&str>, bare: bool) -> Result<Document> {
+    from_tree_inner(document, base_url, bare, false)
+}
+
+/// Fast path for an already-structured HTML page built by a site reader
+/// (`<!DOCTYPE html><html><head>...</head><body><article>...</article></body></html>`):
+/// skips redundant shadow-DOM flattening, streaming recovery, recursive
+/// site-reader detection, and generic article selection.
+fn from_site_page(page: &str, base_url: Option<&str>) -> Result<Document> {
+    from_tree_inner(parse::document(page), base_url, false, true)
+}
+
+fn from_tree_inner(
+    mut document: Html,
+    base_url: Option<&str>,
+    bare: bool,
+    from_site_reader: bool,
+) -> Result<Document> {
     FLATTENED.with(|flattened| flattened.set(false));
-    stream::restore(&mut document)?;
-    fallbacks::recover(&mut document);
+    if !from_site_reader {
+        stream::restore(&mut document)?;
+        fallbacks::recover(&mut document);
+    }
     let base = base_url.and_then(|value| Url::parse(value).ok());
     // A reading site's article, read from what the page serves (see `sites`).
     let mut site_metadata = Map::new();
-    if let Some(reading) = sites::read(&document, base.as_ref()) {
+    if !from_site_reader && let Some(reading) = sites::read(&document, base.as_ref()) {
         // The reader flattens nesting past MAX_DEPTH too; converting the page
         // it built starts the flag afresh, so its warning is carried over.
         let flattened = FLATTENED.with(|flattened| flattened.replace(false));
         match reading.page {
             Some(page) => {
-                if let Ok(mut converted) = extract_html(&page, base_url)
+                if let Ok(mut converted) = from_site_page(&page, base_url)
                     && !converted.markdown.trim().is_empty()
                 {
                     converted.metadata.extend(reading.metadata);
@@ -7456,7 +7548,24 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
         }
     }
     let facts = Facts::new(document.root_element());
-    let selected = article::select(&document, &facts);
+    let selected = if from_site_reader {
+        // Site readers emit `<body><article>...</article></body>`; grab `<article>`
+        // directly instead of rescanning the full tree with `article::select`.
+        document
+            .root_element()
+            .child_elements()
+            .find(|el| el.value().name() == "body")
+            .and_then(|body| {
+                let mut kids = body.child_elements();
+                match (kids.next(), kids.next()) {
+                    (Some(only), None) if only.value().name() == "article" => Some(only),
+                    _ => None,
+                }
+            })
+            .unwrap_or_else(|| article::select(&document, &facts))
+    } else {
+        article::select(&document, &facts)
+    };
     let root = if bare {
         fragment_with_text(selected).unwrap_or(selected)
     } else {
@@ -7527,21 +7636,29 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
             metadata.insert("domain".into(), host.into());
         }
     }
-    let (markdown, cached_words) = if let Some(announcement) =
-        structured_announcement(&landmarks, base.as_ref())?
+    let (markdown, cached_words) = if !from_site_reader
+        && let Some(announcement) = structured_announcement(&landmarks, base.as_ref())?
     {
         metadata.extend(announcement.metadata);
         (announcement.markdown, None)
-    } else if let Some(note) = substack_note(&document, &landmarks, base.as_ref())? {
+    } else if !from_site_reader
+        && let Some(note) = substack_note(&document, &landmarks, base.as_ref())?
+    {
         metadata.extend(note.metadata);
         (note.markdown, None)
-    } else if let Some(post) = social::post(&document, &landmarks, base.as_ref())? {
+    } else if !from_site_reader
+        && let Some(post) = social::post(&document, &landmarks, base.as_ref())?
+    {
         metadata.extend(post.metadata);
         (post.markdown, None)
-    } else if let Some(page) = hacker_news::page(&document, &landmarks, base.as_ref())? {
+    } else if !from_site_reader
+        && let Some(page) = hacker_news::page(&document, &landmarks, base.as_ref())?
+    {
         metadata.extend(page.metadata);
         (page.markdown, None)
-    } else if let Some(gh) = github::page(&document, &landmarks, base.as_ref())? {
+    } else if !from_site_reader
+        && let Some(gh) = github::page(&document, &landmarks, base.as_ref())?
+    {
         metadata.extend(gh.metadata);
         (gh.markdown, None)
     } else {
@@ -11791,6 +11908,77 @@ map(callbackFn, thisArg)
                     "capped word count mismatch for {html} cap={cap}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bare_empty_atx_headings_after_logo_pruning_are_dropped() {
+        let html = r#"<article>
+            <h1>Real Title</h1>
+            <p>Opening paragraph with real prose.</p>
+            <h2><img src="/static/logo-icon.svg" width="16" height="16" alt=""></h2>
+            <p>Follow-up paragraph stays intact.</p>
+            <pre><code>##
+not a heading inside code</code></pre>
+        </article>"#;
+        let doc = extract_html(html, Some("https://example.com/article")).unwrap();
+        assert!(doc.markdown.contains("# Real Title"), "{}", doc.markdown);
+        assert!(
+            doc.markdown.contains("Follow-up paragraph stays intact."),
+            "{}",
+            doc.markdown
+        );
+        // No bare `##` heading outside fenced code blocks, while fenced `##`
+        // and literal `<p>##</p>` paragraphs survive.
+        assert!(
+            doc.markdown
+                .contains("```\n##\nnot a heading inside code\n```"),
+            "fenced ## must survive:\n{}",
+            doc.markdown
+        );
+        let mut in_fence = false;
+        for line in doc.markdown.lines() {
+            if line.starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if !in_fence {
+                assert_ne!(
+                    line.trim(),
+                    "##",
+                    "bare empty heading leaked:\n{}",
+                    doc.markdown
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linked_section_index_headings_survive_empty_section_pruning() {
+        let html = r#"<main><div class="td-content">
+            <h1>Administer a Cluster</h1>
+            <p>Learn common tasks for administering a cluster.</p>
+            <div class="section-index">
+                <div class="entry"><h5><a href="/docs/tasks/administer-cluster/kubeadm/">Administration with kubeadm</a></h5><p></p></div>
+                <div class="entry"><h5><a href="/docs/tasks/administer-cluster/certificates/">Generate Certificates Manually</a></h5><p></p></div>
+                <div class="entry"><h5><a href="/docs/tasks/administer-cluster/manage-resources/">Manage Memory, CPU, and API Resources</a></h5><p></p></div>
+            </div>
+        </div></main>"#;
+        let doc = extract_html(
+            html,
+            Some("https://kubernetes.io/docs/tasks/administer-cluster/"),
+        )
+        .unwrap();
+        for expected in [
+            "Administration with kubeadm",
+            "Generate Certificates Manually",
+            "Manage Memory, CPU, and API Resources",
+        ] {
+            assert!(
+                doc.markdown.contains(expected),
+                "missing linked index heading {expected}:\n{}",
+                doc.markdown
+            );
         }
     }
 }

@@ -755,9 +755,31 @@ pub(super) fn is_substack_chrome(element: ElementRef<'_>) -> bool {
     })
 }
 
-// ---- Wikipedia ---------------------------------------------------------
+// ---- Wikipedia & Wikimedia sisters -------------------------------------
 
-pub(super) fn read_wikipedia(document: &Html) -> Option<Article> {
+fn wikimedia_site_name(address: Option<&Url>) -> &'static str {
+    let Some(host) = address.and_then(Url::host_str) else {
+        return "Wikipedia";
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let within = |domain: &str| {
+        lower == domain
+            || lower
+                .strip_suffix(domain)
+                .is_some_and(|rest| rest.ends_with('.'))
+    };
+    if within("wikisource.org") {
+        "Wikisource"
+    } else if within("wikibooks.org") {
+        "Wikibooks"
+    } else if within("wiktionary.org") {
+        "Wiktionary"
+    } else {
+        "Wikipedia"
+    }
+}
+
+pub(super) fn read_wikipedia(document: &Html, address: Option<&Url>) -> Option<Article> {
     let root = document.root_element();
     let content = first(root, "#mw-content-text .mw-parser-output")
         .or_else(|| first(root, "#mw-content-text"))?;
@@ -767,16 +789,32 @@ pub(super) fn read_wikipedia(document: &Html) -> Option<Article> {
         return None;
     }
 
-    let raw_title = text_at(root, "h1#firstHeading")
+    let raw_title = first(root, "h1#firstHeading")
+        .map(visible_text_ignoring_style)
+        .filter(|t| !t.is_empty())
         .or_else(|| meta_content(document, "og:title"))
         .or_else(|| text_at(root, "title"))?;
     let title = strip_wikipedia_suffix(&raw_title);
+    let site = wikimedia_site_name(address);
+    let author = if site == "Wikisource" {
+        text_at(root, "#ws-author")
+    } else {
+        Some(site.into())
+    };
+
+    let canonical = first(root, "link[rel=\"canonical\"]")
+        .and_then(|l| l.value().attribute("href"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| address.map(|u| u.as_str().to_owned()));
 
     Some(Article {
         reader: "wikipedia",
         title,
-        author: Some("Wikipedia".into()),
-        site: Some("Wikipedia".into()),
+        author,
+        site: Some(site.into()),
+        canonical,
         body,
         ..Article::default()
     })
@@ -784,7 +822,29 @@ pub(super) fn read_wikipedia(document: &Html) -> Option<Article> {
 
 fn strip_wikipedia_suffix(raw: &str) -> String {
     let trimmed = raw.trim();
-    for sep in [" - Wikipedia", " – Wikipedia", " — Wikipedia"] {
+    for sep in [
+        " - Wikipedia",
+        " – Wikipedia",
+        " — Wikipedia",
+        " - Wikisource, the free online library",
+        " – Wikisource, the free online library",
+        " — Wikisource, the free online library",
+        " - Wikisource",
+        " – Wikisource",
+        " — Wikisource",
+        " - Wikibooks, open books for an open world",
+        " – Wikibooks, open books for an open world",
+        " — Wikibooks, open books for an open world",
+        " - Wikibooks",
+        " – Wikibooks",
+        " — Wikibooks",
+        " - Wiktionary, the free dictionary",
+        " – Wiktionary, the free dictionary",
+        " — Wiktionary, the free dictionary",
+        " - Wiktionary",
+        " – Wiktionary",
+        " — Wiktionary",
+    ] {
         if let Some(stripped) = trimmed.strip_suffix(sep) {
             let s = stripped.trim();
             if !s.is_empty() {
@@ -799,15 +859,26 @@ pub(super) fn is_wikipedia_chrome(element: ElementRef<'_>) -> bool {
     let value = element.value();
     if matches!(
         value.id(),
-        Some("toc" | "siteSub" | "contentSub" | "jump-to-nav" | "catlinks")
+        Some("toc" | "siteSub" | "contentSub" | "jump-to-nav" | "catlinks" | "ws-data")
     ) {
         return true;
     }
-    if is_wikipedia_title_caption(element) {
+    if is_wikipedia_title_header(element) {
         return true;
     }
-    // Keep `.infobox` explicitly! Only strip Wikipedia editing, notice, navbox, and TOC chrome.
-    let is_infobox = value.class_names().any(|c| c == "infobox");
+    if value.name() == "tr" {
+        let mut cells = element.child_elements();
+        if let (Some(cell), None) = (cells.next(), cells.next())
+            && cell.value().name() == "td"
+            && cell.value().class_names().any(|c| c == "navigation-only")
+        {
+            return true;
+        }
+    }
+    // Keep `.infobox` explicitly! Only strip Wikipedia/Wikimedia editing, notice, navbox, and TOC chrome.
+    let is_infobox = value
+        .class_names()
+        .any(|c| matches!(c, "infobox" | "infobox_v2" | "infobox_v3"));
     if is_infobox {
         return false;
     }
@@ -830,9 +901,14 @@ pub(super) fn is_wikipedia_chrome(element: ElementRef<'_>) -> bool {
                 | "mw-empty-elt"
                 | "portal"
                 | "catlinks"
+                | "printfooter"
                 | "shortdescription"
                 | "mw-cite-backlink"
                 | "mw-indicators"
+                // Wikisource non-exportable header/footer/page-marker chrome.
+                | "ws-noexport"
+                | "ws-header"
+                | "wst-header"
                 // Template navbar (`v · t · e` / `查 · 论 · 编`) links to the
                 // template's view, talk and edit pages, never article content.
                 | "navbar"
@@ -840,40 +916,133 @@ pub(super) fn is_wikipedia_chrome(element: ElementRef<'_>) -> bool {
                 | "nv-view"
                 | "nv-talk"
                 | "nv-edit"
+                // French Wikipedia infobox edit/Wikidata footer cell.
+                | "navigation-only"
         )
     })
 }
 
-/// An infobox caption that only repeats the page title (`<caption
-/// class="infobox-title">XHBCD-FM</caption>` under `# XHBCD-FM`). Captions
-/// carrying footnote references stay so their notes keep an anchor.
-fn is_wikipedia_title_caption(element: ElementRef<'_>) -> bool {
-    let value = element.value();
-    if value.name() != "caption" {
+/// Visible text of an element, ignoring `<style>`/`<script>` subtrees and
+/// collapsing whitespace only after concatenating adjacent inline text nodes
+/// (so `President<span typeof="mw:Entity">'</span>s` stays `President's`, and
+/// `<div>Title<style>...</style></div>` stays `Title`).
+fn visible_text_ignoring_style(element: ElementRef<'_>) -> String {
+    let mut raw = String::new();
+    let mut stack: Vec<_> = element
+        .children()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            scraper::Node::Text(text) => raw.push_str(text),
+            scraper::Node::Element(val) if !matches!(val.name(), "style" | "script") => {
+                let children: Vec<_> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_infobox_class(element: ElementRef<'_>) -> bool {
+    element
+        .value()
+        .class_names()
+        .any(|c| matches!(c, "infobox" | "infobox_v2" | "infobox_v3"))
+}
+
+fn has_infobox_ancestor(element: ElementRef<'_>) -> bool {
+    element
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .take(5)
+        .any(is_infobox_class)
+}
+
+fn matches_wikipedia_title(element: ElementRef<'_>) -> bool {
+    // Keep any header carrying a footnote reference, image, or nested table.
+    if first(element, "sup, img, table").is_some() {
         return false;
     }
-    // Modern infoboxes class the caption; older templates only class the table.
-    let in_infobox = value.class_names().any(|c| c == "infobox-title")
-        || element
-            .parent()
-            .and_then(ElementRef::wrap)
-            .is_some_and(|table| table.value().class_names().any(|c| c == "infobox"));
-    if !in_infobox {
-        return false;
-    }
-    if first(element, "sup").is_some() {
-        return false;
-    }
-    let caption = text_of(element);
-    if caption.is_empty() {
+    let heading_text = visible_text_ignoring_style(element);
+    if heading_text.is_empty() {
         return false;
     }
     element
         .ancestors()
         .filter_map(ElementRef::wrap)
         .last()
-        .and_then(|root| text_at(root, "h1#firstHeading"))
-        .is_some_and(|title| title == caption)
+        .and_then(|root| first(root, "h1#firstHeading"))
+        .is_some_and(|h1| visible_text_ignoring_style(h1) == heading_text)
+}
+
+/// An infobox title header that only repeats the page title:
+/// - `<caption class="infobox-title">Title</caption>` (or unclassed caption of an
+///   infobox / right-floated legacy infobox table)
+/// - `<div class="entete ..."><div>Title</div></div>` inside French Wikipedia's
+///   `.infobox_v3`
+/// - a direct `<div>` title inside an infobox `<th>` (German Wikipedia)
+/// - a single-cell `<tr><th class="infobox-above">Title</th></tr>` row
+///
+/// Headers carrying footnote references (`<sup>`) stay so their notes keep an anchor.
+fn is_wikipedia_title_header(element: ElementRef<'_>) -> bool {
+    let value = element.value();
+    match value.name() {
+        "caption" => {
+            let in_infobox = value.class_names().any(|c| c == "infobox-title")
+                || element
+                    .parent()
+                    .and_then(ElementRef::wrap)
+                    .is_some_and(|table| {
+                        is_infobox_class(table)
+                            || (table.value().name() == "table"
+                                && table.value().attribute("style").is_some_and(|s| {
+                                    let compact: String = s
+                                        .chars()
+                                        .filter(|ch| !ch.is_whitespace())
+                                        .collect::<String>()
+                                        .to_ascii_lowercase();
+                                    compact.contains("float:right")
+                                }))
+                    });
+            in_infobox && matches_wikipedia_title(element)
+        }
+        "div" => {
+            let is_fr_entete =
+                value.class_names().any(|c| c == "entete") && has_infobox_ancestor(element);
+            if is_fr_entete {
+                return matches_wikipedia_title(element);
+            }
+            let is_th_title_div = element
+                .parent()
+                .and_then(ElementRef::wrap)
+                .is_some_and(|p| p.value().name() == "th")
+                && has_infobox_ancestor(element);
+            is_th_title_div && matches_wikipedia_title(element)
+        }
+        "tr" => {
+            if !has_infobox_ancestor(element) {
+                return false;
+            }
+            let mut cells = element.child_elements();
+            let Some(cell) = cells.next() else {
+                return false;
+            };
+            if cells.next().is_some() || cell.value().name() != "th" {
+                return false;
+            }
+            cell.value()
+                .class_names()
+                .any(|c| matches!(c, "infobox-above" | "infobox-title"))
+                && matches_wikipedia_title(cell)
+        }
+        _ => false,
+    }
 }
 
 // ---- NYTimes (`window.__preloadedData`) --------------------------------
@@ -1613,6 +1782,205 @@ mod tests {
         .unwrap();
         assert!(doc.markdown.contains("$E=mc^2$"), "{}", doc.markdown);
         assert!(!doc.markdown.contains("lock.png"), "{}", doc.markdown);
+    }
+
+    #[test]
+    fn wikipedia_fr_strips_duplicate_entete_title_and_keeps_footnote_headers() {
+        let html = r##"<html><body>
+            <h1 id="firstHeading">Stephen van Haestregt</h1>
+            <div id="mw-content-text"><div class="mw-parser-output">
+              <div class="infobox_v3 infobox">
+                <div class="entete icon musique"><div>Stephen van Haestregt<style>.entete{color:red}</style></div></div>
+                <table><caption>Biographie</caption><tr><th>Instrument</th><td>Batterie</td></tr></table>
+              </div>
+              <div class="infobox_v3 infobox">
+                <div class="entete"><div>Stephen van Haestregt<sup class="reference"><a href="#cite_note-1">[1]</a></sup></div></div>
+              </div>
+              <p>Musicien néerlandais né en 1972.</p>
+              <ol class="references"><li id="cite_note-1">Source note.</li></ol>
+            </div></div>
+        </body></html>"##;
+        let doc = extract_html(
+            html,
+            Some("https://fr.wikipedia.org/wiki/Stephen_van_Haestregt"),
+        )
+        .unwrap();
+        assert!(
+            doc.markdown.starts_with("# Stephen van Haestregt"),
+            "{}",
+            doc.markdown
+        );
+        // Once in the H1, once in the footnote-bearing entete (duplicate plain entete stripped).
+        assert_eq!(
+            doc.markdown.matches("Stephen van Haestregt").count(),
+            2,
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.contains("Batterie"), "{}", doc.markdown);
+        assert!(doc.markdown.contains("Source note."), "{}", doc.markdown);
+
+        // Entity spans inside captions (`President<span>'</span>s`) must still match `h1#firstHeading`.
+        let entity_html = r#"<html><body>
+            <h1 id="firstHeading">President's commission</h1>
+            <div id="mw-content-text"><div class="mw-parser-output">
+              <table class="infobox">
+                <caption class="infobox-title">President<span typeof="mw:Entity">'</span>s commission</caption>
+                <tr><th>Established</th><td>1989</td></tr>
+              </table>
+              <p>Commission details and findings.</p>
+            </div></div>
+        </body></html>"#;
+        let entity_doc = extract_html(
+            entity_html,
+            Some("https://en.wikipedia.org/wiki/President%27s_commission"),
+        )
+        .unwrap();
+        assert_eq!(
+            entity_doc
+                .markdown
+                .matches("President's commission")
+                .count(),
+            1,
+            "{}",
+            entity_doc.markdown
+        );
+        assert!(
+            entity_doc.markdown.contains("1989"),
+            "{}",
+            entity_doc.markdown
+        );
+    }
+
+    #[test]
+    fn wikipedia_fr_strips_infobox_navigation_only_edit_footer_row() {
+        let html = r#"<html><body>
+            <h1 id="firstHeading">Societatea Pentru Exploatări Tehnice</h1>
+            <div id="mw-content-text"><div class="mw-parser-output">
+              <div class="infobox_v3 infobox">
+                <table>
+                  <tr><th>Création</th><td>1923</td></tr>
+                  <tr><td class="navigation-only" colspan="2"><a href="https://fr.wikipedia.org/w/index.php?title=SET&amp;veaction=edit&amp;section=0">modifier</a> - <a href="https://fr.wikipedia.org/w/index.php?title=SET&amp;action=edit&amp;section=0">modifier le code</a> - <a href="https://www.wikidata.org/wiki/Q1">voir Wikidata</a></td></tr>
+                </table>
+              </div>
+              <p>Constructeur aéronautique roumain actif de 1923 à 1953.</p>
+            </div></div>
+        </body></html>"#;
+        let doc = extract_html(
+            html,
+            Some("https://fr.wikipedia.org/wiki/Societatea_Pentru_Exploat%C4%83ri_Tehnice"),
+        )
+        .unwrap();
+        assert!(doc.markdown.contains("1923"), "{}", doc.markdown);
+        assert!(
+            doc.markdown.contains("Constructeur aéronautique roumain"),
+            "{}",
+            doc.markdown
+        );
+        for chrome in ["modifier le code", "voir Wikidata", "veaction=edit"] {
+            assert!(!doc.markdown.contains(chrome), "{chrome}: {}", doc.markdown);
+        }
+    }
+
+    #[test]
+    fn wikipedia_unwraps_parsoid_sections_so_short_trailing_sections_survive() {
+        let long_para = "This overview paragraph describes the company history, leather craftsmanship, original numbered bag collection, chestnut finish, twill lining, brass fittings, and international retail distribution across department stores in detail. ";
+        let html = format!(
+            r#"<html><body>
+            <h1 id="firstHeading">Ghurka</h1>
+            <div id="mw-content-text"><div class="mw-parser-output">
+              <section data-mw-section-id="0"><p>Ghurka is a leather goods maker founded in 1975.</p></section>
+              <section data-mw-section-id="1"><h2>Overview</h2><p>{long_para}{long_para}</p><p>{long_para}</p></section>
+              <section data-mw-section-id="2">
+                <h2>Signature models</h2>
+                <figure><img src="https://thumb.wikimedia.org/ghurka-1.jpg" width="250" height="207" alt="No.2 The Express"><figcaption>No.2 The Express</figcaption></figure>
+                <ul><li>No.2 The Express</li><li>No.5 The Examiner</li></ul>
+              </section>
+            </div></div>
+        </body></html>"#
+        );
+        let doc = extract_html(&html, Some("https://ja.wikipedia.org/wiki/Ghurka")).unwrap();
+        assert!(doc.markdown.contains("## Overview"), "{}", doc.markdown);
+        assert!(
+            doc.markdown.contains("## Signature models"),
+            "Parsoid section 2 heading must survive:\n{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("ghurka-1.jpg"),
+            "Parsoid section 2 image must survive:\n{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("No.5 The Examiner"),
+            "Parsoid section 2 list must survive:\n{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
+    fn wikisource_and_wikibooks_strip_chrome_and_preserve_body() {
+        let ws_html = r#"<html><head><title>Telugu-English Dictionary/తై - Wikisource, the free online library</title></head><body>
+            <div class="mw-indicators"><div id="mw-indicator-ws-export"><a href="https://ws-export.wmcloud.org/?format=epub">Download</a></div></div>
+            <h1 id="firstHeading">Telugu-English Dictionary/తై</h1>
+            <div id="mw-content-text"><div class="mw-parser-output">
+              <section data-mw-section-id="0">
+                <div class="ws-header wst-header ws-noexport noprint">
+                  <span>Telugu-English Dictionary by Peter Percival</span>
+                  <div class="ws-noexport" id="ws-data"><span id="ws-author">Peter Percival</span></div>
+                </div>
+                <div class="prp-pages-output">
+                  <p><span class="pagenum ws-pagenum"><span class="pagenum-inner ws-noexport">&#8203;</span></span></p>
+                  <p>తైలము tailamu, n. Oil. 2. Ointment.</p>
+                </div>
+              </section>
+              <div class="printfooter">Retrieved from Wikisource</div>
+            </div></div>
+            <div id="catlinks" class="catlinks">Category: Telugu-English Dictionary</div>
+        </body></html>"#;
+        let ws = extract_html(
+            ws_html,
+            Some("https://en.wikisource.org/wiki/Telugu-English_Dictionary/%E0%B0%A4%E0%B1%88"),
+        )
+        .unwrap();
+        assert!(
+            ws.markdown.starts_with("# Telugu-English Dictionary/తై"),
+            "{}",
+            ws.markdown
+        );
+        assert!(ws.markdown.contains("tailamu, n. Oil."), "{}", ws.markdown);
+        assert!(!ws.markdown.contains("Download"), "{}", ws.markdown);
+        assert!(!ws.markdown.contains("Category:"), "{}", ws.markdown);
+        assert!(!ws.markdown.contains("Retrieved from"), "{}", ws.markdown);
+        assert!(!ws.markdown.contains('\u{200b}'), "{}", ws.markdown);
+        assert_eq!(ws.metadata["site"], "Wikisource");
+        assert_eq!(ws.metadata["author"], "Peter Percival");
+
+        let wb_html = r#"<html><head><title>Pinyin/Chemical - Wikibooks, open books for an open world</title></head><body>
+            <h1 id="firstHeading">Pinyin/Chemical</h1>
+            <div id="mw-content-text"><div class="mw-parser-output">
+              <table class="notice noprint"><tr><td>Note: Pinyin tone marking</td></tr></table>
+              <h2>Terms<span class="mw-editsection">[<a href="/edit">edit</a>]</span></h2>
+              <ol><li>huahxuer d</li></ol>
+            </div><div class="printfooter">Retrieved from Wikibooks</div></div>
+            <div id="catlinks" class="catlinks">Category: Book:Pinyin</div>
+        </body></html>"#;
+        let wb = extract_html(
+            wb_html,
+            Some("https://en.wikibooks.org/wiki/Pinyin/Chemical"),
+        )
+        .unwrap();
+        assert!(
+            wb.markdown.starts_with("# Pinyin/Chemical"),
+            "{}",
+            wb.markdown
+        );
+        assert!(wb.markdown.contains("## Terms"), "{}", wb.markdown);
+        assert!(wb.markdown.contains("huahxuer d"), "{}", wb.markdown);
+        for gone in ["Note: Pinyin", "[edit]", "Category:", "Retrieved from"] {
+            assert!(!wb.markdown.contains(gone), "{gone}: {}", wb.markdown);
+        }
+        assert_eq!(wb.metadata["site"], "Wikibooks");
     }
 
     #[test]

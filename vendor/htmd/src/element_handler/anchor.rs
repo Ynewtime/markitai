@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::{borrow::Cow, cell::RefCell};
 
 use crate::{
     Element, ElementHandler,
@@ -24,7 +24,7 @@ impl ElementHandler for AnchorElementHandler {
                 return None;
             }
             let content_len: usize = links.iter().map(String::len).sum();
-            let mut result = String::with_capacity(content_len + links.len().saturating_add(1));
+            let mut result = String::with_capacity(content_len + links.len() + 3);
             result.push_str("\n\n");
             for (index, link) in links.iter().enumerate() {
                 if index > 0 {
@@ -39,15 +39,15 @@ impl ElementHandler for AnchorElementHandler {
     }
 
     fn handle(&self, handlers: &dyn Handlers, element: Element) -> Option<HandlerResult> {
-        let mut link: Option<String> = None;
-        let mut title: Option<String> = None;
+        let mut link: Option<&str> = None;
+        let mut title: Option<&str> = None;
         // markitai: scraper's (name-ordered) attributes.
         for (name, value) in element.attrs.iter() {
             let name = &name.local;
             if name == "href" {
-                link = Some(value.to_string())
+                link = Some(value)
             } else if name == "title" {
-                title = Some(value.to_string());
+                title = Some(value);
             } else {
                 // This is an attribute which can't be translated to Markdown.
                 serialize_if_faithful!(handlers, element, 0);
@@ -59,7 +59,7 @@ impl ElementHandler for AnchorElementHandler {
         };
 
         // Handle new lines in title
-        let title = title.map(|text| process_title(&text));
+        let title = title.map(process_title);
 
         let link = escape_link_destination(link);
 
@@ -73,7 +73,7 @@ impl ElementHandler for AnchorElementHandler {
             }
             LinkStyle::Referenced => self.build_referenced_anchor(
                 &content,
-                link,
+                &link,
                 title,
                 &handlers.options().link_reference_style,
             ),
@@ -137,7 +137,7 @@ impl AnchorElementHandler {
     fn build_referenced_anchor(
         &self,
         content: &str,
-        link: String,
+        link: &str,
         title: Option<String>,
         style: &LinkReferenceStyle,
     ) -> String {
@@ -147,10 +147,10 @@ impl AnchorElementHandler {
                 .map_or(String::new(), |t| format!(" \"{t}\""));
             let (current, append) = match style {
                 LinkReferenceStyle::Full => {
-                    let index = links.borrow().len() + 1;
+                    let index = (links.borrow().len() + 1).to_string();
                     (
-                        concat_strings!("[", content, "][", index.to_string(), "]"),
-                        concat_strings!("[", index.to_string(), "]: ", link, title),
+                        concat_strings!("[", content, "][", index, "]"),
+                        concat_strings!("[", index, "]: ", link, title),
                     )
                 }
                 LinkReferenceStyle::Collapsed => (
@@ -168,10 +168,10 @@ impl AnchorElementHandler {
     }
 }
 
-fn escape_link_destination(link: String) -> String {
+fn escape_link_destination(link: &str) -> Cow<'_, str> {
     // markitai: a backslash is escaped too, or `a\_b` would read as `a_b`.
     if !link.contains(['(', ')', '\\']) {
-        return link;
+        return Cow::Borrowed(link);
     }
 
     let mut escaped = String::with_capacity(link.len());
@@ -183,7 +183,7 @@ fn escape_link_destination(link: String) -> String {
             _ => escaped.push(ch),
         }
     }
-    escaped
+    Cow::Owned(escaped)
 }
 
 fn process_title(text: &str) -> String {

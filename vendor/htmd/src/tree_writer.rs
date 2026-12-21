@@ -2,12 +2,13 @@
 // this crate to convert; parsing that markup again cost a second run of
 // html5ever over every page. This writer takes the markup's parts as they are
 // written and builds the tree the parser would build from them.
-use ego_tree::NodeId;
+use ego_tree::{NodeId, Tree};
 use html5ever::tendril::StrTendril;
 use html5ever::tree_builder::QuirksMode;
 use html5ever::{Attribute, LocalName, QualName, local_name, ns};
 use scraper::node::{Element, Text};
 use scraper::{Html, Node};
+use std::borrow::Cow;
 
 /// The tree that [`Html::parse_document`] (and so
 /// [`HtmlToMarkdown::convert`](crate::HtmlToMarkdown::convert)) builds from
@@ -96,9 +97,12 @@ impl TreeWriter {
         let mut html = Html::new_document();
         // No doctype is written.
         html.quirks_mode = QuirksMode::Quirks;
+        // Even a short fragment gets implied html, head and body nodes.
+        // Start small since the writer also renders individual comments.
+        html.tree = Tree::with_capacity(Node::Document, 32);
         Self {
             html,
-            open: Vec::new(),
+            open: Vec::with_capacity(16),
             mode: Mode::Initial,
             head: None,
             tag: None,
@@ -159,7 +163,7 @@ impl TreeWriter {
         {
             attributes.push(Attribute {
                 name: QualName::new(None, ns!(), name),
-                value: read(value, '\u{fffd}'),
+                value: StrTendril::from_slice(&read(value)),
             });
         }
     }
@@ -223,7 +227,13 @@ impl TreeWriter {
             if run.is_empty() {
                 continue;
             }
-            let run = read(run, '\0');
+            // The split already ruled out NUL. Only carriage returns
+            // require a normalized copy of ordinary text.
+            let run = if run.contains('\r') {
+                Cow::Owned(normalize(run))
+            } else {
+                Cow::Borrowed(run)
+            };
             let mut run: &str = &run;
             if std::mem::take(&mut self.ignore_lf) {
                 run = run.strip_prefix('\n').unwrap_or(run);
@@ -391,7 +401,7 @@ impl TreeWriter {
             return;
         };
         raw.close();
-        let content = read(&raw.content, '\u{fffd}');
+        let content = read(&raw.content);
         let mut content: &str = &content;
         if std::mem::take(&mut self.ignore_lf) {
             content = content.strip_prefix('\n').unwrap_or(content);
@@ -417,13 +427,9 @@ impl TreeWriter {
     fn characters(&mut self, text: &str) {
         let mut text = text;
         loop {
-            let whitespace = text.len()
-                - text
-                    .trim_start_matches(|ch: char| ch.is_ascii_whitespace())
-                    .len();
             match self.mode {
                 Mode::Initial | Mode::BeforeHead => {
-                    text = &text[whitespace..];
+                    text = text.trim_ascii_start();
                     if text.is_empty() {
                         return;
                     }
@@ -434,8 +440,9 @@ impl TreeWriter {
                     }
                 }
                 Mode::InHead | Mode::AfterHead => {
-                    self.append_text(&text[..whitespace]);
-                    text = &text[whitespace..];
+                    let trimmed = text.trim_ascii_start();
+                    self.append_text(&text[..text.len() - trimmed.len()]);
+                    text = trimmed;
                     if text.is_empty() {
                         return;
                     }
@@ -446,18 +453,21 @@ impl TreeWriter {
                     }
                 }
                 Mode::AfterBody | Mode::InBody => {
-                    if whitespace < text.len() {
-                        // Text in a table, a section, a row or a column
-                        // group moves before the table unless it is space.
-                        if matches!(
-                            *self.current(),
-                            local_name!("table")
-                                | local_name!("tbody")
-                                | local_name!("thead")
-                                | local_name!("tfoot")
-                                | local_name!("tr")
-                                | local_name!("colgroup")
-                        ) {
+                    // Ordinary body text needs no whitespace scan. Non-space
+                    // text directly inside a table would move before it.
+                    let in_table = matches!(
+                        *self.current(),
+                        local_name!("table")
+                            | local_name!("tbody")
+                            | local_name!("thead")
+                            | local_name!("tfoot")
+                            | local_name!("tr")
+                            | local_name!("colgroup")
+                    );
+                    if (in_table || self.mode == Mode::AfterBody)
+                        && !text.trim_ascii_start().is_empty()
+                    {
+                        if in_table {
                             return self.bail();
                         }
                         self.mode = Mode::InBody;
@@ -1000,12 +1010,17 @@ fn special(name: &LocalName) -> bool {
         )
 }
 
-/// Text as the tokenizer reads it: line breaks as line feeds, and a NUL as
-/// `nul` (in text, where it is a token of its own, there is none).
-fn read(text: &str, nul: char) -> StrTendril {
-    if !text.contains(['\r', '\0']) {
-        return StrTendril::from_slice(text);
+/// The tokenizer normalizes CR and CRLF and replaces NUL in raw text and
+/// attributes. Ordinary text has already been split on NUL. Borrow unchanged
+/// runs so that only the text node needs to allocate a tendril.
+fn read(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') && !text.contains('\0') {
+        return Cow::Borrowed(text);
     }
+    Cow::Owned(normalize(text))
+}
+
+fn normalize(text: &str) -> String {
     let mut read = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -1014,11 +1029,11 @@ fn read(text: &str, nul: char) -> StrTendril {
                 chars.next_if_eq(&'\n');
                 read.push('\n');
             }
-            '\0' => read.push(nul),
+            '\0' => read.push('\u{fffd}'),
             ch => read.push(ch),
         }
     }
-    StrTendril::from(read)
+    read
 }
 
 /// A name with ASCII capitals lowercased, as the tokenizer reads tag and

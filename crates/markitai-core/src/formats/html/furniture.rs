@@ -360,15 +360,16 @@ impl<'a> Region<'a> {
                     })
                     .map(|node| node.element),
             );
+            let pair1_is_section = self.nodes[pair[1]].element.value().name() == "section";
             let (named, after): (Vec<usize>, Vec<usize>) = siblings[at + 1..]
                 .iter()
                 .copied()
                 .filter(|child| {
+                    let child_node = &self.nodes[*child];
                     !(self.repeats(pair[1], *child)
                         || (Some(*child) == next
                             && (introduced
-                                || (self.conclusion(*child)
-                                    && !furniture(self.nodes[*child].element)))))
+                                || (self.conclusion(*child) && !furniture(child_node.element)))))
                 })
                 .partition(|child| furniture(self.nodes[*child].element));
             // A block named as furniture (`article-footer`, `share-bar`,
@@ -380,13 +381,22 @@ impl<'a> Region<'a> {
                     .filter(|node| !node.keep)
                     .map(|node| node.element),
             );
+            // Include titled sibling `<section>` nodes in `words` so exempting
+            // them from deletion cannot make neighboring siblings drop below
+            // `MAX_AFTER` (e.g. Docker API docs).
             let words: usize = after.iter().map(|child| self.nodes[*child].text).sum();
             if words <= MAX_AFTER && words * AFTER_SHARE <= body {
                 found.extend(
                     after
                         .iter()
                         .map(|child| &self.nodes[*child])
-                        .filter(|node| !node.keep && !is_inline_prose_node(node))
+                        .filter(|node| {
+                            !node.keep
+                                && !is_inline_prose_node(node)
+                                && !(pair1_is_section
+                                    && node.element.value().name() == "section"
+                                    && node.title)
+                        })
                         .map(|node| node.element),
                 );
             }
@@ -2308,5 +2318,25 @@ mod tests {
         for other in ["Related articles", "See also", "Notes on style"] {
             assert!(!scholarly_label(other), "{other}");
         }
+    }
+
+    #[test]
+    fn titled_trailing_content_sections_survive_beside_larger_section() {
+        let html = format!(
+            r#"<body><main>
+                <section class="content-section"><h2>Constructor</h2><p>{}</p></section>
+                <section class="content-section"><h2>Instance properties</h2><p>{}</p><p>{}</p><p>{}</p></section>
+                <section class="content-section"><h2>Instance methods</h2><p>Inherits methods from Event.</p></section>
+                <section class="content-section"><h2>Specifications</h2><p>CSS Animations Level 1.</p></section>
+            </main></body>"#,
+            prose(25),
+            prose(45),
+            prose(45),
+            prose(45),
+        );
+        assert!(
+            left_out(&html).is_empty(),
+            "titled trailing <section> elements must not be dropped beside a larger <section>"
+        );
     }
 }
