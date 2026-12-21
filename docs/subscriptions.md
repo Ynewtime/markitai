@@ -10,7 +10,7 @@ flowchart LR
 | | Claude | Copilot | ChatGPT (Codex) | Cursor CLI | Antigravity CLI |
 |---|---|---|---|---|---|
 | Model names | `claude-agent/<model>` | `copilot/<model>` | `chatgpt/<model>` | `cursor-agent/<model>` (text-only) | `agy/<model>` (text-only) |
-| Minimum CLI | Claude Code 2.1.284+ | Copilot CLI 1.0.90-2+ | Codex CLI 0.159.0+ | Cursor CLI 2026.12.04+ (`cursor-agent` / `agent`) | Antigravity CLI 1.5.25+ (`agy`) |
+| CLI | Claude Code | Copilot CLI | Codex CLI | Cursor CLI (`cursor-agent` / `agent`) | Antigravity CLI (`agy`) |
 | Sign in | `markitai auth claude login` | `markitai auth copilot login` | `markitai auth chatgpt login` | `agent login` | `agy` |
 | Check | `markitai auth claude status` | `markitai auth copilot status` | `markitai auth chatgpt status` | `agent status --format json` | `agy usage --json` |
 | Path override | `CLAUDE_CLI_PATH` | `COPILOT_CLI_PATH` | `CODEX_CLI_PATH` | `CURSOR_AGENT_CLI_PATH` | `AGY_CLI_PATH` |
@@ -19,11 +19,9 @@ flowchart LR
 
 ## Install {#install}
 
-Install the vendor CLI on the machine where markitai (or `markitai serve`) runs. Install the latest release—markitai accepts the minimum version in the table above or any newer release (newer releases run with a one-time warning; older ones are refused). markitai looks on `PATH` unless the matching `*_CLI_PATH` variable is set.
+Install the latest vendor CLI on the machine where markitai (or `markitai serve`) runs. markitai looks on `PATH` unless the matching `*_CLI_PATH` variable is set.
 
 ### Claude Code
-
-Minimum version: **2.1.284+**.
 
 ::: code-group
 ```bash [macOS / Linux]
@@ -41,8 +39,6 @@ npm install -g @anthropic-ai/claude-code
 
 ### GitHub Copilot CLI
 
-Minimum version: **1.0.90-2+**.
-
 ::: code-group
 ```bash [macOS / Linux]
 curl -fsSL https://gh.io/copilot-install | bash
@@ -59,8 +55,6 @@ npm install -g @github/copilot
 
 ### ChatGPT (Codex CLI)
 
-Minimum version: **0.159.0+**.
-
 ::: code-group
 ```bash [npm]
 npm install -g @openai/codex
@@ -72,8 +66,6 @@ brew install --cask codex
 :::
 
 ### Cursor CLI
-
-Minimum version: **2026.12.04+**.
 
 ::: code-group
 ```bash [macOS / Linux]
@@ -87,7 +79,7 @@ irm https://cursor.com/install.ps1 | iex
 
 ### Antigravity CLI
 
-Minimum version: **1.5.25+**. Install the official Antigravity CLI (`agy`) from its release distribution and make sure `agy` is on `PATH` (or set `AGY_CLI_PATH`).
+Install the official Antigravity CLI (`agy`) from its release distribution and make sure `agy` is on `PATH` (or set `AGY_CLI_PATH`).
 
 ## Sign in {#sign-in}
 
@@ -126,7 +118,7 @@ Subscription models take no `api_key`, `api_base`, or `max_tokens`. They accept 
 On the server's machine, run `markitai auth claude status`, `markitai auth copilot status`, `markitai auth chatgpt status`, `agent status --format json`, or `agy usage --json` to verify the installed CLI release and sign-in state:
 
 - **Signed out or expired session:** if the workbench says a provider "is not signed in" after you already signed in, the session expired—run its login command again.
-- **Older CLI release:** a release older than the minimum version under [Install](#install) is refused—update the CLI to the latest version.
+- **Older CLI release:** if markitai reports an unsupported or outdated CLI release, update the CLI to the latest version.
 - **CLI outside `PATH`:** set `CLAUDE_CLI_PATH`, `COPILOT_CLI_PATH`, `CODEX_CLI_PATH`, `CURSOR_AGENT_CLI_PATH`, or `AGY_CLI_PATH` to the executable.
 
 After fixing it, reload the model list in the workbench.

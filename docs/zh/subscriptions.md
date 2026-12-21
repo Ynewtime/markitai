@@ -10,7 +10,7 @@ flowchart LR
 | | Claude | Copilot | ChatGPT（Codex） | Cursor CLI | Antigravity CLI |
 |---|---|---|---|---|---|
 | 模型名 | `claude-agent/<模型>` | `copilot/<模型>` | `chatgpt/<模型>` | `cursor-agent/<模型>`（仅文本） | `agy/<模型>`（仅文本） |
-| 最低 CLI 版本 | Claude Code 2.1.284+ | Copilot CLI 1.0.90-2+ | Codex CLI 0.159.0+ | Cursor CLI 2026.12.04+（`cursor-agent` / `agent`） | Antigravity CLI 1.5.25+（`agy`） |
+| 官方 CLI | Claude Code | Copilot CLI | Codex CLI | Cursor CLI（`cursor-agent` / `agent`） | Antigravity CLI（`agy`） |
 | 登录 | `markitai auth claude login` | `markitai auth copilot login` | `markitai auth chatgpt login` | `agent login` | `agy` |
 | 检查 | `markitai auth claude status` | `markitai auth copilot status` | `markitai auth chatgpt status` | `agent status --format json` | `agy usage --json` |
 | 路径覆盖 | `CLAUDE_CLI_PATH` | `COPILOT_CLI_PATH` | `CODEX_CLI_PATH` | `CURSOR_AGENT_CLI_PATH` | `AGY_CLI_PATH` |
@@ -19,11 +19,9 @@ flowchart LR
 
 ## 安装 {#install}
 
-在 markitai（或 `markitai serve`）运行的机器上安装对应厂商的官方 CLI。直接安装最新版即可——markitai 接受上表中的最低版本及更新版本（更新的版本照常使用并提示一次；更旧的版本会被拒绝）。除非设置了对应的 `*_CLI_PATH` 环境变量，否则 markitai 在 `PATH` 中查找 CLI。
+在 markitai（或 `markitai serve`）运行的机器上安装对应厂商最新版的官方 CLI。除非设置了对应的 `*_CLI_PATH` 环境变量，否则 markitai 在 `PATH` 中查找 CLI。
 
 ### Claude Code
-
-最低版本：**2.1.284+**。
 
 ::: code-group
 ```bash [macOS / Linux]
@@ -41,8 +39,6 @@ npm install -g @anthropic-ai/claude-code
 
 ### GitHub Copilot CLI
 
-最低版本：**1.0.90-2+**。
-
 ::: code-group
 ```bash [macOS / Linux]
 curl -fsSL https://gh.io/copilot-install | bash
@@ -59,8 +55,6 @@ npm install -g @github/copilot
 
 ### ChatGPT（Codex CLI）
 
-最低版本：**0.159.0+**。
-
 ::: code-group
 ```bash [npm]
 npm install -g @openai/codex
@@ -72,8 +66,6 @@ brew install --cask codex
 :::
 
 ### Cursor CLI
-
-最低版本：**2026.12.04+**。
 
 ::: code-group
 ```bash [macOS / Linux]
@@ -87,7 +79,7 @@ irm https://cursor.com/install.ps1 | iex
 
 ### Antigravity CLI
 
-最低版本：**1.5.25+**。从官方发布渠道安装 Antigravity CLI（`agy`），并确保 `agy` 位于 `PATH` 中（或设置 `AGY_CLI_PATH`）。
+从官方发布渠道安装 Antigravity CLI（`agy`），并确保 `agy` 位于 `PATH` 中（或设置 `AGY_CLI_PATH`）。
 
 ## 登录 {#sign-in}
 
@@ -126,7 +118,7 @@ irm https://cursor.com/install.ps1 | iex
 在服务器所在机器上运行 `markitai auth claude status`、`markitai auth copilot status`、`markitai auth chatgpt status`、`agent status --format json` 或 `agy usage --json`，检查找到的 CLI 版本与登录状态：
 
 - **登录已过期或未登录：** 登录后工作台仍提示“未登录”，说明会话已过期，重新运行对应的登录命令即可。
-- **CLI 版本过旧：** 比[安装](#install)中更旧的版本会被拒绝，请更新到最新版本。
+- **CLI 版本过旧：** 如果 markitai 提示 CLI 版本不受支持或过旧，请更新到最新版本。
 - **CLI 不在 `PATH` 中：** 设置 `CLAUDE_CLI_PATH`、`COPILOT_CLI_PATH`、`CODEX_CLI_PATH`、`CURSOR_AGENT_CLI_PATH` 或 `AGY_CLI_PATH` 指向可执行文件。
 
 处理完成后，在工作台重新加载模型列表。

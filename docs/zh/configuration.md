@@ -277,11 +277,11 @@ markitai 自己对接每家提供商的 API。模型写作 `prefix/model`：
 
 | 订阅 | 前缀 | 需要 | 登录 |
 |------|------|------|------|
-| Claude Code | `claude-agent/` | Claude Code 2.1.284+ | `markitai auth claude login` |
-| GitHub Copilot | `copilot/` | Copilot CLI 1.0.90-2+ | `markitai auth copilot login` |
-| ChatGPT | `chatgpt/` | Codex CLI 0.159.0+ | `markitai auth chatgpt login` |
-| Cursor CLI | `cursor-agent/` | Cursor CLI 2026.12.04+ | `agent login` |
-| Antigravity CLI | `agy/` | Antigravity CLI 1.5.25+ | `agy` |
+| Claude Code | `claude-agent/` | Claude Code | `markitai auth claude login` |
+| GitHub Copilot | `copilot/` | Copilot CLI | `markitai auth copilot login` |
+| ChatGPT | `chatgpt/` | Codex CLI | `markitai auth chatgpt login` |
+| Cursor CLI | `cursor-agent/` | Cursor CLI | `agent login` |
+| Antigravity CLI | `agy/` | Antigravity CLI | `agy` |
 
 安装命令：[订阅模型](./subscriptions.md)。Gemini 没有订阅：用带 key 的 `gemini/` 或 `openrouter/google/...`。
 

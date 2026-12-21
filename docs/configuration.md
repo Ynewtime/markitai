@@ -277,11 +277,11 @@ The full list with key and address variables is in [`docs/llm.md`](./llm.md#prov
 
 | Subscription | Prefix | Needs | Sign in |
 |--------------|--------|-------|---------|
-| Claude Code | `claude-agent/` | Claude Code 2.1.284+ | `markitai auth claude login` |
-| GitHub Copilot | `copilot/` | Copilot CLI 1.0.90-2+ | `markitai auth copilot login` |
-| ChatGPT | `chatgpt/` | Codex CLI 0.159.0+ | `markitai auth chatgpt login` |
-| Cursor CLI | `cursor-agent/` | Cursor CLI 2026.12.04+ | `agent login` |
-| Antigravity CLI | `agy/` | Antigravity CLI 1.5.25+ | `agy` |
+| Claude Code | `claude-agent/` | Claude Code | `markitai auth claude login` |
+| GitHub Copilot | `copilot/` | Copilot CLI | `markitai auth copilot login` |
+| ChatGPT | `chatgpt/` | Codex CLI | `markitai auth chatgpt login` |
+| Cursor CLI | `cursor-agent/` | Cursor CLI | `agent login` |
+| Antigravity CLI | `agy/` | Antigravity CLI | `agy` |
 
 Install commands: [Subscriptions](./subscriptions.md). Gemini has no subscription: use `gemini/` with a key or `openrouter/google/...`.
 

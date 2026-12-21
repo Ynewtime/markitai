@@ -45,7 +45,7 @@ Use `--keep-base` to keep `report.pdf.md`; `--alt`/`--desc` for [image enrichmen
 | `azure/` | Azure deployment Chat Completions with `api-version` (`AZURE_API_KEY`, `AZURE_API_VERSION`) |
 | `ollama/`, `ollama_chat/` | Ollama `/v1` (`OLLAMA_API_BASE`, optional `OLLAMA_API_KEY`) |
 | `bedrock/`, `vertex_ai/` | Cloud APIs ([Bedrock and Vertex AI](#bedrock-and-vertex-ai)) |
-| `copilot/`, `claude-agent/`, `chatgpt/`, `cursor-agent/`, `agy/` | Official subscription CLIs ([subscriptions](subscriptions.md)); `cursor-agent/` (`agent >= 2026.12.04`) and `agy/` (`agy >= 1.5.25`) are headless **text-only** (image attachments are rejected explicitly) and fail-closed on tool/subagent events, though upstream user hooks (`~/.cursor/hooks.json`, `~/.gemini/config/hooks.json`) cannot be disabled via public CLI flags |
+| `copilot/`, `claude-agent/`, `chatgpt/`, `cursor-agent/`, `agy/` | Official subscription CLIs ([subscriptions](subscriptions.md)); `cursor-agent/` (`agent`) and `agy/` (`agy`) are headless **text-only** (image attachments are rejected explicitly) and fail-closed on tool/subagent events, though upstream user hooks (`~/.cursor/hooks.json`, `~/.gemini/config/hooks.json`) cannot be disabled via public CLI flags |
 
 `temperature`, `top_p`, and `top_k` are never sent (`anthropic/` and Vertex Claude warn once if configured, as Anthropic `2026-10-21` rejects them).
 
