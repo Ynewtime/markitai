@@ -1268,10 +1268,35 @@ def build_windows_app_res(version, frames, copyright_text="Copyright (c) 2026 Yn
 
 
 def license_to_rtf(text):
-    """Convert plain-text LICENSE to RTF for WiX WixUI_InstallDir license dialog."""
-    escaped = text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
-    lines = [line.rstrip() + "\\par" for line in escaped.splitlines()]
-    return "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\fs18 " + "\n".join(lines) + "\n}"
+    """Convert plain-text LICENSE to pure-ASCII RTF for WiX WixUI_InstallDir license dialog.
+
+    WiX imports License.rtf into the MSI string table for every culture (including
+    ja-JP code page 932). Encoding non-ASCII code points with RTF ``\\uN?`` escapes
+    keeps the output strictly 7-bit ASCII so every MSI code page accepts it while
+    RichEdit still renders the original Unicode glyphs.
+    """
+    lines = []
+    for line in text.splitlines():
+        parts = []
+        for ch in line.rstrip():
+            code = ord(ch)
+            if ch == "\\":
+                parts.append("\\\\")
+            elif ch == "{":
+                parts.append("\\{")
+            elif ch == "}":
+                parts.append("\\}")
+            elif ch == "\t":
+                parts.append("\\tab ")
+            elif 32 <= code < 127:
+                parts.append(ch)
+            elif code < 32 or code == 127:
+                continue
+            else:
+                for (unit,) in struct.iter_unpack("<h", ch.encode("utf-16-le")):
+                    parts.append(f"\\u{unit}?")
+        lines.append("".join(parts) + "\\par")
+    return "{\\rtf1\\ansi\\ansicpg1252\\uc1\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\fs18 " + "\n".join(lines) + "\n}"
 
 
 def generate_licenses_wxs(licenses_dir, out_wxs):
@@ -1563,7 +1588,7 @@ def build_windows_native(platform, version, e2e, root, out):
         cab_cache.mkdir()
         license_src = root / "LICENSE"
         lic_rtf = work / "License.rtf"
-        lic_rtf.write_text(license_to_rtf(license_src.read_text(encoding="utf-8")), encoding="utf-8")
+        lic_rtf.write_text(license_to_rtf(license_src.read_text(encoding="utf-8")), encoding="ascii")
         lic_wxs = work / "licenses.wxs"
         generate_licenses_wxs(out / "licenses", lic_wxs)
 

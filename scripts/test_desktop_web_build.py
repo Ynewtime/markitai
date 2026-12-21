@@ -543,6 +543,21 @@ class WindowsPackageTests(unittest.TestCase):
         self.assertIn('Id="RmLicensesRoot"', text)
         self.assertIn('KeyPath="yes"', text)
 
+    def test_license_to_rtf_escapes_unicode_for_all_msi_code_pages(self):
+        sample = "A \\ {B} — C\tD\nfoo—bar © 中文 🎉\n"
+        rtf = desktop_web_build.license_to_rtf(sample)
+        self.assertTrue(rtf.isascii(), "License.rtf must be pure 7-bit ASCII for WiX CP932/CP936/CP1252 builds")
+        for cp in ("ascii", "cp1252", "cp936", "cp932"):
+            rtf.encode(cp)
+        self.assertIn("\\uc1", rtf)
+        self.assertIn("\\\\ \\{B\\} \\u8212? C\\tab D\\par", rtf)
+        self.assertIn("foo\\u8212?bar \\u169? \\u20013?\\u25991? \\u-10180?\\u-8311?\\par", rtf)
+
+        repo_rtf = desktop_web_build.license_to_rtf((ROOT / "LICENSE").read_text(encoding="utf-8"))
+        self.assertTrue(repo_rtf.isascii())
+        for cp in ("ascii", "cp1252", "cp936", "cp932"):
+            repo_rtf.encode(cp)
+
     def test_windows_release_and_e2e_build_layout(self):
         wix_calls = []
         transform_calls = []
