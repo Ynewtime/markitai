@@ -198,11 +198,7 @@ pub(super) struct Endpoint {
 }
 impl Endpoint {
     pub(super) fn start() -> Self {
-        Self::start_at("127.0.0.1".parse().unwrap())
-    }
-    /// The same server at `host`, which may be an address of another interface.
-    pub(super) fn start_at(host: std::net::IpAddr) -> Self {
-        let listener = TcpListener::bind((host, 0)).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));

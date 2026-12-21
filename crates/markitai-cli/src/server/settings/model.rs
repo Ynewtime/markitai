@@ -44,6 +44,30 @@ pub(super) fn default_base(provider: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether a debug test explicitly allowed `url` as a loopback user-model
+/// endpoint (`MARKITAI_TEST_USER_MODEL_ADDR=127.0.0.1:PORT,...`), so tests can
+/// exercise user-owned model routing over loopback instead of binding the host's
+/// LAN interface (which triggers the macOS Application Firewall on every rebuild).
+/// Never active in release builds; requires an exact IP literal and explicit port.
+fn test_allowed_user_model_addr(url: &url::Url) -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    let Some(port) = url.port() else {
+        return false;
+    };
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => std::net::IpAddr::V4(ip),
+        Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip),
+        _ => return false,
+    };
+    let target = std::net::SocketAddr::new(ip, port);
+    std::env::var("MARKITAI_TEST_USER_MODEL_ADDR").is_ok_and(|list| {
+        list.split(',')
+            .any(|allowed| allowed.trim().parse::<std::net::SocketAddr>() == Ok(target))
+    })
+}
+
 /// Whether requests to `base` would go to the server's own machine: the host
 /// `localhost` or a name under it, a loopback address (IPv4-mapped included)
 /// or an unspecified one (`0.0.0.0`, `::`). An address that is not a URL is
@@ -53,6 +77,9 @@ pub(super) fn server_machine(base: &str) -> bool {
     let Ok(url) = url::Url::parse(base.trim()) else {
         return false;
     };
+    if test_allowed_user_model_addr(&url) {
+        return false;
+    }
     let own = |ip: Ipv4Addr| ip.is_loopback() || ip.octets()[0] == 0;
     match url.host() {
         Some(url::Host::Domain(name)) => {

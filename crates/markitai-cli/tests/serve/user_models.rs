@@ -17,9 +17,6 @@ const NOTES: &[u8] = b"# Notes\n\nA paragraph the endpoint returns unchanged.\n"
 /// reach: a key, a model and an endpoint (`sentinel`) for automatic routing.
 fn start(root: &Path, sentinel: &Endpoint) -> Server {
     let base = format!("http://127.0.0.1:{}/v1", sentinel.port);
-    // A user's own models reach public addresses only; this debug build lets
-    // the tests stand their model servers on this machine's LAN address.
-    let lan = lan_address().map(|ip| ip.to_string()).unwrap_or_default();
     Server::start_with(
         root,
         &[
@@ -27,7 +24,31 @@ fn start(root: &Path, sentinel: &Endpoint) -> Server {
             ("OPENAI_API_KEY", std::ffi::OsStr::new(SENTINEL_KEY)),
             ("OPENAI_API_BASE", std::ffi::OsStr::new(&base)),
             ("MODEL", std::ffi::OsStr::new("openai/env-model")),
-            ("MARKITAI_TEST_PUBLIC_NET_ALLOW", std::ffi::OsStr::new(&lan)),
+        ],
+    )
+}
+/// Same as [`start`], plus a debug-only allowlist for one loopback mock server
+/// (`user_model_port`) so own-model routing tests run deterministically over
+/// `127.0.0.1` without binding the host's LAN interface (which triggers the
+/// macOS Application Firewall on every test binary rebuild).
+fn start_with_user_model(root: &Path, sentinel: &Endpoint, user_model_port: u16) -> Server {
+    let base = format!("http://127.0.0.1:{}/v1", sentinel.port);
+    let allowed = format!("127.0.0.1:{user_model_port}");
+    Server::start_with(
+        root,
+        &[
+            ("MARKITAI_SERVE_TOKEN", std::ffi::OsStr::new(ADMIN)),
+            ("OPENAI_API_KEY", std::ffi::OsStr::new(SENTINEL_KEY)),
+            ("OPENAI_API_BASE", std::ffi::OsStr::new(&base)),
+            ("MODEL", std::ffi::OsStr::new("openai/env-model")),
+            (
+                "MARKITAI_TEST_PUBLIC_NET_ALLOW",
+                std::ffi::OsStr::new("127.0.0.1"),
+            ),
+            (
+                "MARKITAI_TEST_USER_MODEL_ADDR",
+                std::ffi::OsStr::new(&allowed),
+            ),
         ],
     )
 }
@@ -119,41 +140,6 @@ fn received(endpoint: &Endpoint) -> Vec<String> {
         .into_iter()
         .map(|(_, authorization, _)| authorization)
         .collect()
-}
-/// An address of this machine that is not loopback, where a user's own
-/// model server can listen; `None` without one. Not the route to the outside:
-/// behind a TUN or transparent proxy that is the proxy's address or intercepts
-/// local connections to the LAN address, so verify a quick local round-trip.
-fn lan_address() -> Option<std::net::IpAddr> {
-    static REACHABLE: std::sync::OnceLock<Option<std::net::IpAddr>> = std::sync::OnceLock::new();
-    *REACHABLE.get_or_init(|| {
-        let ip = markitai_core::platform::network_address()?;
-        let listener = TcpListener::bind((ip, 0)).ok()?;
-        let addr = listener.local_addr().ok()?;
-        listener.set_nonblocking(true).ok()?;
-        let mut client =
-            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
-        client
-            .set_read_timeout(Some(Duration::from_millis(250)))
-            .ok()?;
-        let deadline = Instant::now() + Duration::from_millis(250);
-        let mut server = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => return None,
-            }
-        };
-        server.write_all(b"k").ok()?;
-        let mut byte = [0u8; 1];
-        client.read_exact(&mut byte).ok()?;
-        (byte[0] == b'k').then_some(ip)
-    })
 }
 
 #[test]
@@ -479,6 +465,7 @@ fn users_keep_their_own_models_apart_masked_and_within_the_rules() {
 fn shared_models_serve_users_at_once_and_revoked_users_lose_their_own() {
     let sentinel = Endpoint::start();
     let admin_model = Endpoint::start();
+    let own_model = Endpoint::start();
     let temp = tempfile::tempdir().unwrap();
     // The admin's model, saved before the start (so no model is detected
     // from the environment), private at first.
@@ -492,7 +479,7 @@ fn shared_models_serve_users_at_once_and_revoked_users_lose_their_own() {
     config["llm"]["providers"] = json!([{"id":"admin-connection-1","provider":"custom","api_key":ADMIN_KEY,
         "api_base":base,"use_environment_credentials":false}]);
     std::fs::write(&path, config.to_string()).unwrap();
-    let server = start(temp.path(), &sentinel);
+    let server = start_with_user_model(temp.path(), &sentinel, own_model.port);
     let (a_id, a) = user(&server, "Laptop A");
     let (b_id, b) = user(&server, "Laptop B");
     let view = ok(&server, "GET", "/api/settings/llm", ADMIN, None);
@@ -591,50 +578,52 @@ fn shared_models_serve_users_at_once_and_revoked_users_lose_their_own() {
     let reply = submit(&server, &b, &[("notes.md", NOTES)], json!({"llm":true}));
     assert_eq!(reason(&reply), (422, json!("llm_unavailable")));
 
-    // A's own model, at an address of this machine that is not loopback,
-    // with the shared one: A's conversions reach only those two.
-    let lan = lan_address();
-    let own_model = lan.map(Endpoint::start_at);
-    if let Some(own_model) = &own_model {
-        let own_base = format!("http://{}:{}/v1", lan.unwrap(), own_model.port);
+    // Even with the test allowlist on own_model.port, other loopback ports and
+    // localhost spellings stay refused as server_address.
+    for blocked in [
+        format!("http://127.0.0.1:{}/v1", sentinel.port),
+        format!("http://localhost:{}/v1", own_model.port),
+    ] {
         let reply = add(
             &server,
             &a,
-            json!([{"provider":"custom","model":"openai/fake-model","api_key":USER_A_KEY,
-                "api_base":own_base,"model_name":"default"}]),
+            json!([{"provider":"custom","model":"openai/blocked-model","api_key":USER_A_KEY,
+                "api_base":blocked,"model_name":"default"}]),
         );
-        assert_eq!(reply.status, 200, "{}", reply.text());
-        let id = reply.json()["deployments"][0]["deployment_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        // Only its own while nothing is shared.
-        converted(&server, &a);
-        assert_eq!(received(own_model), [format!("Bearer {USER_A_KEY}")]);
-        assert!(received(&admin_model).is_empty());
-        // Own model off, shared on: the shared one only.
-        share("shared");
-        let revision_a = revision(&server, "/api/me/models", &a);
-        ok(
-            &server,
-            "PATCH",
-            &format!("/api/me/models/deployments/{id}"),
-            &a,
-            Some(json!({"expected_revision":revision_a,"weight":0})),
-        );
-        converted(&server, &a);
-        assert!(received(own_model).is_empty());
-        assert_eq!(received(&admin_model), [format!("Bearer {ADMIN_KEY}")]);
-    } else {
-        eprintln!("no address beside loopback: the own-model routing check is skipped");
-        share("shared");
-        let reply = add(
-            &server,
-            &a,
-            json!([{"model_name":"default","model":"openai/own-model","api_key":USER_A_KEY,"weight":0}]),
-        );
-        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(reason(&reply), (422, json!("server_address")), "{blocked}");
     }
+
+    // A's own model on its allowlisted loopback endpoint, with the shared one:
+    // A's conversions reach only those two.
+    let own_base = format!("http://127.0.0.1:{}/v1", own_model.port);
+    let reply = add(
+        &server,
+        &a,
+        json!([{"provider":"custom","model":"openai/fake-model","api_key":USER_A_KEY,
+            "api_base":own_base,"model_name":"default"}]),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let id = reply.json()["deployments"][0]["deployment_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Only its own while nothing is shared.
+    converted(&server, &a);
+    assert_eq!(received(&own_model), [format!("Bearer {USER_A_KEY}")]);
+    assert!(received(&admin_model).is_empty());
+    // Own model off, shared on: the shared one only.
+    share("shared");
+    let revision_a = revision(&server, "/api/me/models", &a);
+    ok(
+        &server,
+        "PATCH",
+        &format!("/api/me/models/deployments/{id}"),
+        &a,
+        Some(json!({"expected_revision":revision_a,"weight":0})),
+    );
+    converted(&server, &a);
+    assert!(received(&own_model).is_empty());
+    assert_eq!(received(&admin_model), [format!("Bearer {ADMIN_KEY}")]);
     let a_job = converted(&server, &a);
     received(&admin_model);
 
@@ -698,9 +687,7 @@ fn shared_models_serve_users_at_once_and_revoked_users_lose_their_own() {
     let retried = done(&server, &admin, job);
     assert_eq!(retried["items"][0]["status"], "done", "{retried}");
     assert_eq!(received(&admin_model), [format!("Bearer {ADMIN_KEY}")]);
-    if let Some(own_model) = &own_model {
-        assert!(received(own_model).is_empty());
-    }
+    assert!(received(&own_model).is_empty());
     assert!(received(&sentinel).is_empty());
     server.stop();
 
