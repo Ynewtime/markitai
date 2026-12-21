@@ -427,7 +427,7 @@ pub(super) fn apply(
                     &mut BTreeSet::new(),
                     0,
                 );
-                let page_only = rewriter.streams == 1;
+                let probe_bytes = rewriter.bytes;
                 let form_labels = std::mem::take(&mut rewriter.form_labels);
                 let inks = std::mem::take(&mut rewriter.inks);
                 let kinds = std::mem::take(&mut rewriter.kinds);
@@ -465,7 +465,7 @@ pub(super) fn apply(
                                 resources,
                                 kinds,
                                 painted,
-                                page_only,
+                                probe_bytes,
                                 form_labels,
                                 captions: BTreeSet::new(),
                             },
@@ -588,6 +588,95 @@ pub(super) fn apply(
             .filter(|page| page.needs_ocr)
             .map(|page| page.number as u32)
             .collect();
+        // Precompute white-text background luminance in parallel across pages
+        // not already cached in `background.pages`. Each worker opens its own
+        // raster session and drops each 36 dpi page immediately after sampling.
+        let mut precomputed_white: BTreeMap<(u32, usize), Option<f32>> = BTreeMap::new();
+        if let Some(runs_map) = runs.as_ref()
+            && crate::available_parallelism() > 1
+        {
+            let mut white_jobs = Vec::new();
+            for (&number, page) in &probed {
+                if !page.painted || background.pages.contains_key(&number) {
+                    continue;
+                }
+                let id = ids[&number];
+                let angle = super::geometry::rotation(source, id).unwrap_or(0);
+                let frame = if angle == 0 {
+                    super::geometry::frame(source, id)
+                } else {
+                    super::geometry::unrotated_frame(source, id)
+                };
+                let Some(frame) = frame else {
+                    continue;
+                };
+                let Some(page_runs) = runs_map.get(&number) else {
+                    continue;
+                };
+                let items: Vec<(usize, bool, &pdf_inspector::TextItem)> = page
+                    .kinds
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, kind)| {
+                        if *kind != "white text" {
+                            return None;
+                        }
+                        let run = page_runs.get(&index)?;
+                        Some((index, angle == 0 && page.captions.contains(&index), run))
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    white_jobs.push((number, angle, frame, items));
+                }
+            }
+            let workers = parallel_raster_workers(bytes.len(), white_jobs.len());
+            if workers >= 2 {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let budget = lopdf::current_decompress_budget();
+                let batches: Vec<_> = std::thread::scope(|scope| {
+                    let jobs_ref = &white_jobs;
+                    let next_ref = &next;
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            let budget = budget.clone();
+                            scope.spawn(move || {
+                                lopdf::with_current_decompress_budget(budget, || {
+                                    let mut local_bg = super::Background::new(bytes);
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let idx = next_ref
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let Some((number, angle, frame, items)) = jobs_ref.get(idx)
+                                        else {
+                                            break;
+                                        };
+                                        for &(run_idx, is_caption, run) in items {
+                                            let under = if is_caption {
+                                                caption_luminance(&mut local_bg, run, frame)
+                                                    .or_else(|| {
+                                                        local_bg.under_rotated(run, frame, *angle)
+                                                    })
+                                            } else {
+                                                local_bg.under_rotated(run, frame, *angle)
+                                            };
+                                            local.push(((*number, run_idx), under));
+                                        }
+                                        local_bg.pages.remove(number);
+                                    }
+                                    local
+                                })
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                });
+                for batch in batches {
+                    for (k, v) in batch {
+                        precomputed_white.insert(k, v);
+                    }
+                }
+            }
+        }
         for (
             number,
             ProbedPage {
@@ -597,7 +686,7 @@ pub(super) fn apply(
                 kinds,
                 painted,
                 check_ink,
-                page_only,
+                probe_bytes,
                 ..
             },
         ) in probed
@@ -624,15 +713,20 @@ pub(super) fn apply(
                     super::INVISIBLE_RENDERING => true,
                     "white text" if !painted => true,
                     "white text" => {
-                        let under = run.zip(frame.as_ref()).and_then(|(run, frame)| {
-                            if angle == 0
-                                && captions.contains(&index)
-                                && let Some(mean) = caption_luminance(&mut background, run, frame)
-                            {
-                                return Some(mean);
-                            }
-                            background.under_rotated(run, frame, angle)
-                        });
+                        let under = if let Some(&cached) = precomputed_white.get(&(number, index)) {
+                            cached
+                        } else {
+                            run.zip(frame.as_ref()).and_then(|(run, frame)| {
+                                if angle == 0
+                                    && captions.contains(&index)
+                                    && let Some(mean) =
+                                        caption_luminance(&mut background, run, frame)
+                                {
+                                    return Some(mean);
+                                }
+                                background.under_rotated(run, frame, angle)
+                            })
+                        };
                         match under {
                             Some(under) if under > super::Background::WHITE => true,
                             Some(under) => {
@@ -684,15 +778,15 @@ pub(super) fn apply(
             }
             // The filter visits each page once, in order.
             background.pages.remove(&number);
-            // A complete, single-stream probe with no hidden runs has nothing
-            // to rewrite. Still charge the filter's bytes so later pages have
-            // exactly the same budget. Forms and uncertain paint take both passes.
-            if page_only
-                && edits.is_empty()
+            // A complete probe (page + any invoked Form XObjects) with no
+            // hidden runs and no notes has nothing to rewrite; `Pass::Filter`
+            // with empty edits cannot alter any operator or add new notes.
+            // Still charge the exact probed bytes so later pages see the same budget.
+            if edits.is_empty()
                 && report.notes.is_empty()
-                && streams.bytes().len() <= MAX_REWRITE_BYTES.saturating_sub(global_bytes)
+                && probe_bytes <= MAX_REWRITE_BYTES.saturating_sub(global_bytes)
             {
-                global_bytes += streams.bytes().len();
+                global_bytes += probe_bytes;
                 checked.insert(number);
                 continue;
             }
@@ -1022,9 +1116,25 @@ struct ProbedPage {
     resources: Dictionary,
     kinds: Vec<&'static str>,
     painted: bool,
-    page_only: bool,
+    probe_bytes: usize,
     form_labels: Vec<usize>,
     captions: BTreeSet<usize>,
+}
+
+/// Maximum aggregate document-copy bytes allowed across parallel raster
+/// worker sessions (both CoreGraphics `CFData::new` and portable `hayro` copy
+/// the backing PDF bytes when opening a session).
+const MAX_PARALLEL_RASTER_DOC_BYTES: usize = 32 * 1024 * 1024;
+
+/// Bounded worker count for parallel 36 dpi page rendering, derived from the
+/// actual snapshot length so large PDFs (up to 500 MiB) fall back to serial
+/// rendering instead of multiplying whole-document allocations.
+pub(super) fn parallel_raster_workers(doc_bytes: usize, jobs: usize) -> usize {
+    if jobs < 2 || doc_bytes == 0 || doc_bytes > MAX_PARALLEL_RASTER_DOC_BYTES / 2 {
+        return 1;
+    }
+    let mem_cap = (MAX_PARALLEL_RASTER_DOC_BYTES / doc_bytes).clamp(1, 6);
+    crate::available_parallelism().min(mem_cap).min(jobs)
 }
 
 /// Sample a small, isolated caption on the same grid in both
@@ -1156,8 +1266,92 @@ fn muted_form_labels(
         return None;
     }
     let bytes = probe_bytes(draft?, input_bytes, &views)?;
-    let mut background = super::Background::new(&bytes);
     let mut means = BTreeMap::new();
+    if labels.len() >= 2 && crate::available_parallelism() > 1 {
+        let jobs: Vec<_> = labels
+            .into_iter()
+            .filter_map(|(number, slot, frame)| {
+                let unrotated = super::geometry::rotation(source, ids[&number]).unwrap_or(0) == 0;
+                let items: Vec<(usize, bool, pdf_inspector::TextItem)> = probed[&number]
+                    .form_labels
+                    .iter()
+                    .filter_map(|&index| {
+                        let mut item = runs.get(&number)?.get(&index)?.clone();
+                        item.page = slot;
+                        let is_caption = unrotated && probed[&number].captions.contains(&index);
+                        Some((index, is_caption, item))
+                    })
+                    .collect();
+                (!items.is_empty()).then_some((number, slot, frame, items))
+            })
+            .collect();
+        let workers = parallel_raster_workers(bytes.len(), jobs.len());
+        if workers >= 2 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let budget = lopdf::current_decompress_budget();
+            let bytes_slice = bytes.as_slice();
+            let batches: Vec<Vec<((u32, usize), f32)>> = std::thread::scope(|scope| {
+                let jobs_ref = &jobs;
+                let next_ref = &next;
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let budget = budget.clone();
+                        scope.spawn(move || {
+                            lopdf::with_current_decompress_budget(budget, || {
+                                let mut background = super::Background::new(bytes_slice);
+                                let mut local = Vec::new();
+                                loop {
+                                    let idx =
+                                        next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some((number, slot, frame, items)) = jobs_ref.get(idx)
+                                    else {
+                                        break;
+                                    };
+                                    for (index, is_caption, item) in items {
+                                        let value = if *is_caption {
+                                            caption_luminance(&mut background, item, frame)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(mean) =
+                                            value.or_else(|| background.under(item, frame))
+                                        {
+                                            local.push(((*number, *index), mean));
+                                        }
+                                    }
+                                    background.pages.remove(slot);
+                                }
+                                local
+                            })
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            for batch in batches {
+                for (k, v) in batch {
+                    means.insert(k, v);
+                }
+            }
+            return Some(means);
+        }
+        let mut background = super::Background::new(&bytes);
+        for (number, slot, frame, items) in jobs {
+            for (index, is_caption, item) in items {
+                let value = if is_caption {
+                    caption_luminance(&mut background, &item, &frame)
+                } else {
+                    None
+                };
+                if let Some(mean) = value.or_else(|| background.under(&item, &frame)) {
+                    means.insert((number, index), mean);
+                }
+            }
+            background.pages.remove(&slot);
+        }
+        return Some(means);
+    }
+    let mut background = super::Background::new(&bytes);
     for (number, slot, frame) in labels {
         for &index in &probed[&number].form_labels {
             let Some(mut item) = runs.get(&number).and_then(|page| page.get(&index)).cloned()

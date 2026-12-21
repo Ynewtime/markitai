@@ -352,6 +352,43 @@ export interface Features {
   convert_defaults?: boolean;
   /** POST /api/jobs/{id}/items/{item_id}/original/capture: on-demand URL snapshot capture for Compare. */
   original_capture?: boolean;
+  /** v1.32: GET /api/settings/browser, POST /api/settings/browser/install, POST /api/settings/browser/open-app-management. */
+  browser_settings?: boolean;
+}
+
+export interface DetectedBrowserApp {
+  name: string;
+  app_path: string;
+  executable_path: string;
+}
+
+export interface DetectedLiveBrowser {
+  name: string;
+  port: number;
+  user_data_dir: string;
+}
+
+export type BrowserAttachMode = "off" | "fallback" | "always";
+
+/** v1.32: `GET /api/settings/browser` and `POST /api/settings/browser/install`. */
+export interface BrowserSettingsStatus {
+  platform: string;
+  available: boolean;
+  source: "env" | "config" | "managed" | "system" | "none";
+  executable: string | null;
+  configured_path: string | null;
+  configured_source: "env" | "config" | null;
+  managed_installed: boolean;
+  managed_path: string | null;
+  is_app_bundle: boolean;
+  app_management_required: boolean;
+  can_install_managed: boolean;
+  can_open_app_management: boolean;
+  installing: boolean;
+  detected_apps: DetectedBrowserApp[];
+  live_browsers?: DetectedLiveBrowser[];
+  attach_mode?: BrowserAttachMode;
+  problem: string | null;
 }
 
 /** v1.13: a user token as the admin's list shows it; `token` only in the answer that created it. */

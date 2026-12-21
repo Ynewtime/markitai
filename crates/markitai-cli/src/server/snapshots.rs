@@ -341,7 +341,9 @@ pub(super) fn capture_url(
     {
         cfg["fetch"]["playwright"]["timeout"] = json!(ON_DEMAND_BROWSER_TIMEOUT_MS);
     }
-    let cfg = markitai_core::config::normalize(&cfg)?;
+    let mut normalized = markitai_core::config::normalize(&cfg)?;
+    markitai_core::preserve_snapshot_explicit_remote_consent(&cfg, &mut normalized);
+    let cfg = normalized;
     let browser =
         BrowserGuard(markitai_core::BrowserRuntime::new(1)?.keeping_compare_screenshots());
     let mut capture = markitai_core::capture_url_original(
@@ -368,7 +370,7 @@ pub(super) fn capture_url(
         .is_some_and(|quality| quality.state != markitai_core::page_capture::CaptureState::Ok);
     let mut browser_err: Option<markitai_core::Error> = None;
     if strategy == "auto"
-        && markitai_core::browser_available()
+        && markitai_core::browser_available_for(&cfg)
         && capture.compare_shots.is_empty()
         && (blank_or_challenge || empty_capture)
     {

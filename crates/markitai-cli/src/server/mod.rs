@@ -40,8 +40,8 @@ mod types;
 mod update;
 mod web;
 
-pub(super) use launch::open_config;
 pub(crate) use launch::settings_source;
+pub(super) use launch::{open_app_management_settings, open_config};
 pub(crate) use settings::SettingsSource;
 
 use axum::{Router, middleware};
@@ -79,6 +79,7 @@ struct State {
     file_slots: Arc<Semaphore>,
     url_slots: Arc<Semaphore>,
     closing: AtomicBool,
+    browser_installing: AtomicBool,
     persistence_failed: AtomicBool,
     shutdown: watch::Sender<bool>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -627,6 +628,7 @@ async fn serve(
         file_slots: Arc::new(Semaphore::new(file_count)),
         url_slots: Arc::new(Semaphore::new(url_count)),
         closing: AtomicBool::new(false),
+        browser_installing: AtomicBool::new(false),
         persistence_failed: AtomicBool::new(false),
         shutdown,
         tasks: Mutex::new(Vec::new()),

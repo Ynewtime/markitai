@@ -547,6 +547,8 @@ markitai 自己驱动 Chrome 或 Chromium；这些键沿用 1.x 的名字 `playw
 | `fetch.playwright.extra_http_headers` | `null` | 如 `{"Accept-Language": "zh-CN"}`；只发往初始来源 |
 | `fetch.playwright.user_agent` | `null` | 自定义 User-Agent |
 | `fetch.playwright.http_credentials` | `null` | `{username, password}` |
+| `fetch.playwright.executable_path` | `null` | 显式指定 Chrome/Chromium 可执行文件或 macOS `.app` 应用路径（如 `/Applications/Google Chrome.app`；macOS `.app` 需在「系统设置 → 隐私与安全 → App 管理」授权；会被 `MARKITAI_BROWSER_EXECUTABLE` 覆盖） |
+| `fetch.playwright.attach` | `"off"` | 通过回环 `DevToolsActivePort` 复用正在运行的本机 Chromium 浏览器已登录会话（在 Chrome 144+/Edge 打开 `chrome://inspect/#remote-debugging` 勾选开启一次即可）：`"off"`（关闭）、`"fallback"`（仅在遇到登录墙/验证码/Cloudflare 拒访时自动回退）或 `"always"`（始终使用）。若目标页已打开则只读直接提取，否则后台新开临时标签页并在提取后关闭；绝不关闭用户浏览器、不落盘 Cookie，且对 `serve` 用户令牌强制关闭。可通过 `MARKITAI_BROWSER_USER_DATA_DIR` 指定自定义配置目录。 |
 
 ### Jina 设置
 

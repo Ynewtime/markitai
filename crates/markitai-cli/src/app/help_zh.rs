@@ -545,6 +545,11 @@ const ARGUMENTS: &[(&str, &str, &str)] = &[
     ),
     (
         ROOT,
+        "attach",
+        "本机已登录浏览器 CDP 实时附着模式：off（默认关闭）、fallback（仅在站点拒访/Cloudflare/登录拦截后回退附着）或 always（始终附着）",
+    ),
+    (
+        ROOT,
         "backend",
         "文件后端：native，或 cloudflare：在你的 Cloudflare 账户中用 Workers AI 转换受支持的文件（会上传文件）",
     ),

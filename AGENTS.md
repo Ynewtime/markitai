@@ -62,9 +62,9 @@ sh docs/validation/drivers/windows-check-round38/check-windows.sh clippy -- -D w
   `crates/markitai-cli/src/server/web/` is the one frontend both this server and
   Python markitai serve, through the API contract in [web UI](docs/web-ui.md)
   and `openapi.json`. UI changes keep that design and contract working against
-  both backends. Run `npm ci` and `node build.mjs`, commit generated `dist/`
+  both backends. Run `bun install --frozen-lockfile` and `bun build.mjs`, commit generated `dist/`
   with the change, and package it for the other backend with
-  `node scripts/package.mjs OUTDIR`.
+  `bun scripts/package.mjs OUTDIR`.
 - Retrieve full CI logs with `gh api repos/Ynewtime/markitai/actions/jobs/<id>/logs
   --allow-escape-sequences`, never truncated `gh run view --log`. Verify the exact
   commit, attempt and expected jobs. Do not restart a watcher or dispatch another

@@ -12,7 +12,7 @@ Read [AGENTS.md](../AGENTS.md) and check `git status --short --branch` before wo
 |---|---|---|
 | Rust | `1.92` (`hayro` floor) | Workspace `Cargo.toml` |
 | Python | `3.10` (`3.13` recommended for scripts) | `bindings/python/pyproject.toml` |
-| Node.js / Bun | Node `18` / Bun `1.4` | `bindings/node/package.json` / `docs/` |
+| Bun / Node.js | Bun `1.4` / Node `18` | `crates/markitai-cli/src/server/web/`, `docs/` / `bindings/node/package.json` |
 | Go | `1.23` (bindings) | `bindings/go/go.mod` |
 
 ## Source gate (`scripts/check.py`)
@@ -23,7 +23,7 @@ python3.13 scripts/check.py --quick    # only crates affected since merge-base w
 ```
 
 - **Isolation:** Sets `HOME`/`USERPROFILE` → `.local/test-user-home` and `MARKITAI_HOME` → `.local/test-home`, unshims `mise`/`asdf` interpreters on `PATH`, hides local `copilot`/`claude`/`codex` binaries from Rust tests, and bounds helper-test subprocesses via `scripts/bounded_run.py`.
-- **Runners & skips:** Uses `cargo nextest` if installed (`MARKITAI_CHECK_RUNNER=cargo|nextest` overrides). `MARKITAI_CHECK_SKIP="name1 name2"` skips named Rust tests (e.g. Vision in macOS VMs). Auto-runs `npm ci` in `crates/markitai-cli/src/server/web/` if `node_modules` is stale.
+- **Runners & skips:** Uses `cargo nextest` if installed (`MARKITAI_CHECK_RUNNER=cargo|nextest` overrides). `MARKITAI_CHECK_SKIP="name1 name2"` skips named Rust tests (e.g. Vision in macOS VMs). Auto-runs `bun install --frozen-lockfile` in `crates/markitai-cli/src/server/web/` if `node_modules` is stale.
 - **Integration tests:** `crates/markitai-cli/tests/` compiles as two binaries (`integration` and `update`), including `tests/workflows.rs` validating `.github/workflows/*.yml`.
 - **Manual Rust commands:**
 
@@ -40,6 +40,7 @@ cargo build --release --locked -p markitai-cli
 |---|---|
 | Affected-only gate | `python3.13 scripts/check.py --quick` (changed crates + helper tests) |
 | Parallel test runner | `cargo install cargo-nextest --locked` (auto-detected by `scripts/check.py`) |
+| Workbench UI hot reload (debug builds) | `bun --cwd crates/markitai-cli/src/server/web run watch` + `MARKITAI_DEV_WEB_DIR=crates/markitai-cli/src/server/web/dist target/debug/markitai serve` |
 | Compiler cache | `RUSTC_WRAPPER=sccache` (install `sccache` to share crates across worktrees) |
 | Faster linker | Linux: `RUSTFLAGS="-C link-arg=-fuse-ld=mold"` (or `lld`); Windows: `RUSTFLAGS="-C linker=lld-link"` |
 

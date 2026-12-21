@@ -1,4 +1,5 @@
 //! Optional Chromium rendering through native CDP with caller-owned session reuse.
+pub(crate) mod attach;
 mod auth;
 #[cfg(test)]
 mod auth_tests;
@@ -16,8 +17,10 @@ mod runtime_tests;
 
 use crate::{Asset, Error, Result};
 use base64::Engine;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -95,6 +98,35 @@ const COMPARE_TILES: u64 = 20;
 /// The longest the page's text and blocks are read for.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// An installed macOS browser `.app` bundle offered for explicit user opt-in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DetectedBrowserApp {
+    pub name: String,
+    pub app_path: PathBuf,
+    pub executable_path: PathBuf,
+}
+
+pub use attach::DetectedLiveBrowser;
+
+/// Resolved local browser status for diagnostics, settings UI and conversion routing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BrowserStatus {
+    pub available: bool,
+    pub source: &'static str,
+    pub executable: Option<PathBuf>,
+    pub configured_path: Option<String>,
+    pub configured_source: Option<&'static str>,
+    pub managed_installed: bool,
+    pub managed_path: Option<PathBuf>,
+    pub is_app_bundle: bool,
+    pub app_management_required: bool,
+    pub can_install_managed: bool,
+    pub detected_apps: Vec<DetectedBrowserApp>,
+    pub live_browsers: Vec<DetectedLiveBrowser>,
+    pub attach_mode: &'static str,
+    pub problem: Option<String>,
+}
+
 /// Executable by someone on Unix; a program or command script on Windows.
 fn executable(path: &Path) -> bool {
     crate::process_groups::launchable(path)
@@ -102,63 +134,193 @@ fn executable(path: &Path) -> bool {
 
 /// Why no browser can be used: the configured executable that is not one,
 /// or none installed.
-fn missing_browser(configured: Option<&Path>) -> String {
+fn missing_browser(configured: Option<(&Path, &str)>) -> String {
     match configured {
-        Some(path) => format!(
+        Some((path, "config")) => format!(
+            "fetch.playwright.executable_path is {}, which is not an executable file; point it at Chrome, Chromium, or a macOS browser .app bundle, or set it to null to use automatic discovery",
+            path.display()
+        ),
+        Some((path, _)) => format!(
             "MARKITAI_BROWSER_EXECUTABLE is {}, which is not an executable file; point it at Chrome or Chromium, or unset it to use an installed browser",
             path.display()
         ),
-        None => "Chromium is not installed; install Chrome/Chromium or set MARKITAI_BROWSER_EXECUTABLE to its executable".into(),
+        None if cfg!(target_os = "macos") && !detected_macos_app_browsers().is_empty() => {
+            "Chromium is not installed; run 'markitai doctor --fix' to install Chrome Headless Shell, or explicitly set fetch.playwright.executable_path (or MARKITAI_BROWSER_EXECUTABLE) to a local browser app such as /Applications/Google Chrome.app and grant App Management permission in macOS System Settings".into()
+        }
+        None => "Chromium is not installed; install Chrome/Chromium, run 'markitai doctor --fix' to install Chrome Headless Shell, or set MARKITAI_BROWSER_EXECUTABLE to its executable".into(),
     }
 }
 
-pub(crate) fn discover() -> Option<PathBuf> {
+/// Extract `<key>CFBundleExecutable</key><string>…</string>` from an XML macOS `Info.plist`.
+#[cfg(any(target_os = "macos", test))]
+fn plist_bundle_executable(xml: &str) -> Option<String> {
+    let key = "<key>CFBundleExecutable</key>";
+    let after_key = xml.split_once(key)?.1;
+    let start = after_key.find("<string>")? + "<string>".len();
+    let rest = &after_key[start..];
+    let end = rest.find("</string>")?;
+    let raw = rest[..end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = raw
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains(['/', '\\', '\0'])
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Resolve a macOS `.app` bundle directory to its inner `Contents/MacOS/<exe>` binary.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_app_bundle(bundle: &Path) -> Option<PathBuf> {
+    let is_app = bundle
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    if !is_app || !bundle.is_dir() {
+        return None;
+    }
+    let plist = bundle.join("Contents/Info.plist");
+    if let Ok(metadata) = std::fs::metadata(&plist)
+        && metadata.len() <= 512 * 1024
+        && let Ok(text) = std::fs::read_to_string(&plist)
+        && let Some(name) = plist_bundle_executable(&text)
+    {
+        let candidate = bundle.join("Contents/MacOS").join(name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    let stem = bundle.file_stem()?;
+    Some(bundle.join("Contents/MacOS").join(stem))
+}
+
+fn resolve_configured_executable(raw: &Path, pathext: Option<&OsStr>) -> PathBuf {
+    let expanded = crate::config::expand_home(raw);
+    #[cfg(target_os = "macos")]
+    if let Some(resolved) = resolve_macos_app_bundle(&expanded) {
+        return resolved;
+    }
+    crate::process_groups::configured_program(&expanded, pathext)
+}
+
+/// Explicitly configured browser executable: `MARKITAI_BROWSER_EXECUTABLE` wins
+/// over `fetch.playwright.executable_path`.
+fn configured_executable(cfg: &Value) -> Option<(PathBuf, &'static str, String)> {
     let pathext = std::env::var_os("PATHEXT");
-    if let Some(path) = std::env::var_os("MARKITAI_BROWSER_EXECUTABLE") {
-        let path = crate::process_groups::configured_program(Path::new(&path), pathext.as_deref());
-        return executable(&path).then_some(path);
+    if let Some(raw) = std::env::var_os("MARKITAI_BROWSER_EXECUTABLE")
+        && !raw.is_empty()
+    {
+        let display = Path::new(&raw).display().to_string();
+        let resolved = resolve_configured_executable(Path::new(&raw), pathext.as_deref());
+        return Some((resolved, "env", display));
     }
-    if let Some(path) = crate::browser_install::installed() {
-        return Some(path);
+    if let Some(raw) = cfg
+        .pointer("/fetch/playwright/executable_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let resolved = resolve_configured_executable(Path::new(raw), pathext.as_deref());
+        return Some((resolved, "config", raw.to_owned()));
     }
+    None
+}
+
+fn path_inside_app_bundle(path: &Path) -> bool {
+    inside_app_bundle(path)
+        || std::fs::canonicalize(path)
+            .ok()
+            .is_some_and(|canonical| inside_app_bundle(&canonical))
+}
+
+/// Detect installed Chromium-based macOS `.app` bundles without launching them.
+/// These are never auto-launched implicitly (to avoid macOS App Management
+/// warnings), but are surfaced so users can explicitly opt in and authorize.
+pub(crate) fn detected_macos_app_browsers() -> Vec<DetectedBrowserApp> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            roots.push(PathBuf::from(home).join("Applications"));
+        }
+        detected_app_browsers_in(&roots)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn detected_app_browsers_in(roots: &[PathBuf]) -> Vec<DetectedBrowserApp> {
+    const KNOWN_APPS: [(&str, &str); 4] = [
+        ("Google Chrome", "Google Chrome.app"),
+        ("Chromium", "Chromium.app"),
+        ("Microsoft Edge", "Microsoft Edge.app"),
+        ("Brave Browser", "Brave Browser.app"),
+    ];
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
+        for (name, bundle_name) in KNOWN_APPS {
+            let app_path = root.join(bundle_name);
+            let Some(executable_path) = resolve_macos_app_bundle(&app_path) else {
+                continue;
+            };
+            if executable(&executable_path) && seen.insert(executable_path.clone()) {
+                found.push(DetectedBrowserApp {
+                    name: name.to_owned(),
+                    app_path,
+                    executable_path,
+                });
+            }
+        }
+    }
+    found
+}
+
+fn discover_system(pathext: Option<&OsStr>) -> Option<PathBuf> {
     // PATH as a shell searches it (PATHEXT on Windows), skipping empty and
-    // relative entries.
-    if let Some(path) = crate::process_groups::find_program(
+    // relative entries. On macOS, skip executables inside `.app` bundles so
+    // implicit discovery never triggers macOS App Management warnings.
+    if let Some(path) = crate::process_groups::find_program_matching(
         &[
             "chromium",
             "chromium-browser",
             "google-chrome",
             "google-chrome-stable",
             "chrome",
+            "chrome-headless-shell",
         ],
         std::env::var_os("PATH").as_deref(),
-        pathext.as_deref(),
+        pathext,
+        |candidate| !cfg!(target_os = "macos") || !path_inside_app_bundle(candidate),
     ) {
         return Some(path);
     }
-    // Only macOS and Windows have well-known installation paths.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows")),
-        allow(unused_mut)
-    )]
-    let mut paths: Vec<PathBuf> = Vec::new();
-    #[cfg(target_os = "macos")]
-    for path in [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ] {
-        paths.push(PathBuf::from(path));
-    }
+    // Windows has well-known standalone installation paths. On macOS, `.app`
+    // bundles require explicit user opt-in (see `detected_macos_app_browsers`).
     #[cfg(target_os = "windows")]
-    for base in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-        if let Some(base) = std::env::var_os(base) {
-            paths.push(PathBuf::from(&base).join("Google/Chrome/Application/chrome.exe"));
-            paths.push(PathBuf::from(base).join("Microsoft/Edge/Application/msedge.exe"));
+    {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for base in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(base) {
+                paths.push(PathBuf::from(&base).join("Google/Chrome/Application/chrome.exe"));
+                paths.push(PathBuf::from(base).join("Microsoft/Edge/Application/msedge.exe"));
+            }
         }
-    }
-    if let Some(path) = paths.into_iter().find(|path| executable(path)) {
-        return Some(path);
+        if let Some(path) = paths.into_iter().find(|path| executable(path)) {
+            return Some(path);
+        }
     }
     let mut caches = Vec::new();
     if let Some(path) = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").filter(|path| path != "0") {
@@ -172,7 +334,131 @@ pub(crate) fn discover() -> Option<PathBuf> {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         caches.push(PathBuf::from(home).join(".cache/ms-playwright"));
     }
-    caches.iter().find_map(|cache| playwright_chromium(cache))
+    caches
+        .iter()
+        .find_map(|cache| playwright_chromium_filtered(cache, cfg!(target_os = "macos")))
+}
+
+pub(crate) fn discover_for(cfg: &Value) -> Option<PathBuf> {
+    if let Some((path, _, _)) = configured_executable(cfg) {
+        return executable(&path).then_some(path);
+    }
+    if let Some(path) = crate::browser_install::installed() {
+        return Some(path);
+    }
+    let pathext = std::env::var_os("PATHEXT");
+    discover_system(pathext.as_deref())
+}
+
+#[cfg(test)]
+pub(crate) fn discover() -> Option<PathBuf> {
+    discover_for(&Value::Null)
+}
+
+/// Inspect active browser resolution, managed headless-shell status, and
+/// macOS `.app` bundle opt-in candidates without launching any browser.
+pub(crate) fn status(cfg: &Value) -> BrowserStatus {
+    let managed_path = crate::browser_install::installed();
+    let managed_installed = managed_path.is_some();
+    let can_install_managed = crate::browser_install::supported_platform();
+    let detected_apps = detected_macos_app_browsers();
+    let live_browsers = attach::detected_live_browsers();
+    let attach_mode = attach::attach_mode(cfg).as_str();
+
+    if let Some((resolved, source, raw)) = configured_executable(cfg) {
+        if executable(&resolved) {
+            let is_app_bundle = cfg!(target_os = "macos") && path_inside_app_bundle(&resolved);
+            return BrowserStatus {
+                available: true,
+                source,
+                executable: Some(resolved),
+                configured_path: Some(raw),
+                configured_source: Some(source),
+                managed_installed,
+                managed_path,
+                is_app_bundle,
+                app_management_required: is_app_bundle,
+                can_install_managed,
+                detected_apps,
+                live_browsers,
+                attach_mode,
+                problem: None,
+            };
+        }
+        return BrowserStatus {
+            available: false,
+            source,
+            executable: None,
+            configured_path: Some(raw),
+            configured_source: Some(source),
+            managed_installed,
+            managed_path,
+            is_app_bundle: false,
+            app_management_required: false,
+            can_install_managed,
+            detected_apps,
+            live_browsers,
+            attach_mode,
+            problem: Some(missing_browser(Some((&resolved, source)))),
+        };
+    }
+
+    if let Some(path) = managed_path.clone() {
+        return BrowserStatus {
+            available: true,
+            source: "managed",
+            executable: Some(path),
+            configured_path: None,
+            configured_source: None,
+            managed_installed,
+            managed_path,
+            is_app_bundle: false,
+            app_management_required: false,
+            can_install_managed,
+            detected_apps,
+            live_browsers,
+            attach_mode,
+            problem: None,
+        };
+    }
+
+    let pathext = std::env::var_os("PATHEXT");
+    if let Some(path) = discover_system(pathext.as_deref()) {
+        let is_app_bundle = cfg!(target_os = "macos") && path_inside_app_bundle(&path);
+        return BrowserStatus {
+            available: true,
+            source: "system",
+            executable: Some(path),
+            configured_path: None,
+            configured_source: None,
+            managed_installed,
+            managed_path,
+            is_app_bundle,
+            app_management_required: is_app_bundle,
+            can_install_managed,
+            detected_apps,
+            live_browsers,
+            attach_mode,
+            problem: None,
+        };
+    }
+
+    BrowserStatus {
+        available: false,
+        source: "none",
+        executable: None,
+        configured_path: None,
+        configured_source: None,
+        managed_installed,
+        managed_path,
+        is_app_bundle: false,
+        app_management_required: false,
+        can_install_managed,
+        detected_apps,
+        live_browsers,
+        attach_mode,
+        problem: None,
+    }
 }
 
 /// Where Playwright puts each platform's Chromium inside a revision directory
@@ -196,8 +482,9 @@ const PLAYWRIGHT_EXECUTABLES: [&str; 15] = [
     "chrome-headless-shell-win64/chrome-headless-shell.exe",
 ];
 
-/// The newest Chromium in one Playwright browser cache.
-fn playwright_chromium(cache: &Path) -> Option<PathBuf> {
+/// The newest Chromium in one Playwright browser cache, optionally skipping
+/// macOS `.app` bundles so implicit discovery prefers standalone headless shells.
+fn playwright_chromium_filtered(cache: &Path, skip_app_bundles: bool) -> Option<PathBuf> {
     let entries = std::fs::read_dir(cache).ok()?;
     let mut directories = entries
         .filter_map(std::result::Result::ok)
@@ -213,13 +500,24 @@ fn playwright_chromium(cache: &Path) -> Option<PathBuf> {
         PLAYWRIGHT_EXECUTABLES
             .iter()
             .map(|suffix| directory.join(suffix))
-            .find(|path| executable(path))
+            .find(|path| executable(path) && (!skip_app_bundles || !path_inside_app_bundle(path)))
     })
+}
+
+/// The newest Chromium in one Playwright browser cache.
+#[cfg(test)]
+fn playwright_chromium(cache: &Path) -> Option<PathBuf> {
+    playwright_chromium_filtered(cache, false)
 }
 
 /// Check installed executables without launching a browser or opening a profile.
 pub fn available() -> bool {
-    discover().is_some()
+    available_for(&Value::Null)
+}
+
+/// Check installed executables for `cfg` without launching a browser or opening a profile.
+pub fn available_for(cfg: &Value) -> bool {
+    discover_for(cfg).is_some()
 }
 
 /// Launch a private blank page and verify its protocol connection without user settings.
@@ -229,7 +527,12 @@ pub fn available() -> bool {
 /// a terminal can make macOS report that the terminal tried to modify an app, so
 /// it is only asked for its version (see [`diagnostic_leaves_app_untouched`]).
 pub fn diagnostic() -> Result<Option<PathBuf>> {
-    let Some(executable) = discover() else {
+    diagnostic_for(&Value::Null)
+}
+
+/// Configuration-aware browser diagnostic (honors `fetch.playwright.executable_path`).
+pub fn diagnostic_for(cfg: &Value) -> Result<Option<PathBuf>> {
+    let Some(executable) = discover_for(cfg) else {
         return Ok(None);
     };
     if diagnostic_leaves_app_untouched(&executable) {
@@ -249,7 +552,7 @@ pub fn diagnostic() -> Result<Option<PathBuf>> {
 /// Whether [`diagnostic`] only asks this browser for its version: it is an
 /// application bundle on macOS, which a launch would run from the user's apps.
 pub fn diagnostic_leaves_app_untouched(executable: &Path) -> bool {
-    cfg!(target_os = "macos") && inside_app_bundle(executable)
+    cfg!(target_os = "macos") && path_inside_app_bundle(executable)
 }
 
 fn inside_app_bundle(path: &Path) -> bool {
@@ -356,6 +659,7 @@ pub(crate) fn http_credentials_configured(cfg: &Value) -> bool {
 /// A browser identity cannot share an anonymous HTTP probe or cached document.
 pub(crate) fn identity_configured(cfg: &Value) -> bool {
     http_credentials_configured(cfg)
+        || attach::attach_mode(cfg) == attach::AttachMode::Always
         || cfg
             .pointer("/fetch/playwright/session_mode")
             .and_then(Value::as_str)
@@ -573,9 +877,13 @@ pub(crate) fn fetch_with_runtime(
     };
     let url = Url::parse(source).map_err(|_| Error::InvalidInput("Invalid browser URL".into()))?;
     let options = options::Options::from_config(cfg, &url, screenshot)?;
-    let executable = discover().ok_or_else(|| {
-        let configured = std::env::var_os("MARKITAI_BROWSER_EXECUTABLE").map(PathBuf::from);
-        Error::Unsupported(missing_browser(configured.as_deref()))
+    let executable = discover_for(cfg).ok_or_else(|| {
+        let configured = configured_executable(cfg);
+        Error::Unsupported(missing_browser(
+            configured
+                .as_ref()
+                .map(|(path, source, _)| (path.as_path(), *source)),
+        ))
     })?;
     let shots = if screenshot {
         Shots::Output
@@ -717,11 +1025,13 @@ fn fetch_page(
     // own script sets a cookie and loads the page again, as it expects of a
     // browser (Zhihu, Cloudflare's "Just a moment"). That reload is awaited
     // like any navigation the page makes; nothing is solved or forged.
+    let mut challenge_interstitial = false;
     if browser
         .status
         .is_some_and(|status| matches!(status, 403 | 429 | 503))
         && interstitial(browser)?
     {
+        challenge_interstitial = true;
         let deadline = Instant::now() + Duration::from_millis(options.timeout.min(15_000));
         while Instant::now() < deadline {
             browser.pause(Duration::from_millis(100))?;
@@ -739,6 +1049,11 @@ fn fetch_page(
         }
     }
     if let Some(status) = browser.status.filter(|status| *status >= 400) {
+        if challenge_interstitial {
+            return Err(Error::Fetch(format!(
+                "Browser navigation returned HTTP {status} (bot challenge)"
+            )));
+        }
         return Err(Error::Fetch(format!(
             "Browser navigation returned HTTP {status}"
         )));
@@ -920,12 +1235,69 @@ mod tests {
     }
     #[test]
     fn a_missing_browser_names_the_configured_executable_that_is_not_one() {
-        let configured = missing_browser(Some(Path::new("/opt/none/chrome")));
+        let configured = missing_browser(Some((Path::new("/opt/none/chrome"), "env")));
         assert!(
             configured.contains("MARKITAI_BROWSER_EXECUTABLE is /opt/none/chrome"),
             "{configured}"
         );
+        let from_config = missing_browser(Some((Path::new("/opt/none/chrome"), "config")));
+        assert!(
+            from_config.contains("fetch.playwright.executable_path is /opt/none/chrome"),
+            "{from_config}"
+        );
         assert!(missing_browser(None).starts_with("Chromium is not installed"));
+    }
+
+    #[test]
+    fn macos_app_bundle_resolution_and_detection_work_without_launching() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Google Chrome.app");
+        let exe = app.join("Contents/MacOS/Google Chrome");
+        program(&exe);
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key>
+  <string>Google Chrome</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_macos_app_bundle(&app), Some(exe.clone()));
+        let detected = detected_app_browsers_in(&[dir.path().to_path_buf()]);
+        assert_eq!(
+            detected,
+            vec![DetectedBrowserApp {
+                name: "Google Chrome".into(),
+                app_path: app,
+                executable_path: exe,
+            }]
+        );
+        // Path traversal in Info.plist is rejected and falls back to stem.
+        assert_eq!(
+            plist_bundle_executable("<key>CFBundleExecutable</key><string>../evil</string>"),
+            None
+        );
+    }
+
+    #[test]
+    fn playwright_cache_can_skip_macos_app_bundles() {
+        let cache = tempfile::tempdir().unwrap();
+        let app_exe = cache.path().join("chromium-1243/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
+        let shell_exe = cache
+            .path()
+            .join("chromium-1243/chrome-headless-shell-mac-arm64/chrome-headless-shell");
+        program(&app_exe);
+        program(&shell_exe);
+        assert_eq!(
+            playwright_chromium_filtered(cache.path(), false),
+            Some(app_exe)
+        );
+        assert_eq!(
+            playwright_chromium_filtered(cache.path(), true),
+            Some(shell_exe)
+        );
     }
     #[test]
     fn a_navigation_failure_keeps_chromiums_reason_and_nothing_else() {

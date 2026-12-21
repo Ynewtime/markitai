@@ -146,8 +146,9 @@ export function CompareView({
   // not move or clear the link.
   const touched = useRef(false);
   const onMarkdownTap = (event: MouseEvent) => {
-    if (touched.current) pickMarkdown(event);
-    else if (!(event.target as Element | null)?.closest?.("a, button") && !window.getSelection()?.toString()) pickMarkdown(event, true);
+    if ((event.target as Element | null)?.closest?.("a, button")) return;
+    if (!touched.current && window.getSelection()?.toString()) return;
+    pickMarkdown(event, true);
   };
   const onMarkdownOver = (event: MouseEvent) => {
     if (!touched.current) pickMarkdown(event);
@@ -213,8 +214,15 @@ export function CompareView({
       if (previous?.id === id && previous.source === "original") return previous;
       return linkOf(id, "original");
     });
-    if (id) reveal(id);
   };
+  const onOriginalActivate = (id: string) => {
+    setHover(linkOf(id, "original", true));
+  };
+  // Explicit click or touch tap on the original side reveals the matching Markdown block.
+  useEffect(() => {
+    if (!hover || hover.source !== "original" || !hover.focus) return;
+    reveal(hover.id);
+  }, [hover]);
   const onOutlinePick = ({ targetId, title }: { page: number; title?: string; targetId?: string }) => {
     if (targetId) {
       reveal(targetId, "top");
@@ -246,7 +254,7 @@ export function CompareView({
   const pdf = !error && descriptor?.kind === "pdf" && !(webPage && url);
   const original = pdf ? (
     <div class="orig">
-      <PdfViewer t={t} item={item} descriptor={descriptor} doc={doc} targets={targets} hover={hover} onHover={onOriginalHover} onOutlinePick={onOutlinePick} onPaired={setPaired} header={header} phone={phone} />
+      <PdfViewer t={t} item={item} descriptor={descriptor} doc={doc} targets={targets} hover={hover} onHover={onOriginalHover} onActivate={onOriginalActivate} onOutlinePick={onOutlinePick} onPaired={setPaired} header={header} phone={phone} />
     </div>
   ) : (
     <div class="orig">
@@ -262,7 +270,7 @@ export function CompareView({
         <Skeleton label={t.loading} kind="page" />
       ) : webPage && url ? (
         snapView === "shot" ? (
-          <Pages t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} onHover={onOriginalHover} onPaired={setPaired} />
+          <Pages t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} onHover={onOriginalHover} onActivate={onOriginalActivate} onPaired={setPaired} />
         ) : snapView === "page" ? (
           <PageFrame
             t={t}
@@ -273,6 +281,7 @@ export function CompareView({
             targets={targets}
             hover={hover}
             onHover={onOriginalHover}
+            onActivate={onOriginalActivate}
             onPaired={setPaired}
           />
         ) : (
@@ -283,7 +292,7 @@ export function CompareView({
       ) : url && descriptor.kind === "none" && descriptor.reason === "not_kept" ? (
         <UrlPreviewUnavailable t={t} url={url} detail={captureInfo?.text ?? null} busy={capturing} onRetry={originalCapture ? capture : null} />
       ) : (
-        <OriginalBody t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onOriginalHover} onPaired={setPaired} />
+        <OriginalBody t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onOriginalHover} onActivate={onOriginalActivate} onPaired={setPaired} />
       )}
     </div>
   );
@@ -456,6 +465,7 @@ function PageFrame({
   targets,
   hover,
   onHover,
+  onActivate,
   onPaired,
 }: {
   t: Dict;
@@ -466,6 +476,7 @@ function PageFrame({
   targets: { element: HTMLElement; target: Target }[];
   hover: Linked | null;
   onHover: (id: string | null) => void;
+  onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
 }) {
   const [src, setSrc] = useState<string | null>(null);
@@ -515,6 +526,30 @@ function PageFrame({
   reverseRef.current = reverse;
   const onHoverRef = useRef(onHover);
   onHoverRef.current = onHover;
+  const onActivateRef = useRef(onActivate);
+  onActivateRef.current = onActivate;
+  useEffect(() => {
+    if (!page) return;
+    const onClick = (event: MouseEvent) => {
+      if ((event.target as Element | null)?.closest?.("a")) return;
+      if (page.defaultView?.getSelection()?.toString()) return;
+      let node = event.target as Element | null;
+      while (node) {
+        const id = reverseRef.current.get(node);
+        if (id) {
+          onActivateRef.current(id);
+          return;
+        }
+        node = node.parentElement;
+      }
+    };
+    try {
+      page.addEventListener("click", onClick);
+      return () => page.removeEventListener("click", onClick);
+    } catch {
+      return undefined;
+    }
+  }, [page]);
   const watch = useRef<{ timer: number; id: string | null } | null>(null);
   const stopWatching = useCallback(() => {
     if (!watch.current) return;
@@ -543,12 +578,14 @@ function PageFrame({
     if (page && frame.current?.matches(":hover")) startWatching();
     return stopWatching;
   }, [page, startWatching, stopWatching]);
-  // The outline: an attribute on the paired block and the workbench's style for it, scrolled into the frame's view.
+  // The outline: an attribute on the paired block and the workbench's style for it.
+  // Only an explicit click (`hover.focus`) scrolls the opposite frame so casual
+  // pointer movement never yanks either pane away from the reader's position.
   useEffect(() => {
     const element = hover ? pairs.get(hover.id) : undefined;
     if (!page || !element) return;
     element.setAttribute(LINKED, "");
-    if (hover?.source !== "original") {
+    if (hover?.source !== "original" && hover?.focus) {
       const view = page.defaultView;
       const box = element.getBoundingClientRect();
       if (view && (box.top < 0 || box.bottom > view.innerHeight)) {
@@ -650,6 +687,7 @@ function OriginalBody({
   hover,
   describe,
   onHover,
+  onActivate,
   onPaired,
 }: {
   t: Dict;
@@ -659,16 +697,17 @@ function OriginalBody({
   hover: Linked | null;
   describe: (error: unknown) => { text: string; detail: string };
   onHover: (id: string | null) => void;
+  onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
 }) {
   switch (descriptor.kind) {
     case "image":
     case "screenshots":
-      return <Pages t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} onHover={onHover} onPaired={onPaired} />;
+      return <Pages t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} onHover={onHover} onActivate={onActivate} onPaired={onPaired} />;
     case "html":
-      return <HtmlOriginal t={t} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onHover} onPaired={onPaired} />;
+      return <HtmlOriginal t={t} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onHover} onActivate={onActivate} onPaired={onPaired} />;
     case "text":
-      return <TextOriginal t={t} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onHover} onPaired={onPaired} />;
+      return <TextOriginal t={t} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onHover} onActivate={onActivate} onPaired={onPaired} />;
     default: {
       const url = item.kind === "url" && /^https?:\/\//i.test(item.name) ? item.name : null;
       return (
@@ -696,6 +735,7 @@ function Pages({
   targets,
   hover,
   onHover,
+  onActivate,
   onPaired,
 }: {
   t: Dict;
@@ -704,6 +744,7 @@ function Pages({
   targets: { element: HTMLElement; target: Target }[];
   hover: Linked | null;
   onHover: (id: string | null) => void;
+  onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
@@ -800,9 +841,9 @@ function Pages({
     };
   }, [item.key, descriptor, targets]);
 
-  // The hovered element's page comes into view.
+  // Only an explicit click/tap (`hover.focus`) scrolls the screenshot pane into view.
   useEffect(() => {
-    if (!hover || hover.source === "original") return;
+    if (!hover || hover.source === "original" || !hover.focus) return;
     const spot = located.get(hover.id);
     const root = scroller.current;
     if (!spot || !root) return;
@@ -832,7 +873,7 @@ function Pages({
               ) : (
                 <span class="page-note">{t.loading}</span>
               )}
-              <PageMarks t={t} page={page} size={size} targets={targets} located={located} hover={hover} onHover={onHover} />
+              <PageMarks t={t} page={page} size={size} targets={targets} located={located} hover={hover} onHover={onHover} onActivate={onActivate} />
             </div>
           );
         })}
@@ -853,6 +894,7 @@ function HtmlOriginal({
   hover,
   describe,
   onHover,
+  onActivate,
   onPaired,
 }: {
   t: Dict;
@@ -861,6 +903,7 @@ function HtmlOriginal({
   hover: Linked | null;
   describe: (error: unknown) => { text: string; detail: string };
   onHover: (id: string | null) => void;
+  onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -911,7 +954,7 @@ function HtmlOriginal({
   }, [state, targets]);
   useEffect(() => {
     for (const [id, element] of pairs) element.classList.toggle("is-linked", hover?.id === id);
-    const element = hover && hover.source !== "original" ? pairs.get(hover.id) : undefined;
+    const element = hover && hover.source !== "original" && hover.focus ? pairs.get(hover.id) : undefined;
     const pane = root.current?.parentElement;
     if (element && pane) {
       const box = element.getBoundingClientRect();
@@ -930,6 +973,12 @@ function HtmlOriginal({
         const element = (event.target as Element | null)?.closest?.("h1, h2, h3, h4, h5, h6, table");
         onHover(element ? (reverse.get(element as HTMLElement) ?? null) : null);
       }}
+      onClick={(event) => {
+        if (window.getSelection()?.toString()) return;
+        const element = (event.target as Element | null)?.closest?.("h1, h2, h3, h4, h5, h6, table");
+        const id = element ? (reverse.get(element as HTMLElement) ?? null) : null;
+        if (id) onActivate(id);
+      }}
     >
       {state === "loading" && <p class="pane-note">{t.loading}</p>}
       {typeof state === "object" && <p class="pane-note line-error">{state.error instanceof RangeError ? t.originalTooLarge : describe(state.error).text}</p>}
@@ -946,6 +995,7 @@ function TextOriginal({
   hover,
   describe,
   onHover,
+  onActivate,
   onPaired,
 }: {
   t: Dict;
@@ -954,6 +1004,7 @@ function TextOriginal({
   hover: Linked | null;
   describe: (error: unknown) => { text: string; detail: string };
   onHover: (id: string | null) => void;
+  onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
 }) {
   const [text, setText] = useState<string | null>(null);
@@ -991,7 +1042,7 @@ function TextOriginal({
   const byLine = useMemo(() => new Map([...lineOf].map(([id, line]) => [line, id])), [lineOf]);
   const hot = hover ? lineOf.get(hover.id) : undefined;
   useEffect(() => {
-    if (hot === undefined || hover?.source === "original") return;
+    if (hot === undefined || hover?.source === "original" || !hover?.focus) return;
     document.querySelector(`.orig-text [data-line="${hot}"]`)?.scrollIntoView({ block: "center", behavior: scrollBehavior() });
   }, [hot, hover]);
   if (error) return <p class="pane-note line-error">{error instanceof RangeError ? t.originalTooLarge : describe(error).text}</p>;
@@ -1008,6 +1059,13 @@ function TextOriginal({
               class={hot === index ? "is-linked" : undefined}
               onMouseEnter={id ? () => onHover(id) : undefined}
               onMouseLeave={id ? () => onHover(null) : undefined}
+              onClick={
+                id
+                  ? () => {
+                      if (!window.getSelection()?.toString()) onActivate(id);
+                    }
+                  : undefined
+              }
             >
               {line}
               {"\n"}

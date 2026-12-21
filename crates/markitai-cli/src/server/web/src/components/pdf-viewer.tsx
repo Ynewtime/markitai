@@ -98,6 +98,7 @@ export function PageMarks({
   located,
   hover,
   onHover,
+  onActivate,
 }: {
   t: Dict;
   page: number;
@@ -106,6 +107,7 @@ export function PageMarks({
   located: Map<string, Located>;
   hover: Linked | null;
   onHover: (id: string | null) => void;
+  onActivate?: (id: string) => void;
 }) {
   if (!size || size.width <= 0 || size.height <= 0) return null;
   const pct = (box: Box) => ({
@@ -131,7 +133,8 @@ export function PageMarks({
             onMouseLeave={() => onHover(null)}
             onClick={(event) => {
               event.stopPropagation();
-              onHover(target.id);
+              if (onActivate) onActivate(target.id);
+              else onHover(target.id);
             }}
           >
             {on && (target.kind === "heading" || target.kind === "table") && <span class="omark-label">{target.kind === "table" ? t.tableN(ordinal) : t.headingMark}</span>}
@@ -190,6 +193,7 @@ export function PdfViewer({
   targets,
   hover,
   onHover,
+  onActivate,
   onOutlinePick,
   onPaired,
   header,
@@ -204,6 +208,7 @@ export function PdfViewer({
   targets: { element: HTMLElement; target: Target }[];
   hover: Linked | null;
   onHover: (id: string | null) => void;
+  onActivate?: (id: string) => void;
   onOutlinePick?: (entry: { page: number; title?: string; targetId?: string }) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
   /** The original's header, holding the viewer's tools. */
@@ -497,9 +502,9 @@ export function PdfViewer({
   }, [item.key, descriptor, targets]);
   usePaired(onPaired, located.keys(), located);
 
-  // The block hovered or clicked in the Markdown comes into view on its page, at any zoom.
+  // Only an explicit click/tap (`hover.focus`) in the Markdown scrolls the PDF page into view.
   useEffect(() => {
-    if (!hover || hover.source === "original") return;
+    if (!hover || hover.source === "original" || !hover.focus) return;
     const spot = located.get(hover.id);
     const node = scroller.current;
     const size = spot ? sizes[spot.page - 1] : undefined;
@@ -661,7 +666,7 @@ export function PdfViewer({
                     ) : (
                       <span class="page-note">{broken[page] ? t.pageUnavailable : t.loading}</span>
                     )}
-                    <PageMarks t={t} page={page} size={sizes[index]} targets={targets} located={located} hover={hover} onHover={onHover} />
+                    <PageMarks t={t} page={page} size={sizes[index]} targets={targets} located={located} hover={hover} onHover={onHover} onActivate={onActivate} />
                   </div>
                 );
               })}

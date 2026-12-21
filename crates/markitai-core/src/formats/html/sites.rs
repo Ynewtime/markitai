@@ -18,6 +18,7 @@ mod conversations;
 mod douban;
 mod forums;
 mod publishers;
+mod rfcmarkup;
 mod social_feeds;
 mod wechat;
 pub(crate) mod youtube;
@@ -68,6 +69,7 @@ enum Site {
     Lwn,
     LeetCode,
     C2Wiki,
+    RfcMarkup,
 }
 
 /// The site a host belongs to.
@@ -157,17 +159,6 @@ fn site_for_url(url: &Url) -> Option<Site> {
     None
 }
 
-/// The addresses a saved page names for itself (read in one walk over the
-/// page's head and the comments before it, which ends at the body) and, for a
-/// page that names none, whether it carries a site's own markers.
-struct Identity {
-    addresses: Vec<Url>,
-    zhihu_data: bool,
-    wechat_content: bool,
-    bilibili_opus: bool,
-    youtube_watch: bool,
-}
-
 fn web_address(value: &str) -> Option<Url> {
     Url::parse(value.trim())
         .ok()
@@ -187,27 +178,412 @@ fn saved_from(comment: &str) -> Option<Url> {
     web_address(rest.split_whitespace().next()?)
 }
 
-fn identity(document: &Html) -> Identity {
-    let mut found = Identity {
-        addresses: Vec::new(),
-        zhihu_data: false,
-        wechat_content: false,
-        bilibili_opus: false,
-        youtube_watch: false,
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn is_substack_cdn_url(raw: &str) -> bool {
+    if !contains_ascii_case_insensitive(raw, b"substackcdn.com") {
+        return false;
+    }
+    Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        })
+        .is_some_and(|h| h == "substackcdn.com" || h.ends_with(".substackcdn.com"))
+}
+
+fn script_text_matches(element: ElementRef<'_>, check: impl Fn(&str) -> bool) -> bool {
+    let mut chunks = element.children().filter_map(|child| match child.value() {
+        Node::Text(text) => Some(&**text),
+        _ => None,
+    });
+    let Some(first_chunk) = chunks.next() else {
+        return false;
     };
+    let Some(second_chunk) = chunks.next() else {
+        return check(first_chunk);
+    };
+    let mut combined = String::with_capacity(first_chunk.len() + second_chunk.len());
+    combined.push_str(first_chunk);
+    combined.push_str(second_chunk);
+    for chunk in chunks {
+        combined.push_str(chunk);
+    }
+    check(&combined)
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// All custom-domain and address-less site signals collected in a single linear
+/// walk over `document.tree.nodes()`, replacing ~25 separate CSS selector scans.
+#[derive(Default)]
+struct SiteSignals {
+    marked: bool,
+    generator: Option<String>,
+    og_site_name: Option<String>,
+    android_app_name: Option<String>,
+    ios_app_name: Option<String>,
+    has_topic_post: bool,
+    mastodon_status: bool,
+    mastodon_id: bool,
+    mastodon_initial_state: bool,
+    mastodon_stylesheet: bool,
+    has_medium_article: bool,
+    has_article: bool,
+    has_preloads_json: bool,
+    has_substack_preloads: bool,
+    has_body_markup: bool,
+    has_substack_cdn: bool,
+    has_pre_newpage: bool,
+    // Address-less site markers (only populated when `collect_addressless` is true)
+    zhihu_data: bool,
+    wechat_content: bool,
+    bilibili_opus: bool,
+    youtube_watch: bool,
+    chatgpt: bool,
+    claude_user: bool,
+    claude_resp: bool,
+    gemini: bool,
+    shreddit: bool,
+    old_reddit_thing: bool,
+    old_reddit_comments: bool,
+    bluesky: bool,
+    threads: bool,
+    linkedin: bool,
+    lwn_headline: bool,
+    lwn_text: bool,
+    leetcode: bool,
+}
+
+impl SiteSignals {
+    fn scan(document: &Html, collect_addressless: bool) -> Self {
+        let mut s = Self::default();
+        // Walk the attached tree from `document.root_element()` so detached
+        // fallback subtrees left in the arena cannot hijack site recognition,
+        // while carrying `in_gemini_container` downwards in strict O(N) time.
+        let mut stack: Vec<(ElementRef<'_>, bool)> = vec![(document.root_element(), false)];
+        while let Some((element, in_gemini_container)) = stack.pop() {
+            let value = element.value();
+            let tag = value.name();
+            if tag == "article" {
+                s.has_article = true;
+            } else if collect_addressless {
+                match tag {
+                    "ytd-watch-flexy" => s.youtube_watch = true,
+                    "shreddit-post" => s.shreddit = true,
+                    "user-query" if in_gemini_container => s.gemini = true,
+                    _ => {}
+                }
+            }
+
+            let mut next_in_gemini = in_gemini_container;
+            if value.attrs.is_empty() {
+                if tag == "script" && !s.has_substack_preloads {
+                    s.has_substack_preloads = script_text_matches(element, |t| {
+                        t.contains("window._preloads") && t.contains("body_html")
+                    });
+                }
+                stack.extend(
+                    element
+                        .children()
+                        .rev()
+                        .filter_map(ElementRef::wrap)
+                        .map(|child| (child, next_in_gemini)),
+                );
+                continue;
+            }
+
+            // Single scan over this element's attributes.
+            let mut id_val: Option<&str> = None;
+            let mut class_val: Option<&str> = None;
+            let mut href_val: Option<&str> = None;
+            let mut src_val: Option<&str> = None;
+            let mut rel_val: Option<&str> = None;
+            let mut name_val: Option<&str> = None;
+            let mut prop_val: Option<&str> = None;
+            let mut content_val: Option<&str> = None;
+            let mut data_testid: Option<&str> = None;
+            let mut data_pagelet: Option<&str> = None;
+            let mut data_track_load: Option<&str> = None;
+            let mut role_val: Option<&str> = None;
+
+            for (key, val) in &value.attrs {
+                if key.prefix.is_some() || !key.ns.is_empty() {
+                    continue;
+                }
+                match &*key.local {
+                    "id" => id_val = Some(&**val),
+                    "class" => class_val = Some(&**val),
+                    "href" => href_val = Some(&**val),
+                    "src" => src_val = Some(&**val),
+                    "rel" => rel_val = Some(&**val),
+                    "name" => name_val = Some(&**val),
+                    "property" => prop_val = Some(&**val),
+                    "content" => content_val = Some(&**val),
+                    "data-testid" if collect_addressless => data_testid = Some(&**val),
+                    "data-pagelet" if collect_addressless => data_pagelet = Some(&**val),
+                    "data-track-load" if collect_addressless => data_track_load = Some(&**val),
+                    "role" if collect_addressless => role_val = Some(&**val),
+                    _ => {}
+                }
+            }
+
+            match tag {
+                "meta" => {
+                    if name_val == Some(MARKER) {
+                        s.marked = true;
+                    }
+                    if let Some(raw_content) = content_val {
+                        let matches_key = |target: &str| {
+                            prop_val.is_some_and(|v| v.trim().eq_ignore_ascii_case(target))
+                                || name_val.is_some_and(|v| v.trim().eq_ignore_ascii_case(target))
+                        };
+                        if s.generator.is_none() && matches_key("generator") {
+                            let collapsed = collapse_whitespace(raw_content);
+                            if !collapsed.is_empty() {
+                                s.generator = Some(collapsed);
+                            }
+                        }
+                        if s.og_site_name.is_none() && matches_key("og:site_name") {
+                            let collapsed = collapse_whitespace(raw_content);
+                            if !collapsed.is_empty() {
+                                s.og_site_name = Some(collapsed);
+                            }
+                        }
+                        if s.android_app_name.is_none() && matches_key("al:android:app_name") {
+                            let collapsed = collapse_whitespace(raw_content);
+                            if !collapsed.is_empty() {
+                                s.android_app_name = Some(collapsed);
+                            }
+                        }
+                        if s.ios_app_name.is_none() && matches_key("al:ios:app_name") {
+                            let collapsed = collapse_whitespace(raw_content);
+                            if !collapsed.is_empty() {
+                                s.ios_app_name = Some(collapsed);
+                            }
+                        }
+                    }
+                }
+                "link" => {
+                    if let Some(href) = href_val {
+                        if !s.has_substack_cdn && is_substack_cdn_url(href) {
+                            s.has_substack_cdn = true;
+                        }
+                        if !s.mastodon_stylesheet
+                            && rel_val == Some("stylesheet")
+                            && contains_ascii_case_insensitive(href, b"mastodon")
+                        {
+                            s.mastodon_stylesheet = true;
+                        }
+                    }
+                }
+                "script" => {
+                    // Evaluate ID-based markers independently of `src` (matching
+                    // `script#preloads-json`, `script#js-initialData`, `script#initial-state`).
+                    if id_val == Some("preloads-json") {
+                        s.has_preloads_json = true;
+                    }
+                    if collect_addressless && id_val == Some("js-initialData") {
+                        s.zhihu_data = true;
+                    }
+                    if !s.mastodon_initial_state
+                        && id_val == Some("initial-state")
+                        && script_text_matches(element, |t| {
+                            t.contains("mastodon/mastodon") || t.contains("\"mastodon\"")
+                        })
+                    {
+                        s.mastodon_initial_state = true;
+                    }
+                    if let Some(src) = src_val {
+                        if !s.has_substack_cdn && is_substack_cdn_url(src) {
+                            s.has_substack_cdn = true;
+                        }
+                    } else if !s.has_substack_preloads
+                        && script_text_matches(element, |t| {
+                            t.contains("window._preloads") && t.contains("body_html")
+                        })
+                    {
+                        s.has_substack_preloads = true;
+                    }
+                }
+                _ => {}
+            }
+
+            if let Some(id) = id_val {
+                if id == "mastodon" {
+                    s.mastodon_id = true;
+                } else if collect_addressless && id == "js_content" {
+                    s.wechat_content = true;
+                }
+            }
+
+            if let Some(classes) = class_val {
+                let mut has_body = false;
+                let mut has_markup = false;
+                let mut has_thing = false;
+                let mut has_link = false;
+                let mut has_linkedin_feed = false;
+                for class in classes.split_ascii_whitespace() {
+                    match class {
+                        "topic-post" => s.has_topic_post = true,
+                        "detailed-status__wrapper" => s.mastodon_status = true,
+                        "meteredContent" if tag == "article" => s.has_medium_article = true,
+                        "body" if tag == "div" => has_body = true,
+                        "markup" if tag == "div" => has_markup = true,
+                        "conversation-container" if collect_addressless && tag == "div" => {
+                            next_in_gemini = true;
+                        }
+                        "newpage" if tag == "pre" => s.has_pre_newpage = true,
+                        "bili-opus-view" if collect_addressless => s.bilibili_opus = true,
+                        "font-claude-response" if collect_addressless && tag == "div" => {
+                            s.claude_resp = true;
+                        }
+                        "thing" if collect_addressless => has_thing = true,
+                        "link" if collect_addressless => has_link = true,
+                        "commentarea" if collect_addressless => s.old_reddit_comments = true,
+                        "feed-shared-update-v2" if collect_addressless => {
+                            has_linkedin_feed = true;
+                        }
+                        "PageHeadline" if collect_addressless => s.lwn_headline = true,
+                        "ArticleText" if collect_addressless => s.lwn_text = true,
+                        _ => {}
+                    }
+                }
+                if has_body && has_markup {
+                    s.has_body_markup = true;
+                }
+                if has_thing && has_link {
+                    s.old_reddit_thing = true;
+                }
+                if has_linkedin_feed && role_val == Some("article") {
+                    s.linkedin = true;
+                }
+            }
+
+            if collect_addressless {
+                if let Some(testid) = data_testid {
+                    if testid.starts_with("conversation-turn-") {
+                        s.chatgpt = true;
+                    } else if testid == "user-message" && tag == "div" {
+                        s.claude_user = true;
+                    } else if testid == "postThreadScreen" {
+                        s.bluesky = true;
+                    }
+                }
+                if data_pagelet.is_some_and(|p| p.starts_with("threads_post_page_")) {
+                    s.threads = true;
+                }
+                if data_track_load == Some("description_content") {
+                    s.leetcode = true;
+                }
+            }
+
+            stack.extend(
+                element
+                    .children()
+                    .rev()
+                    .filter_map(ElementRef::wrap)
+                    .map(|child| (child, next_in_gemini)),
+            );
+        }
+        s
+    }
+
+    fn custom_domain_site(&self, document: &Html) -> Option<Site> {
+        if self.has_topic_post
+            && self
+                .generator
+                .as_deref()
+                .is_some_and(|g| g.starts_with("Discourse"))
+        {
+            return Some(Site::Discourse);
+        }
+        if self.mastodon_status
+            && (self.mastodon_id
+                || self
+                    .generator
+                    .as_deref()
+                    .is_some_and(|g| g.to_ascii_lowercase().starts_with("mastodon"))
+                || self.mastodon_initial_state
+                || self.mastodon_stylesheet)
+        {
+            return Some(Site::Mastodon);
+        }
+        if self.has_medium_article
+            || (self.has_article
+                && (self.og_site_name.as_deref() == Some("Medium")
+                    || self.android_app_name.as_deref() == Some("Medium")
+                    || self.ios_app_name.as_deref() == Some("Medium")))
+        {
+            return Some(Site::Medium);
+        }
+        if self.has_preloads_json
+            || self.has_substack_preloads
+            || (self.has_body_markup && self.has_substack_cdn)
+        {
+            return Some(Site::Substack);
+        }
+        if self.has_pre_newpage && rfcmarkup::is_rfcmarkup_document(document) {
+            return Some(Site::RfcMarkup);
+        }
+        None
+    }
+
+    fn addressless_site(&self) -> Option<Site> {
+        if self.zhihu_data {
+            Some(Site::Zhihu)
+        } else if self.wechat_content {
+            Some(Site::WeChat)
+        } else if self.bilibili_opus {
+            Some(Site::Bilibili)
+        } else if self.youtube_watch {
+            Some(Site::YouTube)
+        } else if self.chatgpt {
+            Some(Site::ChatGpt)
+        } else if self.claude_user && self.claude_resp {
+            Some(Site::Claude)
+        } else if self.gemini {
+            Some(Site::Gemini)
+        } else if self.shreddit || (self.old_reddit_thing && self.old_reddit_comments) {
+            Some(Site::Reddit)
+        } else if self.bluesky {
+            Some(Site::Bluesky)
+        } else if self.threads {
+            Some(Site::Threads)
+        } else if self.linkedin {
+            Some(Site::LinkedIn)
+        } else if self.lwn_headline && self.lwn_text {
+            Some(Site::Lwn)
+        } else if self.leetcode {
+            Some(Site::LeetCode)
+        } else {
+            None
+        }
+    }
+}
+
+/// Collect the addresses declared in the head (and comments before `<body>`).
+fn head_addresses(document: &Html) -> Vec<Url> {
+    let mut addresses = Vec::new();
     for node in document.tree.nodes() {
         match node.value() {
             Node::Comment(comment) => {
                 if let Some(url) = saved_from(comment) {
-                    found.addresses.push(url);
+                    addresses.push(url);
                 }
             }
             Node::Element(element) => match element.name() {
                 "body" => break,
                 "link" if element.attribute("rel").is_some_and(super::canonical_rel) => {
-                    found
-                        .addresses
-                        .extend(element.attribute("href").and_then(web_address));
+                    addresses.extend(element.attribute("href").and_then(web_address));
                 }
                 "meta"
                     if element
@@ -215,165 +591,52 @@ fn identity(document: &Html) -> Identity {
                         .or_else(|| element.attribute("name"))
                         .is_some_and(|name| name.trim().eq_ignore_ascii_case("og:url")) =>
                 {
-                    found
-                        .addresses
-                        .extend(element.attribute("content").and_then(web_address));
+                    addresses.extend(element.attribute("content").and_then(web_address));
                 }
                 "base" => {
-                    found
-                        .addresses
-                        .extend(element.attribute("href").and_then(web_address));
+                    addresses.extend(element.attribute("href").and_then(web_address));
                 }
                 _ => {}
             },
             _ => {}
         }
     }
-    // A page that names no address is known by its markers, which follow the head.
-    if found.addresses.is_empty() {
-        for node in document.tree.nodes() {
-            if let Node::Element(element) = node.value() {
-                match (element.name(), element.id()) {
-                    ("script", Some("js-initialData")) => found.zhihu_data = true,
-                    (_, Some("js_content")) => found.wechat_content = true,
-                    ("ytd-watch-flexy", _) => found.youtube_watch = true,
-                    _ if element.class_names().any(|class| class == "bili-opus-view") => {
-                        found.bilibili_opus = true;
-                    }
-                    _ => {}
-                }
-                if found.zhihu_data
-                    || found.wechat_content
-                    || found.bilibili_opus
-                    || found.youtube_watch
-                {
-                    break;
-                }
-            }
-        }
-    }
-    found
+    addresses
 }
 
-fn has_substack_cdn_asset(document: &Html) -> bool {
-    document
-        .select(&super::selector("link[href], script[src]"))
-        .any(|el| {
-            el.value()
-                .attribute("href")
-                .or_else(|| el.value().attribute("src"))
-                .and_then(|u| Url::parse(u.trim()).ok())
-                .and_then(|u| {
-                    u.host_str()
-                        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-                })
-                .is_some_and(|h| h == "substackcdn.com" || h.ends_with(".substackcdn.com"))
-        })
-}
-
-fn has_substack_preloads_script(document: &Html) -> bool {
-    document
-        .select(&super::selector("script:not([src])"))
-        .any(|script| {
-            let text: String = script.text().collect();
-            text.contains("window._preloads") && text.contains("body_html")
-        })
-}
-
-/// Detect self-hosted / custom-domain platforms (Discourse, Mastodon, custom-domain
-/// Medium & Substack) from page metadata and structural markers.
-fn detect_custom_domain_site(document: &Html) -> Option<Site> {
-    let root = document.root_element();
-    if meta_content(document, "generator").is_some_and(|g| g.starts_with("Discourse"))
-        && first(root, ".topic-post").is_some()
-    {
-        return Some(Site::Discourse);
-    }
-    if social_feeds::is_mastodon_document(document) {
-        return Some(Site::Mastodon);
-    }
-    if first(root, "article.meteredContent").is_some()
-        || (first(root, "article").is_some()
-            && (meta_content(document, "og:site_name").as_deref() == Some("Medium")
-                || meta_content(document, "al:android:app_name").as_deref() == Some("Medium")
-                || meta_content(document, "al:ios:app_name").as_deref() == Some("Medium")))
-    {
-        return Some(Site::Medium);
-    }
-    if first(root, "script#preloads-json").is_some()
-        || has_substack_preloads_script(document)
-        || (first(root, "div.body.markup").is_some() && has_substack_cdn_asset(document))
-    {
-        return Some(Site::Substack);
-    }
-    None
-}
-
-/// A page's own address and the site it belongs to.
+/// A page's own address and the site it belongs to (skipping already-built
+/// reader pages).
 fn recognize(document: &Html, base: Option<&Url>) -> Option<(Site, Option<Url>)> {
     if let Some(base) = base {
         if let Some(site) = site_for_url(base) {
-            return Some((site, Some(base.clone())));
+            return (!marked(document)).then(|| (site, Some(base.clone())));
         }
-        return detect_custom_domain_site(document).map(|site| (site, Some(base.clone())));
+        let signals = SiteSignals::scan(document, false);
+        if signals.marked {
+            return None;
+        }
+        return signals
+            .custom_domain_site(document)
+            .map(|site| (site, Some(base.clone())));
     }
-    let found = identity(document);
-    if let Some((site, url)) = found
-        .addresses
+    let addresses = head_addresses(document);
+    if let Some((site, url)) = addresses
         .iter()
         .find_map(|url| Some((site_for_url(url)?, url.clone())))
     {
-        return Some((site, Some(url)));
+        return (!marked(document)).then_some((site, Some(url)));
     }
-    if let Some(site) = detect_custom_domain_site(document) {
-        return Some((site, found.addresses.first().cloned()));
+    let signals = SiteSignals::scan(document, addresses.is_empty());
+    if signals.marked {
+        return None;
     }
-    // A page that names no address is known by its own markers.
-    if found.addresses.is_empty() {
-        if found.zhihu_data {
-            return Some((Site::Zhihu, None));
-        }
-        if found.wechat_content {
-            return Some((Site::WeChat, None));
-        }
-        if found.bilibili_opus {
-            return Some((Site::Bilibili, None));
-        }
-        if found.youtube_watch {
-            return Some((Site::YouTube, None));
-        }
-        let root = document.root_element();
-        if first(root, r#"[data-testid^="conversation-turn-"]"#).is_some() {
-            return Some((Site::ChatGpt, None));
-        }
-        if first(root, r#"div[data-testid="user-message"]"#).is_some()
-            && first(root, "div.font-claude-response").is_some()
-        {
-            return Some((Site::Claude, None));
-        }
-        if first(root, "div.conversation-container user-query").is_some() {
-            return Some((Site::Gemini, None));
-        }
-        if first(root, "shreddit-post").is_some()
-            || (first(root, ".thing.link").is_some() && first(root, ".commentarea").is_some())
-        {
-            return Some((Site::Reddit, None));
-        }
-        if first(root, r#"[data-testid="postThreadScreen"]"#).is_some() {
-            return Some((Site::Bluesky, None));
-        }
-        if first(root, r#"[data-pagelet^="threads_post_page_"]"#).is_some() {
-            return Some((Site::Threads, None));
-        }
-        if first(root, r#"[role="article"].feed-shared-update-v2"#).is_some() {
-            return Some((Site::LinkedIn, None));
-        }
-        if first(root, ".PageHeadline").is_some() && first(root, ".ArticleText").is_some() {
-            return Some((Site::Lwn, None));
-        }
-        if first(root, r#"[data-track-load="description_content"]"#).is_some() {
-            return Some((Site::LeetCode, None));
-        }
+    if let Some(site) = signals.custom_domain_site(document) {
+        return Some((site, addresses.into_iter().next()));
+    }
+    if addresses.is_empty()
+        && let Some(site) = signals.addressless_site()
+    {
+        return Some((site, None));
     }
     None
 }
@@ -382,9 +645,6 @@ fn recognize(document: &Html, base: Option<&Url>) -> Option<(Site, Option<Url>)>
 /// one of the site's, or has none of the markers the reader needs.
 pub(super) fn read(document: &Html, base: Option<&Url>) -> Option<Reading> {
     let (site, address) = recognize(document, base)?;
-    if marked(document) {
-        return None;
-    }
     let address = address.as_ref();
     match site {
         Site::Zhihu => zhihu::read(document, address).map(Article::build),
@@ -413,6 +673,7 @@ pub(super) fn read(document: &Html, base: Option<&Url>) -> Option<Reading> {
         Site::Lwn => forums::read_lwn(document).map(Article::build),
         Site::LeetCode => publishers::read_leetcode(document).map(Article::build),
         Site::C2Wiki => c2_wiki::read(document).map(Article::build),
+        Site::RfcMarkup => rfcmarkup::read(document, address).map(Article::build),
     }
 }
 
@@ -756,32 +1017,85 @@ fn is_gutter(element: ElementRef<'_>) -> bool {
     })
 }
 
-fn code_language(pre: ElementRef<'_>) -> Option<String> {
-    let mut candidates = vec![pre];
-    candidates.extend(
-        pre.children()
-            .filter_map(ElementRef::wrap)
-            .filter(|child| child.value().name() == "code"),
-    );
-    candidates.iter().find_map(|element| {
-        let value = element.value();
-        for name in ["data-lang", "lang", "data-language"] {
-            if let Some(lang) = value
-                .attribute(name)
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-            {
-                return Some(lang.to_ascii_lowercase());
-            }
-        }
-        value.class_names().find_map(|class| {
-            class
-                .strip_prefix("language-")
-                .or_else(|| class.strip_prefix("lang-"))
-                .filter(|lang| !lang.is_empty())
-                .map(str::to_ascii_lowercase)
+fn validated_code_language(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("plain")
+    {
+        return None;
+    }
+    super::code::safe_language(trimmed)
+}
+
+fn is_code_wrapper(element: ElementRef<'_>) -> bool {
+    super::code::explicit_wrapper(element)
+        || element.value().class_names().any(|class| {
+            class.starts_with("code-snippet")
+                || matches!(
+                    class,
+                    "wp-block-code" | "sourceCode" | "code-container" | "code-wrapper"
+                )
         })
+}
+
+fn code_language_on(element: ElementRef<'_>, allow_plain_lang: bool) -> Option<String> {
+    let value = element.value();
+    let attrs: &[&str] = if allow_plain_lang {
+        &[
+            "data-code-block-lang",
+            "data-lang",
+            "lang",
+            "data-language",
+            "data-highlight-language",
+            "data-code-lang",
+        ]
+    } else {
+        &[
+            "data-code-block-lang",
+            "data-lang",
+            "data-language",
+            "data-highlight-language",
+            "data-code-lang",
+        ]
+    };
+    for name in attrs {
+        if let Some(lang) = value.attribute(name).and_then(validated_code_language) {
+            return Some(lang);
+        }
+    }
+    value.class_names().find_map(|class| {
+        class
+            .strip_prefix("language-")
+            .or_else(|| {
+                allow_plain_lang
+                    .then(|| class.strip_prefix("lang-"))
+                    .flatten()
+            })
+            .or_else(|| class.strip_prefix("mw-highlight-lang-"))
+            .or_else(|| class.strip_prefix("highlight-source-"))
+            .or_else(|| class.strip_prefix("highlight-text-"))
+            .and_then(validated_code_language)
     })
+}
+
+fn code_language(pre: ElementRef<'_>) -> Option<String> {
+    if let Some(lang) = code_language_on(pre, true) {
+        return Some(lang);
+    }
+    for child in pre
+        .children()
+        .filter_map(ElementRef::wrap)
+        .filter(|child| child.value().name() == "code")
+    {
+        if let Some(lang) = code_language_on(child, true) {
+            return Some(lang);
+        }
+    }
+    if let Some(parent) = pre.parent().and_then(ElementRef::wrap) {
+        return code_language_on(parent, is_code_wrapper(parent));
+    }
+    None
 }
 
 struct Cleaner {
@@ -792,6 +1106,26 @@ struct Cleaner {
     /// Inside a math container (`<math>`, `.mwe-math-element`, `.katex`, `mjx-container`),
     /// keep accessibility-hidden MathML/annotations and math attributes intact.
     in_math: bool,
+}
+
+/// Whether a `div`/`span` is a visual section divider (`role="separator"` with
+/// empty or dot/asterisk-only content, such as Medium's `· · ·` break).
+fn is_section_separator(element: ElementRef<'_>) -> bool {
+    if !matches!(element.value().name(), "div" | "span") {
+        return false;
+    }
+    let has_role = element
+        .value()
+        .attribute("role")
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("separator"));
+    if !has_role {
+        return false;
+    }
+    let text = text_of(element);
+    text.chars().count() <= 12
+        && text.chars().all(|ch| {
+            ch.is_whitespace() || matches!(ch, '.' | '·' | '•' | '*' | '-' | '—' | '–' | '…')
+        })
 }
 
 fn is_math_container(element: ElementRef<'_>) -> bool {
@@ -948,6 +1282,13 @@ impl Cleaner {
             }
             _ => {}
         }
+        if is_section_separator(element) {
+            self.out.push_str("<hr>");
+            if entered_math {
+                self.in_math = false;
+            }
+            return;
+        }
         if self.dialect == Dialect::Zhihu
             && let Some(tex) = formula(element)
         {
@@ -1022,6 +1363,20 @@ impl Cleaner {
                 self.out.push(' ');
                 self.out.push_str(attribute);
                 self.out.push_str("=\"");
+                escaped(value, &mut self.out);
+                self.out.push('"');
+            }
+        }
+        if !self.in_math {
+            // Preserve MediaWiki/footnote citation marker on `<sup>` and explicit
+            // `<li value>` overrides across site cleaning.
+            if name == "sup" && has_class(element, "reference") {
+                self.out.push_str(" class=\"reference\"");
+            }
+            if name == "li"
+                && let Some(value) = element.value().attribute("value")
+            {
+                self.out.push_str(" value=\"");
                 escaped(value, &mut self.out);
                 self.out.push('"');
             }
@@ -1484,5 +1839,63 @@ mod tests {
             "{markup}"
         );
         assert!(!markup.contains("<li>"), "{markup}");
+    }
+
+    #[test]
+    fn inherited_code_language_is_bounded_and_ignores_document_lang() {
+        let huge = "a".repeat(65_536);
+        let pres = "<pre><code>x = 1</code></pre>".repeat(64);
+        let amplified = format!(r#"<div data-code-block-lang="{huge}">{pres}</div>"#);
+        let cleaned = clean_fragment(&amplified, Dialect::Plain);
+        assert!(
+            cleaned.len() < 8_192,
+            "oversized language attribute must not amplify across sibling pre blocks (len={})",
+            cleaned.len()
+        );
+        assert!(!cleaned.contains("language-"), "{cleaned}");
+
+        // Ordinary document container `lang="en"` must not label code fences.
+        let doc_lang = clean_fragment(
+            r#"<div lang="en"><pre><code>fn main() {}</code></pre></div>"#,
+            Dialect::Plain,
+        );
+        assert!(
+            doc_lang.contains("<pre><code>fn main() {}</code></pre>"),
+            "ordinary parent lang should not leak into code fence: {doc_lang}"
+        );
+
+        // Recognized code wrappers and explicit code-language attributes still work.
+        let wrapper = clean_fragment(
+            r#"<div class="highlight" lang="rust"><pre><code>fn main() {}</code></pre></div>
+               <div data-code-block-lang="python"><pre><code>x = 1</code></pre></div>"#,
+            Dialect::Plain,
+        );
+        assert!(
+            wrapper.contains(r#"<pre><code class="language-rust">fn main() {}</code></pre>"#),
+            "{wrapper}"
+        );
+        assert!(
+            wrapper.contains(r#"<pre><code class="language-python">x = 1</code></pre>"#),
+            "{wrapper}"
+        );
+    }
+
+    #[test]
+    fn cleaner_preserves_reference_sup_class_and_li_value() {
+        let cleaned = clean_fragment(
+            r#"<p>Text<sup class="reference extra"><a href="./Article#cite_note-1">[Note 1]</a></sup></p>
+               <ol><li value="5" id="cite_note-1">Note body</li></ol>"#,
+            Dialect::Wikipedia,
+        );
+        assert!(
+            cleaned.contains(
+                r#"<sup class="reference"><a href="./Article#cite_note-1">[Note 1]</a></sup>"#
+            ),
+            "{cleaned}"
+        );
+        assert!(
+            cleaned.contains(r#"<li id="cite_note-1" value="5">Note body</li>"#),
+            "{cleaned}"
+        );
     }
 }

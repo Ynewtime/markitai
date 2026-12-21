@@ -18,7 +18,7 @@ Settings → Models → Add models in Chinese at 1280 and 390 px wide and checks
 2. MiniMax lists 国际 and 中国大陆; OpenAI its one address, as 默认; picking
    with a click or a tap fills the field.
 
-``--ui DIR`` serves the workbench from a ``node build.mjs`` output, ``--shots
+``--ui DIR`` serves the workbench from a ``bun build.mjs`` output, ``--shots
 DIR`` saves the open lists (``zai-1280.png``, ``minimax-390.png``, …),
 ``--browser webkit`` runs it in Playwright's WebKit (Safari's engine).
 

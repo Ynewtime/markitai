@@ -19,7 +19,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://markitai.dev/setup.ps1 | iex"
 <details>
 <summary>Without the setup script</summary>
 
-`markitai doctor --fix` downloads Google's Chrome for Testing headless shell into `~/.markitai/browsers/native` (not on Windows ARM64), with file locking, redirect rejection, strict size bounds (`1 MiB` manifest, `512 MiB` archive, `1.5 GiB` / `16,384` entries expanded), CDP launch self-test, and atomic receipt publication. An explicit broken `MARKITAI_BROWSER_EXECUTABLE` is not silently replaced. `markitai doctor` caches its browser launch probe for 7 days in `doctor-chromium-launch.json` (macOS `.app` bundles check `--version` only; Windows tolerates slow first-launch AV scans). markitai looks for a browser in this order: `MARKITAI_BROWSER_EXECUTABLE`, its own install, `PATH`, the usual macOS and Windows locations (Edge included), then Playwright's browser folder (`PLAYWRIGHT_BROWSERS_PATH`, else its default cache).
+`markitai doctor --fix` downloads Google's Chrome for Testing headless shell into `~/.markitai/browsers/native` (not on Windows ARM64), with file locking, redirect rejection, strict size bounds (`1 MiB` manifest, `512 MiB` archive, `1.5 GiB` / `16,384` entries expanded), CDP launch self-test, and atomic receipt publication. An explicit broken `MARKITAI_BROWSER_EXECUTABLE` or `fetch.playwright.executable_path` is not silently replaced. `markitai doctor` caches its browser launch probe for 7 days in `doctor-chromium-launch.json` (macOS `.app` bundles check `--version` only; Windows tolerates slow first-launch AV scans). markitai looks for a browser in this order: `MARKITAI_BROWSER_EXECUTABLE`, `fetch.playwright.executable_path`, its own install, `PATH`, Windows standard locations (Edge included), then Playwright's browser folder (`PLAYWRIGHT_BROWSERS_PATH`, else its default cache). On macOS, implicit auto-discovery skips `.app` bundles (such as `/Applications/Google Chrome.app`) so conversions never trigger macOS App Management warnings; install Chrome Headless Shell via `markitai doctor --fix` (or Settings → Config), or explicitly opt into a local `.app` browser via `fetch.playwright.executable_path` / `MARKITAI_BROWSER_EXECUTABLE` and grant Markitai (or your terminal) **App Management** permission in macOS System Settings → Privacy & Security → App Management.
 
 Browser fetching runs with Chromium's sandbox enabled (Linux refuses running as root; use a non-root user in containers) and never solves CAPTCHAs or impersonates human interaction.
 
@@ -104,8 +104,8 @@ Messages, `--json`, front matter, reports, history and the web workspace show su
 | Sites | Default `auto` | Workaround |
 |-------|----------------|------------|
 | Juejin, CSDN, Jianshu, cnblogs, SegmentFault, sspai, 36Kr, Huxiu, InfoQ, V2EX, dev.to, GitHub, HN, Weibo articles | Static works | Dedicated [site readers](./html.md#reading-sites) clean markup |
-| WeChat (`mp.weixin.qq.com`), Bilibili opus/columns, OSCHINA, Yuque, public Notion | Local browser works | Handled automatically by `auto` when Chrome is installed |
-| Zhihu, Douban, Toutiao, Reddit, Quora, Stack Overflow, Hashnode, Medium | Refused (anti-bot / login) | Save HTML from your browser (not MHTML) and convert locally, or configure your own signed-in cookies in `fetch.playwright.cookies` with `-s playwright` (cookies are never sent to static HTTP or remote services) |
+| WeChat (`mp.weixin.qq.com`), OSCHINA, Yuque, public Notion | Local browser works | Handled automatically by `auto` when Chrome is installed |
+| Zhihu, Douban, Bilibili opus/columns, Toutiao, Reddit, Quora, Stack Overflow, Hashnode, Medium | Refused (anti-bot / captcha / login) | Enable **Signed-in local browser** (`--attach fallback` or `fetch.playwright.attach: "fallback"` with `chrome://inspect/#remote-debugging` in Chrome 144+/Edge), use **Open in browser window** in macOS Desktop, clip any page with the **Bookmarklet** in Settings → Config (Safari/Firefox/any browser), save HTML from your browser (not MHTML) and convert locally, or configure your own signed-in cookies in `fetch.playwright.cookies` with `-s playwright` (cookies are never sent to static HTTP or remote services) |
 
 ## Configuration
 
@@ -156,8 +156,9 @@ Built-in profiles cover `github.com`, `x.com` and `twitter.com` (with their `www
 |--------|---------|-------------|
 | `session_mode` | `"isolated"` | `isolated`: a new browser context per page; `domain_persistent`: reuse cookies and storage per domain within one run (one CLI run, one serve job, one MCP connection) |
 | `session_ttl_seconds` | `600` | Persistent session lifetime (60–7200) |
+| `attach` | `"off"` | `"off"`, `"fallback"`, or `"always"`: attach to a running local Chrome/Edge/Brave/Arc browser via `DevToolsActivePort` (`chrome://inspect/#remote-debugging`) to reuse its signed-in session and open tabs without exporting cookies or triggering macOS App Management prompts |
 
-Nothing is kept between runs. Sign-in cookies go in `fetch.playwright.cookies` ([Configuration](./configuration.md#browser-settings)); network proxies are documented under [Proxies](./configuration.md#proxies).
+Headless browser sessions keep nothing between runs; by contrast, `fetch.playwright.attach` reuses your running browser's own profile, and the macOS Desktop interactive browser window keeps an isolated persistent WebKit session across runs. Sign-in cookies for headless runs go in `fetch.playwright.cookies` ([Configuration](./configuration.md#browser-settings)); network proxies are documented under [Proxies](./configuration.md#proxies).
 
 ## Static Fetching
 

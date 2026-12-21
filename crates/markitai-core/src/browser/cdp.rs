@@ -300,6 +300,8 @@ pub(super) enum Navigation {
 pub(super) struct Browser {
     context: Option<String>,
     target: Option<String>,
+    attached: bool,
+    reused_tab: bool,
     healthy: bool,
     socket: WebSocket<TcpStream>,
     _process: Option<Process>,
@@ -328,6 +330,9 @@ pub(super) struct Browser {
     /// The page's own document (or a redirect of it) was refused as a private
     /// or local address; Chromium reports only `net::ERR_BLOCKED_BY_CLIENT`.
     pub navigation_refused: bool,
+    /// An attached temporary tab aborted a response that would initiate a file
+    /// download in the user's real browser profile.
+    pub navigation_download_refused: bool,
     proxy_refused: Option<Arc<AtomicBool>>,
     navigation_id: Option<u64>,
     navigation_reply: Option<Value>,
@@ -344,8 +349,32 @@ impl Drop for Browser {
             .socket
             .get_mut()
             .set_write_timeout(Some(Duration::from_millis(100)));
+        // Chromium's crdtp dispatcher requires request IDs to fit in signed 32-bit INT32.
+        let id = self.next_id.clamp(1, i32::MAX as u64);
+        self.next_id = self.next_id.saturating_add(1);
+        if self.attached {
+            if self.reused_tab {
+                let session = std::mem::take(&mut self.session);
+                self.target = None;
+                if !session.is_empty() {
+                    let _ = self.socket.send(Message::Text(
+                        json!({"id": id, "method": "Target.detachFromTarget", "params": {"sessionId": session}})
+                            .to_string()
+                            .into(),
+                    ));
+                }
+            } else if let Some(target_id) = self.target.take() {
+                self.session.clear();
+                let _ = self.socket.send(Message::Text(
+                    json!({"id": id, "method": "Target.closeTarget", "params": {"targetId": target_id}})
+                        .to_string()
+                        .into(),
+                ));
+            }
+            return;
+        }
         let _ = self.socket.send(Message::Text(
-            json!({"id":u64::MAX,"method":"Browser.close"})
+            json!({"id": id, "method": "Browser.close"})
                 .to_string()
                 .into(),
         ));
@@ -379,6 +408,8 @@ impl Browser {
         let browser = Self {
             context: None,
             target: None,
+            attached: false,
+            reused_tab: false,
             healthy: true,
             socket,
             _process: Some(process),
@@ -399,6 +430,7 @@ impl Browser {
             status: None,
             navigation_failed: false,
             navigation_refused: false,
+            navigation_download_refused: false,
             proxy_refused,
             navigation_id: None,
             navigation_reply: None,
@@ -408,6 +440,248 @@ impl Browser {
             x_video_finished: Vec::new(),
         };
         Ok(browser)
+    }
+
+    /// Connect to an already-running local Chromium browser via loopback CDP.
+    /// Gives Chrome 144+'s native remote-debugging consent prompt up to 30 s.
+    pub fn attach(port: u16, ws_path: &str, options: &Options) -> Result<Self> {
+        let stream = TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            Duration::from_secs(3),
+        )
+        .map_err(|_| {
+            failure(
+                "Cannot connect to local browser debugging port; verify chrome://inspect/#remote-debugging is enabled",
+            )
+        })?;
+        let consent_window = Duration::from_secs(30);
+        stream.set_read_timeout(Some(consent_window))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let config = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let (socket, _) = tungstenite::client::client_with_config(
+            format!("ws://127.0.0.1:{port}{ws_path}"),
+            stream,
+            Some(config),
+        )
+        .map_err(|_| {
+            failure(
+                "Live browser connection was rejected or timed out; click Allow in the browser's remote debugging prompt and verify chrome://inspect/#remote-debugging is enabled",
+            )
+        })?;
+        Ok(Self {
+            context: None,
+            target: None,
+            attached: true,
+            reused_tab: false,
+            healthy: true,
+            socket,
+            _process: None,
+            session: String::new(),
+            next_id: 1,
+            deadline: Instant::now() + consent_window.max(Duration::from_millis(options.timeout)),
+            blocked: options.blocked.clone(),
+            auth: super::auth::State::new(None),
+            origin_headers: serde_json::Map::new(),
+            origin: String::new(),
+            restrict_public: options.restrict_public,
+            host_public: std::collections::HashMap::new(),
+            in_flight: HashSet::new(),
+            last_network_change: Instant::now(),
+            dom_requests: HashSet::new(),
+            dom_quiet_since: Instant::now(),
+            main_frame: None,
+            status: None,
+            navigation_failed: false,
+            navigation_refused: false,
+            navigation_download_refused: false,
+            proxy_refused: None,
+            navigation_id: None,
+            navigation_reply: None,
+            document_response_seen: false,
+            paused_document: None,
+            x_video_pending: HashSet::new(),
+            x_video_finished: Vec::new(),
+        })
+    }
+
+    /// Check whether `url` satisfies this browser's `restrict_public` network boundary.
+    pub fn check_url_allowed(&mut self, url: &Url) -> Result<()> {
+        if self.restrict_public != crate::public_net::Level::Open && !self.host_is_public(url) {
+            return Err(failure(crate::public_net::PAGE_REFUSED));
+        }
+        Ok(())
+    }
+
+    /// Attach to an already-open tab matching `target_url` (returning `Ok(true)`),
+    /// or open a background temporary tab in the user's default logged-in profile
+    /// (returning `Ok(false)`).
+    pub fn begin_attached_page(
+        &mut self,
+        target_url: &Url,
+        needs_page_domain: bool,
+    ) -> Result<bool> {
+        self.check_url_allowed(target_url)?;
+        let targets = self.call("Target.getTargets", json!({}))?;
+        let matching_tab = targets["targetInfos"].as_array().and_then(|infos| {
+            infos.iter().find_map(|info| {
+                if info["type"].as_str() != Some("page") {
+                    return None;
+                }
+                let url = info["url"].as_str()?;
+                let id = info["targetId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 4096)?;
+                super::attach::urls_match_for_reuse(url, target_url).then(|| id.to_owned())
+            })
+        });
+
+        if let Some(target_id) = matching_tab {
+            self.target = Some(target_id.clone());
+            self.reused_tab = true;
+            let attached = self.call(
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+            )?;
+            self.session = attached["sessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 4096)
+                .ok_or_else(|| failure("Chromium did not attach to the open tab"))?
+                .to_owned();
+            self.call("Runtime.enable", json!({}))?;
+            if needs_page_domain {
+                self.call("Page.enable", json!({}))?;
+            }
+            return Ok(true);
+        }
+
+        let target = self.call(
+            "Target.createTarget",
+            json!({"url": "about:blank", "background": true}),
+        )?;
+        let target_id = target["targetId"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 4096)
+            .ok_or_else(|| failure("Chromium did not create a background tab"))?
+            .to_owned();
+        self.target = Some(target_id.clone());
+        self.reused_tab = false;
+        let attached = self.call(
+            "Target.attachToTarget",
+            json!({"targetId": target_id, "flatten": true}),
+        )?;
+        self.session = attached["sessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 4096)
+            .ok_or_else(|| failure("Chromium did not attach to the background tab"))?
+            .to_owned();
+        for method in ["Page.enable", "Runtime.enable", "Network.enable"] {
+            self.call(method, json!({}))?;
+        }
+        // Enable Document Response interception for PDF/download protection on the
+        // temporary tab (without altering shared browser-context download settings),
+        // and Request interception whenever public-only SSRF or resource blocking is active.
+        let mut patterns = vec![
+            json!({"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"}),
+        ];
+        if self.restrict_public != crate::public_net::Level::Open || !self.blocked.is_empty() {
+            patterns.insert(0, json!({"urlPattern": "*", "requestStage": "Request"}));
+        }
+        self.call(
+            "Fetch.enable",
+            json!({"patterns": patterns, "handleAuthRequests": false}),
+        )?;
+        Ok(false)
+    }
+
+    /// Take ownership of any unclosed temporary background tab ID so a caller
+    /// recovering from a dropped CDP socket can close it on a reconnected socket.
+    pub fn take_orphan_temp_target(&mut self) -> Option<String> {
+        if self.attached && !self.reused_tab {
+            self.session.clear();
+            self.target.take()
+        } else {
+            None
+        }
+    }
+
+    /// Close a specific temporary target ID synchronously over this browser
+    /// connection, waiting for Chromium's acknowledgement.
+    pub fn close_target_id(&mut self, target_id: &str) -> Result<()> {
+        self.deadline = Instant::now() + Duration::from_secs(2);
+        let response = self.call("Target.closeTarget", json!({"targetId": target_id}))?;
+        if response["success"].as_bool() == Some(false) {
+            return Err(failure(
+                "Browser could not close the temporary attached tab",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Clean up an attached session synchronously with a valid INT32 CDP request ID,
+    /// waiting for Chrome's acknowledgement without ever closing the user's browser:
+    /// detach if reusing an existing tab, or close only the temporary tab we created.
+    pub fn finish_attached(&mut self) -> Result<()> {
+        if !self.attached {
+            return Ok(());
+        }
+        self.deadline = Instant::now() + Duration::from_secs(2);
+        if self.reused_tab {
+            let session = self.session.clone();
+            if session.is_empty() {
+                self.target = None;
+                return Ok(());
+            }
+            self.call("Target.detachFromTarget", json!({"sessionId": session}))?;
+            self.session.clear();
+            self.target = None;
+            return Ok(());
+        }
+        if let Some(target_id) = self.target.clone() {
+            self.close_target_id(&target_id)?;
+            self.target = None;
+            self.session.clear();
+        }
+        Ok(())
+    }
+
+    /// Reset per-page state so an already-authorized attached browser WebSocket
+    /// can be reused across tasks without triggering Chrome's consent prompt again.
+    pub fn reset_attached(&mut self, options: &Options) {
+        self.target = None;
+        self.reused_tab = false;
+        self.session.clear();
+        if self.next_id == 0 || self.next_id >= (i32::MAX as u64).saturating_sub(10_000) {
+            self.next_id = 1;
+        }
+        self.deadline = Instant::now() + Duration::from_millis(options.timeout);
+        self.blocked = options.blocked.clone();
+        self.auth = super::auth::State::new(None);
+        self.origin_headers.clear();
+        self.origin.clear();
+        self.restrict_public = options.restrict_public;
+        self.host_public.clear();
+        self.in_flight.clear();
+        self.last_network_change = Instant::now();
+        self.dom_requests.clear();
+        self.dom_quiet_since = Instant::now();
+        self.main_frame = None;
+        self.status = None;
+        self.navigation_failed = false;
+        self.navigation_refused = false;
+        self.navigation_download_refused = false;
+        self.navigation_id = None;
+        self.navigation_reply = None;
+        self.document_response_seen = false;
+        self.paused_document = None;
+        self.x_video_pending.clear();
+        self.x_video_finished.clear();
+    }
+
+    /// Whether this attached browser-level WebSocket is clean and ready to reuse.
+    pub fn is_attach_reusable(&self) -> bool {
+        self.attached && self.healthy && self.target.is_none() && self.session.is_empty()
     }
 
     pub fn begin_page(&mut self, options: &Options) -> Result<()> {
@@ -429,6 +703,7 @@ impl Browser {
         self.status = None;
         self.navigation_failed = false;
         self.navigation_refused = false;
+        self.navigation_download_refused = false;
         self.navigation_id = None;
         self.navigation_reply = None;
         self.document_response_seen = false;
@@ -737,6 +1012,17 @@ impl Browser {
                                 }
                                 return Ok(());
                             }
+                            if self.attached
+                                && !self.reused_tab
+                                && super::download::Response::would_trigger_download(params)
+                            {
+                                self.navigation_download_refused = true;
+                                self.send(
+                                    "Fetch.failRequest",
+                                    json!({"requestId":id,"errorReason":"Aborted"}),
+                                )?;
+                                return Ok(());
+                            }
                         }
                     }
                     match self.request_headers(url, params) {
@@ -791,6 +1077,9 @@ impl Browser {
                         .is_none_or(|frame| params["frameId"].as_str() == Some(frame))
                     {
                         self.status = params.pointer("/response/status").and_then(Value::as_u64);
+                        if self.attached {
+                            self.document_response_seen = true;
+                        }
                     }
                 } else if matches!(kind, Some("XHR" | "Fetch")) {
                     let status = params
@@ -817,7 +1106,10 @@ impl Browser {
                 }
             }
             "Page.javascriptDialogOpening" => {
-                self.send("Page.handleJavaScriptDialog", json!({"accept":false}))?;
+                // Never auto-dismiss dialogs on an already-open user tab we are reading.
+                if !self.reused_tab {
+                    self.send("Page.handleJavaScriptDialog", json!({"accept":false}))?;
+                }
             }
             "Inspector.targetCrashed" => self.navigation_failed = true,
             _ => {}
@@ -836,6 +1128,7 @@ impl Browser {
         );
         self.document_response_seen = false;
         self.navigation_refused = false;
+        self.navigation_download_refused = false;
         if let Some(flag) = &self.proxy_refused {
             flag.store(false, Ordering::Release);
         }
@@ -853,6 +1146,16 @@ impl Browser {
                     self.navigation_id = None;
                     self.navigation_reply = None;
                     return Ok(Navigation::Pdf(response.pdf(body)));
+                }
+                if self.attached && !self.reused_tab && response.is_binary_download() {
+                    self.navigation_download_refused = true;
+                    self.call(
+                        "Fetch.failRequest",
+                        json!({"requestId":response.id,"errorReason":"Aborted"}),
+                    )?;
+                    self.navigation_id = None;
+                    self.navigation_reply = None;
+                    return Err(failure("Browser navigation returned a download"));
                 }
                 self.call("Fetch.fulfillRequest", response.fulfilled(&body))?;
             }
@@ -1226,6 +1529,8 @@ mod tests {
             Browser {
                 context: None,
                 target: None,
+                attached: false,
+                reused_tab: false,
                 healthy: true,
                 socket,
                 _process: None,
@@ -1246,6 +1551,7 @@ mod tests {
                 status: None,
                 navigation_failed: false,
                 navigation_refused: false,
+                navigation_download_refused: false,
                 proxy_refused: None,
                 navigation_id: None,
                 navigation_reply: None,

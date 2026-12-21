@@ -182,47 +182,99 @@ impl<'a> Landmarks<'a> {
             hn_rows: false,
             issue: None,
         };
-        let classes = |element: ElementRef<'_>, wanted: &[&str]| {
-            wanted
-                .iter()
-                .all(|class| element.value().class_names().any(|name| name == *class))
-        };
         // `Html::select` leaves out an element without a parent (taken out of
         // the tree), but not the elements inside it.
         let elements = document.tree.nodes().filter_map(ElementRef::wrap);
         for element in elements.filter(|element| element.parent().is_some()) {
             let value = element.value();
-            let has = |name| value.attribute(name).is_some();
-            match value.name() {
-                "meta" => found.metas.push(element),
+            let tag = value.name();
+            if tag == "title" && found.title.is_none() {
+                found.title = Some(element);
+            } else if tag == "h1" && found.heading.is_none() {
+                found.heading = Some(element);
+            } else if tag == "meta" {
+                found.metas.push(element);
+            }
+            if value.attrs.is_empty() {
+                if tag == "script" {
+                    found.scripts.push(element);
+                }
+                continue;
+            }
+            let mut has_src = false;
+            let mut has_href = false;
+            let mut has_datetime = false;
+            let mut has_poster = false;
+            let mut rel_val: Option<&str> = None;
+            let mut class_val: Option<&str> = None;
+            let mut id_val: Option<&str> = None;
+            let mut data_testid: Option<&str> = None;
+            let mut has_eventstore = false;
+            let mut has_engagement = false;
+            for (key, val) in &value.attrs {
+                if key.prefix.is_some() || !key.ns.is_empty() {
+                    continue;
+                }
+                match &*key.local {
+                    "src" => has_src = true,
+                    "href" => has_href = true,
+                    "datetime" => has_datetime = true,
+                    "poster" => has_poster = true,
+                    "rel" => rel_val = Some(&**val),
+                    "class" => class_val = Some(&**val),
+                    "id" => id_val = Some(&**val),
+                    "data-testid" => data_testid = Some(&**val),
+                    "data-partnereventstore" => has_eventstore = true,
+                    "data-engagement-action" => has_engagement = true,
+                    _ => {}
+                }
+            }
+            match tag {
                 "script" => {
                     found.scripts.push(element);
-                    if has("src") {
+                    if has_src {
                         found.assets.push(element);
                     }
                 }
                 "link" => {
-                    if has("href") {
+                    if has_href {
                         found.assets.push(element);
                     }
-                    if found.canonical.is_none()
-                        && value.attribute("rel").is_some_and(canonical_rel)
-                    {
+                    if found.canonical.is_none() && rel_val.is_some_and(canonical_rel) {
                         found.canonical = Some(element);
                     }
                 }
-                "title" if found.title.is_none() => found.title = Some(element),
-                "h1" if found.heading.is_none() => found.heading = Some(element),
-                "time" if has("datetime") => found.times.push(element),
-                "img" if has("src") => found.media.push(element),
-                "video" if has("poster") => found.media.push(element),
-                "div" if classes(element, &["body", "markup"]) => found.rendered_body = true,
-                "tr" if classes(element, &["athing"]) || classes(element, &["comtr"]) => {
+                "time" if has_datetime => found.times.push(element),
+                "img" if has_src => found.media.push(element),
+                "video" if has_poster => found.media.push(element),
+                "div"
+                    if !found.rendered_body
+                        && class_val.is_some_and(|c| {
+                            let (mut b, mut m) = (false, false);
+                            for cls in c.split_ascii_whitespace() {
+                                if cls == "body" {
+                                    b = true;
+                                } else if cls == "markup" {
+                                    m = true;
+                                }
+                            }
+                            b && m
+                        }) =>
+                {
+                    found.rendered_body = true;
+                }
+                "tr" if !found.hn_rows
+                    && class_val.is_some_and(|c| {
+                        c.split_ascii_whitespace()
+                            .any(|cls| cls == "athing" || cls == "comtr")
+                    }) =>
+                {
                     found.hn_rows = true;
                 }
                 // A selector's descendant reads element parents only.
                 "article"
-                    if value.attribute("data-testid") == Some("tweet")
+                    if !found.column_post
+                        && data_testid == Some("tweet")
                         && std::iter::successors(element.parent(), |node| node.parent())
                             .map_while(ElementRef::wrap)
                             .any(|parent| {
@@ -233,23 +285,21 @@ impl<'a> Landmarks<'a> {
                 }
                 _ => {}
             }
-            if has("data-partnereventstore") {
+            if has_eventstore {
                 found.events.push(element);
             }
-            if !found.column_post && has("data-engagement-action") {
+            if !found.column_post && has_engagement {
                 found.column_post = social::is_engagement_in_post(element);
             }
             if found.permalink.is_none()
-                && value
-                    .attribute("class")
-                    .is_some_and(|class| class.contains("feedPermalinkUnit"))
+                && class_val.is_some_and(|class| class.contains("feedPermalinkUnit"))
             {
                 found.permalink = Some(element);
             }
-            found.hn_main |= value.attribute("id") == Some("hnmain");
-            if found.issue.is_none()
-                && value.attribute("data-testid") == Some("issue-viewer-issue-container")
-            {
+            if !found.hn_main && id_val == Some("hnmain") {
+                found.hn_main = true;
+            }
+            if found.issue.is_none() && data_testid == Some("issue-viewer-issue-container") {
                 found.issue = Some(element);
             }
         }
@@ -1691,6 +1741,12 @@ fn note_heading(element: ElementRef<'_>) -> bool {
             | "reference"
             | "references"
             | "sidenotes"
+            | "注释"
+            | "註釋"
+            | "引用"
+            | "脚注"
+            | "腳註"
+            | "注釈"
     )
 }
 
@@ -1781,7 +1837,7 @@ fn note_context(facts: &Facts, element: ElementRef<'_>) -> bool {
 }
 
 fn note_fragment(link: ElementRef<'_>, base: Option<&Url>) -> Option<String> {
-    let href = link.value().attribute("href")?;
+    let href = link.value().attribute("href")?.trim();
     let (prefix, fragment) = href.rsplit_once('#')?;
     if fragment.is_empty() || safe_url(href, base).is_none() {
         return None;
@@ -1805,7 +1861,7 @@ fn note_fragment(link: ElementRef<'_>, base: Option<&Url>) -> Option<String> {
     Some(fragment.to_owned())
 }
 
-fn reference_candidate(element: ElementRef<'_>) -> bool {
+fn reference_candidate(element: ElementRef<'_>, base: Option<&Url>) -> bool {
     if element.value().name() != "a" {
         return true;
     }
@@ -1819,6 +1875,18 @@ fn reference_candidate(element: ElementRef<'_>) -> bool {
             .value()
             .class_names()
             .any(|class| matches!(class, "footnote-ref" | "footnote-anchor" | "noteref"))
+        || (note_fragment(element, base).is_some_and(|fragment| fragment.starts_with("cite_note-"))
+            && element
+                .parent()
+                .and_then(ElementRef::wrap)
+                .is_some_and(|parent| {
+                    parent.value().name() == "sup"
+                        && (has_class(parent, "reference")
+                            || parent
+                                .value()
+                                .attribute("id")
+                                .is_some_and(|id| id.starts_with("cite_ref-")))
+                }))
     {
         return true;
     }
@@ -2126,8 +2194,9 @@ struct Footnotes<'a> {
     block_links: HashSet<usize>,
     /// ... with the link on the block that names them: target → link.
     link_targets: HashMap<usize, ElementRef<'a>>,
-    /// Heading ids actually used by retained in-page links.
-    anchors: HashMap<usize, &'a str>,
+    /// Heading, legacy, or inline citation ids actually used by retained in-page links.
+    /// The boolean marks inline placement (e.g. `<cite id="CITEREF...">` inside a list item).
+    anchors: HashMap<usize, (&'a str, bool)>,
 }
 
 impl<'a> Footnotes<'a> {
@@ -2194,6 +2263,7 @@ impl<'a> Footnotes<'a> {
         base: Option<&Url>,
         prune_chrome: bool,
         facts: &'a Facts,
+        landmarks: Option<&Landmarks<'a>>,
     ) -> Self {
         // A saved page's own address stands for the missing one: links resolve
         // against it, and it names the page's host.
@@ -2220,40 +2290,53 @@ impl<'a> Footnotes<'a> {
                 HashSet::new()
             },
             furniture: if prune_chrome {
-                let title = document
-                    .child_elements()
-                    .find(|child| child.value().name() == "head")
-                    .and_then(|head| {
-                        head.child_elements()
-                            .find(|child| child.value().name() == "title")
+                let title = landmarks
+                    .and_then(|lm| lm.title)
+                    .or_else(|| {
+                        document
+                            .child_elements()
+                            .find(|child| child.value().name() == "head")
+                            .and_then(|head| {
+                                head.child_elements()
+                                    .find(|child| child.value().name() == "title")
+                            })
                     })
                     .map(plain);
-                let is_site_built = document
-                    .descendants()
-                    .filter_map(ElementRef::wrap)
-                    .any(|el| {
-                        el.value().name() == "meta"
-                            && el.value().attribute("name") == Some("markitai-reader")
-                    });
-                let has_meta = !is_site_built
-                    && document
+                let is_reader_meta = |el: &ElementRef<'_>| {
+                    el.value().name() == "meta"
+                        && el.value().attribute("name") == Some("markitai-reader")
+                };
+                let is_article_meta = |el: &ElementRef<'_>| {
+                    el.value().name() == "meta"
+                        && el
+                            .value()
+                            .attribute("content")
+                            .is_some_and(|c| !c.trim().is_empty())
+                        && el
+                            .value()
+                            .attribute("property")
+                            .or_else(|| el.value().attribute("name"))
+                            .is_some_and(|k| {
+                                k.eq_ignore_ascii_case("article:published_time")
+                                    || k.eq_ignore_ascii_case("author")
+                            })
+                };
+                let (is_site_built, has_meta) = if let Some(lm) = landmarks {
+                    let built = lm.metas.iter().any(is_reader_meta);
+                    let meta = !built && lm.metas.iter().any(is_article_meta);
+                    (built, meta)
+                } else {
+                    let built = document
                         .descendants()
                         .filter_map(ElementRef::wrap)
-                        .any(|el| {
-                            el.value().name() == "meta"
-                                && el
-                                    .value()
-                                    .attribute("content")
-                                    .is_some_and(|c| !c.trim().is_empty())
-                                && el
-                                    .value()
-                                    .attribute("property")
-                                    .or_else(|| el.value().attribute("name"))
-                                    .is_some_and(|k| {
-                                        k.eq_ignore_ascii_case("article:published_time")
-                                            || k.eq_ignore_ascii_case("author")
-                                    })
-                        });
+                        .any(|el| is_reader_meta(&el));
+                    let meta = !built
+                        && document
+                            .descendants()
+                            .filter_map(ElementRef::wrap)
+                            .any(|el| is_article_meta(&el));
+                    (built, meta)
+                };
                 let meta_blocks = if has_meta && base.is_some() {
                     furniture::h1_metadata_block(facts, root)
                 } else {
@@ -2283,6 +2366,8 @@ impl<'a> Footnotes<'a> {
             link_targets: HashMap::new(),
             anchors: HashMap::new(),
         };
+        let saved_url = saved.as_ref().map(|(url, _)| url.clone());
+        let note_base = base.or(saved_url.as_ref());
         notes.link_base = saved;
         // Links around blocks, reference candidates and inline popovers, in
         // one walk over the region.
@@ -2297,13 +2382,18 @@ impl<'a> Footnotes<'a> {
             match tag {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     if has_attrs && let Some(id) = value.attribute("id") {
-                        targets.push((id, element));
+                        targets.push((id, element, false));
+                    }
+                }
+                "cite" => {
+                    if has_attrs && let Some(id) = value.attribute("id") {
+                        targets.push((id, element, true));
                     }
                 }
                 "a" => {
                     let Some(href) = value.attribute("href") else {
                         if prune_chrome && let Some(id) = semantic::legacy_target(element) {
-                            targets.push((id, element));
+                            targets.push((id, element, false));
                         }
                         continue;
                     };
@@ -2319,12 +2409,12 @@ impl<'a> Footnotes<'a> {
                         notes.block_links.insert(element_key(element));
                         notes.link_targets.insert(element_key(target), element);
                     }
-                    if reference_candidate(element) {
+                    if reference_candidate(element, note_base) {
                         references.push(element);
                     }
                 }
                 "sup" => {
-                    if reference_candidate(element) {
+                    if reference_candidate(element, note_base) {
                         references.push(element);
                     }
                 }
@@ -2341,7 +2431,7 @@ impl<'a> Footnotes<'a> {
                                 }
                             }
                         }
-                        if has_data_def && reference_candidate(element) {
+                        if has_data_def && reference_candidate(element, note_base) {
                             references.push(element);
                         }
                         if class_val.is_some_and(|classes| {
@@ -2362,20 +2452,22 @@ impl<'a> Footnotes<'a> {
                 "label"
                     if has_attrs
                         && value.class_names().any(|class| class == "footref")
-                        && reference_candidate(element) =>
+                        && reference_candidate(element, note_base) =>
                 {
                     references.push(element);
                 }
                 _ => {}
             }
         }
-        for (id, target) in targets {
+        for (id, target, inline_anchor) in targets {
             if !notes.inside_left_out(target)
                 && visible_reference(facts, target, prune_chrome)
                 && fragments.remove(id)
-                && !id.eq_ignore_ascii_case(&plain(target).replace(' ', "-"))
+                && (inline_anchor || !id.eq_ignore_ascii_case(&plain(target).replace(' ', "-")))
             {
-                notes.anchors.insert(element_key(target), id);
+                notes
+                    .anchors
+                    .insert(element_key(target), (id, inline_anchor));
             }
         }
         // Definitions only move when a reference or inline popover resolves.
@@ -2555,17 +2647,41 @@ impl<'a> Footnotes<'a> {
             if name == "li"
                 && let Some(list) = parent
             {
-                let index = list
-                    .child_elements()
-                    .filter(|child| child.value().name() == "li")
-                    .position(|child| child == element)
-                    .unwrap_or(0);
-                let start = list
+                let reversed = list.value().attribute("reversed").is_some();
+                let mut next = list
                     .value()
                     .attribute("start")
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(1);
-                if let Some(number) = start.checked_add(index) {
+                    .and_then(|value| value.trim().parse::<i64>().ok())
+                    .unwrap_or_else(|| {
+                        if reversed {
+                            list.child_elements()
+                                .filter(|child| child.value().name() == "li")
+                                .count() as i64
+                        } else {
+                            1
+                        }
+                    });
+                let mut ordinal = None;
+                for child in list
+                    .child_elements()
+                    .filter(|child| child.value().name() == "li")
+                {
+                    let current = child
+                        .value()
+                        .attribute("value")
+                        .and_then(|value| value.trim().parse::<i64>().ok())
+                        .unwrap_or(next);
+                    if child == element {
+                        ordinal = Some(current);
+                        break;
+                    }
+                    next = if reversed {
+                        current.saturating_sub(1)
+                    } else {
+                        current.saturating_add(1)
+                    };
+                }
+                if let Some(number) = ordinal.filter(|&number| number > 0) {
                     aliases.push(format!("num:{number}"));
                 }
             }
@@ -2615,7 +2731,7 @@ impl<'a> Footnotes<'a> {
             if reference.value().name() != "a" || note_number(&plain(*reference)).is_none() {
                 continue;
             }
-            let Some(fragment) = note_fragment(*reference, base) else {
+            let Some(fragment) = note_fragment(*reference, note_base) else {
                 continue;
             };
             numeric_references
@@ -2802,30 +2918,97 @@ impl<'a> Footnotes<'a> {
                 aliases.entry(alias.clone()).or_insert(index);
             }
         }
-        for reference in references {
-            if notes.inside_definition(reference) || in_literal(reference) {
-                continue;
+        let mut def_owner = HashMap::new();
+        for (index, note) in notes.definitions.iter().enumerate() {
+            for node in &note.nodes {
+                def_owner.insert(element_key(*node), index);
             }
+        }
+        let owner_of = |element: ElementRef<'a>| -> Option<usize> {
+            std::iter::once(element)
+                .chain(element.ancestors().filter_map(ElementRef::wrap))
+                .find_map(|node| def_owner.get(&element_key(node)).copied())
+        };
+        let explicit_sup_citation = |sup: ElementRef<'a>| -> bool {
+            let value = sup.value();
+            value.attribute("data-footnote-ref").is_some()
+                || value.attribute("data-type") == Some("noteref")
+                || value
+                    .attribute("role")
+                    .is_some_and(|role| matches!(role, "doc-noteref" | "doc-biblioref"))
+                || value
+                    .attribute("id")
+                    .is_some_and(|id| id.starts_with("cite_ref-"))
+                || value.class_names().any(|class| {
+                    matches!(
+                        class,
+                        "reference" | "footnote-ref" | "footnote-anchor" | "noteref"
+                    )
+                })
+        };
+        let resolve_target = |reference: ElementRef<'a>, nested: bool| -> Option<usize> {
             let alias = if reference.value().name() == "a" {
-                note_fragment(reference, base)
+                note_fragment(reference, note_base)
             } else if reference.value().name() == "sup"
                 && !inside(reference).any(|node| node.value().name() == "a")
+                && (!nested || explicit_sup_citation(reference))
             {
                 note_number(&plain(reference)).map(|number| format!("num:{number}"))
             } else {
                 None
             };
-            if let Some(index) = alias.as_ref().and_then(|alias| aliases.get(alias)).copied() {
-                let mut replacement = reference;
-                for parent in reference.ancestors().filter_map(ElementRef::wrap) {
-                    if !matches!(parent.value().name(), "sup" | "span")
-                        || plain(parent) != plain(reference)
-                    {
-                        break;
-                    }
-                    replacement = parent;
+            alias.as_ref().and_then(|alias| aliases.get(alias)).copied()
+        };
+        let replacement_of = |reference: ElementRef<'a>| -> ElementRef<'a> {
+            let mut replacement = reference;
+            for parent in reference.ancestors().filter_map(ElementRef::wrap) {
+                if !matches!(parent.value().name(), "sup" | "span")
+                    || plain(parent) != plain(reference)
+                {
+                    break;
                 }
-                notes.definitions[index].references.push(replacement);
+                replacement = parent;
+            }
+            replacement
+        };
+        let mut nested_edges: Vec<Vec<(usize, ElementRef<'a>)>> =
+            vec![Vec::new(); notes.definitions.len()];
+        for reference in references {
+            if in_literal(reference) {
+                continue;
+            }
+            if let Some(owner) = owner_of(reference) {
+                if let Some(target) = resolve_target(reference, true)
+                    && target != owner
+                {
+                    nested_edges[owner].push((target, replacement_of(reference)));
+                }
+                continue;
+            }
+            if let Some(index) = resolve_target(reference, false) {
+                notes.definitions[index]
+                    .references
+                    .push(replacement_of(reference));
+            }
+        }
+        // Transitively resolve footnote references nested inside already-promoted
+        // notes (such as Wikipedia explanatory notes citing bibliography entries)
+        // in O(V + E) time over the pre-resolved adjacency list.
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = vec![false; notes.definitions.len()];
+        for (index, note) in notes.definitions.iter().enumerate() {
+            if !note.references.is_empty() {
+                visited[index] = true;
+                queue.push_back(index);
+            }
+        }
+        while let Some(owner) = queue.pop_front() {
+            for &(target, replacement) in &nested_edges[owner] {
+                notes.definitions[target].references.push(replacement);
+                if !visited[target] {
+                    visited[target] = true;
+                    queue.push_back(target);
+                }
             }
         }
         notes.definitions.retain(|note| !note.references.is_empty());
@@ -3088,7 +3271,9 @@ fn serialize_clean(
     if notes.left_out(element) && !(definition && depth == 0) {
         return Ok(());
     }
-    if !definition && let Some(number) = notes.references.get(&key) {
+    if !(definition && depth == 0)
+        && let Some(number) = notes.references.get(&key)
+    {
         let visible_text = element
             .descendants()
             .filter_map(|node| {
@@ -3311,8 +3496,12 @@ fn serialize_clean(
             };
         }
     }
-    if !in_code && let Some(id) = notes.anchors.get(&key) {
-        semantic::anchor(id, output);
+    if !in_code && let Some(&(id, inline_anchor)) = notes.anchors.get(&key) {
+        if inline_anchor {
+            semantic::inline_anchor(id, output);
+        } else {
+            semantic::anchor(id, output);
+        }
     }
     if name == "dl"
         && !in_code
@@ -3394,6 +3583,9 @@ fn serialize_clean(
             definition,
         );
     }
+    if name == "ol" && !in_code {
+        return serialize_ordered_list(element, base, output, depth, notes, definition);
+    }
     let serialized_name = if definition && depth == 0 && name == "li" {
         "div"
     } else if !in_code
@@ -3416,11 +3608,22 @@ fn serialize_clean(
         // adds no second one (which would end the paragraph).
         output.soft_break = true;
     }
+    let img_alt_fallback = if name == "img"
+        && value
+            .attribute("alt")
+            .is_none_or(|alt| alt.trim().is_empty())
+    {
+        figure_caption_alt(element, notes)
+    } else {
+        None
+    };
     for attribute in [
         "href", "src", "alt", "title", "colspan", "rowspan", "start", "class", "id",
     ] {
         let raw = if attribute == "src" && name == "img" {
             src
+        } else if attribute == "alt" && img_alt_fallback.is_some() {
+            img_alt_fallback.as_deref()
         } else {
             value.attribute(attribute)
         };
@@ -3486,6 +3689,207 @@ fn serialize_clean(
         label_gap(element, output);
     }
     Ok(())
+}
+
+fn is_omitted_list_item(item: ElementRef<'_>, notes: &Footnotes<'_>, definition: bool) -> bool {
+    let key = element_key(item);
+    (callouts::detect(item).is_none()
+        && (notes.facts.hidden(item)
+            || (notes.prune_chrome && article::excluded(notes.facts, item))))
+        || notes.left_out(item)
+        || notes.removed.contains(&key)
+        || (definition && notes.markers.contains(&key))
+        || boxes::left_out(item)
+        || (notes.prune_chrome && shows_nothing_kept(notes.facts, item))
+}
+
+/// Serialize an `<ol>` while preserving original HTML item ordinals (`start`,
+/// `reversed`, and explicit `<li value>`) across leading/internal removals and
+/// ordinal jumps by splitting discontinuous runs into separate `<ol start="...">`
+/// lists with CommonMark-safe bounded starts.
+fn serialize_ordered_list(
+    element: ElementRef<'_>,
+    base: Option<&Url>,
+    output: &mut Out,
+    depth: usize,
+    notes: &Footnotes<'_>,
+    definition: bool,
+) -> Result<()> {
+    const MAX_OL_START: i64 = 999_999_999;
+    let value = element.value();
+    let reversed = value.attribute("reversed").is_some();
+    let li_count = element
+        .child_elements()
+        .filter(|child| child.value().name() == "li")
+        .count();
+    let mut next_ordinal = value
+        .attribute("start")
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .unwrap_or(if reversed { li_count as i64 } else { 1 });
+
+    let mut open_expected: Option<i64> = None;
+    let mut first_run = true;
+    let open_ol = |output: &mut Out, start: i64, is_first: bool| {
+        output.start("ol");
+        if start != 1 {
+            output.attribute("start", &start.to_string());
+        }
+        for attribute in ["title", "class", "id"] {
+            if attribute == "id" && !is_first {
+                continue;
+            }
+            if let Some(raw) = value.attribute(attribute) {
+                output.attribute(attribute, raw);
+            }
+        }
+    };
+
+    for child in element.children() {
+        if let Some(child_el) = ElementRef::wrap(child) {
+            if child_el.value().name() == "li" {
+                let ordinal = child_el
+                    .value()
+                    .attribute("value")
+                    .and_then(|raw| raw.trim().parse::<i64>().ok())
+                    .unwrap_or(next_ordinal);
+                next_ordinal = if reversed {
+                    ordinal.saturating_sub(1)
+                } else {
+                    ordinal.saturating_add(1)
+                };
+                if is_omitted_list_item(child_el, notes, definition) {
+                    continue;
+                }
+                let rendered = ordinal.clamp(1, MAX_OL_START);
+                if open_expected != Some(ordinal) {
+                    if open_expected.is_some() {
+                        output.end("ol");
+                    }
+                    open_ol(output, rendered, first_run);
+                    first_run = false;
+                }
+                serialize_clean(child_el, base, output, depth + 1, notes, definition)?;
+                open_expected = Some(ordinal.saturating_add(1));
+            } else {
+                serialize_clean(child_el, base, output, depth + 1, notes, definition)?;
+            }
+        } else if let scraper::Node::Text(text) = child.value()
+            && !text.trim().is_empty()
+        {
+            prose(text.trim(), element, output);
+        }
+    }
+    if open_expected.is_some() {
+        output.end("ol");
+    }
+    Ok(())
+}
+
+fn is_caption_excluded(element: ElementRef<'_>, notes: &Footnotes<'_>) -> bool {
+    let name = element.value().name();
+    matches!(
+        name,
+        "script" | "style" | "noscript" | "template" | "link" | "meta" | "base"
+    ) || notes.facts.hidden(element)
+        || (notes.prune_chrome && article::excluded(notes.facts, element))
+        || notes.left_out(element)
+        || notes.removed.contains(&element_key(element))
+        || boxes::left_out(element)
+        || duplicate_math_preview(element)
+        || callouts::replaced_title(element)
+}
+
+fn is_visible_in_figure(
+    element: ElementRef<'_>,
+    figure: ElementRef<'_>,
+    notes: &Footnotes<'_>,
+) -> bool {
+    std::iter::once(element)
+        .chain(
+            element
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .take_while(|anc| *anc != figure),
+        )
+        .all(|el| !is_caption_excluded(el, notes))
+}
+
+fn collect_visible_caption_text(
+    element: ElementRef<'_>,
+    notes: &Footnotes<'_>,
+    out: &mut String,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    for child in element.children() {
+        match child.value() {
+            scraper::Node::Text(text) => out.push_str(text),
+            scraper::Node::Element(_) => {
+                let Some(el) = ElementRef::wrap(child) else {
+                    continue;
+                };
+                if is_caption_excluded(el, notes) {
+                    continue;
+                }
+                let name = el.value().name();
+                if block_tag(name) || name == "br" {
+                    out.push(' ');
+                }
+                collect_visible_caption_text(el, notes, out, depth + 1);
+                if block_tag(name) {
+                    out.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// When a `<figure>` holds a single `<img>` with an empty or missing `alt`
+/// attribute and a concise visible `<figcaption>`, reuse the visible caption
+/// text as `alt` so Markdown links/images do not emit blank `![](...)`
+/// placeholders without leaking hidden descendants.
+fn figure_caption_alt(img: ElementRef<'_>, notes: &Footnotes<'_>) -> Option<String> {
+    let figure = img
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|el| el.value().name() == "figure")?;
+    let mut img_count = 0usize;
+    let mut caption = None;
+    for node in inside(figure) {
+        match node.value().name() {
+            "img" => {
+                if is_visible_in_figure(node, figure, notes) {
+                    img_count += 1;
+                    if img_count > 1 {
+                        return None;
+                    }
+                }
+            }
+            "figcaption" if caption.is_none() && is_visible_in_figure(node, figure, notes) => {
+                caption = Some(node);
+            }
+            _ => {}
+        }
+    }
+    let caption = caption?;
+    let mut text = String::new();
+    collect_visible_caption_text(caption, notes, &mut text, 0);
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, ch) in normalized.chars().enumerate() {
+        if idx >= 200 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    Some(out)
 }
 
 enum CodePart<'a> {
@@ -4792,7 +5196,7 @@ fn prose(text: &str, parent: ElementRef<'_>, output: &mut Out) {
 }
 
 fn render_clean(root: ElementRef<'_>, base: Option<&Url>) -> Result<String> {
-    render_with_footnotes(root, root, base, false, &Facts::new(root))
+    render_with_footnotes(root, root, base, false, &Facts::new(root), None)
 }
 
 fn render_with_footnotes<'a>(
@@ -4801,8 +5205,9 @@ fn render_with_footnotes<'a>(
     base: Option<&Url>,
     prune_chrome: bool,
     facts: &Facts,
+    landmarks: Option<&Landmarks<'a>>,
 ) -> Result<String> {
-    let notes = Footnotes::collect(root, document, base, prune_chrome, facts);
+    let notes = Footnotes::collect(root, document, base, prune_chrome, facts, landmarks);
     let mut markdown =
         render_cleaned(&|output| serialize_clean(root, base, output, 0, &notes, false))?;
     for (index, note) in notes.definitions.iter().enumerate() {
@@ -4916,7 +5321,21 @@ fn drop_empty_sections(markdown: &str) -> std::borrow::Cow<'_, str> {
                 }
                 match kinds[index + 1..].iter().find(|kind| **kind != Line::Blank) {
                     None => true,
-                    Some(Line::Heading(next, _)) => *next <= level,
+                    Some(Line::Heading(next, _)) if *next < level => true,
+                    Some(Line::Heading(next, _)) if *next == level => {
+                        // Preserve a topic/group heading that directly introduces a numbered
+                        // legal/specification clause at the same HTML heading level (e.g.
+                        // `### Voting` -> `### Article 18`, `### 投票` -> `### 第十八条`).
+                        let next_idx = (index + 1..lines.len())
+                            .find(|&i| kinds[i] != Line::Blank)
+                            .unwrap();
+                        let next_text = lines[next_idx][*next..].trim();
+                        let next_has_body = matches!(
+                            kinds[next_idx + 1..].iter().find(|k| **k != Line::Blank),
+                            Some(Line::Content)
+                        );
+                        !(next_has_body && is_numbered_clause_heading(next_text))
+                    }
                     Some(_) => false,
                 }
             })
@@ -4941,6 +5360,79 @@ fn drop_empty_sections(markdown: &str) -> std::borrow::Cow<'_, str> {
         }
         lines = kept;
     }
+}
+
+/// Whether a heading labels a numbered legal/specification clause such as
+/// `Article 18`, `Section 4`, `Rule 2`, `第十八条`, or `1.1 ...`.
+fn is_numbered_clause_heading(text: &str) -> bool {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix('第') {
+        let mut chars = rest.chars().peekable();
+        let mut has_num = false;
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_digit()
+                || matches!(
+                    c,
+                    '〇' | '零'
+                        | '一'
+                        | '二'
+                        | '三'
+                        | '四'
+                        | '五'
+                        | '六'
+                        | '七'
+                        | '八'
+                        | '九'
+                        | '十'
+                        | '百'
+                        | '千'
+                        | '万'
+                        | '萬'
+                        | '两'
+                        | '兩'
+                )
+            {
+                has_num = true;
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        return has_num
+            && matches!(
+                chars.next(),
+                Some('条' | '條' | '款' | '章' | '节' | '節' | '编' | '編' | '部' | '项' | '項')
+            );
+    }
+    for prefix in [
+        "Article ", "Section ", "Chapter ", "Part ", "Rule ", "Clause ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let after = rest.trim_start();
+            // Extract the complete clause-number token up to whitespace or punctuation
+            // (so "Article 18", "Article IV", "Section 2.1" qualify, while
+            // "Article Index", "Section Introduction", "Part Information" do not).
+            let token_end = after
+                .find(|c: char| !c.is_alphanumeric() && c != '.')
+                .unwrap_or(after.len());
+            let token = after[..token_end].trim_end_matches('.');
+            if !token.is_empty() {
+                let is_numeric = token.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b == b'.' || b.is_ascii_alphabetic());
+                let is_roman = token.len() <= 10
+                    && token
+                        .bytes()
+                        .all(|b| matches!(b, b'I' | b'V' | b'X' | b'L' | b'C' | b'D' | b'M'));
+                if is_numeric || is_roman {
+                    return true;
+                }
+            }
+        }
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && trimmed[digits..].starts_with(['.', ' '])
 }
 
 /// Empty quoted lines as `>` (per nesting level), as the reference writes them.
@@ -5468,6 +5960,13 @@ fn sanitized_converter() -> htmd::HtmlToMarkdown {
             |_: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
                 let markup = element.attr("data-markup")?;
                 Some(format!("\n\n{markup}\n\n").into())
+            },
+        )
+        .add_handler(
+            vec![semantic::INLINE],
+            |_: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
+                let markup = element.attr("data-markup")?;
+                Some(markup.to_owned().into())
             },
         )
         .add_handler(
@@ -6188,6 +6687,47 @@ fn flatten_shadow_roots(source: &str) -> std::borrow::Cow<'_, str> {
         html = result;
     }
     std::borrow::Cow::Owned(html)
+}
+
+/// Count words in an element's text descendants without allocating a `String`,
+/// preserving cross-node word boundaries exactly like `count_words(&plain(el))`.
+pub(super) fn count_element_words(element: ElementRef<'_>) -> usize {
+    let cjk = |ch: char| {
+        matches!(
+            ch as u32,
+            0x3040..=0x30ff
+                | 0x3400..=0x4dbf
+                | 0x4e00..=0x9fff
+                | 0xac00..=0xd7af
+                | 0xf900..=0xfaff
+                | 0x20000..=0x2a6df
+        )
+    };
+    let mut words = 0usize;
+    let mut in_word = false;
+    for chunk in element.text() {
+        let bytes = chunk.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            let word = if byte.is_ascii() {
+                at += 1;
+                byte.is_ascii_alphanumeric() || byte == b'_'
+            } else {
+                let ch = chunk[at..].chars().next().unwrap_or_default();
+                at += ch.len_utf8();
+                if cjk(ch) {
+                    words += 1;
+                    in_word = false;
+                    continue;
+                }
+                ch.is_alphanumeric()
+            };
+            words += usize::from(word && !in_word);
+            in_word = word;
+        }
+    }
+    words
 }
 
 /// Words as the reference counts them: each CJK character is a word; other
@@ -6955,12 +7495,13 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
             base.as_ref(),
             true,
             &facts,
+            Some(&landmarks),
         )?));
         // On full web pages, if aggressive chrome pruning yielded very little
         // text, retry once without chrome pruning and keep it only when it
         // recovers substantially more real prose.
         if base.is_some() {
-            let current_words = count_words(&body);
+            let mut current_words = count_words(&body);
             if current_words < 200
                 && let Ok(relaxed) = render_with_footnotes(
                     root,
@@ -6968,18 +7509,19 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
                     base.as_ref(),
                     false,
                     &facts,
+                    Some(&landmarks),
                 )
             {
                 let relaxed = clean_markdown_edges(without_repeated_blocks(relaxed));
                 let relaxed_words = count_words(&relaxed);
                 if relaxed_words >= (current_words * 2 + 40).max(40) && looks_like_prose(&relaxed) {
                     body = relaxed;
+                    current_words = relaxed_words;
                 }
             }
             // If JSON-LD carries a significantly longer `articleBody` than our
             // DOM extraction, locate its DOM container (or format its prose only
             // when the DOM extraction was genuinely degraded).
-            let current_words = count_words(&body);
             if let Some(schema_text) = jsonld_article_body(&jsonld) {
                 let schema_words = count_words(&schema_text);
                 if schema_words >= current_words + 30 && schema_words * 2 >= current_words * 3 {
@@ -6991,6 +7533,7 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
                                 base.as_ref(),
                                 true,
                                 &facts,
+                                Some(&landmarks),
                             )
                             .ok()
                             .map(|md| clean_markdown_edges(without_repeated_blocks(md)))
@@ -7023,8 +7566,14 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
             && title.len() <= 512
             && comparable(&plain(h1)) == comparable(title)
             && !body.lines().any(|l| l.starts_with("# "))
-            && let Ok(heading) =
-                render_with_footnotes(h1, document.root_element(), base.as_ref(), true, &facts)
+            && let Ok(heading) = render_with_footnotes(
+                h1,
+                document.root_element(),
+                base.as_ref(),
+                true,
+                &facts,
+                Some(&landmarks),
+            )
             && heading.trim().starts_with("# ")
             && heading.trim().lines().count() == 1
         {
@@ -8212,6 +8761,12 @@ map(callbackFn, thisArg)
         // Standalone factual callout headings with dates/numbers survive.
         let panel = "## The next bank holiday in England and Wales is 25 December Christmas Day\n\n## Upcoming bank holidays\n\nTable.";
         assert_eq!(drop_empty_sections(panel), panel);
+        // Topic headings directly introducing numbered charter/legal clauses survive.
+        let charter = "### 投票\n\n### 第十八条\n\n一、大会之每一会员国，应有一个投票权。\n\n### Voting\n\n### Article 18\n\nEach member shall have one vote.\n\n### Overview\n\n### Article Index\n\nEntries.";
+        assert_eq!(
+            drop_empty_sections(charter),
+            "### 投票\n\n### 第十八条\n\n一、大会之每一会员国，应有一个投票权。\n\n### Voting\n\n### Article 18\n\nEach member shall have one vote.\n\n### Article Index\n\nEntries."
+        );
     }
 
     #[test]
@@ -8248,6 +8803,103 @@ map(callbackFn, thisArg)
         assert!(
             md.contains("[`table`](https://developer.mozilla.org/en-US/docs/table)"),
             "{md}"
+        );
+    }
+
+    #[test]
+    fn fenced_code_block_strips_https_backref_links_while_prose_inline_code_keeps_them() {
+        let html = r#"<main>
+            <p>Call <code><a href="https://numpy.org/doc/stable/reference/generated/numpy.linspace.html">np.linspace</a></code> in the snippet:</p>
+            <div class="highlight-Python notranslate"><div class="highlight"><pre><span></span><a href="https://numpy.org/doc/stable/reference/generated/numpy.ndarray.html"><span class="n">x</span></a> <span class="o">=</span> <a href="https://numpy.org/doc/stable/reference/generated/numpy.linspace.html"><span class="n">np</span><span class="o">.</span><span class="n">linspace</span></a><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">10</span><span class="p">,</span> <span class="mi">100</span><span class="p">)</span></pre></div></div>
+            <pre><code class="language-rust">let v: <a href="https://doc.rust-lang.org/std/vec/struct.Vec.html">Vec</a>&lt;<a href="https://doc.rust-lang.org/std/primitive.u8.html">u8</a>&gt; = Vec::new();</code></pre>
+        </main>"#;
+        let md = extract_html(
+            html,
+            Some("https://matplotlib.org/stable/users/explain/quick_start.html"),
+        )
+        .unwrap()
+        .markdown;
+        assert!(
+            md.contains("[`np.linspace`](https://numpy.org/doc/stable/reference/generated/numpy.linspace.html)"),
+            "prose inline code link should stay clickable:\n{md}"
+        );
+        assert!(
+            md.contains("x = np.linspace(0, 10, 100)"),
+            "Sphinx-Gallery code block should emit plain syntax:\n{md}"
+        );
+        assert!(
+            md.contains("let v: Vec<u8> = Vec::new();"),
+            "Rustdoc code block should emit plain syntax:\n{md}"
+        );
+        assert!(
+            !md.contains("[np.linspace](") && !md.contains("[Vec]("),
+            "fenced code blocks must never contain markdown link syntax:\n{md}"
+        );
+    }
+
+    #[test]
+    fn wikipedia_grouped_notes_nested_citations_citeref_and_figure_alt() {
+        let html = r##"<main>
+            <h1>格林兄弟</h1>
+            <figure typeof="mw:File/Thumb">
+                <a href="/wiki/File:Grimm.jpg"><img src="//upload.wikimedia.org/grimm.jpg" /></a>
+                <figcaption>格林兄弟像，左为威廉·格林，右为雅各布·格林</figcaption>
+            </figure>
+            <p>雅各布和威廉<sup id="cite_ref-noteA_1-0" class="reference"><a href="#cite_note-noteA-1">[註 1]</a></sup>出生于哈瑙。<sup id="cite_ref-2" class="reference"><a href="#cite_note-2">[1]</a></sup></p>
+            <h2>注释</h2>
+            <div id="references-NoteFoot"><ol class="references" data-mw-group="註">
+                <li id="cite_note-noteA-1"><span class="mw-cite-backlink"><a href="#cite_ref-noteA_1-0">^</a></span> 拼写说明。<sup id="cite_ref-dnb_10-0" class="reference"><a href="#cite_note-dnb-10">[2]</a></sup></li>
+            </ol></div>
+            <h2>引用</h2>
+            <div class="reflist"><ol class="references">
+                <li id="cite_note-2"><span class="mw-cite-backlink"><a href="#cite_ref-2">^</a></span> <a href="#CITEREFMichaelis-Jena1970">Michaelis-Jena 1970</a>，第9页</li>
+                <li id="cite_note-dnb-10"><span class="mw-cite-backlink"><a href="#cite_ref-dnb_10-0">^</a></span> Deutsche National Bibliothek</li>
+            </ol></div>
+            <h2>参考资料</h2>
+            <ul><li><cite id="CITEREFMichaelis-Jena1970" class="citation">Michaelis-Jena, Ruth, The Brothers Grimm, 1970</cite></li></ul>
+        </main>"##;
+        let md = extract_html(html, Some("https://zh.wikipedia.org/wiki/Grimm"))
+            .unwrap()
+            .markdown;
+        assert!(
+            md.contains("[![格林兄弟像，左为威廉·格林，右为雅各布·格林](https://upload.wikimedia.org/grimm.jpg)](https://zh.wikipedia.org/wiki/File:Grimm.jpg)"),
+            "figure img should inherit alt from figcaption:\n{md}"
+        );
+        assert!(
+            md.contains("格林兄弟像，左为威廉·格林，右为雅各布·格林"),
+            "visible caption text should remain:\n{md}"
+        );
+        assert!(
+            md.contains("[^1]") && md.contains("[^2]") && md.contains("[^3]"),
+            "grouped note and its nested citation should all become GFM footnotes:\n{md}"
+        );
+        assert!(
+            md.contains("[^1]: 拼写说明。[^3]"),
+            "nested citation inside grouped note should point to its GFM footnote:\n{md}"
+        );
+        assert!(
+            !md.contains("## 注释") && !md.contains("## 引用"),
+            "emptied Chinese note headings should be dropped:\n{md}"
+        );
+        assert!(
+            md.contains("<a id=\"CITEREFMichaelis-Jena1970\"></a>Michaelis-Jena, Ruth"),
+            "inline CITEREF anchor should be preserved inside bibliography bullet:\n{md}"
+        );
+    }
+
+    #[test]
+    fn partially_pruned_ordered_list_preserves_start_number() {
+        let html = r##"<main>
+            <p>Text<sup class="reference"><a href="#cite_note-1">[1]</a></sup></p>
+            <ol class="references">
+                <li id="cite_note-1">First note.</li>
+                <li id="cite_note-2">Unreferenced second note.</li>
+            </ol>
+        </main>"##;
+        let md = extract_html(html, None).unwrap().markdown;
+        assert!(
+            md.contains("2. Unreferenced second note."),
+            "remaining item should keep start=2 instead of renumbering to 1:\n{md}"
         );
     }
 
@@ -9994,7 +10646,7 @@ map(callbackFn, thisArg)
         let candidate = |text: &str| {
             let document = Html::parse_fragment(&format!("<a href=\"#n\">{text}</a>"));
             let link = document.select(&selector("a")).next().unwrap();
-            reference_candidate(link)
+            reference_candidate(link, None)
         };
         for marker in ["1", "[2]", "(3).", " 4 ", "*", "†‡", "[[5]]", "<b>6</b>"] {
             assert!(candidate(marker), "{marker:?}");
@@ -10841,5 +11493,204 @@ map(callbackFn, thisArg)
         assert!(md.contains("First paragraph (note 1)"), "{md}");
         assert!(md.contains("Second paragraph (note 2)"), "{md}");
         assert!(md.contains("doc comments start with three slashes"), "{md}");
+    }
+
+    #[test]
+    fn nested_footnote_exponents_do_not_become_citations() {
+        let html = r##"<article>
+            <p>Area measurement<sup class="reference"><a href="#cite_note-1">[1]</a></sup>.</p>
+            <ol class="references">
+                <li id="cite_note-1">Measured in m<sup>2</sup> across the grid.</li>
+                <li id="cite_note-2">Uncited second note must stay unpromoted.</li>
+            </ol>
+        </article>"##;
+        let doc = extract_html(html, None).unwrap();
+        assert!(
+            doc.markdown
+                .contains("[^1]: Measured in m<sup>2</sup> across the grid."),
+            "exponent inside footnote must not turn into a footnote ref:\n{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("[^2]"),
+            "uncited note 2 must not be promoted by m^2:\n{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("2. Uncited second note must stay unpromoted."),
+            "uncited note 2 should remain in the list at ordinal 2:\n{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
+    fn transitive_footnote_reverse_chain_and_cycle_resolve_linearly() {
+        let n = 150usize;
+        let mut items = String::new();
+        items.push_str(r##"<li id="fn-1">Base definition one.</li>"##);
+        for i in 2..=n {
+            items.push_str(&format!(
+                r##"<li id="fn-{i}">Note {i} cites <a href="#fn-{}">[{}]</a>.</li>"##,
+                i - 1,
+                i - 1
+            ));
+        }
+        let html = format!(
+            r##"<article><p>Body cites last<a href="#fn-{n}">[{n}]</a>.</p><ol class="footnotes">{items}</ol></article>"##
+        );
+        let doc = extract_html(&html, None).unwrap();
+        assert!(
+            doc.markdown.contains(&format!("Body cites last[^{n}].")),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("[^1]: Base definition one."),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains(&format!("[^{n}]: Note {n} cites [^{}].", n - 1)),
+            "{}",
+            doc.markdown
+        );
+
+        // Mutual cycle between two footnotes terminates cleanly.
+        let cycle = r##"<article>
+            <p>Start<a href="#fn-a">[1]</a>.</p>
+            <ol class="footnotes">
+                <li id="fn-a">First sees <a href="#fn-b">[2]</a>.</li>
+                <li id="fn-b">Second sees <a href="#fn-a">[1]</a>.</li>
+            </ol>
+        </article>"##;
+        let cycle_doc = extract_html(cycle, None).unwrap();
+        assert!(cycle_doc.markdown.contains("[^1]: First sees [^2]."));
+        assert!(cycle_doc.markdown.contains("[^2]: Second sees [^1]."));
+    }
+
+    #[test]
+    fn grouped_mediawiki_references_work_with_same_doc_relative_urls() {
+        let html = r##"<html><head><title>Article - Wikipedia</title></head><body>
+            <h1 id="firstHeading">Article</h1>
+            <div id="mw-content-text"><div class="mw-parser-output">
+              <p>Statement<sup class="reference"><a href="./Article#cite_note-1">[Note 1]</a></sup> and remote<sup class="reference"><a href="./Other_Article#cite_note-2">[Note 2]</a></sup>.</p>
+              <ol class="references">
+                <li id="cite_note-1">Local grouped explanatory note.</li>
+                <li id="cite_note-2">Should not be cited by remote page link.</li>
+              </ol>
+            </div></div>
+        </body></html>"##;
+        let doc = extract_html(html, Some("https://en.wikipedia.org/wiki/Article")).unwrap();
+        assert!(
+            doc.markdown.contains("Statement[^1]"),
+            "same-doc relative grouped MediaWiki ref should become footnote:\n{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("[^1]: Local grouped explanatory note."),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("[^2]"),
+            "cross-page relative link must not resolve as local footnote:\n{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
+    fn pruned_ordered_list_preserves_internal_gaps_li_value_and_signed_start() {
+        // List starting at 10 with 1st (10) and 3rd (12) items promoted to footnotes.
+        let gapped = r##"<main>
+            <p>Cite <a href="#fn-a">[1]</a> and <a href="#fn-c">[3]</a>.</p>
+            <ol class="references" start="10">
+                <li id="fn-a">First promoted.</li>
+                <li id="fn-b">Second surviving.</li>
+                <li id="fn-c">Third promoted.</li>
+                <li id="fn-d">Fourth surviving.</li>
+            </ol>
+        </main>"##;
+        let doc = extract_html(gapped, None).unwrap();
+        assert!(
+            doc.markdown.contains("11. Second surviving.")
+                && doc.markdown.contains("13. Fourth surviving."),
+            "surviving items must keep ordinals 11 and 13:\n{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("12. Fourth surviving."),
+            "internal gap must not renumber 13 to 12:\n{}",
+            doc.markdown
+        );
+
+        // Explicit `<li value>` override preserves jump and subsequent continuation.
+        let explicit_val = r#"<main>
+            <ol>
+                <li>One</li>
+                <li value="5">Five</li>
+                <li>Six</li>
+            </ol>
+        </main>"#;
+        let doc_val = extract_html(explicit_val, None).unwrap();
+        assert!(
+            doc_val.markdown.contains("1. One") && doc_val.markdown.contains("5. Five\n6. Six"),
+            "explicit li value should split and keep 5, 6:\n{}",
+            doc_val.markdown
+        );
+
+        // Signed negative start with leading removals lands on exact positive ordinal.
+        let signed = r##"<main>
+            <p>Refs <a href="#fn-m1">[1]</a><a href="#fn-0">[2]</a><a href="#fn-1">[3]</a>.</p>
+            <ol class="references" start="-1">
+                <li id="fn-m1">Neg one.</li>
+                <li id="fn-0">Zero.</li>
+                <li id="fn-1">One.</li>
+                <li id="fn-2">Surviving two.</li>
+            </ol>
+        </main>"##;
+        let doc_signed = extract_html(signed, None).unwrap();
+        assert!(
+            doc_signed.markdown.contains("2. Surviving two."),
+            "signed start=-1 after 3 removals should start at 2:\n{}",
+            doc_signed.markdown
+        );
+    }
+
+    #[test]
+    fn figure_caption_alt_excludes_hidden_descendants_and_hidden_ancestors() {
+        let html = r#"<main>
+            <figure>
+                <img src="https://example.com/chart.png" />
+                <figcaption>Visible <span hidden>internal</span><span style="display:none">secret</span><script>bad()</script> caption</figcaption>
+            </figure>
+            <figure>
+                <img src="https://example.com/diagram.png" />
+                <div hidden><figcaption>Ancestor hidden caption</figcaption></div>
+            </figure>
+        </main>"#;
+        let doc = extract_html(html, Some("https://example.com/page")).unwrap();
+        assert!(
+            doc.markdown
+                .contains("![Visible caption](https://example.com/chart.png)"),
+            "alt should include only visible caption text:\n{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("internal")
+                && !doc.markdown.contains("secret")
+                && !doc.markdown.contains("bad()")
+                && !doc.markdown.contains("Ancestor hidden caption"),
+            "hidden caption text must never leak into alt:\n{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("![](https://example.com/diagram.png)"),
+            "ancestor-hidden caption must not populate alt:\n{}",
+            doc.markdown
+        );
     }
 }

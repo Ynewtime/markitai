@@ -5,7 +5,7 @@
  * strip. The outline panel is a surface column beside the pages, or a sheet
  * over them when the pane is narrow. Sizes, radii, durations and shadows are
  * the tokens of app.css; the viewer drops its least needed tools first as
- * its pane narrows (container queries on .pdfv). esbuild puts this file
+ * its pane narrows (container queries on .pdfv). build.mjs puts this file
  * before app.css, so a rule that meets one of app.css's names is more specific. */
 
 .pdfv {

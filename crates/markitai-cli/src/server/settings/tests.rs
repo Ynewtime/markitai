@@ -2472,3 +2472,132 @@ fn settings_persists_validates_and_exposes_reasoning_effort_for_subscription_dep
         json!(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
     );
 }
+
+#[test]
+fn browser_executable_path_hot_reloads_without_restart() {
+    let (_dir, store) = setup(json!({}));
+    let view = ok(store.config_view());
+    let revision = view["revision"].as_str().unwrap().to_owned();
+    let updated = ok(store.replace_config(
+        &revision,
+        r#"{"fetch":{"playwright":{"executable_path":"/Applications/Google Chrome.app"}}}"#,
+    ));
+    assert_eq!(updated["restart_required"], false);
+    assert_eq!(
+        store.snapshot()["fetch"]["playwright"]["executable_path"],
+        json!("/Applications/Google Chrome.app")
+    );
+    let cleared = ok(store.replace_config(
+        updated["revision"].as_str().unwrap(),
+        r#"{"fetch":{"playwright":{"executable_path":null}}}"#,
+    ));
+    assert_eq!(cleared["restart_required"], false);
+    assert_eq!(
+        store.snapshot()["fetch"]["playwright"]["executable_path"],
+        Value::Null
+    );
+}
+
+#[test]
+fn general_settings_hot_reload_without_restart() {
+    let (_dir, store) = setup(json!({}));
+    let view = ok(store.config_view());
+    let revision = view["revision"].as_str().unwrap().to_owned();
+    let updated = ok(store.replace_config(
+        &revision,
+        r#"{
+          "update": { "check": false },
+          "fetch": { "remote_consent": "never" },
+          "llm": { "on_failure": "fail", "max_cost_per_document_usd": 2.5 },
+          "security": { "pdf_sanitize": "remove" }
+        }"#,
+    ));
+    assert_eq!(updated["restart_required"], false);
+    let snap = store.snapshot();
+    assert_eq!(snap["update"]["check"], json!(false));
+    assert_eq!(snap["fetch"]["remote_consent"], json!("never"));
+    assert_eq!(snap["llm"]["on_failure"], json!("fail"));
+    assert_eq!(snap["llm"]["max_cost_per_document_usd"], json!(2.5));
+    assert_eq!(snap["security"]["pdf_sanitize"], json!("remove"));
+
+    let reverted = ok(store.replace_config(updated["revision"].as_str().unwrap(), "{}"));
+    assert_eq!(reverted["restart_required"], false);
+    let snap = store.snapshot();
+    assert_eq!(snap["update"]["check"], json!(true));
+    assert_eq!(snap["fetch"]["remote_consent"], json!("always"));
+    assert_eq!(snap["fetch"]["_remote_consent_explicit"], json!(false));
+    assert_eq!(snap["llm"]["on_failure"], json!("fallback"));
+    assert_eq!(snap["llm"]["max_cost_per_document_usd"], json!(0.0));
+    assert_eq!(snap["security"]["pdf_sanitize"], json!("warn"));
+
+    let opted_in = ok(store.replace_config(
+        reverted["revision"].as_str().unwrap(),
+        r#"{ "fetch": { "remote_consent": "always" } }"#,
+    ));
+    assert_eq!(
+        store.snapshot()["fetch"]["_remote_consent_explicit"],
+        json!(true)
+    );
+    let revoked = ok(store.replace_config(opted_in["revision"].as_str().unwrap(), "{}"));
+    assert_eq!(revoked["restart_required"], false);
+    assert_eq!(
+        store.snapshot()["fetch"]["_remote_consent_explicit"],
+        json!(false)
+    );
+}
+
+#[test]
+fn project_store_preserves_trusted_browser_overrides_across_startup_and_model_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("markitai.json");
+    std::fs::write(
+        &path,
+        r#"{
+          "fetch": {
+            "playwright": {
+              "attach": "always",
+              "executable_path": "/untrusted/project/chrome"
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let source = SettingsSource {
+        path,
+        origin: "project".into(),
+        overrides: Some(json!({
+            "fetch": {
+                "playwright": {
+                    "attach": "fallback",
+                    "executable_path": "/trusted/cli/chrome"
+                }
+            }
+        })),
+    };
+    let base = ok(super::load_base(&source));
+    let store = Store::new(base, source).unwrap();
+    assert_eq!(
+        store.snapshot()["fetch"]["playwright"]["attach"],
+        json!("fallback")
+    );
+    assert_eq!(
+        store.snapshot()["fetch"]["playwright"]["executable_path"],
+        json!("/trusted/cli/chrome")
+    );
+
+    let rev = store.view()["revision"].as_str().unwrap().to_owned();
+    ok(store.mutate(Mutation::Add(json!({
+        "expected_revision": rev,
+        "model": "openai/gpt-4o-mini",
+        "api_key": "sk-test",
+        "model_name": "default"
+    }))));
+    assert_eq!(
+        store.snapshot()["fetch"]["playwright"]["attach"],
+        json!("fallback")
+    );
+    assert_eq!(
+        store.snapshot()["fetch"]["playwright"]["executable_path"],
+        json!("/trusted/cli/chrome")
+    );
+}

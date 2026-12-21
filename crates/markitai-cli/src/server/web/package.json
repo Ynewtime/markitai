@@ -6,21 +6,21 @@
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "engines": {
-    "node": ">=22.12"
+    "bun": ">=1.4"
   },
   "scripts": {
-    "build": "node build.mjs",
-    "check": "node build.mjs --check",
-    "test": "node --test \"src/**/*.test.ts\"",
-    "typecheck": "tsc --noEmit",
-    "css": "node scripts/check-css-scale.mjs",
-    "contrast": "node scripts/check-contrast.mjs"
+    "build": "bun build.mjs",
+    "watch": "bun build.mjs --watch",
+    "check": "bun build.mjs --check",
+    "test": "bun test src/",
+    "typecheck": "bun node_modules/typescript/bin/tsc --noEmit",
+    "css": "bun scripts/check-css-scale.mjs",
+    "contrast": "bun scripts/check-contrast.mjs"
   },
   "devDependencies": {
-    "esbuild": "0.28.2",
-    "katex": "0.19.0",
-    "pele": "^1.9.0",
-    "preact": "11.0.1",
-    "typescript": "7.0.2"
+    "katex": "0.19.1",
+    "pele": "^1.13.0",
+    "preact": "11.3.0",
+    "typescript": "7.1.2"
   }
 }

@@ -6,8 +6,8 @@ use axum::{
     http::StatusCode,
 };
 use serde::Deserialize;
-use serde_json::Value;
-use std::sync::Arc;
+use serde_json::{Value, json};
+use std::sync::{Arc, atomic::Ordering};
 
 api_routes! {
     get "/api/settings/llm" => view;
@@ -24,6 +24,9 @@ api_routes! {
     post "/api/settings/llm/config/open" => open;
     get "/api/settings/config" => config_view;
     put "/api/settings/config" => config_replace;
+    get "/api/settings/browser" => browser_view;
+    post "/api/settings/browser/install" => browser_install;
+    post "/api/settings/browser/open-app-management" => browser_open_app_management;
 }
 
 pub(in crate::server) fn routes() -> Router<Arc<State>> {
@@ -235,10 +238,123 @@ async fn config_replace(
     request: axum::extract::Request,
 ) -> ApiResult<Json<Value>> {
     let (expected, text) = config_body(request).await?;
-    crate::task::blocking(move || state.settings.replace_config(&expected, &text))
+    let state_for_write = Arc::clone(&state);
+    let view =
+        crate::task::blocking(move || state_for_write.settings.replace_config(&expected, &text))
+            .await
+            .map_err(|_| super::failure())??;
+    let cfg = state.settings.snapshot();
+    if state.update.refresh_automatic(&cfg) {
+        crate::server::update::start_checks(&state, &cfg);
+    }
+    Ok(Json(view))
+}
+
+fn is_local_browser_client(request: &axum::extract::Request) -> bool {
+    request
+        .extensions()
+        .get::<crate::server::security::Trusted>()
+        .is_some_and(|v| v.0)
+        && crate::server::update::is_direct_loopback(request)
+}
+
+fn browser_status_json(state: &State, local_loopback: bool) -> Value {
+    let cfg = state.settings.snapshot();
+    let status = markitai_core::browser_status(&cfg);
+    let mut value = serde_json::to_value(status).unwrap_or_else(|_| json!({}));
+    if let Some(map) = value.as_object_mut() {
+        map.insert("platform".into(), json!(std::env::consts::OS));
+        map.insert(
+            "installing".into(),
+            json!(state.browser_installing.load(Ordering::Acquire)),
+        );
+        map.insert(
+            "can_open_app_management".into(),
+            json!(cfg!(target_os = "macos") && local_loopback),
+        );
+    }
+    value
+}
+
+struct BrowserInstallGuard(Arc<State>);
+impl Drop for BrowserInstallGuard {
+    fn drop(&mut self) {
+        self.0.browser_installing.store(false, Ordering::Release);
+    }
+}
+
+/// `GET /api/settings/browser`: resolved browser engine status and macOS `.app` candidates.
+async fn browser_view(
+    ExtractState(state): ExtractState<Arc<State>>,
+    request: axum::extract::Request,
+) -> ApiResult<Json<Value>> {
+    let local_loopback = is_local_browser_client(&request);
+    crate::task::blocking(move || browser_status_json(&state, local_loopback))
         .await
-        .map_err(|_| super::failure())?
+        .map_err(|_| super::failure())
         .map(Json)
+}
+
+/// `POST /api/settings/browser/install`: download and verify official Chrome Headless Shell.
+async fn browser_install(
+    ExtractState(state): ExtractState<Arc<State>>,
+    request: axum::extract::Request,
+) -> ApiResult<Json<Value>> {
+    let local_loopback = is_local_browser_client(&request);
+    if state
+        .browser_installing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(super::ApiError::new(
+            409,
+            "browser_install_in_progress",
+            "Browser installation is already in progress",
+        ));
+    }
+    let guard = BrowserInstallGuard(Arc::clone(&state));
+    let result = crate::task::blocking(move || {
+        markitai_core::install_managed_browser().map_err(|error| {
+            super::ApiError::new(500, "browser_install_failed", error.to_string())
+        })?;
+        // Clear `browser_installing` before building the status response so
+        // API consumers receive `installing: false` on success.
+        drop(guard);
+        Ok::<Value, super::ApiError>(browser_status_json(&state, local_loopback))
+    })
+    .await
+    .map_err(|_| super::failure())?;
+    result.map(Json)
+}
+
+/// `POST /api/settings/browser/open-app-management`: open macOS Privacy & Security → App Management.
+async fn browser_open_app_management(request: axum::extract::Request) -> ApiResult<StatusCode> {
+    if !is_local_browser_client(&request) {
+        return Err(super::ApiError::new(
+            403,
+            "client_not_trusted",
+            "Opening system settings requires a local loopback connection",
+        ));
+    }
+    if !cfg!(target_os = "macos") {
+        return Err(super::ApiError::new(
+            400,
+            "unsupported_platform",
+            "macOS App Management settings are only available on macOS",
+        ));
+    }
+    crate::task::blocking(move || {
+        crate::server::open_app_management_settings().map_err(|_| {
+            super::ApiError::new(
+                500,
+                "settings_io_failed",
+                "Could not open macOS App Management settings",
+            )
+        })?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(|_| super::failure())?
 }
 
 /// The `{expected_revision, text}` body of a config PUT (the admin's and a

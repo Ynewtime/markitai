@@ -824,7 +824,7 @@
         "tags": ["settings"],
         "operationId": "replaceConfigFile",
         "summary": "Replace the configuration file",
-        "description": "Body exactly `{expected_revision, text}` (else 422 `invalid_settings_request`); `text` over 1 MiB or a body over 1.5 MiB: 413 `config_too_large`. Session model/provider overrides active: 409 `settings_read_only`. `expected_revision` not the file's current revision: 409 with `detail` `{code: \"stale_revision\", current_revision}`. `text` must be a JSON object that writes no key twice in one object (422 `invalid_config`, `line L, column C: …` for a parse error or a repeated key). A masked value sent back unchanged at the position GET sent it is put back in place as the stored literal; a masked value anywhere else is refused (422 `invalid_config`, naming its JSON pointer). The result must be a valid configuration (422 `invalid_config` with the validation message). A `llm.model_list` weight must be a whole number from 0 to 100 (422 `invalid_weight`, naming the entry: `/llm/model_list/N (model in group): …`), unless the file already holds that entry (same `model_info.id`, else group and model) with that same weight. Saved atomically like the other settings changes (409 `config_changed` when the file changed meanwhile; 500 `settings_durability_unknown`); the file is saved exactly as written (the sent text byte for byte, with only the kept masked values put back). The models, providers, and `history.retention_days` apply at once; `restart_required` is true when anything else changed, which is read at the next start. `Cache-Control: no-store`.",
+        "description": "Body exactly `{expected_revision, text}` (else 422 `invalid_settings_request`); `text` over 1 MiB or a body over 1.5 MiB: 413 `config_too_large`. Session model/provider overrides active: 409 `settings_read_only`. `expected_revision` not the file's current revision: 409 with `detail` `{code: \"stale_revision\", current_revision}`. `text` must be a JSON object that writes no key twice in one object (422 `invalid_config`, `line L, column C: …` for a parse error or a repeated key). A masked value sent back unchanged at the position GET sent it is put back in place as the stored literal; a masked value anywhere else is refused (422 `invalid_config`, naming its JSON pointer). The result must be a valid configuration (422 `invalid_config` with the validation message). A `llm.model_list` weight must be a whole number from 0 to 100 (422 `invalid_weight`, naming the entry: `/llm/model_list/N (model in group): …`), unless the file already holds that entry (same `model_info.id`, else group and model) with that same weight. Saved atomically like the other settings changes (409 `config_changed` when the file changed meanwhile; 500 `settings_durability_unknown`); the file is saved exactly as written (the sent text byte for byte, with only the kept masked values put back). The models, providers, `history.retention_days`, `update.check`, `fetch.remote_consent`, `fetch.playwright.executable_path`, `fetch.playwright.attach`, `llm.on_failure`, `llm.max_cost_per_document_usd`, and `security.pdf_sanitize` apply at once; `restart_required` is true when anything else changed, which is read at the next start. `Cache-Control: no-store`.",
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["expected_revision", "text"], "additionalProperties": false, "properties": { "expected_revision": { "type": "string" }, "text": { "type": "string" } } } } } },
         "responses": {
           "200": { "description": "The saved file", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/ConfigDocument" }], "required": ["restart_required"], "properties": { "restart_required": { "type": "boolean" } } } } } },
@@ -833,6 +833,49 @@
           "409": { "$ref": "#/components/responses/Error" },
           "413": { "$ref": "#/components/responses/Error" },
           "422": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/settings/browser": {
+      "get": {
+        "tags": ["settings"],
+        "operationId": "getBrowserSettings",
+        "summary": "Local headless browser status and macOS opt-in app candidates",
+        "description": "Reports the active browser engine without launching any browser, whether Markitai's managed Chrome Headless Shell is installed, and on macOS any installed `.app` browser bundles available for explicit opt-in. `Cache-Control: no-store`.",
+        "responses": {
+          "200": { "description": "Browser status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BrowserStatus" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/settings/browser/install": {
+      "post": {
+        "tags": ["settings"],
+        "operationId": "installManagedBrowser",
+        "summary": "Download and verify Markitai's managed Chrome Headless Shell",
+        "description": "Installs the official Chrome for Testing headless shell into Markitai's private home directory and returns the refreshed `BrowserStatus`. Returns 409 when another installation is already running.",
+        "responses": {
+          "200": { "description": "Installed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BrowserStatus" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/settings/browser/open-app-management": {
+      "post": {
+        "tags": ["settings"],
+        "operationId": "openMacOsAppManagement",
+        "summary": "Open macOS Privacy & Security → App Management settings",
+        "description": "On macOS loopback admin sessions, opens System Settings directly to the App Management pane so the user can authorize Markitai when opting into a local `.app` browser bundle.",
+        "responses": {
+          "204": { "description": "Opened" },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
           "500": { "$ref": "#/components/responses/Error" }
         }
       }
@@ -1056,7 +1099,7 @@
           "reason": {
             "type": "string",
             "description": "Stable machine code of the specific cause. The list is the set the service writes; new codes may be added.",
-            "examples": ["ambiguous_legacy_model_name", "archive_too_large", "batch_pending", "config_changed", "config_missing", "config_too_large", "discovery_timeout", "empty_job", "empty_url_list", "enhancement_failed", "file_not_found", "file_too_large", "form_field_too_large", "history_empty", "host_not_allowed", "internal_error", "invalid_allowed_host", "invalid_config", "invalid_convert_defaults", "invalid_delete_request", "invalid_json", "invalid_label", "invalid_max_bytes", "invalid_multipart", "invalid_options", "invalid_provider_request", "invalid_retry_body", "invalid_settings_request", "invalid_ticket_path", "invalid_weight", "invalid_output_name", "invalid_page_request", "invalid_url", "invalid_url_list", "invalid_urls", "item_busy", "item_not_found", "job_id_collision", "job_not_found", "job_not_running", "job_running", "json_required", "key_or_address_required", "llm_unavailable", "method_not_allowed", "model_limit", "no_output", "no_source", "not_retryable", "nothing_to_stop", "origin_not_allowed", "original_unavailable", "output_conflict", "output_identity_conflict", "page_not_found", "persistence_failed", "provider_busy", "provider_unavailable", "remote_url_forbidden", "remote_processing_forbidden", "remote_processing_confirmation_required", "remote_processing_disabled", "render_busy", "render_failed", "cloudflare_unavailable", "request_too_large", "result_too_large", "result_unavailable", "route_not_found", "server_address", "server_credentials", "settings_durability_unknown", "settings_entry_missing", "settings_forbidden", "settings_io_failed", "settings_read_only", "shutting_down", "stale_revision", "ticket_invalid", "token_disabled", "token_limit", "token_not_found", "token_required", "too_many_items", "too_many_tickets", "unknown_preset", "unsupported_format", "unsupported_url_scheme", "upload_missing", "url_list_too_large", "user_token_required", "control_forbidden", "not_cancellable", "update_forbidden", "update_running", "update_unavailable", "updating", "version_changed"]
+            "examples": ["ambiguous_legacy_model_name", "archive_too_large", "batch_pending", "browser_install_failed", "browser_install_in_progress", "client_not_trusted", "config_changed", "config_missing", "config_too_large", "discovery_timeout", "empty_job", "empty_url_list", "enhancement_failed", "file_not_found", "file_too_large", "form_field_too_large", "history_empty", "host_not_allowed", "internal_error", "invalid_allowed_host", "invalid_config", "invalid_convert_defaults", "invalid_delete_request", "invalid_json", "invalid_label", "invalid_max_bytes", "invalid_multipart", "invalid_options", "invalid_provider_request", "invalid_retry_body", "invalid_settings_request", "invalid_ticket_path", "invalid_weight", "invalid_output_name", "invalid_page_request", "invalid_url", "invalid_url_list", "invalid_urls", "item_busy", "item_not_found", "job_id_collision", "job_not_found", "job_not_running", "job_running", "json_required", "key_or_address_required", "llm_unavailable", "method_not_allowed", "model_limit", "no_output", "no_source", "not_retryable", "nothing_to_stop", "origin_not_allowed", "original_unavailable", "output_conflict", "output_identity_conflict", "page_not_found", "persistence_failed", "provider_busy", "provider_unavailable", "remote_url_forbidden", "remote_processing_forbidden", "remote_processing_confirmation_required", "remote_processing_disabled", "render_busy", "render_failed", "cloudflare_unavailable", "request_too_large", "result_too_large", "result_unavailable", "route_not_found", "server_address", "server_credentials", "settings_durability_unknown", "settings_entry_missing", "settings_forbidden", "settings_io_failed", "settings_read_only", "shutting_down", "stale_revision", "ticket_invalid", "token_disabled", "token_limit", "token_not_found", "token_required", "too_many_items", "too_many_tickets", "unknown_preset", "unsupported_format", "unsupported_platform", "unsupported_url_scheme", "upload_missing", "url_list_too_large", "user_token_required", "control_forbidden", "not_cancellable", "update_forbidden", "update_running", "update_unavailable", "updating", "version_changed"]
           }
         }
       },
@@ -1125,7 +1168,7 @@
       "Features": {
         "type": "object",
         "description": "What this service implements beyond the base job API, for a client shared with other backends",
-        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers"],
+        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers", "browser_settings"],
         "properties": {
           "cancel": { "type": "boolean", "description": "POST /api/jobs/{job_id}/cancel" },
           "download_tickets": { "type": "boolean", "description": "POST /api/download-tickets" },
@@ -1149,7 +1192,49 @@
           "text_only": { "type": "boolean", "description": "v1.19: `text_only` in job options (images and PDFs: only the recognised text)" },
           "ocr_lang": { "type": "boolean", "description": "v1.20: `ocr_lang` in job options and convert defaults; `ocr_languages` and `ocr_lang` in the capabilities" },
           "ocr_all_pages": { "type": "boolean", "description": "v1.20: `ocr_all_pages` in job options and convert defaults" },
-          "page_markers": { "type": "boolean", "description": "v1.20: `page_markers` in job options and convert defaults" }
+          "page_markers": { "type": "boolean", "description": "v1.20: `page_markers` in job options and convert defaults" },
+          "browser_settings": { "type": "boolean", "description": "v1.32: GET /api/settings/browser, POST /api/settings/browser/install and POST /api/settings/browser/open-app-management" }
+        }
+      },
+      "DetectedBrowserApp": {
+        "type": "object",
+        "required": ["name", "app_path", "executable_path"],
+        "properties": {
+          "name": { "type": "string" },
+          "app_path": { "type": "string" },
+          "executable_path": { "type": "string" }
+        }
+      },
+      "DetectedLiveBrowser": {
+        "type": "object",
+        "required": ["name", "port", "user_data_dir"],
+        "properties": {
+          "name": { "type": "string" },
+          "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "user_data_dir": { "type": "string" }
+        }
+      },
+      "BrowserStatus": {
+        "type": "object",
+        "required": ["platform", "available", "source", "executable", "configured_path", "configured_source", "managed_installed", "managed_path", "is_app_bundle", "app_management_required", "can_install_managed", "can_open_app_management", "installing", "detected_apps", "live_browsers", "attach_mode", "problem"],
+        "properties": {
+          "platform": { "type": "string" },
+          "available": { "type": "boolean" },
+          "source": { "type": "string", "enum": ["env", "config", "managed", "system", "none"] },
+          "executable": { "type": ["string", "null"] },
+          "configured_path": { "type": ["string", "null"] },
+          "configured_source": { "type": ["string", "null"], "enum": [null, "env", "config"] },
+          "managed_installed": { "type": "boolean" },
+          "managed_path": { "type": ["string", "null"] },
+          "is_app_bundle": { "type": "boolean" },
+          "app_management_required": { "type": "boolean" },
+          "can_install_managed": { "type": "boolean" },
+          "can_open_app_management": { "type": "boolean" },
+          "installing": { "type": "boolean" },
+          "detected_apps": { "type": "array", "items": { "$ref": "#/components/schemas/DetectedBrowserApp" } },
+          "live_browsers": { "type": "array", "items": { "$ref": "#/components/schemas/DetectedLiveBrowser" } },
+          "attach_mode": { "type": "string", "enum": ["off", "fallback", "always"] },
+          "problem": { "type": ["string", "null"] }
         }
       },
       "CloudflareCapabilities": {

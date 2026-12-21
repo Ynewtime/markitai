@@ -2355,7 +2355,7 @@ fn installed_chromium_captcha_capture_keeps_no_screenshot_and_reads_the_text_rem
         Some(directory.path().join("notices")),
     ));
     let mut services = fixture.services(&service.origin);
-    services.browser_ready = browser::available;
+    services.browser_ready = browser::available_for;
     let outcome = fetch_with_services(
         &page.url("/opus/1"),
         &cfg,

@@ -9,11 +9,32 @@ export interface DesktopUpdateWindow {
   webkit?: {
     messageHandlers?: {
       markitaiUpdate?: {
-        postMessage: (message: { action: "install"; version: string }) => void;
+        postMessage: (message: { action: "check" } | { action: "install" | "restart"; version: string }) => void;
       };
     };
   };
   dispatchEvent?: (event: Event) => boolean;
+}
+
+/** Whether the native desktop WKWebView updater bridge is present. */
+export function hasDesktopUpdateBridge(
+  win: DesktopUpdateWindow | undefined = typeof window !== "undefined" ? (window as unknown as DesktopUpdateWindow) : undefined,
+): boolean {
+  return Boolean(win?.webkit?.messageHandlers?.markitaiUpdate);
+}
+
+/** Request a manual update check from the native desktop host. */
+export function triggerDesktopCheck(
+  win: DesktopUpdateWindow | undefined = typeof window !== "undefined" ? (window as unknown as DesktopUpdateWindow) : undefined,
+): void {
+  try {
+    win?.webkit?.messageHandlers?.markitaiUpdate?.postMessage({ action: "check" });
+  } catch {
+    /* Non-WKWebView hosts listen for `markitai:request-update-check` below. */
+  }
+  if (typeof CustomEvent === "function" && win?.dispatchEvent) {
+    win.dispatchEvent(new CustomEvent("markitai:request-update-check"));
+  }
 }
 
 /** Invoke the native desktop updater for `version` (WKWebView message handler + CustomEvent fallback). */
@@ -28,6 +49,21 @@ export function triggerDesktopInstall(
   }
   if (typeof CustomEvent === "function" && win?.dispatchEvent) {
     win.dispatchEvent(new CustomEvent("markitai:install-update", { detail: { version } }));
+  }
+}
+
+/** Confirm restart into the staged desktop update `version`. */
+export function triggerDesktopRestart(
+  version: string,
+  win: DesktopUpdateWindow | undefined = typeof window !== "undefined" ? (window as unknown as DesktopUpdateWindow) : undefined,
+): void {
+  try {
+    win?.webkit?.messageHandlers?.markitaiUpdate?.postMessage({ action: "restart", version });
+  } catch {
+    /* Non-WKWebView hosts listen for `markitai:restart-update` below. */
+  }
+  if (typeof CustomEvent === "function" && win?.dispatchEvent) {
+    win.dispatchEvent(new CustomEvent("markitai:restart-update", { detail: { version } }));
   }
 }
 
@@ -47,10 +83,11 @@ export function resolveDesktopUpdateEvent(
     sourceUrl: string;
     compareSemver: (a: string, b: string) => number;
     onInstall: (version: string) => void;
+    onRestart?: (version: string) => void;
     now?: number;
   },
 ): DesktopUpdateOutcome {
-  const { words, sourceUrl, compareSemver, onInstall } = ctx;
+  const { words, sourceUrl, compareSemver, onInstall, onRestart } = ctx;
   const phase = detail.phase;
   const latest = trimStr(detail.latest);
 
@@ -124,6 +161,21 @@ export function resolveDesktopUpdateEvent(
       kind: "note",
       armTimer: false,
       note: { id: "update-check", tone: "success", busy: true, line: true, text: words.updDesktopInstalling },
+    };
+  }
+
+  if (phase === "ready") {
+    return {
+      kind: "note",
+      armTimer: false,
+      note: {
+        id: "update-check",
+        tone: "success",
+        line: true,
+        sticky: true,
+        text: words.updDesktopReady(latest),
+        ...(onRestart ? { action: { label: words.updDesktopRestartNow, primary: true, run: () => onRestart(latest) } } : {}),
+      },
     };
   }
 

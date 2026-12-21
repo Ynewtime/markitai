@@ -141,6 +141,18 @@ pub(super) fn open_browser(url: &str) -> Result<(), String> {
     open_target(std::ffi::OsStr::new(url))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn open_app_management_settings() -> Result<(), String> {
+    open_target(std::ffi::OsStr::new(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn open_app_management_settings() -> Result<(), String> {
+    Err("macOS App Management settings are only available on macOS".into())
+}
+
 fn open_target(target: &std::ffi::OsStr) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut command = Command::new("/usr/bin/open");

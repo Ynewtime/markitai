@@ -141,13 +141,13 @@
   {
     "file": "preact-LICENSE",
     "package": "preact",
-    "version": "11.0.1",
-    "source": "https://registry.npmjs.org/preact/-/preact-11.0.1.tgz",
-    "package_integrity": "sha512-TNNwEq++jYNHy747LziCjPRVgEwnLSOIOAw/oYcjI3Tdnubx2EXtt76I0an8PATvUWtx/DX1kFIg1eFN+O/fkw==",
+    "version": "11.3.0",
+    "source": "https://registry.npmjs.org/preact/-/preact-11.3.0.tgz",
+    "package_integrity": "sha512-wVrk8JgYg6prRFvdGssPI+ZDFNKc5sAlihtovQ/9ZiLYgqctQMGCzlXuPUeYuAO7WwjTPLhvsrD+xMrHZqdKfg==",
     "member": "package/LICENSE",
     "bytes": 1087,
     "sha256": "1fe6958409c8c257a70c587a18b6f7f412b179b456630790d30b2ec9a8e4b7d4",
-    "obtained": "npm ci from the official registry (crates/markitai-cli/src/server/web/package-lock.json); bundled into dist/app.js"
+    "obtained": "bun install --frozen-lockfile from the official registry (crates/markitai-cli/src/server/web/bun.lock); bundled into dist/app.js"
   },
   {
     "file": "../../crates/markitai-cli/src/server/web/src/components/icon-paths.ts",
@@ -551,7 +551,7 @@
         "member": "package/icons/aihubmix.svg",
         "bytes": 1433,
         "sha256": "41ad4cc30733cde03b3b08efd0c873936b66c54ee42efaa3033cd9e101006089",
-        "mark": "AiHubMix (推理时代)",
+        "mark": "AiHubMix (\u63a8\u7406\u65f6\u4ee3)",
         "brand_site": "https://aihubmix.com",
         "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/AiHubMix/index.mdx"
       },
@@ -599,7 +599,7 @@
         "member": "package/icons/bailian.svg",
         "bytes": 1378,
         "sha256": "e9a43dd5ed7a39e01f8be3cc7e875ac195ba276e4832d2a906e9fcdf94e21063",
-        "mark": "Bailian (阿里云百炼)",
+        "mark": "Bailian (\u963f\u91cc\u4e91\u767e\u70bc)",
         "brand_site": "https://bailian.console.aliyun.com",
         "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Bailian/index.mdx"
       },
@@ -807,7 +807,7 @@
         "member": "package/icons/modelscope.svg",
         "bytes": 634,
         "sha256": "e2f89ef46b3fd764c1847b6d1f6390d1c5a9f5b012c9d3dec373e804fd3d7c23",
-        "mark": "ModelScope (魔搭)",
+        "mark": "ModelScope (\u9b54\u642d)",
         "brand_site": "https://modelscope.cn",
         "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/ModelScope/index.mdx"
       },
@@ -815,7 +815,7 @@
         "member": "package/icons/moonshot.svg",
         "bytes": 4028,
         "sha256": "435f41b74e6a87639b6bf860e9628f20cbe7d6229bece412d548f4cea3081852",
-        "mark": "Moonshot (月之暗面)",
+        "mark": "Moonshot (\u6708\u4e4b\u6697\u9762)",
         "brand_site": "https://moonshot.cn",
         "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Moonshot/index.mdx"
       },
@@ -911,7 +911,7 @@
         "member": "package/icons/qwen.svg",
         "bytes": 1790,
         "sha256": "dcb3ba2f2b55ccbacbade0ca0bf98921fbaf8a07848972974b4a9bf8077376cf",
-        "mark": "Qwen (千问)",
+        "mark": "Qwen (\u5343\u95ee)",
         "brand_site": "https://huggingface.co/Qwen",
         "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Qwen/index.mdx"
       },
@@ -927,7 +927,7 @@
         "member": "package/icons/tencentcloud.svg",
         "bytes": 2119,
         "sha256": "0563b1dbaa01aff4f20352bc9eb49bec17debeb3901a9ee80b044ac4d792c97d",
-        "mark": "TencentCloud (腾讯云)",
+        "mark": "TencentCloud (\u817e\u8baf\u4e91)",
         "brand_site": "https://cloud.tencent.com",
         "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/TencentCloud/index.mdx"
       },
@@ -975,7 +975,7 @@
         "member": "package/icons/volcengine.svg",
         "bytes": 944,
         "sha256": "f29d0bdc284b33d8664ef221add7fbf06a5b370ef92767fa33f6020c914d3d33",
-        "mark": "Volcengine (火山引擎)",
+        "mark": "Volcengine (\u706b\u5c71\u5f15\u64ce)",
         "brand_site": "https://volcengine.com",
         "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Volcengine/index.mdx"
       },
@@ -1024,243 +1024,243 @@
   {
     "file": "KaTeX-LICENSE",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/LICENSE",
     "bytes": 1107,
     "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3",
-    "obtained": "npm pack katex@0.19.0 from the official registry; the renderer itself is bundled from the pinned devDependency into dist/math.js (package-lock.json)"
+    "obtained": "katex@0.19.1 from the official registry; the renderer itself is bundled from the pinned devDependency into dist/math.js (bun.lock)"
   },
   {
     "file": "KaTeX_AMS-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_AMS-Regular.woff2",
     "bytes": 28076,
     "sha256": "0cdd387c9590a1a9f9794560022dbb59654a7d86f187aa0c81495ad42d3a7308",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_AMS-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_AMS-Regular.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Caligraphic-Bold.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Caligraphic-Bold.woff2",
     "bytes": 6912,
     "sha256": "de7701e42cf1f4cf0b766c03fb27977207eee2f4fd5d76fa82188406da43ea4c",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Caligraphic-Bold.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Caligraphic-Bold.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Caligraphic-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Caligraphic-Regular.woff2",
     "bytes": 6908,
     "sha256": "5d53e70ad607c2352162dec9e0923fb54ecdafaccbf604cd8dcf7d00facb989b",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Caligraphic-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Caligraphic-Regular.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Fraktur-Bold.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Fraktur-Bold.woff2",
     "bytes": 11348,
     "sha256": "74444efd593c005e3f4573b44524704c0af0a937fe911cca9e94068d0d140d3f",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Fraktur-Bold.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Fraktur-Bold.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Fraktur-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Fraktur-Regular.woff2",
     "bytes": 11316,
     "sha256": "51814d270d06ff0255dba0799994fa4d8c84d11f09951d47595f4abb1f3602dc",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Fraktur-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Fraktur-Regular.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Main-Bold.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Main-Bold.woff2",
     "bytes": 25324,
     "sha256": "0f60d1b897938ec918c8ce073092411baf9438f6739465693ff18b0f9d20b021",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Main-Bold.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Main-Bold.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Main-BoldItalic.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Main-BoldItalic.woff2",
     "bytes": 16780,
     "sha256": "99cd42a3c072d918f2f44984a807cf7aa16e13545fd0875fc07c6c65f99e715b",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Main-BoldItalic.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Main-BoldItalic.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Main-Italic.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Main-Italic.woff2",
     "bytes": 16988,
     "sha256": "97479ca6cce906abc961ecac96faa5f9ca2e61b8e7670d475826bcdee9a7c267",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Main-Italic.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Main-Italic.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Main-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Main-Regular.woff2",
     "bytes": 26272,
     "sha256": "c2342cd8b869e01752a9321dc17213fc40d4d04c79688c1d43f2cf316abd7866",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Main-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Main-Regular.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Math-BoldItalic.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Math-BoldItalic.woff2",
     "bytes": 16400,
     "sha256": "dc47344dbb6cb5b655c8460d561f4df5f501b90c804ad3c6cec65fe322351ab1",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Math-BoldItalic.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Math-BoldItalic.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Math-Italic.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Math-Italic.woff2",
     "bytes": 16440,
     "sha256": "7af58c5ec8f132a2ddde9027c6d7814decce4d3b822a11192a42a20e2e973264",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Math-Italic.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Math-Italic.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_SansSerif-Bold.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_SansSerif-Bold.woff2",
     "bytes": 12216,
     "sha256": "e99ae51144bf1232efcc1bfe5add36262c6866b0faab24fa75740e1b98577a62",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_SansSerif-Bold.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_SansSerif-Bold.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_SansSerif-Italic.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_SansSerif-Italic.woff2",
     "bytes": 12028,
     "sha256": "00b26ac825e2095056396e0553b8ac26d3f8ad158c3826e28b4c45b385c4714a",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_SansSerif-Italic.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_SansSerif-Italic.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_SansSerif-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_SansSerif-Regular.woff2",
     "bytes": 10344,
     "sha256": "68e8c73ef42afd3ccec58bf0fba302cce448938e7fc020a5e31f8a952eee1342",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_SansSerif-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_SansSerif-Regular.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Script-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Script-Regular.woff2",
     "bytes": 9644,
     "sha256": "036d4e95149b69ff9bcc0cd55771efeb25ffa3947293e69acd78d5ac328c684b",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Script-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Script-Regular.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Size1-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Size1-Regular.woff2",
     "bytes": 5468,
     "sha256": "6b47c40166b6dbe21a5dfca7718413f2147fd2399be1ba605d8ad39cedf25dfe",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Size1-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Size1-Regular.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Size2-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Size2-Regular.woff2",
     "bytes": 5208,
     "sha256": "d04c54219f9eaec6d4d4fd42dfb28785975a4794d6b2fc71e566b9cd6db842dd",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Size2-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Size2-Regular.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Size3-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Size3-Regular.woff2",
     "bytes": 3624,
     "sha256": "73d591271b1604960cb10bb90fee021670af7297017e0e98480b332d11f51995",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Size3-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Size3-Regular.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Size4-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Size4-Regular.woff2",
     "bytes": 4928,
     "sha256": "a4af7d414440a1c1790825cfb700cf9cf43b0f2c4b04f0ebc523011ad9853ec0",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Size4-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Size4-Regular.woff2 for dist/math.css"
   },
   {
     "file": "KaTeX_Typewriter-Regular.woff2",
     "package": "katex",
-    "version": "0.19.0",
-    "source": "https://registry.npmjs.org/katex/-/katex-0.19.0.tgz",
-    "package_integrity": "sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q==",
+    "version": "0.19.1",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    "package_integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
     "member": "package/dist/fonts/KaTeX_Typewriter-Regular.woff2",
     "bytes": 13568,
     "sha256": "71d517d67827787cfabdf186914cc3358eda539e37931941f2b2fd4a21f68c0b",
-    "obtained": "npm pack katex@0.19.0 from the official registry; served at /ui/KaTeX_Typewriter-Regular.woff2 for dist/math.css"
+    "obtained": "katex@0.19.1 from the official registry; served at /ui/KaTeX_Typewriter-Regular.woff2 for dist/math.css"
   },
   {
     "file": "pele-LICENSE",
     "package": "pele",
-    "version": "1.9.0",
-    "source": "https://registry.npmjs.org/pele/-/pele-1.9.0.tgz",
-    "package_integrity": "sha512-KUmBt7P5JduVKQaP6FKfXiRgH3LBVIKsmdgPJZU7jD3ye6F+Z8fbms+OjivE7rWY09Qx+5X65VKe/9ywKFJ9Sw==",
+    "version": "1.13.0",
+    "source": "https://registry.npmjs.org/pele/-/pele-1.13.0.tgz",
+    "package_integrity": "sha512-Ie8UKY9x00MsuR3jO6AzUwzK2Z6MIV3Tf4EDdITiuk8Uaz8K7g0R082WqsqNaSU8DdgkrRvZThzhit83mi/uiw==",
     "member": "package/LICENSE",
     "bytes": 1934,
     "sha256": "311bccc30de6f7b9cbfb64232bb0c911ccb2191abe316550813ae25b2c7925b9",
-    "obtained": "npm pack pele@1.9.0 from the official registry (MIT, with the ISC notice of the Lucide icon its zoom controls draw); the renderer itself is bundled into dist/mermaid.js from the devDependency (^1.9.0) at the version package-lock.json locks; refresh this entry, the licence copy and NOTICE when that version changes"
+    "obtained": "pele@1.13.0 from the official registry (MIT, with the ISC notice of the Lucide icon its zoom controls draw); the renderer itself is bundled into dist/mermaid.js from the devDependency (^1.13.0) at the version bun.lock locks; refresh this entry, the licence copy and NOTICE when that version changes"
   }
 ]

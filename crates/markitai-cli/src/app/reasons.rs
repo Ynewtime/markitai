@@ -299,6 +299,42 @@ const RULES: &[(&str, &str)] = &[
         "所有抓取策略都没能读取这个网页：{}",
     ),
     (
+        "No running local browser with remote debugging enabled was found; open chrome://inspect/#remote-debugging in Chrome (or Edge) and enable remote debugging, then retry",
+        "未检测到已开启远程调试的本机浏览器；请在 Chrome（或 Edge）中打开 chrome://inspect/#remote-debugging 并启用远程调试，然后重试",
+    ),
+    (
+        "Cannot connect to local browser debugging port; verify chrome://inspect/#remote-debugging is enabled",
+        "无法连接本机浏览器远程调试端口；请确认已在 chrome://inspect/#remote-debugging 中启用远程调试",
+    ),
+    (
+        "Live browser connection was rejected or timed out; click Allow in the browser's remote debugging prompt and verify chrome://inspect/#remote-debugging is enabled",
+        "本机浏览器连接被拒绝或等待超时；请在浏览器的远程调试授权弹窗中点击“允许”，并确认已启用 chrome://inspect/#remote-debugging",
+    ),
+    (
+        "The open browser tab navigated away before extraction completed; retry to load in a background tab",
+        "已打开的浏览器标签页在提取完成前发生了跳转；请重试以在后台标签页中重新加载",
+    ),
+    (
+        "The open browser tab navigated away during extraction; retry to load in a background tab",
+        "已打开的浏览器标签页在提取过程中发生了跳转；请重试以在后台标签页中重新加载",
+    ),
+    (
+        "Browser tab cleanup did not confirm completion; the extracted page was kept.",
+        "浏览器临时标签页清理未收到完成确认；已保留提取到的页面内容。",
+    ),
+    (
+        "Browser tab cleanup did not confirm completion; the extracted PDF was kept.",
+        "浏览器临时标签页清理未收到完成确认；已保留提取到的 PDF 内容。",
+    ),
+    (
+        "The page navigated during extraction; discarded mismatched screenshot and kept the destination DOM.",
+        "提取过程中页面发生了跳转；已丢弃不匹配的截图并保留目标页面的内容。",
+    ),
+    (
+        "Browser page navigated during screenshot capture; retry to capture the destination page",
+        "截图过程中页面发生了跳转；请重试以截取目标页面",
+    ),
+    (
         "The {} service could not be reached: {}",
         "无法连接 {} 服务：{}",
     ),
@@ -795,6 +831,22 @@ const HINTS: &[(&str, &str)] = &[
         "a remote reader (defuddle.md, Jina Reader) may read it if you allow one: set fetch.remote_consent: always (markitai config set fetch.remote_consent always), or choose the defuddle or jina strategy for this conversion",
         "远程读取服务（defuddle.md、Jina Reader）在你允许后也许能读取它：设置 fetch.remote_consent: always（markitai config set fetch.remote_consent always），或为这次转换选择 defuddle 或 jina 策略",
     ),
+    (
+        "no local headless browser was available to retry this page (install one with 'markitai doctor --fix')",
+        "本机未安装无头浏览器，无法用浏览器重试该页面（可运行 'markitai doctor --fix' 一键安装）",
+    ),
+    (
+        "live browser attach fallback is enabled, but no running browser with remote debugging was found (enable remote debugging at chrome://inspect/#remote-debugging)",
+        "已开启本机浏览器附着回退，但未检测到开启远程调试的运行中浏览器（请在 Chrome 打开 chrome://inspect/#remote-debugging 启用远程调试）",
+    ),
+    (
+        "a running local browser with remote debugging was detected: retry with --attach fallback (or 'markitai config set fetch.playwright.attach fallback')",
+        "检测到本机已有开启远程调试的浏览器：可加上 --attach fallback 重试（或运行 'markitai config set fetch.playwright.attach fallback' 持久开启）",
+    ),
+    (
+        "or attach your running signed-in browser: enable remote debugging at chrome://inspect/#remote-debugging and run with --attach fallback (or 'markitai config set fetch.playwright.attach fallback')",
+        "或附着本机已登录浏览器：在 Chrome 打开 chrome://inspect/#remote-debugging 启用远程调试，然后加上 --attach fallback 重试（或运行 'markitai config set fetch.playwright.attach fallback'）",
+    ),
 ];
 
 /// `text` without the [`HINTS`] it ends with, and their Chinese in order.
@@ -1002,6 +1054,19 @@ mod tests {
             "OCR is required",
         ] {
             assert_eq!(localize(text), text);
+        }
+    }
+
+    #[test]
+    fn live_browser_attach_errors_translate_to_chinese() {
+        for english in [
+            "No running local browser with remote debugging enabled was found; open chrome://inspect/#remote-debugging in Chrome (or Edge) and enable remote debugging, then retry",
+            "Cannot connect to local browser debugging port; verify chrome://inspect/#remote-debugging is enabled",
+            "Live browser connection was rejected or timed out; click Allow in the browser's remote debugging prompt and verify chrome://inspect/#remote-debugging is enabled",
+        ] {
+            let zh = localize(english);
+            assert_ne!(zh, english, "expected Chinese translation for: {english}");
+            assert!(zh.contains("chrome://inspect/#remote-debugging"), "{zh}");
         }
     }
 }

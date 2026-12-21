@@ -3027,7 +3027,7 @@ fn extract_pages_inner(
         if page_ids.len() >= 16 || (page_ids.len() >= 4 && bytes.len() >= 64 * 1024) {
             crate::available_parallelism()
                 .min(if page_ids.len() >= 24 && bytes.len() <= 12 * 1024 * 1024 {
-                    6
+                    8
                 } else {
                     4
                 })
@@ -3102,49 +3102,21 @@ fn extract_pages_inner(
         inspections.insert(page.number, page.inspection);
     };
     if let Some(re_inspect_ids) = re_inspect_ids {
-        let re_workers = if re_inspect_ids.len() >= 4 {
-            crate::available_parallelism()
-                .min(4)
-                .min(re_inspect_ids.len().div_ceil(2))
-        } else {
-            1
-        };
-        if re_workers > 1 {
-            prepare_in_order(
-                &re_inspect_ids,
-                re_workers,
-                2.min(12 / re_workers - 1),
-                || {
-                    let mut reader = shared.map(pdf_inspector::LoadedPdf::page_run_reader);
-                    let inspect = &inspect_one;
-                    move |number, id| {
-                        let mut page = inspect(number, id);
-                        let runs = page.content.take().and_then(|content| {
-                            reader
-                                .as_mut()?
-                                .read(number, id, &content.streams, &content.operations)
-                        });
-                        (page, runs)
-                    }
-                },
-                |(page, runs)| {
-                    if let (Some(loaded), Some(runs)) = (shared, runs) {
-                        loaded.keep_prepared_runs(runs);
-                    }
-                    consume(page);
-                    Ok(())
-                },
-            )?;
-        } else {
-            for (&number, &id) in &re_inspect_ids {
-                consume(inspect_one(number, id));
-            }
+        // Re-inspect rewritten pages serially in physical page order so shared
+        // lopdf decompression-budget charges stay deterministic near exhaustion.
+        for (&number, &id) in &re_inspect_ids {
+            consume(inspect_one(number, id));
         }
     } else if parallel_workers > 1 {
+        let buffer = if parallel_workers > 6 {
+            0
+        } else {
+            2.min(12 / parallel_workers - 1)
+        };
         prepare_in_order(
             &page_ids,
             parallel_workers,
-            2.min(12 / parallel_workers - 1),
+            buffer,
             || {
                 let mut reader = shared.map(pdf_inspector::LoadedPdf::page_run_reader);
                 let inspect = &inspect_one;

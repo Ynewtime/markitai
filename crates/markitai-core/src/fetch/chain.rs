@@ -43,6 +43,7 @@ pub(super) struct Attempts<'a> {
 }
 
 const NO_BROWSER_FOR_ROUTE: &str = "No local browser (Chrome or Chromium) was found for a strategy order that needs one; install one or set MARKITAI_BROWSER_EXECUTABLE (see 'markitai doctor')";
+pub(super) const NO_BROWSER_FOR_REFUSAL: &str = "no local headless browser was available to retry this page (install one with 'markitai doctor --fix')";
 
 fn is_shell(outcome: &FetchOutcome) -> bool {
     matches!(&outcome.content, super::FetchContent::Document(document)
@@ -218,6 +219,9 @@ pub(super) fn run(steps: &[Step], attempts: Attempts<'_>) -> Result<FetchOutcome
         Some(error) if browser_missing && needs_javascript(&error) => {
             Error::Fetch(NO_BROWSER_FOR_JAVASCRIPT.into())
         }
+        Some(error) if browser_missing && browser_quality_failure(&error) => {
+            appended(error, NO_BROWSER_FOR_REFUSAL)
+        }
         Some(error) => error,
         // The site's refusal leads, then every service tried and why.
         None if turned_away && !attempts.what_works.is_empty() => {
@@ -298,6 +302,7 @@ mod tests {
             html_url: None,
             pdf: None,
             view: None,
+            authenticated: false,
         }
     }
 
@@ -710,5 +715,25 @@ mod tests {
             );
             assert!(!remote_may_help(&Error::Fetch(message.into())));
         }
+    }
+
+    #[test]
+    fn script_gated_verification_page_without_browser_suggests_doctor_fix() {
+        let bilibili =
+            url::Url::parse("https://www.bilibili.com/opus/1278577056406306839").unwrap();
+        let refusal = sites::Shown::html(
+            &bilibili,
+            r#"<title>验证码_哔哩哔哩</title><body><div id="risk-captcha-app"></div></body>"#,
+        )
+        .refusal()
+        .and_then(sites::Refusal::message)
+        .expect("Bilibili verification refusal");
+        let run = Run::new(Err(Error::Fetch(refusal.clone()))).ready(|_| Readiness::SkipAll(None));
+        let error = run.go(&DEFAULT).err().unwrap().to_string();
+        assert!(error.starts_with(&refusal), "{error}");
+        assert!(
+            error.contains(NO_BROWSER_FOR_REFUSAL),
+            "missing browser hint should suggest 'markitai doctor --fix': {error}"
+        );
     }
 }

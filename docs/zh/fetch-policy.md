@@ -19,7 +19,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://markitai.dev/setup.ps1 | iex"
 <details>
 <summary>不用安装脚本</summary>
 
-`markitai doctor --fix` 会把 Google 的 Chrome for Testing headless shell 下载到 `~/.markitai/browsers/native`（Windows ARM64 除外），全流程带文件锁、禁止重定向、严格体积上限校验（manifest 上限 `1 MiB`、压缩包 `512 MiB`、解压后 `1.5 GiB` / `16,384` 个条目）、CDP 启动自检与原子回执发布。若显式指定的 `MARKITAI_BROWSER_EXECUTABLE` 不可用，不会被静默替换。`markitai doctor` 会将浏览器启动探测缓存 7 天到 `doctor-chromium-launch.json`（macOS `.app` 包仅检查 `--version`；Windows 容忍首次启动杀软扫描变慢）。markitai 按以下顺序查找浏览器：`MARKITAI_BROWSER_EXECUTABLE`、它自己安装的浏览器、`PATH`、macOS 和 Windows 的常见位置（包括 Edge），最后是 Playwright 的浏览器目录（`PLAYWRIGHT_BROWSERS_PATH`，否则用它的默认缓存目录）。
+`markitai doctor --fix` 会把 Google 的 Chrome for Testing headless shell 下载到 `~/.markitai/browsers/native`（Windows ARM64 除外），全流程带文件锁、禁止重定向、严格体积上限校验（manifest 上限 `1 MiB`、压缩包 `512 MiB`、解压后 `1.5 GiB` / `16,384` 个条目）、CDP 启动自检与原子回执发布。若显式指定的 `MARKITAI_BROWSER_EXECUTABLE` 或 `fetch.playwright.executable_path` 不可用，不会被静默替换。`markitai doctor` 会将浏览器启动探测缓存 7 天到 `doctor-chromium-launch.json`（macOS `.app` 包仅检查 `--version`；Windows 容忍首次启动杀软扫描变慢）。markitai 按以下顺序查找浏览器：`MARKITAI_BROWSER_EXECUTABLE`、`fetch.playwright.executable_path`、它自己安装的浏览器、`PATH`、Windows 常见位置（包括 Edge），最后是 Playwright 的浏览器目录（`PLAYWRIGHT_BROWSERS_PATH`，否则用它的默认缓存目录）。在 macOS 上，隐式自动发现会跳过 `.app` 应用包（如 `/Applications/Google Chrome.app`），避免触发 macOS「已阻止修改 Mac 上的 App」拦截；推荐通过 `markitai doctor --fix` 或网页工作台「设置 → 配置」安装内置 Chrome Headless Shell，也可显式将 `fetch.playwright.executable_path`（或 `MARKITAI_BROWSER_EXECUTABLE`）指向 `/Applications/Google Chrome.app` 并在「系统设置 → 隐私与安全 → App 管理」中为 Markitai（或终端）开启授权。
 
 本地浏览器默认启用 Chromium 沙箱（Linux 拒绝以 root 运行，容器内请使用非 root 用户），也不会破解验证码或模拟人工交互。
 
@@ -104,8 +104,8 @@ markitai config set fetch.remote_consent always   # 1.x 默认就有的远程回
 | 站点 | 默认 `auto` | 处理方式 |
 |------|-------------|----------|
 | 掘金、CSDN、简书、博客园、SegmentFault、少数派、36氪、虎嗅、InfoQ、V2EX、dev.to、GitHub、HN、微博文章 | 静态抓取可用 | 内置[站点提取器](../html.md#reading-sites)自动清理正文 |
-| 微信公众号（`mp.weixin.qq.com`）、B站专栏/图文、开源中国、语雀、公开 Notion | 本机浏览器可用 | 安装 Chrome 后由 `auto` 自动切换 |
-| 知乎、豆瓣、今日头条、Reddit、Quora、Stack Overflow、Hashnode、Medium | 被拒（反爬/登录墙） | 在浏览器中保存 HTML（非 MHTML）后本地转换，或在 `fetch.playwright.cookies` 中配置自己的登录 cookie 并配合 `-s playwright`（cookie 绝不会发给静态 HTTP 或远程服务） |
+| 微信公众号（`mp.weixin.qq.com`）、开源中国、语雀、公开 Notion | 本机浏览器可用 | 安装 Chrome 后由 `auto` 自动切换 |
+| 知乎、豆瓣、B站专栏/图文、今日头条、Reddit、Quora、Stack Overflow、Hashnode、Medium | 被拒（反爬/验证码/登录墙） | 在 CLI 使用 `--attach fallback`，或在「设置 → 配置」开启「复用本机已登录浏览器」（`fetch.playwright.attach: "fallback"`，配合 Chrome 144+/Edge 的 `chrome://inspect/#remote-debugging`）、在 macOS 桌面端点击「在内置窗口打开并提取」、使用「设置 → 配置」里的零安装书签小工具（支持 Safari/Firefox/任意浏览器），或在浏览器中保存 HTML（非 MHTML）后本地转换，或在 `fetch.playwright.cookies` 中配置自己的登录 cookie 并配合 `-s playwright`（cookie 绝不会发给静态 HTTP 或远程服务） |
 
 ## 配置 {#configuration}
 
@@ -156,8 +156,9 @@ markitai config set fetch.remote_consent always   # 1.x 默认就有的远程回
 |--------|---------|-------------|
 | `session_mode` | `"isolated"` | `isolated`：每个页面新开一个浏览器上下文；`domain_persistent`：在一次运行内（一次 CLI 运行、一个 serve 任务、一个 MCP 连接）按域名复用 cookie 和存储 |
 | `session_ttl_seconds` | `600` | 持久会话保留时长（60–7200） |
+| `attach` | `"off"` | `"off"`、`"fallback"` 或 `"always"`：通过 `DevToolsActivePort`（`chrome://inspect/#remote-debugging`）直连正在运行的本机 Chrome/Edge/Brave/Arc，直接复用已登录会话与已打开标签页（无需导出 Cookie，也不会触发 macOS「App 管理」弹窗） |
 
-两次运行之间什么都不保留。登录用的 cookie 写在 `fetch.playwright.cookies` 里（[配置](./configuration.md#browser-settings)）；网络代理规则见[代理](./configuration.md#proxies)。
+无头浏览器会话在两次运行之间不保留任何状态；相对地，`fetch.playwright.attach` 会复用你正在运行的浏览器配置，macOS 桌面端内置提取窗口则使用独立持久化的 WebKit 会话。无头浏览器使用的登录 cookie 写在 `fetch.playwright.cookies` 里（[配置](./configuration.md#browser-settings)）；网络代理规则见[代理](./configuration.md#proxies)。
 
 ## 静态抓取
 

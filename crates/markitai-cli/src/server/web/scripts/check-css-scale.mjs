@@ -2,7 +2,7 @@
 // three durations (plus the spinner loops), two shadows, and the reset.
 // Values come from the token block itself; a new value needs a token first.
 //
-//   node scripts/check-css-scale.mjs [path/to/app.css]
+//   bun scripts/check-css-scale.mjs [path/to/app.css]
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 

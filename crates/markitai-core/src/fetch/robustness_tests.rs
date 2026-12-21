@@ -41,6 +41,7 @@ fn stub(markdown: &str) -> FetchOutcome {
         html_url: None,
         pdf: None,
         view: None,
+        authenticated: false,
     }
 }
 
@@ -624,16 +625,16 @@ fn a_verification_page_goes_to_the_browser_and_is_named_when_nothing_better_come
     // The browser is asked, as for any page a static client cannot read.
     let rendered = auto_result(Err(verification()), || true, |_| Ok(stub("the article"))).unwrap();
     assert_eq!(rendered.document().markdown, "the article");
-    // Without a browser the failure names the site and what works.
+    // Without a browser the failure names the site, what works, and how to install a local browser.
     let Error::Fetch(failed) = auto_result(Err(verification()), || false, |_| panic!("no browser"))
         .err()
         .unwrap()
     else {
         panic!("not a fetch failure");
     };
-    assert!(
-        failed.starts_with("WeChat served a verification page instead of the content"),
-        "{failed}"
+    assert_eq!(
+        failed,
+        format!("{message}; {}", chain::NO_BROWSER_FOR_REFUSAL)
     );
     // A site that refuses the browser as well keeps its own message.
     let Error::Fetch(refused) = auto_result(Err(verification()), || true, |_| Err(verification()))
@@ -642,7 +643,7 @@ fn a_verification_page_goes_to_the_browser_and_is_named_when_nothing_better_come
     else {
         panic!("not a fetch failure");
     };
-    assert_eq!(refused, failed);
+    assert_eq!(refused, message);
     // A browser that fails in its own way is reported after the site's message,
     // not instead of it.
     let Error::Fetch(both) = auto_result(
@@ -661,7 +662,7 @@ fn a_verification_page_goes_to_the_browser_and_is_named_when_nothing_better_come
     assert_eq!(
         both,
         format!(
-            "{failed}; the local browser failed as well (Chromium protocol rejected Runtime.evaluate)"
+            "{message}; the local browser failed as well (Chromium protocol rejected Runtime.evaluate)"
         )
     );
     // A browser refusal that names the site and its status stands on its own.
@@ -953,4 +954,42 @@ fn refresh_content_is_read_as_the_html_standard_reads_it() {
     ] {
         assert_eq!(target(refused), None, "{refused:?}");
     }
+}
+
+#[test]
+fn cloudflare_503_challenges_trigger_attach_fallback_but_ordinary_503_does_not() {
+    let url = Url::parse("https://example.org/article").unwrap();
+    let ordinary = http_failure(
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        &url,
+        &Evidence::default(),
+    );
+    assert!(
+        !should_attach_fallback(&ordinary),
+        "ordinary 503 must not trigger attach fallback: {ordinary}"
+    );
+
+    let cf_503 = http_failure(
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        &url,
+        &Evidence {
+            cloudflare_challenge: true,
+            said: None,
+        },
+    );
+    assert!(
+        should_attach_fallback(&cf_503),
+        "explicit Cloudflare 503 challenge must trigger attach fallback: {cf_503}"
+    );
+
+    let browser_503_challenge = browser_failure(
+        "https://example.org/article",
+        Error::Fetch("Browser navigation returned HTTP 503 (bot challenge)".into()),
+    );
+    assert!(
+        should_attach_fallback(&browser_503_challenge),
+        "browser 503 interstitial challenge must trigger attach fallback: {browser_503_challenge}"
+    );
 }

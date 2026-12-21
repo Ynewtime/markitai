@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { imagePages, locate, pairBlocks, targetsOf, type PageLines, type Target } from "./compare.ts";
+import { imagePages, locate, pageBlocks, pairBlocks, pairElements, targetsOf, textWithoutFootnotes, type PageLines, type Target } from "./compare.ts";
 
 test("headerless horizontal-rule tables match every wrapped cell without cross-column bleed", () => {
   // Layout modelled on arXiv 1705.08807 page 13 Table S4:
@@ -224,19 +224,127 @@ test("imagePages understands both <!-- page: N --> and <!-- Page number: N --> m
   ]);
 });
 
-test("CompareView and PdfViewer prevent reverse-hover scroll loops, enable desktop click focus, and sync outline picks", () => {
+test("CompareView and PdfViewer separate hover highlighting from explicit activation across every view (#24)", () => {
   const compare = readFileSync(new URL("../components/compare-view.tsx", import.meta.url), "utf8");
   const pdf = readFileSync(new URL("../components/pdf-viewer.tsx", import.meta.url), "utf8");
   const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8");
   assert.match(compare, /const cell = raw\?\.closest\?\.\("td, th"\);/);
   assert.match(compare, /pickMarkdown\(event, true\)/);
+  assert.match(compare, /const onOriginalActivate = \(id: string\) => \{\s*setHover\(linkOf\(id, "original", true\)\);\s*\};/);
+  assert.match(compare, /if \(!hover \|\| hover\.source !== "original" \|\| !hover\.focus\) return;\s*reveal\(hover\.id\);/);
+  // Every original view gates scrolling on explicit `hover.focus` and propagates `onActivate` on click/tap.
+  assert.match(compare, /if \(!hover \|\| hover\.source === "original" \|\| !hover\.focus\) return;/);
+  assert.match(compare, /if \(hover\?\.source !== "original" && hover\?\.focus\)/);
+  assert.match(compare, /hover && hover\.source !== "original" && hover\.focus \? pairs\.get\(hover\.id\)/);
+  assert.match(compare, /if \(hot === undefined \|\| hover\?\.source === "original" \|\| !hover\?\.focus\) return;/);
+  assert.match(compare, /onActivate=\{onOriginalActivate\}/);
   assert.match(compare, /onOutlinePick=\{onOutlinePick\}/);
   assert.match(compare, /reveal\(match\.target\.id, "top"\)/);
   assert.match(compare, /requestAnimationFrame\(\(\) =>\s*requestAnimationFrame\(/);
   assert.match(compare, /inline: "nearest"/);
-  assert.match(pdf, /if \(!hover \|\| hover\.source === "original"\) return;/);
-  assert.match(pdf, /onClick=\{\(event\) => \{\s*event\.stopPropagation\(\);\s*onHover\(target\.id\);/);
+  assert.match(pdf, /if \(!hover \|\| hover\.source === "original" \|\| !hover\.focus\) return;/);
+  assert.match(pdf, /onClick=\{\(event\) => \{\s*event\.stopPropagation\(\);\s*if \(onActivate\) onActivate\(target\.id\);/);
   assert.match(pdf, /onOutlinePick\?\.\(\{ page, title, targetId \}\)/);
   assert.match(css, /\.omark\.is-table\s*\{\s*z-index:\s*1;/);
   assert.match(css, /\.omark\.is-cell\s*\{\s*z-index:\s*2;/);
+});
+
+test("Compare normalizes citation superscripts consistently across headings, tables, paragraphs, and preserves code (#25)", () => {
+  type StubNode = {
+    nodeType: number;
+    nodeValue?: string;
+    tagName?: string;
+    id?: string;
+    classList?: { contains: (cls: string) => boolean };
+    childNodes?: StubNode[];
+    cells?: StubNode[];
+    rows?: StubNode[];
+    tHead?: { rows: StubNode[] } | null;
+    tBodies?: { rows: StubNode[] }[];
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => StubNode | null;
+    querySelector?: (selector: string) => StubNode | null;
+    readonly textContent: string;
+  };
+  const txt = (value: string): StubNode => ({ nodeType: 3, nodeValue: value, textContent: value });
+  const el = (
+    tag: string,
+    children: StubNode[] = [],
+    opts: { cls?: string[]; id?: string; attrs?: Record<string, string>; closestMatch?: Set<string> } = {},
+  ): StubNode => {
+    const classes = new Set(opts.cls ?? []);
+    const node: StubNode = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: opts.id ?? "",
+      classList: { contains: (c: string) => classes.has(c) },
+      childNodes: children,
+      getAttribute: (name: string) => opts.attrs?.[name] ?? null,
+      closest: (selector: string) => {
+        for (const part of selector.split(",").map((s) => s.trim())) {
+          if (opts.closestMatch?.has(part)) return node;
+        }
+        return null;
+      },
+      querySelector: () => null,
+      get textContent() {
+        return children.map((c) => c.textContent).join("");
+      },
+    };
+    return node;
+  };
+
+  // Markdown heading with rendered footnote ref: `<h2>Intro<sup class="fn-ref"><a>1</a></sup></h2>`
+  const mdHeading = el("h2", [txt("Intro"), el("sup", [el("a", [txt("1")])], { cls: ["fn-ref"] })]);
+  // Markdown table cell with rendered footnote ref: `<td>Value<sup class="fn-ref"><a>2</a></sup></td>`
+  const mdCell = el("td", [txt("Value"), el("sup", [el("a", [txt("2")])], { cls: ["fn-ref"] })]);
+  const mdRow = { ...el("tr", [mdCell]), cells: [mdCell] };
+  const mdTable = { ...el("table", [mdRow]), tHead: null, tBodies: [{ rows: [mdRow] }], rows: [mdRow] };
+  // Paragraph with literal `[^1]` inside `<code>` and a footnote ref outside code
+  const mdPara = el("p", [
+    txt("Use "),
+    el("code", [txt("[^1]")]),
+    txt(" syntax"),
+    el("sup", [el("a", [txt("1")])], { cls: ["fn-ref"] }),
+  ]);
+  // Code block `<pre><code>example [^1]</code></pre>` must preserve `[^1]` verbatim
+  const mdPre = el("pre", [el("code", [txt("example [^1]")])]);
+  // Inner paragraph inside `<div class="fn-def">` must be skipped as a Compare target
+  const mdFnDefPara = el("p", [txt("1. Footnote body")], { closestMatch: new Set([".fn-def"]) });
+
+  const mdTargets = targetsOf({
+    querySelectorAll: () => [mdHeading, mdTable, mdPara, mdPre, mdFnDefPara],
+  } as unknown as ParentNode);
+
+  const headingTarget = mdTargets.find((t) => t.target.kind === "heading");
+  const cellTarget = mdTargets.find((t) => t.target.kind === "cell");
+  const blockTargets = mdTargets.filter((t) => t.target.kind === "block");
+  assert.deepEqual(headingTarget?.target.text, ["Intro"]);
+  assert.deepEqual(cellTarget?.target.text, ["Value"]);
+  assert.deepEqual(
+    blockTargets.map((b) => b.target.text[0]),
+    ["Use [^1] syntax", "example [^1]"],
+  );
+
+  // Original HTML heading with Wikipedia `<sup class="reference">[1]</sup>` pairs cleanly in pageBlocks + pairBlocks.
+  const origHeading = el("h2", [txt("Intro"), el("sup", [txt("[1]")], { cls: ["reference"] })]);
+  const origPre = el("pre", [el("code", [txt("example [^1]")])]);
+  const origBlocks = pageBlocks({
+    querySelectorAll: () => [origHeading, origPre],
+  } as unknown as ParentNode);
+  assert.equal(origBlocks[0]?.block.text, "Intro");
+  assert.equal(origBlocks[1]?.block.text, "example [^1]");
+  const pairedFrame = pairBlocks(
+    mdTargets.map((t) => t.target),
+    origBlocks.map((b) => b.block),
+  );
+  assert.equal(pairedFrame.get(headingTarget!.target.id), 0);
+
+  // Sanitized HtmlOriginal (classes/ids stripped -> `<h2>Intro<sup><span>[1]</span></sup></h2>`) also pairs cleanly in pairElements.
+  const sanitizedHeading = el("h2", [txt("Intro"), el("sup", [el("span", [txt("[1]")])])]);
+  assert.equal(textWithoutFootnotes(sanitizedHeading as unknown as Element), "Intro");
+  const pairedHtml = pairElements(mdTargets, {
+    querySelectorAll: (selector: string) => (selector.includes("h1") ? [sanitizedHeading] : []),
+  } as unknown as ParentNode);
+  assert.equal(pairedHtml.get(headingTarget!.target.id), sanitizedHeading as unknown as HTMLElement);
 });

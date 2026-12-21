@@ -223,7 +223,7 @@ fn target(element: ElementRef<'_>) -> bool {
         || styled_block(element)
         || blob_table(element)
 }
-fn explicit_wrapper(element: ElementRef<'_>) -> bool {
+pub(super) fn explicit_wrapper(element: ElementRef<'_>) -> bool {
     matches!(element.value().name(), "div" | "figure" | "table" | "code")
         && (any_class(
             element,
@@ -307,7 +307,7 @@ fn language_label(raw: &str) -> Option<String> {
     )
     .then(|| name.to_owned())
 }
-fn safe_language(raw: &str) -> Option<String> {
+pub(super) fn safe_language(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty()
         || raw.len() > 64
@@ -320,7 +320,12 @@ fn safe_language(raw: &str) -> Option<String> {
     Some(language_label(raw).unwrap_or_else(|| raw.to_ascii_lowercase()))
 }
 fn language_attribute(element: ElementRef<'_>) -> Option<String> {
-    for key in ["data-language", "data-lang", "language"] {
+    for key in [
+        "data-code-block-lang",
+        "data-language",
+        "data-lang",
+        "language",
+    ] {
         if let Some(value) = element.value().attribute(key).and_then(safe_language) {
             return Some(value);
         }

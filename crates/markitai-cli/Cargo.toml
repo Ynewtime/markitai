@@ -40,7 +40,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 clap = { version = "4", features = ["derive", "wrap_help"] }
 globset = "0.4"
-walkdir = "2"
+walkdir = "3"
 yaml_serde = "0.10.7"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 md-5 = "0.11"
@@ -52,13 +52,13 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "time", "fs", "io-std", "io-util", "macros"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 url = "2"
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # The same backend as zip: no new code. Decompresses the gzip-embedded web assets.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # The update check and `markitai update` (src/update/): the core's client, and
 # the release archive formats the setup scripts read (tar.gz, and zip above).
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking"] }
-tar = { version = "0.4.46", default-features = false }
+tar = { version = "0.4.47", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -73,6 +73,6 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
 # tests/update.rs builds the fake release's archive and SHA256SUMS.
-tar = { version = "0.4.46", default-features = false }
+tar = { version = "0.4.47", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 sha2 = "0.11"

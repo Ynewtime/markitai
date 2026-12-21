@@ -150,12 +150,18 @@ pub(super) fn run(
         }
     }
     let (browser, office) = std::thread::scope(|scope| {
-        let browser = scope.spawn(markitai_core::browser_diagnostic);
+        let browser = scope.spawn(|| markitai_core::browser_diagnostic_for(cfg));
         let office = scope.spawn(markitai_core::office_diagnostic);
         (browser.join(), office.join())
     });
     let mut browser = browser.map_err(|_| runtime("Browser diagnostic did not complete"))?;
     let office = office.map_err(|_| runtime("Office diagnostic did not complete"))?;
+    let explicit_config_browser = std::env::var_os("MARKITAI_BROWSER_EXECUTABLE")
+        .is_none_or(|value| value.is_empty())
+        && cfg
+            .pointer("/fetch/playwright/executable_path")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
     // Slow to start is not missing: nothing to install.
     let slow = matches!(&browser, Err(error) if error.to_string().contains(markitai_core::BROWSER_SLOW_TO_START));
     let repair_missing = fix && !slow && !matches!(&browser, Ok(Some(_)));
@@ -170,7 +176,14 @@ pub(super) fn run(
             "Installing the official Chrome headless shell in the private Markitai home...",
             "正在 Markitai 私有目录中安装官方 Chrome headless shell……"
         );
-        match markitai_core::install_browser() {
+        let install_result = if explicit_config_browser {
+            Err(markitai_core::Error::Conversion(
+                "Browser installation: fetch.playwright.executable_path is explicitly configured; repair that path or set it to null; no installer was started".into(),
+            ))
+        } else {
+            markitai_core::install_browser()
+        };
+        match install_result {
             Ok(path) => {
                 let shown = path.display();
                 say!(
@@ -795,7 +808,9 @@ fn checks(
             .as_deref()
             .is_some_and(markitai_core::browser_diagnostic_leaves_app_untouched)
     {
-        browser.message = "Installed browser app found (version check only)".into();
+        browser.message =
+            "Explicitly configured browser app found (version check only; requires macOS App Management permission)"
+                .into();
     }
     let strategy = cfg
         .pointer("/fetch/strategy")
@@ -816,15 +831,21 @@ fn checks(
                     .is_some_and(|value| !value.is_empty())))
         || config::enabled(cfg, "/screenshot/enabled")
         || config::enabled(cfg, "/screenshot/screenshot_only");
+    let explicit_env = std::env::var_os("MARKITAI_BROWSER_EXECUTABLE").filter(|v| !v.is_empty());
+    let explicit_cfg = cfg
+        .pointer("/fetch/playwright/executable_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     // Installed and launching, only slowly the first time: a configured
     // browser workflow is not blocked by it, and doctor is run again.
     if browser.message == markitai_core::BROWSER_SLOW_TO_START {
         browser.required = false;
         browser.fix = vec![Fix::text(SLOW_START_HINT), Fix::command("markitai doctor")];
     // An explicit executable replaces discovery, and --fix will not replace it,
-    // so a failed check must point at the variable rather than suggest --fix.
+    // so a failed check must point at the setting rather than suggest --fix.
     } else if browser.status != "ok"
-        && let Some(explicit) = std::env::var_os("MARKITAI_BROWSER_EXECUTABLE")
+        && let Some(explicit) = explicit_env
     {
         if browser.status == "missing" {
             browser.message = format!(
@@ -833,15 +854,42 @@ fn checks(
             );
         }
         browser.install_hint = "MARKITAI_BROWSER_EXECUTABLE is set, so only that path is tried and doctor --fix will not replace it: point it at a working Chrome/Chromium executable, or unset it to use an installed browser or markitai doctor --fix".into();
+    } else if browser.status != "ok"
+        && let Some(explicit) = explicit_cfg
+    {
+        if browser.status == "missing" {
+            browser.message = format!(
+                "fetch.playwright.executable_path does not name an executable file: {explicit}"
+            );
+        }
+        browser.install_hint = "fetch.playwright.executable_path is set, so only that path is tried and doctor --fix will not replace it: point it at a working Chrome/Chromium executable or macOS .app bundle, or set it to null to use markitai doctor --fix".into();
     } else if browser.status != "ok" {
         browser.fixable = Some(true);
-        browser.fix = vec![
-            Fix::text("Install the official headless shell:"),
-            Fix::command("markitai doctor --fix"),
-            Fix::text(
-                "or set MARKITAI_BROWSER_EXECUTABLE to an installed Chrome/Chromium executable.",
-            ),
-        ];
+        let macos_apps = cfg!(target_os = "macos")
+            && !markitai_core::browser_status(cfg).detected_apps.is_empty();
+        if macos_apps {
+            if browser.status == "missing" {
+                browser.message = "No standalone headless browser installed (macOS .app browsers require explicit configuration and App Management permission)".into();
+            }
+            browser.install_hint = "Run markitai doctor --fix to install Chrome Headless Shell, or set fetch.playwright.executable_path (or MARKITAI_BROWSER_EXECUTABLE) to a local .app browser and grant App Management permission in macOS System Settings".into();
+            browser.fix = vec![
+                Fix::text(
+                    "Install the official headless shell (recommended on macOS; no App Management permission needed):",
+                ),
+                Fix::command("markitai doctor --fix"),
+                Fix::text(
+                    "or set fetch.playwright.executable_path (or MARKITAI_BROWSER_EXECUTABLE) to /Applications/Google Chrome.app and grant App Management permission in macOS System Settings.",
+                ),
+            ];
+        } else {
+            browser.fix = vec![
+                Fix::text("Install the official headless shell:"),
+                Fix::command("markitai doctor --fix"),
+                Fix::text(
+                    "or set MARKITAI_BROWSER_EXECUTABLE to an installed Chrome/Chromium executable.",
+                ),
+            ];
+        }
     }
     browser.fixable.get_or_insert(false);
     result.insert("playwright", browser);

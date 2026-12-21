@@ -159,6 +159,15 @@ test("the English phrases recognized here are still the ones the core and the se
     "LLM request timed out",
     "LLM request failed",
     "HTTP {}",
+    "served a verification page",
+    "served a login page",
+    "instead of the content",
+    "HTML challenge page cannot be extracted",
+    "Cloudflare bot check",
+    "open the page in your browser and save it",
+    "No running local browser with remote debugging enabled was found",
+    "Live browser connection was rejected or timed out",
+    "Cannot connect to local browser debugging port",
     "Remote fetching is disabled by policy",
     "URL returned no extractable content",
     "Model connection test timed out",
@@ -219,6 +228,58 @@ test("item errors are localized by code or shape, keeping the original wording",
   assert.equal(unsupported.formats, ".csv .docx");
   assert.equal(itemErrorText("zh", { error: "HTTP 404", kind: "url" }).text, "网页不存在（HTTP 404）。");
   assert.equal(itemErrorText("zh", { error: "x", error_code: "conversion_error" }).text, "无法转换这个文档。请确认原文件能正常打开，具体原因见错误详情。");
+});
+
+test("site verification, login, Cloudflare, and anti-bot fetch refusals show actionable localized messages", () => {
+  const cases: [string, keyof typeof MESSAGES_EN, Record<string, string>?][] = [
+    [
+      "Bilibili served a verification page instead of the content: it shows a captcha to clients that do not run its scripts; open the page in your browser and save it (File > Save Page As…, 'Webpage, HTML Only'), then convert the saved file",
+      "errPageVerification",
+    ],
+    [
+      "HTML challenge page cannot be extracted; browser challenge fallback is not implemented",
+      "errPageVerification",
+    ],
+    [
+      "X served a login page instead of the content: it requires signing in to view restricted posts; open the page in your browser and save it (File > Save Page As…, 'Webpage, HTML Only'), then convert the saved file",
+      "errPageLogin",
+    ],
+    [
+      "HTTP 403 for https://medium.com/@a/b: Medium refuses automated clients behind a Cloudflare bot check; open the page in your browser and save it (File > Save Page As…, 'Webpage, HTML Only'), then convert the saved file",
+      "errPageCloudflare",
+      { status: "403" },
+    ],
+    [
+      "HTTP 403 for https://www.zhihu.com/question/1: Zhihu refuses automated clients; open the page in your browser and save it (File > Save Page As…, 'Webpage, HTML Only'), then convert the saved file",
+      "errPageAntiBotHttp",
+      { status: "403" },
+    ],
+    [
+      "Medium refuses automated clients behind a Cloudflare bot check; open the page in your browser and save it (File > Save Page As…, 'Webpage, HTML Only'), then convert the saved file; the remote services tried failed (HTTP 502)",
+      "errPageAntiBot",
+    ],
+    [
+      "HTTP 403 for https://example.com/private: the site refused access; it may block automated clients or need a login",
+      "errPageDenied",
+      { status: "403" },
+    ],
+    [
+      "No running local browser with remote debugging enabled was found; open chrome://inspect/#remote-debugging in Chrome (or Edge) and enable remote debugging, then retry",
+      "errLiveBrowserMissing",
+    ],
+    [
+      "Live browser connection was rejected or timed out; click Allow in the browser's remote debugging prompt and verify chrome://inspect/#remote-debugging is enabled",
+      "errLiveBrowserRejected",
+    ],
+  ];
+  for (const [error, key, values] of cases) {
+    for (const locale of ["en", "zh", "ja"] as const) {
+      const result = itemErrorText(locale, { error, error_code: "fetch_error", kind: "url" });
+      assert.equal(result.text, message(locale, key, values), `${locale}: ${error}`);
+      assert.equal(result.detail, error, `${locale}: detail kept`);
+      assert.notEqual(result.text, MESSAGES[locale].errFetch, `${locale}: must not fall back to generic errFetch`);
+    }
+  }
 });
 
 test("current portable OCR errors explain the right recovery and keep the original detail", () => {
@@ -370,6 +431,9 @@ test("only missing-model and download OCR errors can retry an unsupported item",
   for (const error of [
     "Local OCR needs the model ppocrv6-det-small, which is not installed: run `markitai doctor --fix` where the network is reachable",
     "Local OCR download of ppocrv6-det-small failed (official download could not be reached); any existing damaged file was kept: run `markitai doctor --fix`",
+    "Chromium is not installed; run 'markitai doctor --fix' to install Chrome Headless Shell",
+    "The page needs JavaScript, and no local browser (Chrome or Chromium) was found; install one or set MARKITAI_BROWSER_EXECUTABLE (see 'markitai doctor')",
+    "fetch.playwright.executable_path is /Applications/Missing.app, which is not an executable file; point it at Chrome",
   ]) {
     assert.equal(isUnsupported({ error, error_code: "unsupported" }), false, error);
   }

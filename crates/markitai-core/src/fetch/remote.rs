@@ -66,7 +66,7 @@ pub(crate) struct Services<'a> {
     /// Confirms through a public resolver, after consent, that a host
     /// answered with Fake-IP addresses is public.
     pub public_dns: fn(&Url) -> Result<()>,
-    pub browser_ready: fn() -> bool,
+    pub browser_ready: fn(&Value) -> bool,
     pub limits: &'a Limits,
     pub slots: &'a Slots,
     pub gate: &'a Gate,
@@ -102,7 +102,7 @@ impl Services<'static> {
             private_name: super::policy::private_name,
             public_addresses: super::public_addresses,
             public_dns: super::public_dns,
-            browser_ready: crate::browser::available,
+            browser_ready: crate::browser::available_for,
             limits: &LIMITS,
             slots: &SLOTS,
             gate: Gate::installed(),
@@ -144,7 +144,7 @@ impl Fixture {
             private_name: |_| false,
             public_addresses: |_| Ok(false),
             public_dns: |_| Ok(()),
-            browser_ready: || false,
+            browser_ready: |_| false,
             limits: &self.limits,
             slots: &self.slots,
             gate: &self.gate,
@@ -393,6 +393,7 @@ pub(crate) fn outcome(document: Document) -> FetchOutcome {
         html_url: None,
         pdf: None,
         view: None,
+        authenticated: false,
     }
 }
 

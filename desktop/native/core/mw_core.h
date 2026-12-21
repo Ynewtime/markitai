@@ -370,6 +370,10 @@ typedef struct {
     const char *update_ok;
     const char *update_now;
     const char *update_download;
+    const char *update_ready_fmt;
+    const char *update_ready_detail;
+    const char *update_restart_now;
+    const char *update_later;
     const char *update_downloaded_fmt;
     const char *update_downloaded_detail;
     const char *update_failed_title;
@@ -378,6 +382,11 @@ typedef struct {
     const char *update_err_mount;
     const char *update_err_verify;
     const char *update_err_install;
+
+    /* Interactive browser relay window */
+    const char *relay_title;
+    const char *relay_extract;
+    const char *relay_extracting;
 } mw_texts_t;
 
 const mw_texts_t *mw_texts_for(mw_lang_t lang);

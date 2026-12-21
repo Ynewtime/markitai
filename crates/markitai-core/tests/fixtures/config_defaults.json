@@ -121,7 +121,9 @@
       "reject_resource_patterns": null,
       "extra_http_headers": null,
       "user_agent": null,
-      "http_credentials": null
+      "http_credentials": null,
+      "executable_path": null,
+      "attach": "off"
     },
     "jina": {
       "api_key": null,

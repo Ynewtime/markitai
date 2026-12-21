@@ -26,12 +26,15 @@ import sys
 import threading
 import time
 
-from ci_packages import npm_command
 from isolation import isolated_env
 from web_deps import WEB, stale_web_dependencies
 
 # Each interpreter names its own executable.
-PROBES = {"python3": ["-c", "import sys; print(sys.executable)"], "node": ["-p", "process.execPath"]}
+PROBES = {
+    "python3": ["-c", "import sys; print(sys.executable)"],
+    "bun": ["-e", "console.log(process.execPath)"],
+    "node": ["-p", "process.execPath"],
+}
 # The workspace crates with Rust tests (ordered for deterministic CLI flags).
 # Targeting these explicitly instead of `--workspace` avoids unifying `pyo3`
 # (`markitai-python`) and `napi` (`markitai-node`), which have no Rust tests
@@ -65,30 +68,26 @@ def unshimmed_path(path):
 
 
 def install_web_dependencies(root, environment):
-    """Run `npm ci` for the workbench when its packages differ from package-lock.json.
+    """Run `bun install --frozen-lockfile` for the workbench when its packages differ from bun.lock.
 
     The workbench tests import them (Preact, Pele), so a checkout that has never
-    run `npm ci`, or ran it before the lockfile changed, would otherwise fail
-    them with module-not-found errors. Without Node the web tests skip.
+    run `bun install`, or ran it before the lockfile changed, would otherwise fail
+    them with module-not-found errors. Without Bun the web tests skip.
     """
-    node = shutil.which("node", path=environment["PATH"])
-    stale = stale_web_dependencies(WEB) if node else []
+    bun = shutil.which("bun", path=environment["PATH"])
+    stale = stale_web_dependencies(WEB) if bun else []
     if not stale:
         return 0
     where = WEB.relative_to(root).as_posix()
     more = f" and {len(stale) - 1} more" if len(stale) > 1 else ""
-    print(f"check.py: {where}/node_modules differs from package-lock.json ({stale[0]}{more}); running npm ci",
-          flush=True)
-    npm = shutil.which("npm", path=environment["PATH"])
-    if not npm:
-        print(f"check.py: npm is not on PATH; install Node.js with npm, or run `npm ci` in {where}", file=sys.stderr)
-        return 1
-    result = subprocess.run([*npm_command(npm, node), "ci"], cwd=WEB, env=environment, stdout=subprocess.PIPE,
+    print(f"check.py: {where}/node_modules differs from bun.lock ({stale[0]}{more}); "
+          "running bun install --frozen-lockfile", flush=True)
+    result = subprocess.run([bun, "install", "--frozen-lockfile"], cwd=WEB, env=environment, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     if result.stdout:
         print(result.stdout, end="", flush=True)
     if result.returncode:
-        print(f"check.py: npm ci failed in {where} (exit {result.returncode})", file=sys.stderr)
+        print(f"check.py: bun install --frozen-lockfile failed in {where} (exit {result.returncode})", file=sys.stderr)
     return result.returncode
 
 
@@ -524,9 +523,9 @@ def main(argv=None):
                                                    "-D", "warnings"), None))
     background = [("cargo fmt", command("cargo", "fmt", "--all", "--check", quiet=True), None)] if rust else []
     background += [
-        # The helper tests include the workbench's, which need its locked npm packages.
-        ("npm ci", lambda: install_web_dependencies(root, environment), None),
-        ("helper tests", lambda: helper_tests(root, environment), "npm ci"),
+        # The helper tests include the workbench's, which need its locked Bun packages.
+        ("bun install", lambda: install_web_dependencies(root, environment), None),
+        ("helper tests", lambda: helper_tests(root, environment), "bun install"),
     ]
     return run_lanes(foreground, background)
 

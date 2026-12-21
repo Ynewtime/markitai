@@ -93,6 +93,15 @@ export const ja: Record<MessageKey, string> = {
     "設定は保存されましたが、ディスクに確実に書き込まれたことをサービスで確認できませんでした。次の変更の前に、設定を再読み込みしてください。",
   errConfigTooLarge: "設定が上限の 8 MiB を超えてしまいます。",
   errNoModel: "モデルが設定されていません。設定でモデルを追加するか、MODEL とプロバイダーの API キーを設定してください。",
+  errBrowserMissing: "このページにはローカルブラウザーが必要です。「設定 → 設定」で Chrome Headless Shell をインストールするか、ローカルのブラウザーアプリを選択して許可してください。",
+  errLiveBrowserMissing:
+    "リモートデバッグが有効なローカルブラウザーが見つかりませんでした。Chrome または Edge で chrome://inspect/#remote-debugging を開いて有効にしてから再試行してください。",
+  errLiveBrowserRejected:
+    "実行中のブラウザーに接続できませんでした。ブラウザーのリモートデバッグ許可ダイアログで「許可」をクリックし、chrome://inspect/#remote-debugging が有効であることを確認してください。",
+  errBrowserInstallInProgress: "Chrome Headless Shell はすでにインストール中です。",
+  errBrowserInstallFailed: "Chrome Headless Shell をインストールできませんでした。ネットワークやプロキシを確認して再試行してください。",
+  errUnsupportedPlatform: "この操作は macOS でのみ利用できます。",
+  errClientNotTrusted: "この操作はローカルのループバック接続からのみ許可されています。",
   errOcrUnavailable: "このシステムでは、ローカル OCR を利用できません。",
   errOcrVisionSelection:
     "この設定では macOS Vision が選択されていますが、macOS 11 以降が必要です。MARKITAI_OCR_BACKEND の設定を解除するか paddle を選んでから、サービスを再起動してください。",
@@ -128,6 +137,16 @@ export const ja: Record<MessageKey, string> = {
   errTooLarge: "入力がサポートされている上限（{limit}）を超えています。",
   errPageNotFound: "ページが見つかりませんでした（HTTP {status}）。",
   errPageDenied: "ウェブサイトがアクセスを拒否しました（HTTP {status}）。",
+  errPageVerification:
+    "ウェブサイトが本文ではなく認証ページまたは CAPTCHA を返しました。ブラウザーでページを HTML として保存し、ローカルファイルを変換してください。",
+  errPageLogin:
+    "このページの閲覧にはログインが必要です。ブラウザーでページを HTML として保存して変換するか、ローカルブラウザーにログイン済み Cookie を設定してください。",
+  errPageCloudflare:
+    "ウェブサイトの Cloudflare ボット確認によりブロックされました（HTTP {status}）。ブラウザーでページを HTML として保存し、ローカルファイルを変換してください。",
+  errPageAntiBotHttp:
+    "ウェブサイトが自動アクセスをブロックしました（HTTP {status}）。ブラウザーでページを HTML として保存して変換するか、ローカルブラウザーに Cookie を設定してください。",
+  errPageAntiBot:
+    "ウェブサイトが自動アクセスをブロックしました。ブラウザーでページを HTML として保存して変換するか、ローカルブラウザーに Cookie を設定してください。",
   errPageRate: "ウェブサイトがリクエストを制限しています（HTTP {status}）。しばらくしてから、もう一度お試しください。",
   errPageServer: "ウェブサイトでサーバーエラーが発生しました（HTTP {status}）。",
   errPageHttp: "ウェブサイトが HTTP {status} を返しました。",

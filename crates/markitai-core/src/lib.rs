@@ -67,7 +67,10 @@ pub use document_json::{DocumentJson, DocumentJsonContext, document_json};
 pub use fetch::cloudflare::cloudflare_capabilities;
 /// Remote-fallback consent a host installs once per process (the CLI does;
 /// without it `auto` never sends a URL to a remote service).
-pub use fetch::consent::{ConsentRequest, RemoteFallback, RemoteNotice, set_remote_fallback};
+pub use fetch::consent::{
+    ConsentRequest, RemoteFallback, RemoteNotice, preserve_snapshot_explicit_remote_consent,
+    set_remote_fallback, set_snapshot_explicit_remote_consent,
+};
 pub use images::is_image_extension;
 pub use llm_runtime::LlmRuntime;
 
@@ -121,6 +124,7 @@ pub fn hex(bytes: impl AsRef<[u8]>) -> String {
     }
     text
 }
+pub use browser::{BrowserStatus, DetectedBrowserApp, DetectedLiveBrowser};
 /// Kill every external runtime process group this library started (Chromium,
 /// LibreOffice, official subscription runtimes). Async-signal-safe, for a host
 /// that is about to terminate; caller-held browser sessions are untouched.
@@ -129,6 +133,18 @@ pub use types::*;
 /// Available optional local capabilities; probing never launches a backend.
 pub fn browser_available() -> bool {
     browser::available()
+}
+
+/// Whether a local browser is available for the given configuration (honoring
+/// `fetch.playwright.executable_path` and `MARKITAI_BROWSER_EXECUTABLE`).
+pub fn browser_available_for(config: &Value) -> bool {
+    browser::available_for(config)
+}
+
+/// Inspect active browser resolution, managed headless-shell status, and
+/// macOS `.app` bundle opt-in candidates without launching any browser.
+pub fn browser_status(config: &Value) -> BrowserStatus {
+    browser::status(config)
 }
 
 pub fn local_ocr_available() -> bool {
@@ -204,6 +220,11 @@ pub fn browser_diagnostic() -> Result<Option<PathBuf>> {
     browser::diagnostic()
 }
 
+/// Configuration-aware browser diagnostic (honors `fetch.playwright.executable_path`).
+pub fn browser_diagnostic_for(config: &Value) -> Result<Option<PathBuf>> {
+    browser::diagnostic_for(config)
+}
+
 /// Whether [`browser_diagnostic`] only asked this browser for its version
 /// instead of launching it (a browser inside a macOS application bundle).
 pub fn browser_diagnostic_leaves_app_untouched(executable: &Path) -> bool {
@@ -213,6 +234,12 @@ pub fn browser_diagnostic_leaves_app_untouched(executable: &Path) -> bool {
 /// Explicitly install and validate the official headless browser in Markitai's private home.
 pub fn install_browser() -> Result<PathBuf> {
     browser_install::install()
+}
+
+/// Explicitly install and validate the official headless browser in Markitai's
+/// private home regardless of configured executable overrides.
+pub fn install_managed_browser() -> Result<PathBuf> {
+    browser_install::install_managed()
 }
 
 /// Check that the optional Office executable starts within a bounded deadline.

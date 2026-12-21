@@ -40,8 +40,9 @@ import { prepareRetryBatch, retryBatchAnnouncement, retryOptions, submitRetryBat
 import { ADMIN_SECTIONS, DIALOG_ENTRY, entryOnly, listEntry, listQuery, ONLY_ENTRY, OPEN_MODE, parseListState, parseRoute, routePath, settingsSections, SUMMARY_ENTRY, type PaneMode, type Route } from "./lib/route.ts";
 import { canRetry, waitingJobs, type SessionItem } from "./lib/session.ts";
 import { hasUnsaved } from "./lib/unsaved.ts";
-import { checkText, notesFor } from "./lib/update.ts";
-import { resolveDesktopUpdateEvent, triggerDesktopInstall } from "./lib/desktop-update.ts";
+import { checkText, checkTitle, notesFor } from "./lib/update.ts";
+import { hasDesktopUpdateBridge, resolveDesktopUpdateEvent, triggerDesktopCheck, triggerDesktopInstall, triggerDesktopRestart } from "./lib/desktop-update.ts";
+import { isDesktopRelayAvailable, openDesktopRelay, packageCapturedHtml, parseCapturePayload } from "./lib/page-capture.ts";
 import { parseUrls } from "./lib/urls.ts";
 
 const DEFAULT_DOCS = "https://markitai.dev";
@@ -475,20 +476,22 @@ export function App() {
   const stagedRef = useRef(staged);
   stagedRef.current = staged;
   const submitFiles = useCallback(
-    (files: File[], folder?: { hidden: number; unreadable: number; truncated: boolean; folder?: boolean; name?: string }) => {
+    (files: File[], folder?: { hidden: number; unreadable: number; truncated: boolean; folder?: boolean; name?: string }): number => {
       dismiss("input");
       conversionsRef.current.clearSubmitError();
       const notes: string[] = [];
       if (folder && files.length === 0) {
         note({ id: "input", tone: "warning", text: t.dropEmptyFolder });
-        return;
+        return 0;
       }
       const large = oversized(files);
       if (large.length) {
         note({ id: "input", tone: "error", text: t.filesTooLarge(large.map((file) => `${file.name} (${fmtBytes(file.size)})`).join(", ")) });
-        return;
+        return 0;
       }
+      const beforeCount = stagedRef.current?.files.length ?? 0;
       const { staged: next, dropped } = addStaged(stagedRef.current, files, folder?.folder === true, maxItems);
+      const added = (next?.files.length ?? 0) - beforeCount;
       if (dropped) notes.push(t.dropTruncated(maxItems, (next?.files.length ?? 0) + dropped));
       else if (folder?.truncated) notes.push(t.dropLimit(files.length));
       if (folder?.hidden) notes.push(t.folderHidden(folder.hidden));
@@ -496,14 +499,97 @@ export function App() {
       if (notes.length) note({ id: "drop", tone: "warning", text: notes.join(" · ") });
       stagedRef.current = next;
       setStaged(next);
-      setPickedAt(Date.now());
-      // The staged list and its Convert button live on the Convert page.
-      if (routeRef.current.view !== "convert") navigate({ view: "convert" });
+      if (added > 0) {
+        setPickedAt(Date.now());
+        // The staged list and its Convert button live on the Convert page.
+        if (routeRef.current.view !== "convert") navigate({ view: "convert" });
+      }
+      return added;
     },
     [maxItems, t, note, dismiss, navigate],
   );
   const submitFolder = useCallback((files: File[], hidden: number) => submitFiles(files, { hidden, unreadable: 0, truncated: false, folder: true }), [submitFiles]);
   const submitWalked = useCallback((walked: Walked) => submitFiles(walked.files, walked), [submitFiles]);
+
+  // Desktop native relay window: stage the captured HTML into the Convert queue
+  // instead of auto-submitting, so private logged-in content is never sent to a
+  // cloud LLM without explicit user confirmation.
+  useEffect(() => {
+    if (!isDesktopRelayAvailable()) return;
+    const onDesktopCapture = (event: Event) => {
+      const detail = (event as CustomEvent<unknown>).detail;
+      const captured = parseCapturePayload(detail, false);
+      if (!captured) {
+        toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
+        return;
+      }
+      const packed = packageCapturedHtml(captured.html, captured.url, captured.title);
+      if (!packed) {
+        toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
+        return;
+      }
+      if (submitFiles([packed.file]) > 0) {
+        toast({ id: "relay-staged", tone: "success", text: dicts[localeRef.current].relayStagedToast });
+      }
+    };
+    window.addEventListener("markitai:desktop-capture", onDesktopCapture);
+    return () => window.removeEventListener("markitai:desktop-capture", onDesktopCapture);
+  }, [submitFiles]);
+
+  // Zero-install Bookmarklet relay (`/?relay=1&nonce=...`): verify opener + nonce +
+  // origin binding and stage the captured HTML into the Convert dropzone.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const nonce = (params.get("nonce") ?? "").trim();
+    if (params.get("relay") !== "1" || !window.opener || !nonce) return;
+    try {
+      params.delete("relay");
+      params.delete("nonce");
+      const query = params.toString();
+      window.history.replaceState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
+    } catch {
+      // ignore history errors
+    }
+    const opener = window.opener as Window;
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== opener) return;
+      if (!event.data || typeof event.data !== "object" || (event.data as { nonce?: unknown }).nonce !== nonce) return;
+      const captured = parseCapturePayload(event.data, true);
+      if (!captured) {
+        if ((event.data as { type?: unknown }).type === "markitai:capture") {
+          window.removeEventListener("message", onMessage);
+          toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
+        }
+        return;
+      }
+      try {
+        if (new URL(captured.url).origin !== event.origin) return;
+      } catch {
+        return;
+      }
+      window.removeEventListener("message", onMessage);
+      const packed = packageCapturedHtml(captured.html, captured.url, captured.title);
+      if (!packed) {
+        toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
+        return;
+      }
+      if (submitFiles([packed.file]) > 0) {
+        toast({ id: "relay-staged", tone: "success", text: dicts[localeRef.current].relayStagedToast });
+      }
+    };
+    window.addEventListener("message", onMessage);
+    try {
+      opener.postMessage({ type: "markitai:relay-ready", nonce }, "*");
+    } catch {
+      // opener may have been closed
+    }
+    const timer = window.setTimeout(() => window.removeEventListener("message", onMessage), 15_000);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("message", onMessage);
+    };
+  }, [submitFiles]);
 
   const submitUrls = useCallback(
     async (text: string) => {
@@ -614,6 +700,10 @@ export function App() {
       return true;
     },
     openModels: () => navigate({ view: "settings", section: "models" }),
+    openConfig: () => navigate({ view: "settings", section: "config" }),
+    openRelay: (url: string) => {
+      openDesktopRelay(url);
+    },
   };
 
   const retryItems = useCallback(
@@ -857,6 +947,8 @@ export function App() {
   // `{ phase: "checking" | "result" | "limited" | "error" | "cancel", ... }` back on the same event.
   const menuUpdateCheck = useRef<"idle" | "pending" | "checking">("idle");
   const menuUpdateTimer = useRef<number | null>(null);
+  const desktopRestartWarned = useRef(false);
+  const [desktopChecking, setDesktopChecking] = useState(false);
   const clearMenuUpdateTimer = useCallback(() => {
     if (menuUpdateTimer.current !== null) {
       window.clearTimeout(menuUpdateTimer.current);
@@ -868,6 +960,7 @@ export function App() {
     menuUpdateTimer.current = window.setTimeout(() => {
       menuUpdateTimer.current = null;
       menuUpdateCheck.current = "idle";
+      setDesktopChecking(false);
       dismiss("update-check");
     }, CHECK_TIMEOUT_MS);
   }, [clearMenuUpdateTimer, dismiss]);
@@ -907,6 +1000,46 @@ export function App() {
         return;
       }
       const running = capsRef.current?.build?.version ?? capsRef.current?.version ?? "";
+      const confirmDesktopRestart = (version: string) => {
+        clearMenuUpdateTimer();
+        if (hasUnsaved() && !desktopRestartWarned.current) {
+          desktopRestartWarned.current = true;
+          const curWords = dicts[localeRef.current];
+          note({
+            id: "update-check",
+            tone: "warning",
+            sticky: true,
+            text: curWords.updDesktopUnsavedRestart,
+            action: { label: curWords.updDesktopRestartNow, primary: true, run: () => confirmDesktopRestart(version) },
+          });
+          return;
+        }
+        desktopRestartWarned.current = false;
+        menuUpdateCheck.current = "idle";
+        note({
+          id: "update-check",
+          tone: "success",
+          busy: true,
+          line: true,
+          text: dicts[localeRef.current].updDesktopRestarting,
+        });
+        triggerDesktopRestart(version);
+      };
+      if (detail.phase === "checking") {
+        setDesktopChecking(true);
+      } else if (
+        detail.phase === "result" ||
+        detail.phase === "ready" ||
+        detail.phase === "downloaded" ||
+        detail.phase === "limited" ||
+        detail.phase === "error" ||
+        detail.phase === "cancel"
+      ) {
+        setDesktopChecking(false);
+      }
+      if (detail.phase === "ready" || detail.phase === "cancel") {
+        desktopRestartWarned.current = false;
+      }
       const outcome = resolveDesktopUpdateEvent(detail, {
         words,
         running,
@@ -914,6 +1047,7 @@ export function App() {
         compareSemver,
         onInstall: (version) => {
           clearMenuUpdateTimer();
+          desktopRestartWarned.current = false;
           note({
             id: "update-check",
             tone: "success",
@@ -923,6 +1057,7 @@ export function App() {
           });
           triggerDesktopInstall(version);
         },
+        onRestart: confirmDesktopRestart,
       });
       if (outcome.kind === "note") {
         event.preventDefault();
@@ -1045,6 +1180,7 @@ export function App() {
     retentionDays: caps?.limits.history_retention_days ?? null,
     // v1.15: a user token opens a Models page of its own.
     admin: role === "admin" || userModels,
+    browserSettings: role === "admin" && features?.browser_settings === true,
     docsUrl,
     busy,
     labelWords,
@@ -1239,6 +1375,48 @@ export function App() {
               t={t}
               scope={role === "user" ? "user" : "admin"}
               retentionEditable={caps?.implementation === "rust"}
+              browserEditable={role === "admin" && features?.browser_settings === true}
+              updateCheck={
+                role !== "admin"
+                  ? null
+                  : update.manual !== null
+                    ? {
+                        checking: update.manual.view.phase === "checking",
+                        disabled: update.manual.disabled,
+                        title: checkTitle(t, update.manual.checkedAt, update.manual.now),
+                        run: () => {
+                          if (update.look === "busy") {
+                            update.setOpen(true);
+                            return;
+                          }
+                          if (!update.manual || update.manual.disabled) return;
+                          menuUpdateCheck.current = "pending";
+                          note({ id: "update-check", tone: "success", busy: true, line: true, text: t.updChecking });
+                          armMenuUpdateTimer();
+                          try {
+                            update.manual.run();
+                          } catch {
+                            clearMenuUpdateTimer();
+                            menuUpdateCheck.current = "idle";
+                            dismiss("update-check");
+                          }
+                        },
+                      }
+                    : hasDesktopUpdateBridge()
+                      ? {
+                          checking: desktopChecking,
+                          disabled: desktopChecking,
+                          title: t.configUpdateCheckNow,
+                          run: () => {
+                            if (desktopChecking) return;
+                            setDesktopChecking(true);
+                            note({ id: "update-check", tone: "success", busy: true, line: true, text: t.updChecking });
+                            armMenuUpdateTimer();
+                            triggerDesktopCheck();
+                          },
+                        }
+                      : null
+              }
               describe={describe}
               onSaved={refreshCaps}
             />

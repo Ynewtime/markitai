@@ -60,6 +60,17 @@ def main() -> None:
         "reasoning_effort": {"anyOf": [{"enum": efforts, "type": "string"}, {"type": "null"}], "default": None},
         **{key: params[key] for key in list(params)[list(params).index("max_tokens") + 1 :]},
     }
+    # Rust-only explicit browser executable override (e.g. macOS .app bundle opt-in).
+    schema["$defs"]["PlaywrightConfig"]["properties"]["executable_path"] = {
+        "anyOf": [{"type": "string"}, {"type": "null"}],
+        "default": None,
+    }
+    # Rust-only live browser CDP attach policy (Chrome 144+ DevToolsActivePort).
+    schema["$defs"]["PlaywrightConfig"]["properties"]["attach"] = {
+        "default": "off",
+        "enum": ["off", "fallback", "always"],
+        "type": "string",
+    }
     # Rust-only serve job history retention (days, or null to keep until deleted).
     schema["$defs"]["HistoryConfig"]["properties"]["retention_days"] = {
         "anyOf": [{"maximum": 3650, "minimum": 1, "type": "integer"}, {"type": "null"}],
@@ -74,6 +85,8 @@ def main() -> None:
     defaults["output"]["page_markers"] = False
     defaults["output"]["format"] = "markdown"
     defaults["output"]["text_only"] = False
+    defaults["fetch"]["playwright"]["executable_path"] = None
+    defaults["fetch"]["playwright"]["attach"] = "off"
     defaults["history"]["retention_days"] = 7
     defaults["update"] = {"check": True}
 

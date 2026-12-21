@@ -58,8 +58,16 @@ impl Store {
         let read_only = source.overrides.as_ref().is_some_and(|v| {
             v.pointer("/llm/model_list").is_some() || v.pointer("/llm/providers").is_some()
         });
+        let mut written = raw.clone();
+        if let Some(overrides) = source.overrides.clone() {
+            markitai_core::config::merge(&mut written, overrides);
+        }
+        let explicitly_always = written
+            .pointer("/fetch/remote_consent")
+            .and_then(Value::as_str)
+            == Some("always");
         let detected = Vec::new();
-        let cfg = if read_only {
+        let mut cfg = if read_only {
             base
         } else {
             runtime(
@@ -70,6 +78,7 @@ impl Store {
                 source.origin == PROJECT,
             )?
         };
+        markitai_core::set_snapshot_explicit_remote_consent(&mut cfg, explicitly_always);
         let revision = identity::revision(&models, &providers);
         Ok(Self {
             source,
@@ -191,9 +200,19 @@ impl Store {
             })?;
         }
         let mut merged = document.clone();
+        if self.source.origin == PROJECT {
+            // Apply the exact same project trust boundary as `load_base()`
+            // BEFORE merging trusted CLI/env overrides, so saving unrelated
+            // settings can never reactivate suppressed `attach` or `executable_path`.
+            markitai_core::config::seal_project_models(&mut merged);
+        }
         if let Some(overrides) = self.source.overrides.clone() {
             markitai_core::config::merge(&mut merged, overrides);
         }
+        let explicitly_always = merged
+            .pointer("/fetch/remote_consent")
+            .and_then(Value::as_str)
+            == Some("always");
         let base = markitai_core::config::normalize(&merged)
             .map_err(|error| refused(error.to_string()))?;
         // As `Store::new` reads a file.
@@ -210,11 +229,32 @@ impl Store {
             self.source.origin == PROJECT,
         )
         .map_err(refused)?;
-        if let Some(retention) = base.pointer("/history/retention_days").cloned() {
-            if !next["history"].is_object() {
-                next["history"] = json!({});
+        for (section, key) in [
+            ("history", "retention_days"),
+            ("update", "check"),
+            ("fetch", "remote_consent"),
+            ("llm", "on_failure"),
+            ("llm", "max_cost_per_document_usd"),
+            ("security", "pdf_sanitize"),
+        ] {
+            if let Some(value) = base.pointer(&format!("/{section}/{key}")).cloned() {
+                if !next[section].is_object() {
+                    next[section] = json!({});
+                }
+                next[section][key] = value;
             }
-            next["history"]["retention_days"] = retention;
+        }
+        markitai_core::set_snapshot_explicit_remote_consent(&mut next, explicitly_always);
+        for key in ["executable_path", "attach"] {
+            if let Some(value) = base.pointer(&format!("/fetch/playwright/{key}")).cloned() {
+                if !next["fetch"].is_object() {
+                    next["fetch"] = json!({});
+                }
+                if !next["fetch"]["playwright"].is_object() {
+                    next["fetch"]["playwright"] = json!({});
+                }
+                next["fetch"]["playwright"][key] = value;
+            }
         }
         let bytes = saved.into_bytes();
         let durable = save_bytes(&self.source.path, &bytes, original.as_deref())?;
@@ -746,9 +786,15 @@ fn build(
     cfg["llm"]["model_list"] = json!(effective);
     cfg["llm"]["providers"] = json!(providers);
     if project {
-        markitai_core::config::seal_project_models(&mut cfg);
+        // Seal only LLM model/provider entries here: `base` already had its
+        // project browser fields sealed in `load_base`/`replace_config` before
+        // trusted CLI/env overrides were merged.
+        markitai_core::config::seal_project_llm_models(&mut cfg);
     }
-    markitai_core::config::normalize(&cfg).map_err(|error| error.to_string())
+    let mut normalized =
+        markitai_core::config::normalize(&cfg).map_err(|error| error.to_string())?;
+    markitai_core::preserve_snapshot_explicit_remote_consent(base, &mut normalized);
+    Ok(normalized)
 }
 fn connection(data: &Data, id: &str, deployment: Option<&str>) -> ApiResult<Value> {
     if id.starts_with("env:") {

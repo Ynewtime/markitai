@@ -211,7 +211,7 @@ pub(super) async fn capabilities(
         "remote_services":{"cloudflare":cloudflare},
         "presets":presets,
         "preset_options":options,
-        "extras":{"browser":markitai_core::browser_available(),"svg":true},
+        "extras":{"browser":markitai_core::browser_available_for(&cfg),"svg":true},
         "limits":{"max_job_items":MAX_ITEMS,"history_retention_days":super::retention::days(&cfg)},
         "access":access,
         "supervised":state.supervised,
@@ -223,7 +223,7 @@ pub(super) async fn capabilities(
             "user_tokens":state.issues_tokens(),"config_edit":true,"batch_delete":true,
             "user_models":state.issues_tokens(),"user_config":state.issues_tokens(),
             "convert_defaults":true,"pdf_outline":true,"document_json":true,"text_only":true,
-            "ocr_lang":true,"ocr_all_pages":true,"page_markers":true},
+            "ocr_lang":true,"ocr_all_pages":true,"page_markers":true,"browser_settings":true},
     });
     // Only the admin of a loopback server hears of updates (contract v1.24).
     if let Some(update) = update {
@@ -1214,6 +1214,7 @@ mod error_code_tests {
             file_slots: Arc::new(Semaphore::new(1)),
             url_slots: Arc::new(Semaphore::new(1)),
             closing: AtomicBool::new(false),
+            browser_installing: AtomicBool::new(false),
             persistence_failed: AtomicBool::new(false),
             shutdown,
             tasks: Mutex::new(Vec::new()),

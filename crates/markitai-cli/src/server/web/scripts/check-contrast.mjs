@@ -7,7 +7,7 @@
 // breaks a pair fails here. Disabled controls and the logo are exempt
 // (WCAG 1.4.3) and not listed.
 //
-//   node scripts/check-contrast.mjs [--table] [path/to/app.css]
+//   bun scripts/check-contrast.mjs [--table] [path/to/app.css]
 import { readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 

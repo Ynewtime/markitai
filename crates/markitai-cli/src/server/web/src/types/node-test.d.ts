@@ -24,6 +24,16 @@ declare module "node:assert/strict" {
 declare module "node:fs" {
   export function readFileSync(path: string | URL, encoding: "utf8"): string;
   export function readdirSync(path: string | URL, options?: { recursive?: boolean }): string[];
+  export function mkdtempSync(prefix: string): string;
+  export function rmSync(path: string | URL, options?: { recursive?: boolean; force?: boolean }): void;
+}
+
+declare module "node:os" {
+  export function tmpdir(): string;
+}
+
+declare module "node:path" {
+  export function join(...paths: string[]): string;
 }
 
 declare module "node:vm" {

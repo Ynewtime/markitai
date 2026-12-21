@@ -2944,16 +2944,21 @@ pub(crate) mod tests {
             ));
         }
         svg.push_str("</svg>");
-        let mut options = usvg::Options::default();
-        options.fontdb_mut().load_system_fonts();
+        let options = usvg::Options::default();
+        let mut fontdb = usvg::fontdb::Database::new();
+        fontdb.load_system_fonts();
         assert!(
-            options
-                .fontdb
+            fontdb
                 .faces()
                 .any(|face| face.families.iter().any(|(name, _)| name == family)),
             "macOS provides {family}"
         );
-        let tree = usvg::Tree::from_str(&svg, &options).unwrap();
+        let font_resolver = usvg::FontdbResolver::new(move || fontdb);
+        let resolvers = usvg::Resolvers {
+            font: &font_resolver,
+            ..Default::default()
+        };
+        let tree = usvg::Tree::from_str(&svg, &options, &resolvers).unwrap();
         let mut pixmap = tiny_skia::Pixmap::new(width, height).unwrap();
         resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
         image::RgbImage::from_fn(width, height, |x, y| {

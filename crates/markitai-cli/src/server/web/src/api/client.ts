@@ -7,6 +7,7 @@ import type {
   ConvertDefaults,
   ConvertDefaultsView,
   BatchDeleteResult,
+  BrowserSettingsStatus,
   Capabilities,
   ConfigDocument,
   CreateJobResponse,
@@ -523,6 +524,9 @@ export function modelsApi(scope: ModelsScope) {
 }
 export type ModelsApi = ReturnType<typeof modelsApi>;
 export const openConfig = () => json<null>(`${MODELS_BASE.admin}/config/open`, { method: "POST" });
+export const fetchBrowserSettings = () => json<BrowserSettingsStatus>("/api/settings/browser");
+export const installManagedBrowser = () => json<BrowserSettingsStatus>("/api/settings/browser/install", { method: "POST" });
+export const openAppManagementSettings = () => json<null>("/api/settings/browser/open-app-management", { method: "POST" });
 export const regenerateToken = () => json<RegeneratedToken>("/api/access-token/regenerate", { method: "POST", body: {} });
 
 /** v1.24: the update of a loopback server (admin only). */

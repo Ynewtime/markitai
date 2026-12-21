@@ -97,6 +97,31 @@ static ABSENT: Gate = Gate {
     notices: None,
 };
 
+/// Internal metadata key stamped ONLY onto trusted in-memory normalized
+/// configuration snapshots (stripped by `config::normalize` from untrusted
+/// input) so hot-reloaded snapshots carry their own explicit-consent state.
+const SNAPSHOT_EXPLICIT_KEY: &str = "_remote_consent_explicit";
+
+/// Stamp whether `fetch.remote_consent` was explicitly written as `"always"`
+/// onto an in-memory normalized configuration snapshot.
+pub fn set_snapshot_explicit_remote_consent(cfg: &mut Value, explicitly_always: bool) {
+    if !cfg["fetch"].is_object() {
+        cfg["fetch"] = serde_json::json!({});
+    }
+    cfg["fetch"][SNAPSHOT_EXPLICIT_KEY] = Value::Bool(explicitly_always);
+}
+
+/// Preserve any explicit-consent snapshot marker from `source` onto `target`
+/// after re-normalizing a derived configuration snapshot.
+pub fn preserve_snapshot_explicit_remote_consent(source: &Value, target: &mut Value) {
+    if let Some(explicit) = source
+        .pointer("/fetch/_remote_consent_explicit")
+        .and_then(Value::as_bool)
+    {
+        set_snapshot_explicit_remote_consent(target, explicit);
+    }
+}
+
 /// The consent value a configuration states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Consent {
@@ -152,7 +177,16 @@ impl Gate {
         INSTALLED.get().unwrap_or(&ABSENT)
     }
 
-    fn explicitly_always(&self) -> bool {
+    fn explicitly_always(&self, cfg: &Value) -> bool {
+        if self.host.is_none() {
+            return false;
+        }
+        if let Some(explicit) = cfg
+            .pointer("/fetch/_remote_consent_explicit")
+            .and_then(Value::as_bool)
+        {
+            return explicit;
+        }
         self.host
             .as_ref()
             .is_some_and(|host| host.explicitly_always)
@@ -174,7 +208,7 @@ impl Gate {
         }
         match configured(cfg) {
             Consent::Never => Some(false),
-            Consent::Always => Some(self.explicitly_always()),
+            Consent::Always => Some(self.explicitly_always(cfg)),
             Consent::Ask => *self.decision.lock().unwrap_or_else(PoisonError::into_inner),
         }
     }
@@ -190,7 +224,7 @@ impl Gate {
         }
         match configured(cfg) {
             Consent::Never => false,
-            Consent::Always => !self.explicitly_always(),
+            Consent::Always => !self.explicitly_always(cfg),
             Consent::Ask => {
                 *self.decision.lock().unwrap_or_else(PoisonError::into_inner) != Some(true)
             }
@@ -211,7 +245,7 @@ impl Gate {
         }
         match configured(cfg) {
             Consent::Never => false,
-            Consent::Always if self.explicitly_always() => {
+            Consent::Always if self.explicitly_always(cfg) => {
                 self.disclose(request().services);
                 true
             }
@@ -567,5 +601,32 @@ mod tests {
         }
         assert_eq!(recorder.asked.load(Ordering::SeqCst), 0);
         assert!(recorder.notices.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_explicit_remote_consent_overrides_startup_flag_in_both_directions() {
+        let vars = HashMap::new();
+        // Startup had explicitly_always = true; revoking on a hot-reloaded snapshot disables fallback.
+        let (fallback, _) = host(true, None, true);
+        let gate_started_on = Gate::new(Some(fallback), None);
+        let mut revoked = cfg("always");
+        set_snapshot_explicit_remote_consent(&mut revoked, false);
+        assert_eq!(gate_started_on.peek(&revoked, &vars), Some(false));
+        assert!(gate_started_on.could_opt_in(&revoked, &vars));
+        assert!(!gate_started_on.fallback(&revoked, &vars, request));
+
+        // Startup had explicitly_always = false; opting in on a hot-reloaded snapshot enables fallback.
+        let (fallback, _) = host(false, None, true);
+        let gate_started_off = Gate::new(Some(fallback), None);
+        let mut opted_in = cfg("always");
+        set_snapshot_explicit_remote_consent(&mut opted_in, true);
+        assert_eq!(gate_started_off.peek(&opted_in, &vars), Some(true));
+        assert!(!gate_started_off.could_opt_in(&opted_in, &vars));
+        assert!(gate_started_off.fallback(&opted_in, &vars, request));
+
+        // Without a host (MCP / bindings), a snapshot marker cannot authorize remote fallback.
+        let gate_no_host = Gate::new(None, None);
+        assert_eq!(gate_no_host.peek(&opted_in, &vars), Some(false));
+        assert!(!gate_no_host.fallback(&opted_in, &vars, request));
     }
 }

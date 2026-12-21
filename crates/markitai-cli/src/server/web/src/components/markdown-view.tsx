@@ -28,6 +28,7 @@ import { download, interceptDownload } from "../lib/download.ts";
 import { basename, fmtBytes, localeTag, readable } from "../lib/format.ts";
 import { scrollBehavior } from "../lib/motion.ts";
 import { cardFacts, parseFrontMatter } from "../lib/frontmatter.ts";
+import { collectFootnoteDefinitions } from "../lib/footnote-syntax.ts";
 import {
   type DocumentPlan,
   type Heading,
@@ -36,7 +37,7 @@ import {
   countTableRows,
   emptyPlan,
   loadLibraries,
-  PDF_ANCHOR_ID,
+  isInternalAnchorId,
   readPiece,
   renderChunk,
   renderMarkdown,
@@ -391,6 +392,7 @@ export function MarkdownView({
           if (stale) return;
           // Read a piece at a time as the chunks need them; the contents grow with it.
           const pieces = splitMarkdown(cut.markdown);
+          const knownFootnotes = collectFootnoteDefinitions(cut.markdown);
           const plan = emptyPlan(countTableRows(cut.markdown));
           let read = 0;
           const loads = loadArtifactImages(
@@ -414,7 +416,7 @@ export function MarkdownView({
           let next = 0;
           let headingCursor = 0;
           const more = () => {
-            while (next >= plan.chunks.length && read < pieces.length) readPiece(libraries, plan, pieces[read++] ?? "");
+            while (next >= plan.chunks.length && read < pieces.length) readPiece(libraries, plan, pieces[read++] ?? "", knownFootnotes);
             return next < plan.chunks.length;
           };
           const drawOne = () => {
@@ -825,7 +827,7 @@ export function MarkdownView({
       anchorCleanup.current?.();
       anchorCleanup.current = null;
       const highlightEl = ((): HTMLElement => {
-        const block = target.closest<HTMLElement>("h1, h2, h3, h4, h5, h6, li, tr, p");
+        const block = target.closest<HTMLElement>("h1, h2, h3, h4, h5, h6, li, tr, p, .fn-def");
         if (block && block.tagName === "P" && !block.textContent?.trim() && block.nextElementSibling instanceof HTMLElement) {
           return block.nextElementSibling;
         }
@@ -895,7 +897,7 @@ export function MarkdownView({
       jumpTo(immediate);
       return;
     }
-    if (!PDF_ANCHOR_ID.test(id)) return;
+    if (!isInternalAnchorId(id)) return;
     event.preventDefault();
     anchorCleanup.current?.();
     let cancelled = false;

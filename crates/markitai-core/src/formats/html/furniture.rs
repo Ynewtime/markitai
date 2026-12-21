@@ -1180,83 +1180,84 @@ pub(super) fn trailing_chrome_sections<'a>(
         let mut preceding_words = 0usize;
         for (idx, child) in children.iter().enumerate() {
             let tag = child.value().name();
-            let heading_text = super::plain(*child);
-            if matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6")
-                && preceding_words >= 60
-                && trailing_chrome_heading(&heading_text)
-            {
-                // Walk ALL descendants of trailing siblings so wrapped chapters/prose
-                // inside `<div>`/`<section>` are never accidentally pruned.
-                let tail = &children[idx + 1..];
-                let generic_heading = is_generic_section_heading(&heading_text);
-                let mut tail_prose_words = 0usize;
-                let mut has_later_article_section = false;
-                for el in tail {
-                    for node in el
-                        .descendants()
-                        .filter_map(ElementRef::wrap)
-                        .filter(|n| !facts.hidden(*n))
-                    {
-                        let t = node.value().name();
-                        if matches!(t, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-                            && !trailing_chrome_heading(&super::plain(node))
+            if preceding_words >= 60 && matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6") {
+                let heading_text = super::plain(*child);
+                if trailing_chrome_heading(&heading_text) {
+                    // Walk ALL descendants of trailing siblings so wrapped chapters/prose
+                    // inside `<div>`/`<section>` are never accidentally pruned.
+                    let tail = &children[idx + 1..];
+                    let generic_heading = is_generic_section_heading(&heading_text);
+                    let mut tail_prose_words = 0usize;
+                    let mut has_later_article_section = false;
+                    for el in tail {
+                        for node in el
+                            .descendants()
+                            .filter_map(ElementRef::wrap)
+                            .filter(|n| !facts.hidden(*n))
                         {
-                            has_later_article_section = true;
-                            break;
-                        }
-                        if matches!(t, "article" | "pre" | "table" | "blockquote" | "math") {
-                            has_later_article_section = true;
-                            break;
-                        }
-                        if t == "p" {
-                            let pt = super::plain(node);
-                            let lower = pt.trim().to_ascii_lowercase();
-                            if lower.starts_with("for more ") {
-                                continue;
-                            }
-                            let link_words: usize = node
-                                .descendants()
-                                .filter_map(ElementRef::wrap)
-                                .filter(|d| d.value().name() == "a")
-                                .map(|a| super::count_words(&super::plain(a)))
-                                .sum();
-                            let non_link = super::count_words(&pt).saturating_sub(link_words);
-                            tail_prose_words += non_link;
-                            if non_link >= 45 || (generic_heading && non_link >= 15) {
+                            let t = node.value().name();
+                            if matches!(t, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                                && !trailing_chrome_heading(&super::plain(node))
+                            {
                                 has_later_article_section = true;
                                 break;
                             }
+                            if matches!(t, "article" | "pre" | "table" | "blockquote" | "math") {
+                                has_later_article_section = true;
+                                break;
+                            }
+                            if t == "p" {
+                                let pt = super::plain(node);
+                                let lower = pt.trim().to_ascii_lowercase();
+                                if lower.starts_with("for more ") {
+                                    continue;
+                                }
+                                let link_words: usize = node
+                                    .descendants()
+                                    .filter_map(ElementRef::wrap)
+                                    .filter(|d| d.value().name() == "a")
+                                    .map(super::count_element_words)
+                                    .sum();
+                                let non_link = super::count_words(&pt).saturating_sub(link_words);
+                                tail_prose_words += non_link;
+                                if non_link >= 45 || (generic_heading && non_link >= 15) {
+                                    has_later_article_section = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if has_later_article_section || tail_prose_words >= 45 {
+                            has_later_article_section = true;
+                            break;
                         }
                     }
-                    if has_later_article_section || tail_prose_words >= 45 {
-                        has_later_article_section = true;
-                        break;
+                    if has_later_article_section {
+                        continue;
                     }
-                }
-                if has_later_article_section {
-                    preceding_words += super::count_words(&heading_text);
-                    continue;
-                }
-                let mut removed = Vec::new();
-                // Also remove an immediately preceding `<hr>` or short `"For more on/about ..."` lead-in.
-                if idx > 0 {
-                    let prev = children[idx - 1];
-                    let prev_tag = prev.value().name();
-                    if prev_tag == "hr" {
-                        removed.push(prev);
-                    } else if matches!(prev_tag, "p" | "div") {
-                        let pt = super::plain(prev).trim().to_ascii_lowercase();
-                        if super::count_words(&pt) <= 20
-                            && (pt.starts_with("for more on ") || pt.starts_with("for more about "))
-                        {
+                    let mut removed = Vec::new();
+                    // Also remove an immediately preceding `<hr>` or short `"For more on/about ..."` lead-in.
+                    if idx > 0 {
+                        let prev = children[idx - 1];
+                        let prev_tag = prev.value().name();
+                        if prev_tag == "hr" {
                             removed.push(prev);
+                        } else if matches!(prev_tag, "p" | "div") {
+                            let pt = super::plain(prev).trim().to_ascii_lowercase();
+                            if super::count_words(&pt) <= 20
+                                && (pt.starts_with("for more on ")
+                                    || pt.starts_with("for more about "))
+                            {
+                                removed.push(prev);
+                            }
                         }
                     }
+                    removed.extend_from_slice(&children[idx..]);
+                    return removed;
                 }
-                removed.extend_from_slice(&children[idx..]);
-                return removed;
             }
-            preceding_words += super::count_words(&heading_text);
+            if preceding_words < 60 {
+                preceding_words += super::count_element_words(*child);
+            }
         }
     }
     Vec::new()

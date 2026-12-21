@@ -1416,18 +1416,6 @@ main:focus {
 .seg button.is-on .tab-count {
   color: var(--text-2);
 }
-.filter-chip.is-on::after,
-.seg button.is-on::after,
-.choice button.is-on::after {
-  content: "";
-  position: absolute;
-  right: 8px;
-  bottom: 0;
-  left: 8px;
-  height: 2px;
-  border-radius: 2px 2px 0 0;
-  background: var(--text-1);
-}
 /* "Show items" narrowed the list: a thin tinted bar on top of it, its full width (the filter row keeps
    its place, Select stays on the right), the count with a filter mark and × to show everything again */
 .subset-bar {
@@ -2152,10 +2140,18 @@ main:focus {
 }
 .failure-link {
   display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
   width: 100%;
   padding: 8px 0;
   border-top: 1px solid var(--hairline);
   text-align: left;
+}
+.failure-copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
 }
 .failure-name {
   font-weight: 500;
@@ -2164,6 +2160,12 @@ main:focus {
 .failure-why {
   font-size: var(--text-sm);
   color: var(--err);
+  line-height: 1.45;
+}
+.failure-chevron {
+  display: inline-flex;
+  color: var(--text-3);
+  transition: color var(--dur-fast) ease, transform var(--dur-fast) ease;
 }
 .strip-wrap {
   margin-bottom: 18px;
@@ -2857,6 +2859,10 @@ main:focus {
 }
 .insp-diag.is-error .failure-link:hover {
   background: color-mix(in srgb, var(--err) 7%, transparent);
+}
+.insp-diag.is-error .failure-link:hover .failure-chevron {
+  color: var(--text-2);
+  transform: translateX(2px);
 }
 .insp-diag.is-error .failures li:first-child .failure-link {
   border-top: 0;
@@ -3969,11 +3975,19 @@ kbd {
   padding: 16px 0;
   border-top: 1px solid var(--hairline);
 }
-.setting-copy h2 {
+.setting-copy {
+  display: grid;
+  gap: 3px;
+}
+.setting-copy h2,
+.setting-copy h3 {
+  font-size: var(--text-base);
   font-weight: 600;
+  color: var(--text-1);
 }
 .setting-copy p {
   font-size: var(--text-sm);
+  line-height: 1.5;
   color: var(--text-2);
 }
 /* Access token: the settings pages' own centred column; the status line, then
@@ -4850,14 +4864,20 @@ kbd {
   display: none;
 }
 .opts-dialog .sheet-head {
-  gap: 4px;
-  padding: 10px 10px 10px 20px;
+  gap: 6px;
+  padding: 10px 14px 10px 20px;
 }
 .sheet-head .dialog-title {
   flex: 1;
 }
 .sheet-back {
-  margin-left: -10px;
+  margin-left: -6px;
+}
+.opts-dialog .dialog-head {
+  border-bottom-color: var(--hairline-strong);
+}
+.opts-dialog .dialog-foot {
+  border-top-color: var(--hairline-strong);
 }
 .sheet-body {
   display: flex;
@@ -4897,12 +4917,13 @@ kbd {
 .sheet-card {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--overlay-border);
   border-radius: var(--r-sm);
+  background: var(--surface);
   overflow: hidden;
 }
 .sheet-card > * + * {
-  border-top: 1px solid var(--hairline);
+  border-top: 1px solid var(--overlay-border);
 }
 .sheet-section {
   margin: 4px 0 -4px 2px;
@@ -5565,7 +5586,7 @@ kbd {
   justify-content: space-between;
   gap: 16px;
   padding: 14px 20px;
-  border-bottom: 1px solid var(--hairline);
+  border-bottom: 1px solid var(--overlay-border);
 }
 .dialog-title,
 .crumbs h2 {
@@ -5616,7 +5637,7 @@ kbd {
   flex-direction: column;
   gap: 14px;
   padding-top: 14px;
-  border-top: 1px solid var(--hairline);
+  border-top: 1px solid var(--overlay-border);
 }
 .dialog-settings .btn {
   min-height: 36px;
@@ -5639,7 +5660,7 @@ kbd {
   flex-direction: column;
   gap: 10px;
   padding: 12px 20px 14px;
-  border-top: 1px solid var(--hairline);
+  border-top: 1px solid var(--overlay-border);
 }
 .dialog-foot .line-error,
 .dialog-foot .line-note {
@@ -7126,6 +7147,47 @@ input[type="password"],
   border-radius: var(--r-box);
   animation: anchor-flash 1500ms var(--ease-out);
 }
+.doc-body .fn-ref {
+  font-size: var(--text-xs);
+  line-height: 0;
+  vertical-align: super;
+  margin-left: 1px;
+}
+.doc-body .fn-ref a {
+  padding: 0 2px;
+  text-decoration: none;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.doc-body .fn-ref a:hover {
+  color: var(--text-1);
+  text-decoration: underline;
+}
+.doc-body .fn-def {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  margin: 6px 0;
+}
+.doc-body .fn-def > :first-child {
+  margin-top: 0;
+}
+.doc-body .fn-def > :last-child {
+  margin-bottom: 0;
+}
+.doc-body .fn-def .fn-num {
+  font-weight: 600;
+  color: var(--text-1);
+  margin-right: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.doc-body .fn-backref {
+  margin-left: 4px;
+  text-decoration: none;
+  color: var(--text-3);
+}
+.doc-body .fn-backref:hover {
+  color: var(--text-1);
+}
 .doc-body .table-scroll {
   overflow-x: auto;
 }
@@ -7764,6 +7826,17 @@ input[type="password"],
     color: var(--text-2);
     transform: translateX(2px);
   }
+  .config-file-toggle:hover {
+    background: color-mix(in srgb, var(--text-1) 4%, var(--surface));
+  }
+  .config-file-toggle:hover .config-file-icon {
+    border-color: var(--hairline-strong);
+    background: color-mix(in srgb, var(--text-1) 7%, var(--surface));
+    color: var(--text-1);
+  }
+  .config-file-toggle:hover .config-file-action {
+    color: var(--text-1);
+  }
   .row.is-checked:not(.is-selected):hover,
   .group-head.is-checked:not(.is-selected):hover {
     background: var(--checked-hover);
@@ -7944,6 +8017,7 @@ input[type="password"],
 .recent-row:focus-visible,
 .failure-link:focus-visible,
 .settings-index a:focus-visible,
+.config-file-toggle:focus-visible,
 .confirm-drawer-toggle:focus-visible,
 .menu > :focus-visible,
 .menu > [role="group"] > :focus-visible,
@@ -8843,17 +8917,395 @@ input[type="password"],
   margin-top: 2px;
   color: var(--success);
 }
-.config-retention {
-  padding: 12px 0;
+.config-sections {
+  gap: 24px;
+}
+.config-section {
+  display: grid;
+  gap: 8px;
+}
+.config-section > .group-title {
+  margin: 0;
+  padding-left: 2px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-3);
+}
+.config-card {
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  box-shadow: inset 0 1px 0 var(--overlay-highlight);
+}
+.config-card > .setting {
+  padding: 16px 20px;
+  gap: 12px 20px;
   border-top: 0;
-  border-bottom: 1px solid var(--hairline);
+}
+.config-card > .setting > .setting-copy {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.config-card .choice {
+  flex: none;
+}
+.config-card > .setting + .setting {
+  border-top: 1px solid var(--hairline);
+}
+.config-update-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.config-update-btn {
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--text-ui);
+}
+.config-retention-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 .config-retention-custom {
   display: inline-flex;
   align-items: center;
-  margin-left: 8px;
   font-size: var(--text-xs);
   color: var(--text-3);
+}
+.config-cost-wrap {
+  display: grid;
+  justify-items: end;
+  gap: 4px;
+}
+.config-cost-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.config-cost-field {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding-left: 9px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  transition: border-color var(--dur-fast) ease;
+}
+.config-cost-field:focus-within {
+  border-color: var(--text-3);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.config-cost-field.is-invalid {
+  border-color: var(--err);
+}
+.config-cost-prefix {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-ui);
+  color: var(--text-3);
+}
+.settings-page input.config-cost-input {
+  width: 78px;
+  height: 100%;
+  padding: 0 8px 0 4px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: var(--text-ui);
+  text-align: right;
+}
+.settings-page input.config-cost-input:focus,
+.settings-page input.config-cost-input:focus-visible {
+  outline: none;
+}
+.config-cost-apply {
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--text-ui);
+}
+.config-cost-hint {
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+.config-cost-hint.is-error {
+  color: var(--err);
+}
+.config-browser {
+  display: grid;
+  gap: 14px;
+}
+.config-browser-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+}
+.config-browser-head > .setting-copy {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.config-browser-panel {
+  display: grid;
+  gap: 12px;
+}
+.config-browser-managed-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+}
+.config-browser-status {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 240px;
+  min-width: 0;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.config-browser-status > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.config-browser-status.is-ready > svg {
+  color: var(--success);
+}
+.config-browser-status code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-1);
+}
+.config-browser-attach {
+  display: grid;
+  gap: 12px;
+  padding-top: 14px;
+  margin-top: 2px;
+  border-top: 1px solid var(--hairline);
+}
+.config-browser-attach-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+}
+.config-browser-attach-head > .setting-copy {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.config-browser-attach-title {
+  font-size: var(--text-ui);
+  font-weight: 600;
+  color: var(--text-1);
+}
+.config-browser-attach-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+}
+.config-browser-attach-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.config-bookmarklet-link {
+  cursor: grab;
+  text-decoration: none;
+}
+.config-browser-local {
+  display: grid;
+  gap: 10px;
+}
+.config-browser-apps {
+  display: grid;
+  gap: 6px;
+}
+.config-browser-apps-label {
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+.config-browser-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.config-browser-chip.is-on {
+  border-color: var(--accent);
+  color: var(--text-1);
+}
+.config-browser-input-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.config-browser-input {
+  flex: 1 1 260px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+.config-browser-problem {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--warning);
+}
+.config-browser-problem > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.config-browser-auth {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--warning) 6%, var(--surface));
+}
+.config-browser-auth-copy {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.config-browser-auth-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-1);
+}
+.config-browser-auth-title > svg {
+  flex: none;
+  color: var(--warning);
+}
+.config-browser-auth-desc {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.config-file-card {
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  box-shadow: inset 0 1px 0 var(--overlay-highlight);
+  overflow: hidden;
+}
+.config-file-toggle {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 18px;
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) ease;
+}
+.config-file-toggle:active {
+  background: color-mix(in srgb, var(--text-1) 5%, var(--surface));
+}
+.config-file-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--text-1) 4%, var(--surface));
+  color: var(--text-2);
+  transition:
+    border-color var(--dur-fast) ease,
+    background-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+.config-file-meta {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.config-file-path {
+  font-size: var(--text-base);
+  font-weight: 500;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+.config-file-path code {
+  font-family: var(--font-mono);
+  font-size: var(--text-ui);
+  color: var(--text-1);
+}
+.config-file-path .config-new {
+  font-size: var(--text-sm);
+  font-weight: 400;
+  color: var(--text-3);
+}
+.config-file-dirty {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--warning);
+}
+.config-file-desc {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+.config-file-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-ui);
+  font-weight: 500;
+  color: var(--text-2);
+  transition: color var(--dur-fast) ease;
+}
+.config-file-action > svg {
+  flex: none;
+  transition: transform var(--dur-base) var(--ease-out);
+}
+.config-file-toggle[aria-expanded="true"] .config-file-action > svg {
+  transform: rotate(180deg);
+}
+.config-file-body {
+  display: grid;
+  gap: 14px;
+  padding: 16px 18px 18px;
+  border-top: 1px solid var(--hairline);
+  background: var(--bg);
 }
 .config-editor {
   display: grid;
@@ -9061,6 +9513,77 @@ input[type="password"],
   margin-right: auto;
 }
 @media (max-width: 760px) {
+  .config-card > .setting {
+    padding: 14px;
+    gap: 10px;
+  }
+  .config-card > .setting > .setting-copy,
+  .config-browser-head > .setting-copy,
+  .config-browser-attach-head > .setting-copy {
+    flex: 1 0 100%;
+  }
+  .config-card .choice {
+    display: flex;
+    width: 100%;
+  }
+  .config-card .choice button {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 0 8px;
+    white-space: nowrap;
+  }
+  .config-update-controls {
+    width: 100%;
+  }
+  .config-update-controls .choice {
+    flex: 1 1 140px;
+    width: auto;
+  }
+  .config-update-btn {
+    height: 36px;
+  }
+  .config-retention-control {
+    width: 100%;
+  }
+  .config-cost-wrap {
+    justify-items: start;
+    width: 100%;
+  }
+  .config-cost-control {
+    width: 100%;
+  }
+  .config-cost-field {
+    flex: 1;
+    height: 36px;
+  }
+  .settings-page input.config-cost-input {
+    width: 100%;
+  }
+  .config-cost-apply {
+    height: 36px;
+  }
+  .config-browser-managed-row,
+  .config-browser-attach-status {
+    padding: 10px 12px;
+  }
+  .config-browser-managed-row > .btn,
+  .config-browser-auth > .btn {
+    width: 100%;
+    justify-content: center;
+  }
+  .config-browser-attach-actions {
+    width: 100%;
+  }
+  .config-file-toggle {
+    gap: 10px;
+    padding: 12px 14px;
+  }
+  .config-file-action {
+    white-space: nowrap;
+  }
+  .config-file-body {
+    padding: 14px;
+  }
   /* a problem is a sentence: it takes the row above the two actions instead of a column beside them */
   .config-actions.is-foot:has(.config-check.is-error) {
     flex-wrap: wrap;

@@ -119,7 +119,10 @@ pub(super) fn build(base: &Value, own: &users::Lists, admin: &Data) -> Result<Va
     cfg["llm"]["model_list"] = json!(models);
     cfg["llm"]["providers"] = json!(providers);
     cfg["llm"]["router_settings"]["fallbacks"] = json!([]);
-    markitai_core::config::normalize(&cfg).map_err(|error| error.to_string())
+    let mut normalized =
+        markitai_core::config::normalize(&cfg).map_err(|error| error.to_string())?;
+    markitai_core::preserve_snapshot_explicit_remote_consent(base, &mut normalized);
+    Ok(normalized)
 }
 
 /// `base` with an empty pool: model processing and image descriptions off,

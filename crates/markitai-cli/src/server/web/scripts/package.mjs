@@ -6,19 +6,17 @@
 // manifest with the source commit, each file's size and SHA-256, the build
 // command, the Content Security Policy and the paths that serve the page.
 //
-//   node scripts/package.mjs OUTDIR [--allow-dirty]
+//   bun scripts/package.mjs OUTDIR [--allow-dirty]
 //
-// It refuses a dist/ that does not match its sources (`node build.mjs --check`)
+// It refuses a dist/ that does not match its sources (`bun build.mjs --check`)
 // and, without --allow-dirty, a working tree with uncommitted workbench changes.
 // The archive is byte-for-byte reproducible: entries sorted at the archive
 // root, owner 0, mode 0644, mtime of the source commit, gzip without a
 // timestamp.
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gunzipSync, gzipSync } from "node:zlib";
 
 const web = join(dirname(fileURLToPath(import.meta.url)), "..");
 const root = join(web, "../../../../..");
@@ -27,10 +25,10 @@ const vendor = join(root, "vendor/web");
 const args = process.argv.slice(2);
 const out = args.find((arg) => !arg.startsWith("--"));
 if (!out) {
-  console.error("usage: node scripts/package.mjs OUTDIR [--allow-dirty]");
+  console.error("usage: bun scripts/package.mjs OUTDIR [--allow-dirty]");
   process.exit(2);
 }
-const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const sha256 = (bytes) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 const git = (...command) => execFileSync("git", command, { cwd: root, encoding: "utf8" }).trim();
 
 execFileSync(process.execPath, ["build.mjs", "--check"], { cwd: web, stdio: "inherit" });
@@ -53,7 +51,7 @@ for (const name of Object.keys(built.files).sort()) {
   // dist/ keeps built bundles only gzipped; materialize plain twins in the package for other backends.
   const bytes = readFileSync(join(dist, name));
   if (name.endsWith(".gz") && name !== "marked.js.gz" && name !== "purify.js.gz") {
-    files.set(`ui/${name.slice(0, -3)}`, gunzipSync(bytes));
+    files.set(`ui/${name.slice(0, -3)}`, Buffer.from(Bun.gunzipSync(bytes)));
   }
   files.set(`ui/${name}`, bytes);
 }
@@ -83,13 +81,13 @@ const manifest = {
   name: "markitai-workbench",
   version,
   source_commit: commit,
-  build_command: "cd crates/markitai-cli/src/server/web && npm ci && node build.mjs && node scripts/package.mjs OUTDIR",
+  build_command: "cd crates/markitai-cli/src/server/web && bun install --frozen-lockfile && bun build.mjs && bun scripts/package.mjs OUTDIR",
   source: { repository: "Ynewtime/markitai", commit, committed_at: new Date(committed * 1000).toISOString(), dirty: Boolean(dirty) },
   build: {
-    command: "cd crates/markitai-cli/src/server/web && npm ci && node build.mjs && node scripts/package.mjs OUTDIR",
+    command: "cd crates/markitai-cli/src/server/web && bun install --frozen-lockfile && bun build.mjs && bun scripts/package.mjs OUTDIR",
     source_digest: built.source_digest,
     tools: built.tools,
-    node: process.version,
+    bun: typeof Bun !== "undefined" ? Bun.version : process.version,
   },
   serve: {
     page_paths: ["/", "/jobs", "/settings", "/settings/models", "/settings/appearance", "/settings/access", "/settings/config"],
@@ -138,8 +136,12 @@ for (const name of [...files.keys()].sort()) {
   chunks.push(header(name, bytes.length, committed), bytes, Buffer.alloc((512 - (bytes.length % 512)) % 512));
 }
 chunks.push(Buffer.alloc(1024));
-const archive = gzipSync(Buffer.concat(chunks), { level: 9 });
-archive[9] = 0xff; // "unknown" OS byte, as build.mjs does; the header mtime is already zero
+const archive = Buffer.from(Bun.gzipSync(Buffer.concat(chunks), { level: 9 }));
+archive[4] = 0;
+archive[5] = 0;
+archive[6] = 0;
+archive[7] = 0;
+archive[9] = 0xff; // "unknown" OS byte, as build.mjs does; zero header mtime for reproducibility
 
 mkdirSync(out, { recursive: true });
 const archiveName = `${prefix}.tar.gz`;

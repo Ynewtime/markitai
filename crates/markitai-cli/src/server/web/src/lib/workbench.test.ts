@@ -184,6 +184,19 @@ test("code is highlighted by language family without reparsing it as HTML", () =
   assert.equal(runs.map(([, text]) => text).join(""), 'const x = "<b>" // note');
   // A keyword inside an identifier stays plain.
   assert.deepEqual(tokenize("ifx", LANGS.clike ?? []), [["", "ifx"]]);
+  // Markdown inline links highlight cleanly (including balanced parens) and stay linear on adversarial brackets (#26).
+  const mdRuns = tokenize("See [docs](https://example.test/Foo_(bar)) and [outer [inner](https://x.test)]", LANGS.markdown ?? []);
+  assert.deepEqual(
+    mdRuns.filter(([cls]) => cls === "t").map(([, text]) => text),
+    ["[docs](https://example.test/Foo_(bar))", "[inner](https://x.test)"],
+  );
+  const started = performance.now();
+  const brackets = tokenize("[".repeat(48_000), LANGS.markdown ?? []);
+  const unclosedLinks = tokenize("[a](".repeat(12_000), LANGS.markdown ?? []);
+  const elapsed = performance.now() - started;
+  assert.equal(brackets.map(([, text]) => text).join(""), "[".repeat(48_000));
+  assert.equal(unclosedLinks.map(([, text]) => text).join(""), "[a](".repeat(12_000));
+  assert.ok(elapsed < 100, `expected linear Markdown highlight (<100ms), took ${elapsed.toFixed(1)}ms`);
 });
 
 test("views and the list selection are real addresses", () => {

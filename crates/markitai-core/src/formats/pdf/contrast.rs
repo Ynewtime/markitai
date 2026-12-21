@@ -136,40 +136,6 @@ impl Panels {
     }
 }
 
-/// Drawing two complex vector pages can dominate the contrast check.
-/// Only overlap small previews: at 36 dpi even two 1440 pt squares
-/// occupy less than the 4 MiB preview budget. The extra renderer is
-/// confined to its own thread and never shares a document handle.
-fn preview_pair<'a>(
-    background: &mut super::super::Background<'_>,
-    candidates: impl Iterator<Item = (&'a TextItem, Frame)>,
-) {
-    let mut small = candidates.filter(|(item, f)| {
-        f.width <= 1440. && f.height <= 1440. && !background.pages.contains_key(&item.page)
-    });
-    let Some((first, a)) = small.next() else {
-        return;
-    };
-    let Some((second, b)) = small.find(|(item, _)| item.page != first.page) else {
-        return;
-    };
-    let bytes = background.bytes;
-    let budget = lopdf::current_decompress_budget();
-    std::thread::scope(|scope| {
-        let other = scope.spawn(move || {
-            lopdf::with_current_decompress_budget(budget, || {
-                let mut view = super::super::Background::new(bytes);
-                view.under(second, &b);
-                view.pages.remove(&second.page).flatten()
-            })
-        });
-        background.under(first, &a);
-        if let Ok(Some(image)) = other.join() {
-            background.pages.insert(second.page, Some(image));
-        }
-    });
-}
-
 /// Reuse the ordinary positioned reader. A small path elsewhere on a
 /// page is no reason to render that page. Rotated pages are verified in
 /// their unrotated space on private copies only.
@@ -181,8 +147,6 @@ pub(in super::super) fn select(
     items: &[TextItem],
 ) -> BTreeSet<u32> {
     let mut selected = BTreeSet::new();
-    let mut last = None;
-    let mut remaining = super::super::Background::MAX_PREVIEW_BYTES;
     let mut frames = BTreeMap::new();
     for (&n, inspection) in inspections {
         if inspection.panels.0.is_empty() || inspection.incomplete {
@@ -194,58 +158,164 @@ pub(in super::super) fn select(
             selected.insert(n);
         }
     }
-    if !frames.is_empty() {
-        let candidates = items.iter().filter_map(|item| {
-            let &(frame, panels) = frames.get(&item.page)?;
-            if matches!(item.item_type, pdf_inspector::types::ItemType::Text)
-                && panels.covers(item, frame, item.fill_color.unwrap_or([0; 3]))
-            {
-                Some((item, frame))
-            } else {
-                None
-            }
-        });
-        if frames.len() > 1
-            && background.bytes.len() <= 8 * 1024 * 1024
-            && crate::available_parallelism() > 1
+    if frames.is_empty() {
+        return selected;
+    }
+    // Group candidate runs by page (preserving original order).
+    let mut by_page: BTreeMap<u32, (Frame, Vec<&TextItem>)> = BTreeMap::new();
+    for item in items {
+        let Some(&(frame, panels)) = frames.get(&item.page) else {
+            continue;
+        };
+        if matches!(item.item_type, pdf_inspector::types::ItemType::Text)
+            && panels.covers(item, frame, item.fill_color.unwrap_or([0; 3]))
         {
-            preview_pair(background, candidates.clone());
+            by_page
+                .entry(item.page)
+                .or_insert_with(|| (frame, Vec::new()))
+                .1
+                .push(item);
         }
-        for (item, frame) in candidates {
-            if selected.contains(&item.page) {
-                continue;
+    }
+    if by_page.is_empty() {
+        return selected;
+    }
+    let uncached_count = by_page
+        .keys()
+        .filter(|n| !background.pages.contains_key(n))
+        .count();
+    let parallel_workers = super::parallel_raster_workers(background.bytes.len(), uncached_count);
+    if parallel_workers >= 2 {
+        // Reserve the 4 MiB preview cache budget in ascending page order BEFORE
+        // spawning workers, so workers immediately drop any preview that cannot
+        // fit rather than buffering unbounded gigabytes of RGB images in RAM.
+        let mut remaining = super::super::Background::MAX_PREVIEW_BYTES;
+        let scale = super::super::Background::DPI / 72.0;
+        let mut jobs: Vec<(u32, Frame, Vec<&TextItem>, bool)> = Vec::with_capacity(uncached_count);
+        for (&n, (frame, page_items)) in &by_page {
+            if background.pages.contains_key(&n) {
+                for &item in page_items {
+                    let color = item.fill_color.unwrap_or([0; 3]);
+                    let mean = background.under(item, frame);
+                    if mean.is_none_or(|v| (v - super::super::luminance(color)).abs() < 0.30) {
+                        selected.insert(n);
+                        break;
+                    }
+                }
+            } else {
+                let est_w = (f64::from(frame.width) * scale).ceil().max(1.0) as usize;
+                let est_h = (f64::from(frame.height) * scale).ceil().max(1.0) as usize;
+                let est_bytes = est_w.saturating_mul(est_h).saturating_mul(3);
+                let keep_for_signals =
+                    !inspections[&n].signals.is_empty() && est_bytes <= remaining;
+                if keep_for_signals {
+                    remaining -= est_bytes;
+                }
+                jobs.push((n, *frame, page_items.clone(), keep_for_signals));
             }
-            // A bounding box alone can mistake the border of
-            // a diagram for a filled panel. Reuse the preview
-            // for a cheap rejection, never for a removal.
-            if let Some(n) = last.replace(item.page)
-                && n != item.page
-            {
-                // A white text check can need this same unrotated
-                // preview. Keep only complete images within the existing
-                // title-preview budget, once per page in reading order.
-                let keep = n < item.page
-                    && !inspections[&n].signals.is_empty()
-                    && background
-                        .pages
-                        .get(&n)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|image| {
-                            let len = image.as_raw().len();
-                            if len > remaining {
-                                return false;
-                            }
-                            remaining -= len;
-                            true
-                        });
-                if !keep {
-                    background.pages.remove(&n);
+        }
+        let workers = parallel_workers.min(jobs.len());
+        let bytes = background.bytes;
+        let budget = lopdf::current_decompress_budget();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worker_results: Vec<Vec<(u32, bool, Option<image::RgbImage>)>> =
+            std::thread::scope(|scope| {
+                let jobs_ref = &jobs;
+                let next_ref = &next;
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let budget = budget.clone();
+                        scope.spawn(move || {
+                            lopdf::with_current_decompress_budget(budget, || {
+                                let mut view = super::super::Background::new(bytes);
+                                let mut local = Vec::new();
+                                loop {
+                                    let idx =
+                                        next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some((n, frame, page_items, keep_for_signals)) =
+                                        jobs_ref.get(idx)
+                                    else {
+                                        break;
+                                    };
+                                    let mut page_selected = false;
+                                    for &item in page_items {
+                                        let color = item.fill_color.unwrap_or([0; 3]);
+                                        let mean = view.under(item, frame);
+                                        if mean.is_none_or(|v| {
+                                            (v - super::super::luminance(color)).abs() < 0.30
+                                        }) {
+                                            page_selected = true;
+                                            break;
+                                        }
+                                    }
+                                    // Drop immediately if this page was not admitted to the
+                                    // pre-reserved 4 MiB preview cache or exceeded its bound.
+                                    let image = view.pages.remove(n).flatten().filter(|img| {
+                                        *keep_for_signals
+                                            && img.as_raw().len()
+                                                <= super::super::Background::MAX_PREVIEW_BYTES
+                                    });
+                                    local.push((*n, page_selected, image));
+                                }
+                                local
+                            })
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+        let mut ordered: BTreeMap<u32, (bool, Option<image::RgbImage>)> = BTreeMap::new();
+        for batch in worker_results {
+            for (n, is_selected, img) in batch {
+                ordered.insert(n, (is_selected, img));
+            }
+        }
+        let mut cache_remaining = super::super::Background::MAX_PREVIEW_BYTES;
+        for (n, (is_selected, img)) in ordered {
+            if is_selected {
+                selected.insert(n);
+            }
+            if let Some(image) = img {
+                let len = image.as_raw().len();
+                if len <= cache_remaining {
+                    cache_remaining -= len;
+                    background.pages.insert(n, Some(image));
                 }
             }
+        }
+        return selected;
+    }
+
+    let mut last = None;
+    let mut remaining = super::super::Background::MAX_PREVIEW_BYTES;
+    for (n, (frame, page_items)) in by_page {
+        if let Some(prev) = last.replace(n)
+            && prev != n
+        {
+            let keep = prev < n
+                && !inspections[&prev].signals.is_empty()
+                && background
+                    .pages
+                    .get(&prev)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|image| {
+                        let len = image.as_raw().len();
+                        if len > remaining {
+                            return false;
+                        }
+                        remaining -= len;
+                        true
+                    });
+            if !keep {
+                background.pages.remove(&prev);
+            }
+        }
+        for item in page_items {
             let color = item.fill_color.unwrap_or([0; 3]);
             let mean = background.under(item, &frame);
             if mean.is_none_or(|v| (v - super::super::luminance(color)).abs() < 0.30) {
-                selected.insert(item.page);
+                selected.insert(n);
+                break;
             }
         }
     }

@@ -85,6 +85,9 @@ URL fetching and backends:
           with fetch.remote_consent), static or playwright run locally; defuddle, jina and
           cloudflare (your account) send the URL to that remote service [possible values: auto,
           static, playwright, defuddle, jina, cloudflare]
+      --attach <MODE>
+          Live local browser CDP attach mode: off (default), fallback (attach only after a site
+          refusal/Cloudflare/login block), or always [possible values: off, fallback, always]
   -b, --backend <NAME>
           File backend: native, or cloudflare to convert supported files with Workers AI in your
           Cloudflare account (the file is uploaded) [possible values: native, cloudflare]
@@ -258,6 +261,12 @@ URL fetching and backends:
           cloudflare (your account) send the URL to that remote service
           
           [possible values: auto, static, playwright, defuddle, jina, cloudflare]
+
+      --attach <MODE>
+          Live local browser CDP attach mode: off (default), fallback (attach only after a site
+          refusal/Cloudflare/login block), or always
+          
+          [possible values: off, fallback, always]
 
   -b, --backend <NAME>
           File backend: native, or cloudflare to convert supported files with Workers AI in your
@@ -1504,6 +1513,9 @@ URL fetching and backends:
           with fetch.remote_consent), static or playwright run locally; defuddle, jina and
           cloudflare (your account) send the URL to that remote service [possible values: auto,
           static, playwright, defuddle, jina, cloudflare]
+      --attach <MODE>
+          Live local browser CDP attach mode: off (default), fallback (attach only after a site
+          refusal/Cloudflare/login block), or always [possible values: off, fallback, always]
   -b, --backend <NAME>
           File backend: native, or cloudflare to convert supported files with Workers AI in your
           Cloudflare account (the file is uploaded) [possible values: native, cloudflare]
@@ -1655,6 +1667,9 @@ URL fetching and backends:
           with fetch.remote_consent), static or playwright run locally; defuddle, jina and
           cloudflare (your account) send the URL to that remote service [possible values: auto,
           static, playwright, defuddle, jina, cloudflare]
+      --attach <MODE>
+          Live local browser CDP attach mode: off (default), fallback (attach only after a site
+          refusal/Cloudflare/login block), or always [possible values: off, fallback, always]
   -b, --backend <NAME>
           File backend: native, or cloudflare to convert supported files with Workers AI in your
           Cloudflare account (the file is uploaded) [possible values: native, cloudflare]

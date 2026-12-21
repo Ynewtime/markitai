@@ -712,6 +712,8 @@ typedef struct {
 } mw_print_ctx_t;
 
 /* ---- MWAppController ---- */
+@class MWRelayController;
+
 @interface MWAppController () {
     mw_macos_config_t _cfg;
     mw_instance_t *_inst;
@@ -737,6 +739,7 @@ typedef struct {
     BOOL _hasGracePhase;
     BOOL _checkingUpdates;
     BOOL _installingUpdate;
+    BOOL _restartAfterQuit;
 
     dispatch_source_t _sigTerm;
     dispatch_source_t _sigInt;
@@ -756,9 +759,352 @@ typedef struct {
 @property (nonatomic, copy) NSString *pendingUpdateSha256;
 @property (nonatomic, copy) NSString *pendingUpdateBaseURL;
 @property (nonatomic, copy) NSString *pendingUpdateNotesURL;
+@property (nonatomic, copy) NSString *stagedUpdateVersion;
+@property (nonatomic, copy) NSString *stagedUpdateAppPath;
+@property (nonatomic, copy) NSString *stagedUpdateTargetPath;
+@property (nonatomic, strong) MWRelayController *relayController;
 
 - (void)showPhase:(mw_phase_t)phase;
 - (int)unfinishedCount:(int *)outN;
+- (void)deliverRelayCapture:(NSDictionary *)payload;
+
+@end
+
+/* ---- Interactive Browser Relay Window (dedicated persistent WKWebsiteDataStore) ---- */
+static NSString *const MWRelayExtractJS = @""
+    "(() => {"
+    "  const css = (s) => { try { return Array.from(s.cssRules, (r) => r.cssText).join('\\n'); } catch { return null; } };"
+    "  const root = document.documentElement;"
+    "  if (!root) return null;"
+    "  const clone = root.cloneNode(true);"
+    "  let seen = 0;"
+    "  const collect = (oRoot, cRoot) => {"
+    "    const ow = document.createTreeWalker(oRoot, NodeFilter.SHOW_ELEMENT);"
+    "    const cw = document.createTreeWalker(cRoot, NodeFilter.SHOW_ELEMENT);"
+    "    const shadows = [], styles = [];"
+    "    let on = oRoot, cn = cRoot;"
+    "    while (on && cn) {"
+    "      if (++seen > 200000) throw new Error('DOM limit');"
+    "      if (on.shadowRoot) shadows.push([on.shadowRoot, cn]);"
+    "      if (on.tagName === 'STYLE' && on.sheet) styles.push([on.sheet, cn]);"
+    "      on = ow.nextNode(); cn = cw.nextNode();"
+    "    }"
+    "    return { shadows, styles };"
+    "  };"
+    "  const copyShadow = (shadow, target, depth) => {"
+    "    if (depth > 8) return;"
+    "    const frag = document.createDocumentFragment();"
+    "    const nested = [];"
+    "    for (const ch of Array.from(shadow.childNodes)) {"
+    "      const cl = ch.cloneNode(true);"
+    "      if (ch.nodeType === Node.ELEMENT_NODE) {"
+    "        const sub = collect(ch, cl);"
+    "        for (const [sh, st] of sub.styles) {"
+    "          const t = css(sh);"
+    "          if (t !== null && t.length > (st.textContent || '').length) st.textContent = t;"
+    "        }"
+    "        nested.push(...sub.shadows);"
+    "      }"
+    "      frag.appendChild(cl);"
+    "    }"
+    "    for (const [subSh, subTg] of nested) copyShadow(subSh, subTg, depth + 1);"
+    "    target.appendChild(frag);"
+    "  };"
+    "  const top = collect(root, clone);"
+    "  for (const [sh, st] of top.styles) {"
+    "    const t = css(sh);"
+    "    if (t !== null && t.length > (st.textContent || '').length) st.textContent = t;"
+    "  }"
+    "  const head = clone.querySelector('head') || clone;"
+    "  for (const s of document.adoptedStyleSheets || []) {"
+    "    const t = css(s);"
+    "    if (t) { const el = document.createElement('style'); el.textContent = t; head.appendChild(el); }"
+    "  }"
+    "  for (const [sh, tg] of top.shadows) copyShadow(sh, tg, 0);"
+    "  const html = (document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + clone.outerHTML;"
+    "  return { url: location.href, title: document.title || '', html };"
+    "})()";
+
+@interface MWRelayController : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
+@property (nonatomic, weak) MWAppController *owner;
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) NSTextField *urlField;
+@property (nonatomic, strong) NSButton *backButton;
+@property (nonatomic, strong) NSButton *forwardButton;
+@property (nonatomic, strong) NSButton *reloadButton;
+@property (nonatomic, strong) NSButton *extractButton;
+@property (nonatomic, copy) NSString *extractLabel;
+@property (nonatomic, copy) NSString *extractingLabel;
+@property (nonatomic, assign) BOOL extracting;
+@property (nonatomic, assign) BOOL loading;
+@property (nonatomic, assign) NSUInteger navGen;
+- (instancetype)initWithOwner:(MWAppController *)owner texts:(const mw_texts_t *)texts;
+- (void)openURL:(NSURL *)url texts:(const mw_texts_t *)texts;
+- (void)closeWindow;
+@end
+
+@implementation MWRelayController
+
+- (instancetype)initWithOwner:(MWAppController *)owner texts:(const mw_texts_t *)texts {
+    self = [super init];
+    if (!self) return nil;
+    _owner = owner;
+
+    NSRect frame = NSMakeRect(0, 0, 1080, 760);
+    NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+                                                styleMask:mask
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    win.minSize = NSMakeSize(640, 480);
+    win.releasedWhenClosed = NO;
+    win.delegate = self;
+    win.title = [NSString stringWithUTF8String:(texts && texts->relay_title) ? texts->relay_title : "Browser Capture"];
+    [win center];
+    _window = win;
+
+    NSView *content = win.contentView;
+    const CGFloat barH = 44.0;
+    NSRect contentBounds = content.bounds;
+
+    NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, contentBounds.size.height - barH, contentBounds.size.width, barH)];
+    bar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [content addSubview:bar];
+
+    NSBox *sep = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, contentBounds.size.width, 1.0)];
+    sep.boxType = NSBoxSeparator;
+    sep.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
+    [bar addSubview:sep];
+
+    _backButton = [NSButton buttonWithTitle:@"\u2190" target:self action:@selector(goBack:)];
+    _backButton.bezelStyle = NSBezelStyleRounded;
+    _backButton.frame = NSMakeRect(10, 8, 32, 28);
+    _backButton.autoresizingMask = NSViewMaxXMargin;
+    [bar addSubview:_backButton];
+
+    _forwardButton = [NSButton buttonWithTitle:@"\u2192" target:self action:@selector(goForward:)];
+    _forwardButton.bezelStyle = NSBezelStyleRounded;
+    _forwardButton.frame = NSMakeRect(46, 8, 32, 28);
+    _forwardButton.autoresizingMask = NSViewMaxXMargin;
+    [bar addSubview:_forwardButton];
+
+    _reloadButton = [NSButton buttonWithTitle:@"\u21BB" target:self action:@selector(reloadPage:)];
+    _reloadButton.bezelStyle = NSBezelStyleRounded;
+    _reloadButton.frame = NSMakeRect(82, 8, 32, 28);
+    _reloadButton.autoresizingMask = NSViewMaxXMargin;
+    [bar addSubview:_reloadButton];
+
+    NSString *extractTitle = [NSString stringWithUTF8String:(texts && texts->relay_extract) ? texts->relay_extract : "Extract Current Page"];
+    _extractButton = [NSButton buttonWithTitle:extractTitle target:self action:@selector(extractCurrentPage:)];
+    _extractButton.bezelStyle = NSBezelStyleRounded;
+    _extractButton.bezelColor = [NSColor controlAccentColor];
+    [_extractButton sizeToFit];
+    CGFloat btnW = MAX(_extractButton.frame.size.width + 18.0, 124.0);
+    _extractButton.frame = NSMakeRect(contentBounds.size.width - btnW - 12.0, 8, btnW, 28);
+    _extractButton.autoresizingMask = NSViewMinXMargin;
+    [bar addSubview:_extractButton];
+
+    CGFloat fieldX = 122.0;
+    CGFloat fieldW = MAX(180.0, _extractButton.frame.origin.x - fieldX - 10.0);
+    _urlField = [[NSTextField alloc] initWithFrame:NSMakeRect(fieldX, 10, fieldW, 24)];
+    _urlField.autoresizingMask = NSViewWidthSizable;
+    _urlField.bezelStyle = NSTextFieldRoundedBezel;
+    _urlField.font = [NSFont systemFontOfSize:12.5];
+    _urlField.lineBreakMode = NSLineBreakByTruncatingTail;
+    _urlField.target = self;
+    _urlField.action = @selector(navigateFromField:);
+    [bar addSubview:_urlField];
+
+    WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
+    if (@available(macOS 14.0, *)) {
+        NSUUID *storeId = [[NSUUID alloc] initWithUUIDString:@"7C2D9F4A-5B6E-4D1F-9A83-3E4F12C6A901"];
+        wcfg.websiteDataStore = [WKWebsiteDataStore dataStoreForIdentifier:storeId];
+    } else {
+        wcfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    }
+    wcfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+
+    NSRect webFrame = NSMakeRect(0, 0, contentBounds.size.width, contentBounds.size.height - barH);
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:webFrame configuration:wcfg];
+    wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    wv.navigationDelegate = self;
+    wv.UIDelegate = self;
+    wv.allowsBackForwardNavigationGestures = YES;
+    wv.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+    [content addSubview:wv];
+    _webView = wv;
+
+    return self;
+}
+
+- (BOOL)isAllowedWebURL:(NSURL *)url {
+    if (!url) return NO;
+    NSString *scheme = url.scheme.lowercaseString;
+    return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+}
+
+- (void)updateExtractButtonState {
+    BOOL hasWebPage = [self isAllowedWebURL:self.webView.URL];
+    self.extractButton.enabled = (!self.extracting && !self.loading && hasWebPage);
+    if (!self.extracting && self.extractLabel.length > 0) {
+        self.extractButton.title = self.extractLabel;
+    }
+}
+
+- (void)applyTexts:(const mw_texts_t *)texts {
+    if (!texts) return;
+    self.window.title = [NSString stringWithUTF8String:texts->relay_title ?: "Browser Capture"];
+    self.extractLabel = [NSString stringWithUTF8String:texts->relay_extract ?: "Extract Current Page"];
+    self.extractingLabel = [NSString stringWithUTF8String:texts->relay_extracting ?: "Extracting\xE2\x80\xA6"];
+    [self updateExtractButtonState];
+}
+
+- (void)openURL:(NSURL *)url texts:(const mw_texts_t *)texts {
+    [self applyTexts:texts];
+    self.navGen += 1;
+    self.extracting = NO;
+    self.loading = (url != nil);
+    [self updateExtractButtonState];
+    if (url && [self isAllowedWebURL:url]) {
+        self.urlField.stringValue = url.absoluteString ?: @"";
+        [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+    }
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)resetPage {
+    self.navGen += 1;
+    self.extracting = NO;
+    self.loading = NO;
+    [self.webView stopLoading];
+    [self.webView loadHTMLString:@"" baseURL:nil];
+    [self updateExtractButtonState];
+}
+
+- (void)closeWindow {
+    [self resetPage];
+    [self.window orderOut:nil];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    [self resetPage];
+}
+
+- (void)syncNavButtons {
+    self.backButton.enabled = self.webView.canGoBack;
+    self.forwardButton.enabled = self.webView.canGoForward;
+    if ([self isAllowedWebURL:self.webView.URL]) {
+        self.urlField.stringValue = self.webView.URL.absoluteString ?: @"";
+    }
+    [self updateExtractButtonState];
+}
+
+- (void)goBack:(id)sender { (void)sender; [self.webView goBack]; }
+- (void)goForward:(id)sender { (void)sender; [self.webView goForward]; }
+- (void)reloadPage:(id)sender { (void)sender; [self.webView reload]; }
+
+- (void)navigateFromField:(id)sender {
+    (void)sender;
+    NSString *raw = [self.urlField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (raw.length == 0) return;
+    NSURL *u = [NSURL URLWithString:raw];
+    if (![self isAllowedWebURL:u]) {
+        return;
+    }
+    [self.webView loadRequest:[NSURLRequest requestWithURL:u]];
+}
+
+- (void)extractCurrentPage:(id)sender {
+    (void)sender;
+    if (self.extracting || self.loading || ![self isAllowedWebURL:self.webView.URL]) return;
+    self.extracting = YES;
+    self.extractButton.enabled = NO;
+    self.extractButton.title = self.extractingLabel.length > 0 ? self.extractingLabel : @"Extracting\u2026";
+    NSUInteger gen = self.navGen;
+    __weak typeof(self) weakSelf = self;
+    [self.webView evaluateJavaScript:MWRelayExtractJS completionHandler:^(id result, NSError *error) {
+        MWRelayController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.navGen != gen) return;
+        strongSelf.extracting = NO;
+        [strongSelf updateExtractButtonState];
+        if (error || ![result isKindOfClass:[NSDictionary class]]) {
+            NSBeep();
+            return;
+        }
+        NSDictionary *payload = (NSDictionary *)result;
+        NSString *html = [payload[@"html"] isKindOfClass:[NSString class]] ? payload[@"html"] : @"";
+        NSString *url = [payload[@"url"] isKindOfClass:[NSString class]] ? payload[@"url"] : @"";
+        NSUInteger utf8Bytes = [html lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (html.length == 0 || url.length == 0 || utf8Bytes == 0 || utf8Bytes > 50UL * 1024UL * 1024UL) {
+            NSBeep();
+            return;
+        }
+        [strongSelf.owner deliverRelayCapture:payload];
+        [strongSelf closeWindow];
+    }];
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    NSURL *u = navigationAction.request.URL;
+    NSString *scheme = u.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] ||
+        [u.absoluteString isEqualToString:@"about:blank"]) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+    } else {
+        decisionHandler(WKNavigationActionPolicyCancel);
+    }
+}
+
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    self.navGen += 1;
+    self.extracting = NO;
+    self.loading = YES;
+    [self syncNavButtons];
+}
+
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    [self syncNavButtons];
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    self.loading = NO;
+    [self syncNavButtons];
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView; (void)navigation; (void)error;
+    self.loading = NO;
+    [self syncNavButtons];
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView; (void)navigation; (void)error;
+    self.loading = NO;
+    [self syncNavButtons];
+}
+
+- (WKWebView *)webView:(WKWebView *)webView
+createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+   forNavigationAction:(WKNavigationAction *)navigationAction
+        windowFeatures:(WKWindowFeatures *)windowFeatures {
+    (void)configuration; (void)windowFeatures;
+    NSURL *u = navigationAction.request.URL;
+    if ([self isAllowedWebURL:u]) {
+        [webView loadRequest:navigationAction.request];
+    }
+    return nil;
+}
 
 @end
 
@@ -1040,6 +1386,123 @@ static void persist_apple_language(const char *locale_tag) {
     self.pendingUpdateNotesURL = nil;
 }
 
+- (void)clearStagedUpdateAndDelete:(BOOL)deleteFiles {
+    if (deleteFiles && self.stagedUpdateAppPath.length > 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:self.stagedUpdateAppPath error:nil];
+    }
+    self.stagedUpdateVersion = nil;
+    self.stagedUpdateAppPath = nil;
+    self.stagedUpdateTargetPath = nil;
+    _restartAfterQuit = NO;
+}
+
+- (void)showReadyToRestartAlertForVersion:(NSString *)version {
+#ifdef MARKITAI_E2E
+    if (_cfg.is_e2e) return;
+#endif
+    const mw_texts_t *t = [self currentTexts];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = mwFormatText(t->update_ready_fmt, version ?: @"");
+    alert.informativeText = [NSString stringWithUTF8String:t->update_ready_detail];
+    [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_restart_now]];
+    [alert addButtonWithTitle:[NSString stringWithUTF8String:t->update_later]];
+
+    __weak typeof(self) weakSelf = self;
+    void (^onResponse)(NSModalResponse) = ^(NSModalResponse res) {
+        MWAppController *s = weakSelf;
+        if (!s) return;
+        if (res == NSAlertFirstButtonReturn) {
+            [s confirmDesktopUpdateRestart];
+        }
+    };
+    if (self.window) {
+        [alert beginSheetModalForWindow:self.window completionHandler:onResponse];
+    } else {
+        onResponse([alert runModal]);
+    }
+}
+
+- (void)emitUpdateReadyForVersion:(NSString *)version {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        mw_phase_t p = self->_sidecar ? mw_sidecar_phase(self->_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        if (self.webView && p.kind == MW_PHASE_READY) {
+            __weak typeof(self) weakSelf = self;
+            [self dispatchCheckUpdatesDetail:@{ @"phase": @"ready", @"latest": version ?: @"" }
+                                  completion:^(BOOL handled) {
+                MWAppController *s = weakSelf;
+                if (s && !handled) {
+                    [s showReadyToRestartAlertForVersion:version];
+                }
+            }];
+        } else {
+            [self showReadyToRestartAlertForVersion:version];
+        }
+    });
+}
+
+- (void)confirmDesktopUpdateRestart {
+    if (_installingUpdate) {
+        [self dispatchCheckUpdatesDetail:@{ @"phase": @"cancel" } completion:nil];
+        return;
+    }
+    NSString *stagePath = self.stagedUpdateAppPath;
+    NSString *targetPath = self.stagedUpdateTargetPath;
+    NSString *version = self.stagedUpdateVersion ?: @"";
+    if (stagePath.length == 0 || targetPath.length == 0) {
+        [self dispatchCheckUpdatesDetail:@{ @"phase": @"cancel" } completion:nil];
+        return;
+    }
+    NSString *expectedBundleID = [NSString stringWithUTF8String:_cfg.bundle_id];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:stagePath] ||
+        !mwVerifyAppBundle(stagePath, expectedBundleID)) {
+        [self clearStagedUpdateAndDelete:YES];
+        const mw_texts_t *t = [self currentTexts];
+        NSString *failedTitle = [NSString stringWithUTF8String:t->update_failed_title];
+        NSString *detail = [NSString stringWithUTF8String:t->update_err_install];
+        [self emitUpdateProgressDetail:@{ @"phase": @"error", @"latest": version, @"detail": detail }
+                         fallbackTitle:failedTitle
+                        fallbackDetail:detail
+                               isError:YES];
+        return;
+    }
+    _restartAfterQuit = YES;
+    [NSApp terminate:nil];
+}
+
+- (void)commitStagedUpdateOnTerminate {
+    NSString *stagePath = self.stagedUpdateAppPath;
+    NSString *targetPath = self.stagedUpdateTargetPath;
+    if (stagePath.length == 0 || targetPath.length == 0) {
+        _restartAfterQuit = NO;
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (!_restartAfterQuit) {
+        [fm removeItemAtPath:stagePath error:nil];
+        [self clearStagedUpdateAndDelete:NO];
+        return;
+    }
+    NSString *oldPath = [targetPath stringByAppendingString:@".old"];
+    [fm removeItemAtPath:oldPath error:nil];
+    if (rename(targetPath.fileSystemRepresentation, oldPath.fileSystemRepresentation) == 0) {
+        if (rename(stagePath.fileSystemRepresentation, targetPath.fileSystemRepresentation) == 0) {
+            if (!mwSpawnRelaunchHelper(getpid(), targetPath, oldPath)) {
+                /* Rollback if relauncher could not be spawned. */
+                (void)rename(targetPath.fileSystemRepresentation, stagePath.fileSystemRepresentation);
+                (void)rename(oldPath.fileSystemRepresentation, targetPath.fileSystemRepresentation);
+                [fm removeItemAtPath:stagePath error:nil];
+            }
+            [self clearStagedUpdateAndDelete:NO];
+            return;
+        }
+        /* Rollback current bundle on second rename failure. */
+        (void)rename(oldPath.fileSystemRepresentation, targetPath.fileSystemRepresentation);
+    }
+    [fm removeItemAtPath:stagePath error:nil];
+    [self clearStagedUpdateAndDelete:NO];
+}
+
 - (void)showUpdateNoticeTitle:(NSString *)title detail:(NSString * _Nullable)detail isError:(BOOL)isError {
 #ifdef MARKITAI_E2E
     if (_cfg.is_e2e) return;
@@ -1240,6 +1703,7 @@ static void persist_apple_language(const char *locale_tag) {
 
 - (void)startDesktopUpdateInstall {
     if (_installingUpdate || _checkingUpdates) return;
+    [self clearStagedUpdateAndDelete:YES];
     NSString *version = self.pendingUpdateVersion;
     NSString *asset = self.pendingUpdateAsset;
     NSString *expectedSha = self.pendingUpdateSha256;
@@ -1415,43 +1879,27 @@ static void persist_apple_language(const char *locale_tag) {
                                     isError:NO];
 
                 NSString *stagePath = [currentBundlePath stringByAppendingString:@".new"];
-                NSString *oldPath = [currentBundlePath stringByAppendingString:@".old"];
                 NSFileManager *fm = [NSFileManager defaultManager];
                 [fm removeItemAtPath:stagePath error:nil];
-                [fm removeItemAtPath:oldPath error:nil];
 
                 int dittoRC = -1;
                 BOOL copied = mwRunSubprocess(@"/usr/bin/ditto", @[ mountedApp, stagePath ], 180, &dittoRC);
                 if (copied && mwVerifyAppBundle(stagePath, expectedBundleID)) {
-                    if (rename(currentBundlePath.fileSystemRepresentation, oldPath.fileSystemRepresentation) == 0) {
-                        if (rename(stagePath.fileSystemRepresentation, currentBundlePath.fileSystemRepresentation) == 0) {
-                            /* Swap succeeded: detach DMG & delete temp dir before spawning relauncher. */
-                            cleanup();
-                            if (!mwSpawnRelaunchHelper(getpid(), currentBundlePath, oldPath)) {
-                                [fm removeItemAtPath:oldPath error:nil];
-                                failWith(t->update_err_install);
-                                return;
-                            }
-                            dispatch_async(dispatch_get_main_queue(), ^{
-                                [NSApp terminate:nil];
-                            });
-                            return;
-                        }
-                        /* Rollback current bundle on second rename failure. */
-                        (void)rename(oldPath.fileSystemRepresentation, currentBundlePath.fileSystemRepresentation);
-                        [fm removeItemAtPath:stagePath error:nil];
-                        cleanup();
-                        failWith(t->update_err_install);
-                        return;
-                    }
-                    int swapErr = errno;
-                    [fm removeItemAtPath:stagePath error:nil];
-                    if (swapErr != EACCES && swapErr != EPERM && swapErr != EROFS) {
-                        cleanup();
-                        failWith(t->update_err_install);
-                        return;
-                    }
-                    /* Permission denied (e.g. macOS TCC / root-owned /Applications): fall back to Downloads. */
+                    /* Stage succeeded without touching the running bundle: wait for explicit user
+                     * confirmation before swapping and restarting so active conversions or unsaved
+                     * edits are never interrupted mid-flight. */
+                    cleanup();
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        MWAppController *ms = weakSelf;
+                        if (!ms) return;
+                        ms->_installingUpdate = NO;
+                        ms->_restartAfterQuit = NO;
+                        ms.stagedUpdateVersion = version;
+                        ms.stagedUpdateAppPath = stagePath;
+                        ms.stagedUpdateTargetPath = currentBundlePath;
+                        [ms emitUpdateReadyForVersion:version];
+                    });
+                    return;
                 } else {
                     [fm removeItemAtPath:stagePath error:nil];
                     /* If ditto failed due to permissions, fall back to Downloads; otherwise fail if copy corrupted. */
@@ -1578,6 +2026,11 @@ static void persist_apple_language(const char *locale_tag) {
 
 - (void)checkDesktopUpdates {
     if (_checkingUpdates || _installingUpdate) return;
+    if (self.stagedUpdateVersion.length > 0 && self.stagedUpdateAppPath.length > 0 &&
+        [[NSFileManager defaultManager] fileExistsAtPath:self.stagedUpdateAppPath]) {
+        [self emitUpdateReadyForVersion:self.stagedUpdateVersion];
+        return;
+    }
     _checkingUpdates = YES;
 
     mw_phase_t phase = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
@@ -1908,7 +2361,9 @@ static void persist_apple_language(const char *locale_tag) {
             return;
         }
         NSString *action = [dict[@"action"] isKindOfClass:[NSString class]] ? dict[@"action"] : @"";
-        if ([action isEqualToString:@"install"]) {
+        if ([action isEqualToString:@"check"]) {
+            [self checkDesktopUpdates];
+        } else if ([action isEqualToString:@"install"]) {
             NSString *reqVer = [dict[@"version"] isKindOfClass:[NSString class]]
                 ? mwNormalizeVersion(dict[@"version"])
                 : @"";
@@ -1917,6 +2372,15 @@ static void persist_apple_language(const char *locale_tag) {
                 return;
             }
             [self startDesktopUpdateInstall];
+        } else if ([action isEqualToString:@"restart"]) {
+            NSString *reqVer = [dict[@"version"] isKindOfClass:[NSString class]]
+                ? mwNormalizeVersion(dict[@"version"])
+                : @"";
+            if (reqVer.length > 0 && self.stagedUpdateVersion.length > 0 &&
+                ![reqVer isEqualToString:self.stagedUpdateVersion]) {
+                return;
+            }
+            [self confirmDesktopUpdateRestart];
         }
         return;
     }
@@ -1968,6 +2432,23 @@ static void persist_apple_language(const char *locale_tag) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             (void)mw_memory_save(&self->_memory);
         });
+    } else if ([method isEqualToString:@"OpenRelay"] && args.count >= 1) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        NSString *rawUrl = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
+        NSURL *targetUrl = [NSURL URLWithString:rawUrl];
+        if (!targetUrl || (![targetUrl.scheme.lowercaseString isEqualToString:@"http"] &&
+                           ![targetUrl.scheme.lowercaseString isEqualToString:@"https"])) {
+            return;
+        }
+        const mw_texts_t *texts = [self currentTexts];
+        if (!self.relayController) {
+            self.relayController = [[MWRelayController alloc] initWithOwner:self texts:texts];
+        }
+        [self.relayController openURL:targetUrl texts:texts];
     }
 }
 
@@ -2458,7 +2939,19 @@ typedef enum {
             dispatch_async(dispatch_get_main_queue(), ^{
                 mw_quit_choice_t choice = [self askQuitBusy:b];
                 if (choice == MW_QUIT_CANCEL) {
+                    BOOL wasRestarting = self->_restartAfterQuit;
+                    self->_restartAfterQuit = NO;
                     atomic_store(&self->_asking, false);
+                    if (wasRestarting) {
+                        if (self.stagedUpdateAppPath.length > 0 && self.stagedUpdateTargetPath.length > 0) {
+                            [self dispatchCheckUpdatesDetail:@{
+                                @"phase": @"ready",
+                                @"latest": self.stagedUpdateVersion ?: @""
+                            } completion:nil];
+                        } else {
+                            [self dispatchCheckUpdatesDetail:@{ @"phase": @"cancel" } completion:nil];
+                        }
+                    }
                     return;
                 }
                 mw_sidecar_stop(self->_sidecar, choice == MW_QUIT_STOP_NOW ? MW_STOP_NOW : MW_STOP_WHEN_DONE);
@@ -2489,12 +2982,29 @@ typedef enum {
     return YES;
 }
 
+- (void)deliverRelayCapture:(NSDictionary *)payload {
+    if (!self.webView || !payload) return;
+    NSError *err = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&err];
+    if (err || !data) return;
+    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!json) return;
+    NSString *js = [NSString stringWithFormat:
+        @"window.dispatchEvent(new CustomEvent('markitai:desktop-capture', { detail: %@ }));", json];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+    [self focusWindow];
+}
+
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
 #ifdef MARKITAI_E2E
     [_automation stop];
     _automation = nil;
 #endif
+    if (self.relayController) {
+        [self.relayController closeWindow];
+        self.relayController = nil;
+    }
     if (self.webView) {
         [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"markitaiWeb"];
         [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"markitaiUpdate"];
@@ -2509,6 +3019,7 @@ typedef enum {
         mw_instance_release(_inst);
         _inst = NULL;
     }
+    [self commitStagedUpdateOnTerminate];
 }
 
 @end

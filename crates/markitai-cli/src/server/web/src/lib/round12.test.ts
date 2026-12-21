@@ -4,6 +4,7 @@ import test from "node:test";
 import { jsonProblem } from "./config-text.ts";
 import { compareLines } from "./diff.ts";
 import { editorText, fileText, textLayout } from "./line-endings.ts";
+import { readRemoteConsent } from "../components/settings-config.tsx";
 
 const CRLF_CONFIG = '{\r\n  "llm": {\r\n    "enabled": true,\r\n    "concurrency": 4\r\n  },\r\n  "output": {\r\n    "dir": "out"\r\n  }\r\n}\r\n';
 
@@ -117,4 +118,40 @@ test("the Edit config page edits LF text and sends the file's endings", () => {
   const source = readFileSync(new URL("../components/settings-config.tsx", import.meta.url), "utf8");
   assert.match(source, /setText\(editorText\(value\.text/);
   assert.match(source, /saveConfigDocument\(doc\.revision, fileText\(raw, text\), scope\)/);
+});
+
+test("the admin Config page separates general settings from a default-collapsed configuration file section", () => {
+  const source = readFileSync(new URL("../components/settings-config.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8");
+  assert.match(source, /const showGeneral = retentionEditable && !user && !doc\.read_only;/);
+  assert.match(source, /const fileOpen = user \|\| \(fileToggled \?\? !showGeneral\);/);
+  assert.match(source, /class="config-section config-general"/);
+  assert.match(source, /class="config-section config-safety"/);
+  assert.match(source, /class="config-section config-browser-section"/);
+  assert.match(source, /class="config-section config-file-section"/);
+  assert.match(source, /class="config-file-toggle"[\s\S]*?aria-expanded=\{fileOpen\}/);
+  assert.ok(source.indexOf("config-update-check-label") < source.indexOf("config-retention-label"), "update check should appear at the top of General settings");
+  for (const id of [
+    "config-update-check-label",
+    "config-retention-label",
+    "config-remote-consent-label",
+    "config-llm-failure-label",
+    "config-llm-cost-label",
+    "config-pdf-sanitize-label",
+  ]) {
+    assert.ok(source.includes(id), id);
+  }
+  assert.match(css, /\.config-file-toggle\[aria-expanded="true"\] \.config-file-action > svg \{[^}]*transform: rotate\(180deg\);/);
+});
+
+test("readRemoteConsent distinguishes unwritten config defaults from explicit values (#30)", () => {
+  assert.equal(readRemoteConsent(""), "unset");
+  assert.equal(readRemoteConsent("{}"), "unset");
+  assert.equal(readRemoteConsent('{"fetch": {}}'), "unset");
+  assert.equal(readRemoteConsent('{"fetch": {"remote_consent": "always"}}'), "always");
+  assert.equal(readRemoteConsent('{"fetch": {"remote_consent": "ask"}}'), "ask");
+  assert.equal(readRemoteConsent('{"fetch": {"remote_consent": "never"}}'), "never");
+  assert.equal(readRemoteConsent('{"fetch": {"remote_consent": "bogus"}}'), "invalid");
+  assert.equal(readRemoteConsent('{"fetch": "bad"}'), "invalid");
+  assert.equal(readRemoteConsent("not json"), "invalid");
 });

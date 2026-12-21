@@ -26,7 +26,7 @@ in Chinese and checks:
    9 MB; the server must still read it, so that nginx relays the 403 and its
    reason instead of a 502 (closing early resets the connection). Four tries.
 
-``--ui DIR`` serves the workbench from a ``node build.mjs`` output instead of
+``--ui DIR`` serves the workbench from a ``bun build.mjs`` output instead of
 the one built into the binary (for testing sources before ``dist/`` is
 rebuilt). ``--shots DIR`` saves screenshots at 1280 and 390 px wide.
 ``--nginx [PATH]`` runs checks 1 and 2 through nginx too (on ``--port`` + 1;

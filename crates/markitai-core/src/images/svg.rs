@@ -335,19 +335,53 @@ fn render_document(
     pixel_width: Width,
     fontdb: Arc<usvg::fontdb::Database>,
 ) -> Result<(DynamicImage, Vec<Recognized>)> {
+    struct TrackingFontResolver<'a> {
+        inner: usvg::FontdbResolver,
+        rejected: &'a AtomicBool,
+    }
+
+    impl usvg::FontResolver for TrackingFontResolver<'_> {
+        fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+            let selected = self.inner.select_font(font);
+            if selected.is_none() {
+                self.rejected.store(true, Ordering::Relaxed);
+            }
+            selected
+        }
+
+        fn select_fallback(
+            &self,
+            character: char,
+            font: &usvg::Font,
+            used: &[usvg::FontKey],
+        ) -> Option<usvg::FontKey> {
+            let selected = self.inner.select_fallback(character, font, used);
+            if selected.is_none() && !character.is_whitespace() {
+                self.rejected.store(true, Ordering::Relaxed);
+            }
+            selected
+        }
+
+        fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+            self.inner.load(key)
+        }
+    }
+
     let rejected_image = AtomicBool::new(false);
     let rejected_font = AtomicBool::new(false);
     let embedded_pixels = AtomicU64::new(0);
-    let select_font = usvg::FontResolver::default_font_selector();
-    let select_fallback = usvg::FontResolver::default_fallback_selector();
-    let options = usvg::Options {
-        fontdb,
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_, _| {
+    let font_resolver = TrackingFontResolver {
+        inner: usvg::FontdbResolver::new(move || fontdb),
+        rejected: &rejected_font,
+    };
+    let options = usvg::Options::default();
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _, _| {
                 rejected_image.store(true, Ordering::Relaxed);
                 None
             }),
-            resolve_data: Box::new(|_, bytes, _| {
+            resolve_data: Box::new(|_, bytes, _, _| {
                 let decoded = (|| -> Result<_> {
                     if !matches!(
                         image::guess_format(&bytes),
@@ -380,25 +414,9 @@ fn render_document(
                 }
             }),
         },
-        font_resolver: usvg::FontResolver {
-            select_font: Box::new(|font, database| {
-                let selected = select_font(font, database);
-                if selected.is_none() {
-                    rejected_font.store(true, Ordering::Relaxed);
-                }
-                selected
-            }),
-            select_fallback: Box::new(|character, used, database| {
-                let selected = select_fallback(character, used, database);
-                if selected.is_none() && !character.is_whitespace() {
-                    rejected_font.store(true, Ordering::Relaxed);
-                }
-                selected
-            }),
-        },
-        ..Default::default()
+        font: &font_resolver,
     };
-    let tree = usvg::Tree::from_xmltree(document, &options).map_err(error)?;
+    let tree = usvg::Tree::from_xmltree(document, &options, &resolvers).map_err(error)?;
     if rejected_image.load(Ordering::Relaxed) {
         return Err(error(
             "SVG contains an unsupported, invalid or oversized image resource",

@@ -162,7 +162,8 @@ pub(crate) struct Update {
     pub(super) undone: Option<control::Failed>,
     progress: Mutex<Progress>,
     cancel: AtomicBool,
-    automatic: bool,
+    automatic: AtomicBool,
+    checks_started: AtomicBool,
     manual_revealed: AtomicBool,
     check: Mutex<Option<CheckFlight>>,
     check_sequence: AtomicUsize,
@@ -194,7 +195,8 @@ impl Default for Update {
                 by_cli: false,
             }),
             cancel: AtomicBool::new(false),
-            automatic: true,
+            automatic: AtomicBool::new(true),
+            checks_started: AtomicBool::new(false),
             manual_revealed: AtomicBool::new(false),
             check: Mutex::new(None),
             check_sequence: AtomicUsize::new(0),
@@ -225,7 +227,7 @@ impl Update {
         let base = updates::base_for(&detected).ok();
         Self {
             web: web && current.is_some(),
-            automatic: updates::enabled(Some(cfg)) && !updates::ci(),
+            automatic: AtomicBool::new(updates::enabled(Some(cfg)) && !updates::ci()),
             current,
             method: detected,
             base,
@@ -281,10 +283,17 @@ impl Update {
         (*retry).max(cached)
     }
 
+    /// Update the live automatic-check policy after `update.check` changes.
+    pub(super) fn refresh_automatic(&self, cfg: &Value) -> bool {
+        let enabled = updates::enabled(Some(cfg)) && !updates::ci();
+        self.automatic.store(enabled, Ordering::SeqCst);
+        enabled
+    }
+
     /// Whether the page may see the release the cache knows of: always with
     /// the automatic check, else only after a manual check.
     fn visible(&self) -> bool {
-        self.automatic || self.manual_revealed.load(Ordering::SeqCst)
+        self.automatic.load(Ordering::SeqCst) || self.manual_revealed.load(Ordering::SeqCst)
     }
 
     /// `GET /api/update` and `Capabilities.update`.
@@ -447,11 +456,17 @@ fn loopback_host(request: &Request) -> bool {
             .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
+/// True when the request arrived directly from a loopback peer addressing
+/// `localhost` / a loopback IP without reverse-proxy forwarding headers.
+pub(in crate::server) fn is_direct_loopback(request: &Request) -> bool {
+    loopback_peer(request) && loopback_host(request)
+}
+
 /// The admin, directly: the guard has already refused user tokens.
 fn admin(request: &Request) -> ApiResult<()> {
     let admin = request.extensions().get::<super::security::Principal>()
         == Some(&super::security::Principal::Admin);
-    if admin && loopback_peer(request) && loopback_host(request) {
+    if admin && is_direct_loopback(request) {
         Ok(())
     } else {
         Err(forbidden())
@@ -1099,13 +1114,19 @@ pub(super) fn start_checks(state: &Arc<State>, cfg: &Value) {
     if state.update.base.is_none() {
         return;
     }
+    if state.update.checks_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let server = state.clone();
     let mut shutdown = state.shutdown.subscribe();
     let task = crate::task::spawn(async move {
         loop {
-            let due = Cache::load(&server.update.home).is_some_and(|cache| cache.due(unix_now()));
-            if due {
-                let _ = ask(&server, false).await;
+            if server.update.automatic.load(Ordering::SeqCst) {
+                let due =
+                    Cache::load(&server.update.home).is_some_and(|cache| cache.due(unix_now()));
+                if due {
+                    let _ = ask(&server, false).await;
+                }
             }
             tokio::select! {
                 changed = shutdown.changed() => if changed.is_err() || *shutdown.borrow() { break },
@@ -1190,6 +1211,7 @@ pub(super) mod tests {
             file_slots: Arc::new(Semaphore::new(1)),
             url_slots: Arc::new(Semaphore::new(1)),
             closing: AtomicBool::new(false),
+            browser_installing: AtomicBool::new(false),
             persistence_failed: AtomicBool::new(false),
             shutdown: watch::channel(false).0,
             tasks: Mutex::new(Vec::new()),
@@ -1729,7 +1751,7 @@ pub(super) mod tests {
             Vec::new(),
         )]);
         let update = Update {
-            automatic: false,
+            automatic: AtomicBool::new(false),
             base: Base::parse(&base).ok(),
             ..Update::for_test(root.path(), Some("2.2.0"))
         };

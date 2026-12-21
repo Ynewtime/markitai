@@ -1,9 +1,9 @@
 """The committed web workbench build (crates/markitai-cli/src/server/web/dist).
 
-`cargo build` embeds dist/ without Node, so these checks keep it honest: every
+`cargo build` embeds dist/ without Bun, so these checks keep it honest: every
 file matches manifest.json, the manifest's source digest matches the sources
-(stale output fails without Node), compressed twins decode to their originals,
-the vendored files match vendor/web/provenance.json, and with Node and the
+(stale output fails without Bun), compressed twins decode to their originals,
+the vendored files match vendor/web/provenance.json, and with Bun and the
 pinned toolchain installed the bundle is rebuilt and compared byte for byte,
 and the workbench tests, the CSS scale check and the colour-contrast check run.
 """
@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 import bounded_run
 import check
-from web_deps import stale_web_dependencies
+from web_deps import locked_package, stale_web_dependencies
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WEB = ROOT / "crates/markitai-cli/src/server/web"
@@ -49,7 +49,7 @@ def source_files():
 
     walk(WEB / "src")
     walk(WEB / "public")
-    files.extend(WEB / name for name in ["build.mjs", "package-lock.json", "tsconfig.json"])
+    files.extend(WEB / name for name in ["build.mjs", "bun.lock", "tsconfig.json"])
     return files
 
 
@@ -81,7 +81,7 @@ class WebDistTest(unittest.TestCase):
         self.assertEqual(
             self.manifest["source_digest"],
             source_digest(),
-            "dist/ is stale: run `npm ci && node build.mjs` in crates/markitai-cli/src/server/web",
+            "dist/ is stale: run `bun install --frozen-lockfile && bun build.mjs` in crates/markitai-cli/src/server/web",
         )
 
     def test_compressed_assets_decode_cleanly_and_match_vendored_originals(self):
@@ -129,9 +129,9 @@ class WebDistTest(unittest.TestCase):
             self.assertTrue(entry["source"].startswith("https://registry.npmjs.org/") or pinned, entry["file"])
 
     def test_pele_licence_evidence_follows_the_locked_version(self):
-        # package.json takes any pele 1.x from 1.9.0, so `npm update pele` can move the lock: the licence copy,
+        # package.json takes any pele 1.x from 1.13.0, so `bun update pele` can move the lock: the licence copy,
         # its provenance entry and the NOTICE line must then be refreshed to the version the build bundles.
-        locked = json.loads((WEB / "package-lock.json").read_text(encoding="utf-8"))["packages"]["node_modules/pele"]
+        locked = locked_package("pele", WEB)
         entry = next(entry for entry in json.loads((VENDOR / "provenance.json").read_text(encoding="utf-8")) if entry["file"] == "pele-LICENSE")
         stale = "refresh vendor/web/pele-LICENSE, its provenance entry and NOTICE for the locked pele (see docs/web-ui.md)"
         self.assertEqual(entry["version"], locked["version"], stale)
@@ -142,43 +142,50 @@ class WebDistTest(unittest.TestCase):
         if (installed / "LICENSE").is_file() and json.loads((installed / "package.json").read_text(encoding="utf-8"))["version"] == locked["version"]:
             self.assertEqual((VENDOR / "pele-LICENSE").read_bytes(), (installed / "LICENSE").read_bytes(), stale)
 
-    @unittest.skipUnless(shutil.which("node") and (WEB / "node_modules/esbuild").is_dir(), "Node or the pinned toolchain is not installed")
+    @unittest.skipUnless(shutil.which("bun") and (WEB / "node_modules/preact").is_dir(), "Bun or the pinned toolchain is not installed")
     def test_a_rebuild_reproduces_dist(self):
-        result = bounded_run.run(["node", "build.mjs", "--check"], cwd=WEB, encoding="utf-8", errors="replace", timeout=120)
+        result = bounded_run.run(["bun", "build.mjs", "--check"], cwd=WEB, encoding="utf-8", errors="replace", timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    @unittest.skipUnless(shutil.which("node"), "Node is not installed")
+    @unittest.skipUnless(shutil.which("bun"), "Bun is not installed")
     def test_the_workbench_unit_tests_css_scale_and_contrast_pass(self):
         tests = sorted(str(path.relative_to(WEB)) for path in (WEB / "src").rglob("*.test.ts"))
         self.assertTrue(tests)
         # The tests import the locked packages; without them two files fail only by "test failed".
         stale = stale_web_dependencies(WEB)
         if stale:
-            self.fail(f"run `npm ci` in {WEB.relative_to(ROOT).as_posix()} (scripts/check.py does when needed): "
+            self.fail(f"run `bun install --frozen-lockfile` in {WEB.relative_to(ROOT).as_posix()} (scripts/check.py does when needed): "
                       + "; ".join(stale[:3]) + (f"; {len(stale) - 3} more" if len(stale) > 3 else ""))
         for command in [
-            ["node", "--test", *tests],
-            ["node", "scripts/check-css-scale.mjs"],
-            ["node", "scripts/check-contrast.mjs"],
+            ["bun", "test", *tests],
+            ["bun", "run", "typecheck"],
+            ["bun", "scripts/check-css-scale.mjs"],
+            ["bun", "scripts/check-contrast.mjs"],
         ]:
             result = bounded_run.run(command, cwd=WEB, encoding="utf-8", errors="replace", timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-4000:])
 
 
 class WebDependencyTest(unittest.TestCase):
-    """node_modules against package-lock.json, and check.py's `npm ci` when they differ."""
+    """node_modules against bun.lock, and check.py's `bun install --frozen-lockfile` when they differ."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.web = pathlib.Path(temporary.name)
-        (self.web / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {
-            "": {"version": "1.0.0"},
-            "node_modules/preact": {"version": "11.0.1", "dev": True},
-            "node_modules/@esbuild/aix-ppc64": {"version": "0.28.2", "dev": True, "optional": True, "os": ["aix"]},
-            "node_modules/a/node_modules/b": {"version": "2.0.0", "dev": True},
-            "node_modules/local": {"resolved": "../local", "link": True},
-        }}), encoding="utf-8")
+        (self.web / "bun.lock").write_text(
+            '{\n'
+            '  "lockfileVersion": 2,\n'
+            '  "workspaces": { "": { "devDependencies": { "preact": "11.3.0", }, }, },\n'
+            '  "packages": {\n'
+            '    "preact": ["preact@11.3.0", "", {}, "sha512-aaa=="],\n'
+            '    "@typescript/typescript-aix-ppc64": ["@typescript/typescript-aix-ppc64@7.1.2", "", { "os": "aix", "cpu": "ppc64" }, "sha512-bbb=="],\n'
+            '    "a/b": ["b@2.0.0", "", {}, "sha512-ccc=="],\n'
+            '    "local": ["local@workspace:../local", {}],\n'
+            '  },\n'
+            '}\n',
+            encoding="utf-8",
+        )
 
     def install(self, key, version):
         (self.web / key).mkdir(parents=True, exist_ok=True)
@@ -188,11 +195,49 @@ class WebDependencyTest(unittest.TestCase):
         self.assertEqual(stale_web_dependencies(self.web), ["preact is not installed", "b is not installed"])
         self.install("node_modules/preact", "10.29.8")
         self.install("node_modules/a/node_modules/b", "2.0.0")
-        self.assertEqual(stale_web_dependencies(self.web), ["preact 10.29.8 is installed, the lockfile has 11.0.1"])
-        self.install("node_modules/preact", "11.0.1")
-        self.install("node_modules/@esbuild/aix-ppc64", "0.27.0")
-        self.assertEqual(stale_web_dependencies(self.web), ["@esbuild/aix-ppc64 0.27.0 is installed, the lockfile has 0.28.2"])
-        self.install("node_modules/@esbuild/aix-ppc64", "0.28.2")
+        self.assertEqual(stale_web_dependencies(self.web), ["preact 10.29.8 is installed, the lockfile has 11.3.0"])
+        self.install("node_modules/preact", "11.3.0")
+        self.install("node_modules/@typescript/typescript-aix-ppc64", "7.0.2")
+        self.assertEqual(stale_web_dependencies(self.web), ["@typescript/typescript-aix-ppc64 7.0.2 is installed, the lockfile has 7.1.2"])
+        self.install("node_modules/@typescript/typescript-aix-ppc64", "7.1.2")
+        self.assertEqual(stale_web_dependencies(self.web), [])
+
+    def test_missing_current_platform_native_package_is_reported_stale(self):
+        import web_deps
+        current_os, current_cpu = web_deps._current_platform()
+        native_name = f"@typescript/typescript-{current_os}-{current_cpu}"
+        (self.web / "bun.lock").write_text(
+            json.dumps(
+                {
+                    "lockfileVersion": 2,
+                    "workspaces": {"": {"devDependencies": {"typescript": "7.1.2"}}},
+                    "packages": {
+                        "typescript": [
+                            "typescript@7.1.2",
+                            "",
+                            {"optionalDependencies": {native_name: "7.1.2", "@typescript/typescript-aix-ppc64": "7.1.2"}},
+                            "sha512-ts==",
+                        ],
+                        native_name: [
+                            f"{native_name}@7.1.2",
+                            "",
+                            {"os": current_os, "cpu": current_cpu},
+                            "sha512-nat==",
+                        ],
+                        "@typescript/typescript-aix-ppc64": [
+                            "@typescript/typescript-aix-ppc64@7.1.2",
+                            "",
+                            {"os": "aix", "cpu": "ppc64"},
+                            "sha512-aix==",
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.install("node_modules/typescript", "7.1.2")
+        self.assertEqual(stale_web_dependencies(self.web), [f"{native_name} is not installed"])
+        self.install(f"node_modules/{native_name}", "7.1.2")
         self.assertEqual(stale_web_dependencies(self.web), [])
 
     def run_check(self, tools, stale):
@@ -205,17 +250,15 @@ class WebDependencyTest(unittest.TestCase):
             code = check.install_web_dependencies(self.web.parent, {"PATH": "synthetic"})
         return code, runs, out.getvalue() + err.getvalue()
 
-    def test_check_runs_npm_ci_only_when_the_packages_differ(self):
-        tools = {"node": "/opt/node/bin/node", "npm": "/opt/node/bin/npm"}
+    def test_check_runs_bun_install_only_when_the_packages_differ(self):
+        tools = {"bun": "/opt/bun/bin/bun"}
         self.assertEqual(self.run_check(tools, []), (0, [], ""))
         code, runs, said = self.run_check(tools, ["pele is not installed", "preact is not installed"])
         self.assertEqual(code, 0)
-        self.assertEqual([(command, kwargs["cwd"]) for command, kwargs in runs], [(["/opt/node/bin/npm", "ci"], self.web)])
-        self.assertIn("differs from package-lock.json (pele is not installed and 1 more); running npm ci", said)
-        # Without npm it says what to do and stops the gate; without Node the web tests skip.
-        code, runs, said = self.run_check({"node": tools["node"]}, ["pele is not installed"])
-        self.assertEqual((code, runs), (1, []))
-        self.assertIn("npm is not on PATH", said)
+        self.assertEqual([(command, kwargs["cwd"]) for command, kwargs in runs],
+                         [(["/opt/bun/bin/bun", "install", "--frozen-lockfile"], self.web)])
+        self.assertIn("differs from bun.lock (pele is not installed and 1 more); running bun install --frozen-lockfile", said)
+        # Without Bun the web tests skip.
         self.assertEqual(self.run_check({}, ["pele is not installed"]), (0, [], ""))
 
 

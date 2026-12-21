@@ -14,7 +14,63 @@ pub(super) struct Response {
     pub status: u64,
     pub headers: Vec<Value>,
     pdf_mime: bool,
+    pub is_attachment: bool,
+    binary_download_mime: bool,
     expected_length: Option<usize>,
+}
+
+fn header_value<'a>(headers: &'a [Value], key: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|h| {
+            h["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(key))
+        })
+        .and_then(|h| h["value"].as_str())
+}
+
+fn content_disposition_is_attachment(headers: &[Value]) -> bool {
+    header_value(headers, "content-disposition").is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("attachment")
+    })
+}
+
+fn content_disposition_pdf_filename(headers: &[Value]) -> bool {
+    header_value(headers, "content-disposition").is_some_and(|value| {
+        value.split(';').skip(1).any(|param| {
+            let Some((k, v)) = param.split_once('=') else {
+                return false;
+            };
+            let key = k.trim();
+            if !key.eq_ignore_ascii_case("filename") && !key.eq_ignore_ascii_case("filename*") {
+                return false;
+            }
+            let cleaned = v.trim().trim_matches('"').trim_matches('\'');
+            cleaned.to_ascii_lowercase().ends_with(".pdf")
+        })
+    })
+}
+
+fn is_renderable_web_mime(mime: &str) -> bool {
+    mime.is_empty()
+        || mime.starts_with("text/")
+        || mime.contains("html")
+        || mime.contains("xml")
+        || mime.starts_with("image/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/javascript"
+                | "application/ecmascript"
+                | "application/pdf"
+                | "application/x-pdf"
+        )
 }
 
 fn failure(message: &str) -> Error {
@@ -48,17 +104,8 @@ impl Response {
                 "Browser response headers exceed the download limit",
             ));
         }
-        let header = |key: &str| {
-            headers
-                .iter()
-                .find(|h| {
-                    h["name"]
-                        .as_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(key))
-                })
-                .and_then(|h| h["value"].as_str())
-        };
-        let mime = header("content-type")
+        let is_attachment = content_disposition_is_attachment(&headers);
+        let mime = header_value(&headers, "content-type")
             .unwrap_or("")
             .split(';')
             .next()
@@ -75,34 +122,36 @@ impl Response {
             .ok_or_else(|| failure("Browser document response has no URL"))?;
         super::final_http_url(url)?;
         let pdf_mime = matches!(mime.as_str(), "application/pdf" | "application/x-pdf");
-        let generic = matches!(
+        let binary_download_mime = matches!(
             mime.as_str(),
-            "" | "application/octet-stream"
+            "application/octet-stream"
                 | "binary/octet-stream"
                 | "application/binary"
                 | "application/download"
         );
+        let generic = mime.is_empty() || binary_download_mime;
         let path_hint = Url::parse(url).ok().is_some_and(|url| {
             std::path::Path::new(url.path())
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-        });
+        }) || content_disposition_pdf_filename(&headers);
         if !pdf_mime && !generic && !path_hint {
             return Ok(None);
         }
         if status == 206 {
             return Err(failure("Browser PDF download returned a partial response"));
         }
-        if let Some(size) =
-            header("content-length").and_then(|value| value.trim().parse::<u64>().ok())
+        if let Some(size) = header_value(&headers, "content-length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
             && size > LIMIT as u64
         {
             return Err(failure("Browser document download exceeds 100 MiB"));
         }
-        let expected_length = if header("content-encoding")
+        let expected_length = if header_value(&headers, "content-encoding")
             .is_none_or(|value| value.trim().eq_ignore_ascii_case("identity"))
         {
-            header("content-length").and_then(|value| value.trim().parse::<usize>().ok())
+            header_value(&headers, "content-length")
+                .and_then(|value| value.trim().parse::<usize>().ok())
         } else {
             None
         };
@@ -116,8 +165,39 @@ impl Response {
             status,
             headers,
             pdf_mime,
+            is_attachment,
+            binary_download_mime,
             expected_length,
         }))
+    }
+
+    /// Whether a non-intercepted 2xx main-document response would trigger a
+    /// browser file download (e.g., `Content-Disposition: attachment` or a
+    /// non-renderable archive/binary MIME such as `application/zip`).
+    pub fn would_trigger_download(params: &Value) -> bool {
+        let status = params["responseStatusCode"].as_u64().unwrap_or(0);
+        if !(200..300).contains(&status) {
+            return false;
+        }
+        let headers = params["responseHeaders"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if content_disposition_is_attachment(headers) {
+            return true;
+        }
+        let mime = header_value(headers, "content-type")
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        !is_renderable_web_mime(&mime)
+    }
+
+    pub fn is_binary_download(&self) -> bool {
+        self.is_attachment || self.binary_download_mime
     }
 
     pub fn validate_length(&self, bytes: &[u8]) -> Result<()> {

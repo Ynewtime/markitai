@@ -121,7 +121,7 @@ flowchart LR
 | `GET …/items/{item_id}/original`（`/file`、`/view`、`/pages/{n}`、`/outline`、`/blocks`）、`POST …/original/capture` | 对照原件元数据、PDF 页面/文本/书签、网页快照与区块；对未保留原件的 URL 条目按需抓拍 |
 | `GET /api/jobs/{job_id}/archive`、`/files/{path}`、`POST /api/download-tickets` | 任务 `.zip`、配套文件、60 秒单次 `?ticket=`（最多 64 个活跃票据） |
 | `GET/DELETE /api/history`、`/archive`、`POST /api/history/delete` | 列表（`?include=items`）、打包全部 `.zip`、单条或批量删除（≤1000） |
-| `/api/settings/llm*`、`GET/PUT /api/convert-defaults`、`GET/PUT /api/settings/config` | 管理员模型/服务商、选项默认值（`GET` 返回 `{server, own, defaults, scope, can_save, revision}`；`PUT` 校验 `expected_revision`，`defaults: null` 清空）、打码配置 |
+| `/api/settings/llm*`、`/api/settings/browser*`、`GET/PUT /api/convert-defaults`、`GET/PUT /api/settings/config` | 管理员模型/服务商、浏览器引擎状态/一键安装与 macOS App 管理授权入口（`GET /api/settings/browser`、`POST /api/settings/browser/install`、`POST /api/settings/browser/open-app-management`）、选项默认值（`GET` 返回 `{server, own, defaults, scope, can_save, revision}`；`PUT` 校验 `expected_revision`，`defaults: null` 清空）、打码配置 |
 | `GET/POST/DELETE /api/update`、`POST /api/update/check`、`POST /api/update/restart` | 本机回环管理员原地更新与手动检查（在 `--allowed-host`、`--no-auth` 或桌面应用托管服务下禁用）；`markitai update` 使用 `MARKITAI_HOME/serve/control` 中仅当前用户可读的密钥通过 `/api/update/restart` 重启运行中的服务（仅本机回环直连） |
 | `POST /api/access-token/regenerate`、`/api/access-tokens[/{id}]` | 重新生成管理员令牌；列表/创建/撤销用户令牌（仅管理员） |
 | `/api/me/models*`、`GET/PUT /api/me/config` | 用户令牌自有模型、共享权重（`PATCH …/shared/{id}`）、共享测试（`POST …/test`）、打码配置 |

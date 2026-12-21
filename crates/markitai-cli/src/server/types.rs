@@ -420,8 +420,10 @@ impl JobOptions {
             output.remove("reserved_stem");
         }
         cfg["output"]["allow_symlinks"] = json!(false);
-        markitai_core::config::normalize(&cfg)
-            .map_err(|error| ApiError::new(422, "invalid_options", error.to_string()))
+        let mut normalized = markitai_core::config::normalize(&cfg)
+            .map_err(|error| ApiError::new(422, "invalid_options", error.to_string()))?;
+        markitai_core::preserve_snapshot_explicit_remote_consent(&cfg, &mut normalized);
+        Ok(normalized)
     }
 }
 

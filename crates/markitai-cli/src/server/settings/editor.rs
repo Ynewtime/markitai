@@ -456,7 +456,10 @@ pub(super) fn unmask(text: &str, current: Option<&str>) -> Result<String, String
 }
 
 /// Whether anything but hot-reloaded settings (`llm.model_list`,
-/// `llm.providers`, `history.retention_days`) differs.
+/// `llm.providers`, `llm.on_failure`, `llm.max_cost_per_document_usd`,
+/// `history.retention_days`, `update.check`, `fetch.remote_consent`,
+/// `fetch.playwright.executable_path`, `fetch.playwright.attach`,
+/// `security.pdf_sanitize`) differs.
 pub(super) fn restart_required(old: Option<&Value>, new: &Value) -> bool {
     fn rest(value: &Value) -> Value {
         let mut value = value.clone();
@@ -464,6 +467,8 @@ pub(super) fn restart_required(old: Option<&Value>, new: &Value) -> bool {
             if let Some(llm) = object.get_mut("llm").and_then(Value::as_object_mut) {
                 llm.remove("model_list");
                 llm.remove("providers");
+                llm.remove("on_failure");
+                llm.remove("max_cost_per_document_usd");
                 if llm.is_empty() {
                     object.remove("llm");
                 }
@@ -472,6 +477,32 @@ pub(super) fn restart_required(old: Option<&Value>, new: &Value) -> bool {
                 history.remove("retention_days");
                 if history.is_empty() {
                     object.remove("history");
+                }
+            }
+            if let Some(update) = object.get_mut("update").and_then(Value::as_object_mut) {
+                update.remove("check");
+                if update.is_empty() {
+                    object.remove("update");
+                }
+            }
+            if let Some(security) = object.get_mut("security").and_then(Value::as_object_mut) {
+                security.remove("pdf_sanitize");
+                if security.is_empty() {
+                    object.remove("security");
+                }
+            }
+            if let Some(fetch) = object.get_mut("fetch").and_then(Value::as_object_mut) {
+                fetch.remove("remote_consent");
+                if let Some(playwright) = fetch.get_mut("playwright").and_then(Value::as_object_mut)
+                {
+                    playwright.remove("executable_path");
+                    playwright.remove("attach");
+                    if playwright.is_empty() {
+                        fetch.remove("playwright");
+                    }
+                }
+                if fetch.is_empty() {
+                    object.remove("fetch");
                 }
             }
         }
@@ -663,6 +694,28 @@ mod tests {
         assert!(restart_required(
             Some(&json!({"history":{"retention_days":7}})),
             &json!({"history":{"retention_days":30,"record":true}})
+        ));
+        assert!(!restart_required(
+            Some(&old),
+            &json!({"llm":{"enabled":true,"model_list":[]},"batch":{"concurrency":2},"fetch":{"playwright":{"executable_path":"/Applications/Google Chrome.app"}}})
+        ));
+        assert!(!restart_required(
+            Some(
+                &json!({"fetch":{"playwright":{"executable_path":"/Applications/Google Chrome.app"}}})
+            ),
+            &json!({"fetch":{"playwright":{"executable_path":null}}})
+        ));
+        assert!(!restart_required(
+            Some(&old),
+            &json!({"llm":{"enabled":true,"model_list":[]},"batch":{"concurrency":2},"fetch":{"playwright":{"attach":"fallback"}}})
+        ));
+        assert!(!restart_required(
+            Some(&json!({"fetch":{"playwright":{"attach":"always"}}})),
+            &json!({})
+        ));
+        assert!(restart_required(
+            Some(&json!({"fetch":{"playwright":{"executable_path":null}}})),
+            &json!({"fetch":{"playwright":{"executable_path":null,"timeout":60000}}})
         ));
         let other = json!({"llm":{"enabled":true,"model_list":[]},"batch":{"concurrency":3}});
         assert!(restart_required(Some(&old), &other));

@@ -10,7 +10,8 @@ import { fetchBlob, filePath, imagePath } from "../api/client.ts";
 import { hasToken } from "../api/token.ts";
 import type { ItemResult, JobOptions, JobSettings } from "../api/types.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
-import { itemErrorText, persistenceText } from "../i18n/errors.ts";
+import { isBrowserMissing, isSiteRefusal, itemErrorText, persistenceText } from "../i18n/errors.ts";
+import { isDesktopRelayAvailable } from "../lib/page-capture.ts";
 import { counts, isFailed, isStopped, presetOf, submissionLabel, type ConvJob, type LabelWords } from "../lib/conversions.ts";
 import { costState, fmtUsd, itemCost, itemCostPhase, totalCost, totalCostPhase, type CostState } from "../lib/cost.ts";
 import { basename, displayName, fmtBytes, fmtDateTime, fmtDay, localeTag, readable, timestampMs } from "../lib/format.ts";
@@ -53,6 +54,8 @@ export interface ItemActionsApi {
   reconvert(item: SessionItem): void;
   remove(item: SessionItem): Promise<boolean>;
   openModels(): void;
+  openConfig?: () => void;
+  openRelay?: (url: string) => void;
 }
 
 export interface JobActionsApi {
@@ -103,6 +106,8 @@ export interface InspectorContext {
   retentionDays: number | null;
   /** The token may open Models (v1.13: not a user token; v1.15: a user token too, for its own models). */
   admin: boolean;
+  /** Admin session on a backend exposing `/api/settings/browser*` (`features.browser_settings`). */
+  browserSettings?: boolean;
   docsUrl: string;
   busy: ReadonlySet<string>;
   labelWords: LabelWords;
@@ -518,6 +523,15 @@ export function itemActs(ctx: InspectorContext, item: SessionItem, actions: Item
   const previewable = isPreviewable(item);
   const retryable = canRetry(item);
   const noModel = item.status === "error" && item.errorCode === "no_model_configured";
+  const noBrowser = item.status === "error" && isBrowserMissing({ error: item.error });
+  const siteRefusal = item.status === "error" && !noBrowser && isSiteRefusal({ error: item.error });
+  const canRelay =
+    siteRefusal &&
+    item.kind === "url" &&
+    /^https?:\/\//i.test(item.name) &&
+    !item.name.includes("REDACTED") &&
+    isDesktopRelayAvailable() &&
+    Boolean(actions.openRelay);
   const imageOnly = item.skipped && item.skipReason === "image_only";
   const shown: Act[] = [];
   const more: Act[] = [];
@@ -529,8 +543,23 @@ export function itemActs(ctx: InspectorContext, item: SessionItem, actions: Item
     if (zip) menu.push({ key: "dl-zip", label: t.downloadAllFiles, ext: ".zip", icon: "FileZip", run: zip });
     shown.push({ key: "download", label: t.downloadShort, icon: "DownloadSimple", run: () => actions.download(item, output), menu });
   }
-  else if (retryable && !noModel && !imageOnly)
+  else if (retryable && !noModel && !noBrowser && !canRelay && !imageOnly)
     shown.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", primary: true, disabled: busy, busy, run: () => actions.retry(item) });
+  if (canRelay && actions.openRelay) {
+    shown.push({ key: "relay", label: t.openRelayAction, primary: true, run: () => actions.openRelay?.(item.name) });
+    if (retryable) {
+      more.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", disabled: busy, busy, run: () => actions.retry(item) });
+    }
+  }
+  if (noBrowser && retryable && ctx.browserSettings && actions.openConfig) {
+    shown.push({ key: "browser", label: t.setupBrowserAction, primary: true, run: actions.openConfig });
+    more.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", disabled: busy, busy, run: () => actions.retry(item) });
+  } else if (noBrowser && retryable) {
+    shown.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", primary: true, disabled: busy, busy, run: () => actions.retry(item) });
+  }
+  if (siteRefusal && ctx.browserSettings && actions.openConfig) {
+    more.push({ key: "live-browser", label: t.useLiveBrowserAction, run: actions.openConfig });
+  }
   if (noModel && retryable && ctx.admin) {
     shown.push({ key: "models", label: t.addModelAction, primary: true, run: actions.openModels });
     more.push({ key: "plain", label: t.retryPlain, icon: "ArrowCounterClockwise", disabled: busy, run: () => actions.retryPlain(item) });
@@ -997,8 +1026,13 @@ export function JobInspector({
               {items.filter(isFailed).slice(0, 8).map((item) => (
                 <li key={item.key}>
                   <button type="button" class="failure-link" onClick={() => actions.select(item.key)}>
-                    <span class="failure-name">{readable(item.name)}</span>
-                    <span class="failure-why">{itemErrorText(locale, { error: item.error, error_code: item.errorCode, kind: item.kind }).text}</span>
+                    <span class="failure-copy">
+                      <span class="failure-name">{readable(item.name)}</span>
+                      <span class="failure-why">{itemErrorText(locale, { error: item.error, error_code: item.errorCode, kind: item.kind }).text}</span>
+                    </span>
+                    <span class="failure-chevron" aria-hidden="true">
+                      <Icon name="CaretRight" size={14} />
+                    </span>
                   </button>
                 </li>
               ))}

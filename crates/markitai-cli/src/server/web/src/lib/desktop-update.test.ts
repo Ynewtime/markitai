@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { en } from "../i18n/en.ts";
 import { ja } from "../i18n/ja.ts";
 import { zh } from "../i18n/zh.ts";
-import { resolveDesktopUpdateEvent, triggerDesktopInstall, type DesktopUpdateOutcome, type DesktopUpdateWindow } from "./desktop-update.ts";
+import { hasDesktopUpdateBridge, resolveDesktopUpdateEvent, triggerDesktopCheck, triggerDesktopInstall, triggerDesktopRestart, type DesktopUpdateOutcome, type DesktopUpdateWindow } from "./desktop-update.ts";
 
 function expectNote(outcome: DesktopUpdateOutcome): Extract<DesktopUpdateOutcome, { kind: "note" }> {
   assert.equal(outcome.kind, "note");
@@ -101,7 +102,23 @@ test("desktop update progress phases render busy/success/error toasts cleanly ac
 
   const inst = expectNote(resolveDesktopUpdateEvent({ phase: "installing", latest: "2.4.1" }, { ...base, words: zh }));
   assert.equal(inst.note.busy, true);
-  assert.equal(inst.note.text, "正在安装并重启…");
+  assert.equal(inst.note.text, "正在准备更新…");
+
+  const restarted: string[] = [];
+  const ready = expectNote(
+    resolveDesktopUpdateEvent(
+      { phase: "ready", latest: "2.4.1" },
+      { ...base, words: zh, onRestart: (v) => restarted.push(v) },
+    ),
+  );
+  assert.equal(ready.note.tone, "success");
+  assert.equal(ready.note.busy, undefined);
+  assert.equal(ready.note.sticky, true);
+  assert.equal(ready.note.text, "Markitai 2.4.1 已准备就绪，重启后生效");
+  assert.equal(ready.note.action?.label, "立即重启");
+  assert.equal(ready.note.action?.primary, true);
+  ready.note.action?.run?.();
+  assert.deepEqual(restarted, ["2.4.1"]);
 
   const dmg = expectNote(resolveDesktopUpdateEvent({ phase: "downloaded", latest: "2.4.1" }, { ...base, words: zh }));
   assert.equal(dmg.note.tone, "success");
@@ -149,9 +166,54 @@ test("triggerDesktopInstall calls WKWebView messageHandler and dispatches markit
       return true;
     },
   };
-  triggerDesktopInstall("2.4.1", fakeWin);
-  assert.deepEqual(posted, [{ action: "install", version: "2.4.1" }]);
+  assert.equal(hasDesktopUpdateBridge(fakeWin), true);
+  assert.equal(hasDesktopUpdateBridge({}), false);
+
+  triggerDesktopCheck(fakeWin);
+  assert.deepEqual(posted, [{ action: "check" }]);
   assert.equal(events.length, 1);
-  assert.equal(events[0]?.type, "markitai:install-update");
-  assert.deepEqual((events[0] as CustomEvent).detail, { version: "2.4.1" });
+  assert.equal(events[0]?.type, "markitai:request-update-check");
+
+  triggerDesktopInstall("2.4.1", fakeWin);
+  assert.deepEqual(posted, [{ action: "check" }, { action: "install", version: "2.4.1" }]);
+  assert.equal(events.length, 2);
+  assert.equal(events[1]?.type, "markitai:install-update");
+  assert.deepEqual((events[1] as CustomEvent).detail, { version: "2.4.1" });
+
+  triggerDesktopRestart("2.4.1", fakeWin);
+  assert.deepEqual(posted, [
+    { action: "check" },
+    { action: "install", version: "2.4.1" },
+    { action: "restart", version: "2.4.1" },
+  ]);
+  assert.equal(events.length, 3);
+  assert.equal(events[2]?.type, "markitai:restart-update");
+  assert.deepEqual((events[2] as CustomEvent).detail, { version: "2.4.1" });
+});
+
+test("cancelling macOS update restart notifies the workbench so the busy Restarting notice clears (#29)", () => {
+  const macos = readFileSync(new URL("../../../../../../../desktop/native/macos/mw_macos_app.m", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
+  assert.match(macos, /BOOL wasRestarting = self->_restartAfterQuit;/);
+  assert.match(macos, /if \(wasRestarting\) \{[\s\S]*?@"phase": @"ready"/);
+  assert.match(app, /if \(detail\.phase === "ready" \|\| detail\.phase === "cancel"\) \{\s*desktopRestartWarned\.current = false;/);
+
+  // Receiving `ready` after a cancelled restart yields a non-busy, dismissible, actionable notice.
+  const ready = expectNote(
+    resolveDesktopUpdateEvent(
+      { phase: "ready", latest: "2.4.1" },
+      {
+        words: en,
+        running: "2.4.0",
+        sourceUrl: "https://github.com/Ynewtime/markitai",
+        compareSemver: cmp,
+        onInstall: () => undefined,
+        onRestart: () => undefined,
+      },
+    ),
+  );
+  assert.equal(ready.note.id, "update-check");
+  assert.equal(ready.note.busy, undefined);
+  assert.equal(ready.note.sticky, true);
+  assert.equal(ready.note.action?.label, en.updDesktopRestartNow);
 });

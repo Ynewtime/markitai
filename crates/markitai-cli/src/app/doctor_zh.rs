@@ -58,8 +58,32 @@ const KNOWN: &[(&str, &str)] = &[
         "已找到已安装的浏览器应用（只检查了版本）",
     ),
     (
+        "Explicitly configured browser app found (version check only; requires macOS App Management permission)",
+        "已找到显式配置的浏览器应用（仅检查了版本；需在 macOS「系统设置 → 隐私与安全 → App 管理」中授权）",
+    ),
+    (
         "MARKITAI_BROWSER_EXECUTABLE is set, so only that path is tried and doctor --fix will not replace it: point it at a working Chrome/Chromium executable, or unset it to use an installed browser or markitai doctor --fix",
         "已设置 MARKITAI_BROWSER_EXECUTABLE，因此只尝试该路径，doctor --fix 也不会替换它：请指向可用的 Chrome/Chromium 可执行文件，或取消设置以使用已安装的浏览器或 markitai doctor --fix",
+    ),
+    (
+        "fetch.playwright.executable_path is set, so only that path is tried and doctor --fix will not replace it: point it at a working Chrome/Chromium executable or macOS .app bundle, or set it to null to use markitai doctor --fix",
+        "已设置 fetch.playwright.executable_path，因此只尝试该路径，doctor --fix 也不会替换它：请指向可用的 Chrome/Chromium 可执行文件或 macOS .app 应用，或设为 null 以使用 markitai doctor --fix",
+    ),
+    (
+        "No standalone headless browser installed (macOS .app browsers require explicit configuration and App Management permission)",
+        "未安装独立无头浏览器（macOS .app 浏览器需显式配置并在系统设置中授予 App 管理权限）",
+    ),
+    (
+        "Run markitai doctor --fix to install Chrome Headless Shell, or set fetch.playwright.executable_path (or MARKITAI_BROWSER_EXECUTABLE) to a local .app browser and grant App Management permission in macOS System Settings",
+        "运行 markitai doctor --fix 安装官方 Chrome Headless Shell，或显式设置 fetch.playwright.executable_path（或 MARKITAI_BROWSER_EXECUTABLE）为本机 .app 浏览器并在 macOS 系统设置中授予 App 管理权限",
+    ),
+    (
+        "Install the official headless shell (recommended on macOS; no App Management permission needed):",
+        "安装官方无头浏览器（macOS 推荐，无需 App 管理权限）：",
+    ),
+    (
+        "or set fetch.playwright.executable_path (or MARKITAI_BROWSER_EXECUTABLE) to /Applications/Google Chrome.app and grant App Management permission in macOS System Settings.",
+        "或把 fetch.playwright.executable_path（或 MARKITAI_BROWSER_EXECUTABLE）设为 /Applications/Google Chrome.app，并在 macOS「系统设置 → 隐私与安全 → App 管理」中授权。",
     ),
     (
         "Install the official headless shell:",
@@ -312,6 +336,13 @@ pub(super) fn zh(text: &str) -> String {
                 text,
                 "MARKITAI_BROWSER_EXECUTABLE does not name an executable file: ",
                 "MARKITAI_BROWSER_EXECUTABLE 指向的不是可执行文件：",
+            )
+        })
+        .or_else(|| {
+            with_tail(
+                text,
+                "fetch.playwright.executable_path does not name an executable file: ",
+                "fetch.playwright.executable_path 指向的不是可执行文件：",
             )
         })
         .or_else(|| {

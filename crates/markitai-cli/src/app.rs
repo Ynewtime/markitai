@@ -255,6 +255,9 @@ struct Cli {
     #[arg(short='s', long, value_name = "NAME", value_parser=["auto","static","playwright","defuddle","jina","cloudflare"], help_heading = FETCH_HELP)]
     /// URL strategy: auto (static, then the local browser; remote services only after you opt in with fetch.remote_consent), static or playwright run locally; defuddle, jina and cloudflare (your account) send the URL to that remote service.
     strategy: Option<String>,
+    #[arg(long, value_name = "MODE", value_parser=["off","fallback","always"], help_heading = FETCH_HELP)]
+    /// Live local browser CDP attach mode: off (default), fallback (attach only after a site refusal/Cloudflare/login block), or always.
+    attach: Option<String>,
     #[arg(short='b', long, value_name = "NAME", value_parser=["native","cloudflare"], help_heading = FETCH_HELP)]
     /// File backend: native, or cloudflare to convert supported files with Workers AI in your Cloudflare account (the file is uploaded).
     backend: Option<String>,
@@ -1055,7 +1058,7 @@ fn execute(cli: &Cli) -> CliResult<i32> {
             format!("Configuration file does not exist: {}", path.display()),
         ));
     }
-    let overrides = cli
+    let mut overrides = cli
         .config_json
         .as_deref()
         .map(serde_json::from_str::<Value>)
@@ -1063,6 +1066,10 @@ fn execute(cli: &Cli) -> CliResult<i32> {
         .map_err(|e| (2, format!("Invalid --config-json: {e}")))?;
     if overrides.as_ref().is_some_and(|v| !v.is_object()) {
         return Err((2, "--config-json must be a JSON object".into()));
+    }
+    if let Some(attach) = &cli.attach {
+        let map = overrides.get_or_insert_with(|| json!({}));
+        config::merge(map, json!({"fetch": {"playwright": {"attach": attach}}}));
     }
     if let Some(command) = &cli.command {
         start_update_check(cli, &notice_config(cli), false);
@@ -1260,6 +1267,9 @@ fn conversion_config(cli: &Cli, overrides: Option<Value>) -> CliResult<Value> {
     }
     if let Some(strategy) = &cli.strategy {
         cfg["fetch"]["strategy"] = json!(strategy);
+    }
+    if let Some(attach) = &cli.attach {
+        cfg["fetch"]["playwright"]["attach"] = json!(attach);
     }
     if cli.no_remote_fetch {
         cfg["fetch"]["remote_consent"] = json!("never");

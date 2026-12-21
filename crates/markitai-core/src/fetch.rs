@@ -414,7 +414,7 @@ fn refusal_status(status: u16) -> bool {
 /// What a page's failed status means for the reader: the site's own advice
 /// for a refusal from a site that is known (see [`sites`]), else a short hint.
 fn status_hint(status: u16, url: &Url, cloudflare_challenge: bool) -> Option<String> {
-    let site = refusal_status(status)
+    let site = (refusal_status(status) || (status == 503 && cloudflare_challenge))
         .then(|| sites::refusal_hint(url, cloudflare_challenge))
         .flatten();
     match status {
@@ -463,7 +463,11 @@ fn browser_failure(url: &str, error: Error) -> Error {
         && let Ok(status) = reqwest::StatusCode::from_u16(status)
         && let Ok(url) = Url::parse(url)
     {
-        return http_failure(status, None, &url, &Evidence::default());
+        let evidence = Evidence {
+            cloudflare_challenge: message.contains("(bot challenge)"),
+            said: None,
+        };
+        return http_failure(status, None, &url, &evidence);
     }
     error
 }
@@ -750,6 +754,9 @@ pub(crate) struct FetchOutcome {
     pub pdf: Option<Vec<u8>>,
     /// What the browser showed when it took the page's screenshots.
     pub view: Option<browser::ShotView>,
+    /// Whether this outcome was read through an authenticated live browser session
+    /// (must never trigger anonymous post-processing requests such as t.co expansion).
+    pub authenticated: bool,
 }
 
 /// The largest page HTML an outcome keeps for a caller's snapshot.
@@ -919,6 +926,7 @@ fn strip_browser_identity(cfg: &Value) -> Value {
         playwright.remove("http_credentials");
         playwright.remove("extra_http_headers");
         playwright.insert("session_mode".into(), json!("isolated"));
+        playwright.insert("attach".into(), json!("off"));
     }
     sanitized
 }
@@ -980,9 +988,11 @@ fn fetch_with_services(
         public_only,
         services,
     );
-    // Links X left as t.co shortlinks: their destinations.
+    // Links X left as t.co shortlinks: their destinations. Never expand via
+    // anonymous HEAD requests when the document came from an authenticated session.
     if let Ok(FetchOutcome {
         content: FetchContent::Document(document),
+        authenticated: false,
         ..
     }) = &mut result
         && shortlinks::is_x_page(&url)
@@ -1037,191 +1047,242 @@ fn fetch_strategies(
     let mut learned_route = false;
     let x_video_mirror = XVideoMirror::default_for(input_credentialed, services);
     // A configured priority, or a policy that is off, decides the order instead.
+    let mut learned_capture_result: Option<Result<FetchOutcome>> = None;
     if learn
         && explicit_strategy.is_none()
         && policy::learned_routes_apply(&url, cfg)
-        && (services.browser_ready)()
+        && (services.browser_ready)(cfg)
     {
         match spa_domains::take_hint(cfg, &url) {
             Ok(true) if capture => {
-                return fetch_browser(
-                    source,
-                    cfg,
-                    capture,
-                    output_available,
-                    runtime,
-                    Some(x_video_mirror),
-                )
-                .or_else(|error| {
-                    past_refusal_with_credentials(
+                learned_capture_result = Some(
+                    fetch_browser(
                         source,
-                        &url,
-                        input_credentialed,
                         cfg,
+                        capture,
                         output_available,
                         runtime,
-                        services,
-                        error,
+                        Some(x_video_mirror),
                     )
-                });
+                    .or_else(|error| {
+                        past_refusal_with_credentials(
+                            source,
+                            &url,
+                            input_credentialed,
+                            cfg,
+                            output_available,
+                            runtime,
+                            services,
+                            error,
+                        )
+                    }),
+                );
             }
             Ok(true) => learned_route = true,
             Ok(false) => {}
             Err(_) => learning_unavailable = true,
         }
     }
-    let mut result = match strategy {
-        "playwright" => fetch_browser(
-            source,
-            cfg,
-            capture,
-            output_available,
-            runtime,
-            Some(x_video_mirror),
-        ),
-        // A configured browser identity must not read an anonymous cache entry
-        // or send an unauthenticated PDF probe before challenge authentication.
-        "auto" if browser::identity_configured(cfg) => fetch_browser(
-            source,
-            cfg,
-            capture,
-            output_available,
-            runtime,
-            Some(x_video_mirror),
-        ),
-        "auto" if capture => match probe_pdf(source, &url, cfg, explicit_strategy, learn)? {
-            (Some(outcome), _) => Ok(outcome),
-            (None, needs_javascript) => {
-                require_capture_output(cfg, output_available)?;
-                fetch_browser_and_learn(
-                    source,
-                    &url,
-                    cfg,
-                    true,
-                    output_available,
-                    learn && needs_javascript,
-                    runtime,
-                    Some(x_video_mirror),
-                )
-                .or_else(|error| {
-                    past_refusal_with_credentials(
+    let mut result = if let Some(learned_result) = learned_capture_result {
+        learned_result
+    } else {
+        match strategy {
+            "playwright" => fetch_browser(
+                source,
+                cfg,
+                capture,
+                output_available,
+                runtime,
+                Some(x_video_mirror),
+            ),
+            // A configured browser identity must not read an anonymous cache entry
+            // or send an unauthenticated PDF probe before challenge authentication.
+            "auto" if browser::identity_configured(cfg) => fetch_browser(
+                source,
+                cfg,
+                capture,
+                output_available,
+                runtime,
+                Some(x_video_mirror),
+            ),
+            "auto" if capture => match probe_pdf(source, &url, cfg, explicit_strategy, learn) {
+                Ok((Some(outcome), _)) => Ok(outcome),
+                Ok((None, needs_javascript)) => {
+                    require_capture_output(cfg, output_available)?;
+                    fetch_browser_and_learn(
                         source,
                         &url,
-                        input_credentialed,
                         cfg,
+                        true,
                         output_available,
+                        learn && needs_javascript,
                         runtime,
-                        services,
-                        error,
+                        Some(x_video_mirror),
                     )
-                })
-            }
-        },
-        "static" if capture => {
-            // Explicit static keeps its chosen text representation, even when
-            // Chromium is additionally needed for a rendered screenshot.
-            let mut outcome =
-                match fetch_static(source, &url, cfg, explicit_strategy, services.defer_pdf) {
-                    Err(error) if visual_only(cfg) && browser_quality_failure(&error) => {
-                        require_capture_output(cfg, output_available)?;
-                        return fetch_browser(
+                    .or_else(|error| {
+                        past_refusal_with_credentials(
                             source,
+                            &url,
+                            input_credentialed,
                             cfg,
-                            true,
                             output_available,
                             runtime,
-                            Some(x_video_mirror),
-                        );
-                    }
-                    result => result.map_err(static_javascript_error)?,
-                };
-            if matches!(&outcome.content, FetchContent::Document(_)) {
-                require_capture_output(cfg, output_available)?;
-                attach_screenshot(source, cfg, &mut outcome, runtime)?;
-            }
-            Ok(outcome)
-        }
-        "auto" => auto_chain(
-            source,
-            &url,
-            input_credentialed,
-            cfg,
-            explicit_strategy,
-            output_available,
-            runtime,
-            learn,
-            learned_route,
-            services,
-        ),
-        "static" => fetch_static(source, &url, cfg, explicit_strategy, services.defer_pdf)
-            .map_err(static_javascript_error),
-        // serve refuses the option for a user token; this guards any other
-        // way a remote strategy could reach its fetch.
-        "defuddle" | "jina" | "cloudflare" if services.refused => {
-            Err(Error::Fetch(refused_service_message(strategy)))
-        }
-        "defuddle" | "jina" | "cloudflare" => {
-            require_capture_output(cfg, output_available)?;
-            let service = Service::named(strategy).expect("a remote strategy name");
-            // `-s` for this run answers `ask`; a strategy from the
-            // configuration does not, and honours local-only patterns.
-            let chosen = explicit_strategy == Some(strategy);
-            let remote = (|| {
-                services.gate.selected(cfg, &services.vars, chosen, || {
-                    consent_request(&url, &[service])
-                })?;
-                if service == Service::Cloudflare {
-                    cloudflare::credentials(cfg, &services.vars, true)?
-                        .ok_or_else(cloudflare::missing_credentials)?;
+                            services,
+                            error,
+                        )
+                    })
                 }
-                if !chosen && policy::local_only(&url, cfg, &services.vars) {
-                    return Err(Error::Fetch(format!(
-                        "{} cannot fetch a URL that fetch.policy.local_only_patterns (or NO_PROXY) keeps local; use static or playwright, or select it with -s for this run",
-                        service.name()
-                    )));
-                }
-                if remote_target(&url, services)? {
-                    (services.public_dns)(&url)?;
-                }
-                services.gate.strategy(service.name());
-                let document = remote::fetch(service, source, &url, cfg, services)
-                    .map_err(|error| with_what_works(error, &url))?;
-                let mut outcome = remote::outcome(document);
-                if capture {
+                Err(error) => Err(error),
+            },
+            "static" if capture => {
+                // Explicit static keeps its chosen text representation, even when
+                // Chromium is additionally needed for a rendered screenshot.
+                let mut outcome =
+                    match fetch_static(source, &url, cfg, explicit_strategy, services.defer_pdf) {
+                        Err(error) if visual_only(cfg) && browser_quality_failure(&error) => {
+                            require_capture_output(cfg, output_available)?;
+                            return fetch_browser(
+                                source,
+                                cfg,
+                                true,
+                                output_available,
+                                runtime,
+                                Some(x_video_mirror),
+                            );
+                        }
+                        result => result.map_err(static_javascript_error)?,
+                    };
+                if matches!(&outcome.content, FetchContent::Document(_)) {
+                    require_capture_output(cfg, output_available)?;
                     attach_screenshot(source, cfg, &mut outcome, runtime)?;
                 }
                 Ok(outcome)
-            })();
-            match remote {
-                // A chosen service that was refused or failed: the page is
-                // read locally, and no other remote service is asked. A
-                // configuration or input error stays what it is.
-                Err(error @ (Error::Fetch(_) | Error::Conversion(_)))
-                    if chosen && services.local_fallback =>
-                {
-                    local_after(
-                        source,
-                        cfg,
-                        output_available,
-                        runtime,
-                        public_only,
-                        services,
-                        strategy,
-                        error,
-                    )
-                }
-                result => result,
             }
+            "auto" => auto_chain(
+                source,
+                &url,
+                input_credentialed,
+                cfg,
+                explicit_strategy,
+                output_available,
+                runtime,
+                learn,
+                learned_route,
+                services,
+            ),
+            "static" => fetch_static(source, &url, cfg, explicit_strategy, services.defer_pdf)
+                .map_err(static_javascript_error),
+            // serve refuses the option for a user token; this guards any other
+            // way a remote strategy could reach its fetch.
+            "defuddle" | "jina" | "cloudflare" if services.refused => {
+                Err(Error::Fetch(refused_service_message(strategy)))
+            }
+            "defuddle" | "jina" | "cloudflare" => {
+                require_capture_output(cfg, output_available)?;
+                let service = Service::named(strategy).expect("a remote strategy name");
+                // `-s` for this run answers `ask`; a strategy from the
+                // configuration does not, and honours local-only patterns.
+                let chosen = explicit_strategy == Some(strategy);
+                let remote = (|| {
+                    services.gate.selected(cfg, &services.vars, chosen, || {
+                        consent_request(&url, &[service])
+                    })?;
+                    if service == Service::Cloudflare {
+                        cloudflare::credentials(cfg, &services.vars, true)?
+                            .ok_or_else(cloudflare::missing_credentials)?;
+                    }
+                    if !chosen && policy::local_only(&url, cfg, &services.vars) {
+                        return Err(Error::Fetch(format!(
+                            "{} cannot fetch a URL that fetch.policy.local_only_patterns (or NO_PROXY) keeps local; use static or playwright, or select it with -s for this run",
+                            service.name()
+                        )));
+                    }
+                    if remote_target(&url, services)? {
+                        (services.public_dns)(&url)?;
+                    }
+                    services.gate.strategy(service.name());
+                    let document = remote::fetch(service, source, &url, cfg, services)
+                        .map_err(|error| with_what_works(error, &url))?;
+                    let mut outcome = remote::outcome(document);
+                    if capture {
+                        attach_screenshot(source, cfg, &mut outcome, runtime)?;
+                    }
+                    Ok(outcome)
+                })();
+                match remote {
+                    // A chosen service that was refused or failed: the page is
+                    // read locally, and no other remote service is asked. A
+                    // configuration or input error stays what it is.
+                    Err(error @ (Error::Fetch(_) | Error::Conversion(_)))
+                        if chosen && services.local_fallback =>
+                    {
+                        local_after(
+                            source,
+                            cfg,
+                            output_available,
+                            runtime,
+                            public_only,
+                            services,
+                            strategy,
+                            error,
+                        )
+                    }
+                    result => result,
+                }
+            }
+            _ => Err(Error::Unsupported(format!(
+                "Fetch strategy '{strategy}' is not implemented in this development build"
+            ))),
         }
-        _ => Err(Error::Unsupported(format!(
-            "Fetch strategy '{strategy}' is not implemented in this development build"
-        ))),
     };
+    if matches!(strategy, "auto" | "playwright")
+        && !public_only
+        && let Err(ref error) = result
+        && should_attach_fallback(error)
+    {
+        match browser::attach::attach_mode(cfg) {
+            browser::attach::AttachMode::Fallback => {
+                if browser::attach::find_live_browser().is_some() {
+                    match fetch_attached_browser(source, cfg, capture, output_available, runtime) {
+                        Ok(outcome) => result = Ok(outcome),
+                        Err(Error::Fetch(message))
+                            if message.starts_with("Live browser connection was rejected") =>
+                        {
+                            result = Err(Error::Fetch(message));
+                        }
+                        Err(_) => {}
+                    }
+                } else if let Err(Error::Fetch(message)) = result {
+                    result = Err(Error::Fetch(format!(
+                        "{message}; {ATTACH_FALLBACK_NO_BROWSER}"
+                    )));
+                }
+            }
+            browser::attach::AttachMode::Off => {
+                let message = error.to_string();
+                if sites::says_what_works(&message)
+                    && let Err(Error::Fetch(message)) = result
+                {
+                    let hint = if browser::attach::find_live_browser().is_some() {
+                        ATTACH_BROWSER_AVAILABLE
+                    } else {
+                        ATTACH_BROWSER_HINT
+                    };
+                    result = Err(Error::Fetch(format!("{message}; {hint}")));
+                }
+            }
+            browser::attach::AttachMode::Always => {}
+        }
+    }
     if learning_unavailable && let Ok(outcome) = &mut result {
         add_learning_warning(outcome);
     }
     result
 }
+
+const ATTACH_FALLBACK_NO_BROWSER: &str = "live browser attach fallback is enabled, but no running browser with remote debugging was found (enable remote debugging at chrome://inspect/#remote-debugging)";
+const ATTACH_BROWSER_AVAILABLE: &str = "a running local browser with remote debugging was detected: retry with --attach fallback (or 'markitai config set fetch.playwright.attach fallback')";
+const ATTACH_BROWSER_HINT: &str = "or attach your running signed-in browser: enable remote debugging at chrome://inspect/#remote-debugging and run with --attach fallback (or 'markitai config set fetch.playwright.attach fallback')";
 
 const LEARNING_WARNING: &str =
     "Learned browser-domain store is unavailable; routing knowledge could not be used or saved.";
@@ -1479,7 +1540,7 @@ fn chain_after_with_vxtwitter(
                 }
                 other => other,
             },
-            browser_ready: &|| browser_ran || (services.browser_ready)(),
+            browser_ready: &|| browser_ran || (services.browser_ready)(cfg),
             render: &mut |javascript_said| {
                 let x_video_mirror = XVideoMirror {
                     vxtwitter_api,
@@ -1663,15 +1724,35 @@ fn browser_quality_failure(error: &Error) -> bool {
     }
 }
 
+fn fetch_browser_response(
+    source: &str,
+    cfg: &Value,
+    capture: bool,
+    runtime: Option<&crate::BrowserRuntime>,
+) -> Result<(browser::BrowserResponse, bool)> {
+    if browser::attach::attach_mode(cfg) == browser::attach::AttachMode::Always {
+        let response = browser::attach::fetch_attached(
+            source,
+            cfg,
+            capture,
+            runtime.is_some_and(|r| r.compare_screenshots),
+        )?;
+        Ok((response, true))
+    } else {
+        let response = browser::fetch_with_runtime(source, cfg, capture, runtime)?;
+        Ok((response, false))
+    }
+}
+
 fn attach_screenshot(
     source: &str,
     cfg: &Value,
     outcome: &mut FetchOutcome,
     runtime: Option<&crate::BrowserRuntime>,
 ) -> Result<()> {
-    match browser::fetch_with_runtime(source, cfg, true, runtime) {
+    match fetch_browser_response(source, cfg, true, runtime) {
         // A verification or error page is not the page: no screenshot of it.
-        Ok(browser::BrowserResponse::Page(page)) if browser_refusal(&page).is_some() => {
+        Ok((browser::BrowserResponse::Page(page), _)) if browser_refusal(&page).is_some() => {
             let refusal = browser_refusal(&page).expect("a refusal");
             if visual_only(cfg) {
                 return Err(Error::Fetch(refusal));
@@ -1685,7 +1766,8 @@ fn attach_screenshot(
             };
             outcome.content.warnings_mut().push(warning.into());
         }
-        Ok(browser::BrowserResponse::Page(page)) => {
+        Ok((browser::BrowserResponse::Page(page), used_attach)) => {
+            outcome.authenticated |= used_attach;
             outcome.screenshots = page.screenshots;
             outcome.view = page.view;
             // The text came from elsewhere; the page this browser loaded
@@ -1699,10 +1781,10 @@ fn attach_screenshot(
             }
             outcome.content.warnings_mut().extend(page.warnings);
         }
-        Ok(browser::BrowserResponse::Pdf(_)) if visual_only(cfg) => {
+        Ok((browser::BrowserResponse::Pdf(_), _)) if visual_only(cfg) => {
             return Err(Error::Fetch("Browser received a PDF instead of the selected webpage; use the playwright strategy to convert that PDF".into()));
         }
-        Ok(browser::BrowserResponse::Pdf(_)) => outcome.content.warnings_mut().push(
+        Ok((browser::BrowserResponse::Pdf(_), _)) => outcome.content.warnings_mut().push(
             "Browser received a PDF instead of a webpage screenshot; retained the selected text representation.".into(),
         ),
         Err(error) if visual_only(cfg) => return Err(error),
@@ -1714,6 +1796,54 @@ fn attach_screenshot(
     Ok(())
 }
 
+/// Only site refusals (verification/CAPTCHA, login wall, bot challenge, HTTP 401/403/418/429,
+/// or explicit Cloudflare/bot-challenge HTTP 503) trigger automatic fallback to the user's
+/// running signed-in browser. Ordinary HTTP 503 server errors stay excluded.
+fn should_attach_fallback(error: &Error) -> bool {
+    match error {
+        Error::Fetch(message) => {
+            sites::refusal_page(message)
+                || message.starts_with(CHALLENGE_PAGE)
+                || message.contains("Cloudflare bot check")
+                || message.contains("(bot challenge)")
+                || (message.starts_with("HTTP 503 ") && sites::says_what_works(message))
+                || message.starts_with("HTTP 401 ")
+                || message.starts_with("HTTP 403 ")
+                || message.starts_with("HTTP 418 ")
+                || message.starts_with("HTTP 429 ")
+                || message.starts_with("Browser navigation returned HTTP 401")
+                || message.starts_with("Browser navigation returned HTTP 403")
+                || message.starts_with("Browser navigation returned HTTP 418")
+                || message.starts_with("Browser navigation returned HTTP 429")
+        }
+        _ => false,
+    }
+}
+
+fn fetch_attached_browser(
+    source: &str,
+    cfg: &Value,
+    capture: bool,
+    output_available: bool,
+    runtime: Option<&crate::BrowserRuntime>,
+) -> Result<FetchOutcome> {
+    // Always treat attached-browser outcomes as authenticated: never forward URLs
+    // to third-party X mirrors or run anonymous supplementary API requests.
+    browser_response_outcome_inner(
+        browser::attach::fetch_attached(
+            source,
+            cfg,
+            capture,
+            runtime.is_some_and(|r| r.compare_screenshots),
+        )
+        .map_err(|error| browser_failure(source, error))?,
+        cfg,
+        output_available,
+        None,
+        true,
+    )
+}
+
 fn fetch_browser(
     source: &str,
     cfg: &Value,
@@ -1722,12 +1852,14 @@ fn fetch_browser(
     runtime: Option<&crate::BrowserRuntime>,
     mirror: Option<XVideoMirror<'_>>,
 ) -> Result<FetchOutcome> {
-    browser_response_outcome_with_mirror(
-        browser::fetch_with_runtime(source, cfg, capture, runtime)
-            .map_err(|error| browser_failure(source, error))?,
+    let (response, authenticated) = fetch_browser_response(source, cfg, capture, runtime)
+        .map_err(|error| browser_failure(source, error))?;
+    browser_response_outcome_inner(
+        response,
         cfg,
         output_available,
-        mirror,
+        if authenticated { None } else { mirror },
+        authenticated,
     )
 }
 
@@ -1737,7 +1869,7 @@ fn browser_response_outcome(
     cfg: &Value,
     output_available: bool,
 ) -> Result<FetchOutcome> {
-    browser_response_outcome_with_mirror(response, cfg, output_available, None)
+    browser_response_outcome_inner(response, cfg, output_available, None, false)
 }
 
 fn browser_response_outcome_with_mirror(
@@ -1746,10 +1878,20 @@ fn browser_response_outcome_with_mirror(
     output_available: bool,
     mirror: Option<XVideoMirror<'_>>,
 ) -> Result<FetchOutcome> {
+    browser_response_outcome_inner(response, cfg, output_available, mirror, false)
+}
+
+fn browser_response_outcome_inner(
+    response: browser::BrowserResponse,
+    cfg: &Value,
+    output_available: bool,
+    mirror: Option<XVideoMirror<'_>>,
+    authenticated: bool,
+) -> Result<FetchOutcome> {
     match response {
         browser::BrowserResponse::Page(page) => {
             require_capture_output(cfg, output_available)?;
-            browser_outcome_with_mirror(page, cfg, mirror)
+            browser_outcome_inner(page, cfg, mirror, authenticated)
         }
         browser::BrowserResponse::Pdf(pdf) => Ok(FetchOutcome {
             content: FetchContent::Pdf(DownloadedPdf {
@@ -1765,6 +1907,7 @@ fn browser_response_outcome_with_mirror(
             html_url: None,
             pdf: None,
             view: None,
+            authenticated,
         }),
     }
 }
@@ -1784,13 +1927,23 @@ fn browser_refusal(page: &browser::BrowserPage) -> Option<String> {
 
 #[cfg(test)]
 fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutcome> {
-    browser_outcome_with_mirror(page, cfg, None)
+    browser_outcome_inner(page, cfg, None, false)
 }
 
+#[cfg(test)]
 fn browser_outcome_with_mirror(
     page: browser::BrowserPage,
     cfg: &Value,
     mirror: Option<XVideoMirror<'_>>,
+) -> Result<FetchOutcome> {
+    browser_outcome_inner(page, cfg, mirror, false)
+}
+
+fn browser_outcome_inner(
+    page: browser::BrowserPage,
+    cfg: &Value,
+    mirror: Option<XVideoMirror<'_>>,
+    authenticated: bool,
 ) -> Result<FetchOutcome> {
     // Neither its copy nor its screenshot is kept.
     if let Some(message) = browser_refusal(&page) {
@@ -1805,14 +1958,16 @@ fn browser_outcome_with_mirror(
         extras.push_str(script);
     }
     // Same-origin static SSR fallback when Layer B yielded no MP4 variants.
-    if extras.is_empty()
+    if !authenticated
+        && extras.is_empty()
         && let Some(scripts) = x_video_data(&page.final_url, &page.html, cfg)
     {
         extras.push_str(&scripts);
     }
     // Layer A: authorized public mirror backfill for missing video direct links
     // only (preserves Playwright's post text, comments, and Compare snapshot).
-    if extras.is_empty()
+    if !authenticated
+        && extras.is_empty()
         && has_x_video_placeholder(&page.html)
         && !page.html.contains("video/mp4")
         && let Some(mirror) = mirror
@@ -1829,7 +1984,8 @@ fn browser_outcome_with_mirror(
         extras.push_str(&script);
         mirror_video_used = true;
     }
-    if let Ok(parsed_url) = Url::parse(&page.final_url)
+    if !authenticated
+        && let Ok(parsed_url) = Url::parse(&page.final_url)
         && enrichment_allowed(&parsed_url, cfg, true)
     {
         if let Some(script) = youtube::transcript_script(&parsed_url, &page.html) {
@@ -1888,6 +2044,7 @@ fn browser_outcome_with_mirror(
         html_url: Some(page.final_url),
         pdf: None,
         view: page.view,
+        authenticated,
     })
 }
 
@@ -2655,6 +2812,7 @@ fn fetch_static(
                 html_url: None,
                 pdf: None,
                 view: None,
+                authenticated: false,
             });
         }
         entry => entry,
@@ -2688,6 +2846,7 @@ fn fetch_static(
                     html_url: None,
                     pdf: None,
                     view: None,
+                    authenticated: false,
                 });
             }
             // A failed status, unreadable body or unusable extracted page takes
@@ -2769,6 +2928,7 @@ fn fetch_static(
         html_url,
         pdf: page.pdf,
         view: None,
+        authenticated: false,
     })
 }
 
@@ -3154,6 +3314,7 @@ fn probe_pdf(
             html_url: None,
             pdf: None,
             view: None,
+            authenticated: false,
         }),
         false,
     ))
@@ -5278,6 +5439,7 @@ mod cache_tests {
         let mut cfg = config::defaults();
         cfg["fetch"]["playwright"] = json!({
             "session_mode": "domain_persistent",
+            "attach": "always",
             "cookies": [{"name": "sid", "value": "admin-cookie", "domain": "x.com"}],
             "http_credentials": {"username": "admin", "password": "secret"},
             "extra_http_headers": {"Authorization": "Bearer secret"}
@@ -5288,6 +5450,10 @@ mod cache_tests {
         assert_eq!(
             sanitized.pointer("/fetch/playwright/session_mode"),
             Some(&json!("isolated"))
+        );
+        assert_eq!(
+            sanitized.pointer("/fetch/playwright/attach"),
+            Some(&json!("off"))
         );
         assert!(sanitized.pointer("/fetch/playwright/cookies").is_none());
         assert!(
@@ -5300,6 +5466,32 @@ mod cache_tests {
                 .pointer("/fetch/playwright/extra_http_headers")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn attach_fallback_triggers_only_on_refusals() {
+        assert!(should_attach_fallback(&Error::Fetch(
+            "Bilibili served a verification page instead of the content: ...".into()
+        )));
+        assert!(should_attach_fallback(&Error::Fetch(
+            "X served a login page instead of the content: ...".into()
+        )));
+        assert!(should_attach_fallback(&Error::Fetch(
+            "HTTP 403 for https://medium.com/@a/b: Medium refuses automated clients".into()
+        )));
+        assert!(should_attach_fallback(&Error::Fetch(CHALLENGE_PAGE.into())));
+        assert!(!should_attach_fallback(&Error::Unsupported(
+            "Chromium is not installed; run 'markitai doctor --fix'".into()
+        )));
+        assert!(!should_attach_fallback(&Error::Fetch(
+            "HTTP 404 for https://example.com/missing".into()
+        )));
+        assert!(!should_attach_fallback(&Error::Fetch(
+            "HTTP 410 for https://example.com/gone".into()
+        )));
+        assert!(!should_attach_fallback(&Error::InvalidInput(
+            "Invalid URL".into()
+        )));
     }
 
     #[test]

@@ -333,6 +333,16 @@ pub(crate) fn find_program(
     path: Option<&OsStr>,
     pathext: Option<&OsStr>,
 ) -> Option<PathBuf> {
+    find_program_matching(names, path, pathext, |_| true)
+}
+
+/// Like [`find_program`], continuing past launchable candidates rejected by `accept`.
+pub(crate) fn find_program_matching(
+    names: &[&str],
+    path: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+    mut accept: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
     #[cfg(not(windows))]
     let _ = pathext;
     for directory in std::env::split_paths(path?) {
@@ -346,7 +356,7 @@ pub(crate) fn find_program(
             let files = [*name];
             for file in files {
                 let candidate = directory.join(file);
-                if launchable(&candidate) {
+                if launchable(&candidate) && accept(&candidate) {
                     return Some(candidate);
                 }
             }

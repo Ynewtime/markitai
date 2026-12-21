@@ -8,6 +8,7 @@ use super::{
 };
 
 pub(super) const BLOCK: &str = "markitai-structure";
+pub(super) const INLINE: &str = "markitai-inline-structure";
 const MAX_BYTES: usize = 1024 * 1024;
 
 /// Keep the human wording next to its machine-readable counterpart. This
@@ -437,4 +438,13 @@ pub(super) fn anchor(id: &str, output: &mut Out) {
     escaped(id, &mut html);
     html.push_str("\"></a>");
     emit(output, &html);
+}
+
+pub(super) fn inline_anchor(id: &str, output: &mut Out) {
+    let mut html = String::from("<a id=\"");
+    escaped(id, &mut html);
+    html.push_str("\"></a>");
+    output.start(INLINE);
+    output.attribute("data-markup", &html);
+    output.end(INLINE);
 }

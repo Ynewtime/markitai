@@ -119,6 +119,11 @@ pub(super) fn is_medium_chrome(element: ElementRef<'_>) -> bool {
             || lower.contains("share")
             || lower.contains("response")
             || lower.contains("follow")
+            || lower.contains("subscribe")
+            || lower.contains("newsletter")
+            || lower.contains("signup")
+            || lower.contains("featured-badge")
+            || lower.contains("topic-pill")
         {
             return true;
         }
@@ -128,6 +133,10 @@ pub(super) fn is_medium_chrome(element: ElementRef<'_>) -> bool {
         .class_names()
         .any(|c| c == "pw-subtitle-paragraph")
     {
+        return true;
+    }
+    // Topic tag pills ("Claude Code +", "Genai +", ...) outside prose paragraphs.
+    if is_medium_tag_pill(element) {
         return true;
     }
     // Subscription promo links & their tight div wrappers.
@@ -140,12 +149,25 @@ pub(super) fn is_medium_chrome(element: ElementRef<'_>) -> bool {
     }
     if value.name() == "div"
         && first(element, r#"a[href*="medium.com/plans"]"#).is_some()
-        && text_of(element).split_whitespace().count() <= 40
+        && is_isolated_medium_plans_wrapper(element)
+    {
+        return true;
+    }
+    // In-article email subscribe / newsletter box (e.g. "Get <Author>'s stories
+    // in your inbox" + email input + Subscribe button + "Remember me for faster sign in").
+    if matches!(value.name(), "div" | "section" | "aside")
+        && element
+            .select(&super::super::selector(
+                "pre, table, blockquote, img, figure, ul, ol, h1",
+            ))
+            .next()
+            .is_none()
+        && is_medium_subscribe_box(element)
     {
         return true;
     }
     // Leaf UI labels (Member-only story, Listen, Share, N min read, short date stamps).
-    if matches!(value.name(), "p" | "span" | "div")
+    if matches!(value.name(), "p" | "span" | "div" | "h2" | "h3" | "label")
         && element
             .select(&super::super::selector("img, pre, table, blockquote"))
             .next()
@@ -153,6 +175,242 @@ pub(super) fn is_medium_chrome(element: ElementRef<'_>) -> bool {
     {
         let text = text_of(element);
         if is_medium_ui_text(&text) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_isolated_medium_plans_wrapper(element: ElementRef<'_>) -> bool {
+    if element
+        .select(&super::super::selector(
+            "p, h1, h2, h3, h4, h5, h6, pre, table, blockquote, img, figure, ul, ol",
+        ))
+        .next()
+        .is_some()
+    {
+        return false;
+    }
+    if text_of(element).split_whitespace().count() > 40 {
+        return false;
+    }
+    // Remove only the tightest container holding the plans link, never an outer wrapper.
+    if element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|child| {
+            matches!(child.value().name(), "div" | "section" | "aside")
+                && first(child, r#"a[href*="medium.com/plans"]"#).is_some()
+        })
+    {
+        return false;
+    }
+    !element.select(&super::super::selector("a[href]")).any(|a| {
+        a.value()
+            .attribute("href")
+            .is_none_or(|h| !h.contains("medium.com/plans"))
+    })
+}
+
+fn has_medium_email_input(element: ElementRef<'_>) -> bool {
+    element
+        .select(&super::super::selector("input"))
+        .any(|input| {
+            let v = input.value();
+            v.attribute("type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("email"))
+                || v.attribute("placeholder")
+                    .is_some_and(|p| p.to_ascii_lowercase().contains("email"))
+                || v.attribute("aria-label")
+                    .is_some_and(|a| a.to_ascii_lowercase().contains("email"))
+        })
+}
+
+fn is_medium_subscribe_copy(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_medium_ui_text(trimmed) {
+        return true;
+    }
+    if trimmed.split_whitespace().count() > 25 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("stories in your inbox")
+        || lower.contains("join medium")
+        || lower.contains("remember me for faster sign in")
+        || lower.contains("get updates from")
+        || lower.contains("subscribe")
+        || lower.contains("newsletter")
+        || lower.contains("enter your email")
+        || lower.contains("your email")
+}
+
+fn is_medium_subscribe_signal(element: ElementRef<'_>) -> bool {
+    let text = text_of(element);
+    let words = text.split_whitespace().count();
+    if words == 0 || words > 45 {
+        return false;
+    }
+    if has_medium_email_input(element)
+        && element
+            .select(&super::super::selector(
+                "button, input[type='submit'], input[type='checkbox']",
+            ))
+            .next()
+            .is_some()
+    {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("stories in your inbox")
+        && (lower.contains("join medium for free")
+            || lower.contains("remember me for faster sign in")
+            || element
+                .select(&super::super::selector("button"))
+                .next()
+                .is_some())
+}
+
+fn is_medium_subscribe_box(element: ElementRef<'_>) -> bool {
+    if !is_medium_subscribe_signal(element) {
+        return false;
+    }
+    // Reject any container that sweeps up legitimate non-subscribe paragraphs or headings.
+    for block in element.select(&super::super::selector("p, h2, h3, h4, h5, h6, label")) {
+        if !is_medium_subscribe_copy(&text_of(block)) {
+            return false;
+        }
+    }
+    // Reject any container with bare non-subscribe text or non-widget sibling blocks
+    // alongside a nested email form/subscribe box.
+    for child in element.children() {
+        match child.value() {
+            scraper::Node::Text(text) => {
+                if !is_medium_subscribe_copy(text) {
+                    return false;
+                }
+            }
+            scraper::Node::Element(_) => {
+                let Some(child_el) = ElementRef::wrap(child) else {
+                    continue;
+                };
+                let child_tag = child_el.value().name();
+                if matches!(
+                    child_tag,
+                    "hr" | "br" | "input" | "button" | "form" | "svg" | "script" | "style"
+                ) {
+                    continue;
+                }
+                if is_medium_subscribe_signal(child_el) {
+                    continue;
+                }
+                if !is_medium_subscribe_copy(&text_of(child_el)) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn is_medium_tag_href(href: &str) -> bool {
+    let trimmed = href.trim();
+    trimmed.starts_with("/tag/")
+        || trimmed.contains("medium.com/tag/")
+        || trimmed.starts_with("/m/signin?")
+}
+
+/// Whether `element` contains any alphanumeric text outside `<a>`, `<button>`,
+/// and non-content elements (such as `"Read "` / `" for context"` around a link).
+fn has_non_link_prose(element: ElementRef<'_>) -> bool {
+    let mut stack = vec![element];
+    while let Some(node) = stack.pop() {
+        for child in node.children() {
+            match child.value() {
+                scraper::Node::Text(text) => {
+                    if text.chars().any(char::is_alphanumeric) {
+                        return true;
+                    }
+                }
+                scraper::Node::Element(_) => {
+                    if let Some(el) = ElementRef::wrap(child)
+                        && !matches!(
+                            el.value().name(),
+                            "a" | "button" | "script" | "style" | "svg" | "noscript" | "template"
+                        )
+                    {
+                        stack.push(el);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn is_medium_tag_pill(element: ElementRef<'_>) -> bool {
+    let name = element.value().name();
+    // Never strip inline links inside real prose contexts.
+    if element.ancestors().filter_map(ElementRef::wrap).any(|anc| {
+        matches!(
+            anc.value().name(),
+            "p" | "blockquote"
+                | "td"
+                | "th"
+                | "figcaption"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+        )
+    }) {
+        return false;
+    }
+    if name == "a"
+        && element
+            .value()
+            .attribute("href")
+            .is_some_and(is_medium_tag_href)
+    {
+        if element
+            .parent()
+            .and_then(ElementRef::wrap)
+            .is_some_and(has_non_link_prose)
+        {
+            return false;
+        }
+        let words = text_of(element).split_whitespace().count();
+        return words <= 5;
+    }
+    if matches!(name, "div" | "ul" | "li" | "section")
+        && element
+            .select(&super::super::selector(
+                "p, h1, h2, h3, h4, h5, h6, pre, table, blockquote, img, figure",
+            ))
+            .next()
+            .is_none()
+        && !has_non_link_prose(element)
+    {
+        let mut tag_links = 0usize;
+        let mut other_links = 0usize;
+        for a in element.select(&super::super::selector("a[href]")) {
+            if a.value().attribute("href").is_some_and(is_medium_tag_href)
+                && text_of(a).split_whitespace().count() <= 5
+            {
+                tag_links += 1;
+            } else {
+                other_links += 1;
+            }
+        }
+        if tag_links > 0
+            && other_links == 0
+            && text_of(element).split_whitespace().count() <= tag_links * 5 + 4
+        {
             return true;
         }
     }
@@ -167,15 +425,27 @@ fn is_medium_ui_text(text: &str) -> bool {
     if matches!(
         t,
         "Member-only story"
+            | "Featured"
             | "Listen"
             | "Share"
             | "Top highlight"
             | "·"
+            | "+"
             | "Follow"
+            | "Follow publication"
             | "Sign up"
             | "Sign in"
             | "Press enter or click to view image in full size"
+            | "Remember me for faster sign in"
+            | "Join Medium for free to get updates from this writer."
+            | "Subscribe"
     ) {
+        return true;
+    }
+    if t.len() <= 96
+        && t.starts_with("Get ")
+        && t.to_ascii_lowercase().ends_with("stories in your inbox")
+    {
         return true;
     }
     if t.len() < 32 {
@@ -914,17 +1184,34 @@ mod tests {
         </head><body>
             <article class="meteredContent">
               <p>Member-only story</p>
+              <div><span>Featured</span></div>
+              <div>
+                <a href="https://medium.com/tag/claude-code">Claude Code</a><button>+</button>
+                <a href="/tag/genai">Genai</a><button>+</button>
+              </div>
               <h1 data-testid="storyTitle">Zero-Copy Parsing in Rust</h1>
               <h2 class="pw-subtitle-paragraph">Designing fast scanners without allocations</h2>
               <div><span data-testid="authorName">Ada Lovelace</span><span data-testid="storyReadTime">6 min read</span></div>
               <p>Listen</p><p>Share</p>
               <p>Zero-copy parsing avoids heap churn by borrowing slices directly from the input buffer.</p>
+              <div role="separator"><span>·</span><span>·</span><span>·</span></div>
+              <pre data-code-block-lang="markdown"><code>## How to work
+1. Spawn planner</code></pre>
               <figure>
                 <div role="button"><img src="https://miro.medium.com/v2/diagram.png" alt="Architecture"></div>
                 <figcaption>Memory layout diagram</figcaption>
               </figure>
               <div><a href="https://medium.com/plans">Upgrade to read unlimited member stories</a></div>
               <div data-testid="post-preview"><p>Recommended next post</p></div>
+              <div>
+                <hr />
+                <h2>Get Ada Lovelace’s stories in your inbox</h2>
+                <p>Join Medium for free to get updates from this writer.</p>
+                <div><input type="email" placeholder="Enter your email" /><button>Subscribe</button></div>
+                <label><input type="checkbox" checked />Remember me for faster sign in</label>
+                <hr />
+              </div>
+              <p>Final concluding paragraph stays intact.</p>
             </article>
         </body></html>"#;
         let doc = extract_html(html, Some("https://blog.example.com/zero-copy-rust")).unwrap();
@@ -961,12 +1248,92 @@ mod tests {
             doc.markdown
         );
         assert!(
+            !doc.markdown.contains("Featured")
+                && !doc.markdown.contains("Claude Code")
+                && !doc.markdown.contains("Genai"),
+            "Medium featured badge and topic pills should be stripped:\n{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("\n---\n"),
+            "Medium role=separator divider should become thematic break:\n{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("```markdown\n## How to work"),
+            "Medium data-code-block-lang should be preserved on fenced code:\n{}",
+            doc.markdown
+        );
+        assert!(
             !doc.markdown.contains("Recommended next post"),
             "{}",
             doc.markdown
         );
+        assert!(
+            !doc.markdown.contains("stories in your inbox")
+                && !doc.markdown.contains("Join Medium for free")
+                && !doc.markdown.contains("Remember me for faster sign in"),
+            "in-article Medium subscribe box should be stripped:\n{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("Final concluding paragraph stays intact."),
+            "prose after Medium subscribe box must remain:\n{}",
+            doc.markdown
+        );
         assert_eq!(doc.metadata["site"], "Better Programming");
         assert_eq!(doc.metadata["author"], "Ada Lovelace");
+    }
+
+    #[test]
+    fn medium_cleanup_preserves_prose_beside_widgets_and_inline_tag_links() {
+        let html = r#"<html><head>
+            <meta property="og:site_name" content="Medium">
+            <meta property="al:android:app_name" content="Medium">
+        </head><body>
+            <article class="meteredContent">
+              <h1 data-testid="storyTitle">Safe Widget Stripping</h1>
+              <section>
+                <p>Short legitimate conclusion paragraph stays intact.</p>
+                <form>
+                  <input type="email" placeholder="Enter your email" />
+                  <button>Subscribe</button>
+                </form>
+              </section>
+              <div>
+                <p>Important caveat right above the membership banner.</p>
+                <div><a href="https://medium.com/plans">Upgrade to read unlimited member stories</a></div>
+              </div>
+              <ul>
+                <li>Read <a href="/tag/rust">Rust</a> for context</li>
+              </ul>
+            </article>
+        </body></html>"#;
+        let doc = extract_html(html, Some("https://medium.com/@ada/safe-widgets")).unwrap();
+        assert!(
+            doc.markdown
+                .contains("Short legitimate conclusion paragraph stays intact."),
+            "section prose beside email form must survive:\n{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("Important caveat right above the membership banner."),
+            "paragraph beside medium.com/plans banner must survive:\n{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("Upgrade to read unlimited"),
+            "isolated plans banner should still be stripped:\n{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("Read [Rust](https://medium.com/tag/rust) for context"),
+            "list item prose containing a /tag/ link must survive intact:\n{}",
+            doc.markdown
+        );
     }
 
     #[test]

@@ -25,25 +25,48 @@ struct Asset {
     bytes: &'static [u8],
     gzip: bool,
     content_type: &'static str,
+    /// Compile-time filename under `web/dist/` for debug-only `MARKITAI_DEV_WEB_DIR` hot reload.
+    #[cfg(debug_assertions)]
+    dist_file: Option<&'static str>,
     etag: OnceLock<HeaderValue>,
     plain: OnceLock<Vec<u8>>,
 }
 
 impl Asset {
-    const fn new(bytes: &'static [u8], gzip: bool, content_type: &'static str) -> Self {
+    const fn new(
+        bytes: &'static [u8],
+        gzip: bool,
+        content_type: &'static str,
+        dist_file: Option<&'static str>,
+    ) -> Self {
+        #[cfg(not(debug_assertions))]
+        let _ = dist_file;
         Self {
             bytes,
             gzip,
             content_type,
+            #[cfg(debug_assertions)]
+            dist_file,
             etag: OnceLock::new(),
             plain: OnceLock::new(),
         }
     }
     const fn raw(bytes: &'static [u8], content_type: &'static str) -> Self {
-        Self::new(bytes, false, content_type)
+        Self::new(bytes, false, content_type, None)
     }
-    const fn gzip(bytes: &'static [u8], content_type: &'static str) -> Self {
-        Self::new(bytes, true, content_type)
+    const fn dist_raw(
+        bytes: &'static [u8],
+        content_type: &'static str,
+        file: &'static str,
+    ) -> Self {
+        Self::new(bytes, false, content_type, Some(file))
+    }
+    const fn dist_gzip(
+        bytes: &'static [u8],
+        content_type: &'static str,
+        file: &'static str,
+    ) -> Self {
+        Self::new(bytes, true, content_type, Some(file))
     }
     /// A weak validator: both encodings of one file share it.
     fn etag(&self) -> &HeaderValue {
@@ -84,27 +107,43 @@ macro_rules! vendor {
 }
 
 const JS: &str = "text/javascript; charset=utf-8";
-static INDEX: Asset = Asset::raw(dist!("index.html"), "text/html; charset=utf-8");
-static APP_JS: Asset = Asset::gzip(dist!("app.js.gz"), JS);
-static SHARED_JS: Asset = Asset::gzip(dist!("shared.js.gz"), JS);
-static SHARED_JOBS_JS: Asset = Asset::gzip(dist!("shared-jobs.js.gz"), JS);
-static SHARED_SETTINGS_JS: Asset = Asset::gzip(dist!("shared-settings.js.gz"), JS);
-static SHARED_LAZY_JS: Asset = Asset::gzip(dist!("shared-lazy.js.gz"), JS);
-static SETTINGS_JS: Asset = Asset::gzip(dist!("settings.js.gz"), JS);
-static VIEWERS_JS: Asset = Asset::gzip(dist!("viewers.js.gz"), JS);
-static APP_CSS: Asset = Asset::gzip(dist!("app.css.gz"), "text/css; charset=utf-8");
-static PDF_VIEWER_CSS: Asset = Asset::gzip(dist!("pdf-viewer.css.gz"), "text/css; charset=utf-8");
-static BOOT_JS: Asset = Asset::raw(dist!("boot.js"), JS);
-static HIGHLIGHT_JS: Asset = Asset::gzip(dist!("highlight.js.gz"), JS);
-static BRANDS_JS: Asset = Asset::gzip(dist!("brands.js.gz"), JS);
-static I18N_ZH: Asset = Asset::gzip(dist!("i18n-zh.js.gz"), JS);
-static I18N_JA: Asset = Asset::gzip(dist!("i18n-ja.js.gz"), JS);
-static MATH_JS: Asset = Asset::gzip(dist!("math.js.gz"), JS);
-static MATH_CSS: Asset = Asset::gzip(dist!("math.css.gz"), "text/css; charset=utf-8");
-static MERMAID_JS: Asset = Asset::gzip(dist!("mermaid.js.gz"), JS);
-static LOGO: Asset = Asset::raw(dist!("logo.svg"), "image/svg+xml");
-static MARKED: Asset = Asset::gzip(dist!("marked.js.gz"), JS);
-static PURIFY: Asset = Asset::gzip(dist!("purify.js.gz"), JS);
+static INDEX: Asset = Asset::dist_raw(
+    dist!("index.html"),
+    "text/html; charset=utf-8",
+    "index.html",
+);
+static APP_JS: Asset = Asset::dist_gzip(dist!("app.js.gz"), JS, "app.js.gz");
+static SHARED_JS: Asset = Asset::dist_gzip(dist!("shared.js.gz"), JS, "shared.js.gz");
+static SHARED_JOBS_JS: Asset =
+    Asset::dist_gzip(dist!("shared-jobs.js.gz"), JS, "shared-jobs.js.gz");
+static SHARED_SETTINGS_JS: Asset =
+    Asset::dist_gzip(dist!("shared-settings.js.gz"), JS, "shared-settings.js.gz");
+static SHARED_LAZY_JS: Asset =
+    Asset::dist_gzip(dist!("shared-lazy.js.gz"), JS, "shared-lazy.js.gz");
+static SETTINGS_JS: Asset = Asset::dist_gzip(dist!("settings.js.gz"), JS, "settings.js.gz");
+static VIEWERS_JS: Asset = Asset::dist_gzip(dist!("viewers.js.gz"), JS, "viewers.js.gz");
+static APP_CSS: Asset =
+    Asset::dist_gzip(dist!("app.css.gz"), "text/css; charset=utf-8", "app.css.gz");
+static PDF_VIEWER_CSS: Asset = Asset::dist_gzip(
+    dist!("pdf-viewer.css.gz"),
+    "text/css; charset=utf-8",
+    "pdf-viewer.css.gz",
+);
+static BOOT_JS: Asset = Asset::dist_raw(dist!("boot.js"), JS, "boot.js");
+static HIGHLIGHT_JS: Asset = Asset::dist_gzip(dist!("highlight.js.gz"), JS, "highlight.js.gz");
+static BRANDS_JS: Asset = Asset::dist_gzip(dist!("brands.js.gz"), JS, "brands.js.gz");
+static I18N_ZH: Asset = Asset::dist_gzip(dist!("i18n-zh.js.gz"), JS, "i18n-zh.js.gz");
+static I18N_JA: Asset = Asset::dist_gzip(dist!("i18n-ja.js.gz"), JS, "i18n-ja.js.gz");
+static MATH_JS: Asset = Asset::dist_gzip(dist!("math.js.gz"), JS, "math.js.gz");
+static MATH_CSS: Asset = Asset::dist_gzip(
+    dist!("math.css.gz"),
+    "text/css; charset=utf-8",
+    "math.css.gz",
+);
+static MERMAID_JS: Asset = Asset::dist_gzip(dist!("mermaid.js.gz"), JS, "mermaid.js.gz");
+static LOGO: Asset = Asset::dist_raw(dist!("logo.svg"), "image/svg+xml", "logo.svg");
+static MARKED: Asset = Asset::dist_gzip(dist!("marked.js.gz"), JS, "marked.js.gz");
+static PURIFY: Asset = Asset::dist_gzip(dist!("purify.js.gz"), JS, "purify.js.gz");
 static FONT: Asset = Asset::raw(vendor!("inter-latin-wght-normal.woff2"), "font/woff2");
 // The other Inter subsets: a browser fetches one only for text that needs it.
 static FONT_LATIN_EXT: Asset =
@@ -183,7 +222,112 @@ fn not_modified(headers: &HeaderMap, etag: &HeaderValue) -> bool {
         .any(|tag| tag == "*" || tag.trim_start_matches("W/") == ours)
 }
 
+#[cfg(debug_assertions)]
+const MAX_DEV_ASSET_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(debug_assertions)]
+const MAX_DEV_PLAIN_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(debug_assertions)]
+fn read_dev_asset_file(dir: &std::path::Path, file_name: &str) -> Option<Vec<u8>> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+    {
+        return None;
+    }
+    let canonical_dir = std::fs::canonicalize(dir).ok()?;
+    let path = canonical_dir.join(file_name);
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        let pre = std::fs::symlink_metadata(&path).ok()?;
+        if !pre.file_type().is_file() {
+            return None;
+        }
+    }
+    let file = open.open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() as usize > MAX_DEV_ASSET_BYTES {
+        return None;
+    }
+    let canonical_file = std::fs::canonicalize(&path).ok()?;
+    if canonical_file.parent() != Some(canonical_dir.as_path()) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_DEV_ASSET_BYTES));
+    file.take((MAX_DEV_ASSET_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_DEV_ASSET_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(debug_assertions)]
+fn serve_from_dev_dir(
+    dir: &std::path::Path,
+    asset: &'static Asset,
+    request: &HeaderMap,
+) -> Option<Response> {
+    let file_name = asset.dist_file?;
+    let bytes = read_dev_asset_file(dir, file_name)?;
+    let gzip = asset.gzip && accepts_gzip(request);
+    let body = if asset.gzip {
+        // Always validate gzip integrity before serving either representation so
+        // corrupt or partial dev builds fall back consistently to embedded assets.
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_slice())
+            .take((MAX_DEV_PLAIN_BYTES + 1) as u64)
+            .read_to_end(&mut plain)
+            .ok()?;
+        if plain.len() > MAX_DEV_PLAIN_BYTES {
+            return None;
+        }
+        if gzip { bytes } else { plain }
+    } else {
+        bytes
+    };
+    let mut response = Response::new(Body::from(body));
+    let headers = response.headers_mut();
+    if gzip {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(asset.content_type),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if asset.gzip {
+        headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert("content-security-policy", HeaderValue::from_static(CSP));
+    Some(response)
+}
+
 fn serve(asset: &'static Asset, request: &HeaderMap) -> Response {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("MARKITAI_DEV_WEB_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_dir())
+        && let Some(response) = serve_from_dev_dir(&dir, asset, request)
+    {
+        return response;
+    }
     let gzip = asset.gzip && accepts_gzip(request);
     let mut response = if not_modified(request, asset.etag()) {
         let mut response = Response::new(Body::empty());
@@ -565,5 +709,69 @@ mod tests {
         // Nested llm fields must not be mistaken for top-level capabilities.
         assert_eq!(interface("Capabilities").len(), 17);
         assert_eq!(interface("CloudflareCapability").len(), 6);
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn dev_web_dir_serves_fresh_files_with_no_store_and_falls_back_when_missing() {
+        use axum::body::to_bytes;
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"body{color:red}").unwrap();
+        let compressed = gz.finish().unwrap();
+        std::fs::write(dir.path().join("app.css.gz"), &compressed).unwrap();
+
+        // Plain client gets decompressed fresh bytes with Cache-Control: no-store.
+        let resp = serve_from_dev_dir(dir.path(), &APP_CSS, &HeaderMap::new()).unwrap();
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), b"body{color:red}");
+
+        // Gzip client gets compressed bytes directly.
+        let resp = serve_from_dev_dir(
+            dir.path(),
+            &APP_CSS,
+            &headers(&[("accept-encoding", "gzip")]),
+        )
+        .unwrap();
+        assert_eq!(
+            resp.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), compressed.as_slice());
+
+        // Missing or vendored assets fall back to None (caller serves embedded bytes).
+        assert!(serve_from_dev_dir(dir.path(), &INDEX, &HeaderMap::new()).is_none());
+        assert!(serve_from_dev_dir(dir.path(), &FONT, &HeaderMap::new()).is_none());
+
+        // Corrupt gzip asset falls back consistently for BOTH gzip and plain clients.
+        std::fs::write(dir.path().join("app.css.gz"), b"not-a-gzip-stream").unwrap();
+        assert!(serve_from_dev_dir(dir.path(), &APP_CSS, &HeaderMap::new()).is_none());
+        assert!(
+            serve_from_dev_dir(
+                dir.path(),
+                &APP_CSS,
+                &headers(&[("accept-encoding", "gzip")])
+            )
+            .is_none()
+        );
+
+        // Symlinks pointing outside the dev directory must be rejected.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("secret.html");
+            std::fs::write(&secret, b"secret-data").unwrap();
+            std::os::unix::fs::symlink(&secret, dir.path().join("index.html")).unwrap();
+            assert!(serve_from_dev_dir(dir.path(), &INDEX, &HeaderMap::new()).is_none());
+        }
     }
 }

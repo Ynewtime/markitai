@@ -1,5 +1,6 @@
 //! Bounded image decoding and shared asset preparation.
 
+mod fast_validate;
 mod heif;
 pub(crate) mod jpeg;
 pub(crate) mod resize;
@@ -17,7 +18,6 @@ use image::Rgb;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -630,6 +630,37 @@ fn convert_with_threads(
     resize_threads: resize::Workers,
     retain_bytes: bool,
 ) -> Option<Converted> {
+    // Fast streaming validation when pixels will not be kept: avoids full-frame
+    // pixel allocation, row unfiltering, IDCT, and YCbCr->RGB while verifying
+    // full PNG CRC32/zlib/filter-bytes or baseline JPEG Huffman MCU entropy.
+    // Falls back to `decode_pixels` on any anomaly or unsupported feature so
+    // verdicts match 100%.
+    if !retain_bytes && let Some(validated) = fast_validate::validate_raster_fast(bytes) {
+        let (width, height) = if turned(validated.orientation) {
+            (validated.height, validated.width)
+        } else {
+            (validated.width, validated.height)
+        };
+        if filtered_dims(width, height, cfg) {
+            return Some(Converted {
+                heif: None,
+                outcome: Outcome::Filtered,
+            });
+        }
+        let compress = config::enabled(cfg, "/image/compress");
+        if !compress {
+            return Some(Converted {
+                heif: None,
+                outcome: Outcome::Relabeled(validated.format.extensions_str()[0]),
+            });
+        }
+        if let Some(ext) = fast_encodable_extension(width, height, validated.color, cfg, false) {
+            return Some(Converted {
+                heif: None,
+                outcome: Outcome::Encoded(Vec::new(), ext),
+            });
+        }
+    }
     // A well-formed header and chunk/marker framing do not guarantee a
     // decodable pixel stream. Keep the same verdict for every destination.
     let (mut image, format, orientation) = decode_pixels(bytes).ok()?;
@@ -694,6 +725,24 @@ fn shared_image_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
     .clone()
 }
 
+/// Fast non-cryptographic fingerprint for in-memory asset deduplication.
+/// Always paired with exact `&[u8]` equality on hash bucket hits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AssetFingerprint {
+    len: usize,
+    crc32: u32,
+}
+
+impl AssetFingerprint {
+    #[inline]
+    fn of(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len(),
+            crc32: crc32fast::hash(bytes),
+        }
+    }
+}
+
 /// Inspect each payload once. An absent result needs a decode, while a
 /// completed but invalid raster follows the normal warning and fallback path.
 enum Embedded {
@@ -704,7 +753,7 @@ enum Embedded {
 }
 
 impl Embedded {
-    fn inspect(asset: &Asset, deduplicate: bool) -> (Self, Option<[u8; 32]>) {
+    fn inspect(asset: &Asset, deduplicate: bool) -> (Self, Option<AssetFingerprint>) {
         let bytes = &asset.bytes;
         let raster = image::guess_format(bytes).is_ok() || heif::signature(bytes);
         if !raster
@@ -722,7 +771,72 @@ impl Embedded {
         } else {
             Self::Raster
         };
-        (kind, deduplicate.then(|| Sha256::digest(bytes).into()))
+        (kind, deduplicate.then(|| AssetFingerprint::of(bytes)))
+    }
+}
+
+/// Per-fingerprint deduplication bucket. Uses a tiny inline `Vec` for the
+/// normal non-colliding case and promotes to a randomized full-content keyed
+/// map once a `(len, crc32)` bucket exceeds `PROMOTE_THRESHOLD`, preventing
+/// quadratic comparison DoS on crafted CRC32 collisions while always verifying
+/// exact `&[u8]` equality.
+enum DedupBucket<V> {
+    Small(Vec<V>),
+    Hashed {
+        state: std::collections::hash_map::RandomState,
+        map: HashMap<u64, Vec<V>>,
+    },
+}
+
+const DEDUP_PROMOTE_THRESHOLD: usize = 4;
+
+impl<V> Default for DedupBucket<V> {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl<V> DedupBucket<V> {
+    fn find<'a, 'b, F>(&'a self, bytes: &[u8], resolve: F) -> Option<&'a V>
+    where
+        F: Fn(&V) -> &'b [u8],
+    {
+        use std::hash::BuildHasher;
+        match self {
+            Self::Small(items) => items.iter().find(|item| resolve(item) == bytes),
+            Self::Hashed { state, map } => {
+                let h = state.hash_one(bytes);
+                map.get(&h)?.iter().find(|item| resolve(item) == bytes)
+            }
+        }
+    }
+
+    fn insert<'b, F>(&mut self, bytes: &[u8], value: V, resolve: F)
+    where
+        F: Fn(&V) -> &'b [u8],
+    {
+        use std::hash::BuildHasher;
+        match self {
+            Self::Small(items) => {
+                if items.len() < DEDUP_PROMOTE_THRESHOLD {
+                    items.push(value);
+                    return;
+                }
+                let state = std::collections::hash_map::RandomState::new();
+                let mut map: HashMap<u64, Vec<V>> = HashMap::with_capacity(items.len() + 1);
+                for existing in items.drain(..) {
+                    let h = state.hash_one(resolve(&existing));
+                    map.entry(h).or_default().push(existing);
+                }
+                let h = state.hash_one(bytes);
+                map.entry(h).or_default().push(value);
+                *self = Self::Hashed { state, map };
+            }
+            Self::Hashed { state, map } => {
+                let h = state.hash_one(bytes);
+                map.entry(h).or_default().push(value);
+            }
+        }
     }
 }
 
@@ -730,17 +844,30 @@ impl Embedded {
 /// slot per asset so resolution and notices still follow document order.
 fn convert_ahead(
     assets: &[Asset],
-    plans: &mut [(Embedded, Option<[u8; 32]>)],
+    plans: &mut [(Embedded, Option<AssetFingerprint>)],
     cfg: &Value,
     retain_bytes: bool,
 ) {
-    let mut seen = HashSet::new();
+    let mut seen: HashMap<AssetFingerprint, DedupBucket<usize>> = HashMap::new();
     let mut todo: Vec<_> = assets
         .iter()
+        .enumerate()
         .zip(plans)
-        .filter_map(|(asset, (kind, digest))| {
-            (matches!(kind, Embedded::Raster) && digest.is_none_or(|d| seen.insert(d)))
-                .then_some((&asset.bytes, kind))
+        .filter_map(|((idx, asset), (kind, fp))| {
+            if !matches!(kind, Embedded::Raster) {
+                return None;
+            }
+            if let Some(fp) = *fp {
+                let bucket = seen.entry(fp).or_default();
+                if bucket
+                    .find(&asset.bytes, |&prev| &assets[prev].bytes)
+                    .is_some()
+                {
+                    return None;
+                }
+                bucket.insert(&asset.bytes, idx, |&prev| &assets[prev].bytes);
+            }
+            Some((&asset.bytes, kind))
         })
         .collect();
     let budget = crate::available_parallelism().min(CONVERT_THREADS);
@@ -864,10 +991,20 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
     if doc.assets.is_empty() {
         return;
     }
-    let mut prepared = Vec::with_capacity(if retain_bytes { doc.assets.len() } else { 0 });
-    let mut seen: HashMap<_, String> = HashMap::new();
+    let mut prepared: Vec<Asset> =
+        Vec::with_capacity(if retain_bytes { doc.assets.len() } else { 0 });
+    // Map each fingerprint to `(bytes_source, target_path)` for exact
+    // byte-slice equality deduplication without cryptographic SHA-256 or
+    // unnecessary buffer clones. When an asset's bytes are moved into
+    // `prepared`, `DedupSource::Prepared(slot)` references them in place.
+    #[derive(Clone, Copy)]
+    enum DedupSource {
+        Original(usize),
+        Prepared(usize),
+    }
+    let mut seen: HashMap<AssetFingerprint, DedupBucket<(DedupSource, String)>> = HashMap::new();
     let mut replacements = HashMap::with_capacity(doc.assets.len());
-    let assets = std::mem::take(&mut doc.assets);
+    let mut assets = std::mem::take(&mut doc.assets);
     let deduplicate = config::enabled(cfg, "/image/filter/deduplicate");
     let mut plans: Vec<_> = assets
         .iter()
@@ -878,23 +1015,24 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
     }
     let mut metafiles = 0;
     let mut libreoffice_available: Option<bool> = None;
-    for (mut asset, (mut kind, mut digest)) in assets.into_iter().zip(plans) {
-        let from = format!(".markitai/assets/{}", asset.name);
+    for (idx, (mut kind, mut fp)) in plans.into_iter().enumerate() {
+        let from = format!(".markitai/assets/{}", assets[idx].name);
         // A Windows metafile (a Word chart) is drawn as a PNG by LibreOffice,
         // when it is installed, so that it can be analysed like any picture.
         // Without it the file is kept as it was, with no notice.
-        if let Some(format) = metafile(&asset.bytes)
+        if let Some(format) = metafile(&assets[idx].bytes)
             && metafiles < MAX_METAFILES
             && *libreoffice_available.get_or_insert_with(crate::office_render::available)
         {
             metafiles += 1;
-            match crate::office_render::metafile_png(&asset.bytes, format) {
+            match crate::office_render::metafile_png(&assets[idx].bytes, format) {
                 Ok(Some(png)) => {
-                    asset = Asset {
-                        name: format!("{}.png", asset.name),
+                    let converted_asset = Asset {
+                        name: format!("{}.png", assets[idx].name),
                         bytes: trim_page(png),
                     };
-                    (kind, digest) = Embedded::inspect(&asset, deduplicate);
+                    (kind, fp) = Embedded::inspect(&converted_asset, deduplicate);
+                    assets[idx] = converted_asset;
                 }
                 Ok(None) => {}
                 Err(_) => notice(
@@ -903,13 +1041,19 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
                 ),
             }
         }
-        if let Some(target) = digest.as_ref().and_then(|d| seen.get(d)) {
+        if let Some(fp_val) = fp
+            && let Some(bucket) = seen.get(&fp_val)
+            && let Some((_, target)) = bucket.find(&assets[idx].bytes, |(src, _)| match *src {
+                DedupSource::Original(prev) => &assets[prev].bytes,
+                DedupSource::Prepared(slot) => &prepared[slot].bytes,
+            })
+        {
             replacements.entry(from).or_insert_with(|| target.clone());
             continue;
         }
         // Compression applies to page previews, never the TIFF document itself.
         if matches!(kind, Embedded::Tiff) {
-            match tiff::multiple(&asset.bytes) {
+            match tiff::multiple(&assets[idx].bytes) {
                 Ok(false) => kind = Embedded::Raster,
                 Ok(true) => {}
                 Err(_) => notice(
@@ -920,13 +1064,37 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
         }
         let converted = match kind {
             Embedded::Decoded(value) => value,
-            Embedded::Raster => convert(&asset.bytes, cfg, retain_bytes),
+            Embedded::Raster => convert(&assets[idx].bytes, cfg, retain_bytes),
             Embedded::Unchanged | Embedded::Tiff => {
                 replacements.entry(from.clone()).or_insert(from.clone());
-                if let Some(digest) = digest {
-                    seen.insert(digest, from);
+                let prepared_slot = prepared.len();
+                let dedup_src = if retain_bytes {
+                    prepared.push(Asset {
+                        name: std::mem::take(&mut assets[idx].name),
+                        bytes: std::mem::take(&mut assets[idx].bytes),
+                    });
+                    DedupSource::Prepared(prepared_slot)
+                } else {
+                    prepared.push(Asset {
+                        name: std::mem::take(&mut assets[idx].name),
+                        bytes: Vec::new(),
+                    });
+                    DedupSource::Original(idx)
+                };
+                if let Some(fp_val) = fp {
+                    let key_bytes = match dedup_src {
+                        DedupSource::Original(prev) => assets[prev].bytes.as_slice(),
+                        DedupSource::Prepared(slot) => prepared[slot].bytes.as_slice(),
+                    };
+                    seen.entry(fp_val).or_default().insert(
+                        key_bytes,
+                        (dedup_src, from),
+                        |(src, _)| match *src {
+                            DedupSource::Original(prev) => &assets[prev].bytes,
+                            DedupSource::Prepared(slot) => &prepared[slot].bytes,
+                        },
+                    );
                 }
-                prepared.push(asset);
                 continue;
             }
         };
@@ -936,40 +1104,75 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
                 "An embedded image could not be decoded within native limits; its original asset was retained without filtering or compression.",
             );
             replacements.entry(from.clone()).or_insert(from);
-            prepared.push(asset);
+            // Failed decodes are never deduplicated, so move bytes without cloning.
+            prepared.push(Asset {
+                name: std::mem::take(&mut assets[idx].name),
+                bytes: std::mem::take(&mut assets[idx].bytes),
+            });
             continue;
         };
         if let Some(info) = heif {
             primary_notice(doc, info);
         }
-        let asset = match outcome {
+        let (asset, moved_original) = match outcome {
             Outcome::Filtered => {
                 replacements.entry(from).or_default();
                 continue;
             }
-            Outcome::Encoded(bytes, extension) => Asset {
-                name: format!("{}.{}", asset.name, extension),
-                bytes,
-            },
+            Outcome::Encoded(bytes, extension) => (
+                Asset {
+                    name: format!("{}.{}", assets[idx].name, extension),
+                    bytes,
+                },
+                false,
+            ),
             Outcome::EncodeFailed => {
                 notice(
                     doc,
                     "An embedded image could not be encoded; its original asset was retained.",
                 );
-                asset
+                (
+                    Asset {
+                        name: std::mem::take(&mut assets[idx].name),
+                        bytes: std::mem::take(&mut assets[idx].bytes),
+                    },
+                    true,
+                )
             }
             // Correct mislabeled embedded payloads even when preserving their bytes.
-            Outcome::Relabeled(suffix) => Asset {
-                name: format!("{}.{}", asset.name, suffix),
-                ..asset
-            },
+            Outcome::Relabeled(suffix) => (
+                Asset {
+                    name: format!("{}.{}", assets[idx].name, suffix),
+                    bytes: if retain_bytes {
+                        std::mem::take(&mut assets[idx].bytes)
+                    } else {
+                        Vec::new()
+                    },
+                },
+                retain_bytes,
+            ),
         };
         let target = format!(".markitai/assets/{}", asset.name);
         replacements.entry(from).or_insert_with(|| target.clone());
-        if let Some(digest) = digest {
-            seen.insert(digest, target);
-        }
+        let prepared_slot = prepared.len();
         prepared.push(asset);
+        if let Some(fp_val) = fp {
+            let dedup_src = if moved_original {
+                DedupSource::Prepared(prepared_slot)
+            } else {
+                DedupSource::Original(idx)
+            };
+            let key_bytes = match dedup_src {
+                DedupSource::Original(prev) => assets[prev].bytes.as_slice(),
+                DedupSource::Prepared(slot) => prepared[slot].bytes.as_slice(),
+            };
+            seen.entry(fp_val)
+                .or_default()
+                .insert(key_bytes, (dedup_src, target), |(src, _)| match *src {
+                    DedupSource::Original(prev) => &assets[prev].bytes,
+                    DedupSource::Prepared(slot) => &prepared[slot].bytes,
+                });
+        }
     }
     // Every key refers to the original document. A prepared name may also be
     // another input name, so applying replacements one by one would cascade.

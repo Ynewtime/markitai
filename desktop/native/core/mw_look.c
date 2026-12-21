@@ -158,7 +158,7 @@ char *mw_build_preload_script(const char *open_print) {
     mw_buf_append_str(&b,
         "); };\n"
         "const workbench = location.protocol === \"http:\";\n"
-        "if (workbench) { try { document.documentElement.dataset.shell = \"macos\"; } catch {} }\n"
+        "if (workbench) { try { document.documentElement.dataset.shell = \"macos\"; document.documentElement.dataset.relay = \"1\"; } catch {} }\n"
         "let token = new URLSearchParams(location.hash.slice(1)).get(\"token\");\n"
         "if (token === null && workbench) { try { token = sessionStorage.getItem(\"markitai.service-token\"); } catch {} }\n"
         "const doc = Math.random().toString(36).slice(2);\n"

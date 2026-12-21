@@ -657,15 +657,6 @@ export const TARGET_SELECTOR = "h1, h2, h3, h4, h5, h6, table, p, li, pre, dt, d
 /** What a list item says itself, without the lists, paragraphs and code it holds (those are their own blocks). */
 const OWN_SKIP = new Set(["UL", "OL", "P", "PRE", "TABLE", "BLOCKQUOTE", "DL"]);
 
-function ownText(element: Element): string {
-  let text = "";
-  for (const node of element.childNodes) {
-    if (node.nodeType === 3) text += node.textContent ?? "";
-    else if (node.nodeType === 1 && !OWN_SKIP.has((node as Element).tagName)) text += node.textContent ?? "";
-  }
-  return text;
-}
-
 /** A picture file's name as both versions of a result write it (`.markitai/assets/3f…9a.jpg` → `3f…9a.jpg`):
  * a PDF's pictures are named by their content, so the Base and LLM Markdown name each one alike. */
 export function assetName(path: string): string {
@@ -725,6 +716,62 @@ export function placePictures(root: ParentNode, pages: Map<string, (number | nul
   }
 }
 
+const RAW_FOOTNOTE_REF = /\[\^[A-Za-z0-9_-]{1,64}\]/g;
+const BRACKETED_CITE_TEXT = /^\[(?:\d+|note\s*\d+|註\s*\d+|注\s*\d+|[a-z])\]$/i;
+
+function isFootnoteSup(node: Element): boolean {
+  if (node.getAttribute?.("role") === "doc-noteref") return true;
+  if (node.tagName !== "SUP") return false;
+  if (
+    (node.classList?.contains?.("fn-ref") ?? false) ||
+    (node.classList?.contains?.("reference") ?? false) ||
+    (node.id?.startsWith("cite_ref") ?? false) ||
+    (node.id?.startsWith("fnref") ?? false)
+  ) {
+    return true;
+  }
+  if (typeof node.querySelector === "function") {
+    const link = node.querySelector('a[href^="#fn"], a[href^="#cite_note"], a[role="doc-noteref"]');
+    if (link) return true;
+  }
+  const text = (node.textContent ?? "").trim();
+  return BRACKETED_CITE_TEXT.test(text);
+}
+
+/** Element text excluding footnote/citation superscript markers (`[^1]`, `[註 1]`, `[1]`),
+ * while preserving literal footnote-like text inside `<code>` and `<pre>` elements,
+ * so Wikipedia and academic headings, paragraphs, lists and table cells match cleanly
+ * between original HTML and rendered Markdown. */
+export function textWithoutFootnotes(element: Element, ownOnly = false): string {
+  if (element.tagName === "PRE" || element.tagName === "CODE") {
+    return element.textContent ?? "";
+  }
+  if (!element.childNodes || element.childNodes.length === 0) {
+    return (element.textContent ?? "").replace(RAW_FOOTNOTE_REF, "");
+  }
+  const parts: string[] = [];
+  const walkNode = (parent: Node, inCode: boolean) => {
+    for (const node of parent.childNodes ?? []) {
+      if (node.nodeType === 3) {
+        const value = node.nodeValue ?? "";
+        parts.push(inCode ? value : value.replace(RAW_FOOTNOTE_REF, ""));
+      } else if (node.nodeType === 1) {
+        const el = node as Element;
+        if (ownOnly && OWN_SKIP.has(el.tagName)) continue;
+        if (!inCode && isFootnoteSup(el)) continue;
+        const nextCode = inCode || el.tagName === "CODE" || el.tagName === "PRE";
+        if (nextCode && (!el.childNodes || el.childNodes.length === 0)) {
+          parts.push(el.textContent ?? "");
+        } else {
+          walkNode(el, nextCode);
+        }
+      }
+    }
+  };
+  walkNode(element, false);
+  return parts.join("");
+}
+
 /** Headings, tables and text blocks of a rendered Markdown body, in document order, with stable ids. */
 export function targetsOf(root: ParentNode): { element: HTMLElement; target: Target }[] {
   const result: { element: HTMLElement; target: Target }[] = [];
@@ -735,7 +782,7 @@ export function targetsOf(root: ParentNode): { element: HTMLElement; target: Tar
       const headRows = table.tHead ? [...table.tHead.rows] : [];
       const bodyRows = [...table.tBodies].flatMap((body) => [...body.rows]);
       const allRows = headRows.length || bodyRows.length ? [...headRows, ...bodyRows] : [...table.rows];
-      const rowTexts = (row: HTMLTableRowElement | undefined) => (row ? [...row.cells].map((cell) => cell.textContent ?? "") : []);
+      const rowTexts = (row: HTMLTableRowElement | undefined) => (row ? [...row.cells].map((cell) => textWithoutFootnotes(cell)) : []);
       const hasContent = (cells: string[]) => cells.some((cell) => norm(cell).length > 0);
       const nonEmptyRows = allRows.filter((row) => hasContent(rowTexts(row)));
       const firstRow = nonEmptyRows[0] ?? allRows[0];
@@ -752,7 +799,7 @@ export function targetsOf(root: ParentNode): { element: HTMLElement; target: Tar
       });
       for (const [rowIndex, row] of nonEmptyRows.entries()) {
         for (const [colIndex, cell] of [...row.cells].entries()) {
-          const text = cell.textContent ?? "";
+          const text = textWithoutFootnotes(cell);
           if (!norm(text)) continue;
           result.push({
             element: cell,
@@ -767,16 +814,17 @@ export function targetsOf(root: ParentNode): { element: HTMLElement; target: Tar
           });
         }
       }
-    } else if (/^H[1-6]$/.test(element.tagName)) result.push({ element, target: { id: `t${index++}`, kind: "heading", text: [element.textContent ?? ""] } });
+    } else if (/^H[1-6]$/.test(element.tagName)) result.push({ element, target: { id: `t${index++}`, kind: "heading", text: [textWithoutFootnotes(element)] } });
     else if (element.tagName === "IMG") {
       const page = Number(element.dataset.page);
       const src = element.getAttribute("src") ?? "";
       result.push({ element, target: { id: `t${index++}`, kind: "image", text: [element.getAttribute("alt") ?? ""], ...(page >= 1 ? { page } : {}), ...(/^https:/i.test(src) ? { src } : {}) } });
     }
     else {
-      // A block inside a table is part of the table; one without words (a picture) has nothing to find.
-      if (element.closest("table")) continue;
-      const text = element.tagName === "LI" ? ownText(element) : (element.textContent ?? "");
+      // A block inside a table or footnote definition is not a standalone body block.
+      if (element.closest?.("table")) continue;
+      if (element.classList?.contains?.("fn-def") || element.closest?.(".fn-def")) continue;
+      const text = element.tagName === "LI" ? textWithoutFootnotes(element, true) : textWithoutFootnotes(element);
       if (norm(text).length < 2) continue;
       result.push({ element, target: { id: `t${index++}`, kind: "block", text: [text] } });
     }
@@ -801,8 +849,9 @@ export function pairElements(markdown: { element: HTMLElement; target: Target }[
     const wanted = norm(target.text.join(" "));
     if (!wanted) continue;
     for (let index = headingFrom; index < headings.length; index++) {
-      if (norm(headings[index]?.textContent ?? "") === wanted) {
-        pairs.set(target.id, headings[index] as HTMLElement);
+      const heading = headings[index];
+      if (heading && norm(textWithoutFootnotes(heading)) === wanted) {
+        pairs.set(target.id, heading);
         headingFrom = index + 1;
         break;
       }
@@ -881,7 +930,10 @@ export function pageBlocks(root: ParentNode, limit = 20_000): { element: Element
     }
     // Text in a hidden part of the page (menus, templates) is no match for what the reader sees.
     if (element.closest("script, style, template, noscript, [hidden], nav, header > nav")) continue;
-    const text = CONTAINERS.has(tag) && tag !== "td" && tag !== "th" ? ownText(element) : (element.textContent ?? "");
+    const text =
+      CONTAINERS.has(tag) && tag !== "td" && tag !== "th"
+        ? textWithoutFootnotes(element, true)
+        : textWithoutFootnotes(element);
     if (tag === "div" || tag === "section" || tag === "article") {
       // Only a container whose own words make a block (no block children holding them).
       if (norm(text).length < 8) continue;

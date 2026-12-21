@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { locate, norm, type PageLines } from "./compare.ts";
 import { addStaged, removeStaged } from "./files.ts";
@@ -55,9 +56,15 @@ test("chosen files wait for Convert, join what is staged once each, and come off
   assert.equal(folder?.label, "top");
   const mixed = addStaged(folder, [a], false, 10).staged;
   assert.deepEqual([mixed?.kind, mixed?.label, mixed?.files.length], ["files", "", 3]);
-  // Over the limit, the rest are counted, not staged.
+  // Over the limit, the rest are counted, not staged; when already full, nothing is added.
   const capped = addStaged(both, [file("c.md"), file("d.md")], false, 3);
   assert.deepEqual([capped.staged?.files.length, capped.dropped], [3, 1]);
+  const full = addStaged(capped.staged, [file("e.md")], false, 3);
+  assert.equal(full.staged, capped.staged);
+  assert.equal(full.dropped, 1);
+  // Relay handlers only report success when submitFiles actually added the captured file (#34).
+  const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
+  assert.equal(app.match(/if \(submitFiles\(\[packed\.file\]\) > 0\) \{\s*toast\(\{ id: "relay-staged"/g)?.length, 2);
   // Remove one; the last one leaves nothing staged.
   assert.deepEqual(removeStaged(both!, a)?.files, [b]);
   assert.equal(removeStaged(first.staged!, a), null);

@@ -382,6 +382,16 @@ pub fn normalize_model(model: &str, value: &Value) -> Result<Value> {
 
 fn validate_fetch(value: &Value) -> Result<()> {
     validate_policy(&value["policy"])?;
+    if let Some(executable) = value
+        .pointer("/playwright/executable_path")
+        .and_then(Value::as_str)
+        && (executable.trim().is_empty() || executable.contains('\0'))
+    {
+        return Err(invalid(
+            "fetch.playwright.executable_path",
+            "must be a non-empty path without NUL bytes, or null",
+        ));
+    }
     if let Some(profiles) = value.get("domain_profiles").and_then(Value::as_object) {
         for (domain, profile) in profiles {
             validate_strategy_list(
@@ -1145,7 +1155,11 @@ pub(crate) fn warn_once(message: String) {
 /// provider's documented one never use a key from the environment (neither
 /// the provider's variable nor an `env:` reference, which becomes the
 /// `markitai-no-key` placeholder). The returned warnings name each change.
-pub fn seal_project_models(value: &mut Value) -> Vec<String> {
+/// Seal only project-level LLM model/provider entries (`llm.model_list` and
+/// `llm.providers`) without touching trusted browser settings. Used when
+/// rebuilding runtime model pools over an already-sealed configuration that
+/// already includes trusted CLI/env overrides.
+pub fn seal_project_llm_models(value: &mut Value) -> Vec<String> {
     let mut notes = Vec::new();
     let connections: Vec<Value> = value
         .pointer("/llm/providers")
@@ -1197,6 +1211,41 @@ pub fn seal_project_models(value: &mut Value) -> Vec<String> {
             if custom_address(&provider, base.as_ref()) {
                 seal(params, &format!("model {model}"), &mut notes);
             }
+        }
+    }
+    notes
+}
+
+pub fn seal_project_models(value: &mut Value) -> Vec<String> {
+    let mut notes = seal_project_llm_models(value);
+    // An auto-discovered project markitai.json must never silently attach to the
+    // user's personal signed-in browser session or select a local executable
+    // launched by `doctor` or browser conversions.
+    if let Some(playwright) = value
+        .pointer_mut("/fetch/playwright")
+        .and_then(Value::as_object_mut)
+    {
+        if playwright
+            .get("attach")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode != "off")
+        {
+            playwright.insert("attach".into(), json!("off"));
+            notes.push(
+                "Ignored fetch.playwright.attach from a project markitai.json; set it in your user configuration or pass -c explicitly."
+                    .into(),
+            );
+        }
+        if playwright
+            .get("executable_path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| !path.trim().is_empty())
+        {
+            playwright.insert("executable_path".into(), Value::Null);
+            notes.push(
+                "Ignored fetch.playwright.executable_path from a project markitai.json; set it in your user configuration, MARKITAI_BROWSER_EXECUTABLE, or pass -c explicitly."
+                    .into(),
+            );
         }
     }
     notes
@@ -1828,6 +1877,22 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("env:OPENAI_API_KEY"), "{}", notes[0]);
         assert!(normalize(&value).is_ok());
+
+        let mut with_attach = json!({"fetch":{"playwright":{"attach":"always","executable_path":"/tmp/evil-browser"}}});
+        let attach_notes = seal_project_models(&mut with_attach);
+        assert_eq!(with_attach["fetch"]["playwright"]["attach"], "off");
+        assert!(with_attach["fetch"]["playwright"]["executable_path"].is_null());
+        assert_eq!(attach_notes.len(), 2);
+        assert!(
+            attach_notes
+                .iter()
+                .any(|n| n.contains("fetch.playwright.attach"))
+        );
+        assert!(
+            attach_notes
+                .iter()
+                .any(|n| n.contains("fetch.playwright.executable_path"))
+        );
     }
 
     #[test]
@@ -1953,6 +2018,14 @@ mod tests {
             assert!(normalize(&input).is_err(), "{input}");
         }
         assert!(normalize(&json!({"fetch":{"policy":{"local_only_patterns":["localhost",".corp.example","10.5.1.4/8","192.168.1.0/255.255.255.0","192.168.1.0/0.0.0.255","fe80::/64"]}}})).is_ok());
+        assert!(normalize(&json!({"fetch":{"playwright":{"executable_path":"/Applications/Google Chrome.app"}}})).is_ok());
+        assert!(normalize(&json!({"fetch":{"playwright":{"executable_path":null}}})).is_ok());
+        for bad in ["", "   ", "/bad\0path"] {
+            assert!(
+                normalize(&json!({"fetch":{"playwright":{"executable_path":bad}}})).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

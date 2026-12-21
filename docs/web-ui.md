@@ -56,21 +56,22 @@ The workbench depends exclusively on `openapi.json` and feature-gates optional c
 | `Capabilities.supervised` | v1.29 | Hides Access token & update UI; labels PDF export **Export…** |
 | `reasoning_effort` (on `Deployment`, `NewDeployment`, `DeploymentPatch`, `UserDeploymentPatch`), `default_model` / `default_effort` / `default_source` (on `DiscoveryResult`) | v1.30 | Per-provider reasoning effort selector (hidden on Anthropic/Claude deployments) and local-CLI / runtime default prefill on subscription discovery |
 | `reasoning_efforts` (on `ProviderCard`, `DiscoveryResult`, and `DiscoveryResult.models[]`), `"ultra"` effort level, `original_capture` | v1.31 | Dynamic per-provider and per-model reasoning effort options (empty `[]` hides the selector; collapsed effort variants for `agy` and `cursor-agent`; Codex `ultra` support); on-demand Compare URL PDF/page snapshot capture (`POST …/original/capture`, reporting `unsupported_format` for non-previewable document links) and direct PDF viewer support for PDF URLs |
+| `browser_settings` (`/api/settings/browser*`) | v1.32 | **Browser engine** card in Settings → Config (one-click Chrome Headless Shell install, explicit local browser/`.app` path selection hot-reloaded without restart, macOS App Management settings shortcut) and **Set up browser** action on missing-browser URL failures |
 
 - **Docs links:** `docs_url` targets `https://markitai.dev/` (Chinese opens `/zh/`); `docsPage()` resolves `guide/<page>` (or sibling `<page>.md` for legacy `index.md` URLs). Subscription Setup guides always open `markitai.dev` in the page's language.
 - **Desktop shell identity & zoom ownership (`data-shell`, `data-zoom-owner`):** Native desktop shells inject `document.documentElement.dataset.shell` (`"macos"` | `"windows"` | `"linux"`) on the workbench document so the UI can apply desktop HIG chrome behaviors (non-selectable UI chrome, locked app-frame viewport with `overscroll-behavior: none`, desktop cursor semantics, unfocused window dimming, and internal link guards). Interactive zoom containers such as the PDF viewer set `data-zoom-owner=""` so Linux/Windows preload zoom handlers (`Ctrl+wheel`, `Ctrl+=/-/0`) yield to local PDF zoom instead of double-zooming.
 - **Desktop drag-and-drop hooks (WebKitGTK `>= 2.52`):** Desktop shells dispatch `markitai:drag` (`enter`/`leave`) on `window` and populate hidden `input[data-drop-input]` with dropped files/folders.
 - **Desktop update-check event:** Desktop shells (e.g. macOS **Check for Updates…**) dispatch cancelable `markitai:check-updates` on `window`. With no `detail`, calling `preventDefault()` claims the check via `/api/update/check`; otherwise the host runs the release check and dispatches cancelable `markitai:check-updates` updates with `{phase: "checking" | "result" | "limited" | "downloading" | "verifying" | "installing" | "downloaded" | "error" | "cancel", ...}` (calling `preventDefault()` acknowledges handling; unhandled events fall back to a native alert). When `canInstall: true`, clicking **Update now** posts `{action: "install", version}` to `window.webkit.messageHandlers.markitaiUpdate` (and dispatches `markitai:install-update`).
-- **Cross-backend packaging:** `node scripts/package.mjs OUTDIR` builds a reproducible `.tar.gz` with `index.html`, `/ui/*`, licenses, and a SHA-256 + CSP manifest (refuses dirty sources or stale `dist/`).
+- **Cross-backend packaging:** `bun scripts/package.mjs OUTDIR` builds a reproducible `.tar.gz` with `index.html`, `/ui/*`, licenses, and a SHA-256 + CSP manifest (refuses dirty sources or stale `dist/`).
 
 ## Building and checking the workbench
 
-End users do not need Node. Contributors modifying `crates/markitai-cli/src/server/web/`:
+End users do not need Bun or Node. Contributors modifying `crates/markitai-cli/src/server/web/`:
 
 ```sh
 cd crates/markitai-cli/src/server/web
-npm ci && node build.mjs          # commit generated dist/ (.gz bundles + shell)
-npm test && npm run typecheck && npm run css && npm run contrast
+bun install --frozen-lockfile && bun build.mjs   # commit generated dist/ (.gz bundles + shell)
+bun run test && bun run typecheck && bun run css && bun run contrast
 ```
 
-Pele (`>= 1.9.0`, locked in `package-lock.json`) renders Mermaid diagrams; updating Pele (`npm update pele`) requires syncing `vendor/web/pele-LICENSE`, `vendor/web/provenance.json`, and `NOTICE` (`scripts/test_web_dist.py` enforces parity). See [development](development.md).
+Pele (`>= 1.13.0`, locked in `bun.lock`) renders Mermaid diagrams; updating Pele (`bun update pele`) requires syncing `vendor/web/pele-LICENSE`, `vendor/web/provenance.json`, and `NOTICE` (`scripts/test_web_dist.py` enforces parity). See [development](development.md).

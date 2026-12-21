@@ -168,6 +168,10 @@ fn installed_at(root: &Path, platform: &str) -> Option<PathBuf> {
     Some(executable)
 }
 
+pub(crate) fn supported_platform() -> bool {
+    platform().is_ok()
+}
+
 pub(crate) fn installed() -> Option<PathBuf> {
     installed_at(&config::home().join("browsers/native"), platform().ok()?)
 }
@@ -282,6 +286,12 @@ pub(crate) fn install() -> Result<PathBuf> {
             "MARKITAI_BROWSER_EXECUTABLE is explicitly configured; repair that path or unset it; no installer was started",
         ));
     }
+    install_managed()
+}
+
+/// Download and verify Chrome's official headless shell into Markitai's private
+/// home regardless of config overrides (used by explicit UI installation).
+pub(crate) fn install_managed() -> Result<PathBuf> {
     let platform = platform()?;
     let root = config::home().join("browsers/native");
     private_directory(&root)?;

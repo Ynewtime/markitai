@@ -13,7 +13,7 @@ use std::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) struct Trusted(pub bool);
+pub(in crate::server) struct Trusted(pub bool);
 
 /// Snapshot of `State::token_generation` subscribed BEFORE authentication so
 /// long-lived SSE streams observe any revocation/rotation that raced with auth.
@@ -545,6 +545,7 @@ mod router_tests {
             file_slots: Arc::new(Semaphore::new(1)),
             url_slots: Arc::new(Semaphore::new(1)),
             closing: AtomicBool::new(false),
+            browser_installing: AtomicBool::new(false),
             persistence_failed: AtomicBool::new(false),
             shutdown,
             tasks: Mutex::new(Vec::new()),

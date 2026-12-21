@@ -4,7 +4,59 @@
 // types and calls; the text itself is never reparsed as HTML (spans are built
 // with textContent), so highlighting cannot change what the sanitizer allowed.
 
-type Rule = [cls: string, pattern: RegExp];
+interface ScanState {
+  noBracketUntil: number;
+  noParenUntil: number;
+}
+type Matcher = RegExp | ((text: string, index: number, state: ScanState) => number);
+type Rule = [cls: string, pattern: Matcher];
+
+const MAX_LINK_SPAN = 512;
+
+/** Bounded, linear-time Markdown inline link scanner (`[label](target)`).
+ * Rejects nested unclosed `[` and records line-end bounds when no `]` or `)` exists
+ * on the current line so adversarial inputs like `[[[[...` or `[a]([a](...` stay O(n). */
+function matchMarkdownLink(text: string, index: number, state: ScanState): number {
+  if (text.charCodeAt(index) !== 91 /* [ */) return 0;
+  if (index < state.noBracketUntil) return 0;
+  const labelLimit = Math.min(text.length, index + 1 + MAX_LINK_SPAN);
+  let closeBracket = -1;
+  for (let i = index + 1; i < labelLimit; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10 /* \n */) {
+      state.noBracketUntil = i;
+      return 0;
+    }
+    if (ch === 91 /* [ */) return 0;
+    if (ch === 93 /* ] */) {
+      closeBracket = i;
+      break;
+    }
+  }
+  if (closeBracket <= index + 1) return 0;
+  if (text.charCodeAt(closeBracket + 1) !== 40 /* ( */) return 0;
+  const targetStart = closeBracket + 2;
+  if (targetStart < state.noParenUntil) return 0;
+  const targetLimit = Math.min(text.length, targetStart + MAX_LINK_SPAN);
+  let parenDepth = 0;
+  for (let j = targetStart; j < targetLimit; j++) {
+    const ch = text.charCodeAt(j);
+    if (ch === 10 /* \n */) {
+      state.noParenUntil = j;
+      return 0;
+    }
+    if (ch === 40 /* ( */) {
+      parenDepth++;
+      if (parenDepth > 2) return 0;
+    } else if (ch === 41 /* ) */) {
+      if (parenDepth === 0) {
+        return j > targetStart ? j - index + 1 : 0;
+      }
+      parenDepth--;
+    }
+  }
+  return 0;
+}
 
 const words = (list: string) => new RegExp(`\\b(?:${list.trim().split(/\s+/).join("|")})\\b`, "y");
 
@@ -50,6 +102,14 @@ const LANGS: Record<string, Rule[]> = {
   markup: [["c", /<!--[\s\S]*?(?:-->|$)/y], ["k", /<\/?[\w:-]+|\/?>/y], ["p", /\b[\w:-]+(?==)/y], DQ, SQ],
   css: [BLOCK_COMMENT, DQ, SQ, ["p", /[\w-]+(?=\s*:[^;{}]*[;}])/y], ["t", /[.#][\w-]+/y], ["k", /@[\w-]+/y], ["n", /#[\da-f]{3,8}\b|\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms|deg)?\b/iy]],
   diff: [["s", /^\+[^\n]*/my], ["d", /^-[^\n]*/my], ["c", /^@@[^\n]*/my]],
+  markdown: [
+    ["f", /^ {0,3}#{1,6}[ \t]+[^\n]*/my],
+    ["c", /^ {0,3}>[^\n]*/my],
+    ["s", /`[^`\n]+`/y],
+    ["n", /^ {0,3}(?:\d+\.|[-*+])(?=[ \t])/my],
+    ["k", /\*\*[^*\n]+\*\*|__[^_\n]+__/y],
+    ["t", matchMarkdownLink],
+  ],
 };
 
 const ALIASES: Record<string, string> = {
@@ -65,6 +125,7 @@ const ALIASES: Record<string, string> = {
   html: "markup", xml: "markup", svg: "markup", xhtml: "markup", vue: "markup",
   css: "css", scss: "css", less: "css",
   diff: "diff", patch: "diff",
+  md: "markdown", markdown: "markdown", mdx: "markdown",
 };
 
 /** A language family from the code's class, else from its first lines. */
@@ -78,59 +139,116 @@ export function family(code: Element): string | null {
   if (/^(?:def |class \w+.*:$|import \w|from \w+ import)/m.test(text)) return "python";
   if (/^\s*(?:select|insert|update|create|with)\b/i.test(text)) return "sql";
   if (/^(?:diff |--- |\+\+\+ |@@ )/m.test(text)) return "diff";
+  if (/^ {0,3}#{1,6} \S/m.test(text) && !/^#!\//m.test(text) && !/^(?:def |class |import |from )/m.test(text)) return "markdown";
   if (/[;{}]\s*$/m.test(text) || /^(?:fn|function|const|let|var|func|package|use|#include|public|import)\b/m.test(text)) return "clike";
   return null;
 }
 
-/** Split text into [class, text] runs; unmatched text has class "". */
-export function tokenize(text: string, rules: Rule[]): [string, string][] {
-  const out: [string, string][] = [];
-  let plain = "";
-  let index = 0;
+const WORD = /[\w$]+|\s+|./y;
+const BUDGET_CHECK_STEP = 256;
+
+interface TokenizeCursor {
+  text: string;
+  rules: Rule[];
+  index: number;
+  plain: string;
+  out: [string, string][];
+  state: ScanState;
+}
+
+function advanceTokenize(cursor: TokenizeCursor, deadline?: number): boolean {
+  const { text, rules, out, state } = cursor;
+  let { index, plain } = cursor;
+  let ops = 0;
   outer: while (index < text.length) {
+    if (deadline !== undefined && (++ops & (BUDGET_CHECK_STEP - 1)) === 0 && performance.now() >= deadline) {
+      cursor.index = index;
+      cursor.plain = plain;
+      return false;
+    }
     for (const [cls, pattern] of rules) {
-      pattern.lastIndex = index;
-      const match = pattern.exec(text);
-      if (match && match[0].length > 0) {
+      let matchedLen = 0;
+      if (typeof pattern === "function") {
+        matchedLen = pattern(text, index, state);
+      } else {
+        pattern.lastIndex = index;
+        const match = pattern.exec(text);
+        if (match) matchedLen = match[0].length;
+      }
+      if (matchedLen > 0) {
         if (plain) out.push(["", plain]);
         plain = "";
-        out.push([cls, match[0]]);
-        index += match[0].length;
+        out.push([cls, text.slice(index, index + matchedLen)]);
+        index += matchedLen;
         continue outer;
       }
     }
     // Copy a whole word at once so a keyword never matches inside an identifier.
-    const word = /[\w$]+|\s+|./y;
-    word.lastIndex = index;
-    const piece = word.exec(text)?.[0] ?? text[index] ?? "";
+    WORD.lastIndex = index;
+    const piece = WORD.exec(text)?.[0] ?? text[index] ?? "";
     plain += piece;
     index += piece.length;
   }
   if (plain) out.push(["", plain]);
-  return out;
+  cursor.index = index;
+  cursor.plain = "";
+  return true;
+}
+
+/** Split text into [class, text] runs; unmatched text has class "". */
+export function tokenize(text: string, rules: Rule[]): [string, string][] {
+  const cursor: TokenizeCursor = {
+    text,
+    rules,
+    index: 0,
+    plain: "",
+    out: [],
+    state: { noBracketUntil: -1, noParenUntil: -1 },
+  };
+  advanceTokenize(cursor);
+  return cursor.out;
 }
 
 /** Larger blocks stay plain: tokenizing them would hold the page. */
 const MAX_BLOCK = 120_000;
 const MAX_TOTAL = 1_500_000;
 
-/** Highlight every unhighlighted code block under `root`, a few per frame. */
+/** Highlight every unhighlighted code block under `root`, yielding cleanly within the frame budget. */
 export function highlightAll(root: ParentNode, done?: () => void): () => void {
   const blocks = [...root.querySelectorAll<HTMLElement>("pre > code:not([data-hl])")];
   let budget = MAX_TOTAL;
   let index = 0;
   let stopped = false;
+  let active: { code: HTMLElement; cursor: TokenizeCursor } | null = null;
   const step = () => {
     const until = performance.now() + 12;
-    while (!stopped && index < blocks.length && performance.now() < until) {
-      const code = blocks[index++] as HTMLElement;
-      code.setAttribute("data-hl", "");
-      const text = code.textContent ?? "";
-      const lang = family(code);
-      if (lang === null || text.length > MAX_BLOCK || text.length > budget) continue;
-      budget -= text.length;
+    while (!stopped && performance.now() < until) {
+      if (!active) {
+        if (index >= blocks.length) break;
+        const code = blocks[index++] as HTMLElement;
+        code.setAttribute("data-hl", "");
+        const text = code.textContent ?? "";
+        const lang = family(code);
+        if (lang === null || text.length > MAX_BLOCK || text.length > budget) continue;
+        budget -= text.length;
+        active = {
+          code,
+          cursor: {
+            text,
+            rules: LANGS[lang] ?? [],
+            index: 0,
+            plain: "",
+            out: [],
+            state: { noBracketUntil: -1, noParenUntil: -1 },
+          },
+        };
+      }
+      if (!advanceTokenize(active.cursor, until)) break;
+      const { code, cursor } = active;
+      active = null;
+      if (stopped || code.isConnected === false) continue;
       const fragment = document.createDocumentFragment();
-      for (const [cls, piece] of tokenize(text, LANGS[lang] ?? [])) {
+      for (const [cls, piece] of cursor.out) {
         if (!cls) {
           fragment.append(piece);
           continue;
@@ -143,7 +261,7 @@ export function highlightAll(root: ParentNode, done?: () => void): () => void {
       code.replaceChildren(fragment);
     }
     if (stopped) return;
-    if (index < blocks.length) setTimeout(step, 0);
+    if (active || index < blocks.length) setTimeout(step, 0);
     else done?.();
   };
   step();

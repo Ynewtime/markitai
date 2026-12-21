@@ -224,7 +224,7 @@ STALE_VERSION_EXEMPT = ("*.test.ts", "scripts/test_*.py", "scripts/release_build
                         "CHANGELOG.md", "CHANGELOG.zh.md", "docs/.vitepress/*", "docs/changelog/*",
                         "docs/tests/*", "docs/package.json", "docs/bun.lock", "Cargo.lock", "vendor/*",
                         "crates/markitai-cli/src/server/web/package.json",
-                        "crates/markitai-cli/src/server/web/package-lock.json")
+                        "crates/markitai-cli/src/server/web/bun.lock")
 
 # Files that `prepare_version` itself updates; excluded from the preflight scan so
 # stale references elsewhere abort before mutating the checkout.

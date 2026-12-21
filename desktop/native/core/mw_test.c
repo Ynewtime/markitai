@@ -810,6 +810,10 @@ TEST(update_sums_and_version_validation) {
         const mw_texts_t *t = mw_texts_for(langs[i]);
         assert(t->update_now && t->update_now[0]);
         assert(t->update_download && t->update_download[0]);
+        assert(t->update_ready_fmt && t->update_ready_fmt[0]);
+        assert(t->update_ready_detail && t->update_ready_detail[0]);
+        assert(t->update_restart_now && t->update_restart_now[0]);
+        assert(t->update_later && t->update_later[0]);
         assert(t->update_downloaded_fmt && t->update_downloaded_fmt[0]);
         assert(t->update_downloaded_detail && t->update_downloaded_detail[0]);
         assert(t->update_failed_title && t->update_failed_title[0]);

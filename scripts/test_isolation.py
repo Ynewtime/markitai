@@ -127,15 +127,15 @@ class UnshimmedPath(unittest.TestCase):
     def test_a_shim_is_replaced_by_the_directory_it_resolves_to(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            real = self.tool(root / "installs", "node", "")
-            self.tool(root / "shims", "node", real)
+            real = self.tool(root / "installs", "bun", "")
+            self.tool(root / "shims", "bun", real)
             self.assertEqual(unshimmed_path(str(root / "shims")),
                              os.pathsep.join([str(root / "installs"), str(root / "shims")]))
 
     def test_a_real_interpreter_leaves_path_unchanged(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            self.tool(root / "bin", "node", root / "bin" / "node")
+            self.tool(root / "bin", "bun", root / "bin" / "bun")
             self.assertEqual(unshimmed_path(str(root / "bin")), str(root / "bin"))
 
 
@@ -155,19 +155,19 @@ class CheckSteps(unittest.TestCase):
             return name, lambda: ran.append(name) or code, None
 
         with patch("sys.stderr", new_callable=io.StringIO) as stderr:
-            code = run_steps([step("fmt", 0), step("test", 101), step("clippy", 1), step("npm ci", 0),
-                              ("helpers", lambda: ran.append("helpers") or 0, "npm ci")])
+            code = run_steps([step("fmt", 0), step("test", 101), step("clippy", 1), step("bun install", 0),
+                              ("helpers", lambda: ran.append("helpers") or 0, "bun install")])
         self.assertEqual(code, 101)
-        self.assertEqual(ran, ["fmt", "test", "clippy", "npm ci", "helpers"])
+        self.assertEqual(ran, ["fmt", "test", "clippy", "bun install", "helpers"])
         self.assertEqual(stderr.getvalue().splitlines()[-1], "check.py: failed: test, clippy")
 
     def test_a_step_whose_prerequisite_failed_is_not_run(self):
         ran = []
         with patch("sys.stderr", new_callable=io.StringIO) as stderr:
-            code = run_steps([("npm ci", lambda: 1, None),
-                              ("helpers", lambda: ran.append("helpers") or 0, "npm ci")])
+            code = run_steps([("bun install", lambda: 1, None),
+                              ("helpers", lambda: ran.append("helpers") or 0, "bun install")])
         self.assertEqual((code, ran), (1, []))
-        self.assertEqual(stderr.getvalue().splitlines()[-1], "check.py: failed: npm ci; not run: helpers")
+        self.assertEqual(stderr.getvalue().splitlines()[-1], "check.py: failed: bun install; not run: helpers")
 
     def test_all_passing_prints_nothing_and_returns_zero(self):
         with patch("sys.stderr", new_callable=io.StringIO) as stderr:

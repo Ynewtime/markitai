@@ -5,6 +5,7 @@
 // plan of chunks and drawn a chunk at a time (`renderChunk`), so the first
 // screen never waits for the last.
 import type { Artifact } from "../api/types.ts";
+import { FN_TRUST_ATTR, FN_TRUST_TOKEN, footnoteExtensions } from "./footnote-syntax.ts";
 import { mathExtensions } from "./math-syntax.ts";
 
 /** A thematic break (`---`, `***`, `___`) on the first line of a body, with the blank lines before it. */
@@ -97,11 +98,11 @@ type TokenList = Token[] & { links?: unknown };
 
 export interface Libraries {
   marked: {
-    use(options: { extensions: typeof mathExtensions }): void;
+    use(options: { extensions: readonly unknown[] }): void;
     /** The options `use` has changed: the static lexer and parser take only the options they are given. */
     defaults?: Record<string, unknown>;
     parse(markdown: string, options: { async: false; gfm: boolean }): string;
-    lexer(markdown: string, options: { gfm: boolean }): TokenList;
+    lexer(markdown: string, options: { gfm: boolean; knownFootnotes?: ReadonlySet<string> }): TokenList;
     parser(tokens: TokenList, options: { async: false; gfm: boolean }): string;
   };
   purify: Purify;
@@ -124,8 +125,9 @@ let libraries: Promise<Libraries> | null = null;
 /** marked and DOMPurify are separate same-origin files, fetched the first time a preview opens. */
 export function loadLibraries(): Promise<Libraries> {
   libraries ??= Promise.all([import("/ui/marked.js"), import("/ui/purify.js")]).then(([markedModule, purifyModule]) => {
-    // Formulas are read as `.math` elements (drawn later, by lib/math.ts), not as Markdown.
-    markedModule.marked.use({ extensions: mathExtensions });
+    // Formulas are read as `.math` elements (drawn later, by lib/math.ts), and GFM footnotes
+    // become clickable `#fn-…` / `#fnref-…` jump links inside the rendered preview.
+    markedModule.marked.use({ extensions: [...mathExtensions, ...footnoteExtensions] });
     return { marked: markedModule.marked, purify: purifyModule.default };
   });
   libraries.catch(() => {
@@ -146,6 +148,15 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const XLINK_NS = "http://www.w3.org/1999/xlink";
 /** Validated internal PDF destination anchor ids emitted by the PDF converter. */
 export const PDF_ANCHOR_ID = /^pdf-[a-z0-9][a-z0-9-]{0,79}$/;
+/** Validated internal footnote reference / definition anchor ids (`fn-1`, `fnref-1`, `fn-x-...`). */
+export const FOOTNOTE_ANCHOR_ID = /^fn(?:ref)?-[a-z0-9][a-z0-9_-]{0,127}$/;
+const FOOTNOTE_ID_NAMESPACE = /^fn(?:ref)?-/i;
+/** Validated explicit in-page target anchors emitted by the HTML converter (e.g. `CITEREF…`). */
+export const SAFE_ANCHOR_ID = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
+
+export function isInternalAnchorId(id: string): boolean {
+  return PDF_ANCHOR_ID.test(id) || FOOTNOTE_ANCHOR_ID.test(id) || SAFE_ANCHOR_ID.test(id);
+}
 
 /** Parse, sanitize and rewrite. Raw HTML never reaches the live document. */
 export async function renderMarkdown(markdown: string, context: RenderContext): Promise<DocumentFragment> {
@@ -210,7 +221,7 @@ export function planTokens(tokens: TokenList, sizes?: { first?: number; size?: n
   return extendPlan(emptyPlan(tables), tokens, sizes);
 }
 
-const REFERENCE_DEFINITION = /^ {0,3}\[[^\]\n]+\]:/m;
+const REFERENCE_DEFINITION = /^ {0,3}\[(?!\^)[^\]\n]+\]:/m;
 const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})/;
 const RAW_BLOCK = /^ {0,3}<(pre|script|style|textarea)[\s>]|^ {0,3}<!--/i;
 const TABLE_DELIMITER = /^ {0,3}\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
@@ -277,8 +288,16 @@ export function renderChunk({ marked, purify }: Libraries, plan: DocumentPlan, i
 }
 
 /** Read one piece of a document into its plan. */
-export function readPiece({ marked }: Libraries, plan: DocumentPlan, piece: string): void {
-  extendPlan(plan, marked.lexer(piece, { ...marked.defaults, gfm: true }));
+export function readPiece(
+  { marked }: Libraries,
+  plan: DocumentPlan,
+  piece: string,
+  knownFootnotes?: ReadonlySet<string>,
+): void {
+  const options = knownFootnotes
+    ? { ...marked.defaults, gfm: true, knownFootnotes }
+    : { ...marked.defaults, gfm: true };
+  extendPlan(plan, marked.lexer(piece, options));
 }
 
 /** The text a heading shows, without its Markdown. */
@@ -315,8 +334,15 @@ function sanitized(purify: Purify, html: string, context: RenderContext, numberi
   // applies: its drawing properties become attributes, then sanitized like
   // any other. An `id` survives only inside a drawing, where gradients and
   // clip paths need it; `pinDrawings` then gives it a prefix of its own.
+  const trustedFootnoteNodes = new WeakSet<Element>();
   purify.addHook("beforeSanitizeAttributes", (node) => {
-    if (node.namespaceURI !== SVG_NS) return;
+    if (node.namespaceURI !== SVG_NS) {
+      if (node.getAttribute(FN_TRUST_ATTR) === FN_TRUST_TOKEN) {
+        trustedFootnoteNodes.add(node);
+        node.removeAttribute(FN_TRUST_ATTR);
+      }
+      return;
+    }
     const style = node.getAttribute("style");
     if (!style) return;
     for (const [name, value] of presentationFromStyle(style)) if (!node.hasAttribute(name)) node.setAttribute(name, value);
@@ -325,7 +351,23 @@ function sanitized(purify: Purify, html: string, context: RenderContext, numberi
   purify.addHook("uponSanitizeAttribute", (node, data) => {
     if (data.attrName !== "id" || node.namespaceURI === SVG_NS) return;
     const value = data.attrValue ?? "";
-    if (node.tagName === "A" && PDF_ANCHOR_ID.test(value) && !seenAnchors.has(value)) {
+    if (FOOTNOTE_ID_NAMESPACE.test(value)) {
+      const allowedFootnote =
+        trustedFootnoteNodes.has(node) &&
+        FOOTNOTE_ANCHOR_ID.test(value) &&
+        ((node.tagName === "A" && value.startsWith("fnref-")) ||
+          ((node.tagName === "DIV" || node.tagName === "P") && value.startsWith("fn-")));
+      if (allowedFootnote && !seenAnchors.has(value)) {
+        seenAnchors.add(value);
+        return;
+      }
+      data.keepAttr = false;
+      return;
+    }
+    const allowedAnchor =
+      node.tagName === "A" &&
+      (PDF_ANCHOR_ID.test(value) || (SAFE_ANCHOR_ID.test(value) && !node.textContent?.trim()));
+    if (allowedAnchor && !seenAnchors.has(value)) {
       seenAnchors.add(value);
       return;
     }

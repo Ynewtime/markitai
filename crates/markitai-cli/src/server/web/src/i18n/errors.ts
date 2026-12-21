@@ -98,6 +98,15 @@ const en = {
     "The configuration was saved, but the service could not confirm it is safely on disk. Reload settings before another change.",
   errConfigTooLarge: "The configuration would exceed the 8 MiB limit.",
   errNoModel: "No model is configured. Add one in Settings, or set MODEL and a provider API key.",
+  errBrowserMissing: "A local browser is required for this page. Install Chrome Headless Shell in Settings → Config, or select a local browser app and authorize it.",
+  errLiveBrowserMissing:
+    "No running local browser with remote debugging enabled was found. Open chrome://inspect/#remote-debugging in Chrome or Edge, enable remote debugging, then retry.",
+  errLiveBrowserRejected:
+    "Could not attach to the running browser. Click Allow in Chrome's remote debugging prompt and verify chrome://inspect/#remote-debugging is enabled.",
+  errBrowserInstallInProgress: "Chrome Headless Shell is already being installed.",
+  errBrowserInstallFailed: "Could not install Chrome Headless Shell. Check your network or proxy and try again.",
+  errUnsupportedPlatform: "This action is only supported on macOS.",
+  errClientNotTrusted: "This action is only allowed from a local loopback connection.",
   errOcrUnavailable: "Local OCR is not available on this system.",
   errOcrVisionSelection:
     "This setting selects macOS Vision, which requires macOS 11 or later. Unset MARKITAI_OCR_BACKEND or choose paddle, then restart the service.",
@@ -134,6 +143,16 @@ const en = {
   errTooLarge: "The input is larger than a supported limit ({limit}).",
   errPageNotFound: "The page was not found (HTTP {status}).",
   errPageDenied: "The website refused access (HTTP {status}).",
+  errPageVerification:
+    "The website showed a verification or CAPTCHA page instead of the content. Save the page as HTML in your browser and convert the local file.",
+  errPageLogin:
+    "The website requires signing in to view this page. Save the page as HTML in your browser, or configure logged-in cookies for the local browser.",
+  errPageCloudflare:
+    "Blocked by the website's Cloudflare bot check (HTTP {status}). Save the page as HTML in your browser and convert the local file.",
+  errPageAntiBotHttp:
+    "The website blocked automated access (HTTP {status}). Save the page as HTML in your browser and convert the local file, or configure cookies for the local browser.",
+  errPageAntiBot:
+    "The website blocked automated access. Save the page as HTML in your browser and convert the local file, or configure cookies for the local browser.",
   errPageRate: "The website is limiting requests (HTTP {status}). Try again later.",
   errPageServer: "The website had a server error (HTTP {status}).",
   errPageHttp: "The website answered HTTP {status}.",
@@ -299,6 +318,10 @@ const API_REASONS: Record<string, MessageKey> = {
   ambiguous_legacy_model_name: "errAmbiguousModel",
   settings_durability_unknown: "errSettingsDurability",
   config_too_large: "errConfigTooLarge",
+  browser_install_in_progress: "errBrowserInstallInProgress",
+  browser_install_failed: "errBrowserInstallFailed",
+  unsupported_platform: "errUnsupportedPlatform",
+  client_not_trusted: "errClientNotTrusted",
 };
 
 /** The credential a cloud-login refusal names: a token variable as it is, the Google login in words. */
@@ -388,6 +411,8 @@ const modelHttp = (match: RegExpExecArray): [MessageKey, Values] => [
 // Share the exact shapes with localization so retryability cannot drift from the message.
 const OCR_MODEL_MISSING = /^Local OCR needs the model [\s\S]+, which is not installed: /;
 const OCR_MODEL_DOWNLOAD = /^Local OCR download of [\s\S]+ failed \(/;
+const BROWSER_MISSING =
+  /^(?:The page needs JavaScript, and no local browser|No local browser \(Chrome or Chromium\) was found|Chromium is not installed|MARKITAI_BROWSER_EXECUTABLE is [\s\S]+not an executable file|fetch\.playwright\.executable_path is [\s\S]+not an executable file)/;
 // In this server's words and in Python markitai's.
 const OCR_LANGUAGE = /^(?:ocr\.lang is not |Conversion failed: OCRLanguageError: )/;
 
@@ -422,6 +447,9 @@ const OCR_READING_FAILED =
 /** First match wins: specific shapes precede general ones. */
 const ITEM_SHAPES: Shape[] = [
   [/^No model configured\b/, () => ["errNoModel"]],
+  [BROWSER_MISSING, () => ["errBrowserMissing"]],
+  [/^No running local browser with remote debugging enabled was found\b/, () => ["errLiveBrowserMissing"]],
+  [/^(?:Live browser connection was rejected or timed out|Cannot connect to local browser debugging port)\b/, () => ["errLiveBrowserRejected"]],
   ...OCR_SETUP_SHAPES,
   [OCR_READING_FAILED, () => ["errOcrFailed"]],
   // A scanned page's failure quotes its cause, whatever the reader said.
@@ -447,7 +475,18 @@ const ITEM_SHAPES: Shape[] = [
     /^(?:LLM (?:returned|response|output|document response|per-document|dollar budget)|Cannot read LLM response)/,
     () => ["errModelFailed"],
   ],
+  [
+    /served a verification page instead of the content\b|^HTML challenge page cannot be extracted\b/,
+    () => ["errPageVerification"],
+  ],
+  [/served a login page instead of the content\b/, () => ["errPageLogin"]],
+  [/^HTTP (\d{3})\b[\s\S]*Cloudflare bot check/, (match) => ["errPageCloudflare", { status: match[1] ?? "" }]],
+  [
+    /^HTTP (\d{3})\b[\s\S]*open the page in your browser and save it/,
+    (match) => ["errPageAntiBotHttp", { status: match[1] ?? "" }],
+  ],
   [/^HTTP (\d{3})\b/, (match) => [httpKey("errPage", match[1] ?? ""), { status: match[1] ?? "" }]],
+  [/open the page in your browser and save it/, () => ["errPageAntiBot"]],
   [/timed out|\btimeout\b/i, (_match, kind) => [kind === "url" ? "errFetchTimeout" : "errTimeout"]],
   [
     /error sending request|dns error|failed to lookup address|connection refused|tcp connect error|Cannot resolve URL hostname|URL has no hostname/i,
@@ -620,9 +659,18 @@ export function captureErrorText(
 /** The service could not read in the language this conversion asked for. */
 export const isOcrLanguageFailure = (error: string | null): boolean => OCR_LANGUAGE.test(error ?? "");
 
-/** Keep unsupported formats/capabilities blocked; missing models and downloads are recoverable. */
+/** Missing local browser (headless shell not installed or explicit path invalid); recoverable in Settings → Config. */
+export const isBrowserMissing = (item: { error?: string | null }): boolean => BROWSER_MISSING.test(item.error ?? "");
+
+const SITE_REFUSAL =
+  /served a (?:verification|login) page instead of the content\b|^HTML challenge page cannot be extracted\b|Cloudflare bot check|open the page in your browser and save it|^HTTP (?:401|403)\b/;
+
+/** The conversion was turned away by a site's login wall, CAPTCHA, or anti-bot check. */
+export const isSiteRefusal = (item: { error?: string | null }): boolean => SITE_REFUSAL.test(item.error ?? "");
+
+/** Keep unsupported formats/capabilities blocked; missing models, browsers and downloads are recoverable. */
 export const isUnsupported = (item: { error?: string | null; error_code?: string | null }): boolean => {
   const error = item.error ?? "";
   if (/^Unsupported file format:/.test(error)) return true;
-  return item.error_code === "unsupported" && !OCR_MODEL_MISSING.test(error) && !OCR_MODEL_DOWNLOAD.test(error);
+  return item.error_code === "unsupported" && !OCR_MODEL_MISSING.test(error) && !OCR_MODEL_DOWNLOAD.test(error) && !BROWSER_MISSING.test(error);
 };
