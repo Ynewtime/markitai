@@ -38,6 +38,9 @@ pub(super) fn transcript_script(url: &Url, html: &str) -> Option<String> {
 }
 
 fn allowed_caption_url(track_url: &Url, allowed_origin: &str) -> bool {
+    if !track_url.username().is_empty() || track_url.password().is_some() {
+        return false;
+    }
     if let Ok(origin_url) = Url::parse(allowed_origin)
         && track_url.scheme() == origin_url.scheme()
         && track_url.host_str() == origin_url.host_str()
@@ -45,7 +48,7 @@ fn allowed_caption_url(track_url: &Url, allowed_origin: &str) -> bool {
     {
         return true;
     }
-    if track_url.scheme() != "https" {
+    if track_url.scheme() != "https" || track_url.port().is_some() {
         return false;
     }
     let Some(host) = track_url.host_str() else {
@@ -155,7 +158,11 @@ fn transcript_script_from(origin: &str, url: &Url, html: &str) -> Option<String>
     if yt::has_dom_transcript(html) {
         return None;
     }
-    let client = super::client(TIMEOUT_SECS).ok()?;
+    let origin_owned = origin.to_owned();
+    let client = super::enrichment_client(TIMEOUT_SECS, move |hop| {
+        allowed_caption_url(hop, &origin_owned)
+    })
+    .ok()?;
     let (player_data, user_agent) = fetch_player_data(&client, origin, &video_id, html)?;
     let track = yt::pick_caption_track(&player_data, None)?;
     let track_url = Url::parse(&track.base_url).ok()?;
@@ -185,8 +192,8 @@ fn transcript_script_from(origin: &str, url: &Url, html: &str) -> Option<String>
         chapters,
     };
     let json = serde_json::to_string(&payload).ok()?;
-    // Escape `</` so the embedded JSON cannot prematurely close the `<script>` tag.
-    let safe_json = json.replace("</", "<\\/");
+    // Escape `<` so the embedded JSON cannot trigger `</script>` or HTML5 `<!-- <script` states.
+    let safe_json = json.replace('<', "\\u003c");
     Some(format!(
         "<script type=\"application/json\" id=\"{}\">{safe_json}</script>",
         yt::TRANSCRIPT_SCRIPT_ID

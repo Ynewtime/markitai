@@ -42,33 +42,31 @@ fn outermost<'a>(elements: Vec<ElementRef<'a>>) -> Vec<ElementRef<'a>> {
 }
 
 /// Serialize inline text and links from a social post container, stripping bidi
-/// markers and normalizing newlines into `<p>` blocks.
+/// markers, resolving root-relative links against `default_origin`, and wrapping
+/// bare prose in `<p>` without splitting existing HTML blocks.
 fn social_text_paragraphs(element: ElementRef<'_>, default_origin: &str) -> String {
     let cleaned = clean_children(element, Dialect::Plain);
-    let cleaned = clean_bidi(&cleaned);
+    let mut cleaned = clean_bidi(&cleaned);
+    if !default_origin.is_empty() {
+        let origin = default_origin.trim_end_matches('/');
+        cleaned = cleaned.replace("href=\"/profile/", &format!("href=\"{origin}/profile/"));
+    }
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let _ = default_origin;
-    if trimmed.contains("<p") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("<p")
+        || lower.contains("<div")
+        || lower.contains("<pre")
+        || lower.contains("<ul")
+        || lower.contains("<ol")
+        || lower.contains("<blockquote")
+        || lower.contains("<table")
+    {
         trimmed.to_owned()
     } else {
-        let mut out = String::new();
-        for part in trimmed
-            .split("\n\n")
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            out.push_str("<p>");
-            out.push_str(part);
-            out.push_str("</p>");
-        }
-        if out.is_empty() {
-            format!("<p>{trimmed}</p>")
-        } else {
-            out
-        }
+        format!("<p>{trimmed}</p>")
     }
 }
 
@@ -113,21 +111,23 @@ fn bsky_has_top_connector(item: ElementRef<'_>) -> bool {
         })
 }
 
+fn inside_nested_bsky_quote(el: ElementRef<'_>, item: ElementRef<'_>) -> bool {
+    el.ancestors()
+        .filter_map(ElementRef::wrap)
+        .take_while(|anc| anc.id() != item.id())
+        .any(|anc| {
+            anc.value()
+                .attribute("data-testid")
+                .is_some_and(|v| v.starts_with("postThreadItem-by-"))
+        })
+}
+
 fn bsky_post_content(item: ElementRef<'_>) -> String {
     let mut parts = Vec::new();
     // Main post text (exclude nested quoted post text).
     if let Some(text_div) = item
         .select(&super::super::selector(r#"div[data-word-wrap="1"]"#))
-        .find(|el| {
-            !el.ancestors()
-                .filter_map(ElementRef::wrap)
-                .take_while(|anc| anc.id() != item.id())
-                .any(|anc| {
-                    anc.value()
-                        .attribute("data-testid")
-                        .is_some_and(|v| v.starts_with("postThreadItem-by-"))
-                })
-        })
+        .find(|el| !inside_nested_bsky_quote(*el, item))
     {
         let txt = social_text_paragraphs(text_div, "https://bsky.app");
         if substantial(&txt) {
@@ -135,10 +135,23 @@ fn bsky_post_content(item: ElementRef<'_>) -> String {
         }
     }
 
-    // Content images (upgrade thumbnail -> fullsize, skip avatars).
+    // Content images (upgrade thumbnail -> fullsize, skip avatars, link cards, and quoted posts).
     let img_sel =
         super::super::selector(r#"img[src*="/feed_thumbnail/"], img[src*="/feed_fullsize/"]"#);
     for img in item.select(&img_sel) {
+        if inside_nested_bsky_quote(img, item)
+            || img
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .take_while(|anc| anc.id() != item.id())
+                .any(|anc| {
+                    anc.value().name() == "a"
+                        && anc.value().attribute("aria-label").is_some()
+                        && first(anc, r#"div[style*="border"]"#).is_some()
+                })
+        {
+            continue;
+        }
         if let Some(src) = img
             .value()
             .attribute("src")
@@ -156,9 +169,10 @@ fn bsky_post_content(item: ElementRef<'_>) -> String {
         }
     }
 
-    // Bordered link card.
+    // Bordered link card (exclude cards inside nested quoted posts).
     for link in item.select(&super::super::selector(r#"a[aria-label][href^="http"]"#)) {
-        if first(link, r#"div[style*="border"]"#).is_none() {
+        if inside_nested_bsky_quote(link, item) || first(link, r#"div[style*="border"]"#).is_none()
+        {
             continue;
         }
         let href = link.value().attribute("href").unwrap_or("").trim();
@@ -400,14 +414,14 @@ fn mastodon_post_content(container: ElementRef<'_>) -> String {
         for link in gallery.select(&super::super::selector(".media-gallery__item-thumbnail")) {
             let href = link.value().attribute("href").unwrap_or("").trim();
             let img = first(link, "img");
-            let src = if !href.is_empty() {
+            let src = if href.starts_with("http://") || href.starts_with("https://") {
                 href
             } else {
                 img.and_then(|i| i.value().attribute("src"))
                     .unwrap_or("")
                     .trim()
             };
-            if src.is_empty() {
+            if src.is_empty() || src.starts_with('#') {
                 continue;
             }
             let alt = img
@@ -472,10 +486,21 @@ pub(super) fn read_mastodon(document: &Html, address: Option<&Url>) -> Option<Ar
     let main_handle = main_full_handle.split('@').next().unwrap_or("").to_owned();
     let display_name = mastodon_display_name(main_post);
 
-    let reply_wrappers: Vec<ElementRef<'_>> = root
-        .select(&super::super::selector(".status__wrapper"))
-        .filter(|w| first(*w, ".status[data-id]").is_some())
-        .collect();
+    // Only treat `.status__wrapper` items that appear AFTER `main_post` in document
+    // order as thread continuations / replies (excluding ancestor parent posts above it).
+    let mut seen_main = false;
+    let mut reply_wrappers = Vec::new();
+    for el in root.select(&super::super::selector(
+        ".detailed-status__wrapper, .status__wrapper",
+    )) {
+        if el.id() == main_post.id() {
+            seen_main = true;
+            continue;
+        }
+        if seen_main && first(el, ".status[data-id]").is_some() {
+            reply_wrappers.push(el);
+        }
+    }
 
     let mut thread_items = Vec::new();
     let mut reply_items = Vec::new();
@@ -612,14 +637,24 @@ fn threads_username(container: ElementRef<'_>) -> String {
     String::new()
 }
 
-fn threads_unwrap_redirect(href: &str) -> String {
-    if href.contains("l.threads.com")
-        && let Ok(parsed) = Url::parse(href)
-        && let Some((_, u)) = parsed.query_pairs().find(|(k, _)| k == "u")
-    {
-        return u.into_owned();
-    }
-    href.to_owned()
+fn threads_unwrap_redirect(href: &str) -> Option<String> {
+    let parsed = Url::parse(href.trim()).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let candidate = if host == "l.threads.com" || host == "l.threads.net" {
+        parsed
+            .query_pairs()
+            .find(|(k, _)| k == "u")
+            .map(|(_, u)| u.into_owned())?
+    } else {
+        href.trim().to_owned()
+    };
+    Url::parse(&candidate)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .map(|u| u.to_string())
 }
 
 fn is_short_date_token(text: &str) -> bool {
@@ -661,27 +696,31 @@ fn threads_post_content(container: ElementRef<'_>) -> String {
     let mut parts = Vec::new();
     let span_sel = super::super::selector(r#"span[dir="auto"]"#);
     let mut seen_texts = HashSet::new();
-    for span in container.select(&span_sel) {
-        // Skip nested spans inside quoted pressables, buttons, links, or times.
-        let skip = span
-            .ancestors()
-            .filter_map(ElementRef::wrap)
-            .take_while(|anc| anc.id() != container.id())
-            .any(|anc| {
-                let v = anc.value();
-                v.name() == "time"
-                    || v.attribute("role") == Some("button")
-                    || v.attribute("data-pressable-container").is_some()
-                    || (v.name() == "a"
-                        && v.attribute("href").is_some_and(|h| {
-                            h.starts_with("/@")
-                                || h.contains("/post/")
-                                || h.contains("l.threads.com")
-                        }))
-            });
-        if skip {
-            continue;
-        }
+    let outer_spans = outermost(
+        container
+            .select(&span_sel)
+            .filter(|span| {
+                !span
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .take_while(|anc| anc.id() != container.id())
+                    .any(|anc| {
+                        let v = anc.value();
+                        v.name() == "time"
+                            || v.attribute("role") == Some("button")
+                            || v.attribute("data-pressable-container").is_some()
+                            || (v.name() == "a"
+                                && v.attribute("href").is_some_and(|h| {
+                                    h.starts_with("/@")
+                                        || h.contains("/post/")
+                                        || h.contains("l.threads.com")
+                                        || h.contains("l.threads.net")
+                                }))
+                    })
+            })
+            .collect(),
+    );
+    for span in outer_spans {
         let raw = text_of(span);
         if raw.is_empty()
             || matches!(raw.as_str(), "Author" | "·" | "Top" | "View activity")
@@ -739,19 +778,19 @@ fn threads_post_content(container: ElementRef<'_>) -> String {
     }
 
     // Link card.
-    if let Some(card) = first(container, r#"a[href*="l.threads.com"]"#)
-        && let Some(href) = card.value().attribute("href")
+    if let Some(card) = first(
+        container,
+        r#"a[href*="l.threads.com"], a[href*="l.threads.net"]"#,
+    ) && let Some(href) = card.value().attribute("href")
+        && let Some(actual) = threads_unwrap_redirect(href)
     {
-        let actual = threads_unwrap_redirect(href);
         let label = text_of(card);
-        if !actual.is_empty() {
-            let mut html = String::from("<p><a href=\"");
-            escaped(&actual, &mut html);
-            html.push_str("\">");
-            escaped(if label.is_empty() { &actual } else { &label }, &mut html);
-            html.push_str("</a></p>");
-            parts.push(html);
-        }
+        let mut html = String::from("<p><a href=\"");
+        escaped(&actual, &mut html);
+        html.push_str("\">");
+        escaped(if label.is_empty() { &actual } else { &label }, &mut html);
+        html.push_str("</a></p>");
+        parts.push(html);
     }
 
     // Nested quoted post.
@@ -765,7 +804,27 @@ fn threads_post_content(container: ElementRef<'_>) -> String {
             .map(iso_date_prefix)
             .unwrap_or_default();
         let mut q_content = String::new();
-        for span in quoted.select(&span_sel) {
+        let q_spans = outermost(
+            quoted
+                .select(&span_sel)
+                .filter(|span| {
+                    !span
+                        .ancestors()
+                        .filter_map(ElementRef::wrap)
+                        .take_while(|anc| anc.id() != quoted.id())
+                        .any(|anc| {
+                            let v = anc.value();
+                            v.name() == "time"
+                                || v.attribute("role") == Some("button")
+                                || (v.name() == "a"
+                                    && v.attribute("href").is_some_and(|h| {
+                                        h.starts_with("/@") && !h.contains("/post/")
+                                    }))
+                        })
+                })
+                .collect(),
+        );
+        for span in q_spans {
             let t = strip_thread_fraction(&text_of(span));
             if !t.is_empty() && !matches!(t.as_str(), "Author" | "·") && !is_short_date_token(&t) {
                 q_content.push_str("<p>");
@@ -948,19 +1007,22 @@ pub(super) fn read_threads(document: &Html) -> Option<Article> {
         if !substantial(&body) {
             return None;
         }
-        let author = format!("@{main_author}");
+        let author = (!main_author.is_empty()).then(|| format!("@{main_author}"));
         let published = thread_posts
             .first()
             .map(|p| p.date.clone())
             .filter(|d| !d.is_empty());
-        let mut byline = vec![author.clone()];
+        let mut byline = Vec::new();
+        if let Some(a) = &author {
+            byline.push(a.clone());
+        }
         if let Some(d) = &published {
             byline.push(d.clone());
         }
         return Some(Article {
             reader: "threads",
-            title: post_title(&author, "Threads"),
-            author: Some(author),
+            title: post_title(author.as_deref().unwrap_or(""), "Threads"),
+            author,
             published,
             site: Some("Threads".into()),
             byline,
@@ -1045,10 +1107,15 @@ pub(super) fn read_threads(document: &Html) -> Option<Article> {
 // ---- LinkedIn ----------------------------------------------------------
 
 /// Extract visible text inside a LinkedIn element while skipping `.visually-hidden`
-/// and optional badge/supplementary classes.
+/// and optional badge/supplementary classes (bounded by `MAX_DEPTH`).
 fn linkedin_visible_text(element: ElementRef<'_>, skip_classes: &[&str]) -> String {
-    fn walk(el: ElementRef<'_>, skip_classes: &[&str], out: &mut String) {
+    fn walk(el: ElementRef<'_>, skip_classes: &[&str], out: &mut String, depth: usize) {
         if has_class(el, "visually-hidden") || skip_classes.iter().any(|c| has_class(el, c)) {
+            return;
+        }
+        if depth > super::super::MAX_DEPTH {
+            out.extend(el.text());
+            super::super::FLATTENED.with(|flattened| flattened.set(true));
             return;
         }
         for child in el.children() {
@@ -1056,7 +1123,7 @@ fn linkedin_visible_text(element: ElementRef<'_>, skip_classes: &[&str]) -> Stri
                 Node::Text(t) => out.push_str(t),
                 Node::Element(_) => {
                     if let Some(child_el) = ElementRef::wrap(child) {
-                        walk(child_el, skip_classes, out);
+                        walk(child_el, skip_classes, out, depth + 1);
                     }
                 }
                 _ => {}
@@ -1064,7 +1131,7 @@ fn linkedin_visible_text(element: ElementRef<'_>, skip_classes: &[&str]) -> Stri
         }
     }
     let mut raw = String::new();
-    walk(element, skip_classes, &mut raw);
+    walk(element, skip_classes, &mut raw, 0);
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1102,9 +1169,19 @@ pub(super) fn read_linkedin(document: &Html) -> Option<Article> {
             parts.push(main_text);
         }
 
+        let inside_quoted_or_comment = |el: ElementRef<'_>| {
+            quoted_wrapper.is_some_and(|qw| el.ancestors().any(|anc| anc.id() == qw.id()))
+                || el.ancestors().filter_map(ElementRef::wrap).any(|anc| {
+                    anc.value().name() == "article" && has_class(anc, "comments-comment-entity")
+                })
+        };
+
         for img in post.select(&super::super::selector(
             ".update-components-image img[src], .feed-shared-image img[src]",
         )) {
+            if inside_quoted_or_comment(img) {
+                continue;
+            }
             let src = img.value().attribute("src").unwrap_or("").trim();
             if src.is_empty() || src.contains("profile-displayphoto") || src.contains("avm-avatar")
             {
@@ -1119,7 +1196,11 @@ pub(super) fn read_linkedin(document: &Html) -> Option<Article> {
             parts.push(html);
         }
 
-        if let Some(video) = first(post, ".update-components-linkedin-video video[poster]")
+        if let Some(video) = post
+            .select(&super::super::selector(
+                ".update-components-linkedin-video video[poster]",
+            ))
+            .find(|v| !inside_quoted_or_comment(*v))
             && let Some(poster) = video
                 .value()
                 .attribute("poster")

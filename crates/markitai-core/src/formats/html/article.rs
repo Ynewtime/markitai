@@ -861,7 +861,6 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     let mut data_component = None;
     let mut data_print_layout = None;
     let mut data_block = None;
-    let mut rel_attr = None;
     let mut aria_label = None;
     for (key, val) in &value.attrs {
         if key.prefix.is_none() && key.ns.is_empty() {
@@ -883,7 +882,6 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
                     data_print_layout = Some(&**val);
                 }
                 "data-block" if data_block.is_none() => data_block = Some(&**val),
-                "rel" if rel_attr.is_none() => rel_attr = Some(&**val),
                 "aria-label" if aria_label.is_none() => aria_label = Some(&**val),
                 _ => {}
             }
@@ -895,14 +893,10 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     }) {
         return true;
     }
-    // Print-hidden elements, ad wrappers, sponsored links, and voiceover/dismiss controls.
+    // Print-hidden elements, ad wrappers, and voiceover/dismiss controls.
     if data_print_layout.is_some_and(|v| v.eq_ignore_ascii_case("hide"))
         || data_block.is_some_and(|v| v.eq_ignore_ascii_case("donotprint"))
         || has_ad_wrapper
-        || rel_attr.is_some_and(|r| {
-            r.split_ascii_whitespace()
-                .any(|part| part.eq_ignore_ascii_case("sponsored"))
-        })
         || aria_label.is_some_and(|label| {
             let trimmed = label.trim();
             trimmed.eq_ignore_ascii_case("voiceover player")
@@ -1009,7 +1003,13 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
         r.split_ascii_whitespace().any(|part| {
             part.eq_ignore_ascii_case("doc-toc")
                 || part.eq_ignore_ascii_case("navigation")
-                || (part.eq_ignore_ascii_case("complementary") && words(element) <= 120)
+                || (part.eq_ignore_ascii_case("complementary")
+                    && words(element) <= 120
+                    && !element
+                        .descendants()
+                        .skip(1)
+                        .filter_map(ElementRef::wrap)
+                        .any(|d| matches!(d.value().name(), "pre" | "table" | "math")))
         })
     }) || poll(facts, element)
     {

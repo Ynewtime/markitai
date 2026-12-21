@@ -1161,6 +1161,17 @@ pub(super) fn trailing_chrome_sections<'a>(
         containers.push(direct[0]);
     }
 
+    let is_generic_section_heading = |heading: &str| {
+        let norm = heading
+            .trim()
+            .trim_end_matches([':', '—', '-', '·', '•'])
+            .trim()
+            .to_ascii_lowercase();
+        matches!(norm.as_str(), "comments" | "tags" | "categories")
+            || norm.starts_with("more on ")
+            || norm.starts_with("more in ")
+    };
+
     for container in containers {
         let children: Vec<ElementRef<'a>> = container
             .child_elements()
@@ -1169,26 +1180,61 @@ pub(super) fn trailing_chrome_sections<'a>(
         let mut preceding_words = 0usize;
         for (idx, child) in children.iter().enumerate() {
             let tag = child.value().name();
+            let heading_text = super::plain(*child);
             if matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6")
                 && preceding_words >= 60
-                && trailing_chrome_heading(&super::plain(*child))
+                && trailing_chrome_heading(&heading_text)
             {
-                // Make sure no real non-chrome multi-paragraph section follows.
+                // Walk ALL descendants of trailing siblings so wrapped chapters/prose
+                // inside `<div>`/`<section>` are never accidentally pruned.
                 let tail = &children[idx + 1..];
-                let has_later_article_section = tail.iter().any(|el| {
-                    let t = el.value().name();
-                    (matches!(t, "h1" | "h2" | "h3")
-                        && !trailing_chrome_heading(&super::plain(*el)))
-                        || (matches!(t, "article" | "pre" | "table"))
-                        || (t == "p"
-                            && el.text().flat_map(str::split_whitespace).count() >= 45
-                            && !super::plain(*el)
-                                .trim()
-                                .to_ascii_lowercase()
-                                .starts_with("for more "))
-                });
+                let generic_heading = is_generic_section_heading(&heading_text);
+                let mut tail_prose_words = 0usize;
+                let mut has_later_article_section = false;
+                for el in tail {
+                    for node in el
+                        .descendants()
+                        .filter_map(ElementRef::wrap)
+                        .filter(|n| !facts.hidden(*n))
+                    {
+                        let t = node.value().name();
+                        if matches!(t, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                            && !trailing_chrome_heading(&super::plain(node))
+                        {
+                            has_later_article_section = true;
+                            break;
+                        }
+                        if matches!(t, "article" | "pre" | "table" | "blockquote" | "math") {
+                            has_later_article_section = true;
+                            break;
+                        }
+                        if t == "p" {
+                            let pt = super::plain(node);
+                            let lower = pt.trim().to_ascii_lowercase();
+                            if lower.starts_with("for more ") {
+                                continue;
+                            }
+                            let link_words: usize = node
+                                .descendants()
+                                .filter_map(ElementRef::wrap)
+                                .filter(|d| d.value().name() == "a")
+                                .map(|a| super::count_words(&super::plain(a)))
+                                .sum();
+                            let non_link = super::count_words(&pt).saturating_sub(link_words);
+                            tail_prose_words += non_link;
+                            if non_link >= 45 || (generic_heading && non_link >= 15) {
+                                has_later_article_section = true;
+                                break;
+                            }
+                        }
+                    }
+                    if has_later_article_section || tail_prose_words >= 45 {
+                        has_later_article_section = true;
+                        break;
+                    }
+                }
                 if has_later_article_section {
-                    preceding_words += child.text().flat_map(str::split_whitespace).count();
+                    preceding_words += super::count_words(&heading_text);
                     continue;
                 }
                 let mut removed = Vec::new();
@@ -1200,7 +1246,7 @@ pub(super) fn trailing_chrome_sections<'a>(
                         removed.push(prev);
                     } else if matches!(prev_tag, "p" | "div") {
                         let pt = super::plain(prev).trim().to_ascii_lowercase();
-                        if pt.split_whitespace().count() <= 20
+                        if super::count_words(&pt) <= 20
                             && (pt.starts_with("for more on ") || pt.starts_with("for more about "))
                         {
                             removed.push(prev);
@@ -1210,13 +1256,14 @@ pub(super) fn trailing_chrome_sections<'a>(
                 removed.extend_from_slice(&children[idx..]);
                 return removed;
             }
-            preceding_words += child.text().flat_map(str::split_whitespace).count();
+            preceding_words += super::count_words(&heading_text);
         }
     }
     Vec::new()
 }
 
-/// Whether `text` contains a date pattern (`March 24, 2026`, `24 March 2026`, `2026-04-07`).
+/// Whether `text` contains a concrete calendar date (`March 24, 2026`, `24 March 2026`,
+/// `2026-04-07`), matching month names on word boundaries with an accompanying day and year.
 fn contains_date(text: &str) -> bool {
     // ISO-like `YYYY-MM-DD` or `YYYY/MM/DD`
     let bytes = text.as_bytes();
@@ -1233,7 +1280,10 @@ fn contains_date(text: &str) -> bool {
             }
         }
     }
-    let lower = text.to_ascii_lowercase();
+    // CJK date (`2026年4月7日`)
+    if text.contains('年') && text.contains('月') && text.contains('日') {
+        return true;
+    }
     const MONTHS: &[&str] = &[
         "january",
         "february",
@@ -1247,28 +1297,111 @@ fn contains_date(text: &str) -> bool {
         "october",
         "november",
         "december",
-        "jan ",
-        "feb ",
-        "mar ",
-        "apr ",
-        "jun ",
-        "jul ",
-        "aug ",
-        "sep ",
-        "sept ",
-        "oct ",
-        "nov ",
-        "dec ",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
     ];
-    let has_month = MONTHS.iter().any(|m| lower.contains(m));
-    let has_year = text
-        .split(|c: char| !c.is_ascii_digit())
-        .any(|tok| tok.len() == 4 && (tok.starts_with("19") || tok.starts_with("20")));
-    has_month && has_year
+    let tokens: Vec<String> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let is_day = |t: &str| {
+        let stripped = t
+            .strip_suffix("st")
+            .or_else(|| t.strip_suffix("nd"))
+            .or_else(|| t.strip_suffix("rd"))
+            .or_else(|| t.strip_suffix("th"))
+            .unwrap_or(t);
+        stripped.parse::<u32>().is_ok_and(|d| (1..=31).contains(&d))
+    };
+    let is_year = |t: &str| {
+        t.len() == 4
+            && t.bytes().all(|b| b.is_ascii_digit())
+            && (t.starts_with("19") || t.starts_with("20"))
+    };
+    for (i, tok) in tokens.iter().enumerate() {
+        if !MONTHS.contains(&tok.as_str()) {
+            continue;
+        }
+        // `Month DD YYYY` or `DD Month YYYY`
+        let month_day_year = tokens.get(i + 1).is_some_and(|d| is_day(d))
+            && tokens.get(i + 2).is_some_and(|y| is_year(y));
+        let day_month_year =
+            i > 0 && is_day(&tokens[i - 1]) && tokens.get(i + 1).is_some_and(|y| is_year(y));
+        if month_day_year || day_month_year {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a short element looks purely like a metadata/date/byline/read-time block.
+fn looks_like_metadata_child(el: ElementRef<'_>) -> bool {
+    if el
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|n| {
+            matches!(
+                n.value().name(),
+                "h1" | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "pre"
+                    | "table"
+                    | "ul"
+                    | "ol"
+                    | "blockquote"
+                    | "figure"
+                    | "img"
+                    | "picture"
+                    | "video"
+                    | "svg"
+                    | "math"
+            )
+        })
+    {
+        return false;
+    }
+    let text = super::plain(el);
+    let trimmed = text.trim();
+    let word_count = super::count_words(trimmed);
+    if trimmed.is_empty() || trimmed.len() > 240 || word_count > 25 {
+        return false;
+    }
+    // Never remove a real opening prose sentence (English or CJK) that mentions a date.
+    let looks_like_sentence = word_count >= 12
+        && trimmed
+            .chars()
+            .next_back()
+            .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'));
+    if looks_like_sentence {
+        return false;
+    }
+    let has_time_tag = el
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .any(|n| matches!(n.value().name(), "time" | "relative-time"));
+    let lower = trimmed.to_ascii_lowercase();
+    let is_read_time = lower.contains("min read") || lower.contains("minute read");
+    has_time_tag || contains_date(trimmed) || is_read_time
 }
 
 /// A short date/byline block immediately after `<h1>` when `author` or `published`
-/// is already captured in frontmatter (adapted from Defuddle's `removeMetadataBlock`).
+/// is already captured in frontmatter (adapted from Defuddle's `removeMetadataBlock`
+/// and `removeHeroHeader`).
 pub(super) fn h1_metadata_block<'a>(facts: &Facts, root: ElementRef<'a>) -> Vec<ElementRef<'a>> {
     if structured_page(root) {
         return Vec::new();
@@ -1280,6 +1413,8 @@ pub(super) fn h1_metadata_block<'a>(facts: &Facts, root: ElementRef<'a>) -> Vec<
     else {
         return Vec::new();
     };
+    let mut removed = Vec::new();
+    // 1. Check immediate siblings right after `<h1>` (Defuddle's `removeMetadataBlock`).
     let mut sibling = h1.next_siblings().find_map(ElementRef::wrap);
     for _ in 0..2 {
         let Some(el) = sibling else {
@@ -1289,54 +1424,78 @@ pub(super) fn h1_metadata_block<'a>(facts: &Facts, root: ElementRef<'a>) -> Vec<
         if facts.hidden(el) || !matches!(el.value().name(), "div" | "p" | "header" | "section") {
             continue;
         }
-        let has_rich_block = el
+        if looks_like_metadata_child(el) {
+            removed.push(el);
+            break;
+        }
+    }
+
+    // 2. Hero-header wrapper pruning: when `<h1>` and a `<time>` share a low-prose
+    // hero wrapper (`< 30` non-heading words, with real content outside the wrapper),
+    // prune only the wrapper's metadata/date/byline children while keeping `<h1>`,
+    // subtitles, and lead figures/images intact.
+    if let Some(wrapper) = h1
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .take_while(|anc| anc.id() != root.id())
+        .find(|anc| {
+            matches!(anc.value().name(), "header" | "div" | "section")
+                && anc
+                    .descendants()
+                    .filter_map(ElementRef::wrap)
+                    .any(|n| matches!(n.value().name(), "time" | "relative-time"))
+        })
+    {
+        let has_rich_content = wrapper
             .descendants()
             .skip(1)
             .filter_map(ElementRef::wrap)
             .any(|n| {
                 matches!(
                     n.value().name(),
-                    "h1" | "h2"
+                    "pre"
+                        | "table"
+                        | "blockquote"
+                        | "ul"
+                        | "ol"
+                        | "figure"
+                        | "img"
+                        | "picture"
+                        | "video"
+                        | "svg"
+                        | "math"
+                        | "h2"
                         | "h3"
                         | "h4"
                         | "h5"
                         | "h6"
-                        | "pre"
-                        | "table"
-                        | "ul"
-                        | "ol"
-                        | "blockquote"
-                        | "figure"
-                        | "img"
-                )
+                ) || (n.value().name() == "p" && super::count_words(&super::plain(n)) >= 18)
             });
-        if has_rich_block {
-            continue;
-        }
-        let text = super::plain(el);
-        let trimmed = text.trim();
-        let word_count = trimmed.split_whitespace().count();
-        if trimmed.is_empty() || trimmed.len() > 240 || word_count > 25 {
-            continue;
-        }
-        // Never remove a real opening prose sentence that happens to mention a date.
-        let looks_like_sentence = word_count >= 14
-            && trimmed
-                .chars()
-                .next_back()
-                .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'));
-        if looks_like_sentence {
-            continue;
-        }
-        let has_time_tag = el
-            .descendants()
-            .filter_map(ElementRef::wrap)
-            .any(|n| matches!(n.value().name(), "time" | "relative-time"));
-        if has_time_tag || contains_date(trimmed) {
-            return vec![el];
+        let wrapper_words = super::count_words(&super::plain(wrapper));
+        let root_words = super::count_words(&super::plain(root));
+        let h1_words = super::count_words(&super::plain(h1));
+        if !has_rich_content
+            && root_words > wrapper_words + 15
+            && wrapper_words.saturating_sub(h1_words) < 30
+        {
+            for child in wrapper.child_elements() {
+                if child.id() == h1.id()
+                    || child
+                        .descendants()
+                        .filter_map(ElementRef::wrap)
+                        .any(|d| d.id() == h1.id())
+                {
+                    continue;
+                }
+                if looks_like_metadata_child(child) && !removed.iter().any(|r| r.id() == child.id())
+                {
+                    removed.push(child);
+                }
+            }
         }
     }
-    Vec::new()
+
+    removed
 }
 
 #[cfg(test)]

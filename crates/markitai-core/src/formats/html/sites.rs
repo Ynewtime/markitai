@@ -13,6 +13,7 @@
 
 pub(crate) mod bilibili;
 mod blogs;
+pub(crate) mod c2_wiki;
 mod conversations;
 mod douban;
 mod forums;
@@ -63,6 +64,10 @@ enum Site {
     Mastodon,
     Threads,
     LinkedIn,
+    Nytimes,
+    Lwn,
+    LeetCode,
+    C2Wiki,
 }
 
 /// The site a host belongs to.
@@ -114,25 +119,40 @@ fn site_of(host: &str) -> Option<Site> {
         Some(Site::Threads)
     } else if within("linkedin.com") {
         Some(Site::LinkedIn)
+    } else if within("nytimes.com") {
+        Some(Site::Nytimes)
+    } else if within("lwn.net") {
+        Some(Site::Lwn)
+    } else if within("leetcode.com") || within("leetcode.cn") {
+        Some(Site::LeetCode)
+    } else if host == "wiki.c2.com" {
+        Some(Site::C2Wiki)
     } else {
         None
     }
 }
 
-/// The site a full URL belongs to (adds path-scoped checks such as `x.com/i/grok`).
+/// The site a full URL belongs to (adds path-scoped checks such as `x.com/i/grok`
+/// and `c2.com/cgi/wiki`).
 fn site_for_url(url: &Url) -> Option<Site> {
     let host = url.host_str()?;
     if let Some(site) = site_of(host) {
         return Some(site);
     }
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let path = url.path();
     if (lower == "x.com"
         || lower.ends_with(".x.com")
         || lower == "twitter.com"
         || lower.ends_with(".twitter.com"))
-        && url.path().starts_with("/i/grok")
+        && (path == "/i/grok" || path.starts_with("/i/grok/"))
     {
         return Some(Site::Grok);
+    }
+    if (lower == "c2.com" || lower == "www.c2.com")
+        && (path == "/cgi/wiki" || path.starts_with("/cgi/wiki/"))
+    {
+        return Some(Site::C2Wiki);
     }
     None
 }
@@ -235,6 +255,31 @@ fn identity(document: &Html) -> Identity {
     found
 }
 
+fn has_substack_cdn_asset(document: &Html) -> bool {
+    document
+        .select(&super::selector("link[href], script[src]"))
+        .any(|el| {
+            el.value()
+                .attribute("href")
+                .or_else(|| el.value().attribute("src"))
+                .and_then(|u| Url::parse(u.trim()).ok())
+                .and_then(|u| {
+                    u.host_str()
+                        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+                })
+                .is_some_and(|h| h == "substackcdn.com" || h.ends_with(".substackcdn.com"))
+        })
+}
+
+fn has_substack_preloads_script(document: &Html) -> bool {
+    document
+        .select(&super::selector("script:not([src])"))
+        .any(|script| {
+            let text: String = script.text().collect();
+            text.contains("window._preloads") && text.contains("body_html")
+        })
+}
+
 /// Detect self-hosted / custom-domain platforms (Discourse, Mastodon, custom-domain
 /// Medium & Substack) from page metadata and structural markers.
 fn detect_custom_domain_site(document: &Html) -> Option<Site> {
@@ -256,15 +301,8 @@ fn detect_custom_domain_site(document: &Html) -> Option<Site> {
         return Some(Site::Medium);
     }
     if first(root, "script#preloads-json").is_some()
-        || (first(root, "div.body.markup").is_some()
-            && document
-                .select(&super::selector("link[href], script[src], img[src]"))
-                .any(|el| {
-                    el.value()
-                        .attribute("href")
-                        .or_else(|| el.value().attribute("src"))
-                        .is_some_and(|u| u.contains("substackcdn.com"))
-                }))
+        || has_substack_preloads_script(document)
+        || (first(root, "div.body.markup").is_some() && has_substack_cdn_asset(document))
     {
         return Some(Site::Substack);
     }
@@ -330,6 +368,12 @@ fn recognize(document: &Html, base: Option<&Url>) -> Option<(Site, Option<Url>)>
         if first(root, r#"[role="article"].feed-shared-update-v2"#).is_some() {
             return Some((Site::LinkedIn, None));
         }
+        if first(root, ".PageHeadline").is_some() && first(root, ".ArticleText").is_some() {
+            return Some((Site::Lwn, None));
+        }
+        if first(root, r#"[data-track-load="description_content"]"#).is_some() {
+            return Some((Site::LeetCode, None));
+        }
     }
     None
 }
@@ -365,6 +409,10 @@ pub(super) fn read(document: &Html, base: Option<&Url>) -> Option<Reading> {
         Site::Mastodon => social_feeds::read_mastodon(document, address).map(Article::build),
         Site::Threads => social_feeds::read_threads(document).map(Article::build),
         Site::LinkedIn => social_feeds::read_linkedin(document).map(Article::build),
+        Site::Nytimes => publishers::read_nytimes(document).map(Article::build),
+        Site::Lwn => forums::read_lwn(document).map(Article::build),
+        Site::LeetCode => publishers::read_leetcode(document).map(Article::build),
+        Site::C2Wiki => c2_wiki::read(document).map(Article::build),
     }
 }
 
@@ -559,6 +607,7 @@ enum Dialect {
     Wikipedia,
     Mastodon,
     LinkedIn,
+    Lwn,
     /// Markup with nothing site-specific beyond what every dialect does.
     Plain,
 }
@@ -740,6 +789,35 @@ struct Cleaner {
     out: String,
     /// How many elements deep the cleaning is.
     depth: usize,
+    /// Inside a math container (`<math>`, `.mwe-math-element`, `.katex`, `mjx-container`),
+    /// keep accessibility-hidden MathML/annotations and math attributes intact.
+    in_math: bool,
+}
+
+fn is_math_container(element: ElementRef<'_>) -> bool {
+    let value = element.value();
+    if matches!(value.name(), "math" | "mjx-container" | "mjx-assistive-mml") {
+        return true;
+    }
+    if value.attribute("data-mathml").is_some()
+        || value.attribute("data-math").is_some()
+        || value.attribute("data-latex").is_some()
+    {
+        return true;
+    }
+    value.class_names().any(|c| {
+        matches!(
+            c,
+            "mwe-math-element"
+                | "mwe-math-mathml-inline"
+                | "mwe-math-mathml-display"
+                | "katex"
+                | "katex-display"
+                | "katex-mathml"
+                | "math-inline"
+                | "math-block"
+        )
+    })
 }
 
 impl Cleaner {
@@ -790,7 +868,11 @@ impl Cleaner {
 
     fn dropped(&self, element: ElementRef<'_>) -> bool {
         let name = element.value().name();
-        if DROPPED.contains(&name) || hidden(element) {
+        if DROPPED.contains(&name) {
+            return true;
+        }
+        let math_node = self.in_math || is_math_container(element);
+        if !math_node && hidden(element) {
             return true;
         }
         if name == "noscript" {
@@ -828,6 +910,14 @@ impl Cleaner {
                         "feed-shared-inline-show-more-text__see-more-less-toggle",
                     )
             }
+            Dialect::Lwn => {
+                (name == "details" && has_class(element, "CommentBox"))
+                    || (name == "a"
+                        && element
+                            .value()
+                            .attribute("name")
+                            .is_some_and(|n| n.starts_with("Comm")))
+            }
             Dialect::Zhihu | Dialect::Bilibili | Dialect::Plain => false,
         }
     }
@@ -837,41 +927,97 @@ impl Cleaner {
         if self.dropped(element) {
             return;
         }
+        let entered_math = !self.in_math && is_math_container(element);
+        if entered_math {
+            self.in_math = true;
+        }
         match name {
-            "img" => return self.image(element, None),
-            "pre" => return self.code(element),
+            "img" => {
+                self.image(element, None);
+                if entered_math {
+                    self.in_math = false;
+                }
+                return;
+            }
+            "pre" => {
+                self.code(element);
+                if entered_math {
+                    self.in_math = false;
+                }
+                return;
+            }
             _ => {}
         }
         if self.dialect == Dialect::Zhihu
             && let Some(tex) = formula(element)
         {
-            return self.formula(element, &tex);
+            self.formula(element, &tex);
+            if entered_math {
+                self.in_math = false;
+            }
+            return;
         }
         if self.dialect == Dialect::Jianshu && name == "div" && has_class(element, "image-package")
         {
-            return self.jianshu_image(element);
+            self.jianshu_image(element);
+            if entered_math {
+                self.in_math = false;
+            }
+            return;
         }
-        // A custom element (WeChat's cards and players) has no markup to keep;
+        // A custom element (WeChat's cards and players) has no markup to keep,
+        // except MathJax containers (`mjx-container`, `mjx-assistive-mml`);
         // a `picture` is its image.
-        if name.contains('-') || name == "noscript" || name == "picture" {
-            return self.children(element);
+        let keep_math_custom = matches!(name, "mjx-container" | "mjx-assistive-mml");
+        if (!keep_math_custom && name.contains('-')) || name == "noscript" || name == "picture" {
+            self.children(element);
+            if entered_math {
+                self.in_math = false;
+            }
+            return;
         }
         if name == "a" {
             match element.value().attribute("href") {
                 Some(href) => {
                     self.out.push_str("<a href=\"");
                     escaped(href.trim(), &mut self.out);
-                    self.out.push_str("\">");
+                    self.out.push('"');
+                    if let Some(id) = element.value().attribute("id") {
+                        self.out.push_str(" id=\"");
+                        escaped(id, &mut self.out);
+                        self.out.push('"');
+                    }
+                    self.out.push('>');
                     self.children(element);
                     self.out.push_str("</a>");
                 }
                 None => self.children(element),
             }
+            if entered_math {
+                self.in_math = false;
+            }
             return;
         }
         self.out.push('<');
         self.out.push_str(name);
-        for attribute in ["colspan", "rowspan", "start"] {
+        let kept_attrs: &[&str] = if self.in_math {
+            &[
+                "colspan",
+                "rowspan",
+                "start",
+                "id",
+                "class",
+                "encoding",
+                "alttext",
+                "display",
+                "data-math",
+                "data-latex",
+                "data-mathml",
+            ]
+        } else {
+            &["colspan", "rowspan", "start", "id"]
+        };
+        for attribute in kept_attrs {
             if let Some(value) = element.value().attribute(attribute) {
                 self.out.push(' ');
                 self.out.push_str(attribute);
@@ -882,12 +1028,18 @@ impl Cleaner {
         }
         self.out.push('>');
         if VOID.contains(&name) {
+            if entered_math {
+                self.in_math = false;
+            }
             return;
         }
         self.children(element);
         self.out.push_str("</");
         self.out.push_str(name);
         self.out.push('>');
+        if entered_math {
+            self.in_math = false;
+        }
     }
 
     fn image(&mut self, element: ElementRef<'_>, alt: Option<&str>) {
@@ -921,7 +1073,22 @@ impl Cleaner {
         escaped(src, &mut self.out);
         self.out.push_str("\" alt=\"");
         escaped(alt.unwrap_or(&alt_text(element)), &mut self.out);
-        self.out.push_str("\">");
+        self.out.push('"');
+        for dim in ["width", "height"] {
+            if let Some(val) = element
+                .value()
+                .attribute(dim)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                self.out.push(' ');
+                self.out.push_str(dim);
+                self.out.push_str("=\"");
+                escaped(val, &mut self.out);
+                self.out.push('"');
+            }
+        }
+        self.out.push('>');
     }
 
     /// A formula as text between dollar signs; alone in its paragraph it is a
@@ -985,6 +1152,7 @@ fn clean_children(element: ElementRef<'_>, dialect: Dialect) -> String {
         dialect,
         out: String::new(),
         depth: 0,
+        in_math: false,
     };
     cleaner.children(element);
     cleaner.out
@@ -995,6 +1163,12 @@ fn clean_children(element: ElementRef<'_>, dialect: Dialect) -> String {
 fn clean_fragment(fragment: &str, dialect: Dialect) -> String {
     let parsed = super::parse::fragment(fragment);
     clean_children(parsed.root_element(), dialect)
+}
+
+/// Sanitize an untrusted HTML fragment (such as a Reddit Atom feed entry) via
+/// `Dialect::Plain` so raw scripts, forms, or unbalanced tags cannot leak.
+pub(crate) fn clean_plain_fragment(fragment: &str) -> String {
+    clean_fragment(fragment, Dialect::Plain)
 }
 
 /// Whether there is text or an image to read.

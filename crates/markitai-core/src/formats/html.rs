@@ -18,7 +18,7 @@ mod srcset;
 mod stream;
 mod svg;
 
-pub(crate) use sites::{bilibili, youtube};
+pub(crate) use sites::{bilibili, c2_wiki, clean_plain_fragment, youtube};
 pub(crate) use social::{canonical_status_url, status_address, video_data_scripts};
 
 use crate::{Document, Error, Result};
@@ -2240,6 +2240,10 @@ impl<'a> Footnotes<'a> {
                             el.value().name() == "meta"
                                 && el
                                     .value()
+                                    .attribute("content")
+                                    .is_some_and(|c| !c.trim().is_empty())
+                                && el
+                                    .value()
                                     .attribute("property")
                                     .or_else(|| el.value().attribute("name"))
                                     .is_some_and(|k| {
@@ -3389,7 +3393,11 @@ fn serialize_clean(
     }
     let serialized_name = if definition && depth == 0 && name == "li" {
         "div"
-    } else if !in_code && let Some(mapped) = aria_semantic_tag(element) {
+    } else if !in_code
+        && let Some(mapped) = aria_semantic_tag(element)
+            .or_else(|| data_as_tag(element))
+            .or_else(|| block_span_tag(element))
+    {
         mapped
     } else {
         name
@@ -3731,23 +3739,26 @@ fn video_embed_link(element: ElementRef<'_>, base: Option<&Url>) -> Option<(Stri
     None
 }
 
-/// Decorative drop-cap element (`<span class="dropcap">T</span>`) carrying 1–2 chars.
+/// Decorative drop-cap element (`<span class="dropcap">T</span>` or
+/// The Economist's `<span data-caps="initial">T</span>`) carrying 1–2 chars.
 fn drop_cap_letter(element: ElementRef<'_>) -> Option<String> {
     if !matches!(element.value().name(), "span" | "div") {
         return None;
     }
-    let has_class = element
+    let is_data_caps = element
         .value()
-        .attribute("class")?
-        .split_ascii_whitespace()
-        .any(|c| {
+        .attribute("data-caps")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("initial"));
+    let has_class = element.value().attribute("class").is_some_and(|classes| {
+        classes.split_ascii_whitespace().any(|c| {
             let lower = c.to_ascii_lowercase();
             matches!(
                 lower.as_str(),
                 "dropcap" | "drop-cap" | "drop_cap" | "first-letter" | "initial-cap" | "lettrine"
             )
-        });
-    if !has_class {
+        })
+    });
+    if !is_data_caps && !has_class {
         return None;
     }
     if element
@@ -3766,6 +3777,147 @@ fn drop_cap_letter(element: ElementRef<'_>) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Convert Mintlify/MDX `<span data-as="p|h1..h6|li|blockquote">` back into
+/// real semantic block elements.
+fn data_as_tag(element: ElementRef<'_>) -> Option<&'static str> {
+    if element.value().name() != "span" {
+        return None;
+    }
+    match element
+        .value()
+        .attribute("data-as")?
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "p" => Some("p"),
+        "h1" => Some("h1"),
+        "h2" => Some("h2"),
+        "h3" => Some("h3"),
+        "h4" => Some("h4"),
+        "h5" => Some("h5"),
+        "h6" => Some("h6"),
+        "li" => Some("li"),
+        "blockquote" => Some("blockquote"),
+        _ => None,
+    }
+}
+
+/// Convert Tailwind/inline block-styled paragraph spans (`<span class="block">`
+/// or `<span style="display:block">`) into `<p>` when sitting in flow context
+/// without nested block children or inline/table ancestors.
+fn block_span_tag(element: ElementRef<'_>) -> Option<&'static str> {
+    if element.value().name() != "span" {
+        return None;
+    }
+    let has_tw_block = element
+        .value()
+        .attribute("class")
+        .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "block"));
+    let has_style_block = element.value().attribute("style").is_some_and(|s| {
+        s.to_ascii_lowercase()
+            .replace(char::is_whitespace, "")
+            .contains("display:block")
+    });
+    if !has_tw_block && !has_style_block {
+        return None;
+    }
+    if element.text().all(|t| t.trim().is_empty()) {
+        return None;
+    }
+    // Never turn a span inside inline, heading, link, list-item, or table-cell context into `<p>`.
+    if element.ancestors().filter_map(ElementRef::wrap).any(|anc| {
+        matches!(
+            anc.value().name(),
+            "p" | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "a"
+                | "li"
+                | "td"
+                | "th"
+                | "dt"
+                | "dd"
+                | "pre"
+                | "code"
+                | "figcaption"
+                | "summary"
+                | "label"
+                | "button"
+                | "strong"
+                | "em"
+                | "b"
+                | "i"
+                | "span"
+        )
+    }) {
+        return None;
+    }
+    let has_block_descendant = element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|d| {
+            matches!(
+                d.value().name(),
+                "div"
+                    | "p"
+                    | "ul"
+                    | "ol"
+                    | "table"
+                    | "blockquote"
+                    | "pre"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "section"
+                    | "article"
+                    | "figure"
+            )
+        });
+    if has_block_descendant {
+        return None;
+    }
+    Some("p")
+}
+
+/// Extract language and code text from a Verso (Lean 4) `<pre data-verso-code="true">` block.
+fn verso_lean_block(element: ElementRef<'_>) -> Option<(String, String)> {
+    if element.value().name() != "pre"
+        || element.value().attribute("data-verso-code") != Some("true")
+    {
+        return None;
+    }
+    let mut codes = element
+        .child_elements()
+        .filter(|c| c.value().name() == "code");
+    let code = codes.next()?;
+    if codes.next().is_some() {
+        return None;
+    }
+    let lang = code
+        .value()
+        .attribute("data-lang")
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            code.value().attribute("class").and_then(|cls| {
+                cls.split_ascii_whitespace()
+                    .find_map(|tok| tok.strip_prefix("language-").map(str::to_ascii_lowercase))
+            })
+        })?;
+    if !matches!(lang.as_str(), "lean" | "lean4") {
+        return None;
+    }
+    let text: String = code.text().collect();
+    Some((lang, text.trim_end_matches(['\r', '\n']).to_owned()))
 }
 
 /// Map ARIA-only `<div>`/`<span>` roles (`paragraph`, `list`, `listitem`, `heading`)
@@ -4428,6 +4580,90 @@ fn serialize_table(
     Ok(true)
 }
 
+fn element_skipped(el: ElementRef<'_>, notes: &Footnotes<'_>) -> bool {
+    notes.facts.hidden(el)
+        || (notes.prune_chrome && article::excluded(notes.facts, el))
+        || notes.left_out(el)
+        || notes.removed.contains(&element_key(el))
+}
+
+/// Try to merge `<span data-caps="initial">T</span>` (or `.dropcap`) with an
+/// immediately following plain-text `<small>` sibling (separated only by
+/// whitespace), returning how many following sibling nodes to skip.
+#[inline(never)]
+fn try_merge_drop_cap_small(
+    child_el: ElementRef<'_>,
+    notes: &Footnotes<'_>,
+    output: &mut Out,
+) -> Option<usize> {
+    if element_skipped(child_el, notes) {
+        return None;
+    }
+    let letter = drop_cap_letter(child_el)?;
+    let mut skipped = 0usize;
+    for sib in child_el.next_siblings() {
+        skipped += 1;
+        if matches!(sib.value(), scraper::Node::Text(t) if t.trim().is_empty()) {
+            continue;
+        }
+        let small_el = ElementRef::wrap(sib)?;
+        if small_el.value().name() != "small"
+            || element_skipped(small_el, notes)
+            || small_el.child_elements().next().is_some()
+        {
+            return None;
+        }
+        let small_text: String = small_el.text().collect();
+        escaped_text(&format!("{letter}{}", small_text.trim_start()), output);
+        return Some(skipped);
+    }
+    None
+}
+
+/// Try to merge consecutive visible Verso (Lean 4) `<pre data-verso-code="true">`
+/// siblings into one fenced block, returning how many following sibling nodes to skip.
+#[inline(never)]
+fn try_merge_verso_lean(
+    child_el: ElementRef<'_>,
+    notes: &Footnotes<'_>,
+    output: &mut Out,
+) -> Option<usize> {
+    if element_skipped(child_el, notes) {
+        return None;
+    }
+    let (lang, first_code) = verso_lean_block(child_el)?;
+    let mut blocks = vec![first_code];
+    let mut seen = 0usize;
+    let mut last_match_skip = 0usize;
+    for sib in child_el.next_siblings() {
+        seen += 1;
+        if matches!(sib.value(), scraper::Node::Text(t) if t.trim().is_empty()) {
+            continue;
+        }
+        if let Some(next_el) = ElementRef::wrap(sib)
+            && !element_skipped(next_el, notes)
+            && let Some((next_lang, next_code)) = verso_lean_block(next_el)
+            && next_lang == lang
+        {
+            blocks.push(next_code);
+            last_match_skip = seen;
+            continue;
+        }
+        break;
+    }
+    if blocks.len() <= 1 {
+        return None;
+    }
+    let merged = blocks.join("\n");
+    output.start("pre");
+    output.start("code");
+    output.attribute("class", &format!("language-{lang}"));
+    output.text(&merged);
+    output.end("code");
+    output.end("pre");
+    Some(last_match_skip)
+}
+
 /// An element's children as sanitized HTML; `name` decides whether text next
 /// to block boundaries is trimmed.
 #[allow(clippy::too_many_arguments)]
@@ -4442,9 +4678,30 @@ fn serialize_children(
     notes: &Footnotes<'_>,
     definition: bool,
 ) -> Result<()> {
+    let mut skip_count = 0usize;
     for child in element.children() {
-        if let Some(child) = ElementRef::wrap(child) {
-            serialize_clean(child, base, output, depth + 1, notes, definition)?;
+        if skip_count > 0 {
+            skip_count -= 1;
+            continue;
+        }
+        if let Some(child_el) = ElementRef::wrap(child) {
+            if !preformatted {
+                let child_name = child_el.value().name();
+                if matches!(child_name, "span" | "div")
+                    && let Some(skip) = try_merge_drop_cap_small(child_el, notes, output)
+                {
+                    skip_count = skip;
+                    continue;
+                }
+                if child_name == "pre"
+                    && child_el.value().attribute("data-verso-code") == Some("true")
+                    && let Some(skip) = try_merge_verso_lean(child_el, notes, output)
+                {
+                    skip_count = skip;
+                    continue;
+                }
+            }
+            serialize_clean(child_el, base, output, depth + 1, notes, definition)?;
         } else if let scraper::Node::Text(text) = child.value() {
             let text = if let Some(prefix) = text_marker
                 && let Some(rest) = text.strip_prefix(prefix)
@@ -5992,16 +6249,60 @@ pub(super) fn extract_html_bytes(bytes: &[u8]) -> Result<Document> {
 /// come out one after the other. Only a picture or a paragraph of at least
 /// [`MIN_REPEATED`] characters is such a copy: a short reply ("Yes"), a list,
 /// a table, a heading or code may repeat on purpose.
-/// Extract a normalized filename stem from a standalone Markdown image block
-/// (`![alt](url)`), unwrapping Next.js `/_next/image?url=...` proxy paths and
-/// stripping common dimension/size suffixes (`-1200x800`, `_large`, `_thumb`, `@2x`).
+/// Extract a normalized key from a strictly standalone single Markdown image
+/// block (`![alt](url)` with no surrounding prose or second image), unwrapping
+/// Next.js `/_next/image?url=...` proxy paths and stripping common size suffixes
+/// (`-1200x800`, `_large`, `_thumb`, `@2x`). Generic basenames (`image`, `hero`,
+/// `screenshot`, etc.) include their parent directory + host so distinct images
+/// like `/uuid-1/image.png` and `/uuid-2/image.png` are never conflated.
 fn standalone_image_stem(block: &str) -> Option<(String, bool)> {
     let trimmed = block.trim();
     if trimmed.contains('\n') || !trimmed.starts_with("![") || !trimmed.ends_with(')') {
         return None;
     }
-    let sep = trimmed.find("](")?;
-    let dest = trimmed[sep + 2..trimmed.len() - 1].trim();
+    // Parse balanced `![alt](dest)` from index 0 and ensure the closing `)` is
+    // the exact final byte of `trimmed` (rejecting `![icon](a) text (note)`).
+    let bytes = trimmed.as_bytes();
+    let mut i = 2usize;
+    let mut bracket_depth = 1usize;
+    while i < bytes.len() && bracket_depth > 0 {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if bracket_depth != 0 || bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    let dest_start = i + 1;
+    i = dest_start;
+    let mut paren_depth = 1usize;
+    while i < bytes.len() && paren_depth > 0 {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if paren_depth != 0 || i != bytes.len() {
+        return None;
+    }
+    let dest = trimmed[dest_start..bytes.len() - 1].trim();
     let url_part = dest.split_whitespace().next()?;
     let parsed = Url::parse(url_part)
         .or_else(|_| {
@@ -6011,12 +6312,17 @@ fn standalone_image_stem(block: &str) -> Option<(String, bool)> {
             ))
         })
         .ok()?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let target = parsed
         .query_pairs()
         .find_map(|(k, v)| (k == "url").then(|| v.into_owned()))
         .unwrap_or_else(|| parsed.path().to_owned());
     let path_only = target.split(['?', '#']).next().unwrap_or(&target);
-    let file = path_only.rsplit('/').next()?.to_ascii_lowercase();
+    let (dir, file_raw) = match path_only.rsplit_once('/') {
+        Some((d, f)) => (d.trim_matches('/').to_ascii_lowercase(), f),
+        None => (String::new(), path_only),
+    };
+    let file = file_raw.to_ascii_lowercase();
     if file.is_empty() {
         return None;
     }
@@ -6060,7 +6366,33 @@ fn standalone_image_stem(block: &str) -> Option<(String, bool)> {
         parts.pop();
     }
     let stem = parts.join("-");
-    (stem.len() >= 3).then_some((stem, is_thumb))
+    if stem.len() < 3 {
+        return None;
+    }
+    let is_generic = matches!(
+        stem.as_str(),
+        "image"
+            | "img"
+            | "photo"
+            | "picture"
+            | "screenshot"
+            | "cover"
+            | "banner"
+            | "hero"
+            | "figure"
+            | "thumbnail"
+            | "thumb"
+            | "default"
+            | "untitled"
+            | "asset"
+            | "media"
+    );
+    let key = if is_generic {
+        format!("{host}/{dir}/{stem}")
+    } else {
+        stem
+    };
+    Some((key, is_thumb))
 }
 
 fn without_repeated_blocks(markdown: String) -> String {
@@ -6302,71 +6634,132 @@ fn jsonld_article_body(documents: &[Value]) -> Option<String> {
 
 /// Find the smallest non-hidden DOM container holding an opening snippet of
 /// JSON-LD `articleBody` so we can re-render real markup with full formatting.
+/// Computes subtree text lengths in a single `O(N)` bottom-up pass and uses a
+/// non-whitespace character needle so both Latin and CJK articles match without
+/// quadratic scanning.
 fn find_schema_container<'a>(
     document: &'a Html,
     facts: &Facts,
     schema_text: &str,
 ) -> Option<ElementRef<'a>> {
-    let words: Vec<&str> = schema_text.split_whitespace().take(12).collect();
-    if words.len() < 6 {
+    let needle: String = schema_text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(36)
+        .flat_map(char::to_lowercase)
+        .collect();
+    if needle.chars().count() < 20 {
         return None;
     }
-    let needle = words.join(" ").to_ascii_lowercase();
-    let mut best: Option<(usize, ElementRef<'a>)> = None;
-    for el in document
+    let schema_compact_len = schema_text.chars().filter(|c| !c.is_whitespace()).count();
+    let min_len = schema_compact_len / 2;
+    let max_len = schema_compact_len.saturating_mul(4).max(2000);
+
+    // Single bottom-up O(N) pass for subtree compact char counts.
+    let mut nodes: Vec<ElementRef<'a>> = document
         .root_element()
         .descendants()
         .filter_map(ElementRef::wrap)
-    {
-        if !matches!(el.value().name(), "article" | "main" | "section" | "div") || facts.hidden(el)
-        {
-            continue;
-        }
-        let text = el
-            .text()
-            .flat_map(str::split_whitespace)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if text.len() < schema_text.len() / 2 {
-            continue;
-        }
-        if text.to_ascii_lowercase().contains(&needle) {
-            let size = text.len();
-            if best.is_none_or(|(best_size, _)| size < best_size) {
-                best = Some((size, el));
+        .collect();
+    let mut lengths: HashMap<usize, usize> = HashMap::with_capacity(nodes.len());
+    for el in nodes.iter().rev() {
+        let mut len = 0usize;
+        for child in el.children() {
+            match child.value() {
+                scraper::Node::Text(t) => {
+                    len += t.chars().filter(|c| !c.is_whitespace()).count();
+                }
+                scraper::Node::Element(_) => {
+                    if let Some(child_el) = ElementRef::wrap(child) {
+                        len += lengths.get(&element_key(child_el)).copied().unwrap_or(0);
+                    }
+                }
+                _ => {}
             }
         }
+        lengths.insert(element_key(*el), len);
     }
-    best.map(|(_, el)| el)
+
+    // Sort candidate containers smallest-first so we return the tightest match
+    // after inspecting at most a bounded number of candidates.
+    nodes.retain(|el| {
+        matches!(el.value().name(), "article" | "main" | "section" | "div")
+            && !facts.hidden(*el)
+            && lengths
+                .get(&element_key(*el))
+                .copied()
+                .is_some_and(|l| l >= min_len && l <= max_len)
+    });
+    nodes.sort_by_key(|el| {
+        lengths
+            .get(&element_key(*el))
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+
+    for el in nodes.into_iter().take(64) {
+        let compact: String = el
+            .text()
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .take(max_len)
+            .collect();
+        if compact.contains(&needle) {
+            return Some(el);
+        }
+    }
+    None
 }
 
 /// Whether a relaxed retry output looks like real article prose rather than a link nav menu.
 fn looks_like_prose(markdown: &str) -> bool {
+    // Strip `](...)` link destinations so URL dots (`.com`, `.html`) don't count as
+    // sentence terminators and link char counts use Unicode chars, not byte offsets.
+    let mut visible = String::with_capacity(markdown.len());
+    let mut link_chars = 0usize;
+    let mut rest = markdown;
+    while let Some(pos) = rest.find("](") {
+        visible.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        let end = after.find(')').unwrap_or(after.len());
+        link_chars += after[..end].chars().count() + 4;
+        rest = if end < after.len() {
+            &after[end + 1..]
+        } else {
+            ""
+        };
+    }
+    visible.push_str(rest);
     let total_chars = markdown.chars().count();
     if total_chars < 160 {
         return false;
     }
-    let sentences = markdown
+    let sentences = visible
         .chars()
         .filter(|&c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'))
         .count();
-    if sentences < 2 {
-        return false;
+    sentences >= 2 && link_chars * 2 < total_chars
+}
+
+/// Decode common HTML entities found inside JSON-LD `articleBody` strings.
+fn decode_basic_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
     }
-    // Count link destination characters roughly by scanning `](...)`.
-    let mut link_chars = 0usize;
-    let mut rest = markdown;
-    while let Some(pos) = rest.find("](") {
-        let after = &rest[pos + 2..];
-        let end = after.find(')').unwrap_or(after.len());
-        link_chars += end + 4;
-        rest = &after[end..];
-    }
-    link_chars * 2 < total_chars
+    input
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 /// Format plain JSON-LD `articleBody` text into clean Markdown paragraphs.
 fn format_schema_body(schema_text: &str, title: Option<&str>) -> String {
+    let decoded = decode_basic_entities(schema_text);
     let mut out = String::new();
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         out.push_str("# ");
@@ -6374,7 +6767,7 @@ fn format_schema_body(schema_text: &str, title: Option<&str>) -> String {
         out.push_str("\n\n");
     }
     let mut first = true;
-    for block in schema_text.split("\n\n") {
+    for block in decoded.split("\n\n") {
         let cleaned = block
             .lines()
             .map(str::trim)
@@ -6581,7 +6974,8 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
                 }
             }
             // If JSON-LD carries a significantly longer `articleBody` than our
-            // DOM extraction, locate its DOM container (or format its prose).
+            // DOM extraction, locate its DOM container (or format its prose only
+            // when the DOM extraction was genuinely degraded).
             let current_words = count_words(&body);
             if let Some(schema_text) = jsonld_article_body(&jsonld) {
                 let schema_words = count_words(&schema_text);
@@ -6599,12 +6993,14 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
                             .map(|md| clean_markdown_edges(without_repeated_blocks(md)))
                             .filter(|md| count_words(md) > current_words)
                         });
-                    body = recovered.unwrap_or_else(|| {
-                        format_schema_body(
+                    if let Some(recovered) = recovered {
+                        body = recovered;
+                    } else if current_words < 200 {
+                        body = format_schema_body(
                             &schema_text,
                             metadata.get("title").and_then(Value::as_str),
-                        )
-                    });
+                        );
+                    }
                 }
             }
         }
@@ -10343,5 +10739,104 @@ map(callbackFn, thisArg)
         // Only the non-thumbnail hero image survives deduplication.
         assert_eq!(md.matches("![Hero](").count(), 1, "{md}");
         assert!(md.contains("hero-1200x800.jpg"), "{md}");
+    }
+
+    #[test]
+    fn closure_data_as_block_spans_economist_dropcaps_verso_and_hero_header() {
+        let page = r#"<html><head>
+            <meta name="author" content="Jane Writer">
+            <meta property="article:published_time" content="2026-04-08T00:00:00Z">
+        </head><body><main><article>
+            <div class="hero-header">
+              <h1>Closure Standardizer</h1>
+              <div class="meta-bar"><time datetime="2026-04-08">Apr 8, 2026</time> · <span>5 min read</span></div>
+            </div>
+            <p><span data-caps="initial">T</span><small>HE</small> economy moved quickly this quarter.</p>
+            <span data-as="h2">MDX Section</span>
+            <span data-as="p">Paragraph emitted through data-as by MDX.</span>
+            <span class="block text-base">First Tailwind block span paragraph.</span>
+            <span class="block text-base">Second Tailwind block span paragraph.</span>
+            <pre data-verso-code="true"><code class="language-lean4">def x := 1</code></pre>
+            <pre data-verso-code="true"><code class="language-lean4">#check x</code></pre>
+        </article></main></body></html>"#;
+        let doc = extract_html(page, Some("https://example.com/closure")).unwrap();
+        let md = &doc.markdown;
+        assert!(md.starts_with("# Closure Standardizer"), "{md}");
+        assert!(!md.contains("5 min read"), "{md}");
+        assert!(
+            md.contains("THE economy moved quickly this quarter."),
+            "{md}"
+        );
+        assert!(md.contains("## MDX Section"), "{md}");
+        assert!(
+            md.contains("Paragraph emitted through data-as by MDX."),
+            "{md}"
+        );
+        assert!(
+            md.contains(
+                "First Tailwind block span paragraph.\n\nSecond Tailwind block span paragraph."
+            ),
+            "{md}"
+        );
+        assert!(md.contains("```lean4\ndef x := 1\n#check x\n```"), "{md}");
+    }
+
+    #[test]
+    fn self_review_regressions_preserve_cjk_editorial_links_and_distinct_images() {
+        // 1. CJK article wrapped in `<div class="post">` with `<h1>` and `<time>` is never wiped.
+        let cjk = r#"<html><head>
+            <meta name="author" content="作者甲">
+            <meta property="article:published_time" content="2026-04-08T00:00:00Z">
+        </head><body><main><div class="post">
+            <h1>中文深度长文标题</h1>
+            <time datetime="2026-04-08">2026-04-08</time>
+            <p>这是一段完整的中文正文内容，用来验证在包含标题与时间标签的包装容器内，中文文章不会被误判为低字数元信息块而整段删除。</p>
+            <p>第二段继续阐述系统架构与内存管理的核心设计权衡。</p>
+        </div></main></body></html>"#;
+        let doc = extract_html(cjk, Some("https://example.com/cjk-post")).unwrap();
+        assert!(
+            doc.markdown.contains("中文深度长文标题"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("这是一段完整的中文正文内容"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("第二段继续阐述系统架构"),
+            "{}",
+            doc.markdown
+        );
+
+        // 2. Opening prose mentioning "may" + a year, inline rel="sponsored" link,
+        //    distinct `/uuid-*/image.png` images, and paragraphs starting with an icon are all preserved.
+        let tricky = r#"<html><head>
+            <meta name="author" content="Editor">
+            <meta property="article:published_time" content="2026-04-08T00:00:00Z">
+        </head><body><main><article>
+            <h1>Hardware Review</h1>
+            <p>Users may upgrade to the 2026 release now.</p>
+            <p>We tested the <a href="https://shop.example/item" rel="sponsored">Sony WH-1000XM5</a> for three weeks.</p>
+            <p><img src="https://cdn.example/uuid-1/image.png" alt="Step 1"></p>
+            <p><img src="https://cdn.example/uuid-2/image.png" alt="Step 2"></p>
+            <p><img src="https://cdn.example/badge.png" alt="Note" width="64" height="64"> First paragraph (note 1)</p>
+            <p><img src="https://cdn.example/badge.png" alt="Note" width="64" height="64"> Second paragraph (note 2)</p>
+            <h2>Comments</h2>
+            <div><p>In Rust, doc comments start with three slashes and are compiled into HTML documentation automatically for every public item in the crate.</p></div>
+        </article></main></body></html>"#;
+        let doc = extract_html(tricky, Some("https://example.com/review")).unwrap();
+        let md = &doc.markdown;
+        assert!(
+            md.contains("Users may upgrade to the 2026 release now."),
+            "{md}"
+        );
+        assert!(md.contains("Sony WH-1000XM5"), "{md}");
+        assert!(md.contains("uuid-1/image.png"), "{md}");
+        assert!(md.contains("uuid-2/image.png"), "{md}");
+        assert!(md.contains("First paragraph (note 1)"), "{md}");
+        assert!(md.contains("Second paragraph (note 2)"), "{md}");
+        assert!(md.contains("doc comments start with three slashes"), "{md}");
     }
 }

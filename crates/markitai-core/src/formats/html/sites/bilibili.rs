@@ -116,12 +116,17 @@ pub(crate) fn parse_subtitle_tracks(json: &Value) -> Vec<SubtitleTrack> {
                     .get("is_ai_subtitle")
                     .and_then(Value::as_bool)
                     .unwrap_or_else(|| {
-                        t.get("ai_type")
-                            .and_then(Value::as_i64)
-                            .is_some_and(|v| v > 0)
+                        let lan_lower = lan.to_ascii_lowercase();
+                        lan_lower.starts_with("ai-")
+                            || t.get("ai_type")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|v| v > 0)
                             || lan_doc.as_deref().is_some_and(|d| {
                                 let lower = d.to_ascii_lowercase();
-                                lower.contains("ai") || lower.contains("auto") || d.contains("自动")
+                                d.contains("自动")
+                                    || lower
+                                        .split(|c: char| !c.is_ascii_alphanumeric())
+                                        .any(|tok| matches!(tok, "ai" | "auto"))
                             })
                     });
                 Some(SubtitleTrack {
@@ -537,5 +542,19 @@ mod tests {
             },
         ];
         assert_eq!(pick_subtitle_track(&tracks).unwrap().lan, "zh-CN");
+
+        // Ensure `Français` / `Thai` manual subtitles are not misclassified as AI.
+        let parsed = parse_subtitle_tracks(&serde_json::json!({
+            "data": {
+                "subtitle": {
+                    "subtitles": [
+                        {"lan": "fr", "lan_doc": "Français", "subtitle_url": "//i0.hdslb.com/fr.json"},
+                        {"lan": "ai-zh", "lan_doc": "中文", "subtitle_url": "//i0.hdslb.com/ai.json"}
+                    ]
+                }
+            }
+        }));
+        assert!(!parsed[0].is_ai, "French track must stay manual");
+        assert!(parsed[1].is_ai, "ai-zh track must be flagged AI");
     }
 }

@@ -21,7 +21,22 @@ use url::Url;
 
 pub(super) fn read_medium(document: &Html, address: Option<&Url>) -> Option<Article> {
     let root = document.root_element();
-    let article = first(root, "article.meteredContent").or_else(|| first(root, "article"))?;
+    let metered = first(root, "article.meteredContent");
+    let has_story_title = first(root, r#"[data-testid="storyTitle"]"#).is_some();
+    // Do not hijack Medium profile/tag listing pages carrying multiple `<article>` preview cards.
+    if metered.is_none()
+        && !has_story_title
+        && root
+            .select(&super::super::selector("article"))
+            .nth(1)
+            .is_some()
+    {
+        return None;
+    }
+    let article = metered.or_else(|| first(root, "article"))?;
+    if is_medium_chrome(article) {
+        return None;
+    }
 
     let is_medium_host = address
         .and_then(Url::host_str)
@@ -248,13 +263,16 @@ fn extract_substack_preload(document: &Html) -> Option<SubstackPreload> {
 
     for script in document.select(&super::super::selector("script")) {
         let raw: String = script.text().collect();
-        if !raw.contains("window._preloads") || !raw.contains("body_html") {
-            continue;
-        }
-        let Some(pos) = raw.find("JSON.parse(\"") else {
+        let Some(pre_pos) = raw.find("window._preloads") else {
             continue;
         };
-        let rest = &raw[pos + "JSON.parse(".len()..];
+        if !raw[pre_pos..].contains("body_html") {
+            continue;
+        }
+        let Some(rel_pos) = raw[pre_pos..].find("JSON.parse(\"") else {
+            continue;
+        };
+        let rest = &raw[pre_pos + rel_pos + "JSON.parse(".len()..];
         if let Some(end) = find_js_string_end(rest)
             && let Ok(inner_json_str) = serde_json::from_str::<String>(&rest[..=end])
             && let Ok(json) = serde_json::from_str::<Value>(&inner_json_str)
@@ -345,12 +363,17 @@ pub(super) fn read_substack(document: &Html, address: Option<&Url>) -> Option<Ar
     let has_cdn = !is_substack_host
         && preload.is_none()
         && document
-            .select(&super::super::selector("link[href], script[src], img[src]"))
+            .select(&super::super::selector("link[href], script[src]"))
             .any(|el| {
                 el.value()
                     .attribute("href")
                     .or_else(|| el.value().attribute("src"))
-                    .is_some_and(|u| u.contains("substackcdn.com") || u.contains("substack.com/"))
+                    .and_then(|u| Url::parse(u.trim()).ok())
+                    .and_then(|u| {
+                        u.host_str()
+                            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+                    })
+                    .is_some_and(|h| h == "substackcdn.com" || h.ends_with(".substackcdn.com"))
             });
     if !is_substack_host && preload.is_none() && !has_cdn {
         return None;
@@ -525,6 +548,359 @@ pub(super) fn is_wikipedia_chrome(element: ElementRef<'_>) -> bool {
     })
 }
 
+// ---- NYTimes (`window.__preloadedData`) --------------------------------
+
+/// Replace JavaScript `:undefined` property values with JSON `:null` outside
+/// quoted string literals without corrupting multi-byte UTF-8 sequences.
+fn sanitize_js_undefined_to_null(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b'"');
+            i += 1;
+            continue;
+        }
+        if b == b':' && bytes[i + 1..].starts_with(b"undefined") {
+            let after = i + 1 + "undefined".len();
+            let boundary = bytes
+                .get(after)
+                .is_none_or(|c| matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'));
+            if boundary {
+                out.extend_from_slice(b":null");
+                i = after;
+                continue;
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).expect("only ASCII tokens were spliced inside valid UTF-8")
+}
+
+fn render_nyt_inlines(inlines: Option<&Value>) -> String {
+    let Some(arr) = inlines.and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for item in arr {
+        let raw = item.get("text").and_then(Value::as_str).unwrap_or("");
+        if raw.is_empty() {
+            continue;
+        }
+        let mut frag = String::new();
+        escaped(raw, &mut frag);
+        if let Some(formats) = item.get("formats").and_then(Value::as_array) {
+            for fmt in formats {
+                match fmt.get("__typename").and_then(Value::as_str).unwrap_or("") {
+                    "BoldFormat" => frag = format!("<strong>{frag}</strong>"),
+                    "ItalicFormat" => frag = format!("<em>{frag}</em>"),
+                    "LinkFormat" => {
+                        if let Some(url) = fmt
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                        {
+                            let mut href = String::new();
+                            escaped(url, &mut href);
+                            frag = format!("<a href=\"{href}\">{frag}</a>");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push_str(&frag);
+    }
+    out
+}
+
+fn best_nyt_image_url(media: &Value) -> Option<&str> {
+    let crops = media.get("crops").and_then(Value::as_array)?;
+    let valid_http = |u: &&str| u.starts_with("http://") || u.starts_with("https://");
+    for preferred in ["superJumbo", "jumbo", "articleLarge"] {
+        for crop in crops {
+            if let Some(renditions) = crop.get("renditions").and_then(Value::as_array) {
+                for r in renditions {
+                    if r.get("name").and_then(Value::as_str) == Some(preferred)
+                        && let Some(url) = r
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(valid_http)
+                    {
+                        return Some(url);
+                    }
+                }
+            }
+        }
+    }
+    for crop in crops {
+        if let Some(url) = crop
+            .get("renditions")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|r| r.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(valid_http)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+pub(super) fn read_nytimes(document: &Html) -> Option<Article> {
+    let mut article_val = None;
+    for script in document.select(&super::super::selector("script:not([src])")) {
+        let raw: String = script.text().collect();
+        let mut cursor = raw.as_str();
+        while let Some(pos) = cursor.find("window.__preloadedData") {
+            let after_var = &cursor[pos + "window.__preloadedData".len()..];
+            let trimmed_eq = after_var.trim_start();
+            let Some(after_eq) = trimmed_eq.strip_prefix('=') else {
+                cursor = after_var;
+                continue;
+            };
+            let rhs = after_eq.trim_start();
+            if !rhs.starts_with('{') {
+                cursor = after_eq;
+                continue;
+            }
+            let sanitized = sanitize_js_undefined_to_null(rhs);
+            let mut stream = serde_json::Deserializer::from_str(&sanitized).into_iter::<Value>();
+            if let Some(Ok(json)) = stream.next()
+                && let Some(article) = json.pointer("/initialData/data/article")
+            {
+                article_val = Some(article.clone());
+                break;
+            }
+            cursor = after_eq;
+        }
+        if article_val.is_some() {
+            break;
+        }
+    }
+    let article = article_val?;
+    let blocks = article
+        .pointer("/sprinkledBody/content")
+        .or_else(|| article.pointer("/body/content"))
+        .and_then(Value::as_array)?;
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let mut body = String::new();
+    for block in blocks {
+        let typename = block
+            .get("__typename")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match typename {
+            "ParagraphBlock" => {
+                let inner = render_nyt_inlines(block.get("content"));
+                if !inner.trim().is_empty() {
+                    body.push_str("<p>");
+                    body.push_str(&inner);
+                    body.push_str("</p>");
+                }
+            }
+            "Heading2Block" | "Heading3Block" | "Heading4Block" => {
+                let tag = match typename {
+                    "Heading2Block" => "h2",
+                    "Heading3Block" => "h3",
+                    _ => "h4",
+                };
+                let inner = render_nyt_inlines(block.get("content"));
+                if !inner.trim().is_empty() {
+                    body.push('<');
+                    body.push_str(tag);
+                    body.push('>');
+                    body.push_str(&inner);
+                    body.push_str("</");
+                    body.push_str(tag);
+                    body.push('>');
+                }
+            }
+            "ImageBlock" => {
+                if let Some(media) = block.get("media")
+                    && let Some(src) = best_nyt_image_url(media)
+                {
+                    let caption = media
+                        .pointer("/caption/text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let credit = media
+                        .get("credit")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let alt = media
+                        .get("altText")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(caption);
+                    let mut figcap = String::new();
+                    if !caption.is_empty() {
+                        figcap.push_str(caption);
+                    }
+                    if !credit.is_empty() {
+                        if !figcap.is_empty() {
+                            figcap.push(' ');
+                        }
+                        figcap.push_str(credit);
+                    }
+                    if !figcap.is_empty() {
+                        body.push_str("<figure><img src=\"");
+                        escaped(src, &mut body);
+                        body.push_str("\" alt=\"");
+                        escaped(alt, &mut body);
+                        body.push_str("\"><figcaption>");
+                        escaped(&figcap, &mut body);
+                        body.push_str("</figcaption></figure>");
+                    } else {
+                        body.push_str("<p><img src=\"");
+                        escaped(src, &mut body);
+                        body.push_str("\" alt=\"");
+                        escaped(alt, &mut body);
+                        body.push_str("\"></p>");
+                    }
+                }
+            }
+            "HeaderBasicBlock" | "Dropzone" => {}
+            _ => {
+                let inner = render_nyt_inlines(block.get("content"));
+                if !inner.trim().is_empty() {
+                    body.push_str("<p>");
+                    body.push_str(&inner);
+                    body.push_str("</p>");
+                }
+            }
+        }
+    }
+    if !substantial(&body) {
+        return None;
+    }
+
+    let title = article
+        .pointer("/headline/default")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| meta_content(document, "og:title"))?;
+    let authors: Vec<String> = article
+        .pointer("/bylines/0/creators")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.get("displayName").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let author = (!authors.is_empty()).then(|| authors.join(", "));
+    let published = article
+        .get("firstPublished")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let summary = article
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut byline = Vec::new();
+    if let Some(a) = &author {
+        byline.push(a.clone());
+    }
+    if let Some(p) = &published {
+        let day = iso_date_prefix(p);
+        if !day.is_empty() {
+            byline.push(day);
+        }
+    }
+
+    let mut metadata = Map::new();
+    if let Some(desc) = summary {
+        metadata.insert("description".into(), desc.into());
+    }
+
+    Some(Article {
+        reader: "nytimes",
+        title,
+        author,
+        published,
+        site: Some("The New York Times".into()),
+        byline,
+        body,
+        metadata,
+        ..Article::default()
+    })
+}
+
+// ---- LeetCode ----------------------------------------------------------
+
+pub(super) fn read_leetcode(document: &Html) -> Option<Article> {
+    let root = document.root_element();
+    let desc = first(root, r#"[data-track-load="description_content"]"#)?;
+    let body = clean_children(desc, Dialect::Plain);
+    if !substantial(&body) {
+        return None;
+    }
+    let raw_title = meta_content(document, "og:title")
+        .or_else(|| text_at(root, "title"))
+        .unwrap_or_else(|| "LeetCode Problem".into());
+    let mut title = raw_title.trim().to_owned();
+    for sep in [
+        " - LeetCode",
+        " – LeetCode",
+        " — LeetCode",
+        " - 力扣（LeetCode）",
+    ] {
+        if let Some(stripped) = title.strip_suffix(sep) {
+            let trimmed = stripped.trim();
+            if !trimmed.is_empty() {
+                title = trimmed.to_owned();
+                break;
+            }
+        }
+    }
+    Some(Article {
+        reader: "leetcode",
+        title,
+        site: Some("LeetCode".into()),
+        body,
+        ..Article::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::formats::html::extract_html;
@@ -666,5 +1042,112 @@ mod tests {
         assert!(!doc.markdown.contains("Main menu"), "{}", doc.markdown);
         assert_eq!(doc.metadata["site"], "Wikipedia");
         assert_eq!(doc.metadata["author"], "Wikipedia");
+    }
+
+    #[test]
+    fn wikipedia_preserves_math_and_drops_small_icons() {
+        let html = r#"<html><head><meta property="og:title" content="Mass–energy equivalence - Wikipedia"></head><body>
+            <h1 id="firstHeading">Mass–energy equivalence</h1>
+            <div id="mw-content-text"><div class="mw-parser-output">
+              <p>Energy obeys <span class="mwe-math-element"><span class="mwe-math-mathml-inline" style="display:none"><math alttext="E=mc^2"><mi>E</mi></math></span><img src="https://wikimedia.org/math.svg" alt="E=mc^2"></span> <img src="https://wikimedia.org/lock.png" width="16" height="16" alt="locked"> in special relativity.</p>
+            </div></div>
+        </body></html>"#;
+        let doc = extract_html(
+            html,
+            Some("https://en.wikipedia.org/wiki/Mass%E2%80%93energy_equivalence"),
+        )
+        .unwrap();
+        assert!(doc.markdown.contains("$E=mc^2$"), "{}", doc.markdown);
+        assert!(!doc.markdown.contains("lock.png"), "{}", doc.markdown);
+    }
+
+    #[test]
+    fn nytimes_preserves_utf8_punctuation_with_trailing_js() {
+        let html = r#"<html><head><script>
+            if (window.__preloadedData) {}
+            window.__preloadedData = {"initialData":{"data":{"article":{"headline":{"default":"“Curly” — Résumé"},"unused":undefined,"sprinkledBody":{"content":[{"__typename":"ParagraphBlock","content":[{"__typename":"TextInline","text":"“Café” — 2026年深度报道。"}]}]}}}}};
+            window.__after = 1;
+        </script></head><body><div id="app">shell</div></body></html>"#;
+        let doc = extract_html(
+            html,
+            Some("https://www.nytimes.com/2026/04/15/world/utf8.html"),
+        )
+        .unwrap();
+        assert!(
+            doc.markdown.contains("# “Curly” — Résumé"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("“Café” — 2026年深度报道。"),
+            "{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
+    fn nytimes_preloaded_data_renders_blocks_inlines_and_best_image_crop() {
+        let html = r#"<html><head><title>NYT</title>
+            <script>window.__preloadedData = {"initialData":{"data":{"article":{"headline":{"default":"The Future of Compilers"},"summary":"A deep look at native toolchains.","firstPublished":"2026-04-15T10:00:00Z","unused":undefined,"bylines":[{"creators":[{"displayName":"Alice Reporter"}]}],"sprinkledBody":{"content":[{"__typename":"HeaderBasicBlock"},{"__typename":"ParagraphBlock","content":[{"__typename":"TextInline","text":"Modern "},{"__typename":"TextInline","text":"compilers","formats":[{"__typename":"BoldFormat"}]},{"__typename":"TextInline","text":" ship faster via "},{"__typename":"TextInline","text":"Rust","formats":[{"__typename":"LinkFormat","url":"https://www.rust-lang.org/"}]}]},{"__typename":"Heading2Block","content":[{"__typename":"TextInline","text":"Key Takeaways"}]},{"__typename":"ImageBlock","media":{"altText":"Server room","caption":{"text":"Build cluster."},"credit":"Photo by Bob","crops":[{"renditions":[{"name":"articleLarge","url":"https://static01.nyt.com/small.jpg"},{"name":"superJumbo","url":"https://static01.nyt.com/jumbo.jpg"}]}]}}]}}}}};</script>
+        </head><body><div id="app">Subscribe to read</div></body></html>"#;
+        let doc = extract_html(
+            html,
+            Some("https://www.nytimes.com/2026/04/15/technology/compilers.html"),
+        )
+        .unwrap();
+        assert!(
+            doc.markdown.starts_with("# The Future of Compilers"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains(
+                "Modern **compilers** ship faster via [Rust](https://www.rust-lang.org/)"
+            ),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("## Key Takeaways"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("https://static01.nyt.com/jumbo.jpg"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("Build cluster. Photo by Bob"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("Subscribe to read"),
+            "{}",
+            doc.markdown
+        );
+        assert_eq!(doc.metadata["author"], "Alice Reporter");
+        assert_eq!(doc.metadata["site"], "The New York Times");
+    }
+
+    #[test]
+    fn leetcode_extracts_description_content_and_cleans_title() {
+        let html = r#"<html><head><meta property="og:title" content="Two Sum - LeetCode"></head><body>
+            <nav>Problems | Contest | Discuss</nav>
+            <div data-track-load="description_content">
+              <p>Given an array of integers <code>nums</code> and an integer <code>target</code>, return indices of the two numbers.</p>
+              <pre>Input: nums = [2,7,11,15], target = 9</pre>
+            </div>
+        </body></html>"#;
+        let doc = extract_html(html, Some("https://leetcode.com/problems/two-sum/")).unwrap();
+        assert!(doc.markdown.starts_with("# Two Sum"), "{}", doc.markdown);
+        assert!(
+            doc.markdown.contains("Given an array of integers `nums`"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("Contest"), "{}", doc.markdown);
+        assert_eq!(doc.metadata["site"], "LeetCode");
     }
 }

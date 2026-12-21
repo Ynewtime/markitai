@@ -14,6 +14,7 @@ use super::{
 use scraper::{ElementRef, Html};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use url::Url;
 
 struct Message {
     author: String,
@@ -150,6 +151,216 @@ fn outermost<'a>(elements: Vec<ElementRef<'a>>) -> Vec<ElementRef<'a>> {
         .collect()
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn format_citation_label(href: &str) -> String {
+    let domain = Url::parse(href)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches("www.").to_owned())
+        })
+        .unwrap_or_else(|| href.to_owned());
+    let Some((_, raw_frag)) = href.split_once("#:~:text=") else {
+        return domain;
+    };
+    let decoded = percent_decode_utf8(raw_frag).replace("%2C", ",");
+    let parts: Vec<&str> = decoded.split(',').collect();
+    let first = parts.first().map(|s| s.trim()).unwrap_or("");
+    if first.is_empty() {
+        domain
+    } else if parts.len() > 1 {
+        format!("{domain} — {first}...")
+    } else {
+        format!("{domain} — {first}")
+    }
+}
+
+fn register_source(sources: &mut Vec<SourceLink>, href: &str) -> usize {
+    if let Some(pos) = sources.iter().position(|s| s.href == href) {
+        return pos + 1;
+    }
+    let label = format_citation_label(href);
+    sources.push(SourceLink {
+        href: href.to_owned(),
+        label,
+    });
+    sources.len()
+}
+
+/// Whether a `<span>` wraps a single ChatGPT inline citation pill
+/// (`<span>...<a href="http..." target="_blank" rel="noopener">short label</a>...</span>`).
+fn chatgpt_citation_pill_href(span: ElementRef<'_>) -> Option<String> {
+    if span.value().name() != "span" {
+        return None;
+    }
+    let sel = super::super::selector(r#"a[href][target="_blank"][rel*="noopener"]"#);
+    let mut anchors = span.select(&sel);
+    let anchor = anchors.next()?;
+    if anchors.next().is_some() {
+        return None;
+    }
+    let href = anchor.value().attribute("href")?.trim();
+    if !(href.starts_with("http://") || href.starts_with("https://")) {
+        return None;
+    }
+    // The span must contain essentially just the citation pill, not surrounding prose.
+    let span_text = text_of(span);
+    let anchor_text = text_of(anchor);
+    if span_text != anchor_text
+        && !span_text.trim().is_empty()
+        && span_text.len() > anchor_text.len() + 4
+    {
+        return None;
+    }
+    Some(href.to_owned())
+}
+
+/// Serialize a ChatGPT message container while replacing inline citation pill
+/// spans in-place with `<sup>[N]</sup>` (leaving regular prose links intact and
+/// skipping hidden/dropped subtrees so phantom sources are never registered).
+fn collect_chatgpt_citations(container: ElementRef<'_>, sources: &mut Vec<SourceLink>) -> String {
+    fn walk(el: ElementRef<'_>, sources: &mut Vec<SourceLink>, out: &mut String, depth: usize) {
+        if depth > super::super::MAX_DEPTH {
+            escaped(&text_of(el), out);
+            return;
+        }
+        for child in el.children() {
+            match child.value() {
+                scraper::Node::Text(t) => escaped(t, out),
+                scraper::Node::Element(v) => {
+                    let Some(child_el) = ElementRef::wrap(child) else {
+                        continue;
+                    };
+                    let name = v.name();
+                    if matches!(name, "h4" | "h5" | "h6") && has_class(child_el, "sr-only") {
+                        continue;
+                    }
+                    if name == "span"
+                        && let Some(href) = chatgpt_citation_pill_href(child_el)
+                    {
+                        let idx = register_source(sources, &href);
+                        out.push_str(&format!("<sup>[{idx}]</sup>"));
+                        continue;
+                    }
+                    if name == "span" && v.attribute("data-state") == Some("closed") {
+                        continue;
+                    }
+                    // If this subtree contains a citation pill, recurse so we replace only
+                    // the pill in-place; otherwise hand off to `sites::Cleaner` for full
+                    // code/math/image/link normalization.
+                    let has_pill = child_el
+                        .select(&super::super::selector(
+                            r#"span a[href][target="_blank"][rel*="noopener"]"#,
+                        ))
+                        .next()
+                        .is_some();
+                    if has_pill && !matches!(name, "pre" | "code" | "script" | "style" | "button") {
+                        out.push('<');
+                        out.push_str(name);
+                        if name == "a"
+                            && let Some(href) = v.attribute("href")
+                        {
+                            out.push_str(" href=\"");
+                            escaped(href.trim(), out);
+                            out.push('"');
+                        }
+                        out.push('>');
+                        walk(child_el, sources, out, depth + 1);
+                        out.push_str("</");
+                        out.push_str(name);
+                        out.push('>');
+                    } else {
+                        out.push_str(&clean_children(
+                            super::super::parse::fragment(&child_el.html()).root_element(),
+                            Dialect::ChatGpt,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = String::new();
+    walk(container, sources, &mut out, 0);
+    out
+}
+
+fn unescape_html_attr(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Collect external `http(s)` links inside Grok assistant bubbles into numbered
+/// `## Sources` entries while keeping readable link text followed by `<sup>[N]</sup>`.
+fn collect_grok_citations(cleaned: &str, sources: &mut Vec<SourceLink>) -> String {
+    let mut out = String::with_capacity(cleaned.len());
+    let mut rest = cleaned;
+    while let Some(start) = rest.find("<a href=\"") {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + "<a href=\"".len()..];
+        let Some(quote_end) = after_prefix.find('"') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let href = &after_prefix[..quote_end];
+        let after_quote = &after_prefix[quote_end + 1..];
+        let Some(tag_end) = after_quote.find('>') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let inner_start = &after_quote[tag_end + 1..];
+        let Some(close_pos) = inner_start.find("</a>") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let link_text = &inner_start[..close_pos];
+        let after_close = &inner_start[close_pos + "</a>".len()..];
+
+        if href.starts_with("http://") || href.starts_with("https://") {
+            let unescaped_href = unescape_html_attr(href);
+            let idx = register_source(sources, &unescaped_href);
+            out.push_str(link_text);
+            out.push_str(&format!("<sup>[{idx}]</sup>"));
+        } else {
+            let consumed = rest.len() - after_close.len();
+            out.push_str(&rest[start..consumed]);
+        }
+        rest = after_close;
+    }
+    out.push_str(rest);
+    out
+}
+
 pub(super) fn read_chatgpt(document: &Html) -> Option<Article> {
     let root = document.root_element();
     let turn_sel = super::super::selector(r#"[data-testid^="conversation-turn-"]"#);
@@ -163,6 +374,7 @@ pub(super) fn read_chatgpt(document: &Html) -> Option<Article> {
     let content_sel = super::super::selector(".markdown, .whitespace-pre-wrap");
 
     let mut messages = Vec::new();
+    let mut sources = Vec::new();
     let mut first_user_text: Option<String> = None;
 
     for turn in &turns {
@@ -201,7 +413,7 @@ pub(super) fn read_chatgpt(document: &Html) -> Option<Article> {
 
         let mut parts = Vec::new();
         if msg_els.is_empty() {
-            let cleaned = clean_children(*turn, Dialect::ChatGpt);
+            let cleaned = collect_chatgpt_citations(*turn, &mut sources);
             if substantial(&cleaned) {
                 parts.push(wrap_paragraphs(&cleaned));
             }
@@ -214,13 +426,13 @@ pub(super) fn read_chatgpt(document: &Html) -> Option<Article> {
                 candidates.extend(msg_el.select(&content_sel));
                 let outer = outermost(candidates);
                 if outer.is_empty() {
-                    let cleaned = clean_children(*msg_el, Dialect::ChatGpt);
+                    let cleaned = collect_chatgpt_citations(*msg_el, &mut sources);
                     if substantial(&cleaned) {
                         parts.push(wrap_paragraphs(&cleaned));
                     }
                 } else {
                     for content_el in outer {
-                        let cleaned = clean_children(content_el, Dialect::ChatGpt);
+                        let cleaned = collect_chatgpt_citations(content_el, &mut sources);
                         if substantial(&cleaned) {
                             parts.push(wrap_paragraphs(&cleaned));
                         }
@@ -253,7 +465,7 @@ pub(super) fn read_chatgpt(document: &Html) -> Option<Article> {
         .or_else(|| first_user_text.as_deref().map(|t| truncate_title(t, 50)))
         .unwrap_or_else(|| "ChatGPT Conversation".into());
 
-    build_conversation("chatgpt", "ChatGPT", title, messages, Vec::new())
+    build_conversation("chatgpt", "ChatGPT", title, messages, sources)
 }
 
 pub(super) fn read_claude(document: &Html) -> Option<Article> {
@@ -269,24 +481,34 @@ pub(super) fn read_claude(document: &Html) -> Option<Article> {
     let mut messages = Vec::new();
     let mut first_user_text: Option<String> = None;
 
+    let md_sel = super::super::selector(".standard-markdown");
     for node in nodes {
         let testid = node.value().attribute("data-testid").unwrap_or("");
-        let (author, body_el) = if testid == "user-message" {
+        let (author, cleaned) = if testid == "user-message" {
             if first_user_text.is_none() {
                 let t = text_of(node);
                 if !t.is_empty() {
                     first_user_text = Some(t);
                 }
             }
-            ("You", node)
+            ("You", clean_children(node, Dialect::Plain))
         } else if testid == "assistant-message" || has_class(node, "font-claude-response") {
-            let inner = first(node, ".standard-markdown").unwrap_or(node);
-            ("Claude", inner)
+            let blocks = outermost(node.select(&md_sel).collect());
+            let html = if blocks.is_empty() {
+                clean_children(node, Dialect::Plain)
+            } else {
+                blocks
+                    .into_iter()
+                    .map(|b| clean_children(b, Dialect::Plain))
+                    .filter(|s| substantial(s))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            ("Claude", html)
         } else {
             continue;
         };
 
-        let cleaned = clean_children(body_el, Dialect::Plain);
         if !substantial(&cleaned) {
             continue;
         }
@@ -393,6 +615,7 @@ pub(super) fn read_grok(document: &Html) -> Option<Article> {
     let containers: Vec<ElementRef<'_>> = root.select(&container_sel).collect();
 
     let mut messages = Vec::new();
+    let mut sources = Vec::new();
     let mut first_user_text: Option<String> = None;
 
     for container in containers {
@@ -418,12 +641,13 @@ pub(super) fn read_grok(document: &Html) -> Option<Article> {
             });
         } else {
             let cleaned = clean_children(bubble, Dialect::Grok);
-            if !substantial(&cleaned) {
+            let with_refs = collect_grok_citations(&cleaned, &mut sources);
+            if !substantial(&with_refs) {
                 continue;
             }
             messages.push(Message {
                 author: "Grok".into(),
-                content_html: wrap_paragraphs(&cleaned),
+                content_html: wrap_paragraphs(&with_refs),
             });
         }
     }
@@ -435,7 +659,7 @@ pub(super) fn read_grok(document: &Html) -> Option<Article> {
         .or_else(|| first_user_text.as_deref().map(|t| truncate_title(t, 50)))
         .unwrap_or_else(|| "Grok Conversation".into());
 
-    build_conversation("grok", "Grok", title, messages, Vec::new())
+    build_conversation("grok", "Grok", title, messages, sources)
 }
 
 #[cfg(test)]
@@ -457,7 +681,7 @@ mod tests {
                 <h6 class="sr-only">ChatGPT said:</h6>
                 <div data-message-author-role="assistant">
                   <div class="markdown">
-                    <p>You can have either one mutable reference or any number of immutable references.</p>
+                    <p>You can have either one mutable reference or any number of immutable references.<span><a href="https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html#:~:text=mutable%20reference" target="_blank" rel="noopener">doc.rust-lang.org</a></span></p>
                     <pre><code class="language-rust">let s = String::from("hi");</code></pre>
                     <span data-state="closed">hidden tooltip</span>
                   </div>
@@ -494,6 +718,19 @@ mod tests {
         assert!(!doc.markdown.contains("hidden tooltip"), "{}", doc.markdown);
         assert_eq!(doc.metadata["site"], "ChatGPT");
         assert_eq!(doc.metadata["message_count"], 2);
+        assert!(doc.markdown.contains("## Sources"), "{}", doc.markdown);
+        assert!(
+            doc.markdown
+                .contains("doc.rust-lang.org — mutable reference"),
+            "{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
+    fn percent_decode_handles_non_ascii_after_percent_without_panicking() {
+        let decoded = super::percent_decode_utf8("50%中%20ok%a中");
+        assert_eq!(decoded, "50%中 ok%a中");
     }
 
     #[test]

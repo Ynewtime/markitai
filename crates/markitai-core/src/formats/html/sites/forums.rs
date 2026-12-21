@@ -3,8 +3,8 @@
 
 use super::super::Attribute;
 use super::{
-    Article, Dialect, clean_children, escaped, first, has_class, iso_from_unix, meta_content,
-    substantial, text_at, text_of,
+    Article, Dialect, clean_children, escaped, first, has_class, meta_content, substantial,
+    text_at, text_of,
 };
 use scraper::{ElementRef, Html};
 use serde_json::Map;
@@ -47,25 +47,31 @@ pub(super) fn iso_date_prefix(raw: &str) -> String {
     }
 }
 
-/// Format an optional relative or absolute link against a base origin.
+/// Format an optional relative or absolute link against a base origin,
+/// normalizing protocol-relative `//` URLs and rejecting non-`http(s)` schemes.
 pub(super) fn resolve_href(href: &str, base: Option<&Url>, default_origin: &str) -> String {
     let trimmed = href.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return trimmed.to_owned();
-    }
-    if let Some(base) = base
+    let candidate = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else if let Some(base) = base
         && let Ok(joined) = base.join(trimmed)
     {
-        return joined.to_string();
-    }
-    if trimmed.starts_with('/') && !default_origin.is_empty() {
+        joined.to_string()
+    } else if trimmed.starts_with('/') && !default_origin.is_empty() {
         format!("{}{trimmed}", default_origin.trim_end_matches('/'))
     } else {
-        trimmed.to_owned()
-    }
+        return String::new();
+    };
+    Url::parse(&candidate)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .map(|u| u.to_string())
+        .unwrap_or_default()
 }
 
 /// Emit a Defuddle-style nested `<blockquote>` comment tree under `<h2>Comments</h2>`.
@@ -192,7 +198,14 @@ fn subreddit_from_url(address: Option<&Url>) -> Option<String> {
 
 fn read_old_reddit(document: &Html, address: Option<&Url>) -> Option<Article> {
     let root = document.root_element();
-    let thing_link = first(root, ".thing.link")?;
+    // Bail on subreddit listing / homepage feeds (multiple `.thing.link` items or no `.commentarea`).
+    first(root, ".commentarea")?;
+    let link_sel = super::super::selector(".thing.link");
+    let mut links = root.select(&link_sel);
+    let thing_link = links.next()?;
+    if links.next().is_some() {
+        return None;
+    }
     let title = text_at(thing_link, "a.title")
         .or_else(|| text_at(root, "h1"))
         .or_else(|| meta_content(document, "og:title"))?;
@@ -286,7 +299,10 @@ fn collect_old_reddit_comments(
             .attribute("data-permalink")
             .map(|p| resolve_href(p, None, "https://reddit.com"))
             .unwrap_or_default();
-        let entry = first(child, ".entry");
+        let entry = child
+            .children()
+            .filter_map(ElementRef::wrap)
+            .find(|el| has_class(*el, "entry"));
         let score = entry
             .and_then(|e| text_at(e, ".tagline .score.unvoted"))
             .unwrap_or_default();
@@ -327,7 +343,13 @@ fn collect_old_reddit_comments(
 
 fn read_shreddit(document: &Html, address: Option<&Url>) -> Option<Article> {
     let root = document.root_element();
-    let post = first(root, "shreddit-post")?;
+    // Bail on multi-post subreddit/homepage feeds so listings aren't truncated to the first post.
+    let post_sel = super::super::selector("shreddit-post");
+    let mut posts = root.select(&post_sel);
+    let post = posts.next()?;
+    if posts.next().is_some() {
+        return None;
+    }
     let title = post
         .value()
         .attribute("post-title")
@@ -542,8 +564,11 @@ pub(super) fn read_discourse(document: &Html, address: Option<&Url>) -> Option<A
         first(post, ".relative-date[data-time]")
             .and_then(|el| el.value().attribute("data-time"))
             .and_then(|raw| raw.trim().parse::<i64>().ok())
-            .and_then(iso_from_unix)
-            .map(|iso| iso_date_prefix(&iso))
+            .and_then(|ts| {
+                let secs = if ts > 100_000_000_000 { ts / 1000 } else { ts };
+                chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+            })
             .or_else(|| {
                 first(post, "time[datetime]")
                     .and_then(|t| t.value().attribute("datetime"))
@@ -637,6 +662,169 @@ pub(super) fn read_discourse(document: &Html, address: Option<&Url>) -> Option<A
         byline,
         body,
         metadata,
+        ..Article::default()
+    })
+}
+
+// ---- LWN.net -----------------------------------------------------------
+
+fn parse_lwn_date(text: &str) -> Option<String> {
+    static LWN_DATE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = LWN_DATE.get_or_init(|| {
+        regex::Regex::new(r"(?:Posted\s+)?(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2}),\s+(\d{4})").unwrap()
+    });
+    let caps = re.captures(text)?;
+    let month = match &caps[1][..3] {
+        "Jan" => "01",
+        "Feb" => "02",
+        "Mar" => "03",
+        "Apr" => "04",
+        "May" => "05",
+        "Jun" => "06",
+        "Jul" => "07",
+        "Aug" => "08",
+        "Sep" => "09",
+        "Oct" => "10",
+        "Nov" => "11",
+        "Dec" => "12",
+        _ => return None,
+    };
+    let day: u32 = caps[2].parse().ok()?;
+    let year: u32 = caps[3].parse().ok()?;
+    Some(format!("{year:04}-{month}-{day:02}"))
+}
+
+fn lwn_direct_summary<'a>(box_el: ElementRef<'a>) -> Option<ElementRef<'a>> {
+    box_el
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|el| el.value().name() == "summary")
+}
+
+pub(super) fn read_lwn(document: &Html) -> Option<Article> {
+    let root = document.root_element();
+    let headline = first(root, ".PageHeadline")?;
+    let article_text = first(root, ".ArticleText")?;
+    let main = first(article_text, "main").unwrap_or(article_text);
+
+    let title = text_at(headline, "h1").or_else(|| meta_content(document, "og:title"))?;
+    let byline_el = first(root, ".Byline");
+    let byline_text = byline_el.map(text_of).unwrap_or_default();
+    let author = byline_el.and_then(|el| text_at(el, "b")).or_else(|| {
+        let after_by = byline_text
+            .split_once("by ")
+            .or_else(|| byline_text.split_once("By "))
+            .map(|(_, rest)| rest)?;
+        let cut = after_by
+            .split(['—', '–', '\n', '(', ';'])
+            .next()
+            .unwrap_or(after_by);
+        let cut = cut.split("Posted").next().unwrap_or(cut);
+        let cut = cut.split(" - ").next().unwrap_or(cut);
+        let cleaned = cut.trim().trim_matches(['.', ',', ':']).trim();
+        (!cleaned.is_empty()).then(|| cleaned.to_owned())
+    });
+    let published = parse_lwn_date(&byline_text);
+
+    let mut body = clean_children(main, Dialect::Lwn);
+
+    // Collect nested `details.CommentBox` discussions across the page (LWN places
+    // them either inside `.ArticleText main` or as siblings right after `.ArticleText`).
+    let box_sel = super::super::selector("details.CommentBox");
+    let mut comments = Vec::new();
+    for comment_box in root.select(&box_sel).take(MAX_COMMENTS) {
+        let depth = comment_box
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .filter(|anc| anc.value().name() == "details" && has_class(*anc, "CommentBox"))
+            .count();
+        let Some(summary) = lwn_direct_summary(comment_box) else {
+            continue;
+        };
+        let Some(poster) = first(summary, ".CommentPoster") else {
+            continue;
+        };
+        let c_author = text_at(poster, "b").unwrap_or_default();
+        let c_url = first(poster, r#"a[href^="/Articles/"]"#)
+            .and_then(|a| a.value().attribute("href"))
+            .map(|h| resolve_href(h, None, "https://lwn.net"))
+            .unwrap_or_default();
+        let c_date = parse_lwn_date(&text_of(poster)).unwrap_or_default();
+
+        let c_title = text_at(summary, "h3.CommentTitle").unwrap_or_default();
+        let parent_title = comment_box
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .find(|anc| anc.value().name() == "details" && has_class(*anc, "CommentBox"))
+            .and_then(lwn_direct_summary)
+            .and_then(|s| text_at(s, "h3.CommentTitle"))
+            .unwrap_or_default();
+
+        let mut content_html = String::new();
+        if !c_title.is_empty() && c_title != parent_title {
+            content_html.push_str("<p><strong>");
+            escaped(&c_title, &mut content_html);
+            content_html.push_str("</strong></p>");
+        }
+        if let Some(formatted) = comment_box
+            .children()
+            .filter_map(ElementRef::wrap)
+            .find(|el| has_class(*el, "FormattedComment"))
+        {
+            content_html.push_str(&clean_children(formatted, Dialect::Plain));
+        } else {
+            for child in comment_box.children().filter_map(ElementRef::wrap) {
+                let name = child.value().name();
+                if matches!(name, "summary" | "details" | "form")
+                    || has_class(child, "CommentReplyButton")
+                    || (name == "a"
+                        && child
+                            .value()
+                            .attribute("name")
+                            .is_some_and(|n| n.starts_with("CommAnchor")))
+                {
+                    continue;
+                }
+                let frag = clean_children(child, Dialect::Plain);
+                if substantial(&frag) {
+                    content_html.push_str(&frag);
+                }
+            }
+        }
+
+        if substantial(&content_html) {
+            comments.push(CommentEntry {
+                author: c_author,
+                date: c_date,
+                score: String::new(),
+                url: c_url,
+                depth,
+                content_html,
+            });
+        }
+    }
+    append_comment_tree(&mut body, "Comments", &comments);
+
+    if !substantial(&body) {
+        return None;
+    }
+
+    let mut byline = Vec::new();
+    if let Some(a) = &author {
+        byline.push(a.clone());
+    }
+    if let Some(p) = &published {
+        byline.push(p.clone());
+    }
+
+    Some(Article {
+        reader: "lwn",
+        title,
+        author,
+        published,
+        site: Some("LWN.net".into()),
+        byline,
+        body,
         ..Article::default()
     })
 }
@@ -777,5 +965,67 @@ mod tests {
         );
         assert_eq!(doc.metadata["site"], "Rust Users Forum");
         assert_eq!(doc.metadata["category"], "help");
+    }
+
+    #[test]
+    fn lwn_article_and_nested_comment_boxes_render_cleanly() {
+        let html = r#"<html><body>
+            <div class="PageHeadline"><h1>Linux Scheduler Improvements</h1></div>
+            <div class="Byline">By Jonathan Corbet — Posted April 8, 2026</div>
+            <div class="ArticleText"><main>
+              <p>The EEVDF scheduler continues to evolve in recent kernels.</p>
+              <details class="CommentBox" open>
+                <summary>
+                  <h3 class="CommentTitle">Latency benefits</h3>
+                  <div class="CommentPoster">Posted April 9, 2026 by <b>kerneldev</b> (<a href="/Articles/1001/">#1001</a>)</div>
+                </summary>
+                <div class="FormattedComment"><p>Interactive desktop latency dropped noticeably.</p></div>
+                <details class="CommentBox" open>
+                  <summary>
+                    <h3 class="CommentTitle">Latency benefits</h3>
+                    <div class="CommentPoster">Posted April 9, 2026 by <b>tester</b> (<a href="/Articles/1002/">#1002</a>)</div>
+                  </summary>
+                  <div class="FormattedComment"><p>Confirmed on audio workloads too.</p></div>
+                </details>
+              </details>
+            </main></div>
+        </body></html>"#;
+        let doc = extract_html(html, Some("https://lwn.net/Articles/1000/")).unwrap();
+        assert!(
+            doc.markdown.starts_with("# Linux Scheduler Improvements"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("EEVDF scheduler continues to evolve"),
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.contains("## Comments"), "{}", doc.markdown);
+        assert!(doc.markdown.contains("**kerneldev**"), "{}", doc.markdown);
+        assert!(
+            doc.markdown.contains("**Latency benefits**"),
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.contains("> > **tester**"), "{}", doc.markdown);
+        assert!(
+            doc.markdown.contains("Confirmed on audio workloads too."),
+            "{}",
+            doc.markdown
+        );
+        assert_eq!(doc.metadata["author"], "Jonathan Corbet");
+        assert_eq!(doc.metadata["site"], "LWN.net");
+    }
+
+    #[test]
+    fn reddit_subreddit_listing_with_multiple_posts_is_not_truncated_to_one() {
+        let html = r#"<html><body>
+            <shreddit-post author="a" post-title="First Post"><div slot="text-body"><p>First body.</p></div></shreddit-post>
+            <shreddit-post author="b" post-title="Second Post"><div slot="text-body"><p>Second body.</p></div></shreddit-post>
+        </body></html>"#;
+        let doc = extract_html(html, Some("https://www.reddit.com/r/rust/")).unwrap();
+        assert!(doc.markdown.contains("First body."), "{}", doc.markdown);
+        assert!(doc.markdown.contains("Second body."), "{}", doc.markdown);
     }
 }

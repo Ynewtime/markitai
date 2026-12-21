@@ -13,10 +13,12 @@ use std::time::Duration;
 use url::Url;
 
 mod bilibili;
+mod c2_wiki;
 mod chain;
 pub(crate) mod cloudflare;
 pub(crate) mod consent;
 mod policy;
+mod reddit;
 mod remote;
 mod shortlinks;
 mod sites;
@@ -61,6 +63,85 @@ pub(crate) fn client(timeout: u64) -> Result<Client> {
 
 fn page_client() -> Result<Client> {
     build_client(crate::trust::page_builder(), 30)
+}
+
+/// Whether same-origin auxiliary enrichment (YouTube/Bilibili transcripts,
+/// C2 Wiki JSON, Reddit same-origin fallback) may fire for `url`.
+/// Refuses non-HTTPS, custom ports, embedded credentials, local-only URLs,
+/// `Level::Open` non-public fetches, and authenticated browser sessions.
+pub(super) fn enrichment_allowed(url: &Url, cfg: &Value, is_browser: bool) -> bool {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || policy::credential_material(url)
+        || public_net::level() == public_net::Level::Open
+    {
+        return false;
+    }
+    if is_browser && browser::identity_configured(cfg) {
+        return false;
+    }
+    let vars: std::collections::HashMap<String, String> = std::env::vars().collect();
+    !policy::local_only(url, cfg, &vars)
+}
+
+/// HTTP client for same-origin auxiliary enrichers: uses `trust::page_builder()`,
+/// preserves the active `public_net` DNS/proxy posture, and re-validates every
+/// redirect hop against both `public_net` and the caller's host allowlist.
+pub(super) fn enrichment_client<F>(timeout: u64, allow_hop: F) -> Result<Client>
+where
+    F: Fn(&Url) -> bool + Send + Sync + 'static,
+{
+    let builder = crate::trust::page_builder()
+        .timeout(Duration::from_secs(timeout))
+        .connect_timeout(Duration::from_secs(timeout))
+        .user_agent(USER_AGENT);
+    let level = public_net::level();
+    let builder = match level {
+        public_net::Level::PublicOnly => public_net::following_client(builder),
+        public_net::Level::PublicHost => public_net::proxied_following_client(builder)?,
+        public_net::Level::Open => crate::proxy::http(builder)?,
+    };
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        let net_ok = match level {
+            public_net::Level::PublicOnly => public_net::url_allowed(target),
+            public_net::Level::PublicHost => public_net::hop_allowed(target, true),
+            public_net::Level::Open => true,
+        };
+        if net_ok && allow_hop(target) {
+            attempt.follow()
+        } else {
+            attempt.error("enrichment redirect refused")
+        }
+    });
+    builder.redirect(policy).build().map_err(request_error)
+}
+
+/// Whether an error from static Reddit fetch is a refusal/throttle suitable for
+/// same-origin `old.reddit.com` / Atom `.rss` fallback (never SSRF refusal or 404).
+fn reddit_error_eligible(err: &Error) -> bool {
+    let Error::Fetch(msg) = err else {
+        return false;
+    };
+    if msg == public_net::PAGE_REFUSED || msg.contains("HTTP 404") || msg.contains("404 Not Found")
+    {
+        return false;
+    }
+    msg.contains("401")
+        || msg.contains("403")
+        || msg.contains("429")
+        || msg.contains("refused")
+        || msg.contains("blocked")
+        || msg.contains("challenge")
+        || msg.contains("login")
+        || msg.contains("sign in")
+        || msg.contains("JavaScript")
+        || msg.contains("no extractable content")
 }
 
 fn build_client(builder: reqwest::blocking::ClientBuilder, timeout: u64) -> Result<Client> {
@@ -1662,11 +1743,16 @@ fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutco
     if let Some(scripts) = x_video_data(&page.final_url, &page.html, cfg) {
         extras.push_str(&scripts);
     }
-    if let Ok(parsed_url) = Url::parse(&page.final_url) {
+    if let Ok(parsed_url) = Url::parse(&page.final_url)
+        && enrichment_allowed(&parsed_url, cfg, true)
+    {
         if let Some(script) = youtube::transcript_script(&parsed_url, &page.html) {
             extras.push_str(&script);
         }
         if let Some(script) = bilibili::video_script(&parsed_url) {
+            extras.push_str(&script);
+        }
+        if let Some(script) = c2_wiki::page_script(&parsed_url) {
             extras.push_str(&script);
         }
     }
@@ -2283,7 +2369,12 @@ const MAX_REFRESHES: usize = 5;
 /// credentials (the request carries none, even to the same origin), and a
 /// bounded number of times. The cache validators of the first response do
 /// not describe the page that was finally read, so none are kept.
-fn follow_meta_refresh(client: &Client, page: &mut StaticPage, defer_pdf: bool) -> Result<()> {
+fn follow_meta_refresh(
+    client: &Client,
+    page: &mut StaticPage,
+    defer_pdf: bool,
+    cfg: &Value,
+) -> Result<()> {
     let mut hops = 0;
     while let Some(target) = page.refresh.take() {
         hops += 1;
@@ -2305,6 +2396,7 @@ fn follow_meta_refresh(client: &Client, page: &mut StaticPage, defer_pdf: bool) 
                     .header(reqwest::header::ACCEPT, STATIC_ACCEPT),
             )?,
             defer_pdf,
+            cfg,
         )?;
         page.etag = None;
         page.last_modified = None;
@@ -2406,14 +2498,38 @@ fn fetch_static(
             }
             // A failed status, unreadable body or unusable extracted page takes
             // the same unconditional path as a failed conditional request.
-            fresh = decode_static(response, defer).ok();
+            fresh = decode_static(response, defer, cfg).ok();
         }
     }
     let mut page = match fresh {
         Some(page) => page,
-        None => decode_static(get_page(&client, url)?, defer)?,
+        None => match get_page(&client, url).and_then(|resp| decode_static(resp, defer, cfg)) {
+            Ok(page) => page,
+            Err(err) => {
+                if reddit_error_eligible(&err)
+                    && enrichment_allowed(url, cfg, false)
+                    && let Some(mut doc) = reddit::fallback_document(url)
+                {
+                    doc.metadata
+                        .insert("fetch_strategy".into(), json!("static"));
+                    StaticPage {
+                        content: FetchContent::Document(doc),
+                        original_attachments: Default::default(),
+                        cache_eligible: true,
+                        final_url: url.to_string(),
+                        etag: None,
+                        last_modified: None,
+                        refresh: None,
+                        html: None,
+                        pdf: None,
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        },
     };
-    follow_meta_refresh(&client, &mut page, defer)?;
+    follow_meta_refresh(&client, &mut page, defer, cfg)?;
     // An X page is stored with its shortlinks' destinations.
     if let FetchContent::Document(document) = &mut page.content
         && Url::parse(&page.final_url).is_ok_and(|url| shortlinks::is_x_page(&url))
@@ -2849,7 +2965,7 @@ fn probe_pdf(
     ))
 }
 
-fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
+fn decode_static(response: Response, defer_pdf: bool, cfg: &Value) -> Result<StaticPage> {
     let response = StaticResponse::read(response)?;
     let kind = response.kind();
     if defer_pdf && kind == StaticKind::Pdf {
@@ -2893,14 +3009,44 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                 return Err(Error::Fetch(message));
             }
             drop(shown);
-            let enriched = youtube::transcript_script(&response.effective_url, &html)
-                .or_else(|| bilibili::video_script(&response.effective_url));
+            let allow_enrich = enrichment_allowed(&response.effective_url, cfg, false);
+            let enriched = if allow_enrich {
+                youtube::transcript_script(&response.effective_url, &html)
+                    .or_else(|| bilibili::video_script(&response.effective_url))
+                    .or_else(|| c2_wiki::page_script(&response.effective_url))
+            } else {
+                None
+            };
             let extracted = match enriched {
                 Some(script) => {
                     let combined = format!("{html}{script}");
                     formats::extract_html(&combined, Some(response.effective_url.as_str()))
                 }
                 None => formats::checked_html(&html, response.effective_url.as_str(), tree),
+            };
+            // On Reddit comments URLs where static SSR served a shell without comments,
+            // try same-origin old.reddit.com / Atom RSS fallback to recover comments.
+            let mut substituted_fallback = false;
+            let extracted = match extracted {
+                Ok(doc)
+                    if allow_enrich
+                        && reddit::is_reddit_comments_url(&response.effective_url)
+                        && !doc.markdown.contains("## Comments") =>
+                {
+                    let thin = text_words(&doc.markdown) < SHORT_PAGE_WORDS;
+                    match reddit::fallback_document(&response.effective_url) {
+                        Some(fb)
+                            if fb.markdown.contains("## Comments")
+                                || (thin
+                                    && text_words(&fb.markdown) > text_words(&doc.markdown)) =>
+                        {
+                            substituted_fallback = true;
+                            Ok(fb)
+                        }
+                        _ => Ok(doc),
+                    }
+                }
+                other => other,
             };
             let words = extracted.as_ref().ok().map(|document| {
                 if !document.markdown.contains("](")
@@ -2934,11 +3080,11 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                 }
                 extracted => extracted?,
             };
-            if short && script_rendered(&html) {
+            if !substituted_fallback && short && script_rendered(&html) {
                 document.warnings.push(JS_SHELL.into());
             }
             document.warnings.extend(decode_warning);
-            if html.len() <= MAX_KEPT_HTML {
+            if !substituted_fallback && html.len() <= MAX_KEPT_HTML {
                 converted_html = Some(html.into_owned());
             }
             document

@@ -777,6 +777,10 @@ fn find_natural_break(pending: &mut Vec<RawSegment>) -> Option<usize> {
     best_idx
 }
 
+fn is_cjk_or_punct(ch: char) -> bool {
+    is_cjk(ch) || matches!(ch as u32, 0x3000..=0x303f | 0xff00..=0xffef)
+}
+
 fn join_segments(segments: &[RawSegment]) -> String {
     let mut out = String::new();
     for seg in segments {
@@ -785,8 +789,8 @@ fn join_segments(segments: &[RawSegment]) -> String {
             continue;
         }
         if !out.is_empty() {
-            let prev_cjk = out.chars().next_back().is_some_and(is_cjk);
-            let next_cjk = text.chars().next().is_some_and(is_cjk);
+            let prev_cjk = out.chars().next_back().is_some_and(is_cjk_or_punct);
+            let next_cjk = text.chars().next().is_some_and(is_cjk_or_punct);
             if !(prev_cjk && next_cjk) {
                 out.push(' ');
             }
@@ -890,7 +894,15 @@ fn merge_sentence_groups_within_turn(groups: Vec<GroupedSegment>) -> Vec<Grouped
     let mut current_is_first = true;
     for next in iter {
         if should_merge_within_turn(&current, &next, current_is_first) {
-            current.text.push(' ');
+            let prev_cjk = current
+                .text
+                .chars()
+                .next_back()
+                .is_some_and(is_cjk_or_punct);
+            let next_cjk = next.text.chars().next().is_some_and(is_cjk_or_punct);
+            if !(prev_cjk && next_cjk) {
+                current.text.push(' ');
+            }
             current.text.push_str(&next.text);
         } else {
             merged.push(current);
