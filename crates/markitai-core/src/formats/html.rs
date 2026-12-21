@@ -19,7 +19,10 @@ mod stream;
 mod svg;
 
 pub(crate) use sites::{bilibili, c2_wiki, clean_plain_fragment, youtube};
-pub(crate) use social::{canonical_status_url, status_address, video_data_scripts};
+pub(crate) use social::{
+    canonical_status_url, encode_x_video_script, extract_x_videos_from_json, status_address,
+    video_data_scripts,
+};
 
 use crate::{Document, Error, Result};
 use facts::{Fact, Facts};

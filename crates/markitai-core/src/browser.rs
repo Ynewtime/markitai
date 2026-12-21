@@ -58,6 +58,10 @@ pub(crate) struct BrowserPage {
     /// What the page showed when the browser took its screenshots (or its
     /// compare screenshots); `None` when it took none.
     pub view: Option<ShotView>,
+    /// Minimal `<script>` carrying verified `(poster, mp4)` pairs captured from
+    /// same-origin X GraphQL responses during this browser load (transient,
+    /// never saved into the Compare HTML snapshot).
+    pub x_video_script: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -841,6 +845,16 @@ fn fetch_page(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let x_video_script = if !html.contains("video/mp4")
+        && Url::parse(&final_url)
+            .ok()
+            .and_then(|parsed| crate::formats::status_address(&parsed))
+            .is_some()
+    {
+        browser.take_x_video_script()
+    } else {
+        None
+    };
     // The page as the screenshots show it, judged with the markup it had
     // then (its widgets and site markers).
     let view = shown.map(|((length, shown_title), blocks)| ShotView {
@@ -859,6 +873,7 @@ fn fetch_page(
         title,
         screenshots,
         view,
+        x_video_script,
         warnings,
     }))
 }

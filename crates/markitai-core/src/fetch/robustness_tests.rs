@@ -586,6 +586,7 @@ fn a_verification_page_the_browser_rendered_is_a_failure_not_a_page() {
         title: "Reddit - Prove your humanity".into(),
         screenshots: Vec::new(),
         view: None,
+        x_video_script: None,
         warnings: Vec::new(),
     };
     let Error::Fetch(message) = browser_outcome(challenge, &cfg).err().unwrap() else {
@@ -602,6 +603,7 @@ fn a_verification_page_the_browser_rendered_is_a_failure_not_a_page() {
         title: "Essay".into(),
         screenshots: Vec::new(),
         view: None,
+        x_video_script: None,
         warnings: Vec::new(),
     };
     assert!(

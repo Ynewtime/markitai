@@ -362,6 +362,196 @@ pub(crate) fn video_data_scripts(html: &str) -> String {
     scripts
 }
 
+fn valid_x_media_url(raw: &str, expected_host: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.host_str() != Some(expected_host)
+    {
+        return None;
+    }
+    Some(parsed.into())
+}
+
+fn is_mp4_video_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|parsed| {
+        parsed
+            .path()
+            .rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.to_ascii_lowercase().ends_with(".mp4"))
+    })
+}
+
+fn best_mp4_variant(variants: &[Value]) -> Option<(u64, String)> {
+    variants
+        .iter()
+        .filter_map(|variant| {
+            let object = variant.as_object()?;
+            let url = valid_x_media_url(object.get("url")?.as_str()?, "video.twimg.com")?;
+            let content_type = object
+                .get("content_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let container = object
+                .get("container")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let is_mp4 = content_type.eq_ignore_ascii_case("video/mp4")
+                || container.eq_ignore_ascii_case("mp4")
+                || (content_type.is_empty() && container.is_empty() && is_mp4_video_url(&url));
+            if !is_mp4 {
+                return None;
+            }
+            let bitrate = object
+                .get("bitrate")
+                .or_else(|| object.get("bit_rate"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            Some((bitrate, url))
+        })
+        .max_by_key(|(bitrate, _)| *bitrate)
+}
+
+fn record_video_candidate(
+    poster: &str,
+    bitrate: u64,
+    video: String,
+    out: &mut HashMap<String, (String, u64, String)>,
+) {
+    const MAX_VIDEOS: usize = 64;
+    let Some(poster) = valid_x_media_url(poster, "pbs.twimg.com") else {
+        return;
+    };
+    let Some(key) = poster_key(&poster) else {
+        return;
+    };
+    if let Some(existing) = out.get_mut(&key) {
+        if bitrate > existing.1 {
+            *existing = (poster, bitrate, video);
+        }
+    } else if out.len() < MAX_VIDEOS {
+        out.insert(key, (poster, bitrate, video));
+    }
+}
+
+fn walk_x_video_json(
+    value: &Value,
+    depth: usize,
+    out: &mut HashMap<String, (String, u64, String)>,
+) {
+    const MAX_DEPTH: usize = 48;
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            // Shape 1: X GraphQL / v1.1 media object (`media_url_https` + `video_info.variants`).
+            if let Some(poster) = map.get("media_url_https").and_then(Value::as_str)
+                && let Some(variants) = map
+                    .get("video_info")
+                    .and_then(|info| info.get("variants"))
+                    .and_then(Value::as_array)
+                && let Some((bitrate, url)) = best_mp4_variant(variants)
+            {
+                record_video_candidate(poster, bitrate, url, out);
+            }
+            // Shape 2: X Article `media_info` (`preview_image.original_img_url` + `variants`).
+            if let Some(poster) = map
+                .get("preview_image")
+                .and_then(|preview| preview.get("original_img_url"))
+                .and_then(Value::as_str)
+                && let Some(variants) = map.get("variants").and_then(Value::as_array)
+                && let Some((bitrate, url)) = best_mp4_variant(variants)
+            {
+                record_video_candidate(poster, bitrate, url, out);
+            }
+            // Shape 3 & 4: Mirror media items (VxTwitter `media_extended` / FxTwitter `media.videos`).
+            if let Some(poster) = map.get("thumbnail_url").and_then(Value::as_str) {
+                let kind = map.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "video" | "gif" | "animated_gif") {
+                    if let Some(formats) = map.get("formats").and_then(Value::as_array)
+                        && let Some((bitrate, url)) = best_mp4_variant(formats)
+                    {
+                        record_video_candidate(poster, bitrate, url, out);
+                    } else if let Some(raw) = map.get("url").and_then(Value::as_str)
+                        && let Some(url) = valid_x_media_url(raw, "video.twimg.com")
+                        && is_mp4_video_url(&url)
+                    {
+                        record_video_candidate(poster, 1, url, out);
+                    }
+                }
+            }
+            for child in map.values() {
+                walk_x_video_json(child, depth + 1, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_x_video_json(item, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract verified `(poster_url, mp4_url)` pairs from X GraphQL, X Article,
+/// VxTwitter, or FxTwitter JSON payloads. Only HTTPS URLs on `pbs.twimg.com`
+/// and `video.twimg.com` are accepted, keeping the highest-bitrate MP4 variant
+/// per poster.
+pub(crate) fn extract_x_videos_from_json(json_text: &str) -> Vec<(String, String)> {
+    let Ok(value) = serde_json::from_str::<Value>(json_text) else {
+        return Vec::new();
+    };
+    let mut found = HashMap::new();
+    walk_x_video_json(&value, 0, &mut found);
+    let mut entries: Vec<(String, (String, String))> = found
+        .into_iter()
+        .map(|(key, (poster, _, video))| (key, (poster, video)))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.into_iter().map(|(_, pair)| pair).collect()
+}
+
+/// Encode verified `(poster_url, mp4_url)` pairs into a minimal `<script>`
+/// block that [`video_files`] consumes without carrying any unrelated GraphQL
+/// or account fields.
+pub(crate) fn encode_x_video_script(pairs: &[(String, String)]) -> Option<String> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for (poster, video) in pairs {
+        let Some(poster) = valid_x_media_url(poster, "pbs.twimg.com") else {
+            continue;
+        };
+        let Some(video) = valid_x_media_url(video, "video.twimg.com") else {
+            continue;
+        };
+        let Some(key) = poster_key(&poster) else {
+            continue;
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        items.push(serde_json::json!({
+            "media_url_https": poster,
+            "video_info": {
+                "variants": [{
+                    "content_type": "video/mp4",
+                    "bitrate": 1,
+                    "url": video,
+                }]
+            }
+        }));
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&items).ok()?.replace('<', "\\u003c");
+    Some(format!("<script>{json}</script>"))
+}
+
 /// Whether `url` is a post photo hosted on X's media CDN
 /// (`https://pbs.twimg.com/media/...`), as distinct from avatars
 /// (`/profile_images/`), banners (`/profile_banners/`), link card thumbnails
@@ -481,11 +671,33 @@ fn media(
             else {
                 continue;
             };
-            if !(in_photo_wrapper(element, post) || is_x_media_image(&photo)) {
-                continue;
-            }
             let key = poster_key(&photo);
             if key.as_deref().is_some_and(|key| posters.contains(key)) {
+                continue;
+            }
+            // When X lazy-loads its player below the fold, the DOM may show
+            // only the poster `<img>` (`amplify_video_thumb/`, etc.) before
+            // mounting `<video>`; match it against `files` so the video stays
+            // playable instead of disappearing.
+            if let Some(ref key) = key
+                && let Some(file) = files.get(key)
+            {
+                if !seen_photos.insert(key.clone()) {
+                    continue;
+                }
+                let label = if file.contains("/tweet_video/") {
+                    "GIF"
+                } else {
+                    "Video"
+                };
+                add(format!(
+                    "[{}]({})",
+                    image_markdown(&photo).replacen("![]", &format!("![{label}]"), 1),
+                    link_destination(file)
+                ));
+                continue;
+            }
+            if !(in_photo_wrapper(element, post) || is_x_media_image(&photo)) {
                 continue;
             }
             if let Some(key) = key
@@ -2251,6 +2463,93 @@ vault/
                 "[![Video](https://pbs.twimg.com/media/VidPoster1?format=jpg&name=medium)](https://video.twimg.com/amplify_video/5/vid/1280x720/clip.mp4)\n\n",
                 "![](https://pbs.twimg.com/media/LastPhoto?format=png&name=orig)",
             )
+        );
+    }
+
+    #[test]
+    fn json_video_extractor_reads_graphql_article_vxtwitter_and_fxtwitter_shapes() {
+        // X GraphQL with video_info BEFORE media_url_https and mixed bitrates + untrusted host.
+        let graphql = r#"{
+            "data": {"tweetResult": {"result": {"legacy": {"extended_entities": {"media": [
+                {
+                    "video_info": {"variants": [
+                        {"content_type": "application/x-mpegURL", "url": "https://video.twimg.com/amplify_video/1/pl/a.m3u8"},
+                        {"bitrate": 256000, "content_type": "video/mp4", "url": "https://video.twimg.com/amplify_video/1/vid/480x270/lo.mp4?tag=29"},
+                        {"bitrate": 99999999, "content_type": "video/mp4", "url": "https://evil.example/hijack.mp4"},
+                        {"bitrate": 2176000, "content_type": "video/mp4", "url": "https://video.twimg.com/amplify_video/1/vid/1280x720/hi.mp4?tag=29"}
+                    ]},
+                    "media_url_https": "https://pbs.twimg.com/amplify_video_thumb/1/img/abc.jpg"
+                }
+            ]}}}}}
+        }"#;
+        assert_eq!(
+            super::extract_x_videos_from_json(graphql),
+            vec![(
+                "https://pbs.twimg.com/amplify_video_thumb/1/img/abc.jpg".into(),
+                "https://video.twimg.com/amplify_video/1/vid/1280x720/hi.mp4?tag=29".into(),
+            )]
+        );
+
+        // X Article media_info with bit_rate spelling.
+        let article_json = r#"{"media_entities":[{"media_info":{
+            "preview_image":{"original_img_url":"https://pbs.twimg.com/amplify_video_thumb/2/img/art.jpg"},
+            "variants":[{"bit_rate":832000,"content_type":"video/mp4","url":"https://video.twimg.com/amplify_video/2/vid/art.mp4"}]
+        }}]}"#;
+        assert_eq!(
+            super::extract_x_videos_from_json(article_json),
+            vec![(
+                "https://pbs.twimg.com/amplify_video_thumb/2/img/art.jpg".into(),
+                "https://video.twimg.com/amplify_video/2/vid/art.mp4".into(),
+            )]
+        );
+
+        // VxTwitter media_extended shape (including GIF).
+        let vx = r#"{"media_extended":[
+            {"type":"video","thumbnail_url":"https://pbs.twimg.com/amplify_video_thumb/3/img/v.jpg","url":"https://video.twimg.com/amplify_video/3/vid/v.mp4"},
+            {"type":"gif","thumbnail_url":"https://pbs.twimg.com/tweet_video_thumb/g3.jpg","url":"https://video.twimg.com/tweet_video/g3.mp4"}
+        ]}"#;
+        assert_eq!(
+            super::extract_x_videos_from_json(vx),
+            vec![
+                (
+                    "https://pbs.twimg.com/amplify_video_thumb/3/img/v.jpg".into(),
+                    "https://video.twimg.com/amplify_video/3/vid/v.mp4".into(),
+                ),
+                (
+                    "https://pbs.twimg.com/tweet_video_thumb/g3.jpg".into(),
+                    "https://video.twimg.com/tweet_video/g3.mp4".into(),
+                ),
+            ]
+        );
+
+        // FxTwitter tweet.media.videos with `container: "mp4"` formats array.
+        let fx = r#"{"tweet":{"media":{"videos":[{
+            "type":"video",
+            "thumbnail_url":"https://pbs.twimg.com/amplify_video_thumb/4/img/fx.jpg",
+            "url":"https://video.twimg.com/amplify_video/4/vid/fallback.mp4",
+            "formats":[
+                {"url":"https://video.twimg.com/amplify_video/4/pl/a.m3u8","container":"m3u8"},
+                {"url":"https://video.twimg.com/amplify_video/4/vid/hd.mp4","bitrate":5000000,"container":"mp4"}
+            ]
+        }]}}}"#;
+        let fx_pairs = super::extract_x_videos_from_json(fx);
+        assert_eq!(
+            fx_pairs,
+            vec![(
+                "https://pbs.twimg.com/amplify_video_thumb/4/img/fx.jpg".into(),
+                "https://video.twimg.com/amplify_video/4/vid/hd.mp4".into(),
+            )]
+        );
+
+        // Encoded script safely escapes `<` and resolves lazy poster `<img>` even without `<video>`.
+        let script = super::encode_x_video_script(&fx_pairs).unwrap();
+        assert!(!script.contains("</script><"), "{script}");
+        let lazy_thumb = r#"<div><img alt="" src="https://pbs.twimg.com/amplify_video_thumb/4/img/fx?format=webp&amp;name=medium"></div>"#;
+        let main = article("ada", "Ada", ID, "Dec 20, 2026", "Lazy clip", lazy_thumb);
+        let doc = extract_html(&format!("{}{script}", page(&main, "")), Some(STATUS)).unwrap();
+        assert_eq!(
+            doc.markdown,
+            "Lazy clip\n\n[![Video](https://pbs.twimg.com/amplify_video_thumb/4/img/fx?format=webp&name=medium)](https://video.twimg.com/amplify_video/4/vid/hd.mp4)"
         );
     }
 }

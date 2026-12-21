@@ -3,6 +3,7 @@ mod public_proxy;
 
 use super::options::Options;
 use crate::{Error, Result};
+use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -16,6 +17,40 @@ use tungstenite::{Message, WebSocket};
 use url::Url;
 
 const MAX_MESSAGE: usize = 140 * 1024 * 1024;
+const MAX_X_VIDEO_RESPONSES: usize = 12;
+const MAX_X_VIDEO_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+fn is_x_video_api_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !matches!(
+        host,
+        "x.com"
+            | "www.x.com"
+            | "api.x.com"
+            | "twitter.com"
+            | "www.twitter.com"
+            | "mobile.twitter.com"
+            | "api.twitter.com"
+    ) {
+        return false;
+    }
+    let path = parsed.path();
+    path.contains("/graphql/")
+        || path.contains("/statuses/")
+        || path.contains("/timeline/conversation/")
+}
 const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
 /// The failure of a Chromium that did not name its debugging port in time.
@@ -298,6 +333,10 @@ pub(super) struct Browser {
     navigation_reply: Option<Value>,
     document_response_seen: bool,
     paused_document: Option<super::download::Response>,
+    // Same-origin X GraphQL/status JSON request IDs observed during this page load,
+    // used to extract video MP4 variants without making an extra network request.
+    x_video_pending: HashSet<String>,
+    x_video_finished: Vec<String>,
 }
 impl Drop for Browser {
     fn drop(&mut self) {
@@ -365,6 +404,8 @@ impl Browser {
             navigation_reply: None,
             document_response_seen: false,
             paused_document: None,
+            x_video_pending: HashSet::new(),
+            x_video_finished: Vec::new(),
         };
         Ok(browser)
     }
@@ -392,6 +433,8 @@ impl Browser {
         self.navigation_reply = None;
         self.document_response_seen = false;
         self.paused_document = None;
+        self.x_video_pending.clear();
+        self.x_video_finished.clear();
         if self.context.is_none() {
             let context = self.call(
                 "Target.createBrowserContext",
@@ -535,6 +578,8 @@ impl Browser {
         self.host_public.clear();
         self.blocked.clear();
         self.in_flight.clear();
+        self.x_video_pending.clear();
+        self.x_video_finished.clear();
         self.main_frame = None;
         self.navigation_reply = None;
         Ok(())
@@ -715,22 +760,60 @@ impl Browser {
                     }
                 }
             }
-            "Network.loadingFinished" | "Network.loadingFailed" => {
+            "Network.loadingFinished" => {
                 if let Some(id) = params["requestId"].as_str() {
                     self.in_flight.remove(id);
                     if self.dom_requests.remove(id) && self.dom_requests.is_empty() {
                         self.dom_quiet_since = Instant::now();
                     }
+                    if self.x_video_pending.remove(id) {
+                        self.x_video_finished.push(id.to_owned());
+                    }
                 }
                 self.last_network_change = Instant::now();
             }
-            "Network.responseReceived" if params["type"].as_str() == Some("Document") => {
-                if self
-                    .main_frame
-                    .as_deref()
-                    .is_none_or(|frame| params["frameId"].as_str() == Some(frame))
-                {
-                    self.status = params.pointer("/response/status").and_then(Value::as_u64);
+            "Network.loadingFailed" => {
+                if let Some(id) = params["requestId"].as_str() {
+                    self.in_flight.remove(id);
+                    if self.dom_requests.remove(id) && self.dom_requests.is_empty() {
+                        self.dom_quiet_since = Instant::now();
+                    }
+                    self.x_video_pending.remove(id);
+                }
+                self.last_network_change = Instant::now();
+            }
+            "Network.responseReceived" => {
+                let kind = params["type"].as_str();
+                if kind == Some("Document") {
+                    if self
+                        .main_frame
+                        .as_deref()
+                        .is_none_or(|frame| params["frameId"].as_str() == Some(frame))
+                    {
+                        self.status = params.pointer("/response/status").and_then(Value::as_u64);
+                    }
+                } else if matches!(kind, Some("XHR" | "Fetch")) {
+                    let status = params
+                        .pointer("/response/status")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let mime = params
+                        .pointer("/response/mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let url = params
+                        .pointer("/response/url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if status == 200
+                        && mime.to_ascii_lowercase().contains("json")
+                        && is_x_video_api_url(url)
+                        && self.x_video_pending.len() + self.x_video_finished.len()
+                            < MAX_X_VIDEO_RESPONSES
+                        && let Some(id) = params["requestId"].as_str()
+                    {
+                        self.x_video_pending.insert(id.to_owned());
+                    }
                 }
             }
             "Page.javascriptDialogOpening" => {
@@ -916,6 +999,97 @@ impl Browser {
             }
         }
     }
+    /// Fetch a single CDP response body without marking the browser unhealthy on
+    /// benign protocol errors (e.g. a body already evicted from Chromium's buffer).
+    fn try_response_body(&mut self, request_id: &str) -> Result<Option<String>> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| failure("Browser operation timed out"))?;
+        self.socket.get_mut().set_write_timeout(Some(remaining))?;
+        let id = self.send("Network.getResponseBody", json!({"requestId": request_id}))?;
+        loop {
+            let remaining = self
+                .deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| failure("Browser operation timed out"))?;
+            self.socket.get_mut().set_read_timeout(Some(remaining))?;
+            let message = self
+                .socket
+                .read()
+                .map_err(|_| failure("Browser operation timed out or connection closed"))?;
+            match message {
+                Message::Text(text) => {
+                    let value = decode(&text)?;
+                    if value["id"].as_u64() == Some(id) {
+                        if value.get("error").is_some() {
+                            return Ok(None);
+                        }
+                        let Some(body) = value.pointer("/result/body").and_then(Value::as_str)
+                        else {
+                            return Ok(None);
+                        };
+                        if value
+                            .pointer("/result/base64Encoded")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                        {
+                            if body.len() > MAX_X_VIDEO_BODY_BYTES * 4 / 3 + 4 {
+                                return Ok(None);
+                            }
+                            let Ok(decoded) =
+                                base64::engine::general_purpose::STANDARD.decode(body)
+                            else {
+                                return Ok(None);
+                            };
+                            if decoded.len() > MAX_X_VIDEO_BODY_BYTES {
+                                return Ok(None);
+                            }
+                            return Ok(String::from_utf8(decoded).ok());
+                        }
+                        if body.len() > MAX_X_VIDEO_BODY_BYTES {
+                            return Ok(None);
+                        }
+                        return Ok(Some(body.to_owned()));
+                    }
+                    self.event(&value)?;
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Close(_) => return Err(failure("Chromium closed its page")),
+                _ => return Err(failure("Unexpected Chromium protocol frame")),
+            }
+        }
+    }
+
+    /// Extract verified X video `(poster, mp4)` pairs from same-origin X GraphQL
+    /// responses already received during this page load.
+    pub fn take_x_video_script(&mut self) -> Option<String> {
+        let mut ids: Vec<String> = std::mem::take(&mut self.x_video_finished);
+        ids.extend(self.x_video_pending.drain());
+        if ids.is_empty() {
+            return None;
+        }
+        let saved_deadline = self.deadline;
+        self.deadline = saved_deadline.min(Instant::now() + Duration::from_secs(3));
+        let mut pairs = Vec::new();
+        for request_id in ids {
+            match self.try_response_body(&request_id) {
+                Ok(Some(body)) => {
+                    if body.contains("video/mp4") && body.contains("media_url_https") {
+                        pairs.extend(crate::formats::extract_x_videos_from_json(&body));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.healthy = false;
+                    break;
+                }
+            }
+        }
+        self.deadline = saved_deadline;
+        crate::formats::encode_x_video_script(&pairs)
+    }
+
     pub fn evaluate(&mut self, expression: &str) -> Result<Value> {
         let timeout = self
             .deadline
@@ -1077,6 +1251,8 @@ mod tests {
                 navigation_reply: None,
                 document_response_seen: false,
                 paused_document: None,
+                x_video_pending: HashSet::new(),
+                x_video_finished: Vec::new(),
             },
             worker,
         )
@@ -1370,5 +1546,110 @@ mod tests {
         std::fs::write(path.join("cookie-state"), b"isolated test state").unwrap();
         drop(profile);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn x_graphql_video_responses_are_captured_and_evicted_bodies_keep_browser_healthy() {
+        use base64::Engine;
+        let graphql_payload = json!({
+            "data": {"tweetResult": {"result": {"legacy": {"extended_entities": {"media": [{
+                "media_url_https": "https://pbs.twimg.com/amplify_video_thumb/99/img/clip.jpg",
+                "video_info": {"variants": [
+                    {"bitrate": 256000, "content_type": "video/mp4", "url": "https://video.twimg.com/amplify_video/99/vid/lo.mp4?tag=29"},
+                    {"bitrate": 2176000, "content_type": "video/mp4", "url": "https://video.twimg.com/amplify_video/99/vid/hi.mp4?tag=29"}
+                ]}
+            }]}}}}}
+        })
+        .to_string();
+        let encoded_payload = base64::engine::general_purpose::STANDARD.encode(&graphql_payload);
+        let (mut browser, worker) = mock(65536, move |mut socket| {
+            // 1. Trigger a dummy call that emits X GraphQL + non-X network events.
+            let ping = receive(&mut socket);
+            // Non-X host should be ignored.
+            send(
+                &mut socket,
+                json!({
+                    "sessionId": "test-session",
+                    "method": "Network.responseReceived",
+                    "params": {
+                        "requestId": "req-other",
+                        "type": "XHR",
+                        "response": {"url": "https://evil.example/graphql/TweetDetail", "status": 200, "mimeType": "application/json"}
+                    }
+                }),
+            );
+            // Evicted X GraphQL request (will answer with protocol error).
+            send(
+                &mut socket,
+                json!({
+                    "sessionId": "test-session",
+                    "method": "Network.responseReceived",
+                    "params": {
+                        "requestId": "req-evicted",
+                        "type": "Fetch",
+                        "response": {"url": "https://x.com/i/api/graphql/abc/TweetDetail", "status": 200, "mimeType": "application/json; charset=utf-8"}
+                    }
+                }),
+            );
+            send(
+                &mut socket,
+                json!({"sessionId": "test-session", "method": "Network.loadingFinished", "params": {"requestId": "req-evicted"}}),
+            );
+            // Valid X GraphQL request returning base64-encoded JSON body.
+            send(
+                &mut socket,
+                json!({
+                    "sessionId": "test-session",
+                    "method": "Network.responseReceived",
+                    "params": {
+                        "requestId": "req-good",
+                        "type": "XHR",
+                        "response": {"url": "https://api.x.com/graphql/xyz/TweetResultByRestId", "status": 200, "mimeType": "application/json"}
+                    }
+                }),
+            );
+            send(
+                &mut socket,
+                json!({"sessionId": "test-session", "method": "Network.loadingFinished", "params": {"requestId": "req-good"}}),
+            );
+            send(&mut socket, json!({"id": ping["id"], "result": {}}));
+
+            // 2. Answer Network.getResponseBody for req-evicted (benign error) and req-good.
+            let body1 = receive(&mut socket);
+            assert_eq!(body1["method"], "Network.getResponseBody");
+            assert_eq!(body1["params"]["requestId"], "req-evicted");
+            send(
+                &mut socket,
+                json!({"id": body1["id"], "error": {"code": -32000, "message": "No resource with given identifier found"}}),
+            );
+
+            let body2 = receive(&mut socket);
+            assert_eq!(body2["method"], "Network.getResponseBody");
+            assert_eq!(body2["params"]["requestId"], "req-good");
+            send(
+                &mut socket,
+                json!({"id": body2["id"], "result": {"body": encoded_payload, "base64Encoded": true}}),
+            );
+            assert_eq!(receive(&mut socket)["method"], "Browser.close");
+        });
+
+        browser.call("Runtime.evaluate", json!({})).unwrap();
+        let script = browser
+            .take_x_video_script()
+            .expect("expected video script from X GraphQL response");
+        assert!(
+            browser.healthy,
+            "evicted response body must not poison pooled browser"
+        );
+        assert!(
+            script.contains("https://video.twimg.com/amplify_video/99/vid/hi.mp4?tag=29"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("lo.mp4"),
+            "should retain highest bitrate only: {script}"
+        );
+        drop(browser);
+        worker.join().unwrap();
     }
 }

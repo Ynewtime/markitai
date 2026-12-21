@@ -378,6 +378,7 @@ fn authenticated_response_classification_keeps_pdf_memory_and_html_output_contra
         title: "Private page".into(),
         screenshots: Vec::new(),
         view: None,
+        x_video_script: None,
         warnings: Vec::new(),
     });
     assert!(matches!(

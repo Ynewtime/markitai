@@ -1035,6 +1035,7 @@ fn fetch_strategies(
     let learn = strategy == "auto" && anonymous;
     let mut learning_unavailable = false;
     let mut learned_route = false;
+    let x_video_mirror = XVideoMirror::default_for(input_credentialed, services);
     // A configured priority, or a policy that is off, decides the order instead.
     if learn
         && explicit_strategy.is_none()
@@ -1043,20 +1044,26 @@ fn fetch_strategies(
     {
         match spa_domains::take_hint(cfg, &url) {
             Ok(true) if capture => {
-                return fetch_browser(source, cfg, capture, output_available, runtime).or_else(
-                    |error| {
-                        past_refusal_with_credentials(
-                            source,
-                            &url,
-                            input_credentialed,
-                            cfg,
-                            output_available,
-                            runtime,
-                            services,
-                            error,
-                        )
-                    },
-                );
+                return fetch_browser(
+                    source,
+                    cfg,
+                    capture,
+                    output_available,
+                    runtime,
+                    Some(x_video_mirror),
+                )
+                .or_else(|error| {
+                    past_refusal_with_credentials(
+                        source,
+                        &url,
+                        input_credentialed,
+                        cfg,
+                        output_available,
+                        runtime,
+                        services,
+                        error,
+                    )
+                });
             }
             Ok(true) => learned_route = true,
             Ok(false) => {}
@@ -1064,12 +1071,24 @@ fn fetch_strategies(
         }
     }
     let mut result = match strategy {
-        "playwright" => fetch_browser(source, cfg, capture, output_available, runtime),
+        "playwright" => fetch_browser(
+            source,
+            cfg,
+            capture,
+            output_available,
+            runtime,
+            Some(x_video_mirror),
+        ),
         // A configured browser identity must not read an anonymous cache entry
         // or send an unauthenticated PDF probe before challenge authentication.
-        "auto" if browser::identity_configured(cfg) => {
-            fetch_browser(source, cfg, capture, output_available, runtime)
-        }
+        "auto" if browser::identity_configured(cfg) => fetch_browser(
+            source,
+            cfg,
+            capture,
+            output_available,
+            runtime,
+            Some(x_video_mirror),
+        ),
         "auto" if capture => match probe_pdf(source, &url, cfg, explicit_strategy, learn)? {
             (Some(outcome), _) => Ok(outcome),
             (None, needs_javascript) => {
@@ -1082,6 +1101,7 @@ fn fetch_strategies(
                     output_available,
                     learn && needs_javascript,
                     runtime,
+                    Some(x_video_mirror),
                 )
                 .or_else(|error| {
                     past_refusal_with_credentials(
@@ -1104,7 +1124,14 @@ fn fetch_strategies(
                 match fetch_static(source, &url, cfg, explicit_strategy, services.defer_pdf) {
                     Err(error) if visual_only(cfg) && browser_quality_failure(&error) => {
                         require_capture_output(cfg, output_available)?;
-                        return fetch_browser(source, cfg, true, output_available, runtime);
+                        return fetch_browser(
+                            source,
+                            cfg,
+                            true,
+                            output_available,
+                            runtime,
+                            Some(x_video_mirror),
+                        );
                     }
                     result => result.map_err(static_javascript_error)?,
                 };
@@ -1454,6 +1481,12 @@ fn chain_after_with_vxtwitter(
             },
             browser_ready: &|| browser_ran || (services.browser_ready)(),
             render: &mut |javascript_said| {
+                let x_video_mirror = XVideoMirror {
+                    vxtwitter_api,
+                    fxtwitter_api: default_fxtwitter_api(),
+                    input_credentialed,
+                    services,
+                };
                 let result = match rendered.take() {
                     Some(failure) => Err(failure),
                     None => fetch_browser_and_learn(
@@ -1464,6 +1497,7 @@ fn chain_after_with_vxtwitter(
                         output_available,
                         learn && javascript_said,
                         runtime,
+                        Some(x_video_mirror),
                     ),
                 };
                 match result {
@@ -1572,6 +1606,7 @@ fn add_learning_warning(outcome: &mut FetchOutcome) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_browser_and_learn(
     source: &str,
     url: &Url,
@@ -1580,6 +1615,7 @@ fn fetch_browser_and_learn(
     output_available: bool,
     learn: bool,
     runtime: Option<&crate::BrowserRuntime>,
+    mirror: Option<XVideoMirror<'_>>,
 ) -> Result<FetchOutcome> {
     let response = browser::fetch_with_runtime(source, cfg, capture, runtime)
         .map_err(|error| browser_failure(source, error))?;
@@ -1587,7 +1623,8 @@ fn fetch_browser_and_learn(
     // has a usable browser representation. PDFs never teach HTML routing.
     let admissible = learn
         && matches!(&response, browser::BrowserResponse::Page(page) if html_rejection(url, &page.html).is_none());
-    let mut outcome = browser_response_outcome(response, cfg, output_available)?;
+    let mut outcome =
+        browser_response_outcome_with_mirror(response, cfg, output_available, mirror)?;
     if admissible
         && matches!(&outcome.content, FetchContent::Document(document) if !document.markdown.trim().is_empty())
         && spa_domains::record_success(cfg, url).is_err()
@@ -1683,24 +1720,36 @@ fn fetch_browser(
     capture: bool,
     output_available: bool,
     runtime: Option<&crate::BrowserRuntime>,
+    mirror: Option<XVideoMirror<'_>>,
 ) -> Result<FetchOutcome> {
-    browser_response_outcome(
+    browser_response_outcome_with_mirror(
         browser::fetch_with_runtime(source, cfg, capture, runtime)
             .map_err(|error| browser_failure(source, error))?,
         cfg,
         output_available,
+        mirror,
     )
 }
 
+#[cfg(test)]
 fn browser_response_outcome(
     response: browser::BrowserResponse,
     cfg: &Value,
     output_available: bool,
 ) -> Result<FetchOutcome> {
+    browser_response_outcome_with_mirror(response, cfg, output_available, None)
+}
+
+fn browser_response_outcome_with_mirror(
+    response: browser::BrowserResponse,
+    cfg: &Value,
+    output_available: bool,
+    mirror: Option<XVideoMirror<'_>>,
+) -> Result<FetchOutcome> {
     match response {
         browser::BrowserResponse::Page(page) => {
             require_capture_output(cfg, output_available)?;
-            browser_outcome(page, cfg)
+            browser_outcome_with_mirror(page, cfg, mirror)
         }
         browser::BrowserResponse::Pdf(pdf) => Ok(FetchOutcome {
             content: FetchContent::Pdf(DownloadedPdf {
@@ -1733,15 +1782,52 @@ fn browser_refusal(page: &browser::BrowserPage) -> Option<String> {
         .or_else(|| shown.error_page())
 }
 
+#[cfg(test)]
 fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutcome> {
+    browser_outcome_with_mirror(page, cfg, None)
+}
+
+fn browser_outcome_with_mirror(
+    page: browser::BrowserPage,
+    cfg: &Value,
+    mirror: Option<XVideoMirror<'_>>,
+) -> Result<FetchOutcome> {
     // Neither its copy nor its screenshot is kept.
     if let Some(message) = browser_refusal(&page) {
         return Err(Error::Fetch(message));
     }
     let visual_only = visual_only(cfg);
     let mut extras = String::new();
-    if let Some(scripts) = x_video_data(&page.final_url, &page.html, cfg) {
+    let mut mirror_video_used = false;
+    // Layer B: same-origin X GraphQL video payloads already observed by the
+    // browser session (zero extra requests, works with or without cookies).
+    if let Some(script) = page.x_video_script.as_deref() {
+        extras.push_str(script);
+    }
+    // Same-origin static SSR fallback when Layer B yielded no MP4 variants.
+    if extras.is_empty()
+        && let Some(scripts) = x_video_data(&page.final_url, &page.html, cfg)
+    {
         extras.push_str(&scripts);
+    }
+    // Layer A: authorized public mirror backfill for missing video direct links
+    // only (preserves Playwright's post text, comments, and Compare snapshot).
+    if extras.is_empty()
+        && has_x_video_placeholder(&page.html)
+        && !page.html.contains("video/mp4")
+        && let Some(mirror) = mirror
+        && let Ok(parsed_url) = Url::parse(&page.final_url)
+        && x_tombstone_fallback_allowed(
+            &parsed_url,
+            mirror.input_credentialed,
+            cfg,
+            mirror.services,
+        )
+        && let Some(script) =
+            x_mirror_video_script(&parsed_url, mirror.vxtwitter_api, mirror.fxtwitter_api)
+    {
+        extras.push_str(&script);
+        mirror_video_used = true;
     }
     if let Ok(parsed_url) = Url::parse(&page.final_url)
         && enrichment_allowed(&parsed_url, cfg, true)
@@ -1790,6 +1876,9 @@ fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutco
         json!(output::redact_url(&page.final_url)),
     );
     document.warnings.extend(page.warnings);
+    if mirror_video_used {
+        document.warnings.push(X_VIDEO_MIRROR_NOTICE.into());
+    }
     Ok(FetchOutcome {
         content: FetchContent::Document(document),
         original_attachments: Default::default(),
@@ -1802,23 +1891,42 @@ fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutco
     })
 }
 
+fn has_x_video_placeholder(html: &str) -> bool {
+    html.contains("<video")
+        || html.contains("amplify_video_thumb/")
+        || html.contains("ext_tw_video_thumb/")
+        || html.contains("tweet_video_thumb/")
+}
+
 /// The video files of an X post the browser drew. Its player streams each
 /// video from a browser-local `blob:` address, and the page's scripts that
 /// named the files are gone once it has run; the post's server-rendered page,
-/// which the static strategy reads, still has them. One request for it,
+/// which the static strategy reads, may still have them. One request for it,
 /// without the browser's identity, bounded in time and size; any failure
-/// leaves the videos as their posters.
+/// leaves the videos as their posters (or delegates to Layer A mirror backfill).
 fn x_video_data(final_url: &str, html: &str, cfg: &Value) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
     const LIMIT: u64 = 8 * 1024 * 1024;
     let url = Url::parse(final_url).ok()?;
     let status = formats::status_address(&url).filter(|status| {
         status.host_str() == Some("x.com") && status.path().contains("/status/")
     })?;
-    if browser::identity_configured(cfg) || !html.contains("<video") || html.contains("video/mp4") {
+    if !enrichment_allowed(&status, cfg, true)
+        || !has_x_video_placeholder(html)
+        || html.contains("video/mp4")
+    {
         return None;
     }
-    let response = client(15)
-        .ok()?
+    let client = enrichment_client(15, |hop| {
+        hop.scheme() == "https"
+            && hop.host_str().is_some_and(|h| {
+                matches!(h, "x.com" | "www.x.com" | "twitter.com" | "www.twitter.com")
+            })
+    })
+    .ok()?;
+    let response = client
         .get(status)
         .header(reqwest::header::ACCEPT, "text/html")
         .send()
@@ -1833,8 +1941,10 @@ fn x_video_data(final_url: &str, html: &str, cfg: &Value) -> Option<String> {
 }
 
 const VXTWITTER_API: &str = "https://api.vxtwitter.com";
+const FXTWITTER_API: &str = "https://api.fxtwitter.com";
 const VXTWITTER_MAX_RESPONSE: u64 = 4 << 20;
 const VXTWITTER_NOTICE: &str = "X gated this post behind a login prompt, so it was read via the public X mirror (api.vxtwitter.com). Set fetch.remote_consent: never or pass --no-remote-fetch to disable external fallbacks.";
+const X_VIDEO_MIRROR_NOTICE: &str = "X video direct links were resolved via public X mirror fallback because the page omitted MP4 streams. Set fetch.remote_consent: never or pass --no-remote-fetch to disable external fallbacks.";
 
 /// Base API for the public X tombstone mirror; disabled in unit tests so tests
 /// never reach the real network (unit tests pass a loopback origin explicitly).
@@ -1844,6 +1954,90 @@ fn default_vxtwitter_api() -> Option<&'static str> {
     } else {
         Some(VXTWITTER_API)
     }
+}
+
+/// Secondary public X mirror API (FxTwitter) for Layer A video-link backfill;
+/// disabled in unit tests unless supplied explicitly.
+fn default_fxtwitter_api() -> Option<&'static str> {
+    if cfg!(test) {
+        None
+    } else {
+        Some(FXTWITTER_API)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct XVideoMirror<'a> {
+    vxtwitter_api: Option<&'a str>,
+    fxtwitter_api: Option<&'a str>,
+    input_credentialed: bool,
+    services: &'a Services<'a>,
+}
+
+impl<'a> XVideoMirror<'a> {
+    fn default_for(input_credentialed: bool, services: &'a Services<'a>) -> Self {
+        Self {
+            vxtwitter_api: default_vxtwitter_api(),
+            fxtwitter_api: default_fxtwitter_api(),
+            input_credentialed,
+            services,
+        }
+    }
+}
+
+/// Fetch missing X video `(poster, mp4)` direct links from an authorized public
+/// X mirror (`api.vxtwitter.com`, falling back to `api.fxtwitter.com`). Never
+/// alters post text, comments, or the stored Compare snapshot.
+fn x_mirror_video_script(
+    url: &Url,
+    vxtwitter_api: Option<&str>,
+    fxtwitter_api: Option<&str>,
+) -> Option<String> {
+    for base_api in [vxtwitter_api, fxtwitter_api].into_iter().flatten() {
+        if let Some(script) = fetch_x_mirror_video_script(base_api, url) {
+            return Some(script);
+        }
+    }
+    None
+}
+
+fn fetch_x_mirror_video_script(base_api: &str, url: &Url) -> Option<String> {
+    let (user, id) = x_status_parts(url)?;
+    let endpoint = Url::parse(&format!(
+        "{}/{user}/status/{id}",
+        base_api.trim_end_matches('/')
+    ))
+    .ok()?;
+    let expected_scheme = endpoint.scheme().to_owned();
+    if expected_scheme != "https" && !(cfg!(test) && expected_scheme == "http") {
+        return None;
+    }
+    let expected_host = endpoint.host_str()?.to_owned();
+    let expected_port = endpoint.port();
+    let client = enrichment_client(10, move |hop| {
+        hop.scheme() == expected_scheme
+            && hop.port() == expected_port
+            && hop
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&expected_host))
+    })
+    .ok()?;
+    let response = client
+        .get(endpoint)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(VXTWITTER_MAX_RESPONSE)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let pairs = formats::extract_x_videos_from_json(&text);
+    formats::encode_x_video_script(&pairs)
 }
 
 /// The `(user, id)` of a canonical X `/status/<id>` URL; `None` for `/article/`
@@ -3587,6 +3781,7 @@ mod tests {
             title: "Result".into(),
             screenshots: Vec::new(),
             view: None,
+            x_video_script: None,
             warnings: Vec::new(),
         };
         let mut result = browser_outcome(page, &cfg).unwrap();
@@ -5163,6 +5358,137 @@ mod cache_tests {
             err.to_string().contains(public_net::PAGE_REFUSED),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn x_video_layers_b_and_a_precedence_fallback_and_privacy_gates() {
+        let post_html = concat!(
+            r#"<html><head><title>Ada on X</title></head><body><main><article>"#,
+            r#"<div><a href="/ada"><div>Ada</div></a><a href="/ada"><span>@ada</span></a></div>"#,
+            r#"<div dir="auto">Demo clip</div>"#,
+            r#"<div><video poster="https://pbs.twimg.com/amplify_video_thumb/42/img/clip?format=webp&amp;name=medium" src="blob:https://x.com/dead"></video></div>"#,
+            r#"<div><a href="/ada/status/2134597610761805880">Dec 20, 2026</a></div>"#,
+            r#"<div data-engagement-action="like"><button>10</button></div>"#,
+            r#"</article><article>"#,
+            r#"<div><a href="/bob"><div>Bob</div></a><a href="/bob"><span>@bob</span></a></div>"#,
+            r#"<div dir="auto">Great video!</div>"#,
+            r#"<div><a href="/bob/status/2134597610761805881">Dec 20, 2026</a></div>"#,
+            r#"<div data-engagement-action="like"><button>2</button></div>"#,
+            r#"</article></main></body></html>"#,
+        );
+        let post_url = "https://x.com/ada/status/2134597610761805880";
+        let make_page = |cdp_script: Option<String>| browser::BrowserPage {
+            html: post_html.into(),
+            final_url: post_url.into(),
+            title: "Ada on X".into(),
+            screenshots: Vec::new(),
+            view: None,
+            x_video_script: cdp_script,
+            warnings: Vec::new(),
+        };
+        let mut services = Services::production();
+        services.public_dns = |_| Ok(());
+
+        // 1. Layer B (CDP) wins: zero mirror requests, no mirror notice, comments and snapshot preserved.
+        let vx_unused = Server::new(vec![]);
+        let cdp_script = formats::encode_x_video_script(&[(
+            "https://pbs.twimg.com/amplify_video_thumb/42/img/clip.jpg".into(),
+            "https://video.twimg.com/amplify_video/42/vid/cdp.mp4?tag=29".into(),
+        )]);
+        let cfg = config::defaults();
+        let outcome = browser_outcome_with_mirror(
+            make_page(cdp_script),
+            &cfg,
+            Some(XVideoMirror {
+                vxtwitter_api: Some(&vx_unused.url("")),
+                fxtwitter_api: None,
+                input_credentialed: false,
+                services: &services,
+            }),
+        )
+        .unwrap();
+        assert!(vx_unused.requests().is_empty(), "Layer B must skip mirror");
+        assert!(
+            outcome
+                .document()
+                .markdown
+                .contains("[![Video](https://pbs.twimg.com/amplify_video_thumb/42/img/clip?format=webp&name=medium)](https://video.twimg.com/amplify_video/42/vid/cdp.mp4?tag=29)"),
+            "{}",
+            outcome.document().markdown
+        );
+        assert!(outcome.document().markdown.contains("## Comments"));
+        assert!(
+            !outcome
+                .document()
+                .warnings
+                .iter()
+                .any(|w| w.contains("mirror"))
+        );
+        assert_eq!(outcome.html.as_deref(), Some(post_html));
+
+        // 2. Layer B absent -> Layer A falls back from failing VxTwitter to FxTwitter,
+        //    backfilling ONLY the MP4 link while keeping Playwright text, comments, and snapshot.
+        let vx_fail = Server::new(vec![Reply::text("down").status(503)]);
+        let fx_ok = Server::new(vec![
+            Reply::text(
+                r#"{"tweet":{"media":{"videos":[{"type":"video","thumbnail_url":"https://pbs.twimg.com/amplify_video_thumb/42/img/clip.jpg","formats":[{"url":"https://video.twimg.com/amplify_video/42/vid/fx-hd.mp4","bitrate":3000000,"container":"mp4"}]}]}}}"#,
+            )
+            .header("Content-Type", "application/json"),
+        ]);
+        let outcome = browser_outcome_with_mirror(
+            make_page(None),
+            &cfg,
+            Some(XVideoMirror {
+                vxtwitter_api: Some(&vx_fail.url("")),
+                fxtwitter_api: Some(&fx_ok.url("")),
+                input_credentialed: false,
+                services: &services,
+            }),
+        )
+        .unwrap();
+        assert_eq!(vx_fail.requests().len(), 1);
+        assert_eq!(fx_ok.requests().len(), 1);
+        assert!(
+            outcome
+                .document()
+                .markdown
+                .contains("[![Video](https://pbs.twimg.com/amplify_video_thumb/42/img/clip?format=webp&name=medium)](https://video.twimg.com/amplify_video/42/vid/fx-hd.mp4)"),
+            "{}",
+            outcome.document().markdown
+        );
+        assert!(outcome.document().markdown.contains("Great video!"));
+        assert!(
+            outcome
+                .document()
+                .warnings
+                .iter()
+                .any(|w| w == X_VIDEO_MIRROR_NOTICE)
+        );
+        assert_eq!(outcome.html.as_deref(), Some(post_html));
+
+        // 3. Privacy opt-out (`fetch.remote_consent: never`) blocks Layer A completely.
+        let mut no_remote_cfg = config::defaults();
+        no_remote_cfg["fetch"]["remote_consent"] = json!("never");
+        let vx_blocked = Server::new(vec![]);
+        let outcome = browser_outcome_with_mirror(
+            make_page(None),
+            &no_remote_cfg,
+            Some(XVideoMirror {
+                vxtwitter_api: Some(&vx_blocked.url("")),
+                fxtwitter_api: None,
+                input_credentialed: false,
+                services: &services,
+            }),
+        )
+        .unwrap();
+        assert!(vx_blocked.requests().is_empty());
+        assert!(
+            outcome
+                .document()
+                .markdown
+                .contains("![Video](https://pbs.twimg.com/amplify_video_thumb/42/img/clip?format=webp&name=medium)")
+        );
+        assert!(!outcome.document().markdown.contains("video.twimg.com"));
     }
 }
 
