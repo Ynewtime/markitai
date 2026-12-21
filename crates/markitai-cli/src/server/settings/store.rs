@@ -202,7 +202,7 @@ impl Store {
         let providers = list(&document, "providers")
             .unwrap_or_else(|| list(&base, "providers").unwrap_or_default());
         let detected = Vec::new();
-        let next = build(
+        let mut next = build(
             &data.cfg,
             &models,
             &providers,
@@ -210,6 +210,12 @@ impl Store {
             self.source.origin == PROJECT,
         )
         .map_err(refused)?;
+        if let Some(retention) = base.pointer("/history/retention_days").cloned() {
+            if !next["history"].is_object() {
+                next["history"] = json!({});
+            }
+            next["history"]["retention_days"] = retention;
+        }
         let bytes = saved.into_bytes();
         let durable = save_bytes(&self.source.path, &bytes, original.as_deref())?;
         data.cfg = Arc::new(next);

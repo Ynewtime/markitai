@@ -60,6 +60,11 @@ def main() -> None:
         "reasoning_effort": {"anyOf": [{"enum": efforts, "type": "string"}, {"type": "null"}], "default": None},
         **{key: params[key] for key in list(params)[list(params).index("max_tokens") + 1 :]},
     }
+    # Rust-only serve job history retention (days, or null to keep until deleted).
+    schema["$defs"]["HistoryConfig"]["properties"]["retention_days"] = {
+        "anyOf": [{"maximum": 3650, "minimum": 1, "type": "integer"}, {"type": "null"}],
+        "default": 7,
+    }
     # Rust-only update check (`markitai update`, the new-version notice).
     schema["$defs"] = dict(sorted({**schema["$defs"], "UpdateConfig": {
         "properties": {"check": {"default": True, "type": "boolean"}}, "type": "object",
@@ -69,6 +74,7 @@ def main() -> None:
     defaults["output"]["page_markers"] = False
     defaults["output"]["format"] = "markdown"
     defaults["output"]["text_only"] = False
+    defaults["history"]["retention_days"] = 7
     defaults["update"] = {"check": True}
 
     root = Path(__file__).resolve().parents[1]

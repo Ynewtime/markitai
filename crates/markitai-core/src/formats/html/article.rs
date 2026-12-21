@@ -519,6 +519,286 @@ fn unlinked_text(element: ElementRef<'_>) -> bool {
     })
 }
 
+/// Screen-reader link annotations like `(opens in a new tab)` or `external link`
+/// inside an `<a>` tag.
+fn link_annotation(element: ElementRef<'_>) -> bool {
+    if !super::screen_reader_label(element)
+        || !element
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|ancestor| ancestor.value().name() == "a")
+    {
+        return false;
+    }
+    let raw: String = element.text().collect();
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | '-' | '–' | '—' | ':')
+        })
+        .trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    let norm: String = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "opens in new tab"
+            | "opens in a new tab"
+            | "link opens in new tab"
+            | "link opens in a new tab"
+            | "opens in new window"
+            | "opens in a new window"
+            | "link opens in new window"
+            | "link opens in a new window"
+            | "new tab"
+            | "new window"
+            | "external"
+            | "external link"
+            | "external site"
+            | "external website"
+    )
+}
+
+/// Skip-to-content or back-to-top utility anchor (`<a href="#main-content">Skip to main content</a>`).
+fn skip_link(element: ElementRef<'_>) -> bool {
+    if element.value().name() != "a" {
+        return false;
+    }
+    let Some(href) = element.value().attribute("href").map(str::trim) else {
+        return false;
+    };
+    let lower_href = href.to_ascii_lowercase();
+    if !matches!(
+        lower_href.as_str(),
+        "#top"
+            | "#content"
+            | "#main"
+            | "#main-content"
+            | "#site-content"
+            | "#page-header"
+            | "#skip-to-content"
+            | "#primary"
+    ) {
+        return false;
+    }
+    let text = element
+        .text()
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if text.is_empty() || text.split_whitespace().count() > 6 {
+        return false;
+    }
+    text.starts_with("skip to ")
+        || text.starts_with("jump to ")
+        || matches!(
+            text.as_str(),
+            "back to top" | "return to top" | "go to top" | "top" | "scroll to top"
+        )
+}
+
+/// Whether `element` contains any document-body block that should never be
+/// stripped as a breadcrumb/pagination/boilerplate leaf.
+fn has_body_block(element: ElementRef<'_>) -> bool {
+    element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|node| {
+            matches!(
+                node.value().name(),
+                "h1" | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "p"
+                    | "table"
+                    | "pre"
+                    | "blockquote"
+                    | "article"
+                    | "img"
+                    | "picture"
+                    | "video"
+                    | "figure"
+                    | "math"
+            )
+        })
+}
+
+/// Breadcrumb navigation bar (`<ads-breadcrumbs>`, Schema.org `BreadcrumbList`,
+/// `[aria-label*="breadcrumb"]`, or `.breadcrumb`/`.breadcrumbs` list without body blocks).
+fn breadcrumb_bar(element: ElementRef<'_>) -> bool {
+    let tag = element.value().name();
+    if tag == "ads-breadcrumbs" {
+        return !has_body_block(element) && words(element) <= 40;
+    }
+    if !matches!(tag, "nav" | "div" | "ol" | "ul" | "section") {
+        return false;
+    }
+    let is_schema = element
+        .value()
+        .attribute("itemtype")
+        .is_some_and(|v| v.to_ascii_lowercase().ends_with("breadcrumblist"));
+    let is_aria = element
+        .value()
+        .attribute("aria-label")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("breadcrumb"));
+    let is_named = element
+        .value()
+        .attribute("class")
+        .into_iter()
+        .flat_map(str::split_ascii_whitespace)
+        .chain(element.value().attribute("id"))
+        .any(|w| w.eq_ignore_ascii_case("breadcrumb") || w.eq_ignore_ascii_case("breadcrumbs"));
+    if !(is_schema || is_aria || is_named) {
+        return false;
+    }
+    !has_body_block(element)
+        && words(element) <= 40
+        && element
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|node| node.value().name() == "a")
+}
+
+/// Pagination strip (`.pagination`, `.pager`, `[aria-label*="pagination"]`) without body blocks.
+fn pagination_bar(element: ElementRef<'_>) -> bool {
+    if !matches!(
+        element.value().name(),
+        "nav" | "div" | "section" | "ul" | "ol"
+    ) {
+        return false;
+    }
+    let is_aria = element
+        .value()
+        .attribute("aria-label")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("pagination"));
+    let is_named = element
+        .value()
+        .attribute("class")
+        .into_iter()
+        .flat_map(str::split_ascii_whitespace)
+        .chain(element.value().attribute("id"))
+        .any(|w| {
+            [
+                "pagination",
+                "pager",
+                "page-navigation",
+                "post-navigation",
+                "posts-navigation",
+                "nav-links",
+            ]
+            .iter()
+            .any(|name| w.eq_ignore_ascii_case(name))
+        });
+    if !(is_aria || is_named) {
+        return false;
+    }
+    !has_body_block(element)
+        && words(element) <= 40
+        && element
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|node| node.value().name() == "a")
+}
+
+/// Pure UI boilerplate leaf (adapted from Defuddle's `content-patterns.ts`):
+/// standalone "Loading...", "Leave a reply", "Copy link", or bare social counter ("42 Likes").
+fn boilerplate_ui_leaf(element: ElementRef<'_>) -> bool {
+    if !matches!(element.value().name(), "p" | "div" | "span") {
+        return false;
+    }
+    if element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|node| {
+            matches!(
+                node.value().name(),
+                "a" | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "p"
+                    | "ul"
+                    | "ol"
+                    | "table"
+                    | "pre"
+                    | "code"
+                    | "blockquote"
+                    | "img"
+                    | "picture"
+                    | "video"
+                    | "figure"
+                    | "article"
+                    | "section"
+                    | "math"
+            )
+        })
+    {
+        return false;
+    }
+    let raw: String = element.text().collect();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    let norm = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if matches!(
+        norm.as_str(),
+        "loading..."
+            | "loading…"
+            | "leave a comment"
+            | "leave a reply"
+            | "share this article"
+            | "share this post"
+            | "copy link"
+            | "copied!"
+            | "copied to clipboard"
+            | "sign in to comment"
+            | "log in to comment"
+    ) {
+        return true;
+    }
+    // Pure social engagement counter: `<digits> likes|comments|shares|retweets|reposts|restacks`.
+    let mut parts = norm.split_whitespace();
+    if let (Some(num), Some(unit), None) = (parts.next(), parts.next(), parts.next())
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b',')
+        && matches!(
+            unit,
+            "like"
+                | "likes"
+                | "comment"
+                | "comments"
+                | "share"
+                | "shares"
+                | "retweet"
+                | "retweets"
+                | "repost"
+                | "reposts"
+                | "restack"
+                | "restacks"
+        )
+    {
+        return true;
+    }
+    false
+}
+
 fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     if hidden_class(element) && !contains_math(element) {
         return true;
@@ -526,6 +806,20 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     // A tooltip labels a control (a download button's "Save"); it is not text.
     let value = element.value();
     let tag_name = value.name();
+    // Visually-hidden landmark subheadings (e.g. GitHub's `<h2 class="prc-src-InternalVisuallyHidden-...">Repository navigation</h2>`,
+    // `<h2 class="sr-only">Footer navigation</h2>`) are navigation landmarks, never article headings.
+    if matches!(tag_name, "h2" | "h3" | "h4" | "h5" | "h6")
+        && super::screen_reader_label(element)
+        && !contains_math(element)
+    {
+        return true;
+    }
+    if link_annotation(element) || skip_link(element) || boilerplate_ui_leaf(element) {
+        return true;
+    }
+    if breadcrumb_bar(element) {
+        return true;
+    }
     let mut role_attr = None;
     let mut has_popover = false;
     let mut class_attr = None;
@@ -641,6 +935,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
         || share_bar(element)
         || promo_box(element)
         || subscription_dialog(element)
+        || pagination_bar(element)
     {
         return true;
     }
@@ -656,6 +951,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             "jp-relatedposts",
             "newsletter-signup",
             "newsletter-form",
+            "newsletter-box",
             "subscribe-widget",
             "subscription-widget",
             "subscription-widget-wrap",
@@ -664,6 +960,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             "subscribe-form",
             "cta-section",
             "share-buttons",
+            "share-bar",
             "social-share",
             "sharing-buttons",
             "post-share",
@@ -671,6 +968,11 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             "article-share",
             "cookie-banner",
             "cookie-consent-banner",
+            "cookie-notice",
+            "cookie-consent",
+            "gdpr-banner",
+            "js-clipboard-copy",
+            "zeroclipboard-container",
             // GitHub's (Primer) page sidebar: assignees, labels,
             // notifications and sign-up prompts beside an issue.
             "Layout-sidebar",
@@ -1893,5 +2195,31 @@ mod tests {
         assert!(!excluded(element(&document, "#toc")));
         assert!(!excluded(element(&document, ".comments")));
         assert!(excluded(element(&document, ".toc-container")));
+    }
+
+    #[test]
+    fn defuddle_inspired_chrome_prunes_breadcrumbs_pagination_skip_links_and_ui_leaves() {
+        let document = Html::parse_document(
+            r##"<body>
+                <a id="skip" href="#main-content">Skip to main content</a>
+                <a id="real-anchor" href="#main-content">Read the main architecture notes</a>
+                <nav id="crumb" aria-label="Breadcrumb"><ol><li><a href="/">Home</a></li><li><a href="/docs">Docs</a></li></ol></nav>
+                <div id="pager" class="pagination"><a href="/p/1">Previous</a><a href="/p/3">Next</a></div>
+                <div id="prose-pager" class="pagination"><p>Pagination algorithms divide results into pages.</p><a href="/docs">See docs</a></div>
+                <p id="loading">Loading...</p>
+                <span id="likes">42 Likes</span>
+                <p id="prose-likes">The article received 42 likes from readers.</p>
+                <div id="copy" class="js-clipboard-copy">Copy</div>
+            </body>"##,
+        );
+        assert!(excluded(element(&document, "#skip")));
+        assert!(!excluded(element(&document, "#real-anchor")));
+        assert!(excluded(element(&document, "#crumb")));
+        assert!(excluded(element(&document, "#pager")));
+        assert!(!excluded(element(&document, "#prose-pager")));
+        assert!(excluded(element(&document, "#loading")));
+        assert!(excluded(element(&document, "#likes")));
+        assert!(!excluded(element(&document, "#prose-likes")));
+        assert!(excluded(element(&document, "#copy")));
     }
 }

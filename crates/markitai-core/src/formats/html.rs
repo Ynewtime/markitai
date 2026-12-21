@@ -18,6 +18,7 @@ mod srcset;
 mod stream;
 mod svg;
 
+pub(crate) use sites::youtube;
 pub(crate) use social::{canonical_status_url, status_address, video_data_scripts};
 
 use crate::{Document, Error, Result};
@@ -1067,6 +1068,11 @@ fn hidden_inline_style(style: &str) -> bool {
 
 fn is_hidden(element: ElementRef<'_>) -> bool {
     let value = element.value();
+    // By the HTML UA stylesheet (`dialog:not([open]) { display: none }`),
+    // a closed native `<dialog>` is never rendered.
+    if value.name() == "dialog" && value.attribute("open").is_none() {
+        return true;
+    }
     if value.attrs.is_empty() {
         return false;
     }
@@ -3564,7 +3570,7 @@ fn blank_paragraph(element: ElementRef<'_>) -> bool {
 /// Whether an element is text drawn for screen readers only (`visually-hidden`,
 /// `sr-only`, `screen-reader-text`, a CSS module's `…-VisuallyHidden`): the
 /// label of what follows (`Published`, `By`), kept as the page's text.
-fn screen_reader_label(element: ElementRef<'_>) -> bool {
+pub(super) fn screen_reader_label(element: ElementRef<'_>) -> bool {
     let Some(classes) = element.value().attribute("class") else {
         return false;
     };
@@ -3583,6 +3589,11 @@ fn screen_reader_label(element: ElementRef<'_>) -> bool {
                     .as_bytes()
                     .windows("visuallyhidden".len())
                     .any(|window| window.eq_ignore_ascii_case(b"visuallyhidden")))
+            || (class.len() >= "sronly".len()
+                && class
+                    .as_bytes()
+                    .windows("sronly".len())
+                    .any(|window| window.eq_ignore_ascii_case(b"sronly")))
     })
 }
 
@@ -5959,9 +5970,9 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
     } else if let Some(page) = hacker_news::page(&document, &landmarks, base.as_ref())? {
         metadata.extend(page.metadata);
         page.markdown
-    } else if let Some(issue) = github::issue(&landmarks, base.as_ref())? {
-        metadata.extend(issue.metadata);
-        issue.markdown
+    } else if let Some(gh) = github::page(&document, &landmarks, base.as_ref())? {
+        metadata.extend(gh.metadata);
+        gh.markdown
     } else {
         let mut body = without_repeated_blocks(render_with_footnotes(
             root,

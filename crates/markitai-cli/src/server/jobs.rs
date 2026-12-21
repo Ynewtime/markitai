@@ -395,7 +395,8 @@ pub(super) fn reserve_outputs(items: &[Item]) -> HashMap<String, String> {
 /// A registered job; one whose retention has ended is already gone.
 pub(super) fn get(state: &State, id: &str) -> ApiResult<Arc<Job>> {
     let job = state.jobs.lock().unwrap().get(id).cloned();
-    job.filter(|job| !super::retention::expired(job, std::time::SystemTime::now()))
+    let retention_days = super::retention::days(&state.settings.snapshot());
+    job.filter(|job| !super::retention::expired(job, std::time::SystemTime::now(), retention_days))
         .ok_or_else(not_found)
 }
 /// A job that does not exist, or that the caller may not see.

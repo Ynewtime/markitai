@@ -126,7 +126,7 @@ stateDiagram-v2
   Done --> [*]: 7 days later
 ```
 
-- Finished jobs stay in **Conversions** for 7 days (Details shows the date), through reloads and restarts, under `~/.markitai/serve/jobs/`. Expired files are deleted within the hour.
+- Finished jobs stay in **Conversions** for `history.retention_days` (default 7 days; configurable from **Settings → Config** as `1`–`3650` days or `null` to keep until deleted, applying immediately without restarting), through reloads and restarts, under `~/.markitai/serve/jobs/`. Expired files are deleted at startup and hourly while the server runs.
 - CLI runs started with [`--record-history`](./cli.md#record-history) appear too; Details says "Recorded by: the command line". Their URL items can be retried or enhanced; their file items cannot, because the CLI keeps only the outputs.
 - An `--llm-batch` run that stopped waiting lists its pending items as skipped (pending batch). Collect them with the `markitai --llm-batch-collect` command the run printed; the workbench refuses to retry them, which would pay twice.
 

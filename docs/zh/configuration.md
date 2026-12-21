@@ -113,7 +113,8 @@ markitai config validate              # 还会对不起作用的键给出警告
     "strategy": "auto"
   },
   "history": {
-    "record": false
+    "record": false,
+    "retention_days": 7
   },
   "image": {
     "alt_enabled": false,
@@ -664,6 +665,7 @@ markitai ./docs --no-cache-for "*.pdf"
 | 设置 | 默认值 | 说明 |
 |------|--------|------|
 | `history.record` | `false` | 把 CLI 运行记入网页工作台历史（`--record-history`） |
+| `history.retention_days` | `7` | `markitai serve` 在自动清理前保留已完成任务的天数（`1`–`3650`，设为 `null` 表示永久保留直至手动删除）；可在**系统设置 → 配置**中修改并立即生效，无需重启 |
 | `update.check` | `true` | 每天自动检查一次新版本并提示（[`markitai update`](./cli.md#markitai-update)）；`false` 或 `MARKITAI_NO_UPDATE_CHECK=1` 只关自动检查和提示，工作台的 ↻ 与 `markitai update` 照常 |
 
 ## 不再生效的设置 {#settings-without-effect}

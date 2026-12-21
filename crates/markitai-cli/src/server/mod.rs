@@ -660,9 +660,13 @@ async fn serve(
                     eprintln!("Warning: Serve: history rehydration failed: {error}");
                 }
                 let _ = tx.send(true);
-                if let Err(error) =
-                    retention::sweep(&bg_state.root, &bg_state.jobs, std::time::SystemTime::now())
-                {
+                let retention_days = retention::days(&bg_state.settings.snapshot());
+                if let Err(error) = retention::sweep(
+                    &bg_state.root,
+                    &bg_state.jobs,
+                    std::time::SystemTime::now(),
+                    retention_days,
+                ) {
                     eprintln!("Warning: Serve: history retention sweep failed: {error}");
                 }
             })
@@ -672,8 +676,13 @@ async fn serve(
         Some(rx)
     } else {
         store::rehydrate_for(&state.root, &state.jobs, scope).map_err(|e| e.to_string())?;
-        if let Err(error) = retention::sweep(&state.root, &state.jobs, std::time::SystemTime::now())
-        {
+        let retention_days = retention::days(&state.settings.snapshot());
+        if let Err(error) = retention::sweep(
+            &state.root,
+            &state.jobs,
+            std::time::SystemTime::now(),
+            retention_days,
+        ) {
             eprintln!("Warning: Serve: history retention sweep failed: {error}");
         }
         None

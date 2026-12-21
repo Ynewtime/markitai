@@ -212,7 +212,7 @@ pub(super) async fn capabilities(
         "presets":presets,
         "preset_options":options,
         "extras":{"browser":markitai_core::browser_available(),"svg":true},
-        "limits":{"max_job_items":MAX_ITEMS,"history_retention_days":super::retention::DAYS},
+        "limits":{"max_job_items":MAX_ITEMS,"history_retention_days":super::retention::days(&cfg)},
         "access":access,
         "supervised":state.supervised,
         "ocr_languages":super::types::ocr_languages(&cfg),
@@ -901,8 +901,9 @@ pub(super) async fn refresh(state: &Arc<State>) -> ApiResult<()> {
 pub(super) fn registered_jobs(state: &State) -> Vec<Arc<Job>> {
     let jobs: Vec<_> = state.jobs.lock().unwrap().values().cloned().collect();
     let now = std::time::SystemTime::now();
+    let retention_days = super::retention::days(&state.settings.snapshot());
     jobs.into_iter()
-        .filter(|job| !super::retention::expired(job, now))
+        .filter(|job| !super::retention::expired(job, now, retention_days))
         .collect()
 }
 /// A registered job, else one another local process saved since the last

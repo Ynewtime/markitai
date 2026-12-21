@@ -39,7 +39,7 @@ markitai report.docx -o out/ --record-history
 markitai config set history.record true
 ```
 
-`--record-history` (or `history.record: true` / `MARKITAI_RECORD_HISTORY=1`) copies completed/failed/skipped CLI run outputs, independent assets, `images.json` descriptions, and attempt diagnostics into `MARKITAI_HOME/serve/jobs/` so they appear in `markitai serve` (7-day retention).
+`--record-history` (or `history.record: true` / `MARKITAI_RECORD_HISTORY=1`) copies completed/failed/skipped CLI run outputs, independent assets, `images.json` descriptions, and attempt diagnostics into `MARKITAI_HOME/serve/jobs/` so they appear in `markitai serve` (default 7-day retention, configurable via `history.retention_days`).
 
 - **Isolation:** Copies files independently (respecting symlink and size limits) so modifying or deleting `out/` later does not corrupt history. `.numbers` directory packages record cleanly as single items.
 - **Limits:** Recording failure warns without deleting conversion outputs; older enhanced histories remain readable.

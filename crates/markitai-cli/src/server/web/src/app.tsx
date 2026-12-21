@@ -1234,7 +1234,14 @@ export function App() {
           </div>
         ) : section === "config" ? (
           <div class="page">
-            <ConfigSettings key={role} t={t} scope={role === "user" ? "user" : "admin"} describe={describe} onSaved={refreshCaps} />
+            <ConfigSettings
+              key={role}
+              t={t}
+              scope={role === "user" ? "user" : "admin"}
+              retentionEditable={caps?.implementation === "rust"}
+              describe={describe}
+              onSaved={refreshCaps}
+            />
           </div>
         ) : section === "models" ? (
           <div class="page">

@@ -19,6 +19,7 @@ mod policy;
 mod remote;
 mod shortlinks;
 mod sites;
+mod youtube;
 
 pub(crate) use policy::{
     credential_material, secret_parameter, secret_path_segments, secret_value,
@@ -1656,9 +1657,17 @@ fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutco
         return Err(Error::Fetch(message));
     }
     let visual_only = visual_only(cfg);
-    let with_videos = x_video_data(&page.final_url, &page.html, cfg)
-        .map(|scripts| format!("{}{scripts}", page.html));
-    let html = with_videos.as_deref().unwrap_or(&page.html);
+    let mut extras = String::new();
+    if let Some(scripts) = x_video_data(&page.final_url, &page.html, cfg) {
+        extras.push_str(&scripts);
+    }
+    if let Ok(parsed_url) = Url::parse(&page.final_url)
+        && let Some(script) = youtube::transcript_script(&parsed_url, &page.html)
+    {
+        extras.push_str(&script);
+    }
+    let with_extras = (!extras.is_empty()).then(|| format!("{}{extras}", page.html));
+    let html = with_extras.as_deref().unwrap_or(&page.html);
     let mut document = match formats::extract_html(html, Some(&page.final_url)) {
         Err(Error::Conversion(message))
             if message == "HTML contains no extractable content"
@@ -2880,7 +2889,13 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                 return Err(Error::Fetch(message));
             }
             drop(shown);
-            let extracted = formats::checked_html(&html, response.effective_url.as_str(), tree);
+            let extracted = match youtube::transcript_script(&response.effective_url, &html) {
+                Some(script) => {
+                    let combined = format!("{html}{script}");
+                    formats::extract_html(&combined, Some(response.effective_url.as_str()))
+                }
+                None => formats::checked_html(&html, response.effective_url.as_str(), tree),
+            };
             let words = extracted.as_ref().ok().map(|document| {
                 if !document.markdown.contains("](")
                     && let Some(words) = document.metadata.get("word_count").and_then(Value::as_u64)

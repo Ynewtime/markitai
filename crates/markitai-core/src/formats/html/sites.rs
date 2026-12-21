@@ -15,7 +15,7 @@ mod bilibili;
 mod blogs;
 mod douban;
 mod wechat;
-mod youtube;
+pub(crate) mod youtube;
 mod zhihu;
 
 use super::{Attribute, escaped};
@@ -226,7 +226,7 @@ pub(super) fn read(document: &Html, base: Option<&Url>) -> Option<Reading> {
         Site::Bilibili => bilibili::read(document).map(Article::build),
         Site::Oschina => blogs::oschina(document).map(Article::build),
         Site::Douban => douban::read(document).map(Article::build),
-        Site::YouTube => youtube::read(document).map(Article::build),
+        Site::YouTube => youtube::read(document, address).map(Article::build),
     }
 }
 

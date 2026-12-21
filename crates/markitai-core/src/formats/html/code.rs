@@ -332,6 +332,8 @@ fn language_attribute(element: ElementRef<'_>) -> Option<String> {
             .strip_prefix("language-")
             .or_else(|| class.strip_prefix("lang-"))
             .or_else(|| class.strip_prefix("mw-highlight-lang-"))
+            .or_else(|| class.strip_prefix("highlight-source-"))
+            .or_else(|| class.strip_prefix("highlight-text-"))
             .and_then(safe_language)
         {
             return Some(value);

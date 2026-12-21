@@ -1,8 +1,10 @@
-//! History retention. A saved job is deleted seven days after it finished,
-//! as the reference service does (`JOB_TTL_HOURS = 168`, swept at startup and
-//! hourly). An expired job is hidden from every route before a sweep removes
-//! it; running jobs and jobs with admitted work never expire.
+//! History retention. A saved job is deleted after `history.retention_days`
+//! (default 7 days, matching the reference service's `JOB_TTL_HOURS = 168`;
+//! `null` keeps jobs until deleted), swept at startup and hourly. An expired
+//! job is hidden from every route before a sweep removes it; running jobs and
+//! jobs with admitted work never expire.
 use super::{jobs::Job, store, types::instant};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     fs,
@@ -11,11 +13,24 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Days a finished job is kept, reported as `limits.history_retention_days`.
+/// Default days a finished job is kept, reported as `limits.history_retention_days`.
 pub(super) const DAYS: u64 = 7;
-const PERIOD: Duration = Duration::from_secs(DAYS * 24 * 60 * 60);
 /// How often a running server sweeps.
 pub(super) const INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Configured retention period in days from `history.retention_days`
+/// (`None` when explicitly `null`, meaning jobs are kept until deleted).
+pub(super) fn days(cfg: &Value) -> Option<u64> {
+    match cfg.pointer("/history/retention_days") {
+        Some(Value::Null) => None,
+        Some(value) => value.as_u64().filter(|&days| days >= 1).or(Some(DAYS)),
+        None => Some(DAYS),
+    }
+}
+
+fn period(retention_days: Option<u64>) -> Option<Duration> {
+    retention_days.map(|days| Duration::from_secs(days.saturating_mul(24 * 60 * 60)))
+}
 
 /// When a job's retention started: its recorded `finished_at`, else (an older
 /// or damaged record) its folder's modification time.
@@ -26,12 +41,15 @@ fn finished(recorded: Option<&str>, folder: &Path) -> Option<SystemTime> {
     }
 }
 
-fn past(start: Option<SystemTime>, now: SystemTime) -> bool {
-    start.is_some_and(|start| now.duration_since(start).is_ok_and(|age| age > PERIOD))
+fn past(start: Option<SystemTime>, now: SystemTime, period: Duration) -> bool {
+    start.is_some_and(|start| now.duration_since(start).is_ok_and(|age| age > period))
 }
 
 /// Whether `job` has outlived its retention at `now`.
-pub(super) fn expired(job: &Job, now: SystemTime) -> bool {
+pub(super) fn expired(job: &Job, now: SystemTime, retention_days: Option<u64>) -> bool {
+    let Some(period) = period(retention_days) else {
+        return false;
+    };
     if job.active.load(Ordering::SeqCst) > 0 {
         return false;
     }
@@ -42,7 +60,7 @@ pub(super) fn expired(job: &Job, now: SystemTime) -> bool {
         }
         data.finished_at.clone()
     };
-    past(finished(recorded.as_deref(), &job.folder), now)
+    past(finished(recorded.as_deref(), &job.folder), now, period)
 }
 
 /// Remove `job` as `DELETE /api/history/{id}` does, if it is still the
@@ -52,6 +70,7 @@ fn remove(
     registry: &Mutex<HashMap<String, Arc<Job>>>,
     id: &str,
     now: SystemTime,
+    retention_days: Option<u64>,
 ) -> std::io::Result<bool> {
     let _access = job.access.lock().unwrap();
     let current = registry
@@ -59,7 +78,10 @@ fn remove(
         .unwrap()
         .get(id)
         .is_some_and(|known| Arc::ptr_eq(known, job));
-    if !current || !expired(job, now) || !job.retry_pending.lock().unwrap().is_empty() {
+    if !current
+        || !expired(job, now, retention_days)
+        || !job.retry_pending.lock().unwrap().is_empty()
+    {
         return Ok(false);
     }
     markitai_core::output::check_path(&job.folder, false).map_err(std::io::Error::other)?;
@@ -70,14 +92,14 @@ fn remove(
 
 /// A job folder no scan registered (unreadable or damaged): its own record's
 /// `finished_at` decides, else its modification time.
-fn unregistered_expired(folder: &Path, now: SystemTime) -> bool {
+fn unregistered_expired(folder: &Path, now: SystemTime, period: Duration) -> bool {
     let recorded = store::safe_file(folder, "meta.json")
         .ok()
         .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024))
         .and_then(|path| fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|value| value["finished_at"].as_str().map(str::to_owned));
-    past(finished(recorded.as_deref(), folder), now)
+    past(finished(recorded.as_deref(), folder), now, period)
 }
 
 /// Delete every job whose retention ended before `now`; returns how many.
@@ -86,7 +108,11 @@ pub(super) fn sweep(
     root: &Path,
     registry: &Mutex<HashMap<String, Arc<Job>>>,
     now: SystemTime,
+    retention_days: Option<u64>,
 ) -> std::io::Result<usize> {
+    let Some(period) = period(retention_days) else {
+        return Ok(0);
+    };
     let mut removed = 0;
     let registered: Vec<(String, Arc<Job>)> = registry
         .lock()
@@ -95,7 +121,7 @@ pub(super) fn sweep(
         .map(|(id, job)| (id.clone(), job.clone()))
         .collect();
     for (id, job) in registered {
-        if expired(&job, now) && remove(&job, registry, &id, now)? {
+        if expired(&job, now, retention_days) && remove(&job, registry, &id, now, retention_days)? {
             removed += 1;
         }
     }
@@ -109,7 +135,7 @@ pub(super) fn sweep(
         if !entry.file_type()?.is_dir()
             || markitai_core::output::check_path(&folder, false).is_err()
             || store::newer(&folder).is_some()
-            || !unregistered_expired(&folder, now)
+            || !unregistered_expired(&folder, now, period)
         {
             continue;
         }
@@ -126,9 +152,10 @@ pub(super) fn sweep(
 /// Sweep on a blocking thread; a failure is logged, never fatal.
 pub(super) async fn sweep_now(state: &Arc<super::State>) {
     let state = state.clone();
+    let retention_days = days(&state.settings.snapshot());
     let swept = crate::task::blocking(move || {
         store::rehydrate(&state.root, &state.jobs)?;
-        sweep(&state.root, &state.jobs, SystemTime::now())
+        sweep(&state.root, &state.jobs, SystemTime::now(), retention_days)
     })
     .await;
     match swept {
@@ -211,8 +238,8 @@ mod tests {
             .lock()
             .unwrap()
             .insert("00000000000e".into(), busy.clone());
-        assert!(!expired(&busy, now));
-        assert_eq!(sweep(root, &registry, now).unwrap(), 2);
+        assert!(!expired(&busy, now, Some(DAYS)));
+        assert_eq!(sweep(root, &registry, now, Some(DAYS)).unwrap(), 2);
         let mut kept: Vec<_> = registry.lock().unwrap().keys().cloned().collect();
         kept.sort();
         assert_eq!(kept, ["00000000000b", "00000000000c", "00000000000e"]);
@@ -222,9 +249,42 @@ mod tests {
         // Two days later the six-day-old job has expired as well.
         let later = now + Duration::from_secs(2 * 24 * 60 * 60);
         let six = registry.lock().unwrap()["00000000000b"].clone();
-        assert!(expired(&six, later));
-        assert_eq!(sweep(root, &registry, later).unwrap(), 1);
+        assert!(expired(&six, later, Some(DAYS)));
+        assert_eq!(sweep(root, &registry, later, Some(DAYS)).unwrap(), 1);
         assert!(root.join("00000000000c").exists() && root.join("00000000000e").exists());
+    }
+
+    #[test]
+    fn custom_and_null_retention_days_are_honored() {
+        assert_eq!(days(&json!({})), Some(DAYS));
+        assert_eq!(days(&json!({"history": {"retention_days": 30}})), Some(30));
+        assert_eq!(days(&json!({"history": {"retention_days": null}})), None);
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let now = SystemTime::now();
+        let registry = Mutex::new(HashMap::new());
+        let old = saved(root, "0000000000f1", "done", Some(days_ago(now, 20)));
+        let older = saved(root, "0000000000f2", "done", Some(days_ago(now, 45)));
+        registry
+            .lock()
+            .unwrap()
+            .insert("0000000000f1".into(), old.clone());
+        registry
+            .lock()
+            .unwrap()
+            .insert("0000000000f2".into(), older.clone());
+
+        // null keeps everything indefinitely.
+        assert!(!expired(&older, now, None));
+        assert_eq!(sweep(root, &registry, now, None).unwrap(), 0);
+        assert!(old.folder.exists() && older.folder.exists());
+
+        // 30 days sweeps the 45-day job and keeps the 20-day job.
+        assert!(!expired(&old, now, Some(30)));
+        assert!(expired(&older, now, Some(30)));
+        assert_eq!(sweep(root, &registry, now, Some(30)).unwrap(), 1);
+        assert!(old.folder.exists() && !older.folder.exists());
     }
 
     #[test]
@@ -243,11 +303,11 @@ mod tests {
         create_private_dir(&root.join("keep-me")).unwrap();
         create_private_dir(&root.join(".upload-x")).unwrap();
         let registry = Mutex::new(HashMap::new());
-        assert_eq!(sweep(root, &registry, now).unwrap(), 1);
+        assert_eq!(sweep(root, &registry, now, Some(DAYS)).unwrap(), 1);
         assert!(!old.folder.exists());
         assert!(recent.folder.exists() && damaged.exists());
         let later = now + Duration::from_secs(8 * 24 * 60 * 60);
-        assert_eq!(sweep(root, &registry, later).unwrap(), 2);
+        assert_eq!(sweep(root, &registry, later, Some(DAYS)).unwrap(), 2);
         assert!(!recent.folder.exists() && !damaged.exists());
         assert!(root.join("keep-me").exists() && root.join(".upload-x").exists());
     }

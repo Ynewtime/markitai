@@ -455,17 +455,24 @@ pub(super) fn unmask(text: &str, current: Option<&str>) -> Result<String, String
     Ok(replaced(text, replacements))
 }
 
-/// Whether anything but `llm.model_list` and `llm.providers` differs.
+/// Whether anything but hot-reloaded settings (`llm.model_list`,
+/// `llm.providers`, `history.retention_days`) differs.
 pub(super) fn restart_required(old: Option<&Value>, new: &Value) -> bool {
     fn rest(value: &Value) -> Value {
         let mut value = value.clone();
-        if let Some(object) = value.as_object_mut()
-            && let Some(llm) = object.get_mut("llm").and_then(Value::as_object_mut)
-        {
-            llm.remove("model_list");
-            llm.remove("providers");
-            if llm.is_empty() {
-                object.remove("llm");
+        if let Some(object) = value.as_object_mut() {
+            if let Some(llm) = object.get_mut("llm").and_then(Value::as_object_mut) {
+                llm.remove("model_list");
+                llm.remove("providers");
+                if llm.is_empty() {
+                    object.remove("llm");
+                }
+            }
+            if let Some(history) = object.get_mut("history").and_then(Value::as_object_mut) {
+                history.remove("retention_days");
+                if history.is_empty() {
+                    object.remove("history");
+                }
             }
         }
         value
@@ -644,6 +651,18 @@ mod tests {
         assert!(!restart_required(
             Some(&json!({})),
             &json!({"llm":{"model_list":[]}})
+        ));
+        assert!(!restart_required(
+            Some(&old),
+            &json!({"llm":{"enabled":true,"model_list":[]},"batch":{"concurrency":2},"history":{"retention_days":30}})
+        ));
+        assert!(!restart_required(
+            Some(&json!({"history":{"retention_days":7}})),
+            &json!({"history":{"retention_days":null}})
+        ));
+        assert!(restart_required(
+            Some(&json!({"history":{"retention_days":7}})),
+            &json!({"history":{"retention_days":30,"record":true}})
         ));
         let other = json!({"llm":{"enabled":true,"model_list":[]},"batch":{"concurrency":3}});
         assert!(restart_required(Some(&old), &other));

@@ -65,7 +65,7 @@ export function useElapsed(startedAt: number | null): number | null {
 export function Duration({ t, ms }: { t: Dict; ms: number }) {
   const { minutes, seconds } = durParts(ms);
   return (
-    <span>
+    <span class="dur">
       <span aria-hidden="true">{fmtDur(ms)}</span>
       <span class="sr-only">{t.ariaDuration(minutes, seconds)}</span>
     </span>

@@ -26,16 +26,55 @@ import { DiffRows } from "./markdown-view.tsx";
 import { StateBlock } from "./state-block.tsx";
 
 type Stage = "edit" | "review";
+const RETENTION_CHOICES: readonly (number | null)[] = [7, 30, 90, null];
+
+function readRetentionDays(text: string): number | null | "invalid" {
+  const trimmed = text.trim();
+  if (!trimmed) return 7;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "invalid";
+    const history = (parsed as Record<string, unknown>).history;
+    if (history === undefined) return 7;
+    if (!history || typeof history !== "object" || Array.isArray(history)) return "invalid";
+    const days = (history as Record<string, unknown>).retention_days;
+    if (days === undefined) return 7;
+    if (days === null) return null;
+    if (typeof days === "number" && Number.isInteger(days) && days >= 1 && days <= 3650) return days;
+    return "invalid";
+  } catch {
+    return "invalid";
+  }
+}
+
+function withRetentionDays(text: string, value: number | null): string | null {
+  const trimmed = text.trim();
+  try {
+    const parsed: unknown = trimmed ? JSON.parse(trimmed) : {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const root = parsed as Record<string, unknown>;
+    const existing = root.history;
+    const history = existing && typeof existing === "object" && !Array.isArray(existing) ? { ...(existing as Record<string, unknown>) } : {};
+    history.retention_days = value;
+    root.history = history;
+    return `${JSON.stringify(root, null, 2)}\n`;
+  } catch {
+    return null;
+  }
+}
 
 export function ConfigSettings({
   t,
   scope = "admin",
+  retentionEditable = false,
   describe,
   onSaved,
 }: {
   t: Dict;
   /** The admin's config file, or v1.16 a user token's own models. */
   scope?: ConfigScope;
+  /** Whether the backend accepts `history.retention_days` (Rust serve). */
+  retentionEditable?: boolean;
   describe: (error: unknown) => { text: string; detail: string };
   onSaved: () => void;
 }) {
@@ -107,6 +146,35 @@ export function ConfigSettings({
     }
   };
 
+  const retention = useMemo(() => (retentionEditable && !user ? readRetentionDays(text) : "invalid"), [retentionEditable, user, text]);
+  const pickRetention = async (value: number | null) => {
+    if (!doc || doc.read_only || saving || retention === value) return;
+    const nextText = withRetentionDays(text, value);
+    if (nextText === null) return;
+    if (changed) {
+      setText(nextText);
+      setFailure(null);
+      return;
+    }
+    setSaving(true);
+    setFailure(null);
+    try {
+      const next = await saveConfigDocument(doc.revision, fileText(raw, nextText), scope);
+      setDoc(next);
+      setText(editorText(next.text ?? ""));
+      setStage("edit");
+      setOpened(new Set());
+      toast({ id: "config-saved", tone: next.restart_required === true ? "warning" : "success", text: next.restart_required === true ? t.configSavedRestart : t.configSaved });
+      onSaved();
+    } catch (error) {
+      const stale = error instanceof ApiError && error.status === 409 && (error.reason === "stale_revision" || error.reason === "config_changed");
+      const described = describe(error);
+      setFailure({ ...described, stale });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const head = (
     <div class="page-head config-head">
       <div>
@@ -157,6 +225,34 @@ export function ConfigSettings({
         {(layout.kind === "crlf" || layout.kind === "cr") && <p class="config-note">{t.configEndings(layout.kind === "crlf" ? "CRLF" : "CR")}</p>}
         {layout.kind === "mixed" && <p class="config-note">{t.configEndingsMixed(layout.counts, layout.newline === "\r\n" ? "CRLF" : layout.newline === "\n" ? "LF" : "CR")}</p>}
         {layout.bom && <p class="config-note">{t.configBom}</p>}
+        {retentionEditable && !user && !doc.read_only && stage === "edit" && retention !== "invalid" && (
+          <div class="setting config-retention">
+            <div class="setting-copy">
+              <h2 id="config-retention-label">{t.configRetentionTitle}</h2>
+              <p>{t.configRetentionDesc}</p>
+            </div>
+            <div>
+              <div class="choice" role="radiogroup" aria-labelledby="config-retention-label">
+                {RETENTION_CHOICES.map((option) => (
+                  <button
+                    key={option === null ? "forever" : String(option)}
+                    type="button"
+                    role="radio"
+                    aria-checked={retention === option}
+                    class={retention === option ? "is-on" : undefined}
+                    disabled={saving}
+                    onClick={() => void pickRetention(option)}
+                  >
+                    {option === null ? t.configRetentionForever : t.configRetentionDays(option)}
+                  </button>
+                ))}
+              </div>
+              {typeof retention === "number" && !RETENTION_CHOICES.includes(retention) && (
+                <span class="config-retention-custom">{t.configRetentionCustom(retention)}</span>
+              )}
+            </div>
+          </div>
+        )}
         {stage === "edit" ? (
           <div class="config-editor">
             <label class="sr-only" for="config-text">

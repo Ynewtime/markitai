@@ -113,7 +113,8 @@ Every setting with its default, as `markitai config list` prints it:
     "strategy": "auto"
   },
   "history": {
-    "record": false
+    "record": false,
+    "retention_days": 7
   },
   "image": {
     "alt_enabled": false,
@@ -664,6 +665,7 @@ A searchable scan's OCR layer (invisible text over a picture covering the page) 
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `history.record` | `false` | Record CLI runs in the web workspace history (`--record-history`) |
+| `history.retention_days` | `7` | Days `markitai serve` keeps finished jobs before automatic cleanup (`1`–`3650`, or `null` to keep until deleted); editable live on **Settings → Config** without restarting |
 | `update.check` | `true` | Check for a newer release once a day and name it ([`markitai update`](./cli.md#markitai-update)); `false` or `MARKITAI_NO_UPDATE_CHECK=1` stops only this automatic check and its notices, not the workbench's ↻ or `markitai update` |
 
 ## Settings Without Effect

@@ -2684,6 +2684,11 @@ main:focus {
 .insp-kpi-num {
   font-variant-numeric: tabular-nums;
 }
+/* Keeps "675 ms" / "16.7 s" on one line even when flex max-content sizing and
+   tabular-nums + sr-only differ by a fraction of a pixel in WebKit. */
+.dur {
+  white-space: nowrap;
+}
 .insp-kpi-text {
   min-width: 0;
   overflow: hidden;
@@ -8785,6 +8790,18 @@ input[type="password"],
   flex: none;
   margin-top: 2px;
   color: var(--success);
+}
+.config-retention {
+  padding: 12px 0;
+  border-top: 0;
+  border-bottom: 1px solid var(--hairline);
+}
+.config-retention-custom {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  font-size: var(--text-xs);
+  color: var(--text-3);
 }
 .config-editor {
   display: grid;

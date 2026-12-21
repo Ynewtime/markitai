@@ -166,7 +166,8 @@
   },
   "presets": {},
   "history": {
-    "record": false
+    "record": false,
+    "retention_days": 7
   },
   "update": {
     "check": true
