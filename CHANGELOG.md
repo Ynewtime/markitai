@@ -22,6 +22,10 @@ Defuddle-parity web extraction, video transcripts, playable X videos, and workbe
 - **Workbench modal navigation hierarchy & inline Copy Markdown button:** Moved the primary conversion view switcher (`Preview`, `Compare`, `Files`, `Details`, elevating `Files` to a top-level view with `?view=files` routing) into the modal header as a clean segmented control on desktop (and a single scrollable tab strip on phones), replacing the competing left/right underline tabs with a dedicated document context bar carrying `Rendered` / `Source` (/ `Diff`), TOC toggle, `Base` / `LLM` switch, and a direct **Copy Markdown** action with transient confirmation in both Preview and Compare.
 - **Playable X (Twitter) videos via CDP GraphQL capture & authorized mirror backfill:** Added two-layer X video direct-link resolution during browser fetches: Layer B captures same-origin X GraphQL JSON responses (`TweetResultByRestId` / `TweetDetail`) directly in the CDP session (zero extra requests, works with or without cookies, handles lazy-mounted video poster `<img>` placeholders), and Layer A optionally backfills missing MP4 direct links from public X mirrors (`api.vxtwitter.com` / `api.fxtwitter.com`) under full remote-consent/local-only/identity privacy gates while preserving Playwright post text, comments, and Compare snapshots.
 
+### Changed
+
+- **Project license (`MITNC-1.0`):** Switched the project license from `MIT` to `MITNC-1.0` (`LicenseRef-MITNC-1.0`) across `LICENSE`, `NOTICE`, package manifests, OpenAPI metadata, and desktop/packaging scripts.
+
 ### Fixed
 
 - **Workbench KPI duration wrapping on WebKit:** Prevented `Duration` values (`675 ms`, `16.7 s`) from wrapping onto two lines inside flex KPI cards on macOS WKWebView / Safari when `Inter Variable`, `tabular-nums`, and `.sr-only` interact.

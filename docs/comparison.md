@@ -29,4 +29,4 @@ anydoc also runs inside markitai: it reads Word, Excel, OpenDocument, RTF, EPUB 
 
 ## License
 
-markitai is [MIT](https://github.com/Ynewtime/markitai/blob/main/LICENSE). Its dependencies are under permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar) and, for the four crates of its CSS parser, the file-level MPL-2.0; none is AGPL or GPL. Every release archive and wheel carries the notices; [NOTICE](https://github.com/Ynewtime/markitai/blob/main/NOTICE) has the full attribution.
+markitai is [MITNC-1.0](https://github.com/Ynewtime/markitai/blob/main/LICENSE) (`LicenseRef-MITNC-1.0`, source-available). Its dependencies are under permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar) and, for the four crates of its CSS parser, the file-level MPL-2.0; none is AGPL or GPL. Every release archive and wheel carries the notices; [NOTICE](https://github.com/Ynewtime/markitai/blob/main/NOTICE) has the full attribution.

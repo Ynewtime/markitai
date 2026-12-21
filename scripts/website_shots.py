@@ -229,7 +229,7 @@ REPORTS: dict[str, dict[str, dict[str, Any]]] = {
             "more": "Guides for the CLI, the web workspace and the Python API "
             "are at markitai.dev.",
             "license_heading": "License",
-            "license": "Markitai is open source under the MIT license.",
+            "license": "Markitai is source-available under the MITNC-1.0 license.",
         },
         "zh": {
             "file": "markitai-简介.pdf",
@@ -256,7 +256,7 @@ REPORTS: dict[str, dict[str, dict[str, Any]]] = {
             "more_heading": "了解更多",
             "more": "命令行、网页工作台和 Python API 的指南见 markitai.dev。",
             "license_heading": "许可",
-            "license": "Markitai 以 MIT 许可证开源。",
+            "license": "Markitai 以 MITNC-1.0 协议发布。",
         },
     },
 }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 # Two test binaries: tests/update.rs, and tests/integration.rs, which declares
 # every other tests/*.rs as a module.
 autotests = false

@@ -2,7 +2,7 @@ Markitai Rust
 Copyright (c) 2026 Ynewtime
 
 This repository contains a new Rust implementation of Markitai's public
-conversion interfaces. Project source is licensed under MIT; see LICENSE.
+conversion interfaces. Project source is licensed under MITNC-1.0 (LicenseRef-MITNC-1.0); see LICENSE.
 The standard license text and original project attribution are retained.
 
 Document parsers and runtime dependencies are resolved in Cargo.lock. The

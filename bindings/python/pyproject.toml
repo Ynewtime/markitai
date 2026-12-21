@@ -10,7 +10,7 @@ version = "2.7.0"
 description = "Convert documents, web pages and images to Markdown: CLI, MCP server and Python API"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 authors = [{ name = "Ynewtime" }]
 keywords = ["markdown", "converter", "llm", "pdf", "docx", "ocr", "mcp"]
 classifiers = [

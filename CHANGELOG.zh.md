@@ -22,6 +22,10 @@ Defuddle 全量对齐网页提取、视频字幕章节、X 视频内联播放与
 - **工作台任务弹窗导航重组与内联「复制 Markdown」按钮**：桌面端将一级主视图切换（`预览` / `对照` / `文件` / `详情`，将 `文件` 升格为一级视图并支持 `?view=files` 路由）集成至弹窗顶栏分段控件（移动端使用单行可滚动标签栏），消除原先左右两组下划线标签混排造成的视觉混淆；预览与对照视图配备独立的文档上下文工具栏，左侧承载 `渲染` / `源码`（及 `差异`）与目录开关，右侧提供 `Base` / `LLM` 切换与带瞬态确认反馈的一键**复制 Markdown** 按钮。
 - **X（Twitter）视频双层直链捕获（支持工作台内联播放）**：为浏览器抓取 X 帖子新增 B + A 双层 MP4 直链解析——第一层在同次 CDP 会话中直接捕获同源 X GraphQL 响应（`TweetResultByRestId` / `TweetDetail`）提取最高码率 `video.twimg.com` 直链（零额外请求、零第三方外泄、登录态同样生效，并兼容懒加载仅渲染封面 `<img>` 的场景）；第二层在本地未命中且符合 `remote_consent`/非 `local_only`/无个人 cookies 等全部隐私门禁时，通过公共镜像（`api.vxtwitter.com` / `api.fxtwitter.com`）仅补齐缺失的视频直链，完整保留正文、评论区与原件对照快照。
 
+### 变更
+
+- **项目许可证切换为 `MITNC-1.0`**：将项目许可证由 `MIT` 切换为 `MITNC-1.0`（`LicenseRef-MITNC-1.0`），并同步更新 `LICENSE`、`NOTICE`、各语言包清单、OpenAPI 元数据与桌面/打包脚本。
+
 ### 修复
 
 - **工作台详情页耗时 KPI 在 WebKit 下的异常换行**：修复 macOS `WKWebView` / Safari 在 `Inter Variable` + `tabular-nums` + `.sr-only` 叠加下导致 `675 ms` 折成两行的问题。
