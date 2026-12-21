@@ -8,6 +8,24 @@
 1.x 版本是 Python 实现，其说明见
 [1.2.0 更新日志](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.zh.md)。
 
+## [2.7.0] - 2026-12-21
+
+Defuddle 全量对齐网页提取、视频字幕章节、X 视频内联播放与工作台弹窗交互升级版本：新增 YouTube 与 Bilibili WBI 同源字幕、章节及可点击跳转时间戳，全面对齐 Defuddle 的通用 HTML 去噪、容错与站点提取器（GitHub Release/PR、Reddit、Discourse、LWN、AI 对话分享与编号 `## Sources` 引用、Medium、Substack、NYTimes、Wikipedia、LeetCode、C2 Wiki、Bluesky、Mastodon、Threads、LinkedIn），为 X（Twitter）视频新增 CDP 同源 GraphQL 捕获与授权公共镜像补链双层直链解析，支持可热生效的 `history.retention_days` 历史保留配置，并重构工作台任务弹窗导航层级（将「文件」升格为一级视图、在预览与对照栏新增一键「复制 Markdown」按钮）。获取 2.7.0 请运行 `markitai update`（2.2.0 及以后）、在 macOS 桌面端点击「检查更新…」，或按原来的安装方式更新：重新运行安装命令，或执行 `uv tool upgrade markitai` / `pip install -U markitai`。
+
+### 新增
+
+- **YouTube 字幕、章节与可点击跳转时间戳**：本地抓取 YouTube 视频页时，通过同源字幕轨（InnerTube iOS/Android/Web 与内联 `ytInitialPlayerResponse` 回退）及章节信息（`/youtubei/v1/next`、`ytInitialData` 或简介时间戳）自动拉取字幕，参考 Defuddle 的说话人分段与自然断句排版输出带可点击视频跳转链接的 `**[M:SS](https://www.youtube.com/watch?v=...&t=Ns)** · ...` 文字稿；同时支持直接解析浏览器渲染页中已展开的 DOM 字幕面板并去除重复频道名。
+- **可配置的 `serve` 历史保留时长（`history.retention_days`）**：新增 `history.retention_days` 配置项（`1`–`3650` 天，默认 `7`，设为 `null` 表示永久保留直至手动删除），在**系统设置 → 配置**页新增快捷切换控件（`7 天` / `30 天` / `90 天` / `永久保留`），修改后热生效无需重启服务。
+- **GitHub Release / PR 专用提取与通用网页去噪增强**：在 `formats/html/github.rs` 中新增 GitHub Release 与 Pull Request 专用提取器（并支持识别 GitHub `highlight-source-<lang>` 代码块语言）；补齐原生未打开 `<dialog>`（`dialog:not([open])`）、视觉隐藏导航标题（`*VisuallyHidden*` / `*SrOnly*`）、链接无障碍后缀（`(opens in a new tab)`）、面包屑、分页栏、跳过导航锚点与独立 UI 样板文本的通用剔除规则。
+- **全面对齐 Defuddle 的通用 HTML 去噪、容错与结构标准化**：新增扁平 DOM 尾部相关推荐/CTA/作者简介标题级联清除、首尾孤立 `---` 分隔线与空 chrome 标题清理、打印隐藏/广告/现代组件属性去噪（`.noprint`、`data-component`、`data-test`/`data-qa`/`data-cy`、`[data-ad-wrapper]`、Substack 订阅挂件、非代码/非数学短 `[role="complementary"]`）与 UI 开关复选框过滤；新增低字数自适应降级重试与线性复杂度 JSON-LD `articleBody`/`text` 兜底恢复；支持 ARIA 语义角色（`paragraph`/`list`/`listitem`/`heading`）、Mintlify/MDX `<span data-as>` 与块级 `<span>` 还原、装饰性首字下沉合并（含 `<span data-caps="initial">` + `<small>`）、Verso（Lean 4）连续代码块合并、`<lite-youtube>` 及 YouTube/Vimeo/Bilibili `<iframe>` 嵌入视频转链接、顶部重复 `<h1>`/Hero 元信息块与重复 `## <Title>` 去重、以及连续独立头图按路径感知归一化去重。
+- **Bilibili WBI 字幕、Reddit 同源回退与多站点专用提取器**：新增 Bilibili 视频页（`bilibili.com/video/BV…`）WBI 签名同源字幕抓取、官方 `view_points` 章节与可点击 `?t=` 跳转时间戳（与 YouTube 共享中英混排友好的文字稿排版器）；新增带重定向与 SSRF/策略校验的 Reddit 同源 `old.reddit.com`/Atom `.rss` 回退和 C2 Wiki 同源 JSON 抓取；并新增 AI 对话分享页（ChatGPT、Claude、Gemini、Grok，含编号 `## Sources` 来源引用）、论坛（Reddit 新旧版、自建 Discourse、LWN.net）、长文/百科/题面（Medium、Substack 完整文章含 SSR preload JSON、NYTimes `window.__preloadedData`、Wikipedia 保留 `.infobox`/数学公式/脚注、LeetCode、C2 Wiki）及社交平台（Bluesky、Mastodon 联邦实例、Threads、LinkedIn 帖子与 Pulse 文章）的纯本地 HTML 提取器。
+- **工作台任务弹窗导航重组与内联「复制 Markdown」按钮**：桌面端将一级主视图切换（`预览` / `对照` / `文件` / `详情`，将 `文件` 升格为一级视图并支持 `?view=files` 路由）集成至弹窗顶栏分段控件（移动端使用单行可滚动标签栏），消除原先左右两组下划线标签混排造成的视觉混淆；预览与对照视图配备独立的文档上下文工具栏，左侧承载 `渲染` / `源码`（及 `差异`）与目录开关，右侧提供 `Base` / `LLM` 切换与带瞬态确认反馈的一键**复制 Markdown** 按钮。
+- **X（Twitter）视频双层直链捕获（支持工作台内联播放）**：为浏览器抓取 X 帖子新增 B + A 双层 MP4 直链解析——第一层在同次 CDP 会话中直接捕获同源 X GraphQL 响应（`TweetResultByRestId` / `TweetDetail`）提取最高码率 `video.twimg.com` 直链（零额外请求、零第三方外泄、登录态同样生效，并兼容懒加载仅渲染封面 `<img>` 的场景）；第二层在本地未命中且符合 `remote_consent`/非 `local_only`/无个人 cookies 等全部隐私门禁时，通过公共镜像（`api.vxtwitter.com` / `api.fxtwitter.com`）仅补齐缺失的视频直链，完整保留正文、评论区与原件对照快照。
+
+### 修复
+
+- **工作台详情页耗时 KPI 在 WebKit 下的异常换行**：修复 macOS `WKWebView` / Safari 在 `Inter Variable` + `tabular-nums` + `.sr-only` 叠加下导致 `675 ms` 折成两行的问题。
+
 ## [2.6.0] - 2026-12-20
 
 工作台 UI/UX 全面归一化、原生解析提速、PDF/HTML/Office 保真度升级、Apple 芯片 Metal 本地 OCR 与单源文档整合版本：统一 Web 与原生桌面壳的暗色层级、模态确认框、汇总弹窗与移动端设置索引（macOS 基线升级至 14.0），新增 PDF 并排子图拆分与文内 `#pdf-...` 跳转，显著加速 PDF/Office/HTML/邮件与 Apple 芯片 Metal OCR 管道，将官网与仓库文档统一整合至 `docs/`，并完善本地缓存维护与订阅 CLI 适配器复用。获取 2.6.0 请运行 `markitai update`（2.2.0 及以后）、在 macOS 桌面端点击「检查更新…」，或按原来的安装方式更新：重新运行安装命令，或执行 `uv tool upgrade markitai` / `pip install -U markitai`。

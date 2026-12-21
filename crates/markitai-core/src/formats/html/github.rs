@@ -492,19 +492,19 @@ mod tests {
     fn a_release_page_keeps_the_heading_and_notes_without_navigation_or_compare_dialog() {
         let page = r#"<html><head>
             <meta property="og:site_name" content="GitHub" />
-            <meta property="og:url" content="/Ynewtime/markitai/releases/tag/v2.6.0" />
-            <title>Release markitai 2.6.0 · Ynewtime/markitai · GitHub</title>
+            <meta property="og:url" content="/acme/widget/releases/tag/v1.4.0" />
+            <title>Release widget 1.4.0 · acme/widget · GitHub</title>
         </head><body>
             <h2 class="prc-src-InternalVisuallyHidden-2YaI6">Repository navigation</h2>
-            <nav aria-label="Repository"><a href="/Ynewtime/markitai">Code</a></nav>
+            <nav aria-label="Repository"><a href="/acme/widget">Code</a></nav>
             <main>
                 <div>
-                    <h1 class="tmp-mr-3 d-inline">markitai 2.6.0</h1>
-                    <a href="/Ynewtime/markitai/releases/latest">Latest</a>
+                    <h1 class="tmp-mr-3 d-inline">widget 1.4.0</h1>
+                    <a href="/acme/widget/releases/latest">Latest</a>
                     <select-panel><dialog-helper><dialog class="Overlay">
                         <h1 class="Overlay-title">Choose a tag to compare</h1>
                         <div>Filter</div>
-                        <a href="/Ynewtime/markitai/tags">View all tags</a>
+                        <a href="/acme/widget/tags">View all tags</a>
                     </dialog></dialog-helper></select-panel>
                 </div>
                 <div>
@@ -512,8 +512,8 @@ mod tests {
                         <a class="text-bold" href="/apps/github-actions">github-actions</a>
                         released this
                         <relative-time datetime="2026-12-21T00:17:31Z">21 Dec 00:17</relative-time>
-                        <a href="/Ynewtime/markitai/tree/v2.6.0">v2.6.0</a>
-                        <a href="/Ynewtime/markitai/commit/2a142a25"><code>2a142a2</code></a>
+                        <a href="/acme/widget/tree/v1.4.0">v1.4.0</a>
+                        <a href="/acme/widget/commit/2a142a25"><code>2a142a2</code></a>
                     </div>
                     <div data-test-selector="body-content" class="markdown-body">
                         <p>Major workbench UI/UX release.</p>
@@ -525,17 +525,17 @@ mod tests {
         </body></html>"#;
         let doc = extract_html(
             page,
-            Some("https://github.com/Ynewtime/markitai/releases/tag/v2.6.0"),
+            Some("https://github.com/acme/widget/releases/tag/v1.4.0"),
         )
         .unwrap();
         assert_eq!(
             doc.markdown,
-            "# markitai 2.6.0\n\nMajor workbench UI/UX release.\n\n## What's Changed\n\n* Faster PDF extraction."
+            "# widget 1.4.0\n\nMajor workbench UI/UX release.\n\n## What's Changed\n\n* Faster PDF extraction."
         );
-        assert_eq!(doc.metadata["title"], "markitai 2.6.0");
+        assert_eq!(doc.metadata["title"], "widget 1.4.0");
         assert_eq!(doc.metadata["author"], "github-actions");
         assert_eq!(doc.metadata["published"], "2026-12-21");
-        assert_eq!(doc.metadata["tag"], "v2.6.0");
+        assert_eq!(doc.metadata["tag"], "v1.4.0");
         assert!(!doc.markdown.contains("Repository navigation"));
         assert!(!doc.markdown.contains("Choose a tag to compare"));
         assert!(!doc.markdown.contains("View all tags"));
