@@ -3,7 +3,7 @@ Copyright (c) 2026 Ynewtime
 
 The documentation site tooling in docs/ is not part of any markitai package or
 release archive; the repository's NOTICE covers those. The site's own text
-is licensed under MIT (the repository's LICENSE). It is built with these
+is licensed under MITNC-1.0 (LicenseRef-MITNC-1.0; the repository's LICENSE). It is built with these
 works, named in docs/package.json:
 
 - VitePress (MIT), Copyright (c) 2019-present, Yuxi (Evan) You: the site

@@ -1012,7 +1012,15 @@ def build_linux_native(platform, version, e2e, root, out):
     if not re.fullmatch(r"[^<>\n]+ <[^<>@\s]+@[^<>\s]+>", maintainer):
         raise SystemExit(f"linux.maintainer is not 'Name <email>': set linux.maintainer of {APP_DIR}/{APP_CONFIG}")
     with open(root / "Cargo.toml", "rb") as file:
-        licence = tomllib.load(file)["workspace"]["package"]["license"]
+        pkg = tomllib.load(file)["workspace"]["package"]
+    licence = pkg.get("license")
+    if not licence:
+        license_file = pkg.get("license-file")
+        if license_file:
+            spdx = re.search(r"^SPDX-License-Identifier:\s*(\S+)", (root / license_file).read_text(encoding="utf-8"), re.M)
+            licence = spdx.group(1) if spdx else "custom"
+        else:
+            raise SystemExit("The root Cargo.toml has neither [workspace.package].license nor license-file")
     goarch = platform.split("/")[1]
     arch_map = {"amd64": "x86_64", "arm64": "aarch64"}
 

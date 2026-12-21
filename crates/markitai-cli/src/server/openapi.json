@@ -5,7 +5,7 @@
     "version": "set from the build when served",
     "summary": "Convert files and URLs to Markdown, manage saved jobs and model settings.",
     "description": "The REST API of `markitai serve`. By default every API client, including loopback clients, sends the startup token as `Authorization: Bearer` (preferred) or `?token=`. Anonymous access in the security alternatives applies only when started with `--no-auth`; settings and URL conversion then remain restricted to direct loopback peers without forwarding headers. An admin may create user tokens (`/api/access-tokens`): a user token admits every route except the settings and the token routes (403 `settings_forbidden`), and its holder sees only the jobs it created (any other job is 404 `job_not_found`). Designated downloads can use a single-use ticket. Every error body is `{detail, code, reason}`; present text by `reason`, then `code`. See docs/serve-reference.md, docs/service-settings.md and docs/provider-management.md for the contracts this document summarizes.",
-    "license": { "name": "MIT", "identifier": "MIT" }
+    "license": { "name": "MITNC-1.0", "identifier": "LicenseRef-MITNC-1.0" }
   },
   "servers": [{ "url": "/", "description": "The service that serves this document" }],
   "security": [{}, { "bearerAuth": [] }, { "tokenQuery": [] }],

@@ -65,9 +65,9 @@ class Checkout:
     def __init__(self, directory, cargo=VERSION, app=VERSION):
         self.root = Path(directory) / "repo"
         (self.root / APP_DIR).mkdir(parents=True)
-        (self.root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{cargo}"\nlicense = "MIT"\n',
+        (self.root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{cargo}"\nlicense-file = "LICENSE"\n',
                                               encoding="utf-8")
-        (self.root / "LICENSE").write_text("MIT License\n\nCopyright (c) 2026 Ynewtime\n", encoding="utf-8")
+        (self.root / "LICENSE").write_text("MIT + NO CLAUDE License (MITNC-1.0)\nSPDX-License-Identifier: LicenseRef-MITNC-1.0\n\nCopyright (c) 2026 Ynewtime\n", encoding="utf-8")
         cfg = json.loads((ROOT / APP_DIR / APP_CONFIG).read_text(encoding="utf-8"))
         cfg["version"] = app
         (self.root / APP_DIR / APP_CONFIG).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
@@ -650,7 +650,7 @@ class LinuxPackageTests(unittest.TestCase):
         pkgbuild = (out / "PKGBUILD").read_text(encoding="utf-8")
         self.assertIn("pkgname='markitai'", pkgbuild)
         self.assertIn(f"sha256sums=('{hashlib.sha256(archive).hexdigest()}' ", pkgbuild)
-        self.assertIn("license=('MIT')", pkgbuild)
+        self.assertIn("license=('LicenseRef-MITNC-1.0')", pkgbuild)
         self.assertIn('\tln -s ../../../opt/markitai/licenses "$pkgdir"/usr/share/licenses/markitai\n',
                       pkgbuild)
         self.assertIn('\tln -s ../../opt/markitai/markitai-desktop "$pkgdir"/usr/bin/markitai-desktop\n',

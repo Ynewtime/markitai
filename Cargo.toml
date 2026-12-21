@@ -8,7 +8,7 @@ resolver = "2"
 version = "2.6.0"
 edition = "2024"
 rust-version = "1.92"
-license = "MIT"
+license-file = "LICENSE"
 # Distributed as the PyPI wheel (Python bindings) and prebuilt binaries, not on
 # crates.io; `cargo publish` is refused so a crate is never pushed by accident.
 publish = false

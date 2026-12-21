@@ -46,4 +46,4 @@ Release binaries and desktop installers currently carry no Windows Authenticode 
 
 ## License
 
-MIT — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+MITNC-1.0 (`LicenseRef-MITNC-1.0`) — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
