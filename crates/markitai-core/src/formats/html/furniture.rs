@@ -1078,6 +1078,267 @@ pub(super) fn beside_body<'a>(
     found
 }
 
+/// Whether a heading label names a trailing non-content section (related links,
+/// comments, subscribe CTA, author bio) rather than real article prose.
+pub(super) fn trailing_chrome_heading(label: &str) -> bool {
+    let norm: String = label
+        .trim()
+        .trim_end_matches([':', '!', '—', '–', '-'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if norm.is_empty() || scholarly_label(&norm) {
+        return false;
+    }
+    matches!(
+        norm.as_str(),
+        "related"
+            | "related posts"
+            | "related articles"
+            | "related stories"
+            | "related reads"
+            | "related reading"
+            | "related content"
+            | "read next"
+            | "up next"
+            | "recommended"
+            | "recommended posts"
+            | "recommended articles"
+            | "recommended stories"
+            | "recommended for you"
+            | "you might also like"
+            | "you may also like"
+            | "you could also like"
+            | "more stories"
+            | "more articles"
+            | "most read"
+            | "most popular"
+            | "about the author"
+            | "about the authors"
+            | "subscribe"
+            | "subscribe now"
+            | "sign up"
+            | "follow us"
+            | "share this"
+            | "share this article"
+            | "share this post"
+            | "stay updated"
+            | "stay connected"
+            | "join our newsletter"
+            | "leave a comment"
+            | "leave a reply"
+            | "comments"
+            | "tags"
+            | "categories"
+    ) || norm.starts_with("more from ")
+        || norm.starts_with("more on ")
+        || norm.starts_with("more in ")
+}
+
+/// Cascade-remove a trailing chrome section in a flat DOM (`<h2>Related</h2>`
+/// followed by siblings directly inside `<article>`/`<main>`). Requires at least
+/// 60 words of prose before the heading and no real multi-paragraph section after it.
+pub(super) fn trailing_chrome_sections<'a>(
+    facts: &Facts,
+    root: ElementRef<'a>,
+) -> Vec<ElementRef<'a>> {
+    if structured_page(root) {
+        return Vec::new();
+    }
+    // Check both `root` and its single main child wrapper if `root` wraps one container.
+    let mut containers = vec![root];
+    let direct: Vec<ElementRef<'a>> = root
+        .child_elements()
+        .filter(|el| !facts.hidden(*el))
+        .collect();
+    if direct.len() == 1
+        && matches!(
+            direct[0].value().name(),
+            "article" | "div" | "section" | "main"
+        )
+    {
+        containers.push(direct[0]);
+    }
+
+    for container in containers {
+        let children: Vec<ElementRef<'a>> = container
+            .child_elements()
+            .filter(|el| !facts.hidden(*el))
+            .collect();
+        let mut preceding_words = 0usize;
+        for (idx, child) in children.iter().enumerate() {
+            let tag = child.value().name();
+            if matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6")
+                && preceding_words >= 60
+                && trailing_chrome_heading(&super::plain(*child))
+            {
+                // Make sure no real non-chrome multi-paragraph section follows.
+                let tail = &children[idx + 1..];
+                let has_later_article_section = tail.iter().any(|el| {
+                    let t = el.value().name();
+                    (matches!(t, "h1" | "h2" | "h3")
+                        && !trailing_chrome_heading(&super::plain(*el)))
+                        || (matches!(t, "article" | "pre" | "table"))
+                        || (t == "p"
+                            && el.text().flat_map(str::split_whitespace).count() >= 45
+                            && !super::plain(*el)
+                                .trim()
+                                .to_ascii_lowercase()
+                                .starts_with("for more "))
+                });
+                if has_later_article_section {
+                    preceding_words += child.text().flat_map(str::split_whitespace).count();
+                    continue;
+                }
+                let mut removed = Vec::new();
+                // Also remove an immediately preceding `<hr>` or short `"For more on/about ..."` lead-in.
+                if idx > 0 {
+                    let prev = children[idx - 1];
+                    let prev_tag = prev.value().name();
+                    if prev_tag == "hr" {
+                        removed.push(prev);
+                    } else if matches!(prev_tag, "p" | "div") {
+                        let pt = super::plain(prev).trim().to_ascii_lowercase();
+                        if pt.split_whitespace().count() <= 20
+                            && (pt.starts_with("for more on ") || pt.starts_with("for more about "))
+                        {
+                            removed.push(prev);
+                        }
+                    }
+                }
+                removed.extend_from_slice(&children[idx..]);
+                return removed;
+            }
+            preceding_words += child.text().flat_map(str::split_whitespace).count();
+        }
+    }
+    Vec::new()
+}
+
+/// Whether `text` contains a date pattern (`March 24, 2026`, `24 March 2026`, `2026-04-07`).
+fn contains_date(text: &str) -> bool {
+    // ISO-like `YYYY-MM-DD` or `YYYY/MM/DD`
+    let bytes = text.as_bytes();
+    if bytes.len() >= 10 {
+        for i in 0..=bytes.len() - 10 {
+            let s = &bytes[i..i + 10];
+            if s[0..4].iter().all(u8::is_ascii_digit)
+                && (s[4] == b'-' || s[4] == b'/')
+                && s[5..7].iter().all(u8::is_ascii_digit)
+                && s[7] == s[4]
+                && s[8..10].iter().all(u8::is_ascii_digit)
+            {
+                return true;
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    const MONTHS: &[&str] = &[
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "jan ",
+        "feb ",
+        "mar ",
+        "apr ",
+        "jun ",
+        "jul ",
+        "aug ",
+        "sep ",
+        "sept ",
+        "oct ",
+        "nov ",
+        "dec ",
+    ];
+    let has_month = MONTHS.iter().any(|m| lower.contains(m));
+    let has_year = text
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|tok| tok.len() == 4 && (tok.starts_with("19") || tok.starts_with("20")));
+    has_month && has_year
+}
+
+/// A short date/byline block immediately after `<h1>` when `author` or `published`
+/// is already captured in frontmatter (adapted from Defuddle's `removeMetadataBlock`).
+pub(super) fn h1_metadata_block<'a>(facts: &Facts, root: ElementRef<'a>) -> Vec<ElementRef<'a>> {
+    if structured_page(root) {
+        return Vec::new();
+    }
+    let Some(h1) = root
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .find(|el| el.value().name() == "h1" && !facts.hidden(*el))
+    else {
+        return Vec::new();
+    };
+    let mut sibling = h1.next_siblings().find_map(ElementRef::wrap);
+    for _ in 0..2 {
+        let Some(el) = sibling else {
+            break;
+        };
+        sibling = el.next_siblings().find_map(ElementRef::wrap);
+        if facts.hidden(el) || !matches!(el.value().name(), "div" | "p" | "header" | "section") {
+            continue;
+        }
+        let has_rich_block = el
+            .descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .any(|n| {
+                matches!(
+                    n.value().name(),
+                    "h1" | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "pre"
+                        | "table"
+                        | "ul"
+                        | "ol"
+                        | "blockquote"
+                        | "figure"
+                        | "img"
+                )
+            });
+        if has_rich_block {
+            continue;
+        }
+        let text = super::plain(el);
+        let trimmed = text.trim();
+        let word_count = trimmed.split_whitespace().count();
+        if trimmed.is_empty() || trimmed.len() > 240 || word_count > 25 {
+            continue;
+        }
+        // Never remove a real opening prose sentence that happens to mention a date.
+        let looks_like_sentence = word_count >= 14
+            && trimmed
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'));
+        if looks_like_sentence {
+            continue;
+        }
+        let has_time_tag = el
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|n| matches!(n.value().name(), "time" | "relative-time"));
+        if has_time_tag || contains_date(trimmed) {
+            return vec![el];
+        }
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::article::select;

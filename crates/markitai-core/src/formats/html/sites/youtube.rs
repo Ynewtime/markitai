@@ -1084,6 +1084,19 @@ fn group_segments(segments: &[RawSegment]) -> (Vec<GroupedSegment>, bool) {
 /// Format transcript HTML following Defuddle's clean layout (`## Transcript`,
 /// `### Chapter`, bold clickable timestamps `**[M:SS](url&t=Ns)** · text`).
 fn append_transcript_html(body: &mut String, payload: &TranscriptPayload, video_id: Option<&str>) {
+    append_transcript_html_with_links(body, payload, |secs| {
+        video_id.map(|id| format!("https://www.youtube.com/watch?v={id}&t={secs}s"))
+    });
+}
+
+/// Shared transcript formatter usable by any video site (YouTube, Bilibili, etc.).
+pub(super) fn append_transcript_html_with_links<F>(
+    body: &mut String,
+    payload: &TranscriptPayload,
+    mut link_for_second: F,
+) where
+    F: FnMut(u64) -> Option<String>,
+{
     let (groups, has_speakers) = group_segments(&payload.segments);
     if groups.is_empty() {
         return;
@@ -1094,16 +1107,14 @@ fn append_transcript_html(body: &mut String, payload: &TranscriptPayload, video_
 
     body.push_str("<h2>Transcript</h2>");
 
-    let write_segment = |out: &mut String, seg: &GroupedSegment| {
+    let mut write_segment = |out: &mut String, seg: &GroupedSegment| {
         let ts = format_timestamp(seg.start);
         let secs = seg.start.max(0.0).floor() as u64;
         out.push_str("<strong>");
-        if let Some(id) = video_id {
-            out.push_str("<a href=\"https://www.youtube.com/watch?v=");
-            escaped(id, out);
-            out.push_str("&amp;t=");
-            out.push_str(&secs.to_string());
-            out.push_str("s\">");
+        if let Some(href) = link_for_second(secs) {
+            out.push_str("<a href=\"");
+            escaped(&href, out);
+            out.push_str("\">");
             escaped(&ts, out);
             out.push_str("</a>");
         } else {

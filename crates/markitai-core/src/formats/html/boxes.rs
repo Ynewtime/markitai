@@ -179,6 +179,20 @@ pub(super) fn task_checkbox(input: ElementRef<'_>) -> Option<bool> {
     {
         return None;
     }
+    // UI toggle checkboxes (CSS-only sidebar/drawer/hamburger menus) are never Markdown tasks.
+    let is_ui_toggle = value
+        .attribute("class")
+        .into_iter()
+        .chain(value.attribute("id"))
+        .any(|attr| {
+            let lower = attr.to_ascii_lowercase();
+            ["sidebar", "drawer", "hamburger", "toggle", "trigger"]
+                .iter()
+                .any(|kw| lower.contains(kw))
+        });
+    if is_ui_toggle {
+        return None;
+    }
     let item = input
         .ancestors()
         .filter_map(ElementRef::wrap)

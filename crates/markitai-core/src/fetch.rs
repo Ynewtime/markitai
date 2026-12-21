@@ -12,6 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::time::Duration;
 use url::Url;
 
+mod bilibili;
 mod chain;
 pub(crate) mod cloudflare;
 pub(crate) mod consent;
@@ -1661,10 +1662,13 @@ fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutco
     if let Some(scripts) = x_video_data(&page.final_url, &page.html, cfg) {
         extras.push_str(&scripts);
     }
-    if let Ok(parsed_url) = Url::parse(&page.final_url)
-        && let Some(script) = youtube::transcript_script(&parsed_url, &page.html)
-    {
-        extras.push_str(&script);
+    if let Ok(parsed_url) = Url::parse(&page.final_url) {
+        if let Some(script) = youtube::transcript_script(&parsed_url, &page.html) {
+            extras.push_str(&script);
+        }
+        if let Some(script) = bilibili::video_script(&parsed_url) {
+            extras.push_str(&script);
+        }
     }
     let with_extras = (!extras.is_empty()).then(|| format!("{}{extras}", page.html));
     let html = with_extras.as_deref().unwrap_or(&page.html);
@@ -2889,7 +2893,9 @@ fn decode_static(response: Response, defer_pdf: bool) -> Result<StaticPage> {
                 return Err(Error::Fetch(message));
             }
             drop(shown);
-            let extracted = match youtube::transcript_script(&response.effective_url, &html) {
+            let enriched = youtube::transcript_script(&response.effective_url, &html)
+                .or_else(|| bilibili::video_script(&response.effective_url));
+            let extracted = match enriched {
                 Some(script) => {
                     let combined = format!("{html}{script}");
                     formats::extract_html(&combined, Some(response.effective_url.as_str()))

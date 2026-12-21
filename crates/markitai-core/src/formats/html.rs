@@ -18,7 +18,7 @@ mod srcset;
 mod stream;
 mod svg;
 
-pub(crate) use sites::youtube;
+pub(crate) use sites::{bilibili, youtube};
 pub(crate) use social::{canonical_status_url, status_address, video_data_scripts};
 
 use crate::{Document, Error, Result};
@@ -2225,8 +2225,42 @@ impl<'a> Footnotes<'a> {
                             .find(|child| child.value().name() == "title")
                     })
                     .map(plain);
+                let is_site_built = document
+                    .descendants()
+                    .filter_map(ElementRef::wrap)
+                    .any(|el| {
+                        el.value().name() == "meta"
+                            && el.value().attribute("name") == Some("markitai-reader")
+                    });
+                let has_meta = !is_site_built
+                    && document
+                        .descendants()
+                        .filter_map(ElementRef::wrap)
+                        .any(|el| {
+                            el.value().name() == "meta"
+                                && el
+                                    .value()
+                                    .attribute("property")
+                                    .or_else(|| el.value().attribute("name"))
+                                    .is_some_and(|k| {
+                                        k.eq_ignore_ascii_case("article:published_time")
+                                            || k.eq_ignore_ascii_case("author")
+                                    })
+                        });
+                let meta_blocks = if has_meta && base.is_some() {
+                    furniture::h1_metadata_block(facts, root)
+                } else {
+                    Vec::new()
+                };
+                let trailing = if is_site_built {
+                    Vec::new()
+                } else {
+                    furniture::trailing_chrome_sections(facts, root)
+                };
                 furniture::beside_body(facts, root, title.as_deref())
                     .into_iter()
+                    .chain(meta_blocks)
+                    .chain(trailing)
                     .chain(furniture::trailing_picks(
                         root,
                         base.or(saved.as_ref().map(|(url, _)| url)),
@@ -3162,6 +3196,23 @@ fn serialize_clean(
             }
         }
     }
+    // Preserve embedded YouTube/Vimeo/Bilibili videos (`<lite-youtube>` and video `<iframe>`s)
+    // as clean links before `boxes::left_out` drops generic/ad iframes.
+    if !in_code && let Some((label, embed_url)) = video_embed_link(element, base) {
+        output.start("p");
+        output.start("a");
+        output.attribute("href", &embed_url);
+        output.text(&label);
+        output.end("a");
+        output.end("p");
+        return Ok(());
+    }
+    // Merge decorative drop-cap letters (`<span class="dropcap">T</span>he`) inline
+    // so they stay attached to the opening word instead of splitting or adding spaces.
+    if !in_code && let Some(letter) = drop_cap_letter(element) {
+        escaped_text(&letter, output);
+        return Ok(());
+    }
     // A task list's checkbox is its item's `[x]` or `[ ]`.
     if let Some(checked) = boxes::task_checkbox(element) {
         output.start("markitai-task");
@@ -3338,6 +3389,8 @@ fn serialize_clean(
     }
     let serialized_name = if definition && depth == 0 && name == "li" {
         "div"
+    } else if !in_code && let Some(mapped) = aria_semantic_tag(element) {
+        mapped
     } else {
         name
     };
@@ -3570,6 +3623,207 @@ fn blank_paragraph(element: ElementRef<'_>) -> bool {
 /// Whether an element is text drawn for screen readers only (`visually-hidden`,
 /// `sr-only`, `screen-reader-text`, a CSS module's `…-VisuallyHidden`): the
 /// label of what follows (`Published`, `By`), kept as the page's text.
+/// Extract a canonical video link from `<lite-youtube>` or embedded YouTube/Vimeo/Bilibili `<iframe>`.
+fn video_embed_link(element: ElementRef<'_>, base: Option<&Url>) -> Option<(String, String)> {
+    let tag = element.value().name();
+    let title = element
+        .value()
+        .attribute("title")
+        .or_else(|| element.value().attribute("playlabel"))
+        .map(str::trim)
+        .filter(|t| {
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("youtube video player")
+                && !t.eq_ignore_ascii_case("vimeo video player")
+                && t.len() <= 160
+        })
+        .map(str::to_owned);
+    if tag == "lite-youtube" {
+        let id = element.value().attribute("videoid")?.trim();
+        if !id.is_empty()
+            && id.len() <= 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            let label = title.unwrap_or_else(|| "YouTube video".into());
+            return Some((label, format!("https://www.youtube.com/watch?v={id}")));
+        }
+        return None;
+    }
+    if tag != "iframe" {
+        return None;
+    }
+    let raw_src = element
+        .value()
+        .attribute("src")
+        .or_else(|| element.value().attribute("data-src"))?
+        .trim();
+    if raw_src.is_empty() {
+        return None;
+    }
+    let resolved = if raw_src.starts_with("//") {
+        Url::parse(&format!("https:{raw_src}")).ok()?
+    } else if let Ok(url) = Url::parse(raw_src) {
+        url
+    } else {
+        base?.join(raw_src).ok()?
+    };
+    if !matches!(resolved.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = resolved
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let segments: Vec<&str> = resolved
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    if host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com")
+        || host == "youtu.be"
+    {
+        let id: Option<String> = if host == "youtu.be" {
+            segments.first().map(|s| (*s).to_owned())
+        } else {
+            match segments.as_slice() {
+                ["embed" | "shorts" | "live", id, ..] => Some((*id).to_owned()),
+                ["watch", ..] => resolved
+                    .query_pairs()
+                    .find_map(|(k, v)| (k == "v").then(|| v.into_owned())),
+                _ => None,
+            }
+        };
+        if let Some(id) = id
+            && !id.is_empty()
+            && id.len() <= 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            let label = title.unwrap_or_else(|| "YouTube video".into());
+            return Some((label, format!("https://www.youtube.com/watch?v={id}")));
+        }
+        return None;
+    }
+    if host == "player.vimeo.com"
+        && let ["video", id, ..] = segments.as_slice()
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+    {
+        let label = title.unwrap_or_else(|| "Vimeo video".into());
+        return Some((label, format!("https://vimeo.com/{id}")));
+    }
+    if host == "player.bilibili.com"
+        && let Some(bvid) = resolved
+            .query_pairs()
+            .find_map(|(k, v)| (k == "bvid").then(|| v.into_owned()))
+        && bvid.starts_with("BV")
+        && bvid.len() <= 24
+        && bvid.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        let label = title.unwrap_or_else(|| "Bilibili video".into());
+        return Some((label, format!("https://www.bilibili.com/video/{bvid}")));
+    }
+    None
+}
+
+/// Decorative drop-cap element (`<span class="dropcap">T</span>`) carrying 1–2 chars.
+fn drop_cap_letter(element: ElementRef<'_>) -> Option<String> {
+    if !matches!(element.value().name(), "span" | "div") {
+        return None;
+    }
+    let has_class = element
+        .value()
+        .attribute("class")?
+        .split_ascii_whitespace()
+        .any(|c| {
+            let lower = c.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "dropcap" | "drop-cap" | "drop_cap" | "first-letter" | "initial-cap" | "lettrine"
+            )
+        });
+    if !has_class {
+        return None;
+    }
+    if element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|el| el.value().name() != "span")
+    {
+        return None;
+    }
+    let raw: String = element.text().collect();
+    let trimmed = raw.trim();
+    let chars = trimmed.chars().count();
+    if (1..=2).contains(&chars) && trimmed.chars().any(char::is_alphabetic) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Map ARIA-only `<div>`/`<span>` roles (`paragraph`, `list`, `listitem`, `heading`)
+/// used by modern editors (Notion, Google Docs, React apps) to semantic HTML tags.
+fn aria_semantic_tag(element: ElementRef<'_>) -> Option<&'static str> {
+    if !matches!(element.value().name(), "div" | "span") {
+        return None;
+    }
+    let role = element.value().attribute("role")?.trim();
+    if role.eq_ignore_ascii_case("paragraph") {
+        return Some("p");
+    }
+    if role.eq_ignore_ascii_case("list") {
+        let has_item = element
+            .descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .any(|el| {
+                el.value().name() == "li"
+                    || el
+                        .value()
+                        .attribute("role")
+                        .is_some_and(|r| r.trim().eq_ignore_ascii_case("listitem"))
+            });
+        return has_item.then_some("ul");
+    }
+    if role.eq_ignore_ascii_case("listitem") {
+        let in_list = element.ancestors().filter_map(ElementRef::wrap).any(|anc| {
+            matches!(anc.value().name(), "ul" | "ol")
+                || anc
+                    .value()
+                    .attribute("role")
+                    .is_some_and(|r| r.trim().eq_ignore_ascii_case("list"))
+        });
+        return in_list.then_some("li");
+    }
+    if role.eq_ignore_ascii_case("heading") {
+        let in_heading = element
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|anc| matches!(anc.value().name(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"));
+        if in_heading {
+            return None;
+        }
+        return Some(
+            match element.value().attribute("aria-level").map(str::trim) {
+                Some("1") => "h1",
+                Some("3") => "h3",
+                Some("4") => "h4",
+                Some("5") => "h5",
+                Some("6") => "h6",
+                _ => "h2",
+            },
+        );
+    }
+    None
+}
+
 pub(super) fn screen_reader_label(element: ElementRef<'_>) -> bool {
     let Some(classes) = element.value().attribute("class") else {
         return false;
@@ -5738,6 +5992,77 @@ pub(super) fn extract_html_bytes(bytes: &[u8]) -> Result<Document> {
 /// come out one after the other. Only a picture or a paragraph of at least
 /// [`MIN_REPEATED`] characters is such a copy: a short reply ("Yes"), a list,
 /// a table, a heading or code may repeat on purpose.
+/// Extract a normalized filename stem from a standalone Markdown image block
+/// (`![alt](url)`), unwrapping Next.js `/_next/image?url=...` proxy paths and
+/// stripping common dimension/size suffixes (`-1200x800`, `_large`, `_thumb`, `@2x`).
+fn standalone_image_stem(block: &str) -> Option<(String, bool)> {
+    let trimmed = block.trim();
+    if trimmed.contains('\n') || !trimmed.starts_with("![") || !trimmed.ends_with(')') {
+        return None;
+    }
+    let sep = trimmed.find("](")?;
+    let dest = trimmed[sep + 2..trimmed.len() - 1].trim();
+    let url_part = dest.split_whitespace().next()?;
+    let parsed = Url::parse(url_part)
+        .or_else(|_| {
+            Url::parse(&format!(
+                "https://example.invalid/{}",
+                url_part.trim_start_matches('/')
+            ))
+        })
+        .ok()?;
+    let target = parsed
+        .query_pairs()
+        .find_map(|(k, v)| (k == "url").then(|| v.into_owned()))
+        .unwrap_or_else(|| parsed.path().to_owned());
+    let path_only = target.split(['?', '#']).next().unwrap_or(&target);
+    let file = path_only.rsplit('/').next()?.to_ascii_lowercase();
+    if file.is_empty() {
+        return None;
+    }
+    let base = match file.rsplit_once('.') {
+        Some((stem, ext))
+            if (2..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            stem
+        }
+        _ => file.as_str(),
+    };
+    let is_size_word = |seg: &str| {
+        matches!(
+            seg,
+            "large" | "medium" | "small" | "thumb" | "thumbnail" | "full" | "original" | "scaled"
+        ) || (seg.ends_with('x')
+            && seg.len() >= 2
+            && seg[..seg.len() - 1].bytes().all(|b| b.is_ascii_digit()))
+            || (seg.starts_with(['w', 'h'])
+                && seg.len() >= 2
+                && seg[1..].bytes().all(|b| b.is_ascii_digit()))
+            || (seg.ends_with(['w', 'h'])
+                && seg.len() >= 2
+                && seg[..seg.len() - 1].bytes().all(|b| b.is_ascii_digit()))
+            || seg.split_once('x').is_some_and(|(w, h)| {
+                !w.is_empty()
+                    && !h.is_empty()
+                    && w.bytes().all(|b| b.is_ascii_digit())
+                    && h.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    let mut parts: Vec<&str> = base
+        .split(['-', '_', '@'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut is_thumb = false;
+    while parts.len() > 1 && is_size_word(parts[parts.len() - 1]) {
+        if matches!(parts[parts.len() - 1], "thumb" | "thumbnail" | "small") {
+            is_thumb = true;
+        }
+        parts.pop();
+    }
+    let stem = parts.join("-");
+    (stem.len() >= 3).then_some((stem, is_thumb))
+}
+
 fn without_repeated_blocks(markdown: String) -> String {
     const MIN_REPEATED: usize = 30;
     let copy = |block: &str| {
@@ -5792,6 +6117,17 @@ fn without_repeated_blocks(markdown: String) -> String {
             repeated = true;
             continue;
         }
+        if let Some(last) = kept.last().copied()
+            && let (Some((prev_stem, prev_thumb)), Some((cur_stem, cur_thumb))) =
+                (standalone_image_stem(last), standalone_image_stem(block))
+            && prev_stem == cur_stem
+        {
+            repeated = true;
+            if prev_thumb && !cur_thumb {
+                *kept.last_mut().unwrap() = block;
+            }
+            continue;
+        }
         kept.push(block);
     }
     if !repeated {
@@ -5810,6 +6146,249 @@ fn without_repeated_blocks(markdown: String) -> String {
     let trailing = markdown.ends_with('\n');
     if !trailing {
         out.truncate(out.trim_end_matches('\n').len());
+    }
+    out
+}
+
+/// Remove orphaned leading/trailing `---` horizontal rules and dangling
+/// trailing chrome headings (e.g. an empty `## Related Articles` left behind
+/// after its cards were stripped) without touching fenced code blocks or
+/// single-heading documents.
+fn clean_markdown_edges(markdown: String) -> String {
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut fence: Option<&str> = None;
+    let mut start = 0usize;
+    let mut offset = 0usize;
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim();
+        match fence {
+            Some(marker) if trimmed.starts_with(marker) => fence = None,
+            Some(_) => {}
+            None if trimmed.starts_with("```") || trimmed.starts_with("~~~") => {
+                fence = Some(&trimmed[..3]);
+            }
+            None if trimmed.is_empty() => {
+                if offset > start {
+                    blocks.push(&markdown[start..offset]);
+                }
+                start = offset + line.len();
+            }
+            None => {}
+        }
+        offset += line.len();
+    }
+    if offset > start {
+        blocks.push(&markdown[start..offset]);
+    }
+    if blocks.len() <= 1 {
+        return markdown;
+    }
+
+    let is_hr = |b: &str| {
+        let t = b.trim();
+        t == "---" || t == "***" || t == "___"
+    };
+    let is_dangling_chrome_heading = |b: &str| {
+        let t = b.trim();
+        if t.contains('\n') || !t.starts_with('#') {
+            return false;
+        }
+        let hashes = t.bytes().take_while(|&c| c == b'#').count();
+        if !(1..=6).contains(&hashes) {
+            return false;
+        }
+        let Some(rest) = t[hashes..].strip_prefix(' ') else {
+            return false;
+        };
+        furniture::trailing_chrome_heading(rest)
+    };
+
+    let orig_len = blocks.len();
+    // Strip leading orphaned horizontal rules (keep if everything would vanish).
+    let mut lo = 0usize;
+    while lo + 1 < blocks.len() && is_hr(blocks[lo]) {
+        lo += 1;
+    }
+    let mut hi = blocks.len();
+    while hi > lo + 1 {
+        let last = blocks[hi - 1];
+        if is_hr(last) || is_dangling_chrome_heading(last) {
+            hi -= 1;
+        } else {
+            break;
+        }
+    }
+    let skip_dup_h2 = hi >= lo + 2
+        && blocks[lo].trim().starts_with("# ")
+        && !blocks[lo].trim().contains('\n')
+        && blocks[lo + 1].trim().starts_with("## ")
+        && !blocks[lo + 1].trim().contains('\n')
+        && comparable(blocks[lo].trim().trim_start_matches("# "))
+            == comparable(blocks[lo + 1].trim().trim_start_matches("## "));
+    if lo == 0 && hi == orig_len && !skip_dup_h2 {
+        return markdown;
+    }
+    let mut out = String::with_capacity(markdown.len());
+    for (idx, block) in blocks[lo..hi].iter().enumerate() {
+        if skip_dup_h2 && idx == 1 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(block);
+        if !block.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if !markdown.ends_with('\n') {
+        out.truncate(out.trim_end_matches('\n').len());
+    }
+    out
+}
+
+/// Extract long `articleBody` (or `text` on Article-like schema types) from JSON-LD
+/// for degraded fallback recovery when DOM scoring misses the main body.
+fn jsonld_article_body(documents: &[Value]) -> Option<String> {
+    fn walk(value: &Value, depth: usize) -> Option<String> {
+        if depth > 6 {
+            return None;
+        }
+        match value {
+            Value::Array(items) => items.iter().find_map(|item| walk(item, depth + 1)),
+            Value::Object(map) => {
+                if let Some(body) = map.get("articleBody").and_then(Value::as_str) {
+                    let trimmed = body.trim();
+                    if trimmed.len() >= 120 {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+                let is_article_type = map.get("@type").is_some_and(|ty| {
+                    let check = |s: &str| {
+                        matches!(
+                            s,
+                            "Article"
+                                | "NewsArticle"
+                                | "BlogPosting"
+                                | "ReportageNewsArticle"
+                                | "AnalysisNewsArticle"
+                                | "OpinionNewsArticle"
+                                | "SocialMediaPosting"
+                                | "TechArticle"
+                        )
+                    };
+                    match ty {
+                        Value::String(s) => check(s),
+                        Value::Array(arr) => arr.iter().any(|v| v.as_str().is_some_and(check)),
+                        _ => false,
+                    }
+                });
+                if is_article_type && let Some(text) = map.get("text").and_then(Value::as_str) {
+                    let trimmed = text.trim();
+                    if trimmed.len() >= 120 {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+                if let Some(graph) = map.get("@graph") {
+                    return walk(graph, depth + 1);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    documents.iter().find_map(|doc| walk(doc, 0))
+}
+
+/// Find the smallest non-hidden DOM container holding an opening snippet of
+/// JSON-LD `articleBody` so we can re-render real markup with full formatting.
+fn find_schema_container<'a>(
+    document: &'a Html,
+    facts: &Facts,
+    schema_text: &str,
+) -> Option<ElementRef<'a>> {
+    let words: Vec<&str> = schema_text.split_whitespace().take(12).collect();
+    if words.len() < 6 {
+        return None;
+    }
+    let needle = words.join(" ").to_ascii_lowercase();
+    let mut best: Option<(usize, ElementRef<'a>)> = None;
+    for el in document
+        .root_element()
+        .descendants()
+        .filter_map(ElementRef::wrap)
+    {
+        if !matches!(el.value().name(), "article" | "main" | "section" | "div") || facts.hidden(el)
+        {
+            continue;
+        }
+        let text = el
+            .text()
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.len() < schema_text.len() / 2 {
+            continue;
+        }
+        if text.to_ascii_lowercase().contains(&needle) {
+            let size = text.len();
+            if best.is_none_or(|(best_size, _)| size < best_size) {
+                best = Some((size, el));
+            }
+        }
+    }
+    best.map(|(_, el)| el)
+}
+
+/// Whether a relaxed retry output looks like real article prose rather than a link nav menu.
+fn looks_like_prose(markdown: &str) -> bool {
+    let total_chars = markdown.chars().count();
+    if total_chars < 160 {
+        return false;
+    }
+    let sentences = markdown
+        .chars()
+        .filter(|&c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'))
+        .count();
+    if sentences < 2 {
+        return false;
+    }
+    // Count link destination characters roughly by scanning `](...)`.
+    let mut link_chars = 0usize;
+    let mut rest = markdown;
+    while let Some(pos) = rest.find("](") {
+        let after = &rest[pos + 2..];
+        let end = after.find(')').unwrap_or(after.len());
+        link_chars += end + 4;
+        rest = &after[end..];
+    }
+    link_chars * 2 < total_chars
+}
+
+/// Format plain JSON-LD `articleBody` text into clean Markdown paragraphs.
+fn format_schema_body(schema_text: &str, title: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        out.push_str("# ");
+        out.push_str(t);
+        out.push_str("\n\n");
+    }
+    let mut first = true;
+    for block in schema_text.split("\n\n") {
+        let cleaned = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push_str("\n\n");
+        }
+        first = false;
+        out.push_str(&cleaned);
     }
     out
 }
@@ -5974,13 +6553,61 @@ fn from_tree(mut document: Html, base_url: Option<&str>, bare: bool) -> Result<D
         metadata.extend(gh.metadata);
         gh.markdown
     } else {
-        let mut body = without_repeated_blocks(render_with_footnotes(
+        let mut body = clean_markdown_edges(without_repeated_blocks(render_with_footnotes(
             root,
             document.root_element(),
             base.as_ref(),
             true,
             &facts,
-        )?);
+        )?));
+        // On full web pages, if aggressive chrome pruning yielded very little
+        // text, retry once without chrome pruning and keep it only when it
+        // recovers substantially more real prose.
+        if base.is_some() {
+            let current_words = count_words(&body);
+            if current_words < 200
+                && let Ok(relaxed) = render_with_footnotes(
+                    root,
+                    document.root_element(),
+                    base.as_ref(),
+                    false,
+                    &facts,
+                )
+            {
+                let relaxed = clean_markdown_edges(without_repeated_blocks(relaxed));
+                let relaxed_words = count_words(&relaxed);
+                if relaxed_words >= (current_words * 2 + 40).max(40) && looks_like_prose(&relaxed) {
+                    body = relaxed;
+                }
+            }
+            // If JSON-LD carries a significantly longer `articleBody` than our
+            // DOM extraction, locate its DOM container (or format its prose).
+            let current_words = count_words(&body);
+            if let Some(schema_text) = jsonld_article_body(&jsonld) {
+                let schema_words = count_words(&schema_text);
+                if schema_words >= current_words + 30 && schema_words * 2 >= current_words * 3 {
+                    let recovered = find_schema_container(&document, &facts, &schema_text)
+                        .and_then(|el| {
+                            render_with_footnotes(
+                                el,
+                                document.root_element(),
+                                base.as_ref(),
+                                true,
+                                &facts,
+                            )
+                            .ok()
+                            .map(|md| clean_markdown_edges(without_repeated_blocks(md)))
+                            .filter(|md| count_words(md) > current_words)
+                        });
+                    body = recovered.unwrap_or_else(|| {
+                        format_schema_body(
+                            &schema_text,
+                            metadata.get("title").and_then(Value::as_str),
+                        )
+                    });
+                }
+            }
+        }
         // A CMS may place its h1 immediately before the article body or
         // a thin wrapper. Match the *visible* heading against metadata,
         // never synthesize a title from metadata alone.
@@ -9614,5 +10241,107 @@ map(callbackFn, thisArg)
         let md = body(r#"<article><abbr title="Example"><p>One</p><p>Two</p></abbr></article>"#);
         assert!(!md.contains("<abbr"), "{md}");
         assert!(md.contains("One") && md.contains("Two"), "{md}");
+    }
+
+    #[test]
+    fn p0_trailing_chrome_cascade_orphaned_dividers_and_noprint_are_pruned() {
+        let filler = "This is a full paragraph of real editorial prose explaining how modern browsers parse documents cleanly and reliably without losing important narrative details. ".repeat(4);
+        let page = format!(
+            r#"<html><head><title>Deep Dive</title></head><body><main><article>
+            <hr>
+            <h1>Deep Dive</h1>
+            <p class="noprint">Print instructions only.</p>
+            <div data-component-name="SubscribeWidgetToDOM"><p>Get our newsletter</p></div>
+            <p>{filler}</p>
+            <p>Listen to this article</p>
+            <p>Originally published in Tech Weekly.</p>
+            <p>For more on browser internals:</p>
+            <h2>Related Articles</h2>
+            <ul><li><a href="/a">Story A</a></li><li><a href="/b">Story B</a></li></ul>
+            <hr>
+            </article></main></body></html>"#
+        );
+        let doc = extract_html(&page, Some("https://example.com/deep-dive")).unwrap();
+        let md = &doc.markdown;
+        assert!(md.starts_with("# Deep Dive"), "{md}");
+        assert!(!md.contains("Print instructions only"), "{md}");
+        assert!(!md.contains("Get our newsletter"), "{md}");
+        assert!(!md.contains("Listen to this article"), "{md}");
+        assert!(!md.contains("Originally published in"), "{md}");
+        assert!(!md.contains("Related Articles"), "{md}");
+        assert!(!md.contains("Story A"), "{md}");
+        assert!(
+            !md.trim().starts_with("---") && !md.trim().ends_with("---"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn p0_jsonld_article_body_recovers_missing_prose() {
+        let schema_body = "Modern distributed consensus protocols coordinate state transitions across unreliable networks by combining leader election, replicated write-ahead logs, and quorum acknowledgments. This guarantees linearizability even when individual nodes pause, restart, or experience transient network partitions during peak production traffic.";
+        let page = format!(
+            r#"<html><head><title>Consensus Notes</title>
+            <script type="application/ld+json">{{"@context":"https://schema.org","@type":"Article","headline":"Consensus Notes","articleBody":"{schema_body}"}}</script>
+            </head><body><main><article><h1>Consensus Notes</h1><p>Short teaser.</p></article></main></body></html>"#
+        );
+        let doc = extract_html(&page, Some("https://example.com/consensus")).unwrap();
+        assert!(
+            doc.markdown
+                .contains("Modern distributed consensus protocols"),
+            "{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
+    fn p1_aria_roles_dropcaps_video_embeds_image_stem_dedup_and_h1_metadata() {
+        let page = r#"<html><head>
+            <title>Modern Story</title>
+            <meta property="article:published_time" content="2026-04-07" />
+        </head><body><main><article>
+            <h1>Modern Story</h1>
+            <div class="byline">By Ada Lovelace · <time datetime="2026-04-07">April 7, 2026</time></div>
+            <h2>Modern Story</h2>
+            <p><img src="https://example.com/_next/image?url=%2Fhero-thumb.jpg&amp;w=400" alt="Hero"></p>
+            <p><img src="https://example.com/hero-1200x800.jpg" alt="Hero"></p>
+            <p><span class="dropcap">T</span>he story begins with a clean paragraph.</p>
+            <div role="heading" aria-level="3">ARIA Section</div>
+            <div role="paragraph">Paragraph written with ARIA role.</div>
+            <div role="list">
+                <div role="listitem">First ARIA item</div>
+                <div role="listitem">Second ARIA item</div>
+            </div>
+            <iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ" title="Demo Talk"></iframe>
+            <lite-youtube videoid="pDpmOVHI0ls" title="Bun v1.5"></lite-youtube>
+            <iframe src="https://giscus.app/embed"></iframe>
+            <ul><li><input type="checkbox" class="sidebar-toggle">Menu</li></ul>
+        </article></main></body></html>"#;
+        let doc = extract_html(page, Some("https://example.com/modern")).unwrap();
+        let md = &doc.markdown;
+        assert!(!md.contains("By Ada Lovelace"), "{md}");
+        assert_eq!(md.matches("Modern Story").count(), 1, "{md}");
+        assert!(
+            md.contains("The story begins with a clean paragraph."),
+            "{md}"
+        );
+        assert!(md.contains("### ARIA Section"), "{md}");
+        assert!(md.contains("Paragraph written with ARIA role."), "{md}");
+        assert!(md.contains("* First ARIA item\n* Second ARIA item"), "{md}");
+        assert!(
+            md.contains("[Demo Talk](https://www.youtube.com/watch?v=dQw4w9WgXcQ)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("[Bun v1.5](https://www.youtube.com/watch?v=pDpmOVHI0ls)"),
+            "{md}"
+        );
+        assert!(!md.contains("giscus.app"), "{md}");
+        assert!(
+            !md.contains("- [ ] Menu") && !md.contains("* [ ] Menu"),
+            "{md}"
+        );
+        // Only the non-thumbnail hero image survives deduplication.
+        assert_eq!(md.matches("![Hero](").count(), 1, "{md}");
+        assert!(md.contains("hero-1200x800.jpg"), "{md}");
     }
 }

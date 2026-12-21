@@ -749,7 +749,7 @@ fn boilerplate_ui_leaf(element: ElementRef<'_>) -> bool {
     }
     let raw: String = element.text().collect();
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
+    if trimmed.is_empty() || trimmed.len() > 220 {
         return false;
     }
     let norm = trimmed
@@ -770,8 +770,40 @@ fn boilerplate_ui_leaf(element: ElementRef<'_>) -> bool {
             | "copied to clipboard"
             | "sign in to comment"
             | "log in to comment"
+            | "listen to this article"
+            | "listen to this story"
+            | "audio version"
+            | "read our comment policy"
+            | "pinned"
     ) {
         return true;
+    }
+    let word_count = norm.split_whitespace().count();
+    if word_count <= 32
+        && (norm.starts_with("this article originally appeared in ")
+            || norm.starts_with("this story originally appeared in ")
+            || norm.starts_with("this piece originally appeared in ")
+            || norm.starts_with("a version of this article appeared in ")
+            || norm.starts_with("a version of this story appeared in ")
+            || norm.starts_with("originally published in ")
+            || norm.starts_with("originally published on ")
+            || norm.starts_with("originally appeared in ")
+            || norm.starts_with("originally appeared on ")
+            || norm.starts_with("thank you for being part of our community")
+            || norm.starts_with("thank you for joining our community")
+            || (norm.starts_with("affiliate links")
+                && (norm.contains("earn") || norm.contains("commission")))
+            || (word_count <= 16
+                && (norm.starts_with("© ")
+                    || norm.starts_with("©20")
+                    || norm.starts_with("copyright ©")
+                    || norm.starts_with("copyright 20")
+                    || norm.starts_with("copyright 19"))))
+    {
+        return true;
+    }
+    if trimmed.len() > 64 {
+        return false;
     }
     // Pure social engagement counter: `<digits> likes|comments|shares|retweets|reposts|restacks`.
     let mut parts = norm.split_whitespace();
@@ -822,17 +854,37 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     }
     let mut role_attr = None;
     let mut has_popover = false;
+    let mut has_ad_wrapper = false;
     let mut class_attr = None;
     let mut id_attr = None;
     let mut data_testid = None;
+    let mut data_component = None;
+    let mut data_print_layout = None;
+    let mut data_block = None;
+    let mut rel_attr = None;
+    let mut aria_label = None;
     for (key, val) in &value.attrs {
         if key.prefix.is_none() && key.ns.is_empty() {
             match &*key.local {
                 "role" if role_attr.is_none() => role_attr = Some(&**val),
                 "popover" => has_popover = true,
+                "data-ad-wrapper" => has_ad_wrapper = true,
                 "class" if class_attr.is_none() => class_attr = Some(&**val),
                 "id" if id_attr.is_none() => id_attr = Some(&**val),
-                "data-testid" if data_testid.is_none() => data_testid = Some(&**val),
+                "data-testid" | "data-test-id" | "data-test" | "data-qa" | "data-cy"
+                    if data_testid.is_none() =>
+                {
+                    data_testid = Some(&**val);
+                }
+                "data-component" | "data-component-name" if data_component.is_none() => {
+                    data_component = Some(&**val);
+                }
+                "data-print-layout" if data_print_layout.is_none() => {
+                    data_print_layout = Some(&**val);
+                }
+                "data-block" if data_block.is_none() => data_block = Some(&**val),
+                "rel" if rel_attr.is_none() => rel_attr = Some(&**val),
+                "aria-label" if aria_label.is_none() => aria_label = Some(&**val),
                 _ => {}
             }
         }
@@ -841,6 +893,41 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
         r.split_ascii_whitespace()
             .any(|part| part.eq_ignore_ascii_case("tooltip"))
     }) {
+        return true;
+    }
+    // Print-hidden elements, ad wrappers, sponsored links, and voiceover/dismiss controls.
+    if data_print_layout.is_some_and(|v| v.eq_ignore_ascii_case("hide"))
+        || data_block.is_some_and(|v| v.eq_ignore_ascii_case("donotprint"))
+        || has_ad_wrapper
+        || rel_attr.is_some_and(|r| {
+            r.split_ascii_whitespace()
+                .any(|part| part.eq_ignore_ascii_case("sponsored"))
+        })
+        || aria_label.is_some_and(|label| {
+            let trimmed = label.trim();
+            trimmed.eq_ignore_ascii_case("voiceover player")
+                || ((trimmed.eq_ignore_ascii_case("dismiss")
+                    || trimmed.eq_ignore_ascii_case("close"))
+                    && !has_body_block(element))
+        })
+    {
+        return true;
+    }
+    if data_component.is_some_and(|v| {
+        matches!(
+            v,
+            "ButtonCreateButton"
+                | "DigestPostEmbed"
+                | "SubscribeWidgetToDOM"
+                | "newsletter-signup"
+                | "share-buttons"
+                | "related-posts"
+                | "cookie-banner"
+        )
+    }) {
+        return true;
+    }
+    if class_attr.is_some_and(|c| c.contains("digestPostEmbed")) {
         return true;
     }
     // A popover is hidden until a script opens it (the browser's own style
@@ -855,13 +942,6 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             .chain(id_attr)
             .any(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name)))
     };
-    // MediaWiki's section edit links, "From Wikipedia" tagline, redirect
-    // note, skip links, the menu of the article in other languages (the
-    // Vector 2022 skin writes it above the article, with its "30 languages"
-    // label and the link that edits the list), the notices to editors
-    // about the article's state (`ambox`: "This article relies excessively on
-    // references to primary sources… Find sources: …") and the closing
-    // `Retrieved from "…"` line (`printfooter`).
     if (class_attr.is_some() || id_attr.is_some())
         && has_named(&[
             "ambox",
@@ -873,6 +953,8 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             "jump-to-nav",
             "mw-portlet-lang",
             "p-lang-btn",
+            "noprint",
+            "gh-header-sticky",
         ])
     {
         return true;
@@ -925,7 +1007,9 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     }
     if role_attr.is_some_and(|r| {
         r.split_ascii_whitespace().any(|part| {
-            part.eq_ignore_ascii_case("doc-toc") || part.eq_ignore_ascii_case("navigation")
+            part.eq_ignore_ascii_case("doc-toc")
+                || part.eq_ignore_ascii_case("navigation")
+                || (part.eq_ignore_ascii_case("complementary") && words(element) <= 120)
         })
     }) || poll(facts, element)
     {
@@ -1003,6 +1087,11 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
                 | "issue-viewer-metadata-container"
                 | "issue-viewer-metadata-pane"
                 | "comment-header-right-side-items"
+                | "load-more-posts"
+                | "newsletter-signup"
+                | "share-buttons"
+                | "related-posts"
+                | "cookie-banner"
         )
     }) {
         return true;

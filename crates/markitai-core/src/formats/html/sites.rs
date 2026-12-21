@@ -11,9 +11,13 @@
 //! page. When a reader finds none of its markers, or what it builds converts
 //! to nothing, the generic reader reads the original page.
 
-mod bilibili;
+pub(crate) mod bilibili;
 mod blogs;
+mod conversations;
 mod douban;
+mod forums;
+mod publishers;
+mod social_feeds;
 mod wechat;
 pub(crate) mod youtube;
 mod zhihu;
@@ -46,6 +50,19 @@ enum Site {
     Oschina,
     Douban,
     YouTube,
+    ChatGpt,
+    Claude,
+    Gemini,
+    Grok,
+    Reddit,
+    Discourse,
+    Medium,
+    Substack,
+    Wikipedia,
+    Bluesky,
+    Mastodon,
+    Threads,
+    LinkedIn,
 }
 
 /// The site a host belongs to.
@@ -75,9 +92,49 @@ fn site_of(host: &str) -> Option<Site> {
         Some(Site::Douban)
     } else if within("youtube.com") || host == "youtu.be" {
         Some(Site::YouTube)
+    } else if within("chatgpt.com") || host == "chat.openai.com" {
+        Some(Site::ChatGpt)
+    } else if within("claude.ai") {
+        Some(Site::Claude)
+    } else if host == "gemini.google.com" {
+        Some(Site::Gemini)
+    } else if within("grok.com") {
+        Some(Site::Grok)
+    } else if within("reddit.com") {
+        Some(Site::Reddit)
+    } else if within("medium.com") {
+        Some(Site::Medium)
+    } else if within("substack.com") {
+        Some(Site::Substack)
+    } else if within("wikipedia.org") {
+        Some(Site::Wikipedia)
+    } else if within("bsky.app") {
+        Some(Site::Bluesky)
+    } else if within("threads.net") || within("threads.com") {
+        Some(Site::Threads)
+    } else if within("linkedin.com") {
+        Some(Site::LinkedIn)
     } else {
         None
     }
+}
+
+/// The site a full URL belongs to (adds path-scoped checks such as `x.com/i/grok`).
+fn site_for_url(url: &Url) -> Option<Site> {
+    let host = url.host_str()?;
+    if let Some(site) = site_of(host) {
+        return Some(site);
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if (lower == "x.com"
+        || lower.ends_with(".x.com")
+        || lower == "twitter.com"
+        || lower.ends_with(".twitter.com"))
+        && url.path().starts_with("/i/grok")
+    {
+        return Some(Site::Grok);
+    }
+    None
 }
 
 /// The addresses a saved page names for itself (read in one walk over the
@@ -178,18 +235,60 @@ fn identity(document: &Html) -> Identity {
     found
 }
 
+/// Detect self-hosted / custom-domain platforms (Discourse, Mastodon, custom-domain
+/// Medium & Substack) from page metadata and structural markers.
+fn detect_custom_domain_site(document: &Html) -> Option<Site> {
+    let root = document.root_element();
+    if meta_content(document, "generator").is_some_and(|g| g.starts_with("Discourse"))
+        && first(root, ".topic-post").is_some()
+    {
+        return Some(Site::Discourse);
+    }
+    if social_feeds::is_mastodon_document(document) {
+        return Some(Site::Mastodon);
+    }
+    if first(root, "article.meteredContent").is_some()
+        || (first(root, "article").is_some()
+            && (meta_content(document, "og:site_name").as_deref() == Some("Medium")
+                || meta_content(document, "al:android:app_name").as_deref() == Some("Medium")
+                || meta_content(document, "al:ios:app_name").as_deref() == Some("Medium")))
+    {
+        return Some(Site::Medium);
+    }
+    if first(root, "script#preloads-json").is_some()
+        || (first(root, "div.body.markup").is_some()
+            && document
+                .select(&super::selector("link[href], script[src], img[src]"))
+                .any(|el| {
+                    el.value()
+                        .attribute("href")
+                        .or_else(|| el.value().attribute("src"))
+                        .is_some_and(|u| u.contains("substackcdn.com"))
+                }))
+    {
+        return Some(Site::Substack);
+    }
+    None
+}
+
 /// A page's own address and the site it belongs to.
 fn recognize(document: &Html, base: Option<&Url>) -> Option<(Site, Option<Url>)> {
     if let Some(base) = base {
-        return site_of(base.host_str()?).map(|site| (site, Some(base.clone())));
+        if let Some(site) = site_for_url(base) {
+            return Some((site, Some(base.clone())));
+        }
+        return detect_custom_domain_site(document).map(|site| (site, Some(base.clone())));
     }
     let found = identity(document);
     if let Some((site, url)) = found
         .addresses
         .iter()
-        .find_map(|url| Some((site_of(url.host_str()?)?, url.clone())))
+        .find_map(|url| Some((site_for_url(url)?, url.clone())))
     {
         return Some((site, Some(url)));
+    }
+    if let Some(site) = detect_custom_domain_site(document) {
+        return Some((site, found.addresses.first().cloned()));
     }
     // A page that names no address is known by its own markers.
     if found.addresses.is_empty() {
@@ -204,6 +303,32 @@ fn recognize(document: &Html, base: Option<&Url>) -> Option<(Site, Option<Url>)>
         }
         if found.youtube_watch {
             return Some((Site::YouTube, None));
+        }
+        let root = document.root_element();
+        if first(root, r#"[data-testid^="conversation-turn-"]"#).is_some() {
+            return Some((Site::ChatGpt, None));
+        }
+        if first(root, r#"div[data-testid="user-message"]"#).is_some()
+            && first(root, "div.font-claude-response").is_some()
+        {
+            return Some((Site::Claude, None));
+        }
+        if first(root, "div.conversation-container user-query").is_some() {
+            return Some((Site::Gemini, None));
+        }
+        if first(root, "shreddit-post").is_some()
+            || (first(root, ".thing.link").is_some() && first(root, ".commentarea").is_some())
+        {
+            return Some((Site::Reddit, None));
+        }
+        if first(root, r#"[data-testid="postThreadScreen"]"#).is_some() {
+            return Some((Site::Bluesky, None));
+        }
+        if first(root, r#"[data-pagelet^="threads_post_page_"]"#).is_some() {
+            return Some((Site::Threads, None));
+        }
+        if first(root, r#"[role="article"].feed-shared-update-v2"#).is_some() {
+            return Some((Site::LinkedIn, None));
         }
     }
     None
@@ -223,10 +348,23 @@ pub(super) fn read(document: &Html, base: Option<&Url>) -> Option<Reading> {
         Site::Cnblogs => blogs::cnblogs(document).map(Article::build),
         Site::Jianshu => blogs::jianshu(document).map(Article::build),
         Site::Kr36 => blogs::kr36(document),
-        Site::Bilibili => bilibili::read(document).map(Article::build),
+        Site::Bilibili => bilibili::read(document, address).map(Article::build),
         Site::Oschina => blogs::oschina(document).map(Article::build),
         Site::Douban => douban::read(document).map(Article::build),
         Site::YouTube => youtube::read(document, address).map(Article::build),
+        Site::ChatGpt => conversations::read_chatgpt(document).map(Article::build),
+        Site::Claude => conversations::read_claude(document).map(Article::build),
+        Site::Gemini => conversations::read_gemini(document).map(Article::build),
+        Site::Grok => conversations::read_grok(document).map(Article::build),
+        Site::Reddit => forums::read_reddit(document, address).map(Article::build),
+        Site::Discourse => forums::read_discourse(document, address).map(Article::build),
+        Site::Medium => publishers::read_medium(document, address).map(Article::build),
+        Site::Substack => publishers::read_substack(document, address).map(Article::build),
+        Site::Wikipedia => publishers::read_wikipedia(document).map(Article::build),
+        Site::Bluesky => social_feeds::read_bluesky(document).map(Article::build),
+        Site::Mastodon => social_feeds::read_mastodon(document, address).map(Article::build),
+        Site::Threads => social_feeds::read_threads(document).map(Article::build),
+        Site::LinkedIn => social_feeds::read_linkedin(document).map(Article::build),
     }
 }
 
@@ -413,6 +551,14 @@ enum Dialect {
     Jianshu,
     Cnblogs,
     Bilibili,
+    ChatGpt,
+    Grok,
+    Discourse,
+    Medium,
+    Substack,
+    Wikipedia,
+    Mastodon,
+    LinkedIn,
     /// Markup with nothing site-specific beyond what every dialect does.
     Plain,
 }
@@ -659,6 +805,29 @@ impl Cleaner {
             Dialect::Cnblogs => {
                 has_class(element, "code_img_closed") || has_class(element, "code_img_opened")
             }
+            Dialect::ChatGpt => {
+                (matches!(name, "h4" | "h5" | "h6") && has_class(element, "sr-only"))
+                    || (name == "span" && element.value().attribute("data-state") == Some("closed"))
+            }
+            Dialect::Grok => {
+                has_class(element, "bg-surface-base") && has_class(element, "border-border-l1")
+            }
+            Dialect::Discourse => {
+                has_class(element, "cooked-selection-barrier")
+                    || has_class(element, "topic-statuses")
+                    || (name == "a" && has_class(element, "anchor"))
+            }
+            Dialect::Medium => publishers::is_medium_chrome(element),
+            Dialect::Substack => publishers::is_substack_chrome(element),
+            Dialect::Wikipedia => publishers::is_wikipedia_chrome(element),
+            Dialect::Mastodon => name == "span" && has_class(element, "invisible"),
+            Dialect::LinkedIn => {
+                has_class(element, "visually-hidden")
+                    || has_class(
+                        element,
+                        "feed-shared-inline-show-more-text__see-more-less-toggle",
+                    )
+            }
             Dialect::Zhihu | Dialect::Bilibili | Dialect::Plain => false,
         }
     }
@@ -722,6 +891,13 @@ impl Cleaner {
     }
 
     fn image(&mut self, element: ElementRef<'_>, alt: Option<&str>) {
+        if self.dialect == Dialect::Mastodon && has_class(element, "emojione") {
+            let emoji = alt_text(element);
+            if !emoji.is_empty() {
+                self.text(&emoji);
+            }
+            return;
+        }
         if let Some(tex) = (self.dialect == Dialect::Zhihu)
             .then(|| formula(element))
             .flatten()
