@@ -232,6 +232,10 @@ export function ConversionsPage(props: ConversionsPageProps) {
       onPrevious={selectedItem ? step(-1) : null}
       onNext={selectedItem ? step(1) : null}
       onClose={close}
+      onRename={selectedJob && props.onRenameGroup ? (label) => props.onRenameGroup!(selectedJob.jobId, label) : undefined}
+      renameKey={selectedJob?.jobId}
+      renameValue={selectedJob?.label ?? null}
+      renamePlaceholder={selectedJob ? submissionLabel({ ...selectedJob, label: null }, jobItems, props.labelWords) : undefined}
       onCopied={props.onCopied}
       onCopyFailed={() => selectedItem && props.itemActions.copyFailed(selectedItem)}
       announce={props.announce}

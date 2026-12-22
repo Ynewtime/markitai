@@ -74,6 +74,14 @@ export interface PeekProps {
   onPrevious: (() => void) | null;
   onNext: (() => void) | null;
   onClose: () => void;
+  /** Rename the open batch submission (`PATCH /api/jobs/{id}`), or undefined for items/overview/unsupported backends. */
+  onRename?: (label: string | null) => Promise<boolean>;
+  /** Stable key identifying the renameable batch so switching batches exits inline editing. */
+  renameKey?: string;
+  /** Current custom batch label (null when showing the generated default name). */
+  renameValue?: string | null;
+  /** Generated default batch name shown as placeholder while renaming. */
+  renamePlaceholder?: string;
   onCopied: () => void;
   onCopyFailed: () => void;
   announce: (message: string) => void;
@@ -115,7 +123,58 @@ export function Peek(props: PeekProps) {
   const tabRefs = useRef<Record<PeekTab, HTMLButtonElement | null>>({ details: null, preview: null, compare: null, files: null });
   const [docTools, setTools] = useState<DocTools | null>(null);
   const [pdfOpen, setPdfOpen] = useState(false);
+  const [renamingTitle, setRenamingTitle] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [savingTitle, setSavingTitle] = useState(false);
+  const titleInput = useRef<HTMLInputElement | null>(null);
+  const titleTrigger = useRef<HTMLButtonElement | null>(null);
+  const titleSettled = useRef(false);
   const menuButton = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    titleSettled.current = true;
+    setRenamingTitle(false);
+    setDraftTitle("");
+  }, [props.renameKey, props.onRename === undefined]);
+  const beginTitleRename = useCallback(() => {
+    if (!props.onRename) return;
+    titleSettled.current = false;
+    setDraftTitle(props.renameValue ?? "");
+    setRenamingTitle(true);
+    requestAnimationFrame(() => {
+      titleInput.current?.focus();
+      titleInput.current?.select();
+    });
+  }, [props.onRename, props.renameValue]);
+  const cancelTitleRename = useCallback(() => {
+    titleSettled.current = true;
+    setRenamingTitle(false);
+    setDraftTitle("");
+    requestAnimationFrame(() => titleTrigger.current?.focus({ preventScroll: true }));
+  }, []);
+  const submitTitleRename = async (restoreFocus = true) => {
+    if (!props.onRename || savingTitle || titleSettled.current) return;
+    titleSettled.current = true;
+    const cleaned = draftTitle.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120) || null;
+    if (cleaned === (props.renameValue?.trim() || null)) {
+      setRenamingTitle(false);
+      setDraftTitle("");
+      if (restoreFocus) requestAnimationFrame(() => titleTrigger.current?.focus({ preventScroll: true }));
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      const ok = await props.onRename(cleaned);
+      if (ok) {
+        setRenamingTitle(false);
+        setDraftTitle("");
+        if (restoreFocus) requestAnimationFrame(() => titleTrigger.current?.focus({ preventScroll: true }));
+      } else {
+        titleSettled.current = false;
+      }
+    } finally {
+      setSavingTitle(false);
+    }
+  };
   // Export PDF's card points at what opened it: Download's caret, or "⋯".
   const pdfFrom = useRef<"split" | "menu">("menu");
   const menuAnchor = useCallback(
@@ -208,6 +267,7 @@ export function Peek(props: PeekProps) {
     ];
   };
   const menu: MenuAction[] = [
+    ...(props.onRename ? [{ key: "rename", label: t.renameBatch, icon: "PencilSimple" as const, run: beginTitleRename, group: "acts" }] : []),
     ...folded.flatMap((act): MenuAction[] =>
       act.menu
         ? formats(act, "menu").map((entry) => ({ key: entry.key, label: entry.label, ext: entry.ext, icon: entry.icon, run: entry.run, disabled: act.disabled || entry.disabled, group: "download" }))
@@ -265,9 +325,44 @@ export function Peek(props: PeekProps) {
         </span>
       )}
       {/* An item's name gives up its middle, as file names do; a phone puts it on its own row. */}
-      <h2 id="peek-title" class="peek-title" title={item ? undefined : title}>
-        {item ? <FileName name={title} url={url !== null} /> : title}
-      </h2>
+      {!item && props.onRename ? (
+        <h2 id="peek-title" class={renamingTitle ? "peek-title is-renaming" : "peek-title is-editable"} title={renamingTitle ? undefined : title}>
+          {renamingTitle ? (
+            <span class="peek-rename-sizer" data-value={draftTitle || props.renamePlaceholder || t.renameBatchPlaceholder}>
+              <input
+                ref={titleInput}
+                type="text"
+                class="peek-rename-input"
+                maxLength={120}
+                value={draftTitle}
+                placeholder={props.renamePlaceholder ?? t.renameBatchPlaceholder}
+                aria-label={t.batchNameAria}
+                disabled={savingTitle}
+                onInput={(event) => setDraftTitle(event.currentTarget.value)}
+                onBlur={() => void submitTitleRename(false)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.isComposing) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    void submitTitleRename(true);
+                  }
+                }}
+              />
+            </span>
+          ) : (
+            <button ref={titleTrigger} type="button" class="peek-title-btn" title={t.renameBatch} onClick={beginTitleRename}>
+              <span class="peek-title-text">{title}</span>
+              <span class="peek-title-edit" aria-hidden="true">
+                <Icon name="PencilSimple" size={13} />
+              </span>
+            </button>
+          )}
+        </h2>
+      ) : (
+        <h2 id="peek-title" class="peek-title" title={item ? undefined : title}>
+          {item ? <FileName name={title} url={url !== null} /> : title}
+        </h2>
+      )}
       {!phone && viewTabs}
       <span class="peek-tools">
         {position && phone && (
@@ -359,15 +454,29 @@ export function Peek(props: PeekProps) {
     </div>
   );
   return (
-    <PeekVeil frame={frame} phone={phone} full={wide} onClose={onClose}>
+    <PeekVeil frame={frame} phone={phone} full={wide} onClose={onClose} onEscape={renamingTitle ? cancelTitleRename : onClose}>
       {body}
     </PeekVeil>
   );
 }
 
 /** The window over the dimmed list; a click on the dimmed part closes it. */
-function PeekVeil({ frame, phone, full, onClose, children }: { frame: { current: HTMLDivElement | null }; phone: boolean; full: boolean; onClose: () => void; children: ComponentChildren }) {
-  useModal(frame, onClose);
+function PeekVeil({
+  frame,
+  phone,
+  full,
+  onClose,
+  onEscape = onClose,
+  children,
+}: {
+  frame: { current: HTMLDivElement | null };
+  phone: boolean;
+  full: boolean;
+  onClose: () => void;
+  onEscape?: () => void;
+  children: ComponentChildren;
+}) {
+  useModal(frame, onEscape);
   // Notices sit at the bottom edge while the phone window covers the tab bar.
   useEffect(() => {
     if (!phone) return;

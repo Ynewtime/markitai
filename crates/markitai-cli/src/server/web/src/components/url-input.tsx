@@ -6,7 +6,7 @@
 // sends them with the URLs: an Enter in an empty line sends nothing, so the
 // key that confirms the system's file or folder picker cannot start a job.
 import type { ComponentChildren } from "preact";
-import { useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { NARROW, useMedia } from "../hooks/use-media.ts";
 import type { Dict } from "../i18n/index.ts";
 import { deliberate, relativePath, type StagedSubmission } from "../lib/files.ts";
@@ -97,13 +97,64 @@ export function UrlInput({
   pickedAt?: number;
 }) {
   const [sending, setSending] = useState(false);
+  const [labelOpen, setLabelOpen] = useState(false);
   const field = useRef<HTMLTextAreaElement>(null);
+  const popWrap = useRef<HTMLDivElement>(null);
+  const labelTrigger = useRef<HTMLButtonElement>(null);
+  const labelInput = useRef<HTMLInputElement>(null);
   const narrow = useMedia(NARROW);
   // A staged batch is something to convert even with no URL typed.
   const empty = text.trim() === "" && staged === null;
   const rows = Math.min(6, Math.max(1, text.split("\n").length));
+  const trimmedLabel = batchLabel.trim();
+  const named = trimmedLabel !== "";
+
+  useEffect(() => {
+    if (!showBatchLabel) setLabelOpen(false);
+  }, [showBatchLabel]);
+
+  useEffect(() => {
+    if (!labelOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && popWrap.current?.contains(target)) return;
+      setLabelOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setLabelOpen(false);
+      labelTrigger.current?.focus({ preventScroll: true });
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [labelOpen]);
+
+  const toggleLabelPopover = () => {
+    setLabelOpen((open) => {
+      const next = !open;
+      if (next) {
+        requestAnimationFrame(() => {
+          labelInput.current?.focus();
+          labelInput.current?.select();
+        });
+      }
+      return next;
+    });
+  };
+  const closeLabelPopover = () => {
+    setLabelOpen(false);
+    requestAnimationFrame(() => labelTrigger.current?.focus({ preventScroll: true }));
+  };
+
   const submit = async () => {
     if (empty || sending) return;
+    setLabelOpen(false);
     setSending(true);
     try {
       if (await onConvert(text)) onText("");
@@ -132,36 +183,6 @@ export function UrlInput({
           }}
         />
       </div>
-      {showBatchLabel && onBatchLabel && (
-        <div class="batch-label-row">
-          <Icon name="Tag" size={13} />
-          <input
-            type="text"
-            class="batch-label-input"
-            maxLength={120}
-            value={batchLabel}
-            placeholder={t.batchNamePlaceholder}
-            aria-label={t.batchNameAria}
-            onInput={(event) => onBatchLabel(event.currentTarget.value)}
-            onKeyDown={(event) => {
-              if (event.key !== "Enter" || event.isComposing) return;
-              event.preventDefault();
-              if (!empty && !held) void submit();
-            }}
-          />
-          {batchLabel !== "" && (
-            <button
-              type="button"
-              class="batch-label-clear"
-              aria-label={t.batchNameClear}
-              title={t.batchNameClear}
-              onClick={() => onBatchLabel("")}
-            >
-              <Icon name="X" size={12} />
-            </button>
-          )}
-        </div>
-      )}
       {/* A press on the bar's empty space puts the caret back in the URL line. */}
       <div
         class="url-bar"
@@ -171,7 +192,66 @@ export function UrlInput({
           field.current?.focus();
         }}
       >
-        {tools}
+        <div class="url-bar-left">
+          {tools}
+          {showBatchLabel && onBatchLabel && (
+            <div ref={popWrap} class="batch-pop-wrap">
+              <button
+                ref={labelTrigger}
+                type="button"
+                class={`batch-pop-btn${named ? " is-named" : ""}${labelOpen ? " is-open" : ""}`}
+                aria-haspopup="dialog"
+                aria-expanded={labelOpen}
+                aria-label={named ? `${t.batchNameAria}: ${trimmedLabel}` : t.batchNameAria}
+                title={named ? `${t.batchNameAria}: ${trimmedLabel}` : t.batchNamePlaceholder}
+                onClick={toggleLabelPopover}
+              >
+                <Icon name="Tag" size={14} />
+                {named && <span class="batch-pop-text">{trimmedLabel}</span>}
+              </button>
+              {labelOpen && (
+                <div class="batch-popover" role="dialog" aria-label={t.batchNameAria}>
+                  <div class="batch-pop-head">{t.batchNameAria}</div>
+                  <div class="batch-pop-row">
+                    <input
+                      ref={labelInput}
+                      type="text"
+                      class="batch-pop-input"
+                      maxLength={120}
+                      value={batchLabel}
+                      placeholder={t.batchNamePlaceholder}
+                      aria-label={t.batchNameAria}
+                      onInput={(event) => onBatchLabel(event.currentTarget.value)}
+                      onKeyDown={(event) => {
+                        if (event.key !== "Enter" || event.isComposing) return;
+                        event.preventDefault();
+                        closeLabelPopover();
+                      }}
+                    />
+                    <button type="button" class="btn btn-primary batch-pop-done" onClick={closeLabelPopover}>
+                      {t.confirm}
+                    </button>
+                  </div>
+                  <div class="batch-pop-foot">
+                    <span class="batch-pop-hint">{t.renameBatchPlaceholder}</span>
+                    {named && (
+                      <button
+                        type="button"
+                        class="text-link batch-pop-clear"
+                        onClick={() => {
+                          onBatchLabel("");
+                          labelInput.current?.focus();
+                        }}
+                      >
+                        {t.batchNameClear}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
         <button
           type="button"
           class={held ? "tool tool-convert is-held" : "tool tool-convert"}

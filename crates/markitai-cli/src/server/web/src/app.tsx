@@ -863,7 +863,6 @@ export function App() {
       return true;
     },
     select: (key) => updateList({ selected: key, mode: OPEN_MODE }),
-    rename: features?.job_rename === true ? renameGroup : undefined,
   };
 
   // Announce a newly settled item once (not on reloads or restored jobs).
@@ -1227,7 +1226,6 @@ export function App() {
     // v1.15: a user token opens a Models page of its own.
     admin: role === "admin" || userModels,
     browserSettings: role === "admin" && features?.browser_settings === true,
-    jobRename: features?.job_rename === true,
     docsUrl,
     busy,
     labelWords,

@@ -190,11 +190,13 @@ export function ConversionList({
 }) {
   const root = useRef<HTMLUListElement>(null);
   const renameInput = useRef<HTMLInputElement>(null);
+  const renameSettled = useRef(false);
   const [editingJob, setEditingJob] = useState<string | null>(null);
   const [draftLabel, setDraftLabel] = useState("");
   const [savingRename, setSavingRename] = useState(false);
 
   const startRename = (jobId: string, current: string | null) => {
+    renameSettled.current = false;
     setEditingJob(jobId);
     setDraftLabel(current ?? "");
     requestAnimationFrame(() => {
@@ -204,21 +206,31 @@ export function ConversionList({
     });
   };
   const cancelRename = (jobId?: string) => {
+    renameSettled.current = true;
     setEditingJob(null);
     setDraftLabel("");
     if (jobId) requestAnimationFrame(() => document.getElementById(rowId(jobKey(jobId)))?.focus({ preventScroll: true }));
   };
-  const commitRename = async (jobId: string, original: string | null) => {
-    if (!onRenameGroup || savingRename) return;
+  const commitRename = async (jobId: string, original: string | null, restoreFocus = true) => {
+    if (!onRenameGroup || savingRename || renameSettled.current) return;
+    renameSettled.current = true;
     const cleaned = draftLabel.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120) || null;
     if (cleaned === (original?.trim() || null)) {
-      cancelRename(jobId);
+      setEditingJob(null);
+      setDraftLabel("");
+      if (restoreFocus) requestAnimationFrame(() => document.getElementById(rowId(jobKey(jobId)))?.focus({ preventScroll: true }));
       return;
     }
     setSavingRename(true);
     try {
       const ok = await onRenameGroup(jobId, cleaned);
-      if (ok) cancelRename(jobId);
+      if (ok) {
+        setEditingJob(null);
+        setDraftLabel("");
+        if (restoreFocus) requestAnimationFrame(() => document.getElementById(rowId(jobKey(jobId)))?.focus({ preventScroll: true }));
+      } else {
+        renameSettled.current = false;
+      }
     } finally {
       setSavingRename(false);
     }
@@ -290,7 +302,7 @@ export function ConversionList({
 
   const onKeyDown = (event: KeyboardEvent) => {
     const origin = event.target as Element | null;
-    if (origin?.closest?.(".warn-wrap") || origin?.closest?.(".group-rename-form")) return;
+    if (origin?.closest?.(".warn-wrap") || origin?.closest?.(".group-rename-sizer")) return;
     const row = origin?.closest?.("[data-key]");
     const key = row?.getAttribute("data-key");
     if (!key || event.altKey) return;
@@ -365,7 +377,7 @@ export function ConversionList({
       onKeyDown={onKeyDown}
       onClick={(event) => {
         const target = event.target as Element | null;
-        if (target?.closest?.(".group-rename-form") || target?.closest?.(".group-rename-btn")) return;
+        if (target?.closest?.(".group-rename-sizer") || target?.closest?.(".group-rename-btn")) return;
         const row = target?.closest?.("[data-key]");
         const key = row?.getAttribute("data-key");
         if (!key) return;
@@ -388,7 +400,7 @@ export function ConversionList({
       }}
       onDblClick={(event) => {
         const target = event.target as Element | null;
-        if (tapChecks || target?.closest?.(".row-check") || target?.closest?.(".group-rename-form") || target?.closest?.(".group-rename-btn")) return;
+        if (tapChecks || target?.closest?.(".row-check") || target?.closest?.(".group-rename-sizer") || target?.closest?.(".group-rename-btn")) return;
         const key = target?.closest?.("[data-key]")?.getAttribute("data-key");
         if (key && !key.startsWith("job:")) onOpen(key);
       }}
@@ -439,47 +451,46 @@ export function ConversionList({
             <span class="group-caret" aria-hidden="true">
               <Icon name={open ? "CaretDown" : "CaretRight"} size={14} />
             </span>
-            <span class="group-label">
+            <span class={editingJob === job.jobId ? "group-label is-editing" : "group-label"}>
               {editingJob === job.jobId ? (
-                <form
-                  class="group-rename-form"
-                  onClick={(event) => event.stopPropagation()}
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    void commitRename(job.jobId, job.label);
-                  }}
-                >
-                  <input
-                    ref={renameInput}
-                    type="text"
-                    class="group-rename-input"
-                    maxLength={120}
-                    value={draftLabel}
-                    placeholder={submissionLabel({ ...job, label: null }, submission.items, labelWords)}
-                    aria-label={t.batchNameAria}
-                    disabled={savingRename}
-                    onInput={(event) => setDraftLabel(event.currentTarget.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Escape") {
-                        event.preventDefault();
-                        cancelRename(job.jobId);
-                      }
-                    }}
-                  />
-                  <button type="submit" class="group-rename-act" aria-label={t.renameBatchSave} title={t.renameBatchSave} disabled={savingRename}>
-                    <Icon name="Check" size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    class="group-rename-act"
-                    aria-label={t.cancel}
-                    title={t.cancel}
-                    disabled={savingRename}
-                    onClick={() => cancelRename(job.jobId)}
-                  >
-                    <Icon name="X" size={12} />
-                  </button>
-                </form>
+                <>
+                  {(() => {
+                    const fallback = submissionLabel({ ...job, label: null }, submission.items, labelWords);
+                    return (
+                      <span
+                        class="group-rename-sizer"
+                        data-value={draftLabel || fallback}
+                        onClick={(event) => event.stopPropagation()}
+                        onMouseDown={(event) => event.stopPropagation()}
+                      >
+                        <input
+                          ref={renameInput}
+                          type="text"
+                          class="group-rename-input"
+                          maxLength={120}
+                          value={draftLabel}
+                          placeholder={fallback}
+                          aria-label={t.batchNameAria}
+                          disabled={savingRename}
+                          onInput={(event) => setDraftLabel(event.currentTarget.value)}
+                          onBlur={() => void commitRename(job.jobId, job.label, false)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Escape") {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              cancelRename(job.jobId);
+                            } else if (event.key === "Enter" && !event.isComposing) {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              void commitRename(job.jobId, job.label, true);
+                            }
+                          }}
+                        />
+                      </span>
+                    );
+                  })()}
+                  {preset && <span class="group-meta"> · {t.presetName(preset)}</span>}
+                </>
               ) : (
                 <>
                   <b class="group-title-text">{label}</b>
