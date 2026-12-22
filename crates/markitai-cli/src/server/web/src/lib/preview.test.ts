@@ -275,6 +275,10 @@ test("raw HTML anchors cannot hijack generated footnote destination IDs (#22)", 
       attrHook = null;
     },
     sanitize(rawHtml: string) {
+      // Real DOMPurify invokes `beforeSanitizeAttributes` on Text and Comment nodes too;
+      // verify the hook safely ignores non-Element nodes that do not implement `getAttribute`.
+      beforeHook?.({ nodeType: 3, textContent: "plain text" } as unknown as Element);
+      beforeHook?.({ nodeType: 8, textContent: "comment" } as unknown as Element);
       // Parse tags in document order from the generated HTML and invoke the registered hooks on each element with `id`.
       const tagRe = /<(a|div|p)\b([^>]*)>/gi;
       let match: RegExpExecArray | null;

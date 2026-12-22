@@ -336,6 +336,9 @@ function sanitized(purify: Purify, html: string, context: RenderContext, numberi
   // clip paths need it; `pinDrawings` then gives it a prefix of its own.
   const trustedFootnoteNodes = new WeakSet<Element>();
   purify.addHook("beforeSanitizeAttributes", (node) => {
+    // DOMPurify invokes `beforeSanitizeAttributes` on Text/Comment/DocumentFragment
+    // nodes as well as Elements; ignore non-Element nodes that lack `getAttribute`.
+    if (typeof node.getAttribute !== "function") return;
     if (node.namespaceURI !== SVG_NS) {
       if (node.getAttribute(FN_TRUST_ATTR) === FN_TRUST_TOKEN) {
         trustedFootnoteNodes.add(node);
