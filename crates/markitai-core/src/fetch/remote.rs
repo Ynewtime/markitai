@@ -86,6 +86,10 @@ pub(crate) struct Services<'a> {
     /// Always return PDF responses as deferred raw bytes (`FetchContent::Pdf`)
     /// without running native PDF extraction (used by on-demand Compare capture).
     pub defer_pdf: bool,
+    /// Prefer HTML/PDF over `text/markdown` in the HTTP `Accept` header (used
+    /// by on-demand Compare capture so sites supporting `Accept: text/markdown`
+    /// such as Discourse still return a previewable HTML page).
+    pub prefer_html: bool,
 }
 
 static LIMITS: LazyLock<Limits> = LazyLock::new(|| Limits::new(Duration::from_secs(60)));
@@ -111,6 +115,7 @@ impl Services<'static> {
             local_only: false,
             local_fallback: true,
             defer_pdf: false,
+            prefer_html: false,
         }
     }
 }
@@ -153,6 +158,7 @@ impl Fixture {
             local_only: false,
             local_fallback: false,
             defer_pdf: false,
+            prefer_html: false,
         }
     }
 }

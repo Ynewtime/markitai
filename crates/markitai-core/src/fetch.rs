@@ -832,6 +832,7 @@ pub(crate) fn fetch_for_capture(
     let mut services = Services::production();
     services.refused = remote_services_refused;
     services.defer_pdf = true;
+    services.prefer_html = true;
     fetch_with_services(
         source,
         cfg,
@@ -1137,21 +1138,27 @@ fn fetch_strategies(
             "static" if capture => {
                 // Explicit static keeps its chosen text representation, even when
                 // Chromium is additionally needed for a rendered screenshot.
-                let mut outcome =
-                    match fetch_static(source, &url, cfg, explicit_strategy, services.defer_pdf) {
-                        Err(error) if visual_only(cfg) && browser_quality_failure(&error) => {
-                            require_capture_output(cfg, output_available)?;
-                            return fetch_browser(
-                                source,
-                                cfg,
-                                true,
-                                output_available,
-                                runtime,
-                                Some(x_video_mirror),
-                            );
-                        }
-                        result => result.map_err(static_javascript_error)?,
-                    };
+                let mut outcome = match fetch_static(
+                    source,
+                    &url,
+                    cfg,
+                    explicit_strategy,
+                    services.defer_pdf,
+                    services.prefer_html,
+                ) {
+                    Err(error) if visual_only(cfg) && browser_quality_failure(&error) => {
+                        require_capture_output(cfg, output_available)?;
+                        return fetch_browser(
+                            source,
+                            cfg,
+                            true,
+                            output_available,
+                            runtime,
+                            Some(x_video_mirror),
+                        );
+                    }
+                    result => result.map_err(static_javascript_error)?,
+                };
                 if matches!(&outcome.content, FetchContent::Document(_)) {
                     require_capture_output(cfg, output_available)?;
                     attach_screenshot(source, cfg, &mut outcome, runtime)?;
@@ -1170,8 +1177,15 @@ fn fetch_strategies(
                 learned_route,
                 services,
             ),
-            "static" => fetch_static(source, &url, cfg, explicit_strategy, services.defer_pdf)
-                .map_err(static_javascript_error),
+            "static" => fetch_static(
+                source,
+                &url,
+                cfg,
+                explicit_strategy,
+                services.defer_pdf,
+                services.prefer_html,
+            )
+            .map_err(static_javascript_error),
             // serve refuses the option for a user token; this guards any other
             // way a remote strategy could reach its fetch.
             "defuddle" | "jina" | "cloudflare" if services.refused => {
@@ -1520,6 +1534,7 @@ fn chain_after_with_vxtwitter(
                 cfg,
                 explicit_strategy,
                 services.defer_pdf,
+                services.prefer_html,
             ) {
                 Err(error)
                     if !x_tombstone_tried.get()
@@ -2693,6 +2708,7 @@ fn parse_vxtwitter_document(bytes: &[u8], url: &Url) -> Result<Document> {
 }
 
 const STATIC_ACCEPT: &str = "text/markdown, text/html;q=0.9, */*;q=0.5";
+const CAPTURE_ACCEPT: &str = "text/html, application/xhtml+xml, application/pdf;q=0.9, */*;q=0.5";
 const CACHE_WARNING: &str =
     "Persistent URL fetch cache is unavailable; caching could not be completed.";
 
@@ -2724,6 +2740,7 @@ fn follow_meta_refresh(
     client: &Client,
     page: &mut StaticPage,
     defer_pdf: bool,
+    accept: &str,
     cfg: &Value,
 ) -> Result<()> {
     let mut hops = 0;
@@ -2741,11 +2758,7 @@ fn follow_meta_refresh(
             return Err(Error::Fetch(public_net::PAGE_REFUSED.into()));
         }
         *page = decode_static(
-            send(
-                client
-                    .get(target)
-                    .header(reqwest::header::ACCEPT, STATIC_ACCEPT),
-            )?,
+            send(client.get(target).header(reqwest::header::ACCEPT, accept))?,
             defer_pdf,
             cfg,
         )?;
@@ -2780,8 +2793,14 @@ fn fetch_static(
     cfg: &Value,
     explicit_strategy: Option<&str>,
     always_defer_pdf: bool,
+    prefer_html: bool,
 ) -> Result<FetchOutcome> {
     let defer = always_defer_pdf || defer_pdf(cfg);
+    let accept = if prefer_html {
+        CAPTURE_ACCEPT
+    } else {
+        STATIC_ACCEPT
+    };
     let cache = fetch_cache::Cache::from_config(cfg);
     let mut cache_unavailable = false;
     let entry = match cache
@@ -2823,7 +2842,7 @@ fn fetch_static(
     if let Some(entry) = entry {
         let mut request = client
             .get(url.clone())
-            .header(reqwest::header::ACCEPT, STATIC_ACCEPT);
+            .header(reqwest::header::ACCEPT, accept);
         if let Some(etag) = &entry.etag {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag);
         }
@@ -2856,33 +2875,35 @@ fn fetch_static(
     }
     let mut page = match fresh {
         Some(page) => page,
-        None => match get_page(&client, url).and_then(|resp| decode_static(resp, defer, cfg)) {
-            Ok(page) => page,
-            Err(err) => {
-                if reddit_error_eligible(&err)
-                    && enrichment_allowed(url, cfg, false)
-                    && let Some(mut doc) = reddit::fallback_document(url)
-                {
-                    doc.metadata
-                        .insert("fetch_strategy".into(), json!("static"));
-                    StaticPage {
-                        content: FetchContent::Document(doc),
-                        original_attachments: Default::default(),
-                        cache_eligible: true,
-                        final_url: url.to_string(),
-                        etag: None,
-                        last_modified: None,
-                        refresh: None,
-                        html: None,
-                        pdf: None,
+        None => {
+            match get_page(&client, url, accept).and_then(|resp| decode_static(resp, defer, cfg)) {
+                Ok(page) => page,
+                Err(err) => {
+                    if reddit_error_eligible(&err)
+                        && enrichment_allowed(url, cfg, false)
+                        && let Some(mut doc) = reddit::fallback_document(url)
+                    {
+                        doc.metadata
+                            .insert("fetch_strategy".into(), json!("static"));
+                        StaticPage {
+                            content: FetchContent::Document(doc),
+                            original_attachments: Default::default(),
+                            cache_eligible: true,
+                            final_url: url.to_string(),
+                            etag: None,
+                            last_modified: None,
+                            refresh: None,
+                            html: None,
+                            pdf: None,
+                        }
+                    } else {
+                        return Err(err);
                     }
-                } else {
-                    return Err(err);
                 }
             }
-        },
+        }
     };
-    follow_meta_refresh(&client, &mut page, defer, cfg)?;
+    follow_meta_refresh(&client, &mut page, defer, accept, cfg)?;
     // An X page is stored with its shortlinks' destinations.
     if let FetchContent::Document(document) = &mut page.content
         && Url::parse(&page.final_url).is_ok_and(|url| shortlinks::is_x_page(&url))
@@ -3261,11 +3282,11 @@ enum StaticKind {
 /// the site refuses the client (401 or 403): one more request costs far less
 /// than the browser `auto` would start next. The second answer, refused or
 /// not, is the page's.
-fn get_page(client: &Client, url: &Url) -> Result<Response> {
+fn get_page(client: &Client, url: &Url, accept: &str) -> Result<Response> {
     let response = send(
         client
             .get(url.clone())
-            .header(reqwest::header::ACCEPT, STATIC_ACCEPT),
+            .header(reqwest::header::ACCEPT, accept),
     )?;
     if !matches!(response.status().as_u16(), 401 | 403) {
         return Ok(response);
@@ -3287,7 +3308,7 @@ fn probe_pdf(
     explicit_strategy: Option<&str>,
     inspect_learning: bool,
 ) -> Result<(Option<FetchOutcome>, bool)> {
-    let response = StaticResponse::read(get_page(&page_client()?, url)?)?;
+    let response = StaticResponse::read(get_page(&page_client()?, url, STATIC_ACCEPT)?)?;
     if !response.is_pdf() {
         let needs_javascript = inspect_learning
             && response.kind() == StaticKind::Html
@@ -3445,12 +3466,18 @@ fn decode_static(response: Response, defer_pdf: bool, cfg: &Value) -> Result<Sta
             document
         }
         StaticKind::Format(extension) => response.read_text_format(extension),
-        StaticKind::Text => Document {
-            markdown: decode_text(&response.bytes, &response.content_type, false)
-                .0
-                .into_owned(),
-            ..Default::default()
-        },
+        StaticKind::Text => {
+            let mut doc = Document {
+                markdown: decode_text(&response.bytes, &response.content_type, false)
+                    .0
+                    .into_owned(),
+                ..Default::default()
+            };
+            if response.mime == "text/markdown" {
+                normalize_discourse_markdown(&mut doc);
+            }
+            doc
+        }
         StaticKind::Pdf | StaticKind::Other => {
             let is_pdf = kind == StaticKind::Pdf;
             let extension = if is_pdf || response.mime.contains("pdf") {
@@ -3507,6 +3534,222 @@ fn decode_static(response: Response, defer_pdf: bool, cfg: &Value) -> Result<Sta
         html: converted_html,
         pdf: converted_pdf,
     })
+}
+
+/// Parse Discourse's `Accept: text/markdown` topic header (`**URL:**`,
+/// `**Category:**`, `**Created:**`, `**Posts on this page:**`, `**Page:**`)
+/// and `<div class="post-metadata">` blocks into YAML frontmatter metadata and
+/// clean reply dividers instead of leaking raw boilerplate into the body.
+fn normalize_discourse_markdown(doc: &mut Document) {
+    let raw = doc.markdown.as_str();
+    if !raw.contains("<div class=\"post-metadata\">")
+        || !raw.contains("**URL:** ")
+        || !raw.contains("**Created:** ")
+    {
+        return;
+    }
+
+    fn extract_iso_day(line: &str) -> Option<String> {
+        // Matches `"2026-07-21T15:19:10Z"` inside Markdown link title attributes.
+        let bytes = line.as_bytes();
+        for i in 0..bytes.len().saturating_sub(11) {
+            if bytes[i] == b'"'
+                && bytes[i + 5] == b'-'
+                && bytes[i + 8] == b'-'
+                && bytes[i + 11] == b'T'
+                && bytes[i + 1..i + 5].iter().all(u8::is_ascii_digit)
+                && bytes[i + 6..i + 8].iter().all(u8::is_ascii_digit)
+                && bytes[i + 9..i + 11].iter().all(u8::is_ascii_digit)
+            {
+                return Some(line[i + 1..i + 11].to_owned());
+            }
+        }
+        None
+    }
+
+    fn extract_md_link(text: &str) -> Option<(String, String)> {
+        // Find the first non-image Markdown link `[label](url...)`.
+        let bytes = text.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() {
+            let Some(rel) = text[idx..].find('[') else {
+                break;
+            };
+            let start = idx + rel;
+            if start > 0 && bytes[start - 1] == b'!' {
+                idx = start + 1;
+                continue;
+            }
+            let Some(close_rel) = text[start + 1..].find("](") else {
+                break;
+            };
+            let close = start + 1 + close_rel;
+            let label = text[start + 1..close].trim();
+            let dest_start = close + 2;
+            let Some(end_rel) = text[dest_start..].find(')') else {
+                break;
+            };
+            let dest_raw = text[dest_start..dest_start + end_rel].trim();
+            let url = dest_raw
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(['<', '>']);
+            if !label.is_empty() && (url.starts_with("http://") || url.starts_with("https://")) {
+                return Some((label.to_owned(), url.to_owned()));
+            }
+            idx = dest_start + end_rel + 1;
+        }
+        None
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_topic_header = true;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if in_topic_header {
+            if out_lines.is_empty()
+                && let Some(title) = trimmed.strip_prefix("# ")
+                && !title.trim().is_empty()
+            {
+                doc.metadata
+                    .entry("title")
+                    .or_insert_with(|| json!(title.trim()));
+                out_lines.push(line.to_owned());
+                continue;
+            }
+            if trimmed.is_empty() {
+                if !out_lines.is_empty() {
+                    out_lines.push(String::new());
+                }
+                continue;
+            }
+            let cleaned = trimmed.trim_end_matches('\\').trim();
+            if let Some(cat) = cleaned.strip_prefix("**Category:**") {
+                let cat = cat.trim();
+                if !cat.is_empty() {
+                    doc.metadata.entry("category").or_insert_with(|| json!(cat));
+                }
+                continue;
+            }
+            if let Some(created) = cleaned.strip_prefix("**Created:**") {
+                if let Some(day) = extract_iso_day(created) {
+                    doc.metadata
+                        .entry("published")
+                        .or_insert_with(|| json!(day));
+                }
+                continue;
+            }
+            if let Some(tags) = cleaned.strip_prefix("**Tags:**") {
+                let list: Vec<Value> = tags
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| json!(s))
+                    .collect();
+                if !list.is_empty() {
+                    doc.metadata
+                        .entry("tags")
+                        .or_insert_with(|| Value::Array(list));
+                }
+                continue;
+            }
+            if cleaned.starts_with("**URL:**")
+                || cleaned.starts_with("**Posts on this page:**")
+                || cleaned.starts_with("**Page:**")
+            {
+                continue;
+            }
+            in_topic_header = false;
+        }
+        out_lines.push(line.to_owned());
+    }
+    doc.metadata
+        .entry("site")
+        .or_insert_with(|| json!("Discourse"));
+
+    let joined = out_lines.join("\n");
+    let open_marker = "<div class=\"post-metadata\">";
+    let close_marker = "</div>";
+    let mut rewritten = String::with_capacity(joined.len());
+    let mut rest = joined.as_str();
+    let mut post_index = 0usize;
+
+    while let Some(start) = rest.find(open_marker) {
+        rewritten.push_str(&rest[..start]);
+        let after_open = &rest[start + open_marker.len()..];
+        let Some(end) = after_open.find(close_marker) else {
+            rewritten.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let block = &after_open[..end];
+        let mut author: Option<(String, String)> = None;
+        let mut post_day: Option<String> = None;
+        let mut post_url: Option<String> = None;
+        for line in block.lines() {
+            let cleaned = line.trim().trim_end_matches('\\').trim();
+            if let Some(after) = cleaned.strip_prefix("**Author:**") {
+                author = extract_md_link(after);
+            } else if let Some(after) = cleaned.strip_prefix("**Post date:**") {
+                post_day = extract_iso_day(after);
+                if let Some((_, url)) = extract_md_link(after) {
+                    post_url = Some(url);
+                }
+            }
+        }
+        if post_index == 0 {
+            if let Some((handle, _)) = &author {
+                let clean_handle = handle.trim_start_matches('@');
+                if !clean_handle.is_empty() {
+                    doc.metadata
+                        .entry("author")
+                        .or_insert_with(|| json!(clean_handle));
+                }
+            }
+            if let Some(day) = &post_day {
+                doc.metadata
+                    .entry("published")
+                    .or_insert_with(|| json!(day));
+            }
+        } else {
+            let mut meta_parts = Vec::new();
+            if let Some((handle, url)) = author {
+                meta_parts.push(format!("**[{handle}]({url})**"));
+            }
+            if let Some(day) = post_day {
+                if let Some(url) = post_url {
+                    meta_parts.push(format!("[{day}]({url})"));
+                } else {
+                    meta_parts.push(day);
+                }
+            }
+            if !meta_parts.is_empty() {
+                rewritten.push_str("\n---\n\n");
+                rewritten.push_str(&meta_parts.join(" · "));
+                rewritten.push('\n');
+            }
+        }
+        post_index += 1;
+        rest = &after_open[end + close_marker.len()..];
+    }
+    rewritten.push_str(rest);
+
+    // Collapse runs of 3+ newlines created by removing metadata blocks.
+    let mut compact = String::with_capacity(rewritten.len());
+    let mut consecutive_newlines = 0usize;
+    for ch in rewritten.chars() {
+        if ch == '\n' {
+            consecutive_newlines += 1;
+            if consecutive_newlines <= 2 {
+                compact.push(ch);
+            }
+        } else {
+            consecutive_newlines = 0;
+            compact.push(ch);
+        }
+    }
+    doc.markdown = compact.trim().to_owned();
 }
 
 const NO_CONTENT: &str = "HTML contains no extractable content";
@@ -5681,6 +5924,58 @@ mod cache_tests {
                 .contains("![Video](https://pbs.twimg.com/amplify_video_thumb/42/img/clip?format=webp&name=medium)")
         );
         assert!(!outcome.document().markdown.contains("video.twimg.com"));
+    }
+
+    #[test]
+    fn discourse_text_markdown_moves_header_metadata_to_frontmatter_and_cleans_replies() {
+        let mut doc = Document {
+            markdown: concat!(
+                "# Conform InlineArray to Hashable\n\n",
+                "**URL:** <https://forums.swift.org/t/conform-inlinearray-to-hashable/88432>\\\n",
+                "**Category:** Pitches\\\n",
+                "**Created:** [July 21, 2026, 3:19pm UTC](https://forums.swift.org/t/conform-inlinearray-to-hashable/88432 \"2026-07-21T15:19:10Z\")\\\n",
+                "**Posts on this page:** 14\\\n",
+                "**Page:** 1\n\n",
+                "<div class=\"post-metadata\">\n\n",
+                "**Author:** ![scanon](https://sea2.discourse-cdn.com/swift/user_avatar/scanon.png) [@scanon](https://forums.swift.org/u/scanon)\\\n",
+                "**Post date:** [July 21, 2026, 3:19pm UTC](https://forums.swift.org/t/conform-inlinearray-to-hashable/88432/1 \"2026-07-21T15:19:10Z\")\n\n",
+                "</div>\n\n",
+                "Opening proposal body.\n\n",
+                "<div class=\"post-metadata\">\n\n",
+                "**Author:** ![allevato](https://sea2.discourse-cdn.com/swift/user_avatar/allevato.png) [@allevato](https://forums.swift.org/u/allevato)\\\n",
+                "**Post date:** [July 21, 2026, 3:52pm UTC](https://forums.swift.org/t/conform-inlinearray-to-hashable/88432/3 \"2026-07-21T15:52:56Z\")\n\n",
+                "</div>\n\n",
+                "Reply body."
+            )
+            .to_owned(),
+            ..Default::default()
+        };
+        normalize_discourse_markdown(&mut doc);
+        assert_eq!(doc.metadata["title"], "Conform InlineArray to Hashable");
+        assert_eq!(doc.metadata["category"], "Pitches");
+        assert_eq!(doc.metadata["published"], "2026-07-21");
+        assert_eq!(doc.metadata["author"], "scanon");
+        assert_eq!(doc.metadata["site"], "Discourse");
+        assert!(!doc.markdown.contains("**URL:**"), "{}", doc.markdown);
+        assert!(!doc.markdown.contains("**Category:**"), "{}", doc.markdown);
+        assert!(
+            !doc.markdown.contains("Posts on this page:"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("post-metadata"), "{}", doc.markdown);
+        assert!(!doc.markdown.contains("user_avatar"), "{}", doc.markdown);
+        assert!(
+            doc.markdown.contains("Opening proposal body."),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("**[@allevato](https://forums.swift.org/u/allevato)** · [2026-07-21](https://forums.swift.org/t/conform-inlinearray-to-hashable/88432/3)"),
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.contains("Reply body."), "{}", doc.markdown);
     }
 }
 

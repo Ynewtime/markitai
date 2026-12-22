@@ -667,9 +667,11 @@ impl<'a> Region<'a> {
 
     /// A label above the page's title (a category, a kicker): a short block of
     /// words without digits or punctuation that makes a sentence, right before
-    /// the first `h1` in its container.
+    /// the first `h1` in its container. Also handles a short bare-link `<h1>`
+    /// kicker immediately preceding the real `<h1>` article title (e.g. Go Blog's
+    /// `<h1 class="small"><a href="/blog/">The Go Blog</a></h1>` before `<h1>Title</h1>`).
     fn eyebrow(&self, found: &mut Vec<ElementRef<'a>>) {
-        let Some(title) = self
+        let Some(mut title) = self
             .nodes
             .iter()
             .position(|node| node.element.value().name() == "h1")
@@ -681,6 +683,34 @@ impl<'a> Region<'a> {
             return;
         };
         let siblings: Vec<usize> = self.children(parent).collect();
+        if let Some(pos) = siblings.iter().position(|&child| child == title)
+            && let Some(&next_sibling) = siblings.get(pos + 1)
+            && self.nodes[next_sibling].element.value().name() == "h1"
+            && self.nodes[next_sibling].title
+        {
+            let first = &self.nodes[title];
+            let label = super::plain(first.element);
+            let single_link_text = first
+                .element
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .find(|el| el.value().name() == "a")
+                .map(super::plain)
+                .unwrap_or_default();
+            if first.links == 1
+                && first.total > 0
+                && first.total <= MAX_EYEBROW
+                && !first.keep
+                && !first.media
+                && !label.is_empty()
+                && label == single_link_text
+                && !label.chars().any(|ch| ch.is_ascii_digit())
+                && !label.contains(['.', '?', '!', ':', ';', ','])
+            {
+                found.push(first.element);
+                title = next_sibling;
+            }
+        }
         for &sibling in siblings
             .iter()
             .rev()
@@ -2338,5 +2368,18 @@ mod tests {
             left_out(&html).is_empty(),
             "titled trailing <section> elements must not be dropped beside a larger <section>"
         );
+    }
+
+    #[test]
+    fn linked_site_kicker_h1_before_real_h1_is_dropped_as_eyebrow() {
+        let page = format!(
+            r#"<body><main><div class="Article">
+                <h1 id="kicker" class="small"><a href="/blog/">The Go Blog</a></h1>
+                <h1 id="title">WASI support in Go</h1>
+                {}
+            </div></main></body>"#,
+            body()
+        );
+        assert_eq!(left_out(&page), ["kicker"]);
     }
 }

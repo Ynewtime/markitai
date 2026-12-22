@@ -6743,9 +6743,16 @@ input[type="password"],
   color: var(--text-1);
 }
 .tab-count {
+  display: inline-block;
+  min-width: 1.5ch;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
   color: var(--text-3);
+  text-align: center;
+}
+.tab-count.is-pending {
+  visibility: hidden;
 }
 .tab.is-on::after {
   content: "";

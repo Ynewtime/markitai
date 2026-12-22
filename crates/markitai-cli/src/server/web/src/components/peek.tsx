@@ -206,7 +206,11 @@ export function Peek(props: PeekProps) {
           onKeyDown={onTabKey}
         >
           {labels[value]}
-          {value === "files" && fileCount !== undefined && <span class="tab-count">{fileCount}</span>}
+          {value === "files" && previewable && (
+            <span class={fileCount === undefined ? "tab-count is-pending" : "tab-count"} aria-hidden={fileCount === undefined ? "true" : undefined}>
+              {fileCount ?? 0}
+            </span>
+          )}
         </button>
       ))}
     </div>

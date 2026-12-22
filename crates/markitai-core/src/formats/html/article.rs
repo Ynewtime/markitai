@@ -1141,8 +1141,12 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             "p-lang-btn",
             "noprint",
             "gh-header-sticky",
+            "article-footer__inner",
         ])
     {
+        return true;
+    }
+    if tag_name == "mdn-content-feedback" {
         return true;
     }
     if tag_name == "header" {
@@ -2599,5 +2603,23 @@ mod tests {
                 && chosen_text.contains("streaming JSON encoder"),
             "full article must not be dropped in favor of tiny prevnext sibling; got: {chosen_text}"
         );
+    }
+
+    #[test]
+    fn mdn_article_footer_feedback_card_is_chrome() {
+        let document = Html::parse_document(
+            r#"<body><main><article>
+                <h1>AesCtrParams</h1>
+                <p>The AesCtrParams dictionary represents the object passed into encrypt().</p>
+                <section id="foot"><div class="article-footer__inner">
+                    <h2 id="feedback">Help improve MDN</h2>
+                    <mdn-content-feedback locale="en-US">Was this page helpful to you?</mdn-content-feedback>
+                    <p>This page was last modified on Dec 15, 2025 by MDN contributors.</p>
+                    <a href="https://github.com/mdn/content">View this page on GitHub</a>
+                </div></section>
+            </article></main></body>"#,
+        );
+        assert!(excluded(element(&document, ".article-footer__inner")));
+        assert!(excluded(element(&document, "mdn-content-feedback")));
     }
 }
