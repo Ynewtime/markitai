@@ -144,26 +144,48 @@ fn terminal_text(text: &str) -> String {
 /// `text` cut to `limit` lines (the first `head` and the last ones) with a
 /// note between, each line to `LINE_CHARS` characters.
 fn clip(text: &str, limit: usize, head: usize) -> String {
-    let lines: Vec<String> = text
-        .trim_end()
-        .lines()
-        .map(|line| {
-            let line = line.trim_end();
-            match line.char_indices().nth(LINE_CHARS) {
-                Some((at, _)) => format!("{}… [line cut]", &line[..at]),
-                None => line.to_owned(),
+    let cut_line = |line: &str| {
+        let line = line.trim_end();
+        match line.char_indices().nth(LINE_CHARS) {
+            Some((at, _)) => format!("{}… [line cut]", &line[..at]),
+            None => line.to_owned(),
+        }
+    };
+    let mut head_lines: Vec<String> = Vec::with_capacity(limit.min(256));
+    let tail_cap = limit.saturating_sub(head);
+    let mut tail_lines: std::collections::VecDeque<String> =
+        std::collections::VecDeque::with_capacity(tail_cap.min(256));
+    let mut total = 0usize;
+    for raw in text.trim_end().lines() {
+        total += 1;
+        if total <= limit {
+            head_lines.push(cut_line(raw));
+        } else if tail_cap > 0 {
+            if tail_lines.len() == tail_cap {
+                tail_lines.pop_front();
             }
-        })
-        .collect();
-    if lines.len() <= limit {
-        return lines.join("\n");
+            tail_lines.push_back(cut_line(raw));
+        }
     }
-    let tail = limit - head;
+    if total <= limit {
+        return head_lines.join("\n");
+    }
+    // When `total > limit`, lines `(head..limit)` are still sitting at the end of
+    // `head_lines`; combine their tail with `tail_lines` to preserve exact order.
+    let overflow = total - limit;
+    let kept_head = head.min(head_lines.len());
+    let mut final_tail: Vec<String> = Vec::with_capacity(tail_cap);
+    if tail_lines.len() < tail_cap {
+        let need_from_head = tail_cap - tail_lines.len();
+        let start = head_lines.len().saturating_sub(need_from_head);
+        final_tail.extend(head_lines[start..].iter().cloned());
+    }
+    final_tail.extend(tail_lines);
     format!(
         "{}\n… [{} lines omitted]\n{}",
-        lines[..head].join("\n"),
-        lines.len() - limit,
-        lines[lines.len() - tail..].join("\n")
+        head_lines[..kept_head].join("\n"),
+        overflow,
+        final_tail.join("\n")
     )
 }
 
@@ -357,23 +379,70 @@ impl Notebook {
     }
 
     /// A markdown cell with its attached images (`![](attachment:name.png)`)
-    /// pointing at assets.
+    /// pointing at assets. Matches complete attachment destinations so a shorter
+    /// name (`a.png`) never rewrites a longer prefix-sharing name (`a.png.old`).
     fn markdown_cell(&mut self, source: &str, attachments: Option<&Value>) -> String {
         let mut text = source.trim_end().to_owned();
         let Some(attachments) = attachments.and_then(Value::as_object) else {
             return text;
         };
+        let is_complete_match = |haystack: &str, before: &str, spelled: &str| -> bool {
+            let needle = format!("{before}attachment:{spelled}");
+            let mut from = 0;
+            while let Some(rel) = haystack[from..].find(&needle) {
+                let after = from + rel + needle.len();
+                let next = haystack.as_bytes().get(after).copied();
+                let ok = match before {
+                    "](" => matches!(next, Some(b')' | b' ' | b'\t')),
+                    "=\"" => next == Some(b'"'),
+                    "='" => next == Some(b'\''),
+                    _ => false,
+                };
+                if ok {
+                    return true;
+                }
+                from = from + rel + 1;
+            }
+            false
+        };
+        let replace_complete =
+            |haystack: &str, before: &str, spelled: &str, target: &str| -> String {
+                let needle = format!("{before}attachment:{spelled}");
+                let replacement = format!("{before}{target}");
+                let mut out = String::with_capacity(haystack.len());
+                let mut copied = 0;
+                let mut from = 0;
+                while let Some(rel) = haystack[from..].find(&needle) {
+                    let start = from + rel;
+                    let after = start + needle.len();
+                    let next = haystack.as_bytes().get(after).copied();
+                    let ok = match before {
+                        "](" => matches!(next, Some(b')' | b' ' | b'\t')),
+                        "=\"" => next == Some(b'"'),
+                        "='" => next == Some(b'\''),
+                        _ => false,
+                    };
+                    if ok {
+                        out.push_str(&haystack[copied..start]);
+                        out.push_str(&replacement);
+                        copied = after;
+                        from = after;
+                    } else {
+                        from = start + 1;
+                    }
+                }
+                out.push_str(&haystack[copied..]);
+                out
+            };
         for (name, bundle) in attachments {
             // Spaces in a name are percent-encoded in a Markdown destination.
             let spellings = [name.clone(), name.replace(' ', "%20")];
-            let used = |text: &str| {
-                spellings.iter().any(|spelled| {
-                    ["](", "=\"", "='"]
-                        .iter()
-                        .any(|before| text.contains(&format!("{before}attachment:{spelled}")))
-                })
-            };
-            if !used(&text) {
+            let used = spellings.iter().any(|spelled| {
+                ["](", "=\"", "='"]
+                    .iter()
+                    .any(|before| is_complete_match(&text, before, spelled))
+            });
+            if !used {
                 continue;
             }
             for (mime, extension) in IMAGE_TYPES {
@@ -390,10 +459,7 @@ impl Notebook {
                     .to_owned();
                 for spelled in &spellings {
                     for before in ["](", "=\"", "='"] {
-                        text = text.replace(
-                            &format!("{before}attachment:{spelled}"),
-                            &format!("{before}{target}"),
-                        );
+                        text = replace_complete(&text, before, spelled, &target);
                     }
                 }
                 break;
@@ -424,6 +490,7 @@ fn read_within(source: &str, text_budget: usize, image_budget: usize) -> Result<
     let language: String = language
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+        .take(64)
         .collect();
     let mut notebook = Notebook {
         text_left: text_budget,

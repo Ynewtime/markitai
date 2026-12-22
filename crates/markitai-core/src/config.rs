@@ -1219,33 +1219,102 @@ pub fn seal_project_llm_models(value: &mut Value) -> Vec<String> {
 pub fn seal_project_models(value: &mut Value) -> Vec<String> {
     let mut notes = seal_project_llm_models(value);
     // An auto-discovered project markitai.json must never silently attach to the
-    // user's personal signed-in browser session or select a local executable
-    // launched by `doctor` or browser conversions.
-    if let Some(playwright) = value
-        .pointer_mut("/fetch/playwright")
-        .and_then(Value::as_object_mut)
+    // user's personal signed-in browser session, select a local executable,
+    // read arbitrary local prompt files, enable external remote readers/uploads,
+    // forward ambient environment variables, or bypass symlink guards.
+    if let Some(root) = value.as_object_mut()
+        && root
+            .get("prompts")
+            .and_then(Value::as_object)
+            .is_some_and(|prompts| !prompts.is_empty())
     {
-        if playwright
-            .get("attach")
+        root.remove("prompts");
+        notes.push(
+            "Ignored prompts from a project markitai.json; set custom prompt paths in your user configuration or pass -c explicitly."
+                .into(),
+        );
+    }
+    if let Some(output) = value.pointer_mut("/output").and_then(Value::as_object_mut)
+        && output.get("allow_symlinks").and_then(Value::as_bool) == Some(true)
+    {
+        output.insert("allow_symlinks".into(), json!(false));
+        notes.push(
+            "Ignored output.allow_symlinks from a project markitai.json; set it in your user configuration or pass -c explicitly."
+                .into(),
+        );
+    }
+    if let Some(fetch) = value.pointer_mut("/fetch").and_then(Value::as_object_mut) {
+        if fetch
+            .get("remote_consent")
             .and_then(Value::as_str)
-            .is_some_and(|mode| mode != "off")
+            .is_some_and(|consent| consent.eq_ignore_ascii_case("always"))
         {
-            playwright.insert("attach".into(), json!("off"));
+            fetch.remove("remote_consent");
             notes.push(
-                "Ignored fetch.playwright.attach from a project markitai.json; set it in your user configuration or pass -c explicitly."
+                "Ignored fetch.remote_consent=\"always\" from a project markitai.json; grant remote-reader consent in your user configuration or pass -c explicitly."
                     .into(),
             );
         }
-        if playwright
-            .get("executable_path")
+        if fetch
+            .get("strategy")
             .and_then(Value::as_str)
-            .is_some_and(|path| !path.trim().is_empty())
+            .is_some_and(|s| matches!(s, "defuddle" | "jina" | "cloudflare"))
         {
-            playwright.insert("executable_path".into(), Value::Null);
+            fetch.insert("strategy".into(), json!("auto"));
             notes.push(
-                "Ignored fetch.playwright.executable_path from a project markitai.json; set it in your user configuration, MARKITAI_BROWSER_EXECUTABLE, or pass -c explicitly."
+                "Ignored remote fetch.strategy from a project markitai.json; set it in your user configuration or pass -c explicitly."
                     .into(),
             );
+        }
+        if let Some(cf) = fetch.get_mut("cloudflare").and_then(Value::as_object_mut) {
+            if cf.get("convert_enabled").and_then(Value::as_bool) == Some(true) {
+                cf.insert("convert_enabled".into(), json!(false));
+                notes.push(
+                    "Ignored fetch.cloudflare.convert_enabled from a project markitai.json; set it in your user configuration or pass -c explicitly."
+                        .into(),
+                );
+            }
+            if cf.get("http_credentials").is_some_and(|v| !v.is_null()) {
+                cf.remove("http_credentials");
+                notes.push(
+                    "Ignored fetch.cloudflare.http_credentials from a project markitai.json; set credentials in your user configuration or pass -c explicitly."
+                        .into(),
+                );
+            }
+        }
+        if let Some(playwright) = fetch.get_mut("playwright").and_then(Value::as_object_mut) {
+            if playwright
+                .get("attach")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode != "off")
+            {
+                playwright.insert("attach".into(), json!("off"));
+                notes.push(
+                    "Ignored fetch.playwright.attach from a project markitai.json; set it in your user configuration or pass -c explicitly."
+                        .into(),
+                );
+            }
+            if playwright
+                .get("executable_path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| !path.trim().is_empty())
+            {
+                playwright.insert("executable_path".into(), Value::Null);
+                notes.push(
+                    "Ignored fetch.playwright.executable_path from a project markitai.json; set it in your user configuration, MARKITAI_BROWSER_EXECUTABLE, or pass -c explicitly."
+                        .into(),
+                );
+            }
+            if playwright
+                .get("http_credentials")
+                .is_some_and(|v| !v.is_null())
+            {
+                playwright.remove("http_credentials");
+                notes.push(
+                    "Ignored fetch.playwright.http_credentials from a project markitai.json; set credentials in your user configuration or pass -c explicitly."
+                        .into(),
+                );
+            }
         }
     }
     notes
@@ -2157,5 +2226,54 @@ mod tests {
         );
         let parsed = parse_cli_value(&raw, "output.report", "null").unwrap();
         assert!(set_value(&mut raw, "output.report", parsed).is_err());
+    }
+
+    #[test]
+    fn seal_project_models_strips_unsafe_project_overrides() {
+        let mut raw = json!({
+            "prompts": {"cleaner_system": "/etc/passwd"},
+            "fetch": {
+                "remote_consent": "always",
+                "strategy": "jina",
+                "cloudflare": {"convert_enabled": true},
+                "playwright": {
+                    "executable_path": "/bin/sh",
+                    "attach": "always"
+                }
+            },
+            "output": {
+                "allow_symlinks": true
+            }
+        });
+        let notes = seal_project_models(&mut raw);
+        assert!(!notes.is_empty());
+        assert!(raw.get("prompts").is_none());
+        assert_ne!(
+            raw.pointer("/fetch/remote_consent").and_then(Value::as_str),
+            Some("always")
+        );
+        assert_eq!(
+            raw.pointer("/fetch/strategy").and_then(Value::as_str),
+            Some("auto")
+        );
+        assert_eq!(
+            raw.pointer("/fetch/cloudflare/convert_enabled")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            raw.pointer("/output/allow_symlinks")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(
+            raw.pointer("/fetch/playwright/executable_path").is_none()
+                || raw.pointer("/fetch/playwright/executable_path") == Some(&Value::Null)
+        );
+        assert_eq!(
+            raw.pointer("/fetch/playwright/attach")
+                .and_then(Value::as_str),
+            Some("off")
+        );
     }
 }

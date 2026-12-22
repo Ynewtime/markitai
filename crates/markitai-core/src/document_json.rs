@@ -194,6 +194,8 @@ pub fn document_json(result: &ConversionOutput, context: &DocumentJsonContext<'_
     let segments = segments(paged);
     let mut pages = Vec::new();
     let mut images: Vec<Image> = Vec::new();
+    let mut seen_images: HashSet<String> = HashSet::new();
+    let analysis_index = build_analysis_index(result);
     let mut tables = Vec::new();
     let mut shots = BTreeMap::new();
     for segment in &segments {
@@ -208,8 +210,8 @@ pub fn document_json(result: &ConversionOutput, context: &DocumentJsonContext<'_
         let body = without_screenshot_comments(segment.text);
         let scan = scan(&body, &screenshot_names);
         for (path, alt) in &scan.images {
-            if images.iter().all(|image| &image.path != path) {
-                let analysis = analysis_for(result, path);
+            if seen_images.insert(path.clone()) {
+                let analysis = lookup_analysis(&analysis_index, path);
                 images.push(Image {
                     path: path.clone(),
                     alt: alt.clone(),
@@ -408,15 +410,36 @@ fn text_field(entry: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Index image analysis entries by asset basename for O(1) lookup.
+fn build_analysis_index(
+    result: &ConversionOutput,
+) -> std::collections::HashMap<std::ffi::OsString, Vec<(&str, &Value)>> {
+    let mut map: std::collections::HashMap<std::ffi::OsString, Vec<(&str, &Value)>> =
+        std::collections::HashMap::new();
+    for entry in &result.images {
+        if let Some(asset) = entry.get("asset").and_then(Value::as_str)
+            && let Some(name) = Path::new(asset).file_name()
+        {
+            map.entry(name.to_os_string())
+                .or_default()
+                .push((asset, entry));
+        }
+    }
+    map
+}
+
 /// The image analysis record of the image the Markdown links as `target`.
-fn analysis_for<'a>(result: &'a ConversionOutput, target: &str) -> Option<&'a Value> {
+fn lookup_analysis<'a>(
+    index: &std::collections::HashMap<std::ffi::OsString, Vec<(&str, &'a Value)>>,
+    target: &str,
+) -> Option<&'a Value> {
     let target = Path::new(target.strip_prefix("./").unwrap_or(target));
-    result.images.iter().find(|entry| {
-        entry
-            .get("asset")
-            .and_then(Value::as_str)
-            .is_some_and(|asset| Path::new(asset).ends_with(target))
-    })
+    let name = target.file_name()?;
+    index
+        .get(name)?
+        .iter()
+        .find(|(asset, _)| Path::new(asset).ends_with(target))
+        .map(|(_, entry)| *entry)
 }
 
 /// A run of the document belonging to one page, or to none before the first
@@ -499,16 +522,53 @@ fn is_screenshot(target: &str, names: &HashSet<String>) -> bool {
             .is_some_and(|name| names.contains(name))
 }
 
-/// Screenshots a page links, in comments (`<!-- ![Page 1](…) -->`) or
-/// visibly.
+/// Advance a fenced code block state on one line; returns whether this line
+/// lies inside (or opens/closes) a fenced code block.
+fn step_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
+    let trimmed = line.trim_start();
+    let ticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
+    let tildes = trimmed.bytes().take_while(|byte| *byte == b'~').count();
+    let marker = if ticks >= 3 {
+        Some((b'`', ticks))
+    } else if tildes >= 3 {
+        Some((b'~', tildes))
+    } else {
+        None
+    };
+    if let Some((kind, width)) = *fence {
+        if marker.is_some_and(|(m, w)| m == kind && w >= width)
+            && trimmed[width..].trim().is_empty()
+        {
+            *fence = None;
+        }
+        true
+    } else if let Some(opened) = marker {
+        *fence = Some(opened);
+        true
+    } else {
+        false
+    }
+}
+
+/// Screenshots a page links, in comments (`<!-- ![Page 1](…) -->`) outside
+/// fenced code, or visibly.
 fn screenshot_targets(text: &str, names: &HashSet<String>) -> Vec<String> {
-    let mut targets: Vec<String> = COMMENT_PICTURE
-        .captures_iter(text)
-        .map(|found| found[1].to_owned())
-        .filter(|target| is_screenshot(target, names))
-        .collect();
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut fence = None;
+    for line in text.lines() {
+        if step_fence(line, &mut fence) {
+            continue;
+        }
+        for found in COMMENT_PICTURE.captures_iter(line) {
+            let target = found[1].to_owned();
+            if is_screenshot(&target, names) && seen.insert(target.clone()) {
+                targets.push(target);
+            }
+        }
+    }
     for target in scan(text, names).screenshots {
-        if !targets.contains(&target) {
+        if seen.insert(target.clone()) {
             targets.push(target);
         }
     }
@@ -521,15 +581,20 @@ fn page_of_screenshot(target: &str) -> Option<u64> {
         .and_then(|found| found[1].parse().ok())
 }
 
-/// A page's Markdown without the comments that only link its screenshot.
+/// A page's Markdown without the comments that only link its screenshot
+/// (preserving literal comments inside fenced code blocks).
 fn without_screenshot_comments(text: &str) -> String {
+    let mut fence = None;
     text.lines()
         .filter(|line| {
-            let line = line.trim();
-            line != "<!-- Page images for reference -->"
+            if step_fence(line, &mut fence) {
+                return true;
+            }
+            let trimmed = line.trim();
+            trimmed != "<!-- Page images for reference -->"
                 && !(COMMENT_PICTURE
-                    .find(line)
-                    .is_some_and(|found| found.start() == 0 && found.end() == line.len()))
+                    .find(trimmed)
+                    .is_some_and(|found| found.start() == 0 && found.end() == trimmed.len()))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -547,15 +612,18 @@ struct Scan {
     tables: Vec<(Vec<String>, Vec<Vec<String>>)>,
 }
 
-/// Pictures and tables of a run of Markdown.
+/// Pictures and tables of a run of Markdown (including Obsidian `![[target|alt]]` embeds).
 fn scan(markdown: &str, names: &HashSet<String>) -> Scan {
     let mut found = Scan::default();
     let mut picture: Option<(String, String)> = None;
+    let mut code_block = false;
     let mut table: Option<(Vec<String>, Vec<Vec<String>>)> = None;
     let mut row: Vec<String> = Vec::new();
     let mut cell: Option<String> = None;
-    for event in Parser::new_ext(markdown, options()) {
+    for event in pulldown_cmark::TextMergeStream::new(Parser::new_ext(markdown, options())) {
         match event {
+            Event::Start(Tag::CodeBlock(_)) => code_block = true,
+            Event::End(TagEnd::CodeBlock) => code_block = false,
             Event::Start(Tag::Image { dest_url, .. }) => {
                 picture = Some((dest_url.into_string(), String::new()));
             }
@@ -591,7 +659,41 @@ fn scan(markdown: &str, names: &HashSet<String>) -> Scan {
             Event::End(TagEnd::TableCell) => {
                 row.push(cell.take().unwrap_or_default().trim().to_owned());
             }
-            Event::Text(text) | Event::Code(text) => {
+            Event::Text(text) => {
+                if let Some((_, alt)) = picture.as_mut() {
+                    alt.push_str(&text);
+                } else if !code_block && text.contains("![[") {
+                    let mut rest = text.as_ref();
+                    while let Some(open) = rest.find("![[") {
+                        let Some(len) = rest[open + 3..].find("]]") else {
+                            break;
+                        };
+                        if let Some(cell) = cell.as_mut() {
+                            cell.push_str(&rest[..open]);
+                        }
+                        let inner = &rest[open + 3..open + 3 + len];
+                        let (target, alt) =
+                            inner.split_once('|').map_or((inner, ""), |(t, a)| (t, a));
+                        if !target.is_empty() {
+                            if let Some(cell) = cell.as_mut() {
+                                cell.push_str(alt);
+                            }
+                            if is_screenshot(target, names) {
+                                found.screenshots.push(target.to_owned());
+                            } else {
+                                found.images.push((target.to_owned(), alt.to_owned()));
+                            }
+                        }
+                        rest = &rest[open + 3 + len + 2..];
+                    }
+                    if let Some(cell) = cell.as_mut() {
+                        cell.push_str(rest);
+                    }
+                } else if let Some(cell) = cell.as_mut() {
+                    cell.push_str(&text);
+                }
+            }
+            Event::Code(text) => {
                 if let Some((_, alt)) = picture.as_mut() {
                     alt.push_str(&text);
                 } else if let Some(cell) = cell.as_mut() {
@@ -611,11 +713,13 @@ fn scan(markdown: &str, names: &HashSet<String>) -> Scan {
 
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").expect("tag compiles"));
 
-/// The text of Markdown without its markup: no pictures, links reduced to
-/// their text, table cells separated by tabs, blocks by a blank line.
+/// The text of Markdown without its markup: no pictures (including Obsidian
+/// `![[...]]` embeds), links reduced to their text, table cells separated by
+/// tabs, blocks by a blank line.
 pub(crate) fn plain_text(markdown: &str) -> String {
     let mut text = String::new();
     let mut picture = 0usize;
+    let mut code_block = false;
     let mut first_cell = true;
     let block_end = |text: &mut String| {
         let kept = text.trim_end_matches([' ', '\t']).len();
@@ -624,11 +728,27 @@ pub(crate) fn plain_text(markdown: &str) -> String {
             text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
         }
     };
-    for event in Parser::new_ext(markdown, options()) {
+    for event in pulldown_cmark::TextMergeStream::new(Parser::new_ext(markdown, options())) {
         match event {
+            Event::Start(Tag::CodeBlock(_)) => code_block = true,
+            Event::End(TagEnd::CodeBlock) => {
+                code_block = false;
+                block_end(&mut text);
+            }
             Event::Start(Tag::Image { .. }) => picture += 1,
             Event::End(TagEnd::Image) => picture = picture.saturating_sub(1),
             _ if picture > 0 => {}
+            Event::Text(part) if !code_block && part.contains("![[") => {
+                let mut rest = part.as_ref();
+                while let Some(open) = rest.find("![[") {
+                    let Some(len) = rest[open + 3..].find("]]") else {
+                        break;
+                    };
+                    text.push_str(&rest[..open]);
+                    rest = &rest[open + 3 + len + 2..];
+                }
+                text.push_str(rest);
+            }
             Event::Text(part) | Event::Code(part) => text.push_str(&part),
             Event::SoftBreak | Event::HardBreak => text.push('\n'),
             Event::Html(html) | Event::InlineHtml(html) => {
@@ -658,7 +778,6 @@ pub(crate) fn plain_text(markdown: &str) -> String {
             Event::End(
                 TagEnd::Paragraph
                 | TagEnd::Heading(_)
-                | TagEnd::CodeBlock
                 | TagEnd::BlockQuote(_)
                 | TagEnd::List(_)
                 | TagEnd::Table

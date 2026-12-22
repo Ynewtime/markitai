@@ -7,6 +7,7 @@
 // switches Compare, Escape closes.
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { normalizeJobLabel } from "../api/client.ts";
 import { useModal } from "../hooks/use-modal.ts";
 import { useFileOriginal } from "../hooks/use-original.ts";
 import { useResultDocument } from "../hooks/use-result-document.ts";
@@ -129,14 +130,17 @@ export function Peek(props: PeekProps) {
   const titleInput = useRef<HTMLInputElement | null>(null);
   const titleTrigger = useRef<HTMLButtonElement | null>(null);
   const titleSettled = useRef(false);
+  const titleEpoch = useRef(0);
   const menuButton = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
+    titleEpoch.current += 1;
     titleSettled.current = true;
     setRenamingTitle(false);
     setDraftTitle("");
   }, [props.renameKey, props.onRename === undefined]);
   const beginTitleRename = useCallback(() => {
-    if (!props.onRename) return;
+    if (!props.onRename || savingTitle) return;
+    titleEpoch.current += 1;
     titleSettled.current = false;
     setDraftTitle(props.renameValue ?? "");
     setRenamingTitle(true);
@@ -144,8 +148,9 @@ export function Peek(props: PeekProps) {
       titleInput.current?.focus();
       titleInput.current?.select();
     });
-  }, [props.onRename, props.renameValue]);
+  }, [props.onRename, props.renameValue, savingTitle]);
   const cancelTitleRename = useCallback(() => {
+    titleEpoch.current += 1;
     titleSettled.current = true;
     setRenamingTitle(false);
     setDraftTitle("");
@@ -153,17 +158,21 @@ export function Peek(props: PeekProps) {
   }, []);
   const submitTitleRename = async (restoreFocus = true) => {
     if (!props.onRename || savingTitle || titleSettled.current) return;
+    const epoch = titleEpoch.current;
     titleSettled.current = true;
-    const cleaned = draftTitle.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120) || null;
-    if (cleaned === (props.renameValue?.trim() || null)) {
-      setRenamingTitle(false);
-      setDraftTitle("");
-      if (restoreFocus) requestAnimationFrame(() => titleTrigger.current?.focus({ preventScroll: true }));
+    const cleaned = normalizeJobLabel(draftTitle);
+    if (cleaned === normalizeJobLabel(props.renameValue ?? null)) {
+      if (titleEpoch.current === epoch) {
+        setRenamingTitle(false);
+        setDraftTitle("");
+        if (restoreFocus) requestAnimationFrame(() => titleTrigger.current?.focus({ preventScroll: true }));
+      }
       return;
     }
     setSavingTitle(true);
     try {
       const ok = await props.onRename(cleaned);
+      if (titleEpoch.current !== epoch) return;
       if (ok) {
         setRenamingTitle(false);
         setDraftTitle("");
@@ -333,12 +342,14 @@ export function Peek(props: PeekProps) {
                 ref={titleInput}
                 type="text"
                 class="peek-rename-input"
-                maxLength={120}
                 value={draftTitle}
                 placeholder={props.renamePlaceholder ?? t.renameBatchPlaceholder}
                 aria-label={t.batchNameAria}
                 disabled={savingTitle}
-                onInput={(event) => setDraftTitle(event.currentTarget.value)}
+                onInput={(event) => {
+                  const chars = Array.from(event.currentTarget.value);
+                  setDraftTitle(chars.length > 120 ? chars.slice(0, 120).join("") : event.currentTarget.value);
+                }}
                 onBlur={() => void submitTitleRename(false)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && !event.isComposing) {

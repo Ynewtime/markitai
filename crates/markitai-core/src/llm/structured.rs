@@ -424,8 +424,21 @@ pub(super) fn run<T>(
     runtime: Option<&LlmRuntime>,
     validate: impl Fn(&Value) -> Result<T>,
 ) -> std::result::Result<(T, ConversionUsage), VisionFailure> {
+    let mut usage = ConversionUsage::default();
+    let answer = run_into(request, cfg, env, runtime, validate, &mut usage)?;
+    Ok((answer, usage))
+}
+
+pub(super) fn run_into<T>(
+    request: Request<'_>,
+    cfg: &Value,
+    env: &HashMap<String, String>,
+    runtime: Option<&LlmRuntime>,
+    validate: impl Fn(&Value) -> Result<T>,
+    usage: &mut ConversionUsage,
+) -> std::result::Result<T, VisionFailure> {
     let mut resends = Vec::new();
-    let outcome = ladder(request, cfg, env, runtime, validate, &mut resends);
+    let outcome = ladder(request, cfg, env, runtime, validate, &mut resends, usage);
     for resend in &resends {
         note_document_warning(resend.notice(outcome.is_ok()));
     }
@@ -439,11 +452,11 @@ fn ladder<T>(
     runtime: Option<&LlmRuntime>,
     validate: impl Fn(&Value) -> Result<T>,
     resends: &mut Vec<Resend>,
-) -> std::result::Result<(T, ConversionUsage), VisionFailure> {
+    usage: &mut ConversionUsage,
+) -> std::result::Result<T, VisionFailure> {
     let _own_scope = DocumentScope::shared()
         .is_none()
         .then(|| DocumentScope::new(cfg));
-    let before = document_usage().expect("structured request scope installed");
     let ladder = modes(request.prompts, cfg, env)?;
     let mut last = Error::Conversion("LLM returned no valid structured result".into());
     let mut rejected: Option<(Mode, String)> = None;
@@ -467,7 +480,7 @@ fn ladder<T>(
                     next: mode,
                 });
             }
-            let text = match run_mode(
+            let text = match run_mode_into(
                 corrected.as_ref().unwrap_or(request.prompts),
                 cfg,
                 env,
@@ -478,8 +491,9 @@ fn ladder<T>(
                     mode,
                     schema: request.schema,
                 }),
+                usage,
             ) {
-                Ok((text, _)) => text,
+                Ok(text) => text,
                 Err(failure) => {
                     if request.resend_recitation
                         && !resent
@@ -520,10 +534,7 @@ fn ladder<T>(
             };
             match parse(&text).and_then(|value| validate(&value)) {
                 Ok(answer) => {
-                    return Ok((
-                        answer,
-                        usage_difference(&document_usage().expect("scope installed"), &before),
-                    ));
+                    return Ok(answer);
                 }
                 Err(error) => {
                     rejected = Some((mode, error.to_string()));
@@ -544,10 +555,7 @@ fn ladder<T>(
                 && let Some(value) = repair(&text)
                 && let Ok(answer) = validate(&value)
             {
-                return Ok((
-                    answer,
-                    usage_difference(&document_usage().expect("scope installed"), &before),
-                ));
+                return Ok(answer);
             }
             if document_exhausted() {
                 return Err(VisionFailure::blocked(Error::Conversion(format!(

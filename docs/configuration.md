@@ -96,7 +96,9 @@ Every setting with its default, as `markitai config list` prints it:
       "timeout": 30
     },
     "playwright": {
+      "attach": "off",
       "cookies": null,
+      "executable_path": null,
       "extra_wait_ms": 3000,
       "session_mode": "isolated",
       "session_ttl_seconds": 600,

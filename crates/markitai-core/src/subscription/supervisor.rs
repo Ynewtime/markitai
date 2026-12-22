@@ -423,6 +423,8 @@ impl Process {
                             self.check(cancel)?;
                             std::thread::sleep(TICK);
                         }
+                        self.check(cancel)?;
+                        return Ok(None);
                     }
                     self.check(cancel)?;
                     self.events += 1;

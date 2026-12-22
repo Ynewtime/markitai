@@ -40,7 +40,7 @@ fn a_chinese_books_metadata_is_front_matter() {
     let (yaml, body) = parts(&written("zh-gutenberg-23825.epub", GUTENBERG));
     assert_eq!(
         yaml,
-        "title: 施公案\nsource: zh-gutenberg-23825.epub\nauthors:\n- Anonymous\nlanguage: zh\ndate: '2007-12-11'"
+        "title: 施公案\nsource: zh-gutenberg-23825.epub\nauthors:\n- Anonymous\nlanguage: zh\ndate: '2007-12-11'\nword_count: 3887"
     );
     // The body starts with the book; its identifier is nowhere.
     assert!(
@@ -58,7 +58,7 @@ fn a_books_description_is_front_matter_too() {
     assert_eq!(
         yaml,
         "title: Test EPUB Document\nsource: markitdown-test.epub\nauthors:\n- Test Author\nlanguage: en\n\
-         description: A test EPUB document for MarkItDown testing"
+         description: A test EPUB document for MarkItDown testing\nword_count: 44"
     );
     assert!(!body.contains("**Description:**") && !body.contains("**Language:**"));
 }
@@ -89,7 +89,7 @@ fn the_enhanced_output_keeps_the_books_facts_with_the_models_summary() {
     assert_eq!(
         yaml,
         "title: 施公案\nsource: zh-gutenberg-23825.epub\nauthors:\n- Anonymous\nlanguage: zh\ndate: '2007-12-11'\n\
-         description: Mock document description\ntags:\n- mock"
+         description: Mock document description\ntags:\n- mock\nword_count: 3887"
     );
     assert!(!body.contains("**Title:**"));
 }

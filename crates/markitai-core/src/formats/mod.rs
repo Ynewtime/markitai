@@ -10,7 +10,7 @@ mod sniff;
 mod text;
 
 pub(crate) use html::checked_html;
-pub(crate) use html::count_words as word_count;
+pub(crate) use html::count_words as heuristic_word_count;
 pub(crate) use html::decode_fetched as decode_fetched_html;
 pub use html::extract_html;
 pub(crate) use html::parse::{document as parse_html, fragment as parse_html_fragment};

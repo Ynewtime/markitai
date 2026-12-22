@@ -547,7 +547,7 @@ pub(crate) fn analyze_images_with_runtime(
     let _own_scope = DocumentScope::shared()
         .is_none()
         .then(|| DocumentScope::new(cfg));
-    let before = document_usage();
+    let mut usage = ConversionUsage::default();
     let env = config::environment();
     let language = if context
         .chars()
@@ -622,7 +622,7 @@ pub(crate) fn analyze_images_with_runtime(
         })
     };
     let prompts = make_prompts("image_analysis")?;
-    let parsed = structured::run(
+    let parsed = structured::run_into(
         structured::Request {
             prompts: &prompts,
             schema: structured::Schema::ImageAnalysis,
@@ -633,9 +633,10 @@ pub(crate) fn analyze_images_with_runtime(
         &env,
         runtime,
         parse_image_value,
+        &mut usage,
     );
     let (caption, description, extracted_text) = match parsed {
-        Ok((value, _)) => value,
+        Ok(value) => value,
         Err(failure)
             if !failure.allow_text_fallback
                 || failure.kind != FailureKind::Validation
@@ -649,23 +650,27 @@ pub(crate) fn analyze_images_with_runtime(
                 failure.error
             ));
             let caption_prompts = make_prompts("image_caption")?;
-            let (caption, _) = run_controlled(
+            let caption = run_mode_into(
                 &caption_prompts,
                 cfg,
                 &env,
                 &mut std::thread::sleep,
                 runtime,
                 stop,
+                None,
+                &mut usage,
             )
             .map_err(|failure| failure.error)?;
             let description_prompts = make_prompts("image_description")?;
-            let (description, _) = run_controlled(
+            let description = run_mode_into(
                 &description_prompts,
                 cfg,
                 &env,
                 &mut std::thread::sleep,
                 runtime,
                 stop,
+                None,
+                &mut usage,
             )
             .map_err(|failure| failure.error)?;
             (caption.trim().to_owned(), description, String::new())
@@ -690,10 +695,6 @@ pub(crate) fn analyze_images_with_runtime(
             "Image analysis answer declined to describe the image".into(),
         ));
     }
-    let usage = match (before, document_usage()) {
-        (Some(before), Some(after)) => usage_difference(&after, &before),
-        _ => ConversionUsage::default(),
-    };
     let caption = caption.split_whitespace().collect::<Vec<_>>().join(" ");
     if let (Some(cache), Some(key), false) = (&cache, &key, repeated) {
         let answer =
@@ -1009,16 +1010,36 @@ fn load_prompt(name: &str, cfg: &Value) -> Result<Option<String>> {
         .and_then(Value::as_str)
         .map(|path| config::state_path(Path::new(path)))
         .map(|path| path.join(format!("{name}.md")));
+    const MAX_PROMPT_BYTES: u64 = 1024 * 1024;
+    let follow_symlinks = config::enabled(cfg, "/output/allow_symlinks");
     for path in explicit.into_iter().chain(directory) {
-        match std::fs::read_to_string(&path) {
-            Ok(value) => return Ok(Some(value)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        let file = match crate::platform::open_read(&path, follow_symlinks) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 return Err(Error::Config(format!(
                     "Cannot read configured prompt {name}"
                 )));
             }
+        };
+        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(Error::Config(format!(
+                "Cannot read configured prompt {name}"
+            )));
         }
+        let mut bytes = Vec::new();
+        if std::io::Read::take(file, MAX_PROMPT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_PROMPT_BYTES
+        {
+            return Err(Error::Config(format!(
+                "Cannot read configured prompt {name}"
+            )));
+        }
+        let value = String::from_utf8(bytes)
+            .map_err(|_| Error::Config(format!("Cannot read configured prompt {name}")))?;
+        return Ok(Some(value));
     }
     Ok(None)
 }
@@ -1694,6 +1715,24 @@ fn run_mode(
     stop: Option<&std::sync::atomic::AtomicBool>,
     structured: Option<structured::Wire>,
 ) -> std::result::Result<(String, ConversionUsage), VisionFailure> {
+    let mut usage = ConversionUsage::default();
+    let text = run_mode_into(
+        prompts, cfg, env, sleep, runtime, stop, structured, &mut usage,
+    )?;
+    Ok((text, usage))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mode_into(
+    prompts: &Prompts,
+    cfg: &Value,
+    env: &HashMap<String, String>,
+    sleep: &mut dyn FnMut(Duration),
+    runtime: Option<&LlmRuntime>,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    structured: Option<structured::Wire>,
+    usage: &mut ConversionUsage,
+) -> std::result::Result<String, VisionFailure> {
     let _own_scope = DocumentScope::shared()
         .is_none()
         .then(|| DocumentScope::new(cfg));
@@ -1765,7 +1804,6 @@ fn run_mode(
     let mut slept = 0u64;
     // A timed-out request is sent again once per request, never more.
     let mut timeout_resent = false;
-    let mut usage = ConversionUsage::default();
     let mut last_error = VisionFailure::blocked(Error::Conversion(
         "No enabled LLM model can process this request".into(),
     ));
@@ -1900,7 +1938,7 @@ fn run_mode(
                         env,
                         timeout: Duration::from_secs(timeout),
                         stop,
-                        usage: &mut usage,
+                        usage,
                         observation: strategy.measured().then_some(&mut observation),
                     })
                 } else {
@@ -1911,7 +1949,7 @@ fn run_mode(
                         },
                         &entries[selected],
                         prompts,
-                        &mut usage,
+                        usage,
                         structured,
                         timeout,
                         strategy.measured().then_some(&mut observation),
@@ -1980,7 +2018,7 @@ fn run_mode(
                             .into(),
                         );
                     }
-                    return Ok((text, usage));
+                    return Ok(text);
                 }
                 Err(failure) => {
                     failed.insert(selected);
@@ -2020,8 +2058,18 @@ fn run_mode(
                     }
                     if failure.kind == FailureKind::Empty {
                         // The same deployment answers the same request the same
-                        // way; only a sibling not yet tried may still answer it.
-                        if candidates.iter().any(|index| !failed.contains(index)) {
+                        // way; only a currently included sibling not yet tried
+                        // may still answer it.
+                        let has_untried = if shared {
+                            runtime
+                                .routing()
+                                .included(&routing_keys, &candidates)
+                                .iter()
+                                .any(|index| !failed.contains(index))
+                        } else {
+                            candidates.iter().any(|index| !failed.contains(index))
+                        };
+                        if has_untried {
                             note_document_warning(format!(
                                 "LLM deployment {} returned no text; the request was sent to another deployment",
                                 entries[selected].id
@@ -2335,7 +2383,10 @@ fn request_with_mode(
             error: Error::Conversion(diagnosis::transport(
                 error,
                 timeout,
-                crate::proxy::describe(&entry.endpoint).as_deref(),
+                (!entry.public_only)
+                    .then(|| crate::proxy::describe(&entry.endpoint))
+                    .flatten()
+                    .as_deref(),
             )),
             retryable,
             fatal: false,
@@ -2365,6 +2416,9 @@ fn request_with_mode(
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE)
     {
+        if status < 300 {
+            record_incomplete_billing(usage, entry, false);
+        }
         return Err(Failure::resource_limit("LLM response exceeds 100 MiB"));
     }
     let mut bytes = Vec::new();
@@ -2377,13 +2431,11 @@ fn request_with_mode(
                 *observation = routing::Observation::Timeout;
             }
             // A successful status means the provider completed and billed the
-            // request. A body cut off is not sent again (that would pay twice
-            // for the same failure); a body that timed out is sent again once
-            // like any timeout, its first usage unknown and the cost marked
-            // incomplete.
+            // request. Every unreadable 2xx response records an incomplete
+            // billing observation so dollar caps stop further admissions.
             let billed_timeout = timed_out && status < 300;
-            if billed_timeout {
-                record_timeout(usage, entry);
+            if status < 300 {
+                record_incomplete_billing(usage, entry, timed_out);
             }
             Failure {
                 kind: if billed_timeout {
@@ -2482,9 +2534,11 @@ fn request_with_mode(
         .at(entry));
     }
     if bytes.len() as u64 > MAX_RESPONSE {
+        record_incomplete_billing(usage, entry, false);
         return Err(Failure::resource_limit("LLM response exceeds 100 MiB"));
     }
     let data: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        record_incomplete_billing(usage, entry, false);
         Failure::terminal(&diagnosis::not_json(
             status,
             content_type.as_deref(),
@@ -2804,10 +2858,15 @@ fn metric_tokens(entry: &Deployment, data: &Value) -> (Option<u64>, Option<u64>)
 /// document's cost reads as incomplete, and a dollar budget stops admitting
 /// requests as it does for any response it cannot price.
 fn record_timeout(usage: &mut ConversionUsage, entry: &Deployment) {
+    record_incomplete_billing(usage, entry, true);
+}
+
+fn record_incomplete_billing(usage: &mut ConversionUsage, entry: &Deployment, timed_out: bool) {
     let mut delta = ConversionUsage::default();
+    let timed_out_count = u64::from(timed_out);
     delta.by_model.insert(
         entry.id.clone(),
-        json!({"requests":0,"input_tokens":0,"output_tokens":0,"cost_usd":0.0,"priced_requests":0,"unpriced_requests":0,"cost_status":"unknown","incomplete_request_observations":1,"timed_out_requests":1}),
+        json!({"requests":0,"input_tokens":0,"output_tokens":0,"cost_usd":0.0,"priced_requests":0,"unpriced_requests":0,"cost_status":"unknown","incomplete_request_observations":1,"timed_out_requests":timed_out_count}),
     );
     DOCUMENT_ACCOUNTING.with(|slot| {
         if let Some(state) = slot.borrow().as_ref() {

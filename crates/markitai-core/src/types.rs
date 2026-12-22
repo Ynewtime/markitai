@@ -133,6 +133,11 @@ pub struct ConvertContext<'a> {
     /// local strategies did not get the page), whatever
     /// `fetch.remote_consent` says. Library and CLI callers leave it unset.
     pub remote_services_refused: bool,
+    /// Whether `fetch.remote_consent` was explicitly written by the user in a
+    /// trusted personal/explicit config snapshot. Preserved across
+    /// `config::normalize()` when `ConvertOptions::config` is supplied by
+    /// hosts such as `markitai serve`.
+    pub explicit_remote_consent: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

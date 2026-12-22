@@ -13,12 +13,13 @@ The following changes apply to this copy.
   Markitai's executables delay framework initialization.
 - src/backend/mod.rs omits test-only modules for benchmarks and kernel probes.
   The default threshold for sharing one allocation across cached plans is
-  384 MiB for detection and 192 MiB for each other model. This threshold
-  does not bound the peak size of the active inference arena.
+  768 MiB for detection, 640 MiB for recognition, and 320 MiB for each other
+  model. This threshold does not bound the peak size of the active inference
+  arena.
 - src/backend/session.rs gates per-plan and static-upload messages on the
   existing diagnostic switches. It uses the atomic method available at the
   project's minimum Rust version. It looks up previously uploaded weight
-  regions by hash and keeps at most 64 recent shape plans for a single
+  regions by hash and keeps at most 256 recent shape plans for a single
   allocation. A new allocation retires the old plans. Oversized allocations
   retain only the active plan.
 - src/lib.rs drops a stale development-stage description. Runtime shaders

@@ -672,6 +672,12 @@ suite passes in an isolated copy (451 tests; 523 with the added ones), and so do
 `src/formats/docx/numbering.rs` passes `level_value` by value instead of by
 reference (`needless_borrows_for_generic_args`).
 
+- `src/formats/docx/altchunk.rs` and `src/formats/sheet/{xlsx,xls,xlsb}.rs`:
+  altChunk HTML decoding honors XML/HTML charset declarations instead of forcing
+  UTF-8 lossily, and spreadsheet cell-reference / column-index parsing rejects
+  malformed or out-of-range coordinates with checked arithmetic instead of
+  overflowing.
+
 ## Its own workspace
 
 `Cargo.toml` ends with an empty `[workspace]` table, marked `markitai`, so this

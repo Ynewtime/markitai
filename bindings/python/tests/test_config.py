@@ -138,6 +138,30 @@ class ConfigurationTests(unittest.TestCase):
             with self.assertRaises(EnvVarNotFoundError):
                 LiteLLMParams(model="test", api_key="env:MISSING").get_resolved_api_key()
 
+    def test_repr_redacts_secret_fields(self):
+        cfg = MarkitaiConfig(
+            llm={"model_list": [{
+                "model_name": "default",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "sk-secret-value-123",
+                },
+            }]},
+            fetch={
+                "jina": {"api_key": "jina-secret-999"},
+                "playwright": {
+                    "extra_http_headers": {"Authorization": "Bearer super-secret-token"},
+                    "http_credentials": {"username": "alice", "password": "pw-secret-456"},
+                },
+            },
+        )
+        rendered = repr(cfg)
+        self.assertNotIn("sk-secret-value-123", rendered)
+        self.assertNotIn("super-secret-token", rendered)
+        self.assertNotIn("pw-secret-456", rendered)
+        self.assertNotIn("jina-secret-999", rendered)
+        self.assertIn("***", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

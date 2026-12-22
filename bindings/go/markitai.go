@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -76,6 +77,12 @@ func Version() string { return C.GoString(C.markitai_version()) }
 // Convert blocks until the conversion finishes. Concurrent calls are allowed.
 // Built-in conversion calls Rust in process; optional provider/browser/Office runtimes may start children.
 func Convert(source string, options *Options) (*ConversionOutput, error) {
+	if !utf8.ValidString(source) {
+		return nil, &ConversionError{Code: "invalid_input", Message: "source path is not valid UTF-8"}
+	}
+	if options != nil && !utf8.ValidString(options.OutputDir) {
+		return nil, &ConversionError{Code: "invalid_input", Message: "output_dir path is not valid UTF-8"}
+	}
 	request, err := json.Marshal(struct {
 		Source  string   `json:"source"`
 		Options *Options `json:"options,omitempty"`

@@ -695,7 +695,38 @@ fn definition(line: &str) -> Option<Definition<'_>> {
     })
 }
 
-fn reference_use(text: &str) -> Option<(String, &str, usize, bool)> {
+/// Precompute matching `[` -> `]` byte offsets in strictly O(n) time so
+/// unmatched or deeply nested brackets never cause quadratic rescanning.
+pub(super) fn bracket_matches(text: &str) -> HashMap<usize, usize> {
+    let mut map = HashMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                i += 1;
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+            b'[' => stack.push(i),
+            b']' => {
+                if let Some(open) = stack.pop() {
+                    map.insert(open, i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    map
+}
+
+fn reference_use_mapped<'a>(
+    text: &'a str,
+    base_offset: usize,
+    brackets: Option<&HashMap<usize, usize>>,
+) -> Option<(String, &'a str, usize, bool)> {
     let (image, start) = if text.starts_with("![") {
         (true, 2)
     } else if text.starts_with('[') {
@@ -703,14 +734,26 @@ fn reference_use(text: &str) -> Option<(String, &str, usize, bool)> {
     } else {
         return None;
     };
-    let close = closing_bracket(text, start)?;
+    let close = match brackets {
+        Some(map) => map
+            .get(&(base_offset + start - 1))
+            .copied()?
+            .checked_sub(base_offset)?,
+        None => closing_bracket(text, start)?,
+    };
     let alt = &text[start..close];
     let mut end = close + 1;
     if text[end..].starts_with('(') {
         return None;
     }
     let name = if text[end..].starts_with('[') {
-        let close = closing_bracket(text, end + 1)?;
+        let close = match brackets {
+            Some(map) => map
+                .get(&(base_offset + end))
+                .copied()?
+                .checked_sub(base_offset)?,
+            None => closing_bracket(text, end + 1)?,
+        };
         let explicit = &text[end + 1..close];
         end = close + 1;
         if explicit.is_empty() { alt } else { explicit }
@@ -721,10 +764,18 @@ fn reference_use(text: &str) -> Option<(String, &str, usize, bool)> {
 }
 
 fn code_span_end(text: &str) -> Option<usize> {
+    let mut unmatched = 0u64;
+    code_span_end_tracked(text, &mut unmatched)
+}
+
+fn code_span_end_tracked(text: &str, unmatched: &mut u64) -> Option<usize> {
     if !text.starts_with('`') {
         return None;
     }
     let width = text.bytes().take_while(|byte| *byte == b'`').count();
+    if width <= 64 && (*unmatched & (1u64 << (width - 1))) != 0 {
+        return Some(width);
+    }
     let mut index = width;
     while index < text.len() {
         if text[index..].starts_with('`') {
@@ -751,6 +802,9 @@ fn code_span_end(text: &str) -> Option<usize> {
     // Without a closing run of the same width the backticks are literal text
     // (CommonMark), not the start of code running to the end of the document:
     // `` A lone `tick `` must not hide the pictures after it.
+    if width <= 64 {
+        *unmatched |= 1u64 << (width - 1);
+    }
     Some(width)
 }
 
@@ -2040,7 +2094,11 @@ struct Reference<'a> {
     has_title: bool,
 }
 
-fn reference(text: &str) -> Option<Reference<'_>> {
+fn reference_mapped<'a>(
+    text: &'a str,
+    base_offset: usize,
+    brackets: Option<&HashMap<usize, usize>>,
+) -> Option<Reference<'a>> {
     let (image, start) = if text.starts_with("![") {
         (true, 2)
     } else if text.starts_with('[') {
@@ -2048,29 +2106,14 @@ fn reference(text: &str) -> Option<Reference<'_>> {
     } else {
         return None;
     };
-    let mut index = start;
-    let mut brackets = 1;
-    while index < text.len() {
-        let ch = text[index..].chars().next()?;
-        if ch == '\\' {
-            index += 1;
-            if let Some(ch) = text[index..].chars().next() {
-                index += ch.len_utf8();
-            }
-            continue;
-        }
-        if ch == '[' {
-            brackets += 1;
-        }
-        if ch == ']' {
-            brackets -= 1;
-            if brackets == 0 {
-                break;
-            }
-        }
-        index += ch.len_utf8();
-    }
-    if brackets != 0 || !text[index..].starts_with("](") {
+    let mut index = match brackets {
+        Some(map) => map
+            .get(&(base_offset + start - 1))
+            .copied()?
+            .checked_sub(base_offset)?,
+        None => closing_bracket(text, start)?,
+    };
+    if !text[index..].starts_with("](") {
         return None;
     }
     let alt = &text[start..index];
@@ -2228,10 +2271,18 @@ fn inline_nested(
     if depth >= 64 {
         return line.to_owned();
     }
+    let brackets = (line.len() > 256 && memchr::memchr(b'[', line.as_bytes()).is_some())
+        .then(|| bracket_matches(line));
+    let mut cached_wiki_close: Option<usize> = None;
+    let mut no_wiki_close = false;
+    let mut unmatched_ticks = 0u64;
     let mut output = String::with_capacity(line.len());
     let mut index = 0;
     while index < line.len() {
         let end = index + plain_prefix::<true>(&line[index..]);
+        if line[index..end].contains("\n\n") {
+            unmatched_ticks = 0;
+        }
         output.push_str(&line[index..end]);
         if end == line.len() {
             break;
@@ -2244,7 +2295,7 @@ fn inline_nested(
             index += amount;
             continue;
         }
-        if let Some(end) = code_span_end(tail) {
+        if let Some(end) = code_span_end_tracked(tail, &mut unmatched_ticks) {
             output.push_str(&tail[..end]);
             index += end;
             continue;
@@ -2313,37 +2364,56 @@ fn inline_nested(
             index += end;
             continue;
         }
-        if let Some((rest, opening, image)) = tail
-            .strip_prefix("![[")
-            .map(|rest| (rest, "![[", true))
-            .or_else(|| tail.strip_prefix("[[").map(|rest| (rest, "[[", false)))
-            && let Some(end) = rest.find("]]")
+        if !no_wiki_close
+            && let Some((rest, opening, image)) = tail
+                .strip_prefix("![[")
+                .map(|rest| (rest, "![[", true))
+                .or_else(|| tail.strip_prefix("[[").map(|rest| (rest, "[[", false)))
         {
-            let body = &rest[..end];
-            let (target, alias) = body
-                .split_once('|')
-                .map_or((body, None), |(a, b)| (a, Some(b)));
-            let replaced = replacement.decoded(target, TargetSyntax::Wiki);
-            if replaced.is_some_and(|next| next.path.is_empty()) {
-                if !image {
-                    output.push_str(alias.unwrap_or(target));
+            let body_start = index + opening.len();
+            let close_abs = if let Some(c) = cached_wiki_close.filter(|&c| c >= body_start) {
+                Some(c)
+            } else {
+                match rest.find("]]") {
+                    Some(end) => {
+                        cached_wiki_close = Some(body_start + end);
+                        Some(body_start + end)
+                    }
+                    None => {
+                        no_wiki_close = true;
+                        None
+                    }
                 }
+            };
+            if let Some(close_abs) = close_abs {
+                let end = close_abs - body_start;
+                let body = &rest[..end];
+                let (target, alias) = body
+                    .split_once('|')
+                    .map_or((body, None), |(a, b)| (a, Some(b)));
+                let replaced = replacement.decoded(target, TargetSyntax::Wiki);
+                if replaced.is_some_and(|next| next.path.is_empty()) {
+                    if !image {
+                        output.push_str(alias.unwrap_or(target));
+                    }
+                    index += end + opening.len() + 2;
+                    continue;
+                }
+                let new = replaced
+                    .map(TargetRewrite::wiki)
+                    .or_else(|| visible.then(|| visible_target(target)).flatten())
+                    .unwrap_or_else(|| target.to_owned());
+                output.push_str(&format!(
+                    "{opening}{new}{}]]",
+                    alias.map(|value| format!("|{value}")).unwrap_or_default()
+                ));
                 index += end + opening.len() + 2;
                 continue;
             }
-            let new = replaced
-                .map(TargetRewrite::wiki)
-                .or_else(|| visible.then(|| visible_target(target)).flatten())
-                .unwrap_or_else(|| target.to_owned());
-            output.push_str(&format!(
-                "{opening}{new}{}]]",
-                alias.map(|value| format!("|{value}")).unwrap_or_default()
-            ));
-            index += end + opening.len() + 2;
-            continue;
         }
         if !removed.is_empty()
-            && let Some((name, alt, end, image)) = reference_use(tail)
+            && let Some((name, alt, end, image)) =
+                reference_use_mapped(tail, index, brackets.as_ref())
             && removed.contains(&name)
         {
             if !image {
@@ -2352,7 +2422,7 @@ fn inline_nested(
             index += end;
             continue;
         }
-        if let Some(reference) = reference(tail) {
+        if let Some(reference) = reference_mapped(tail, index, brackets.as_ref()) {
             let replaced = replacement.decoded(reference.target, TargetSyntax::Markdown);
             if replaced.is_some_and(|next| next.path.is_empty()) {
                 if !reference.image {

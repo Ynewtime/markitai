@@ -19,7 +19,16 @@ test("staged files are named from the folder that holds them, a picked folder on
   const options = resolveOptions({ preset: "minimal", llm: false, ocr: false, profile: null, advanced: { ...ADVANCED_DEFAULTS }, format: null, ocrLang: null });
   assert.equal(
     cliCommand([...stagedPaths(files), "https://example.com/a"], options),
-    "markitai ./notes.pdf './Field trip/' './春季 计划.docx' https://example.com/a -o output/ --preset minimal",
+    [
+      "for target in \\",
+      "  ./notes.pdf \\",
+      "  './Field trip/' \\",
+      "  './春季 计划.docx' \\",
+      "  https://example.com/a",
+      "do",
+      '  markitai "$target" -o output/ --preset minimal',
+      "done",
+    ].join("\n"),
   );
   // A name with a quote stays one word for the shell.
   assert.equal(cliCommand(stagedPaths([file("it's.txt")]), options), "markitai './it'\\''s.txt' -o output/ --preset minimal");

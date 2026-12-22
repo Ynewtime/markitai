@@ -264,7 +264,8 @@ test("raw HTML anchors cannot hijack generated footnote destination IDs (#22)", 
   // Simulate DOMPurify hooks running over raw HTML `<a id="fn-1"></a>` followed by a real footnote definition.
   let beforeHook: ((node: Element) => void) | null = null;
   let attrHook: ((node: Element, data: { attrName: string; attrValue?: string; keepAttr: boolean }) => void) | null = null;
-  const keptIds: { tag: string; id: string | null; cls: string }[] = [];
+  const keptIds: { tag: string; id: string | null; anchor?: string | null; cls: string }[] = [];
+  const fakeNodes: { entry: { tag: string; id: string | null; anchor?: string | null; cls: string }; attrs: Map<string, string> }[] = [];
   const fakePurify: Libraries["purify"] = {
     addHook(entry: string, fn: unknown) {
       if (entry === "beforeSanitizeAttributes") beforeHook = fn as (node: Element) => void;
@@ -303,7 +304,9 @@ test("raw HTML anchors cannot hijack generated footnote destination IDs (#22)", 
           const data = { attrName: "id", attrValue: attrs.get("id"), keepAttr: true };
           attrHook?.(node, data);
           if (!data.keepAttr) attrs.delete("id");
-          keptIds.push({ tag, id: attrs.get("id") ?? null, cls: attrs.get("class") ?? "" });
+          const entry = { tag, id: attrs.get("id") ?? null, cls: attrs.get("class") ?? "" };
+          keptIds.push(entry);
+          fakeNodes.push({ entry, attrs });
         }
         // Trust attribute must always be stripped before reaching the live DOM.
         assert.equal(attrs.has(FN_TRUST_ATTR), false);
@@ -342,13 +345,16 @@ test("raw HTML anchors cannot hijack generated footnote destination IDs (#22)", 
   );
 
   // Raw HTML attempts on `fn-1` and `fnref-1` were rejected, so the real generated footnote keeps both IDs,
-  // while non-footnote SAFE_ANCHOR_ID (`CITEREF2026`) still works.
+  // while non-footnote SAFE_ANCHOR_ID (`CITEREF2026`) is rewritten to `data-md-anchor` (no global DOM id clobbering).
+  for (const item of fakeNodes) {
+    if (item.attrs.has("data-md-anchor")) item.entry.anchor = item.attrs.get("data-md-anchor") ?? null;
+  }
   assert.deepEqual(keptIds, [
     { tag: "A", id: null, cls: "" },
     { tag: "DIV", id: null, cls: "fn-def" },
     { tag: "A", id: null, cls: "" },
     { tag: "A", id: "fnref-1", cls: "" },
-    { tag: "A", id: "CITEREF2026", cls: "" },
+    { tag: "A", id: null, anchor: "CITEREF2026", cls: "" },
     { tag: "DIV", id: "fn-1", cls: "fn-def" },
   ]);
   assert.ok(FN_TRUST_TOKEN.length >= 16);

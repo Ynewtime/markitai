@@ -238,6 +238,7 @@ export function MarkdownView({
   const drawUntil = useRef<(predicate: () => boolean) => Promise<void>>(async () => undefined);
   /** Active cleanup for in-pane fragment jump listeners / highlight timers. */
   const anchorCleanup = useRef<(() => void) | null>(null);
+  const loadsRef = useRef<ImageLoads | null>(null);
   const headingEls = useRef<(HTMLElement | null)[]>([]);
   const [headings, setHeadings] = useState<Heading[]>([]);
   const [reading, setReading] = useState(0);
@@ -365,6 +366,7 @@ export function MarkdownView({
     if (kept) {
       // Shown before: its nodes come back as they were, pictures included.
       drawn = kept;
+      loadsRef.current = kept.loads;
       target.replaceChildren(...kept.nodes);
       observeTables(target, true);
       capped.current = kept.capped;
@@ -401,6 +403,7 @@ export function MarkdownView({
             { lazy: true },
           );
           if (rendered) rendered.current.images = loads;
+          loadsRef.current = loads;
           const current: Drawn = { nodes: [], plan, headings: [], capped: cut.tables, capHosts: capHosts.current, loads, scroll: 0 };
           drawn = current;
           headingEls.current = current.headings;
@@ -601,6 +604,7 @@ export function MarkdownView({
         keepDrawn(key, drawn);
       } else drawn?.loads.dispose();
       if (rendered && rendered.current.images === drawn?.loads) rendered.current.images = null;
+      if (loadsRef.current === drawn?.loads) loadsRef.current = null;
       onRendered?.(null);
     };
   }, [split, path, result, item.jobId, item.name, t]);
@@ -684,6 +688,8 @@ export function MarkdownView({
         const numeric = [...(tbody.rows[0]?.cells ?? [])].map((cell) => cell.classList.contains("num"));
         for (const row of rows.querySelectorAll("tr")) for (let index = 0; index < row.cells.length; index++) if (numeric[index]) row.cells[index]?.classList.add("num");
         tbody.closest("table")?.append(rows);
+        loadsRef.current?.add(rows);
+        void typeset(rows);
       }
       from = to;
       setExpanding((previous) => ({ ...previous, [index]: from }));
@@ -820,7 +826,7 @@ export function MarkdownView({
     if (!root || !scroller) return;
     const findTarget = () => {
       const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id) : id.replace(/["\\]/g, "\\$&");
-      return root.querySelector<HTMLElement>(`[id="${escaped}"]`);
+      return root.querySelector<HTMLElement>(`[id="${escaped}"], [data-md-anchor="${escaped}"]`);
     };
     const jumpTo = (target: HTMLElement) => {
       anchorCleanup.current?.();

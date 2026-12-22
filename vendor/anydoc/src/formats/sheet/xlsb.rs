@@ -79,10 +79,12 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
     let mut failed = 0usize;
     // One budget for the workbook, so sheets cannot multiply the cap.
     let mut slots = 0u64;
+    let mut text_bytes = 0u64;
     let mut hidden = super::xlsx::HiddenCells::default();
     for (name, part) in &sheets {
-        let content =
-            pkg.optional_part(part)?.map(|bytes| read_sheet(&bytes, &shared, &xfs, date1904));
+        let content = pkg
+            .optional_part(part)?
+            .map(|bytes| read_sheet(&bytes, &shared, &xfs, date1904, &mut text_bytes));
         let mut content = match content {
             Some(Ok(c)) => c,
             Some(Err(e)) if e.is_fatal() => return Err(e),
@@ -225,6 +227,7 @@ fn read_sheet(
     shared: &[String],
     xfs: &[CellFormat],
     date1904: bool,
+    text_bytes: &mut u64,
 ) -> Result<SheetContent, ConvertError> {
     let mut out = SheetContent::default();
     let mut row: Option<u32> = None;
@@ -277,7 +280,7 @@ fn read_sheet(
                     continue;
                 }
                 let fmt = xfs.get(style as usize).unwrap_or(&CellFormat::General);
-                let text = cell_text(id, &mut f, fmt, shared, date1904)?;
+                let text = cell_text(id, &mut f, fmt, shared, date1904, text_bytes)?;
                 if !text.is_empty() {
                     out.cells.insert((r, col), text);
                 }
@@ -297,8 +300,9 @@ fn cell_text(
     fmt: &CellFormat,
     shared: &[String],
     date1904: bool,
+    text_bytes: &mut u64,
 ) -> Result<String, ConvertError> {
-    Ok(match id {
+    let text = match id {
         BRT_CELL_RK => render_number(fmt, rk_number(f.u32()?), date1904),
         BRT_CELL_REAL | BRT_FMLA_NUM => render_number(fmt, f.f64()?, date1904),
         BRT_CELL_ST | BRT_FMLA_STRING => format_as_text(fmt, &f.cell_text()?),
@@ -309,10 +313,13 @@ fn cell_text(
         BRT_CELL_ISST => {
             let isst = f.u32()?;
             match usize::try_from(isst).ok().and_then(|i| shared.get(i)) {
-                Some(text) => format_as_text(fmt, text),
+                Some(text) => {
+                    super::xlsx::charge_cell_text(text_bytes, text.len())?;
+                    return Ok(format_as_text(fmt, text));
+                }
                 None => {
                     log::debug!("shared string index {isst} out of range");
-                    String::new()
+                    return Ok(String::new());
                 }
             }
         }
@@ -332,7 +339,11 @@ fn cell_text(
             }
         }
         _ => String::new(),
-    })
+    };
+    if !text.is_empty() {
+        super::xlsx::charge_cell_text(text_bytes, text.len())?;
+    }
+    Ok(text)
 }
 
 /// Iterator over one part's record stream: a 1-2 byte record type and a 1-4

@@ -814,7 +814,7 @@ fn validate_baseline_jpeg(bytes: &[u8]) -> Option<ValidatedRaster> {
                                 }
                                 let run = u32::from(rs >> 4);
                                 let size = u32::from(rs & 0x0F);
-                                if size > 10 {
+                                if size > 10 || (size == 0 && rs != 0xF0) {
                                     return None;
                                 }
                                 k += run + 1;

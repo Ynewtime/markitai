@@ -20,16 +20,17 @@ The embedded browser workspace includes Marked 18.0.14 (MIT), DOMPurify
 3.4.16 (Apache-2.0), Preact 11.3.0 (MIT), KaTeX 0.19.1 (MIT) with the web fonts its package ships
 (from the KaTeX/katex-fonts repository, also MIT),
 Pele 1.13.0 (MIT, the Mermaid diagram renderer, with one Lucide icon under ISC),
-icon path data from Phosphor Icons 2.1.10 (MIT) and the Inter 5.3.0 variable
+icon path data from Phosphor Icons 2.1.10 (MIT), provider brand icons from
+@lobehub/icons-static-svg 1.95.1 (MIT) and the Inter 5.3.0 variable
 font (SIL Open Font License 1.1).
 Their complete notices are in vendor/web/marked-LICENSE,
 vendor/web/DOMPurify-LICENSE, vendor/web/preact-LICENSE,
-vendor/web/KaTeX-LICENSE, vendor/web/pele-LICENSE, vendor/web/phosphor-LICENSE
-and vendor/web/Inter-OFL.txt. Download provenance,
+vendor/web/KaTeX-LICENSE, vendor/web/pele-LICENSE, vendor/web/phosphor-LICENSE,
+vendor/web/lobehub-icons-LICENSE and vendor/web/Inter-OFL.txt. Download provenance,
 upstream package integrity and embedded-file hashes are recorded in
 vendor/web/provenance.json.
 
-Windows and Linux builds render PDF pages with hayro 0.8.0 (MIT/Apache-2.0),
+Windows and Linux builds render PDF pages with hayro 0.10.0 (MIT/Apache-2.0),
 which embeds the Foxit standard-14 substitute fonts from PDFium (BSD-3-Clause),
 Adobe's predefined CMaps (BSD-3-Clause) and a CC0 CMYK profile; their notices
 are in licenses/hayro/.

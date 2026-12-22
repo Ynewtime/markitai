@@ -110,11 +110,13 @@ pub struct PageLayout {
 /// The text lines and picture boxes of page `page` of a PDF whose page box is `size`.
 pub fn pdf_page_layout(bytes: &[u8], page: usize, size: PageSize) -> Result<PageLayout> {
     let number = u32::try_from(page).map_err(|_| failure("page number is out of range"))?;
-    let items = pdf_inspector::extract_text_with_positions_mem_in_frame(
-        bytes,
-        Some(&std::collections::HashSet::from([number])),
-        pdf_inspector::PositionFrame::Display,
-    )
+    let items = crate::pdf_budget::within(bytes, || {
+        pdf_inspector::extract_text_with_positions_mem_in_frame(
+            bytes,
+            Some(&std::collections::HashSet::from([number])),
+            pdf_inspector::PositionFrame::Display,
+        )
+    })
     .map_err(|error| failure(&error.to_string()))?;
     let lines = lines(
         items

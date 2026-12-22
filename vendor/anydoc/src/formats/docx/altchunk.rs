@@ -876,7 +876,7 @@ fn escape(text: &str, out: &mut String) {
 /// `&#123;` or `&#x1F;`.
 fn starts_reference(text: &str) -> bool {
     let body = &text[1..];
-    let Some(end) = body.find(';').filter(|&end| end <= 32) else {
+    let Some(end) = body.bytes().take(33).position(|b| b == b';') else {
         return false;
     };
     let name = &body[..end];

@@ -66,7 +66,7 @@ markitai [学到](#spa-learning)需要 JavaScript 的域名跳过 static 尝试�
 
 `auto` 用内置帖子读取器从 X 自己的静态页面读取帖子（输出 `<user>-status-<id>.md`），通常只要一两秒。镜像地址（`fxtwitter.com`、`vxtwitter.com`、`fixupx.com` 等）按对应的 `x.com` 帖子读取，`t.co` 链接每个用一次请求解析。
 
-当 X 对公开且不含凭据的帖子返回未登录/年龄限制遮罩（`BlurredMediaTombstone`）时，`auto` 会附带非致命提示回退到公开 X 镜像（`api.vxtwitter.com`），除非已禁用外部回退（`fetch.remote_consent: never`、`--no-remote-fetch`、`MARKITAI_NO_REMOTE_FETCH=1`、`local_only_patterns`/`NO_PROXY`、已配置 `fetch.playwright.cookies` 或 `serve` 用户令牌任务）。显式远程策略（`-s defuddle|jina|cloudflare`）绝不会静默把 URL 发往 `api.vxtwitter.com`。外部回退被禁用或不可用时，会返回登录拒绝提示，引导配置 `x.com` cookie（`fetch.playwright.cookies` 配合 `-s playwright`）或使用 `-s defuddle` / `fetch.remote_consent`。
+当 X 对公开且不含凭据的帖子返回未登录/年龄限制遮罩（`BlurredMediaTombstone`），或公开 X 视频帖子经浏览器渲染后只有视频占位而没有可直接播放的 MP4 链接时，`auto` 会附带非致命提示从公开 X 镜像（`api.vxtwitter.com` / `api.fxtwitter.com`）回退或补充可播放视频链接，除非已禁用外部回退（`fetch.remote_consent: never`、`--no-remote-fetch`、`MARKITAI_NO_REMOTE_FETCH=1`、`local_only_patterns`/`NO_PROXY`、已配置 `fetch.playwright.cookies` 或 `serve` 用户令牌任务）。显式远程策略（`-s defuddle|jina|cloudflare`）绝不会静默把 URL 发往 `api.vxtwitter.com`。外部回退被禁用或不可用时，遮罩帖子会返回登录拒绝提示，引导配置 `x.com` cookie（`fetch.playwright.cookies` 配合 `-s playwright`）或使用 `-s defuddle` / `fetch.remote_consent`。
 
 </details>
 

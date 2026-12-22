@@ -298,7 +298,7 @@ struct mw_win_app {
     bool settled;
     bool has_pending_phase;
 
-    mw_lang_t lang;
+    mw_atomic_int_t lang;
     bool has_explicit_lang;
     mw_theme_t theme;
     mw_reports_t looks;
@@ -327,7 +327,7 @@ struct mw_win_app {
 };
 
 static const mw_texts_t *app_texts(mw_win_app_t *app) {
-    return mw_texts_for(app ? app->lang : MW_LANG_EN);
+    return mw_texts_for(app ? (mw_lang_t)mw_atomic_load(&app->lang) : MW_LANG_EN);
 }
 
 static const mw_texts_t *sidecar_texts_cb(void *ctx) {
@@ -360,7 +360,7 @@ static void apply_window_theme(mw_win_app_t *app) {
 }
 
 static void load_saved_locale(mw_win_app_t *app) {
-    app->lang = win_system_lang();
+    mw_atomic_store(&app->lang, (int)win_system_lang());
     app->has_explicit_lang = false;
 
     wchar_t *wpath = mw_utf8_to_wide(app->locale_path);
@@ -375,7 +375,7 @@ static void load_saved_locale(mw_win_app_t *app) {
             while (n > 0 && isspace((unsigned char)buf[n - 1])) buf[--n] = '\0';
             mw_lang_t parsed = MW_LANG_EN;
             if (mw_parse_lang_exact(buf, &parsed)) {
-                app->lang = parsed;
+                mw_atomic_store(&app->lang, (int)parsed);
                 app->has_explicit_lang = true;
             }
         }
@@ -586,14 +586,43 @@ static bool save_as_suggested(mw_win_app_t *app, const char *suggested, char *ou
                 CoTaskMemFree(wres);
                 if (chosen) {
                     const char *chosen_ext = path_extension_win(chosen);
+                    bool appended = (dot_ext[0] != '\0' && !mw_format_ext_matches(dot_ext, chosen_ext));
                     int nw = 0;
-                    if (dot_ext[0] != '\0' && !mw_format_ext_matches(dot_ext, chosen_ext)) {
+                    if (appended) {
                         nw = snprintf(out, cap, "%s%s", chosen, dot_ext);
                     } else {
                         nw = snprintf(out, cap, "%s", chosen);
                     }
                     free(chosen);
                     ok = nw > 0 && (size_t)nw < cap;
+                    if (ok && appended) {
+                        wchar_t *wout = mw_utf8_to_wide(out);
+                        if (wout && GetFileAttributesW(wout) != INVALID_FILE_ATTRIBUTES) {
+                            const mw_texts_t *t = app_texts(app);
+                            char head[512];
+                            mw_fmt_exists(t, path_basename_win(out), head, sizeof(head));
+                            mw_buf_t body;
+                            mw_buf_init(&body);
+                            mw_buf_append_str(&body, head);
+                            if (t->exists_detail && t->exists_detail[0]) {
+                                mw_buf_append_str(&body, "\n\n");
+                                mw_buf_append_str(&body, t->exists_detail);
+                            }
+                            wchar_t *wbody = mw_utf8_to_wide(body.data ? body.data : "");
+                            wchar_t *wcap = mw_utf8_to_wide(app->cfg.app_name);
+                            int ans = (wbody && wcap)
+                                ? MessageBoxW(app->hwnd, wbody, wcap, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+                                : IDNO;
+                            free(wbody);
+                            free(wcap);
+                            mw_buf_free(&body);
+                            if (ans != IDYES) {
+                                out[0] = '\0';
+                                ok = false;
+                            }
+                        }
+                        free(wout);
+                    }
                 }
             }
             item->lpVtbl->Release(item);
@@ -1007,11 +1036,12 @@ static void handle_web_message(mw_win_app_t *app, const char *json) {
         if (!mw_reports_newer(&app->looks, doc_s, n)) return;
         mw_look_t lk = mw_look_of(lang_s, theme_s);
         if (lk.has_lang) {
-            if (!app->has_explicit_lang || app->lang != lk.lang) {
-                app->lang = lk.lang;
+            mw_lang_t cur_lang = (mw_lang_t)mw_atomic_load(&app->lang);
+            if (!app->has_explicit_lang || cur_lang != lk.lang) {
+                mw_atomic_store(&app->lang, (int)lk.lang);
                 app->has_explicit_lang = true;
                 save_locale(app, lk.lang);
-                localize_win_dialogs(app->lang);
+                localize_win_dialogs(lk.lang);
             }
         }
         app->theme = lk.theme;
@@ -1643,7 +1673,7 @@ static void start_create_env(mw_win_app_t *app, bool with_options) {
         wchar_t extra_args[1024] = {0};
         DWORD n = GetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", extra_args,
                                           (DWORD)(sizeof(extra_args) / sizeof(extra_args[0])));
-        const wchar_t *lang_tag = app->has_explicit_lang ? bcp47_for_lang(app->lang) : NULL;
+        const wchar_t *lang_tag = app->has_explicit_lang ? bcp47_for_lang((mw_lang_t)mw_atomic_load(&app->lang)) : NULL;
         const wchar_t *args_ptr = (n > 0 && n < 1024) ? extra_args : NULL;
         if (lang_tag || args_ptr) {
             opts = mw_wv2_env_opts_new(lang_tag, args_ptr);
@@ -2201,8 +2231,9 @@ int mw_win_run(const mw_win_config_t *cfg, mw_instance_t *inst) {
     mw_memory_open(&app->memory, mem_path);
     app->theme = mw_memory_get(&app->memory).theme;
 
+    mw_atomic_init(&app->lang, (int)MW_LANG_EN);
     load_saved_locale(app);
-    localize_win_dialogs(app->lang);
+    localize_win_dialogs((mw_lang_t)mw_atomic_load(&app->lang));
 
 #ifdef MARKITAI_E2E
     /* Clear WebView2 user data on each E2E launch (parity with ClearBrowsingData in e2e.go). */

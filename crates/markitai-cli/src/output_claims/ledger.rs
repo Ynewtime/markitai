@@ -1227,19 +1227,29 @@ impl V3Epoch {
                 }
                 let mut canonical_keys = Vec::with_capacity(entries.len());
                 let mut keys = Vec::with_capacity(entries.len());
+                let mut item_newly_held = Vec::with_capacity(entries.len());
+                tx.execute_batch("SAVEPOINT v3_item_lease")
+                    .map_err(|error| sqlite_error("v3 batch lease savepoint", error))?;
                 for (key, exact, id) in entries {
                     if let Err(error) = insert.execute(params![&key, &self.session_id, &exact]) {
                         item_err = Some(sqlite_error("v3 batch lease insert exec", error));
                         break;
                     }
-                    newly_held.push(key.clone());
+                    item_newly_held.push(key.clone());
                     canonical_keys.push(key);
                     keys.push(id);
                 }
                 if let Some(err) = item_err {
+                    tx.execute_batch(
+                        "ROLLBACK TO SAVEPOINT v3_item_lease; RELEASE SAVEPOINT v3_item_lease",
+                    )
+                    .map_err(|error| sqlite_error("v3 batch lease rollback savepoint", error))?;
                     outcomes.push(Err(err));
                     continue;
                 }
+                tx.execute_batch("RELEASE SAVEPOINT v3_item_lease")
+                    .map_err(|error| sqlite_error("v3 batch lease release savepoint", error))?;
+                newly_held.extend(item_newly_held);
                 outcomes.push(Ok(V3Lease {
                     epoch: Arc::clone(self),
                     keys,

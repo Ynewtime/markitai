@@ -125,6 +125,9 @@ struct Progress {
     error: Option<Failure>,
     /// Who asked: the page, or `markitai update` (a restart only).
     by_cli: bool,
+    /// Serialized under `progress` mutex so cancellation and transition into
+    /// `Installing` are mutually exclusive.
+    cancel_requested: bool,
 }
 
 type CheckAnswer = Result<Cache, check::Failure>;
@@ -193,6 +196,7 @@ impl Default for Update {
                 total: None,
                 error: None,
                 by_cli: false,
+                cancel_requested: false,
             }),
             cancel: AtomicBool::new(false),
             automatic: AtomicBool::new(true),
@@ -414,9 +418,7 @@ pub(super) fn capability(state: &State, admin: bool) -> Option<Value> {
 }
 
 fn forwarded(request: &Request) -> bool {
-    ["forwarded", "x-forwarded-for", "x-real-ip"]
-        .iter()
-        .any(|name| request.headers().contains_key(*name))
+    super::security::has_forwarding_headers(request.headers())
 }
 
 fn loopback_peer(request: &Request) -> bool {
@@ -741,6 +743,7 @@ pub(super) async fn start(
                 "an update is already running",
             ));
         }
+        update.cancel.store(false, Ordering::SeqCst);
         *progress = Progress {
             phase: Phase::Downloading,
             target: Some(latest.clone()),
@@ -748,14 +751,26 @@ pub(super) async fn start(
             total: None,
             error: None,
             by_cli: false,
+            cancel_requested: false,
         };
     }
-    update.cancel.store(false, Ordering::SeqCst);
     let worker_state = state.clone();
-    let handle = std::thread::Builder::new()
+    let handle = match std::thread::Builder::new()
         .name("markitai-update".into())
         .spawn(move || run(&worker_state, latest))
-        .map_err(ApiError::internal)?;
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            let mut progress = update.lock();
+            progress.phase = Phase::Failed;
+            progress.error = Some(Failure {
+                code: "spawn_failed",
+                reason: error.to_string(),
+                rolled_back: false,
+            });
+            return Err(ApiError::internal(error));
+        }
+    };
     *update
         .worker
         .lock()
@@ -773,20 +788,23 @@ pub(super) async fn cancel(
     request: Request,
 ) -> ApiResult<Response> {
     admin(&request)?;
-    let phase = state.update.phase();
-    // A restart `markitai update` asked for has its files swapped already.
-    if !phase.cancellable() || state.update.lock().by_cli {
-        return Err(ApiError::new(
-            409,
-            "not_cancellable",
-            if phase.busy() {
-                "the update is installing and can no longer be cancelled"
-            } else {
-                "no update is running"
-            },
-        ));
+    {
+        let mut progress = state.update.lock();
+        // A restart `markitai update` asked for has its files swapped already.
+        if !progress.phase.cancellable() || progress.by_cli {
+            return Err(ApiError::new(
+                409,
+                "not_cancellable",
+                if progress.phase.busy() {
+                    "the update is installing and can no longer be cancelled"
+                } else {
+                    "no update is running"
+                },
+            ));
+        }
+        progress.cancel_requested = true;
+        state.update.cancel.store(true, Ordering::SeqCst);
     }
-    state.update.cancel.store(true, Ordering::SeqCst);
     Ok(no_store(state.update.view(waiting(&state))))
 }
 
@@ -875,7 +893,13 @@ fn run(state: &Arc<State>, target: Version) {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        update.set(Phase::Installing);
+        {
+            let mut progress = update.lock();
+            if progress.cancel_requested || state.closing.load(Ordering::SeqCst) {
+                return Err(install::Error::Cancelled);
+            }
+            progress.phase = Phase::Installing;
+        }
         let swapped = install::swap(installed, &release, &unpacked)?;
         drop(work);
         let from = update
@@ -1030,6 +1054,7 @@ pub(super) async fn control_restart(
             ));
         }
         let to = Pending::load(&update.home).map(|pending| pending.to);
+        update.cancel.store(false, Ordering::SeqCst);
         *progress = Progress {
             phase: Phase::Waiting,
             target: to.as_deref().and_then(Version::parse),
@@ -1037,14 +1062,26 @@ pub(super) async fn control_restart(
             total: None,
             error: None,
             by_cli: true,
+            cancel_requested: false,
         };
     }
-    update.cancel.store(false, Ordering::SeqCst);
     let worker_state = state.clone();
-    let handle = std::thread::Builder::new()
+    let handle = match std::thread::Builder::new()
         .name("markitai-restart".into())
         .spawn(move || drain_and_restart(&worker_state))
-        .map_err(ApiError::internal)?;
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            let mut progress = update.lock();
+            progress.phase = Phase::Failed;
+            progress.error = Some(Failure {
+                code: "spawn_failed",
+                reason: error.to_string(),
+                rolled_back: false,
+            });
+            return Err(ApiError::internal(error));
+        }
+    };
     *update
         .worker
         .lock()

@@ -403,7 +403,63 @@ pub(super) fn files(root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
     Ok(result)
 }
 
+pub(super) const MAX_META_BYTES: usize = 16 * 1024 * 1024;
+
+/// Outcome of an atomic label update on disk: distinguishes pre-replacement
+/// failures (disk untouched) from post-replacement directory fsync failures.
+pub(super) enum LabelPersist {
+    Replaced { synced: bool },
+}
+
+struct JobLock(File);
+impl Drop for JobLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_job(folder: &Path) -> std::io::Result<JobLock> {
+    markitai_core::output::check_path(folder, false).map_err(std::io::Error::other)?;
+    let path = folder.join(".job.lock");
+    markitai_core::output::check_path(&path, false).map_err(std::io::Error::other)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = platform::open_no_follow(&options, &path)?;
+    file.lock()?;
+    Ok(JobLock(file))
+}
+
+fn write_meta_bytes(folder: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    if bytes.len() > MAX_META_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            "job metadata exceeds 16 MiB limit",
+        ));
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    let installed =
+        platform::persist(temporary, &folder.join("meta.json")).map_err(|error| error.error)?;
+    let synced =
+        platform::sync_renamed(&installed).is_ok() && platform::sync_directory(folder).is_ok();
+    Ok(synced)
+}
+
 pub(super) fn persist(folder: &Path, data: &JobData) -> std::io::Result<()> {
+    let _lock = lock_job(folder)?;
     let mut items = serde_json::to_value(&data.items).map_err(std::io::Error::other)?;
     for (item, kept) in items.as_array_mut().unwrap().iter_mut().zip(&data.items) {
         if kept.address_withheld {
@@ -424,22 +480,53 @@ pub(super) fn persist(folder: &Path, data: &JobData) -> std::io::Result<()> {
     if let Some(owner) = &data.owner {
         meta["owner"] = json!(owner);
     }
-    let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    let mut bytes = serde_json::to_vec_pretty(&meta).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    let synced = write_meta_bytes(folder, &bytes)?;
+    if !synced {
+        return Err(std::io::Error::other(
+            "job metadata replaced, but directory durability could not be confirmed",
+        ));
     }
-    serde_json::to_writer_pretty(&mut temporary, &meta).map_err(std::io::Error::other)?;
-    temporary.write_all(b"\n")?;
-    temporary.as_file().sync_all()?;
-    let installed =
-        platform::persist(temporary, &folder.join("meta.json")).map_err(|error| error.error)?;
-    platform::sync_renamed(&installed)?;
-    platform::sync_directory(folder)?;
     Ok(())
+}
+
+/// Update ONLY the `label` field of the committed `meta.json` under the
+/// cross-process job lock, preserving all committed item/transaction/retry
+/// state written by this or another server scope.
+pub(super) fn persist_label(folder: &Path, label: Option<&str>) -> std::io::Result<LabelPersist> {
+    if !folder.join("meta.json").is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "job metadata does not exist",
+        ));
+    }
+    let _lock = lock_job(folder)?;
+    let path = safe_file(folder, "meta.json")
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotFound, "job metadata missing"))?;
+    if fs::metadata(&path)?.len() as usize > MAX_META_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            "job metadata exceeds 16 MiB limit",
+        ));
+    }
+    let raw = fs::read(&path)?;
+    let mut meta: Value = serde_json::from_slice(&raw).map_err(std::io::Error::other)?;
+    let Some(map) = meta.as_object_mut() else {
+        return Err(std::io::Error::other("job metadata is not a JSON object"));
+    };
+    match label {
+        Some(value) => {
+            map.insert("label".into(), json!(value));
+        }
+        None => {
+            map.remove("label");
+        }
+    }
+    let mut bytes = serde_json::to_vec_pretty(&meta).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    let synced = write_meta_bytes(folder, &bytes)?;
+    Ok(LabelPersist::Replaced { synced })
 }
 
 /// Whether `name` is a job folder's name: twelve lowercase hex digits.
@@ -548,7 +635,7 @@ pub(super) fn newer(folder: &Path) -> Option<u64> {
 
 /// Whether `folder` holds any staged `.retry-*` transaction directory that
 /// needs crash recovery before `meta.json` is trusted.
-fn has_pending_transaction(folder: &Path) -> std::io::Result<bool> {
+pub(super) fn has_pending_transaction(folder: &Path) -> std::io::Result<bool> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         if entry

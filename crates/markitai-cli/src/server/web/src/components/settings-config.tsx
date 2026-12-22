@@ -351,6 +351,14 @@ export function ConfigSettings({
   const costInputId = useId();
   const editor = useRef<HTMLTextAreaElement>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
+  const editEpoch = useRef(0);
+
+  const syncDraftsFromText = (sourceText: string) => {
+    const configured = readBrowserExecutable(sourceText);
+    setBrowserPathDraft(typeof configured === "string" ? configured : "");
+    setBrowserModeDraft(null);
+    setCostDraft(formatCostDraft(readLlmMaxCost(sourceText)));
+  };
 
   const loadBrowser = () => {
     if (!browserEditable || user) return;
@@ -413,7 +421,7 @@ export function ConfigSettings({
       setDoc(next);
       const savedText = editorText(next.text ?? "");
       setText(savedText);
-      setCostDraft(formatCostDraft(readLlmMaxCost(savedText)));
+      syncDraftsFromText(savedText);
       setStage("edit");
       setOpened(new Set());
       // The toast stack reads it out; a restart it needs is said with it.
@@ -442,10 +450,15 @@ export function ConfigSettings({
     }
     setSaving(true);
     setFailure(null);
+    const startEpoch = editEpoch.current;
     try {
       const next = await saveConfigDocument(doc.revision, fileText(raw, nextText), scope);
       setDoc(next);
-      setText(editorText(next.text ?? ""));
+      if (editEpoch.current === startEpoch) {
+        const savedText = editorText(next.text ?? "");
+        setText(savedText);
+        syncDraftsFromText(savedText);
+      }
       setStage("edit");
       setOpened(new Set());
       toast({ id: "config-saved", tone: next.restart_required === true ? "warning" : "success", text: next.restart_required === true ? t.configSavedRestart : t.configSaved });
@@ -488,12 +501,15 @@ export function ConfigSettings({
     }
     setSaving(true);
     setFailure(null);
+    const startEpoch = editEpoch.current;
     try {
       const next = await saveConfigDocument(doc.revision, fileText(raw, nextText), scope);
       setDoc(next);
-      const savedText = editorText(next.text ?? "");
-      setText(savedText);
-      setCostDraft(formatCostDraft(readLlmMaxCost(savedText)));
+      if (editEpoch.current === startEpoch) {
+        const savedText = editorText(next.text ?? "");
+        setText(savedText);
+        syncDraftsFromText(savedText);
+      }
       setStage("edit");
       setOpened(new Set());
       toast({ id: "config-saved", tone: next.restart_required === true ? "warning" : "success", text: next.restart_required === true ? t.configSavedRestart : t.configSaved });
@@ -524,10 +540,15 @@ export function ConfigSettings({
     }
     setSaving(true);
     setFailure(null);
+    const startEpoch = editEpoch.current;
     try {
       const next = await saveConfigDocument(doc.revision, fileText(raw, nextText), scope);
       setDoc(next);
-      setText(editorText(next.text ?? ""));
+      if (editEpoch.current === startEpoch) {
+        const savedText = editorText(next.text ?? "");
+        setText(savedText);
+        syncDraftsFromText(savedText);
+      }
       setStage("edit");
       setOpened(new Set());
       toast({ id: "config-saved", tone: next.restart_required === true ? "warning" : "success", text: next.restart_required === true ? t.configSavedRestart : t.configSaved });
@@ -573,12 +594,15 @@ export function ConfigSettings({
     }
     setSaving(true);
     setFailure(null);
+    const startEpoch = editEpoch.current;
     try {
       const next = await saveConfigDocument(doc.revision, fileText(raw, nextText), scope);
       setDoc(next);
-      setText(editorText(next.text ?? ""));
-      setBrowserPathDraft(normalized ?? "");
-      setBrowserModeDraft(normalized === null ? "managed" : "local");
+      if (editEpoch.current === startEpoch) {
+        setText(editorText(next.text ?? ""));
+        setBrowserPathDraft(normalized ?? "");
+        setBrowserModeDraft(normalized === null ? "managed" : "local");
+      }
       setStage("edit");
       setOpened(new Set());
       toast({ id: "config-saved", tone: next.restart_required === true ? "warning" : "success", text: next.restart_required === true ? t.configSavedRestart : t.configSaved });
@@ -722,10 +746,11 @@ export function ConfigSettings({
               autoComplete="off"
               autoCapitalize="off"
               wrap="off"
-              readOnly={doc.read_only}
+              readOnly={doc.read_only || saving}
               aria-invalid={problem !== null || undefined}
               aria-describedby="config-check"
               onInput={(event) => {
+                editEpoch.current += 1;
                 setText(event.currentTarget.value);
                 setFailure(null);
               }}

@@ -3982,12 +3982,11 @@ fn serialize_ordered_list(
         if start != 1 {
             output.attribute("start", &start.to_string());
         }
-        for attribute in ["title", "class", "id"] {
-            if attribute == "id" && !is_first {
-                continue;
-            }
-            if let Some(raw) = value.attribute(attribute) {
-                output.attribute(attribute, raw);
+        if is_first {
+            for attribute in ["title", "class", "id"] {
+                if let Some(raw) = value.attribute(attribute) {
+                    output.attribute(attribute, raw);
+                }
             }
         }
     };
@@ -5691,9 +5690,20 @@ fn drop_empty_sections(markdown: &str) -> std::borrow::Cow<'_, str> {
                 // same-level heading; empty section labels are short.
                 let heading_text = lines[index][level..].trim();
                 // A heading carrying an outward Markdown hyperlink (e.g. Docsy /
-                // Kubernetes `.section-index` entry `##### [Guide](https://...)`)
-                // is itself a linked directory item, never an empty section label.
-                if heading_text.contains("](http") || heading_text.contains("](/") {
+                // Kubernetes `.section-index` entry `##### [Guide](https://...)` or
+                // a local relative link `## [Guide](guide.html)`) is itself a linked
+                // directory item, never an empty section label.
+                if heading_text.contains("](")
+                    && pulldown_cmark::Parser::new(heading_text).any(|event| {
+                        matches!(
+                            event,
+                            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
+                                dest_url,
+                                ..
+                            }) if !dest_url.is_empty() && !dest_url.starts_with('#')
+                        )
+                    })
+                {
                     return false;
                 }
                 if heading_text.split_whitespace().count() >= 7
@@ -7035,23 +7045,34 @@ fn flatten_shadow_roots(source: &str) -> std::borrow::Cow<'_, str> {
         let mut copied = 0;
         let mut search = 0;
         let mut replaced = false;
+        let mut cached_close: Option<usize> = None;
         while let Some(open) = opening.find_at(&html, search) {
             let body_start = open.end();
-            let Some(close) = lower[body_start..]
-                .find("</template>")
-                .map(|at| body_start + at)
-            else {
-                break;
+            let close = if let Some(c) = cached_close.filter(|&c| c >= body_start) {
+                c
+            } else {
+                let Some(found) = lower[body_start..]
+                    .find("</template>")
+                    .map(|at| body_start + at)
+                else {
+                    break;
+                };
+                cached_close = Some(found);
+                found
             };
-            if template_start(&lower, body_start).is_some_and(|inner| inner < close) {
-                // Not innermost: an inner template resolves in this or a later pass.
-                search = open.start() + 1;
+            if let Some(inner) = template_start(&lower, body_start)
+                && inner < close
+            {
+                // Not innermost: jump straight to the inner `<template>` so nested
+                // shadow templates resolve in linear time per pass.
+                search = inner;
                 continue;
             }
             result.push_str(&html[copied..open.start()]);
             result.push_str(&html[body_start..close]);
             copied = close + "</template>".len();
             search = copied;
+            cached_close = None;
             replaced = true;
         }
         if !replaced {
@@ -7121,8 +7142,10 @@ pub(super) fn count_element_words_capped(element: ElementRef<'_>, cap: usize) ->
     words
 }
 
-/// Words as the reference counts them: each CJK character is a word; other
-/// text counts whitespace-separated runs after punctuation becomes space.
+/// Words for extraction, pruning and refusal thresholds, which are tuned to
+/// this count: each CJK character, and each run of letters, digits and `_`.
+/// It reads addresses and markup as words; the front matter's `word_count` is
+/// [`crate::word_count`]'s.
 pub(crate) fn count_words(text: &str) -> usize {
     const ASCII_WORD: [u8; 256] = {
         let mut table = [0u8; 256];
@@ -7817,7 +7840,6 @@ pub fn extract_html(source: &str, base_url: Option<&str>) -> Result<Document> {
             if let Some(host) = base.host_str() {
                 metadata.insert("domain".into(), host.into());
             }
-            metadata.insert("word_count".into(), count_words(&gh.markdown).into());
             metadata.insert("converter".into(), "native-html".into());
             return Ok(Document {
                 markdown: gh.markdown,
@@ -7900,9 +7922,6 @@ fn from_tree_inner(
                     if let Some(host) = base.host_str() {
                         metadata.entry("domain").or_insert_with(|| host.into());
                     }
-                    metadata
-                        .entry("word_count")
-                        .or_insert_with(|| count_words(&markdown).into());
                 }
                 metadata.insert("converter".into(), "native-html".into());
                 let mut warnings = Vec::new();
@@ -7952,9 +7971,6 @@ fn from_tree_inner(
                             if let Some(host) = base.host_str() {
                                 metadata.entry("domain").or_insert_with(|| host.into());
                             }
-                            metadata
-                                .entry("word_count")
-                                .or_insert_with(|| count_words(&markdown).into());
                         }
                         metadata.insert("converter".into(), "native-html".into());
                         let mut warnings = Vec::new();
@@ -8050,31 +8066,31 @@ fn from_tree_inner(
             metadata.insert("domain".into(), host.into());
         }
     }
-    let (markdown, cached_words, widened_fragment) = if !from_site_reader
+    let (markdown, widened_fragment) = if !from_site_reader
         && let Some(announcement) = structured_announcement(&landmarks, base.as_ref())?
     {
         metadata.extend(announcement.metadata);
-        (announcement.markdown, None, false)
+        (announcement.markdown, false)
     } else if !from_site_reader
         && let Some(note) = substack_note(&document, &landmarks, base.as_ref())?
     {
         metadata.extend(note.metadata);
-        (note.markdown, None, false)
+        (note.markdown, false)
     } else if !from_site_reader
         && let Some(post) = social::post(&document, &landmarks, base.as_ref())?
     {
         metadata.extend(post.metadata);
-        (post.markdown, None, false)
+        (post.markdown, false)
     } else if !from_site_reader
         && let Some(page) = hacker_news::page(&document, &landmarks, base.as_ref())?
     {
         metadata.extend(page.metadata);
-        (page.markdown, None, false)
+        (page.markdown, false)
     } else if !from_site_reader
         && let Some(gh) = github::page(&document, &landmarks, base.as_ref())?
     {
         metadata.extend(gh.metadata);
-        (gh.markdown, None, false)
+        (gh.markdown, false)
     } else {
         let facts = Facts::new(document.root_element());
         let selected = if from_site_reader {
@@ -8111,7 +8127,6 @@ fn from_tree_inner(
         // On full web pages, if aggressive chrome pruning yielded very little
         // text, retry once without chrome pruning and keep it only when it
         // recovers substantially more real prose.
-        let mut known_words = None;
         if base.is_some() {
             let mut current_words = count_words(&body);
             if current_words < 200
@@ -8137,7 +8152,6 @@ fn from_tree_inner(
                     current_words = relaxed_words;
                 }
             }
-            known_words = Some(current_words);
             // If JSON-LD carries a significantly longer `articleBody` than our
             // DOM extraction, locate its DOM container (or format its prose only
             // when the DOM extraction was genuinely degraded).
@@ -8156,20 +8170,15 @@ fn from_tree_inner(
                             )
                             .ok()
                             .map(|md| clean_markdown_edges(without_repeated_blocks(md)))
-                            .and_then(|md| {
-                                let w = count_words(&md);
-                                (w > current_words).then_some((md, w))
-                            })
+                            .filter(|md| count_words(md) > current_words)
                         });
-                    if let Some((recovered, w)) = recovered {
+                    if let Some(recovered) = recovered {
                         body = recovered;
-                        known_words = Some(w);
                     } else if current_words < 200 {
                         body = format_schema_body(
                             &schema_text,
                             metadata.get("title").and_then(Value::as_str),
                         );
-                        known_words = None;
                     }
                 }
             }
@@ -8202,19 +8211,13 @@ fn from_tree_inner(
             && heading.trim().lines().count() == 1
         {
             body.insert_str(0, &format!("{}\n\n", heading.trim()));
-            known_words = None;
         }
-        (body, known_words, selected != root)
+        (body, selected != root)
     };
     if markdown.is_empty() {
         return Err(Error::Conversion(
             "HTML contains no extractable content".into(),
         ));
-    }
-    if base.is_some() {
-        // A web page's extraction fact, as the reference reports it.
-        let words = cached_words.unwrap_or_else(|| count_words(&markdown));
-        metadata.insert("word_count".into(), words.into());
     }
     metadata.insert("converter".into(), "native-html".into());
     metadata.extend(site_metadata);
@@ -9859,7 +9862,7 @@ map(callbackFn, thisArg)
     }
 
     #[test]
-    fn web_pages_report_the_reference_word_count() {
+    fn html_extractor_leaves_frontmatter_word_count_to_output_assembly() {
         assert_eq!(count_words("Hello, world! **Bold** text_here 42"), 5);
         assert_eq!(count_words("中文 字数 and English"), 6);
         assert_eq!(count_words("  "), 0);
@@ -9868,7 +9871,7 @@ map(callbackFn, thisArg)
             Some("https://example.test/a"),
         )
         .unwrap();
-        assert_eq!(page.metadata["word_count"], 3);
+        assert!(!page.metadata.contains_key("word_count"));
         let file = extract_html("<main><h1>Title</h1><p>Two words.</p></main>", None).unwrap();
         assert!(!file.metadata.contains_key("word_count"));
     }

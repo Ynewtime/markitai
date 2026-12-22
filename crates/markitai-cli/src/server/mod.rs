@@ -194,14 +194,10 @@ fn api_table() -> Vec<(&'static str, &'static str)> {
     .concat()
 }
 
-pub(crate) fn settings_config(source: &SettingsSource) -> Result<Value, String> {
-    settings::load_base(source).map_err(|error| error.detail)
-}
-
-/// The service's configuration as written, before defaults (see
-/// `remote_consent::install_service`).
-pub(crate) fn settings_written(source: &SettingsSource) -> Result<Value, String> {
-    settings::load_written(source).map_err(|error| error.detail)
+pub(crate) fn settings_startup(
+    source: &SettingsSource,
+) -> Result<settings::StartupSnapshot, String> {
+    settings::load_startup(source).map_err(|error| error.detail)
 }
 
 /// How a server run ended.
@@ -230,12 +226,29 @@ impl From<String> for Failure {
     }
 }
 
-pub(crate) fn run(cfg: Value, source: SettingsSource, options: ServeOptions) -> Result<(), String> {
+#[derive(Clone)]
+struct StartupConfig {
+    cfg: Value,
+    source: SettingsSource,
+    raw_bytes: Option<Option<Vec<u8>>>,
+}
+
+pub(crate) fn run_with_raw(
+    cfg: Value,
+    source: SettingsSource,
+    raw_bytes: Option<Option<Vec<u8>>>,
+    options: ServeOptions,
+) -> Result<(), String> {
+    let startup = StartupConfig {
+        cfg,
+        source,
+        raw_bytes,
+    };
     if options.preflight {
-        return preflight(cfg, source);
+        return preflight(startup);
     }
     if options.supervised {
-        return supervised(cfg, source, &options);
+        return supervised(startup, &options);
     }
     let home = markitai_core::config::home();
     let (version, _) = crate::update::current_identity();
@@ -280,8 +293,7 @@ pub(crate) fn run(cfg: Value, source: SettingsSource, options: ServeOptions) -> 
             .build()
             .map_err(|e| e.to_string())?;
         let outcome = runtime.block_on(serve(
-            cfg.clone(),
-            source.clone(),
+            startup.clone(),
             &options,
             handover.take().unwrap_or_default(),
             pending.as_ref().filter(|_| undone.is_none()),
@@ -348,7 +360,7 @@ pub(crate) fn run(cfg: Value, source: SettingsSource, options: ServeOptions) -> 
 /// no handover, no watchdog). It is never relaunched: `control_restart`
 /// refuses it and it has no web update. Its token is the app's, so it never
 /// makes one of its own (`--no-auth` is refused by the command line).
-fn supervised(cfg: Value, source: SettingsSource, options: &ServeOptions) -> Result<(), String> {
+fn supervised(startup: StartupConfig, options: &ServeOptions) -> Result<(), String> {
     if configured_token().is_none() {
         return Err(crate::app::i18n::text!(crate::app::i18n::lang() =>
             "serve --supervised needs the access token of the app that starts it in MARKITAI_SERVE_TOKEN",
@@ -359,8 +371,7 @@ fn supervised(cfg: Value, source: SettingsSource, options: &ServeOptions) -> Res
         .build()
         .map_err(|e| e.to_string())?
         .block_on(serve(
-            cfg,
-            source,
+            startup,
             options,
             restart::Handover::default(),
             None,
@@ -489,10 +500,14 @@ fn say_restart_failed(to: &str, current: &str, reason: &str) {
 }
 
 /// `serve --preflight`: what a start reads, read-only and without binding.
-fn preflight(cfg: Value, source: SettingsSource) -> Result<(), String> {
+fn preflight(startup: StartupConfig) -> Result<(), String> {
     let serve_home = markitai_core::config::home().join("serve");
     let root = serve_home.join("jobs");
-    settings::Store::new(cfg, source).map_err(|error| error.detail)?;
+    match startup.raw_bytes {
+        Some(bytes) => settings::Store::from_raw(startup.cfg, startup.source, bytes),
+        None => settings::Store::new(startup.cfg, startup.source),
+    }
+    .map_err(|error| error.detail)?;
     access::Access::load(serve_home.join("access.json"))?;
     settings::Users::new(serve_home.join("user-models")).check_formats()?;
     if root.exists() {
@@ -522,14 +537,18 @@ fn signal_ready(port: u16) {
 }
 
 async fn serve(
-    cfg: Value,
-    source: SettingsSource,
+    startup: StartupConfig,
     options: &ServeOptions,
     handover: restart::Handover,
     pending: Option<&crate::update::control::Pending>,
     watchdog: Option<&restart::Watchdog>,
     undone: Option<String>,
 ) -> Result<Outcome, Failure> {
+    let StartupConfig {
+        cfg,
+        source,
+        raw_bytes,
+    } = startup;
     // A debug build can fail here on purpose: the tests of an update whose
     // new version does not start.
     if cfg!(debug_assertions)
@@ -621,7 +640,11 @@ async fn serve(
         update.undone.is_none()
             && Some(from.as_str()) != update.current.as_ref().map(ToString::to_string).as_deref()
     });
-    let settings_store = settings::Store::new(cfg, source).map_err(|error| error.detail)?;
+    let settings_store = match raw_bytes {
+        Some(bytes) => settings::Store::from_raw(cfg, source, bytes),
+        None => settings::Store::new(cfg, source),
+    }
+    .map_err(|error| error.detail)?;
     let state = Arc::new(State {
         settings: settings_store,
         root,
@@ -850,7 +873,10 @@ fn router_with_gate(state: &Arc<State>, rehydrate_gate: Option<watch::Receiver<b
             security::guard,
         ))
         // Outermost: a refusal from any layer above reads the upload it refused.
-        .layer(middleware::from_fn(drain::read_refused_bodies))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            drain::read_refused_bodies,
+        ))
         .with_state(state.clone())
 }
 

@@ -1024,6 +1024,23 @@ impl Browser {
                                 return Ok(());
                             }
                         }
+                    } else if self.attached
+                        && !self.reused_tab
+                        && params.get("responseStatusCode").is_some()
+                    {
+                        // Block subframe (`<iframe>`) and post-navigation JS/meta-refresh
+                        // downloads so attached tabs never drop files into the user's profile.
+                        let status = params["responseStatusCode"].as_u64().unwrap_or(0);
+                        if !matches!(status, 301 | 302 | 303 | 307 | 308)
+                            && (super::download::Response::would_trigger_download(params)
+                                || super::download::Response::candidate(params)?.is_some())
+                        {
+                            self.send(
+                                "Fetch.failRequest",
+                                json!({"requestId":id,"errorReason":"Aborted"}),
+                            )?;
+                            return Ok(());
+                        }
                     }
                     match self.request_headers(url, params) {
                         Some(headers) => self.send(

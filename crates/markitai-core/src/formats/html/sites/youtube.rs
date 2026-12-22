@@ -304,8 +304,7 @@ fn decode_xml_entities(input: &str) -> String {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'&'
-                && let Some(semi_rel) = s[i + 1..].find(';')
-                && semi_rel <= 12
+                && let Some(semi_rel) = bytes[i + 1..].iter().take(13).position(|&b| b == b';')
             {
                 let entity = &s[i + 1..i + 1 + semi_rel];
                 let decoded = match entity {
@@ -1250,7 +1249,33 @@ fn dom_transcript(document: &Html) -> Option<TranscriptPayload> {
 /// Linkify bare `http://` / `https://` URLs inside plain description text.
 fn escaped_with_links(line: &str, body: &mut String) {
     let mut rest = line;
-    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+    let mut has_https = true;
+    let mut has_http = true;
+    while has_https || has_http {
+        let https_pos = if has_https {
+            let p = rest.find("https://");
+            if p.is_none() {
+                has_https = false;
+            }
+            p
+        } else {
+            None
+        };
+        let http_pos = if has_http {
+            let p = rest.find("http://");
+            if p.is_none() {
+                has_http = false;
+            }
+            p
+        } else {
+            None
+        };
+        let Some(pos) = (match (https_pos, http_pos) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }) else {
+            break;
+        };
         let (before, after) = rest.split_at(pos);
         escaped(before, body);
         let url_end = after
@@ -1259,7 +1284,12 @@ fn escaped_with_links(line: &str, body: &mut String) {
         let raw_url = &after[..url_end];
         let trimmed = raw_url.trim_end_matches(['.', ',', ';', ')', ']']);
         let trailing = &raw_url[trimmed.len()..];
-        if trimmed.len() > "https://".len() {
+        let min_len = if trimmed.starts_with("https://") {
+            "https://".len()
+        } else {
+            "http://".len()
+        };
+        if trimmed.len() > min_len {
             body.push_str("<a href=\"");
             escaped(trimmed, body);
             body.push_str("\">");

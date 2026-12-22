@@ -196,6 +196,47 @@ def _check_options(value: Any, node: dict[str, Any], strict: bool, forbid_extra:
             _check_options(item, node.get("items", {}), strict, forbid_extra)
 
 
+_SECRET_KEY_FRAGMENTS = (
+    "api_key",
+    "api_token",
+    "password",
+    "secret",
+    "token",
+    "cookie",
+    "authorization",
+    "http_credentials",
+    "extra_http_headers",
+)
+
+
+def _is_secret_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    lowered = key.lower()
+    return any(fragment in lowered for fragment in _SECRET_KEY_FRAGMENTS)
+
+
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, _Section):
+        return value
+    if isinstance(value, Mapping):
+        return {
+            k: ("***" if _is_secret_key(k) and v not in (None, "") else _redact_value(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(item) for item in value)
+    return value
+
+
+def _redacted_repr(key: str, value: Any) -> str:
+    if _is_secret_key(key) and value not in (None, "", {}, []):
+        return repr("***")
+    return repr(_redact_value(value))
+
+
 class _Section:
     def __init__(self, **values: Any) -> None:
         supplied = json.loads(json.dumps(values, default=_json_value))
@@ -242,7 +283,11 @@ class _Section:
         return iter(self._data.items())
 
     def __repr__(self) -> str:
-        return f"{type(self).__name__}(" + ", ".join(f"{key}={value!r}" for key, value in self._data.items()) + ")"
+        return (
+            f"{type(self).__name__}("
+            + ", ".join(f"{key}={_redacted_repr(key, value)}" for key, value in self._data.items())
+            + ")"
+        )
 
     def __eq__(self, other: Any) -> bool:
         return type(self) is type(other) and self._data == other._data

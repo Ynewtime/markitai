@@ -177,7 +177,7 @@ fn page_comments(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '
 }
 
 /// Replace known page-image comment destinations in one pass.
-fn relink_comments(text: &str, uris: &HashMap<&str, String>) -> String {
+pub(super) fn relink_comments(text: &str, uris: &HashMap<&str, String>) -> String {
     if uris.is_empty() {
         return text.to_owned();
     }
@@ -245,7 +245,7 @@ fn save(blobs: &Path, entry: &Entry<'_>, allow_symlinks: bool) -> Result<PathBuf
 
 /// The page-image comment destination exactly as the PDF and Office
 /// converters write it for this capture name.
-fn comment_destination(name: &str) -> Option<String> {
+pub(super) fn comment_destination(name: &str) -> Option<String> {
     let generated = crate::formats::pdf_screenshot_reference(1, name);
     let start = generated.find("](")? + 2;
     let end = generated.rfind(") -->")?;

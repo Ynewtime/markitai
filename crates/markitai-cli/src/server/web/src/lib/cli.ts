@@ -79,9 +79,13 @@ export function requestFlags(options: JobOptions, table: PresetTable = BUILTIN_P
 
 /** `inputs`: staged paths (see stagedPaths) and URLs, in that order. */
 export function cliCommand(inputs: string[], options: JobOptions, table: PresetTable = BUILTIN_PRESETS): string {
-  const words = ["markitai", ...(inputs.length ? inputs.map(inputWord) : ["<files-or-urls>"]), "-o", "output/"];
   const flags = requestFlags(options, table);
-  words.push(...flags.words);
-  if (Object.keys(flags.ocr).length > 0) words.push("--config-json", shellQuote(JSON.stringify({ ocr: flags.ocr })));
-  return words.join(" ");
+  const tail = ["-o", "output/", ...flags.words];
+  if (Object.keys(flags.ocr).length > 0) tail.push("--config-json", shellQuote(JSON.stringify({ ocr: flags.ocr })));
+  if (inputs.length <= 1) {
+    return ["markitai", inputs.length === 1 ? inputWord(inputs[0]!) : "<files-or-urls>", ...tail].join(" ");
+  }
+  const quoted = inputs.map((target) => `  ${inputWord(target)}`).join(" \\\n");
+  const run = ["markitai", '"$target"', ...tail].join(" ");
+  return `for target in \\\n${quoted}\ndo\n  ${run}\ndone`;
 }

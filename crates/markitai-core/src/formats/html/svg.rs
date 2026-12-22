@@ -730,14 +730,27 @@ fn variables(value: &str) -> Vec<(usize, usize, String, Option<String>)> {
     found
 }
 
+const MAX_VAR_DEPTH: usize = 16;
+
 /// Every `var(…)` of a value replaced by its fallback, or `None` when one has
 /// none: without the page's style sheets, only the author's fallback is known.
 fn fallbacks(value: &str) -> Option<String> {
+    fallbacks_bounded(value, MAX_VAR_DEPTH)
+}
+
+fn fallbacks_bounded(value: &str, depth: usize) -> Option<String> {
+    let calls = variables(value);
+    if calls.is_empty() {
+        return Some(value.to_owned());
+    }
+    if depth == 0 {
+        return None;
+    }
     let mut output = String::with_capacity(value.len());
     let mut copied = 0;
-    for (start, end, _, fallback) in variables(value) {
+    for (start, end, _, fallback) in calls {
         output.push_str(&value[copied..start]);
-        output.push_str(&fallbacks(&fallback?)?);
+        output.push_str(&fallbacks_bounded(&fallback?, depth - 1)?);
         copied = end;
     }
     output.push_str(&value[copied..]);
@@ -751,16 +764,23 @@ fn fallbacks(value: &str) -> Option<String> {
 /// `currentColor`; a value that uses variables inside it (`rgb(var(--r) 0 0)`)
 /// takes their fallbacks, else it is `currentColor`.
 fn resolve_color(value: &str) -> String {
+    resolve_color_bounded(value, MAX_VAR_DEPTH)
+}
+
+fn resolve_color_bounded(value: &str, depth: usize) -> String {
     let value = light(value);
     let calls = variables(&value);
     let Some((start, end, name, fallback)) = calls.first() else {
         return value;
     };
     if calls.len() > 1 || value[..*start].trim().len() + value[*end..].trim().len() > 0 {
-        return fallbacks(&value).unwrap_or_else(|| "currentColor".into());
+        return fallbacks_bounded(&value, depth).unwrap_or_else(|| "currentColor".into());
     }
     if let Some(fallback) = fallback {
-        return resolve_color(fallback);
+        if depth == 0 {
+            return "currentColor".into();
+        }
+        return resolve_color_bounded(fallback, depth - 1);
     }
     if let Some((rest, shade)) = name.rsplit_once('-')
         && let Some(color) = rest.rsplit('-').next()

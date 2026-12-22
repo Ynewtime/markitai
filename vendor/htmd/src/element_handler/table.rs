@@ -168,20 +168,27 @@ pub(crate) fn table_handler(handlers: &dyn Handlers, element: Element) -> Option
         table_md.push('\n');
     }
 
+    const MAX_TABLE_PADDING_CHARS: usize = 65_536;
     let col_widths = compute_column_widths(&headers, &rows, num_columns);
+    let total_rows = rows.len().saturating_add(usize::from(!headers.is_empty()));
+    let row_width_sum: usize = col_widths.iter().copied().fold(0usize, usize::saturating_add);
+    let compact = total_rows.saturating_mul(row_width_sum) > MAX_TABLE_PADDING_CHARS;
+    let zero_widths = vec![0usize; num_columns];
+    let pad_widths: &[usize] = if compact { &zero_widths } else { &col_widths };
 
     if !headers.is_empty() {
-        append_row(&mut table_md, &headers, &col_widths);
+        append_row(&mut table_md, &headers, pad_widths);
         table_md.push('|');
         for &width in &col_widths {
             table_md.push(' ');
-            table_md.extend(std::iter::repeat_n('-', width));
+            let dashes = if compact { 3 } else { width };
+            table_md.extend(std::iter::repeat_n('-', dashes));
             table_md.push_str(" |");
         }
         table_md.push('\n');
     }
     for row in rows {
-        append_row(&mut table_md, &row, &col_widths);
+        append_row(&mut table_md, &row, pad_widths);
     }
 
     table_md.push('\n');

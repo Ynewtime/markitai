@@ -119,14 +119,14 @@ flowchart LR
 | 端点 | 说明 |
 |------|------|
 | `GET /api/capabilities` | 构建信息、预设、功能开关、OCR 语言、限制及调用者 `access.role` |
-| `POST /api/jobs`、`GET /api/jobs/{job_id}`、`/events`、`/cancel` | 提交（`files`、`urls`、`options`、`label`；展开 `.urls`）、查询（`warnings`、`error_code`、`page_sources`、`pricing`）、SSE 进度流、停止排队项 |
+| `POST /api/jobs`、`GET/PATCH /api/jobs/{job_id}`、`/events`、`/cancel` | 提交（`files`、`urls`、`options`、`label`；展开 `.urls`）、查询（`warnings`、`error_code`、`page_sources`、`pricing`）、重命名（`{"label": string \| null}`）、SSE 进度流、停止排队项 |
 | `POST …/items/{item_id}/retry`、`DELETE …/items/{item_id}` | 重试或 `operation: "enhance"` / 永久删除条目及文件 |
 | `GET …/items/{item_id}/result`、`/document`、`/assets/{path}`、`/archive` | Markdown（`?max_bytes=N >= 1024`，上限 64 MiB）、[文档 JSON](./cli.md#format)、内联图片、单条 `.zip` |
 | `GET …/items/{item_id}/original`（`/file`、`/view`、`/pages/{n}`、`/outline`、`/blocks`）、`POST …/original/capture` | 对照原件元数据、PDF 页面/文本/书签、网页快照与区块；对转换时未保留原件的 URL 条目按需抓拍并仅作为对照预览缓存（`download: null`，不计入文件列表与 `.zip`） |
 | `GET /api/jobs/{job_id}/archive`、`/files/{path}`、`POST /api/download-tickets` | 任务 `.zip`、配套文件、60 秒单次 `?ticket=`（最多 64 个活跃票据） |
 | `GET/DELETE /api/history`、`/archive`、`POST /api/history/delete` | 列表（`?include=items`）、打包全部 `.zip`、单条或批量删除（≤1000） |
 | `/api/settings/llm*`、`/api/settings/browser*`、`GET/PUT /api/convert-defaults`、`GET/PUT /api/settings/config` | 管理员模型/服务商、浏览器引擎状态/一键安装与 macOS App 管理授权入口（`GET /api/settings/browser`、`POST /api/settings/browser/install`、`POST /api/settings/browser/open-app-management`）、选项默认值（`GET` 返回 `{server, own, defaults, scope, can_save, revision}`；`PUT` 校验 `expected_revision`，`defaults: null` 清空）、打码配置 |
-| `GET/POST/DELETE /api/update`、`POST /api/update/check`、`POST /api/update/restart` | 本机回环管理员原地更新与手动检查（在 `--allowed-host`、`--no-auth` 或桌面应用托管服务下禁用）；`markitai update` 使用 `MARKITAI_HOME/serve/control` 中仅当前用户可读的密钥通过 `/api/update/restart` 重启运行中的服务（仅本机回环直连） |
+| `GET/POST/DELETE /api/update`、`POST /api/update/check`、`POST /api/update/restart` | 本机直连回环管理员原地更新与手动检查（对外暴露监听地址、`--allowed-host` 或桌面应用托管服务下禁用；用户令牌被拒绝）；`markitai update` 使用 `MARKITAI_HOME/serve/control` 中仅当前用户可读的密钥通过 `/api/update/restart` 重启运行中的服务（仅本机回环直连） |
 | `POST /api/access-token/regenerate`、`/api/access-tokens[/{id}]` | 重新生成管理员令牌；列表/创建/撤销用户令牌（仅管理员） |
 | `/api/me/models*`、`GET/PUT /api/me/config` | 用户令牌自有模型、共享权重（`PATCH …/shared/{id}`）、共享测试（`POST …/test`）、打码配置 |
 

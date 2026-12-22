@@ -69,6 +69,7 @@ pub(super) fn plan(tasks: &[Task], cfg: &Value) -> Vec<Preview> {
     };
     let enhanced = config::enabled(cfg, "/llm/enabled");
     let keep_base = config::enabled(cfg, "/llm/keep_base");
+    let json = super::document_output::wanted(cfg);
     let explicit = cfg["output"]["filename"].as_str().map(str::to_owned);
     let mut claimed = HashSet::new();
     tasks
@@ -80,6 +81,9 @@ pub(super) fn plan(tasks: &[Task], cfg: &Value) -> Vec<Preview> {
             let Some(directory) = task.output.as_deref() else {
                 return Preview::Stdout;
             };
+            if json && tasks.len() > 1 {
+                claimed.insert(key(directory, super::document_output::INDEX_NAME));
+            }
             let stem = explicit
                 .as_deref()
                 .or(task.filename.as_deref())
@@ -92,15 +96,21 @@ pub(super) fn plan(tasks: &[Task], cfg: &Value) -> Vec<Preview> {
             } else {
                 ".md"
             };
-            let members = |stem: &str| {
-                [
+            let members = |stem: &str| -> Vec<_> {
+                let mut list = vec![
                     key(directory, &format!("{stem}.md")),
                     key(directory, &format!("{stem}.llm.md")),
-                ]
+                ];
+                if json {
+                    list.push(key(directory, &format!("{stem}.json")));
+                }
+                list
             };
             let occupied = |stem: &str| {
-                [".md", ".llm.md"].iter().any(|suffix| {
-                    std::fs::symlink_metadata(directory.join(format!("{stem}{suffix}"))).is_ok()
+                [".md", ".llm.md", ".json"].iter().any(|suffix| {
+                    (json || *suffix != ".json")
+                        && std::fs::symlink_metadata(directory.join(format!("{stem}{suffix}")))
+                            .is_ok()
                 })
             };
             let target = |stem: &str| directory.join(format!("{stem}{suffix}"));

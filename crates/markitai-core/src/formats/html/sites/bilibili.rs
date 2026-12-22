@@ -260,9 +260,12 @@ fn inline_initial_state_video(
         .get("pages")
         .and_then(Value::as_array)
         .and_then(|pages| {
-            pages
-                .get(page.saturating_sub(1) as usize)
-                .or_else(|| pages.first())
+            let idx = page.saturating_sub(1) as usize;
+            if page <= 1 {
+                pages.get(idx).or_else(|| pages.first())
+            } else {
+                pages.get(idx)
+            }
         })
         .and_then(|p| p.get("part"))
         .and_then(Value::as_str)

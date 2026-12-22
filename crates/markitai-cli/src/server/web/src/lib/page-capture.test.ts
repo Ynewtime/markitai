@@ -192,7 +192,7 @@ test("READONLY_SERIALIZE_EXPR preserves adoptedStyleSheets and nested Shadow DOM
     id?: string;
     childNodes: MockNode[];
     textContent: string;
-    shadowRoot?: { childNodes: MockNode[] } | null;
+    shadowRoot?: { childNodes: MockNode[]; adoptedStyleSheets?: { cssRules: { cssText: string }[] }[] } | null;
     sheet?: { cssRules: { cssText: string }[] } | null;
     cloneNode: (deep?: boolean) => MockNode;
     appendChild: (node: MockNode) => MockNode;
@@ -255,10 +255,16 @@ test("READONLY_SERIALIZE_EXPR preserves adoptedStyleSheets and nested Shadow DOM
   body.appendChild(outerHost);
   body.appendChild(sibling);
 
-  // Nested 2-level open Shadow DOM inside outerHost
+  // Nested 2-level open Shadow DOM inside outerHost, including shadow adoptedStyleSheets and CSSOM rule deletion
   const innerHost = makeEl("section", "inner-host");
   const innerLeaf = makeEl("p", "leaf", "Deep Shadow Content");
-  innerHost.shadowRoot = { childNodes: [innerLeaf] };
+  innerHost.shadowRoot = {
+    childNodes: [innerLeaf],
+    adoptedStyleSheets: [{ cssRules: [{ cssText: ".deep { font-weight: 700; }" }] }],
+  };
+  const dynStyle = makeEl("style", "", "/* stale long text that was deleted via CSSOM */ .gone { display: none; }");
+  dynStyle.sheet = { cssRules: [{ cssText: ".kept { color: green; }" }] };
+  head.appendChild(dynStyle);
   outerHost.shadowRoot = { childNodes: [innerHost] };
 
   const flattenElements = (root: MockNode): MockNode[] => {
@@ -298,13 +304,14 @@ test("READONLY_SERIALIZE_EXPR preserves adoptedStyleSheets and nested Shadow DOM
   const fn = new Function("document", "XMLSerializer", `return ${READONLY_SERIALIZE_EXPR};`);
   const serialized = fn(mockDocument, class { serializeToString() { return ""; } }) as string;
 
-  // Adopted stylesheet inserted in <head> without shifting outerHost's shadow content onto sibling!
-  assert.ok(serialized.includes("<head><style>body { color: red; }</style></head>"), serialized);
+  // Adopted stylesheet inserted in <head> and CSSOM deletion reflected without shifting shadow content!
+  assert.ok(serialized.includes("<style>.kept { color: green; }</style><style>body { color: red; }</style></head>"), serialized);
+  assert.ok(!serialized.includes(".gone"), serialized);
   assert.ok(
-    serialized.includes('<div id="outer-host"><section id="inner-host"><p id="leaf">Deep Shadow Content</p></section></div><div id="sibling"></div>'),
+    serialized.includes('<div id="outer-host"><section id="inner-host"><style>.deep { font-weight: 700; }</style><p id="leaf">Deep Shadow Content</p></section></div><div id="sibling"></div>'),
     serialized,
   );
   // Original live DOM must remain unmutated
-  assert.equal(head.childNodes.length, 0);
+  assert.equal(head.childNodes.length, 1);
   assert.equal(outerHost.childNodes.length, 0);
 });

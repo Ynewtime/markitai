@@ -100,7 +100,13 @@ fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
             let end_rel = memchr(b, &bytes[j + 1..])?;
             i = j + 1 + end_rel + 1;
         } else {
-            i = j;
+            // Unquoted attribute value: advance until ASCII whitespace or `>`
+            // so `="` inside an unquoted value cannot start a quoted string.
+            let mut k = j;
+            while k < bytes.len() && !bytes[k].is_ascii_whitespace() && bytes[k] != b'>' {
+                k += 1;
+            }
+            i = k;
         }
     }
     None
@@ -266,41 +272,8 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Check if an opening `<math ...>` tag carries a non-empty `alttext` attribute.
 fn math_has_nonempty_alttext(open_tag: &[u8]) -> bool {
-    let mut pos = 0;
-    while pos + 8 < open_tag.len() {
-        let Some(rel) = memchr::memchr2(b'a', b'A', &open_tag[pos..]) else {
-            return false;
-        };
-        let at = pos + rel;
-        if at > 0
-            && open_tag[at - 1].is_ascii_whitespace()
-            && at + 7 < open_tag.len()
-            && open_tag[at..at + 7].eq_ignore_ascii_case(b"alttext")
-        {
-            let mut j = at + 7;
-            while j < open_tag.len() && open_tag[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < open_tag.len() && open_tag[j] == b'=' {
-                j += 1;
-                while j < open_tag.len() && open_tag[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < open_tag.len() && (open_tag[j] == b'"' || open_tag[j] == b'\'') {
-                    let q = open_tag[j];
-                    let val_start = j + 1;
-                    if let Some(end_rel) = memchr(q, &open_tag[val_start..]) {
-                        let val = &open_tag[val_start..val_start + end_rel];
-                        if val.iter().any(|b| !b.is_ascii_whitespace()) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        pos = at + 1;
-    }
-    false
+    extract_attr_value(open_tag, b"alttext")
+        .is_some_and(|val| val.iter().any(|b| !b.is_ascii_whitespace()))
 }
 
 /// Extract the `<annotation encoding="application/x-tex">...</annotation>` slice
@@ -360,6 +333,20 @@ fn find_balanced_closing_tag_ci(bytes: &[u8], after_open: usize, tag: &[u8]) -> 
         if lt + 2 >= bytes.len() {
             return BalancedClose::Eof;
         }
+        if bytes[lt + 1] == b'!' {
+            if lt + 4 <= bytes.len() && bytes[lt + 2] == b'-' && bytes[lt + 3] == b'-' {
+                let Some((_, after)) = find_comment_end(bytes, lt) else {
+                    return BalancedClose::Eof;
+                };
+                pos = after;
+                continue;
+            }
+            let Some(gt_rel) = memchr(b'>', &bytes[lt + 2..]) else {
+                return BalancedClose::Eof;
+            };
+            pos = lt + 2 + gt_rel + 1;
+            continue;
+        }
         if bytes[lt + 1] == b'/' {
             if lt + min_close <= bytes.len()
                 && bytes[lt + 2..lt + 2 + tag.len()].eq_ignore_ascii_case(tag)
@@ -396,68 +383,103 @@ fn find_balanced_closing_tag_ci(bytes: &[u8], after_open: usize, tag: &[u8]) -> 
             }
             return BalancedClose::Eof;
         } else if bytes[lt + 1].is_ascii_alphabetic() {
-            if let Some(gt) = find_tag_end(bytes, lt) {
-                pos = gt + 1;
+            let rest = &bytes[lt + 1..];
+            let Some(gt) = find_tag_end(bytes, lt) else {
+                return BalancedClose::Eof;
+            };
+            if starts_with_tag_ci(rest, b"script") {
+                let Some((_, after)) = find_script_end(bytes, gt + 1) else {
+                    return BalancedClose::Eof;
+                };
+                pos = after;
                 continue;
             }
-            return BalancedClose::Eof;
+            if starts_with_tag_ci(rest, b"plaintext") {
+                return BalancedClose::Eof;
+            }
+            const RAW_TAGS: &[&[u8]] = &[
+                b"style",
+                b"textarea",
+                b"title",
+                b"xmp",
+                b"noscript",
+                b"iframe",
+                b"noembed",
+                b"noframes",
+            ];
+            if let Some(&raw) = RAW_TAGS.iter().find(|raw| starts_with_tag_ci(rest, raw)) {
+                let Some((_, after)) = find_closing_tag_ci(bytes, gt + 1, raw) else {
+                    return BalancedClose::Eof;
+                };
+                pos = after;
+                continue;
+            }
+            pos = gt + 1;
+            continue;
         }
         pos = lt + 2;
     }
     BalancedClose::Eof
 }
 
-/// Extract the unquoted or quoted ASCII value of `attr_name` from an opening tag.
+/// Extract the unquoted or quoted ASCII value of `attr_name` from an opening tag,
+/// strictly respecting HTML5 attribute-value quoting boundaries so text inside
+/// another attribute's value can never masquerade as an attribute.
 fn extract_attr_value<'a>(open_tag: &'a [u8], attr_name: &[u8]) -> Option<&'a [u8]> {
     if attr_name.is_empty() || open_tag.len() <= attr_name.len() + 2 {
         return None;
     }
-    let first_lo = attr_name[0].to_ascii_lowercase();
-    let first_hi = attr_name[0].to_ascii_uppercase();
-    let mut pos = 1usize;
-    while pos + attr_name.len() < open_tag.len() {
-        let rel = if first_lo == first_hi {
-            memchr(first_lo, &open_tag[pos..])?
-        } else {
-            memchr::memchr2(first_lo, first_hi, &open_tag[pos..])?
-        };
-        let at = pos + rel;
-        if at > 0
-            && open_tag[at - 1].is_ascii_whitespace()
-            && at + attr_name.len() < open_tag.len()
-            && open_tag[at..at + attr_name.len()].eq_ignore_ascii_case(attr_name)
-        {
-            let mut j = at + attr_name.len();
-            while j < open_tag.len() && open_tag[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < open_tag.len() && open_tag[j] == b'=' {
-                j += 1;
-                while j < open_tag.len() && open_tag[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j >= open_tag.len() {
-                    return None;
-                }
-                let q = open_tag[j];
-                if q == b'"' || q == b'\'' {
-                    let val_start = j + 1;
-                    let end_rel = memchr(q, &open_tag[val_start..])?;
-                    return Some(&open_tag[val_start..val_start + end_rel]);
-                }
-                let val_start = j;
-                while j < open_tag.len()
-                    && !open_tag[j].is_ascii_whitespace()
-                    && !matches!(open_tag[j], b'>' | b'/')
-                {
-                    j += 1;
-                }
-                if j > val_start {
-                    return Some(&open_tag[val_start..j]);
-                }
-            }
+    let len = open_tag.len();
+    let mut i = 1usize;
+    // Skip tag name.
+    while i < len && !is_tag_delim(open_tag[i]) {
+        i += 1;
+    }
+    while i < len {
+        // Skip whitespace and stray `/`.
+        while i < len && (open_tag[i].is_ascii_whitespace() || open_tag[i] == b'/') {
+            i += 1;
         }
-        pos = at + 1;
+        if i >= len || open_tag[i] == b'>' {
+            return None;
+        }
+        let name_start = i;
+        while i < len
+            && !open_tag[i].is_ascii_whitespace()
+            && !matches!(open_tag[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        let name = &open_tag[name_start..i];
+        while i < len && open_tag[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || open_tag[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && open_tag[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || open_tag[i] == b'>' {
+            return None;
+        }
+        let q = open_tag[i];
+        let val = if q == b'"' || q == b'\'' {
+            let val_start = i + 1;
+            let end_rel = memchr(q, &open_tag[val_start..])?;
+            i = val_start + end_rel + 1;
+            &open_tag[val_start..val_start + end_rel]
+        } else {
+            let val_start = i;
+            while i < len && !open_tag[i].is_ascii_whitespace() && open_tag[i] != b'>' {
+                i += 1;
+            }
+            &open_tag[val_start..i]
+        };
+        if name.eq_ignore_ascii_case(attr_name) {
+            return Some(val);
+        }
     }
     None
 }
@@ -807,6 +829,36 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
     const NO_SVG: u32 = 1 << 8;
     const NO_MATH: u32 = 1 << 9;
     let mut no_closer: u32 = 0;
+    let mut cached_select_close: Option<(usize, usize)> = None;
+    let mut cached_button_close: Option<(usize, usize)> = None;
+    let mut cached_svg_close: Option<(usize, usize)> = None;
+    let mut cached_math_close: Option<(usize, usize)> = None;
+    let next_closer = |from: usize,
+                       tag: &[u8],
+                       no_closer: &mut u32,
+                       bit: u32,
+                       cache: &mut Option<(usize, usize)>|
+     -> Option<(usize, usize)> {
+        if (*no_closer & bit) != 0 {
+            return None;
+        }
+        if let Some((cs, after)) = *cache {
+            if from <= cs {
+                return Some((cs, after));
+            }
+            *cache = None;
+        }
+        match find_closing_tag_ci(bytes, from, tag) {
+            Some(found) => {
+                *cache = Some(found);
+                Some(found)
+            }
+            None => {
+                *no_closer |= bit;
+                None
+            }
+        }
+    };
 
     while pos < bytes.len() {
         let Some(rel) = memchr(b'<', &bytes[pos..]) else {
@@ -965,6 +1017,10 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
                 pos = after;
                 continue;
             }
+            b'p' if starts_with_tag_ci(rest, b"plaintext") => {
+                // HTML5 PLAINTEXT consumes the remainder of the document verbatim.
+                break;
+            }
             b'p' if starts_with_tag_ci(rest, b"pre") => {
                 if !self_closing {
                     protected_depth += 1;
@@ -989,25 +1045,27 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
 
         match first_lo {
             b's' if starts_with_tag_ci(rest, b"select") => {
-                if !self_closing && (no_closer & NO_SELECT) == 0 {
-                    if let Some((close_start, after)) =
-                        find_closing_tag_ci(bytes, gt + 1, b"select")
+                if !self_closing
+                    && let Some((close_start, after)) = next_closer(
+                        gt + 1,
+                        b"select",
+                        &mut no_closer,
+                        NO_SELECT,
+                        &mut cached_select_close,
+                    )
+                {
+                    let inner = &bytes[gt + 1..close_start];
+                    if inner.len() >= 32
+                        && !contains_ascii_ci(inner, b"<select")
+                        && !contains_ascii_ci(inner, b"<script")
                     {
-                        let inner = &bytes[gt + 1..close_start];
-                        if inner.len() >= 32
-                            && !contains_ascii_ci(inner, b"<select")
-                            && !contains_ascii_ci(inner, b"<script")
-                        {
-                            let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
-                            buf.push_slice(&source[copy_from..lt]);
-                            // Preserve empty `<select></select>` so parent `<form>` stays an entry box.
-                            buf.push_slice("<select></select>");
-                            copy_from = after;
-                            pos = after;
-                            continue;
-                        }
-                    } else {
-                        no_closer |= NO_SELECT;
+                        let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
+                        buf.push_slice(&source[copy_from..lt]);
+                        // Preserve empty `<select></select>` so parent `<form>` stays an entry box.
+                        buf.push_slice("<select></select>");
+                        copy_from = after;
+                        pos = after;
+                        continue;
                     }
                 }
             }
@@ -1049,29 +1107,31 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
                 }
             }
             b'b' if starts_with_tag_ci(rest, b"button") => {
-                if !self_closing && (no_closer & NO_BUTTON) == 0 {
-                    if let Some((close_start, after)) =
-                        find_closing_tag_ci(bytes, gt + 1, b"button")
+                if !self_closing
+                    && let Some((close_start, after)) = next_closer(
+                        gt + 1,
+                        b"button",
+                        &mut no_closer,
+                        NO_BUTTON,
+                        &mut cached_button_close,
+                    )
+                {
+                    let open_tag = &bytes[lt..=gt];
+                    let inner = &bytes[gt + 1..close_start];
+                    if (inner.len() >= 48 || open_tag.len() >= 64)
+                        && !contains_ascii_ci(inner, b"<button")
+                        && !contains_ascii_ci(open_tag, b"copy")
+                        && !contains_ascii_ci(inner, b"copy")
+                        && !contains_ascii_ci(inner, b"subscribe")
+                        && !contains_ascii_ci(inner, b"follow")
+                        && is_safe_chrome_block(inner)
                     {
-                        let open_tag = &bytes[lt..=gt];
-                        let inner = &bytes[gt + 1..close_start];
-                        if (inner.len() >= 48 || open_tag.len() >= 64)
-                            && !contains_ascii_ci(inner, b"<button")
-                            && !contains_ascii_ci(open_tag, b"copy")
-                            && !contains_ascii_ci(inner, b"copy")
-                            && !contains_ascii_ci(inner, b"subscribe")
-                            && !contains_ascii_ci(inner, b"follow")
-                            && is_safe_chrome_block(inner)
-                        {
-                            let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
-                            buf.push_slice(&source[copy_from..lt]);
-                            buf.push_slice("<button></button>");
-                            copy_from = after;
-                            pos = after;
-                            continue;
-                        }
-                    } else {
-                        no_closer |= NO_BUTTON;
+                        let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
+                        buf.push_slice(&source[copy_from..lt]);
+                        buf.push_slice("<button></button>");
+                        copy_from = after;
+                        pos = after;
+                        continue;
                     }
                 }
             }
@@ -1305,40 +1365,47 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
                 }
             }
             b's' if starts_with_tag_ci(rest, b"svg") => {
-                if !self_closing && (no_closer & NO_SVG) == 0 {
-                    if let Some((close_start, after)) = find_closing_tag_ci(bytes, gt + 1, b"svg") {
-                        let open_tag = &bytes[lt..=gt];
-                        let inner = &bytes[gt + 1..close_start];
-                        let aria_hidden = contains_ascii_ci(open_tag, b"aria-hidden=\"true\"")
-                            || contains_ascii_ci(open_tag, b"aria-hidden='true'")
-                            || contains_ascii_ci(open_tag, b"aria-hidden=true");
-                        let (has_nested_svg, is_pure_icon) = inspect_svg_inner(inner, aria_hidden);
-                        if inner.len() >= 32
-                            && is_pure_icon
-                            && !contains_ascii_ci(open_tag, b"aria-label")
-                        {
-                            let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
-                            buf.push_slice(&source[copy_from..lt]);
-                            buf.push_slice("<svg></svg>");
-                            copy_from = after;
-                            pos = after;
-                            continue;
-                        }
-                        // Skip scanning inside non-stripped SVGs for `<style>`/etc.
-                        if !has_nested_svg {
-                            pos = after;
-                            continue;
-                        }
-                    } else {
-                        no_closer |= NO_SVG;
+                if !self_closing
+                    && let Some((close_start, after)) = next_closer(
+                        gt + 1,
+                        b"svg",
+                        &mut no_closer,
+                        NO_SVG,
+                        &mut cached_svg_close,
+                    )
+                {
+                    let open_tag = &bytes[lt..=gt];
+                    let inner = &bytes[gt + 1..close_start];
+                    let aria_hidden = contains_ascii_ci(open_tag, b"aria-hidden=\"true\"")
+                        || contains_ascii_ci(open_tag, b"aria-hidden='true'")
+                        || contains_ascii_ci(open_tag, b"aria-hidden=true");
+                    let (has_nested_svg, is_pure_icon) = inspect_svg_inner(inner, aria_hidden);
+                    if inner.len() >= 32
+                        && is_pure_icon
+                        && !contains_ascii_ci(open_tag, b"aria-label")
+                    {
+                        let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
+                        buf.push_slice(&source[copy_from..lt]);
+                        buf.push_slice("<svg></svg>");
+                        copy_from = after;
+                        pos = after;
+                        continue;
+                    }
+                    // Skip scanning inside non-stripped SVGs for `<style>`/etc.
+                    if !has_nested_svg {
+                        pos = after;
+                        continue;
                     }
                 }
             }
-            b'm' if starts_with_tag_ci(rest, b"math")
-                && !self_closing
-                && (no_closer & NO_MATH) == 0 =>
-            {
-                if let Some((close_start, after)) = find_closing_tag_ci(bytes, gt + 1, b"math") {
+            b'm' if starts_with_tag_ci(rest, b"math") && !self_closing => {
+                if let Some((close_start, after)) = next_closer(
+                    gt + 1,
+                    b"math",
+                    &mut no_closer,
+                    NO_MATH,
+                    &mut cached_math_close,
+                ) {
                     let open_tag = &bytes[lt..=gt];
                     let inner = &bytes[gt + 1..close_start];
                     if inner.len() >= 32 && !contains_ascii_ci(inner, b"<math") {
@@ -1362,8 +1429,6 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
                             continue;
                         }
                     }
-                } else {
-                    no_closer |= NO_MATH;
                 }
             }
             _ => {}

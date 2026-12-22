@@ -173,7 +173,9 @@ pub(super) fn load(
             "Cannot create model discovery client",
         )
     })?;
-    let proxy = crate::proxy::describe(url.as_str());
+    let proxy = (!public_only)
+        .then(|| crate::proxy::describe(url.as_str()))
+        .flatten();
     let mut request = client.get(url).header("accept", "application/json");
     if let Some(key) = key {
         request = match provider {

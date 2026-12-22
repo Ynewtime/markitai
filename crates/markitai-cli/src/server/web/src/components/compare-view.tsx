@@ -23,7 +23,7 @@ import type { Dict, Locale } from "../i18n/index.ts";
 import { captureErrorText } from "../i18n/errors.ts";
 import { imagePages, norm, onShots, pageBlocks, pairBlocks, pairElements, placePictures, shotBlocks, TARGET_SELECTOR, targetsOf, unplacedPictures, webViews, type Located, type Target } from "../lib/compare.ts";
 import { foldedIn, isHidden, sectionsAround } from "../lib/compare-details.ts";
-import { placeCollapsedGroup, syncScrollTop, type ScrollAnchor, type ScrollPeer } from "../lib/compare-sync.ts";
+import { placeCollapsedGroup, syncBidirectionalScrollTop, type ScrollAnchor, type ScrollPeer } from "../lib/compare-sync.ts";
 import { download } from "../lib/download.ts";
 import { fmtBytes, readable } from "../lib/format.ts";
 import { scrollBehavior } from "../lib/motion.ts";
@@ -356,13 +356,13 @@ export function CompareView({
       const mdM = mdMetrics();
       const ts = performance.now();
       if (dir === "original") {
-        const dstTop = syncScrollTop(origM, mdM, scrollPeer.anchors(), mdAnchors());
+        const dstTop = syncBidirectionalScrollTop("original", origM, mdM, scrollPeer.anchors(), mdAnchors());
         if (Math.abs(mdPane.scrollTop - dstTop) >= 1) {
           lock.suppressMd = ts + 180;
           mdPane.scrollTo({ top: dstTop, behavior: "instant" as ScrollBehavior });
         }
       } else {
-        const dstTop = syncScrollTop(mdM, origM, mdAnchors(), scrollPeer.anchors());
+        const dstTop = syncBidirectionalScrollTop("markdown", origM, mdM, scrollPeer.anchors(), mdAnchors());
         if (Math.abs(origM.top - dstTop) >= 1) {
           lock.suppressOrig = ts + 180;
           scrollPeer.scrollTo(dstTop);

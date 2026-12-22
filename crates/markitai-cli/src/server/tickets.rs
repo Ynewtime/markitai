@@ -7,7 +7,7 @@
 //! nothing. Only the SHA-256 of a ticket is held.
 use super::{
     State,
-    security::Principal,
+    security::{Principal, TicketGeneration},
     types::{ApiError, ApiResult},
 };
 use axum::{
@@ -37,9 +37,16 @@ const MAX_PATH: usize = 4096;
 /// A request body at most: one path of `MAX_PATH` bytes, with room for JSON.
 const MAX_BODY: usize = 2 * MAX_PATH;
 
-/// Each ticket's path, expiry and the caller it was issued to.
 #[derive(Default)]
-pub(super) struct Tickets(Mutex<HashMap<[u8; 32], (String, Instant, Principal)>>);
+struct TicketState {
+    generation: u64,
+    entries: HashMap<[u8; 32], (String, Instant, Principal)>,
+}
+
+/// Each ticket's path, expiry and the caller it was issued to, serialized
+/// against credential rotation via a monotonic generation counter.
+#[derive(Default)]
+pub(super) struct Tickets(Mutex<TicketState>);
 
 fn digest(ticket: &str) -> [u8; 32] {
     Sha256::digest(ticket.as_bytes()).into()
@@ -93,10 +100,37 @@ pub(super) fn downloadable(path: &str) -> bool {
 }
 
 impl Tickets {
+    pub(super) fn generation(&self) -> u64 {
+        self.0.lock().unwrap().generation
+    }
+
     /// Issue a ticket for `path` to `issuer`, or refuse when too many are
     /// outstanding.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn issue(&self, path: &str, issuer: Principal, now: Instant) -> ApiResult<String> {
-        let mut tickets = self.0.lock().unwrap();
+        self.issue_checked(path, issuer, None, now)
+    }
+
+    /// Issue a ticket atomically verifying that no credential rotation or
+    /// revocation occurred since `expected_generation`.
+    pub(super) fn issue_checked(
+        &self,
+        path: &str,
+        issuer: Principal,
+        expected_generation: Option<u64>,
+        now: Instant,
+    ) -> ApiResult<String> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(expected) = expected_generation
+            && state.generation != expected
+        {
+            return Err(ApiError::new(
+                401,
+                "token_required",
+                "authentication credentials changed; sign in again",
+            ));
+        }
+        let tickets = &mut state.entries;
         tickets.retain(|_, (_, expires, _)| *expires > now);
         if let Some(id) = issuer.user() {
             let own = tickets
@@ -133,14 +167,17 @@ impl Tickets {
 
     /// Revoke every outstanding ticket (the access token was replaced).
     pub(super) fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        let mut state = self.0.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        state.entries.clear();
     }
 
     /// Revoke the outstanding tickets of the user token `id` (it was revoked).
     pub(super) fn revoke_user(&self, id: &str) {
-        self.0
-            .lock()
-            .unwrap()
+        let mut state = self.0.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        state
+            .entries
             .retain(|_, (_, _, issuer)| issuer.user() != Some(id));
     }
 
@@ -148,7 +185,7 @@ impl Tickets {
     /// is valid. A ticket presented for another path is spent as well: it
     /// was disclosed, so it must not stay usable.
     pub(super) fn redeem(&self, ticket: &str, path: &str, now: Instant) -> Option<Principal> {
-        let (issued, expires, issuer) = self.0.lock().unwrap().remove(&digest(ticket))?;
+        let (issued, expires, issuer) = self.0.lock().unwrap().entries.remove(&digest(ticket))?;
         (expires > now && issued == path).then_some(issuer)
     }
 }
@@ -170,6 +207,7 @@ pub(super) async fn issue(
         .get::<Principal>()
         .cloned()
         .unwrap_or(Principal::Anonymous);
+    let ticket_generation = request.extensions().get::<TicketGeneration>().map(|g| g.0);
     // The service's body limit admits uploads; this body names one path.
     let (parts, body) = request.into_parts();
     let bytes = axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| {
@@ -199,7 +237,9 @@ pub(super) async fn issue(
     {
         issuer.job(&state, job)?;
     }
-    let ticket = state.tickets.issue(path, issuer, Instant::now())?;
+    let ticket = state
+        .tickets
+        .issue_checked(path, issuer, ticket_generation, Instant::now())?;
     Ok((
         StatusCode::CREATED,
         Json(
@@ -302,6 +342,7 @@ mod tests {
                 .0
                 .lock()
                 .unwrap()
+                .entries
                 .keys()
                 .any(|key| key.as_slice() == ticket.as_bytes())
         );
@@ -398,5 +439,33 @@ mod tests {
         for _ in 0..(CAPACITY - USER_POOL_CAPACITY) {
             tickets.issue(path, Principal::Admin, now).unwrap();
         }
+    }
+
+    #[test]
+    fn issue_checked_rejects_stale_generation_after_revocation_or_rotation() {
+        let tickets = Tickets::default();
+        let now = Instant::now();
+        let path = "/api/jobs/0123456789ab/archive";
+        let gen0 = tickets.generation();
+        tickets.revoke_user("u_1");
+        let err = tickets
+            .issue_checked(path, Principal::Admin, Some(gen0), now)
+            .unwrap_err();
+        assert_eq!(err.status.as_u16(), 401);
+        let gen1 = tickets.generation();
+        assert!(
+            tickets
+                .issue_checked(path, Principal::Admin, Some(gen1), now)
+                .is_ok()
+        );
+        tickets.clear();
+        assert_eq!(
+            tickets
+                .issue_checked(path, Principal::Admin, Some(gen1), now)
+                .unwrap_err()
+                .status
+                .as_u16(),
+            401
+        );
     }
 }

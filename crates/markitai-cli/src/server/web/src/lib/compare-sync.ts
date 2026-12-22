@@ -154,6 +154,58 @@ export function placeCollapsedGroup(ids: readonly string[], top: number, bottom:
   }));
 }
 
+/** Build canonical strictly monotonic control points from `(0, 0)` to `(origMax, mdMax)`,
+ * and transpose them for the reverse direction so reversing scroll direction never jumps
+ * between tied LNDS chains. */
+export function buildBidirectionalControlPoints(
+  origAnchors: readonly ScrollAnchor[],
+  mdAnchors: readonly ScrollAnchor[],
+  orig: Pick<ScrollMetrics, "max" | "height">,
+  md: Pick<ScrollMetrics, "max" | "height">,
+  direction: "original" | "markdown",
+): ControlPoint[] {
+  const forward = buildControlPoints(origAnchors, mdAnchors, orig, md);
+  if (direction === "original") return forward;
+  const mdMax = Math.max(0, md.max);
+  const origMax = Math.max(0, orig.max);
+  if (mdMax === 0 || origMax === 0) return [{ src: 0, dst: 0 }];
+  const points: ControlPoint[] = [{ src: 0, dst: 0 }];
+  for (const pt of forward) {
+    const src = pt.dst;
+    const dst = pt.src;
+    const last = points[points.length - 1]!;
+    if (src <= last.src + 1) continue;
+    if (src >= mdMax - 1) continue;
+    points.push({ src, dst: Math.max(last.dst, dst) });
+  }
+  const tail = points[points.length - 1]!;
+  if (tail.src < mdMax) {
+    points.push({ src: mdMax, dst: origMax });
+  } else {
+    tail.dst = origMax;
+  }
+  return points;
+}
+
+/** Compute the destination scrollTop using one canonical anchor chain in both directions. */
+export function syncBidirectionalScrollTop(
+  direction: "original" | "markdown",
+  origMetrics: ScrollMetrics,
+  mdMetrics: ScrollMetrics,
+  origAnchors: readonly ScrollAnchor[],
+  mdAnchors: readonly ScrollAnchor[],
+): number {
+  const srcMetrics = direction === "original" ? origMetrics : mdMetrics;
+  const dstMetrics = direction === "original" ? mdMetrics : origMetrics;
+  const dstMax = Math.max(0, dstMetrics.max);
+  if (dstMax === 0) return 0;
+  if (srcMetrics.max <= 0) return 0;
+  if (srcMetrics.top <= 1) return 0;
+  if (srcMetrics.top >= srcMetrics.max - 1) return dstMax;
+  const points = buildBidirectionalControlPoints(origAnchors, mdAnchors, origMetrics, mdMetrics, direction);
+  return clamp(mapScrollTop(srcMetrics.top, points), 0, dstMax);
+}
+
 /** Compute the destination scrollTop corresponding to the source pane's current position. */
 export function syncScrollTop(
   srcMetrics: ScrollMetrics,

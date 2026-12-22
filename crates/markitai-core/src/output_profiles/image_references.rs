@@ -292,23 +292,50 @@ fn scan(
     if depth >= 64 {
         return;
     }
+    let brackets = (text.len() > 256 && memchr::memchr(b'[', text.as_bytes()).is_some())
+        .then(|| super::bracket_matches(text));
+    let mut cached_wiki_close: Option<usize> = None;
+    let mut no_wiki_close = false;
+    let mut unmatched_ticks = 0u64;
     let mut index = 0;
     while index < text.len() {
         let tail = &text[index..];
         let offset = base + index;
+        if tail.starts_with("\n\n") {
+            unmatched_ticks = 0;
+        }
         if let Some(rest) = tail.strip_prefix('\\') {
             index += 1 + rest.chars().next().map_or(0, char::len_utf8);
-        } else if let Some(end) = code_span_end(tail).or_else(|| html_literal_end(tail)) {
+        } else if let Some(end) = super::code_span_end_tracked(tail, &mut unmatched_ticks)
+            .or_else(|| html_literal_end(tail))
+        {
             index += end;
         } else if let Some(reference) = html_reference(tail) {
             html_uses(tail, offset, &reference, output);
             index += reference.tag_end;
         } else if let Some(end) = html_tag_end(tail) {
             index += end;
-        } else if let Some(inner) = tail
-            .strip_prefix("![[")
-            .and_then(|rest| rest.find("]]").map(|end| &rest[..end]))
+        } else if !no_wiki_close
+            && let Some(rest) = tail.strip_prefix("![[")
+            && let Some(close_abs) = {
+                let body_start = index + 3;
+                if let Some(c) = cached_wiki_close.filter(|&c| c >= body_start) {
+                    Some(c)
+                } else {
+                    match rest.find("]]") {
+                        Some(end) => {
+                            cached_wiki_close = Some(body_start + end);
+                            Some(body_start + end)
+                        }
+                        None => {
+                            no_wiki_close = true;
+                            None
+                        }
+                    }
+                }
+            }
         {
+            let inner = &rest[..close_abs - (index + 3)];
             let (target, alias) = inner
                 .split_once('|')
                 .map_or((inner, None), |(target, alias)| (target, Some(alias)));
@@ -331,7 +358,7 @@ fn scan(
                 });
             }
             index += inner.len() + 5;
-        } else if let Some(reference) = reference(tail) {
+        } else if let Some(reference) = super::reference_mapped(tail, index, brackets.as_ref()) {
             if reference.image {
                 output.push(ImageUse {
                     uri: unescape(reference.target),
@@ -345,7 +372,9 @@ fn scan(
                 scan(reference.alt, offset + 1, definitions, output, depth + 1);
             }
             index += reference.end;
-        } else if let Some((name, alt, end, image)) = reference_use(tail) {
+        } else if let Some((name, alt, end, image)) =
+            super::reference_use_mapped(tail, index, brackets.as_ref())
+        {
             if image {
                 if let Some(def) = definitions.get(&name) {
                     let suffix = &tail[alt.len() + 3..end];

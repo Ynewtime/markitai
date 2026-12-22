@@ -693,7 +693,7 @@ impl<'a> Shown<'a> {
     }
 
     fn words(&self) -> usize {
-        crate::formats::word_count(&self.text)
+        crate::formats::heuristic_word_count(&self.text)
     }
 
     /// The failure of a remote service whose reading this is, when it is the

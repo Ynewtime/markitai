@@ -71,6 +71,12 @@ class VersionTests(unittest.TestCase):
         arguments = server["packages"][0]["runtimeArguments"]
         self.assertIn({"--from": f"markitai=={server['version']}"},
                       [{item["name"]: item["value"]} for item in arguments])
+        # A stale --from pin must be rejected even when top-level versions match.
+        stale = json.loads(json.dumps(server))
+        for item in stale["packages"][0]["runtimeArguments"]:
+            if item.get("name") == "--from":
+                item["value"] = "markitai==0.0.1"
+        self.assertTrue(server_errors(stale, server["version"]))
 
 
 class NotesTests(unittest.TestCase):
@@ -190,6 +196,15 @@ class PrepareVersionTests(unittest.TestCase):
             app_json.write_text(app_json.read_text(encoding="utf-8").replace(f'"version": "{old}"', '"version": "0.0.1"'),
                                 encoding="utf-8")
             with self.assertRaisesRegex(SystemExit, f"desktop/native/app.json says 0.0.1, Cargo.toml {old}"):
+                check_versions(root)
+
+    def test_node_binding_must_carry_the_workspace_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, old = self.copy(directory)
+            pkg_json = root / "bindings/node/package.json"
+            pkg_json.write_text(pkg_json.read_text(encoding="utf-8").replace(f'"version": "{old}"', '"version": "0.0.1"'),
+                                encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, f"bindings/node/package.json says 0.0.1, Cargo.toml {old}"):
                 check_versions(root)
 
     def test_refuses_development_versions(self):

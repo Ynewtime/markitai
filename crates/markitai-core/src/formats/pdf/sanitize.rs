@@ -160,16 +160,25 @@ impl GraphicsState {
                     self.font_size = size;
                 }
             }
+            "Tz" => {
+                if let Some(scale) = number() {
+                    self.horiz_scale = scale;
+                }
+            }
             "cm" => {
                 if let Some(scale) = matrix_scale(&op.operands) {
                     self.matrix = contrast::matrix(self.matrix, &op.operands);
                     self.ctm_scale *= scale;
                 }
             }
-            "BT" => self.text_scale = 1.0,
+            "BT" => {
+                self.text_scale = 1.0;
+                self.text_matrix = contrast::IDENTITY;
+            }
             "Tm" => {
                 if let Some(scale) = matrix_scale(&op.operands) {
                     self.text_scale = scale;
+                    self.text_matrix = contrast::matrix(contrast::IDENTITY, &op.operands);
                 }
             }
             "g" | "rg" | "k" => {
@@ -241,13 +250,18 @@ impl GraphicsState {
                 {
                     self.unknown_compositing = true;
                 }
-                if let Ok(font) = state.get(b"Font").and_then(Object::as_array)
-                    && let Some(size) = font
-                        .get(1)
+                if let Ok(raw_font) = state.get(b"Font") {
+                    let size = super::resolved(pdf, raw_font)
+                        .ok()
+                        .and_then(|v| v.as_array().ok())
+                        .and_then(|font| font.get(1))
+                        .and_then(|v| super::resolved(pdf, v).ok())
                         .and_then(|v| v.as_float().ok())
-                        .filter(|v| v.is_finite())
-                {
-                    self.font_size = size;
+                        .filter(|v| v.is_finite());
+                    match size {
+                        Some(size) => self.font_size = size,
+                        None => self.unknown_compositing = true,
+                    }
                 }
             }
             _ => {}

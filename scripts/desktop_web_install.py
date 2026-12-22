@@ -956,6 +956,9 @@ def run_archive(package, report, evidence=None):
     script = package.parent / "install.sh"
     if not script.is_file():
         raise Failure(f"no install.sh beside {package.name}: it installs the archive beside it")
+    script_text = script.read_text(encoding="utf-8")
+    if "archive_name='" in script_text and f"archive_name='{package.name}'" not in script_text:
+        raise Failure(f"install.sh beside {package.name} does not target {package.name}")
     not_running(LINUX_COMMAND)
     work = Path(tempfile.mkdtemp(prefix="markitai-installed-")).resolve()
     try:
@@ -963,7 +966,10 @@ def run_archive(package, report, evidence=None):
         folder, link = home / ".local" / f"{SLUG}.app", home / ".local/bin" / LINUX_COMMAND
         entry = home / ".local/share/applications" / f"{APP_ID}.desktop"
         app = linux_app(link, folder / "bin/markitai")
-        environment = user_environment(home, markitai_home, app.shell)
+        environment = {
+            **user_environment(home, markitai_home, app.shell),
+            "MARKITAI_ARCHIVE": str(package.resolve()),
+        }
 
         def install(*arguments):
             printed = command(["sh", script, *arguments], environment=environment, with_errors=True)

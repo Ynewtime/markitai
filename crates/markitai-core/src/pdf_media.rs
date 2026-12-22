@@ -724,17 +724,24 @@ pub(crate) fn capture_external_pdf(
     let workers = crate::available_parallelism().min(8).min(sizes.len());
     if workers >= 2 {
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let used_bytes = std::sync::atomic::AtomicUsize::new(budget.screenshots);
+        let over_budget = std::sync::atomic::AtomicBool::new(false);
         let slots: Vec<std::sync::Mutex<Option<Result<EncodedShot>>>> = (0..sizes.len())
             .map(|_| std::sync::Mutex::new(None))
             .collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let next = &next;
+                let used_bytes = &used_bytes;
+                let over_budget = &over_budget;
                 let sizes = &sizes;
                 let slots = &slots;
                 scope.spawn(move || {
                     let local_session = PdfRasterSession::open(bytes);
                     loop {
+                        if over_budget.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if index >= sizes.len() {
                             break;
@@ -748,7 +755,7 @@ pub(crate) fn capture_external_pdf(
                                         "rendered dimensions changed after budget validation",
                                     ));
                                 }
-                                encode_screenshot_with_threads(
+                                let encoded = encode_screenshot_with_threads(
                                     &pixels,
                                     cfg,
                                     MAX_SHOT_BYTES,
@@ -756,7 +763,16 @@ pub(crate) fn capture_external_pdf(
                                         repaired_min_widths_pt.get(index).copied().flatten(),
                                     ),
                                     1,
-                                )
+                                )?;
+                                let prev = used_bytes.fetch_add(
+                                    encoded.bytes.len(),
+                                    std::sync::atomic::Ordering::AcqRel,
+                                );
+                                if prev.saturating_add(encoded.bytes.len()) > MAX_SHOTS_BYTES {
+                                    over_budget.store(true, std::sync::atomic::Ordering::Release);
+                                    return Err(failure("document screenshots exceed 100 MiB"));
+                                }
+                                Ok(encoded)
                             }),
                             Err(err) => Err(failure(err)),
                         };
@@ -770,7 +786,7 @@ pub(crate) fn capture_external_pdf(
             let encoded = slot
                 .into_inner()
                 .unwrap_or_else(|e| e.into_inner())
-                .expect("every page slot filled")?;
+                .unwrap_or_else(|| Err(failure("document screenshots exceed 100 MiB")))?;
             budget.screenshot(encoded.bytes.len())?;
             if encoded.fallback {
                 captured.warnings.push(format!(
@@ -1150,12 +1166,16 @@ fn prepare_with(
     };
     if parallel_shots >= 2 {
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let used_bytes = std::sync::atomic::AtomicUsize::new(budget.screenshots);
+        let over_budget = std::sync::atomic::AtomicBool::new(false);
         let slots: Vec<std::sync::Mutex<Option<Result<EncodedShot>>>> = (0..render_indices.len())
             .map(|_| std::sync::Mutex::new(None))
             .collect();
         std::thread::scope(|scope| {
             for _ in 0..parallel_shots {
                 let next = &next;
+                let used_bytes = &used_bytes;
+                let over_budget = &over_budget;
                 let render_indices = &render_indices;
                 let sizes = &sizes;
                 let pages_ref = &pages.pages;
@@ -1163,6 +1183,9 @@ fn prepare_with(
                 scope.spawn(move || {
                     let local_session = PdfRasterSession::open(render_bytes);
                     loop {
+                        if over_budget.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         let slot_idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if slot_idx >= render_indices.len() {
                             break;
@@ -1177,13 +1200,22 @@ fn prepare_with(
                                         "rendered dimensions changed after budget validation",
                                     ));
                                 }
-                                encode_screenshot_with_threads(
+                                let encoded = encode_screenshot_with_threads(
                                     &pixels,
                                     cfg,
                                     MAX_SHOT_BYTES,
                                     None,
                                     1,
-                                )
+                                )?;
+                                let prev = used_bytes.fetch_add(
+                                    encoded.bytes.len(),
+                                    std::sync::atomic::Ordering::AcqRel,
+                                );
+                                if prev.saturating_add(encoded.bytes.len()) > MAX_SHOTS_BYTES {
+                                    over_budget.store(true, std::sync::atomic::Ordering::Release);
+                                    return Err(failure("document screenshots exceed 100 MiB"));
+                                }
+                                Ok(encoded)
                             }),
                             Err(err) => Err(failure(err)),
                         };
@@ -1197,7 +1229,7 @@ fn prepare_with(
             let encoded = slot
                 .into_inner()
                 .unwrap_or_else(|e| e.into_inner())
-                .expect("every screenshot slot filled")?;
+                .unwrap_or_else(|| Err(failure("document screenshots exceed 100 MiB")))?;
             budget.screenshot(encoded.bytes.len())?;
             if encoded.fallback {
                 pages.document.warnings.push(format!(

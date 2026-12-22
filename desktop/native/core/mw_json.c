@@ -1,6 +1,8 @@
 #include "mw_core.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -186,10 +188,16 @@ bool mw_json_get_string(const char *json, const char *key, char *out, size_t cap
 bool mw_json_get_int(const char *json, const char *key, int *out) {
     const char *v = find_top_key(json, key);
     if (!v) return false;
-    if (*v != '-' && !isdigit((unsigned char)*v)) return false;
+    if (*v == '-') {
+        if (!isdigit((unsigned char)v[1])) return false;
+    } else if (!isdigit((unsigned char)*v)) {
+        return false;
+    }
+    errno = 0;
     char *end = NULL;
     long val = strtol(v, &end, 10);
-    if (end == v) return false;
+    if (end == v || errno == ERANGE || val < INT_MIN || val > INT_MAX) return false;
+    if (*end != '\0' && *end != ',' && *end != '}' && !isspace((unsigned char)*end)) return false;
     if (out) *out = (int)val;
     return true;
 }

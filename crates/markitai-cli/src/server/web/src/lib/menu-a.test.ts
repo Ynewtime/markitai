@@ -105,5 +105,5 @@ test("Re-convert… leaves the Convert page's options as they were: its sheet wo
   assert.ok(!reconvert.includes("setComposer("), "Re-convert sets the Convert page's composer");
   assert.match(app, /authorize\(sendOptionsRef\.current,/);
   assert.match(app, /state=\{shownComposer\}/);
-  assert.match(app, /if \(jobId !== null\) \{\s*setBatchComposer\(null\);/);
+  assert.match(app, /if \(submitted !== null\) \{\s*setBatchComposer\(null\);/);
 });

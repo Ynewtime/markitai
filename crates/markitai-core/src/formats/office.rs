@@ -473,9 +473,18 @@ fn text_body(node: &Node) -> String {
         .join("\n")
 }
 
+/// Maximum single hyperlink destination length emitted from PowerPoint relationships.
+const MAX_HYPERLINK_BYTES: usize = 8 * 1024;
+
+/// Maximum cumulative hyperlink destination bytes emitted across one presentation.
+const MAX_TOTAL_HYPERLINK_BYTES: usize = 4 * 1024 * 1024;
+
 /// A hyperlink target the output may carry: web and mail links only. Script,
 /// file and application-action targets stay plain text.
 fn safe_link(target: &str) -> Option<&str> {
+    if target.len() > MAX_HYPERLINK_BYTES {
+        return None;
+    }
     let url = url::Url::parse(target).ok()?;
     matches!(url.scheme(), "http" | "https" | "mailto").then_some(target)
 }
@@ -492,7 +501,17 @@ fn run_link<'a>(run: &Node, rels: &'a BTreeMap<String, Relationship>) -> Option<
 
 /// A paragraph's text: runs, with a break as a newline, and runs of one
 /// hyperlink as one `[text](url)`.
+#[cfg(test)]
 fn paragraph_text(paragraph: &Node, rels: &BTreeMap<String, Relationship>) -> String {
+    let budget = std::cell::Cell::new(MAX_TOTAL_HYPERLINK_BYTES);
+    paragraph_text_budgeted(paragraph, rels, &budget)
+}
+
+fn paragraph_text_budgeted(
+    paragraph: &Node,
+    rels: &BTreeMap<String, Relationship>,
+    link_budget: &std::cell::Cell<usize>,
+) -> String {
     enum Piece<'a> {
         Text(String, Option<&'a str>),
         Break,
@@ -543,12 +562,19 @@ fn paragraph_text(paragraph: &Node, rels: &BTreeMap<String, Relationship>) -> St
                     output.push_str(&label);
                     continue;
                 }
+                let dest = super::destination(target);
+                let remaining = link_budget.get();
+                if dest.len() > remaining {
+                    link_budget.set(0);
+                    output.push_str(&label);
+                    continue;
+                }
+                link_budget.set(remaining - dest.len());
                 let start = label.len() - label.trim_start().len();
                 output.push_str(&label[..start]);
                 output.push_str(&format!(
-                    "[{}]({})",
+                    "[{}]({dest})",
                     words.replace('[', "\\[").replace(']', "\\]"),
-                    super::destination(target)
                 ));
                 output.push_str(&label[start + words.len()..]);
             }
@@ -558,11 +584,15 @@ fn paragraph_text(paragraph: &Node, rels: &BTreeMap<String, Relationship>) -> St
 }
 
 /// A text body's paragraphs, one to a line, with hyperlinks.
-fn linked_text_body(node: &Node, rels: &BTreeMap<String, Relationship>) -> String {
+fn linked_text_body(
+    node: &Node,
+    rels: &BTreeMap<String, Relationship>,
+    link_budget: &std::cell::Cell<usize>,
+) -> String {
     node.children
         .iter()
         .filter(|node| node.is(Ns::Drawing, "p"))
-        .map(|node| paragraph_text(node, rels))
+        .map(|node| paragraph_text_budgeted(node, rels, link_budget))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -688,7 +718,7 @@ fn listed_text_body<'a>(
         .iter()
         .filter(|node| node.is(Ns::Drawing, "p"))
     {
-        let text = paragraph_text(paragraph, context.relationships);
+        let text = paragraph_text_budgeted(paragraph, context.relationships, context.link_budget);
         if text.trim().is_empty() {
             lines.push(String::new());
             last = Last::Blank;
@@ -757,6 +787,7 @@ struct Reader<'a> {
     inherited: HashMap<String, Rc<Node>>,
     inherited_bytes: usize,
     inherited_nodes: usize,
+    link_budget: std::cell::Cell<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -767,6 +798,7 @@ struct SlideContext<'a> {
     master: Option<&'a Node>,
     number: usize,
     title: Option<&'a Node>,
+    link_budget: &'a std::cell::Cell<usize>,
 }
 
 #[derive(Default)]
@@ -1027,7 +1059,7 @@ impl Reader<'_> {
                 if cell.attr("gridSpan").is_some_and(|v| v != "1") || cell.attr("rowSpan").is_some_and(|v| v != "1") {
                     self.warn(slide, "merged table cells retain their origin text and covered cells; Markdown has no merged-cell geometry");
                 }
-                super::super::text::cell(&cell.child(Ns::Drawing, "txBody").map(|body| linked_text_body(body, rels)).unwrap_or_default())
+                super::super::text::cell(&cell.child(Ns::Drawing, "txBody").map(|body| linked_text_body(body, rels, &self.link_budget)).unwrap_or_default())
             }).collect::<Vec<_>>()
         }).collect::<Vec<_>>();
         // A blank line on either side: a line after a table row is one more row.
@@ -1208,6 +1240,7 @@ impl Reader<'_> {
             master,
             number: slide,
             title,
+            link_budget,
         } = *context;
         // Each shape's position is read once and the stable sort compares
         // the stored keys: the order of sorting by `position` itself, without
@@ -1241,7 +1274,7 @@ impl Reader<'_> {
                     if let Some(body) = shape.child(Ns::Presentation, "txBody") {
                         let is_title = title.is_some_and(|title| std::ptr::eq(title, shape));
                         let (text, listed) = if is_title {
-                            (linked_text_body(body, rels), false)
+                            (linked_text_body(body, rels, link_budget), false)
                         } else {
                             listed_text_body(body, shape, context)
                         };
@@ -1390,7 +1423,7 @@ impl Reader<'_> {
                         || placeholder(shape).is_some_and(|ph| ph.attr("type") == Some("body")))
                         && let Some(body) = shape.child(Ns::Presentation, "txBody")
                     {
-                        let text = linked_text_body(body, rels);
+                        let text = linked_text_body(body, rels, &self.link_budget);
                         if !text.trim().is_empty() {
                             output.push_str(&text);
                             output.push('\n');
@@ -1512,6 +1545,7 @@ pub(super) fn extract_presentation(bytes: &[u8]) -> Result<Document> {
         inherited: HashMap::new(),
         inherited_bytes: 0,
         inherited_nodes: 0,
+        link_budget: std::cell::Cell::new(MAX_TOTAL_HYPERLINK_BYTES),
     };
     let root = reader.package.relationships("")?;
     let presentation =
@@ -1579,6 +1613,7 @@ pub(super) fn extract_presentation(bytes: &[u8]) -> Result<Document> {
             let title = shapes.children.iter().find(|shape| {
                 placeholder(shape).is_some_and(|ph| placeholder_index(ph) == Some(0))
             });
+            let link_budget = std::cell::Cell::new(reader.link_budget.get());
             let context = SlideContext {
                 part: &path,
                 relationships: &relationships,
@@ -1586,8 +1621,10 @@ pub(super) fn extract_presentation(bytes: &[u8]) -> Result<Document> {
                 master: master.as_deref(),
                 number,
                 title,
+                link_budget: &link_budget,
             };
             let mut content = reader.shapes(shapes, &context);
+            reader.link_budget.set(link_budget.get());
             if hidden {
                 content.insert_str(0, "<!-- Hidden slide -->\n");
             }
@@ -1901,6 +1938,7 @@ mod tests {
             inherited: HashMap::new(),
             inherited_bytes: 0,
             inherited_nodes: 0,
+            link_budget: std::cell::Cell::new(MAX_TOTAL_HYPERLINK_BYTES),
         };
         let large = reader.inherited_tree("large.xml").unwrap();
         assert_eq!(&*large.name, "layout");

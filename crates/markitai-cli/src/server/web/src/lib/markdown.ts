@@ -351,7 +351,13 @@ function sanitized(purify: Purify, html: string, context: RenderContext, numberi
     for (const [name, value] of presentationFromStyle(style)) if (!node.hasAttribute(name)) node.setAttribute(name, value);
   });
   const seenAnchors = context.seenAnchors ?? new Set<string>();
+  const pendingAnchors = new Map<Element, string>();
   purify.addHook("uponSanitizeAttribute", (node, data) => {
+    if (typeof node.getAttribute !== "function") return;
+    if (data.attrName === "data-md-anchor") {
+      data.keepAttr = false;
+      return;
+    }
     if (data.attrName !== "id" || node.namespaceURI === SVG_NS) return;
     const value = data.attrValue ?? "";
     if (FOOTNOTE_ID_NAMESPACE.test(value)) {
@@ -367,11 +373,20 @@ function sanitized(purify: Purify, html: string, context: RenderContext, numberi
       data.keepAttr = false;
       return;
     }
-    const allowedAnchor =
-      node.tagName === "A" &&
-      (PDF_ANCHOR_ID.test(value) || (SAFE_ANCHOR_ID.test(value) && !node.textContent?.trim()));
-    if (allowedAnchor && !seenAnchors.has(value)) {
-      seenAnchors.add(value);
+    if (node.tagName === "A" && PDF_ANCHOR_ID.test(value)) {
+      if (!seenAnchors.has(value)) {
+        seenAnchors.add(value);
+        return;
+      }
+      data.keepAttr = false;
+      return;
+    }
+    if (node.tagName === "A" && SAFE_ANCHOR_ID.test(value) && !node.textContent?.trim()) {
+      if (!seenAnchors.has(value)) {
+        seenAnchors.add(value);
+        pendingAnchors.set(node, value);
+      }
+      data.keepAttr = false;
       return;
     }
     data.keepAttr = false;
@@ -390,6 +405,11 @@ function sanitized(purify: Purify, html: string, context: RenderContext, numberi
   } finally {
     purify.removeHooks("beforeSanitizeAttributes");
     purify.removeHooks("uponSanitizeAttribute");
+  }
+  for (const [el, anchor] of pendingAnchors) {
+    if (typeof fragment.contains !== "function" || fragment.contains(el)) {
+      el.setAttribute("data-md-anchor", anchor);
+    }
   }
   const drawn = rewrite(fragment, context, numbering);
   if (counter) counter.offset += drawn;

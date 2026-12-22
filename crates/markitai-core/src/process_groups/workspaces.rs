@@ -223,10 +223,12 @@ impl Workspace {
         }
         let directory = builder.tempdir_in(&root)?;
         let entry = register(directory.path());
-        Ok(Self {
+        let workspace = Self {
             directory: Some(directory),
             entry,
-        })
+        };
+        let _ = workspace.file(MARKER, b"");
+        Ok(workspace)
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -274,13 +276,58 @@ impl Drop for Workspace {
     }
 }
 
+const MARKER: &str = ".markitai-workspace";
+
+/// Whether a directory without `.markitai-workspace` (from an older release)
+/// contains only recognized Markitai runtime workspace entries, preventing
+/// recursive deletion of unrelated directories that happen to share a prefix.
+fn looks_like_legacy_workspace(path: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let known = matches!(
+            name,
+            "system.txt"
+                | "prompt.txt"
+                | "user.txt"
+                | "settings.json"
+                | "models.json"
+                | "schema.json"
+                | "output.txt"
+                | "state"
+                | "log"
+                | "home"
+                | "config"
+        ) || name.starts_with("image-")
+            || name.starts_with("page-");
+        if !known {
+            return false;
+        }
+        count += 1;
+        if count > 32 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Remove the workspaces in `root` that a host which ran no cleanup left: a
 /// directory of this user, older than `stale`, whose owner is not running
-/// (older builds named no owner).
+/// (older builds named no owner, using tempfile's 6-character random suffix).
 fn sweep(root: &Path, own: u32, stale: Duration) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
+    let is_rand6 = |s: &str| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric());
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(rest) = name.to_str().and_then(|name| {
@@ -291,10 +338,20 @@ fn sweep(root: &Path, own: u32, stale: Duration) {
         }) else {
             continue;
         };
-        // `<pid>-<random>`; tempfile's random suffix has no hyphen.
-        let owner = rest
-            .split_once('-')
-            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+        // `<pid>-<6-char-random>`, or legacy `<6-char-random>` from older builds.
+        let owner = if let Some((pid, rand)) = rest.split_once('-') {
+            if !is_rand6(rand) {
+                continue;
+            }
+            let Ok(pid) = pid.parse::<u32>() else {
+                continue;
+            };
+            Some(pid)
+        } else if is_rand6(rest) {
+            None
+        } else {
+            continue;
+        };
         if owner.is_some_and(|pid| pid == own || running(pid)) {
             continue;
         }
@@ -319,6 +376,11 @@ fn sweep(root: &Path, own: u32, stale: Duration) {
             .and_then(|modified| modified.elapsed().ok())
             .is_none_or(|age| age < stale)
         {
+            continue;
+        }
+        let has_marker = std::fs::symlink_metadata(path.join(MARKER))
+            .is_ok_and(|meta| meta.file_type().is_file());
+        if !has_marker && !looks_like_legacy_workspace(&path) {
             continue;
         }
         let _ = std::fs::remove_dir_all(&path);

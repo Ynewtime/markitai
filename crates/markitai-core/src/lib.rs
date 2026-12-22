@@ -61,6 +61,7 @@ mod system_frameworks;
 mod test_scripts;
 mod trust;
 mod types;
+mod word_count;
 
 pub use browser_runtime::BrowserRuntime;
 pub use document_json::{DocumentJson, DocumentJsonContext, document_json};
@@ -513,6 +514,9 @@ fn convert_inner(
     } else {
         config::load(None, None)?
     };
+    if let Some(explicit) = context.explicit_remote_consent {
+        cfg["fetch"]["_remote_consent_explicit"] = json!(explicit);
+    }
     for (path, value) in [
         ("/llm/enabled", options.llm),
         ("/ocr/enabled", options.ocr),
@@ -753,6 +757,7 @@ fn convert_inner(
         None
     };
     let mut local_cache_hit = false;
+    let mut cached_screenshots_published = false;
     let mut doc = if let Some(cached) = local_cache_key
         .as_deref()
         .and_then(|key| conversion_cache::get(&cfg, key))
@@ -767,6 +772,22 @@ fn convert_inner(
                 "source".into(),
                 input_path.to_string_lossy().as_ref().into(),
             );
+        }
+        if let Some(dir) = output_dir.as_deref()
+            && !screenshots.is_empty()
+            && (pdf_input || office_media_requested)
+        {
+            let before_names: Vec<String> = screenshots.iter().map(|s| s.name.clone()).collect();
+            output::publish_page_screenshots(dir, &mut screenshots, &cfg)?;
+            let renames: Vec<(String, String)> = before_names
+                .into_iter()
+                .zip(screenshots.iter())
+                .filter_map(|(old, shot)| (old != shot.name).then(|| (old, shot.name.clone())))
+                .collect();
+            if !renames.is_empty() {
+                document.markdown = output::relink_screenshots(&document.markdown, &renames);
+            }
+            cached_screenshots_published = true;
         }
         document
     } else if cloudflare_backend {
@@ -1509,7 +1530,9 @@ fn convert_inner(
             &name,
             &mut result,
             assets,
-            if (pdf_input || office_media_requested) && !local_cache_hit {
+            if ((pdf_input || office_media_requested) && !local_cache_hit)
+                || cached_screenshots_published
+            {
                 output::Screenshots::PublishedPages(&screenshots)
             } else {
                 output::Screenshots::New(&screenshots)

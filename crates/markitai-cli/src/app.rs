@@ -654,7 +654,42 @@ pub fn run(mut arguments: Vec<std::ffi::OsString>) -> i32 {
     // the protocol stream even when a client starts the alias without flags.
     let launcher = is_mcp_launcher(&arguments);
     if launcher {
-        arguments.insert(1, "mcp".into());
+        // Under the `markitai-mcp` launcher alias, hoist root-only `--attach`
+        // options ahead of the implicit `mcp` subcommand so `markitai-mcp
+        // --attach fallback` works without polluting unrelated subcommand help.
+        let mut hoisted = Vec::new();
+        let mut rest = Vec::with_capacity(arguments.len());
+        let mut idx = 1;
+        while idx < arguments.len() {
+            let arg = &arguments[idx];
+            if arg == "--" {
+                rest.extend_from_slice(&arguments[idx..]);
+                break;
+            }
+            if arg == "--attach" {
+                hoisted.push(arg.clone());
+                if idx + 1 < arguments.len() {
+                    hoisted.push(arguments[idx + 1].clone());
+                    idx += 2;
+                    continue;
+                }
+            } else if arg
+                .to_str()
+                .is_some_and(|text| text.starts_with("--attach="))
+            {
+                hoisted.push(arg.clone());
+                idx += 1;
+                continue;
+            }
+            rest.push(arg.clone());
+            idx += 1;
+        }
+        let prog = arguments[0].clone();
+        arguments.clear();
+        arguments.push(prog);
+        arguments.extend(hoisted);
+        arguments.push("mcp".into());
+        arguments.extend(rest);
     }
     if !launcher
         && arguments.len() == 2
@@ -1082,9 +1117,13 @@ fn execute(cli: &Cli) -> CliResult<i32> {
         if cli.input.is_some() || cli.interactive || cli.llm_batch || cli.resume || cli.dry_run {
             return Err((2, "Batch collection cannot be mixed with input, submission, resume, preview or interactive mode".into()));
         }
-        let cfg = conversion_config(cli, overrides)?;
-        start_update_check(cli, &cfg, false);
-        return provider_batch::collect(cli, id, cfg);
+        let mut effective = cli.clone();
+        if let Some(output) = effective.output.as_deref() {
+            effective.output = Some(home_relative(output)?);
+        }
+        let cfg = conversion_config(&effective, overrides)?;
+        start_update_check(&effective, &cfg, false);
+        return provider_batch::collect(&effective, id, cfg);
     }
     if cli.llm_batch_timeout.is_some() && !cli.llm_batch {
         return Err((2, "--llm-batch-timeout requires --llm-batch".into()));
@@ -1096,9 +1135,19 @@ fn execute(cli: &Cli) -> CliResult<i32> {
                 "Frozen Batch resume cannot use preview or interactive mode".into(),
             ));
         }
-        let cfg = conversion_config(cli, overrides)?;
-        start_update_check(cli, &cfg, false);
-        return provider_batch::resume(cli, cfg);
+        let mut effective = cli.clone();
+        if let Some(output) = effective.output.as_deref() {
+            effective.output = Some(home_relative(output)?);
+        }
+        let cfg = conversion_config(&effective, overrides)?;
+        if document_output::wanted(&cfg) {
+            return Err((
+                2,
+                "--llm-batch cannot be combined with --format json".into(),
+            ));
+        }
+        start_update_check(&effective, &cfg, false);
+        return provider_batch::resume(&effective, cfg);
     }
     if cli.input.is_none() && !cli.interactive {
         start_update_check(cli, &notice_config(cli), true);
@@ -1362,6 +1411,25 @@ fn execute_conversion(
             "A directory or .urls batch needs an output directory: pass -o DIR or set output.dir in the configuration".into(),
         ));
     }
+    let expanded_input = config::expand_home(input_path);
+    let reject_self_overwrite = |candidate: &Path| -> CliResult<()> {
+        if cfg["output"]["on_conflict"].as_str() == Some("overwrite")
+            && !is_url(input)
+            && std::fs::canonicalize(&expanded_input).is_ok_and(|source| {
+                std::fs::canonicalize(config::expand_home(candidate))
+                    .is_ok_and(|target| target == source)
+            })
+        {
+            return Err((
+                2,
+                format!(
+                    "Output {} is the input file itself, and overwriting it would destroy the source. Choose another output name or directory.",
+                    candidate.display()
+                ),
+            ));
+        }
+        Ok(())
+    };
     // `-f json -o report.json` names the JSON: the Markdown beside it is report.md.
     if document_output::wanted(&cfg)
         && let Some(path) = &output
@@ -1380,6 +1448,7 @@ fn execute_conversion(
                 "A batch requires an output directory, not a .json file".into(),
             ));
         }
+        reject_self_overwrite(path)?;
         output = Some(path.with_extension("md"));
     }
     if let Some(path) = &output
@@ -1399,20 +1468,16 @@ fn execute_conversion(
                 "A batch requires an output directory, not a .md file".into(),
             ));
         }
-        if cfg["output"]["on_conflict"].as_str() == Some("overwrite")
-            && !is_url(input)
-            && std::fs::canonicalize(input_path).is_ok_and(|source| {
-                std::fs::canonicalize(config::expand_home(path))
-                    .is_ok_and(|target| target == source)
-            })
+        reject_self_overwrite(path)?;
+        if let Some(stem) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".md"))
         {
-            return Err((
-                2,
-                format!(
-                    "Output {} is the input file itself, and overwriting it would destroy the source. Choose another output name or directory.",
-                    path.display()
-                ),
-            ));
+            reject_self_overwrite(&path.with_file_name(format!("{stem}.llm.md")))?;
+            if document_output::wanted(&cfg) {
+                reject_self_overwrite(&path.with_file_name(format!("{stem}.json")))?;
+            }
         }
         cfg["output"]["filename"] = json!(path.file_name().unwrap_or_default().to_string_lossy());
         output = Some(
@@ -1421,6 +1486,15 @@ fn execute_conversion(
                 .unwrap_or(Path::new("."))
                 .to_owned(),
         );
+    } else if !batch
+        && let Some(dir) = output.as_deref()
+        && let Some(file_name) = expanded_input.file_name().and_then(|n| n.to_str())
+    {
+        for suffix in [".md", ".llm.md", ".json"] {
+            if suffix != ".json" || document_output::wanted(&cfg) {
+                reject_self_overwrite(&dir.join(format!("{file_name}{suffix}")))?;
+            }
+        }
     }
     if let Some(problem) = output.as_deref().and_then(output_location_problem) {
         // A preview publishes nothing, so it reports the problem and still lists targets.
@@ -1539,6 +1613,12 @@ fn execute_conversion(
         return Ok(0);
     }
     if cli.llm_batch {
+        if document_output::wanted(&cfg) {
+            return Err((
+                2,
+                "--llm-batch cannot be combined with --format json".into(),
+            ));
+        }
         return provider_batch::submit(cli, input, cfg, tasks, output.as_deref().unwrap());
     }
     if batch && cli.resume {
@@ -1594,6 +1674,7 @@ fn execute_conversion(
         stdout_assets: None,
         public_only: false,
         remote_services_refused: false,
+        explicit_remote_consent: None,
     };
     if !batch {
         let mut task = tasks.remove(0);
@@ -1936,13 +2017,22 @@ fn reserve_batch_names(tasks: &mut [Task], cfg: &Value) -> CliResult<()> {
                 },
             )
         };
+        if json {
+            claimed.insert(key(document_output::INDEX_NAME));
+        }
         let occupied = |stem: &str| {
             [".md", ".llm.md", ".json"].iter().any(|suffix| {
                 (json || *suffix != ".json")
                     && std::fs::symlink_metadata(directory.join(format!("{stem}{suffix}"))).is_ok()
             })
         };
-        let members = |stem: &str| [key(&format!("{stem}.md")), key(&format!("{stem}.llm.md"))];
+        let members = |stem: &str| -> Vec<_> {
+            let mut list = vec![key(&format!("{stem}.md")), key(&format!("{stem}.llm.md"))];
+            if json {
+                list.push(key(&format!("{stem}.json")));
+            }
+            list
+        };
         let duplicate = members(&stem).iter().any(|member| claimed.contains(member));
         let mut resolved = stem.clone();
         if !duplicate && mode == "skip" && occupied(&stem) {
@@ -2499,7 +2589,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 fn is_url(s: &str) -> bool {
-    s.starts_with("http://") || s.starts_with("https://")
+    markitai_core::is_url(s)
 }
 
 /// Why a single item produced no document, and what would change that.
@@ -3336,15 +3426,14 @@ fn subcommand(cli: &Cli, command: &Command, overrides: Option<Value>) -> CliResu
         } => {
             let source = crate::server::settings_source(cli.config.as_deref(), overrides.clone())
                 .map_err(runtime)?;
-            let cfg = crate::server::settings_config(&source).map_err(runtime)?;
+            let startup = crate::server::settings_startup(&source).map_err(runtime)?;
             // A written `fetch.remote_consent: always` is the service's
             // consent to remote fallback, as it is the CLI's.
-            remote_consent::install_service(
-                &crate::server::settings_written(&source).map_err(runtime)?,
-            );
-            crate::server::run(
-                cfg,
+            remote_consent::install_service(&startup.written);
+            crate::server::run_with_raw(
+                startup.cfg,
                 source,
+                Some(startup.raw_bytes),
                 crate::server::ServeOptions {
                     host: host.clone(),
                     port: *port,

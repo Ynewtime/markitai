@@ -392,14 +392,24 @@ export async function fetchSnapshot(job: string): Promise<JobSnapshot | null> {
   }
 }
 
+/** Normalize a job label to at most 120 Unicode code points (matching server validation),
+ * replacing control characters with spaces and trimming whitespace without splitting surrogate pairs. */
+export function normalizeJobLabel(label: string | null): string | null {
+  if (label === null) return null;
+  const cleaned = label.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  if (!cleaned) return null;
+  const chars = Array.from(cleaned);
+  return (chars.length > 120 ? chars.slice(0, 120).join("") : cleaned) || null;
+}
+
 /** `label` names the submission (a folder or URL list); sent only to backends that keep it. */
 export function createJob(files: File[], urls: string[], options: JobOptions, hooks: UploadHooks = {}, label: string | null = null) {
   const body = new FormData();
   for (const file of files) body.append("files", file, file.name);
   body.append("urls", JSON.stringify(urls));
   body.append("options", JSON.stringify(options));
-  // Backends refuse a label over 120 characters or with control characters.
-  const name = label?.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120);
+  // Backends refuse a label over 120 Unicode scalar values or with control characters.
+  const name = normalizeJobLabel(label);
   if (name) body.append("label", name);
   return upload<CreateJobResponse>("/api/jobs", body, hooks);
 }
@@ -408,7 +418,7 @@ export const stopJob = (job: string) => json<{ job_id: string; stopping: number 
 
 /** Set or clear a submission's display label (`PATCH /api/jobs/{id}`). */
 export function renameJob(job: string, label: string | null) {
-  const cleaned = label === null ? null : label.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120) || null;
+  const cleaned = normalizeJobLabel(label);
   return json<JobSnapshot>(`/api/jobs/${enc(job)}`, { method: "PATCH", body: { label: cleaned } });
 }
 

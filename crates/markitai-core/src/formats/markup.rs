@@ -466,11 +466,14 @@ fn rst_append(out: &mut String, text: &str, refs: &RstRefs<'_>) {
             pos += end + 2;
             continue;
         }
-        if first == b'['
-            && let Some(end) = tail.find("]_")
-        {
-            let name = &tail[1..end];
-            if !name.contains(char::is_whitespace) {
+        if first == b'[' {
+            let scan_end = tail[1..]
+                .find(|c: char| matches!(c, ']' | '[') || c.is_whitespace())
+                .map(|i| i + 1);
+            if let Some(end) = scan_end
+                && tail[end..].starts_with("]_")
+            {
+                let name = &tail[1..end];
                 out.push_str(&format!("[^{name}]"));
                 pos += end + 2;
                 continue;
@@ -1064,66 +1067,91 @@ fn org_inline(text: &str, depth: usize) -> String {
     }
     let mut out = String::new();
     let mut pos = 0;
+    let mut has_math_paren = true;
+    let mut has_math_bracket = true;
+    let mut cached_wiki_close: Option<usize> = None;
+    let mut no_wiki_close = false;
     while pos < text.len() {
         let tail = &text[pos..];
-        let math = if tail.starts_with("\\(") {
-            Some(("\\(", "\\)", "$"))
-        } else if tail.starts_with("\\[") {
-            Some(("\\[", "\\]", "$$"))
+        let math = if tail.starts_with("\\(") && has_math_paren {
+            Some(("\\(", "\\)", "$", true))
+        } else if tail.starts_with("\\[") && has_math_bracket {
+            Some(("\\[", "\\]", "$$", false))
         } else {
             None
         };
-        if let Some((open, close, marker)) = math
-            && let Some(end) = tail[open.len()..].find(close)
-        {
-            out.push_str(marker);
-            out.push_str(&tail[open.len()..open.len() + end]);
-            out.push_str(marker);
-            pos += open.len() + end + close.len();
-            continue;
-        }
-        if let Some(rest) = tail.strip_prefix("[[")
-            && let Some(end) = rest.find("]]")
-        {
-            let raw = &rest[..end];
-            let (target, description) = raw
-                .split_once("][")
-                .map(|(a, b)| (a, Some(b)))
-                .unwrap_or((raw, None));
-            let target = target.strip_prefix("file:").unwrap_or(target);
-            let target = if let Some(title) = target.strip_prefix('*') {
-                format!("#{}", slug(title))
-            } else if let Some(id) = target.strip_prefix("id:") {
-                format!("#{id}")
-            } else {
-                target.to_owned()
-            };
-            let extension = target
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("")
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_lowercase();
-            let is_image = matches!(
-                extension.as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "tiff" | "avif"
-            );
-            if let Some(description) = description {
-                out.push_str(&link(&org_inline(description, depth + 1), &target));
-            } else if is_image {
-                out.push_str(&image("", &target));
-            } else if target.starts_with("http://")
-                || target.starts_with("https://")
-                || target.starts_with("mailto:")
-            {
-                out.push_str(&format!("<{}>", autolink_destination(&target)));
-            } else {
-                out.push_str(&link(&target, &target));
+        if let Some((open, close, marker, is_paren)) = math {
+            if let Some(end) = tail[open.len()..].find(close) {
+                out.push_str(marker);
+                out.push_str(&tail[open.len()..open.len() + end]);
+                out.push_str(marker);
+                pos += open.len() + end + close.len();
+                continue;
             }
-            pos += end + 4;
-            continue;
+            if is_paren {
+                has_math_paren = false;
+            } else {
+                has_math_bracket = false;
+            }
+        }
+        if !no_wiki_close && let Some(rest) = tail.strip_prefix("[[") {
+            let body_start = pos + 2;
+            let close_abs = if let Some(c) = cached_wiki_close.filter(|&c| c >= body_start) {
+                Some(c)
+            } else {
+                match rest.find("]]") {
+                    Some(end) => {
+                        cached_wiki_close = Some(body_start + end);
+                        Some(body_start + end)
+                    }
+                    None => {
+                        no_wiki_close = true;
+                        None
+                    }
+                }
+            };
+            if let Some(close_abs) = close_abs {
+                let end = close_abs - body_start;
+                let raw = &rest[..end];
+                let (target, description) = raw
+                    .split_once("][")
+                    .map(|(a, b)| (a, Some(b)))
+                    .unwrap_or((raw, None));
+                let target = target.strip_prefix("file:").unwrap_or(target);
+                let target = if let Some(title) = target.strip_prefix('*') {
+                    format!("#{}", slug(title))
+                } else if let Some(id) = target.strip_prefix("id:") {
+                    format!("#{id}")
+                } else {
+                    target.to_owned()
+                };
+                let extension = target
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_lowercase();
+                let is_image = matches!(
+                    extension.as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "tiff" | "avif"
+                );
+                if let Some(description) = description {
+                    out.push_str(&link(&org_inline(description, depth + 1), &target));
+                } else if is_image {
+                    out.push_str(&image("", &target));
+                } else if target.starts_with("http://")
+                    || target.starts_with("https://")
+                    || target.starts_with("mailto:")
+                {
+                    out.push_str(&format!("<{}>", autolink_destination(&target)));
+                } else {
+                    out.push_str(&link(&target, &target));
+                }
+                pos += end + 4;
+                continue;
+            }
         }
         if let Some(rest) = tail.strip_prefix("[fn:")
             && let Some(end) = rest.find(']')

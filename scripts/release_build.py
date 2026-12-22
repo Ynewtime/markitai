@@ -126,6 +126,10 @@ def check_versions(root, tag=None):
     web = json.loads((root / "desktop/native/app.json").read_text(encoding="utf-8")).get("version")
     if web != cargo:
         errors.append(f"desktop/native/app.json says {web}, Cargo.toml {cargo}")
+    node = json.loads((root / "bindings/node/package.json").read_text(encoding="utf-8")).get("version")
+    if node != npm_version(cargo):
+        errors.append(f"bindings/node/package.json says {node}, Cargo.toml {cargo} "
+                      f"(expected {npm_version(cargo)})")
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
     errors.extend(server_errors(server, python_version(cargo) if tag else None))
     if tag is not None and tag != f"v{cargo}":
@@ -151,6 +155,11 @@ def server_errors(server, version=None):
         errors.append("server.json version and package version differ")
     if version is not None and server.get("version") != version:
         errors.append(f"server.json says {server.get('version')}, the release is {version}")
+    expected_pin = f"markitai=={version if version is not None else server.get('version')}"
+    runtime_args = package.get("runtimeArguments") or []
+    from_args = [arg.get("value") for arg in runtime_args if isinstance(arg, dict) and arg.get("name") == "--from"]
+    if from_args and any(val != expected_pin for val in from_args):
+        errors.append(f"server.json --from pin {from_args} does not match {expected_pin}")
     readme = ROOT / "bindings/python/README.md"
     if f"mcp-name: {SERVER_NAME}" not in readme.read_text(encoding="utf-8"):
         errors.append("bindings/python/README.md lacks the MCP Registry's mcp-name marker")

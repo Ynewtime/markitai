@@ -81,6 +81,10 @@ pub(crate) fn private(path: &Path) -> Attempt<()> {
                         })?;
                     }
                 }
+                #[cfg(windows)]
+                {
+                    crate::platform::restrict_to_owner(&file)?;
+                }
             }
             Ok(_) => return Err(Fault::permanent("a store file is not a regular file")),
             Err(error) => return Err(error.into()),

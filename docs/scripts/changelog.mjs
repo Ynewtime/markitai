@@ -113,21 +113,22 @@ function newestReleased(sections, released, from) {
   return versions.reduce((a, b) => (compare(a, b) >= 0 ? a : b))
 }
 
-function isReleased(name, newest) {
+function isReleased(name, newest, released, exactTags) {
+  if (exactTags) return released.has(name)
   const version = parse(name)
   return version !== null && compare(version, newest) <= 0
 }
 
 /** A release-notes file: its intro, published sections, and what --check reports. */
-function notes(from, released, { pendingAtTop }) {
+function notes(from, released, { pendingAtTop, exactTags }) {
   const { intro, sections } = split(readFileSync(join(SITE, from), 'utf8'))
   const newest = newestReleased(sections, released, from)
-  const published = sections.filter((section) => isReleased(section.name, newest))
+  const published = sections.filter((section) => isReleased(section.name, newest, released, exactTags))
   const problems = []
   const pending = []
   let seenPublished = false
   for (const section of sections) {
-    if (isReleased(section.name, newest)) {
+    if (isReleased(section.name, newest, released, exactTags)) {
       seenPublished = true
     } else if (pendingAtTop && !seenPublished) {
       pending.push(section.name)
@@ -150,8 +151,8 @@ try {
   const problems = []
   const files = []
   for (const page of PAGES) {
-    const current = notes(page.current, released, { pendingAtTop: true })
-    const python = notes(page.python, released, { pendingAtTop: false })
+    const current = notes(page.current, released, { pendingAtTop: true, exactTags: true })
+    const python = notes(page.python, released, { pendingAtTop: false, exactTags: false })
     files.push([current, python])
     problems.push(...current.problems, ...python.problems)
     for (const name of current.pending) {

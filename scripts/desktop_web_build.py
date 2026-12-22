@@ -933,8 +933,22 @@ def linux_install_sh(config, version, goarch):
         "\t\treturn\n"
         "\tfi\n"
         "\tscript_dir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
-        '\tarchive="$script_dir/$archive_name"\n'
+        '\tif [ -n "${MARKITAI_ARCHIVE:-}" ]; then\n'
+        '\t\tarchive="$MARKITAI_ARCHIVE"\n'
+        '\t\t[ "$(basename -- "$archive")" = "$archive_name" ] || fail "unexpected archive name: $archive"\n'
+        "\telse\n"
+        '\t\tarchive="$script_dir/$archive_name"\n'
+        "\tfi\n"
         '\t[ -f "$archive" ] || fail "archive not found: $archive"\n'
+        '\tif [ -L "$app_dir" ] || ( [ -e "$app_dir" ] && [ ! -d "$app_dir" ] ); then\n'
+        '\t\tfail "refusing to replace non-directory path: $app_dir"\n'
+        "\tfi\n"
+        '\tif [ -d "$app_dir" ] && [ -n "$(ls -A "$app_dir" 2>/dev/null)" ] && [ ! -f "$app_dir/.markitai-installed" ] && [ ! -f "$app_dir/$cmd_name" ]; then\n'
+        '\t\tfail "refusing to replace unmanaged directory: $app_dir"\n'
+        "\tfi\n"
+        '\tif [ -e "$bin_dir/$cmd_name" ] && [ ! -L "$bin_dir/$cmd_name" ]; then\n'
+        '\t\tfail "refusing to overwrite non-symlink command: $bin_dir/$cmd_name"\n'
+        "\tfi\n"
         '\tmkdir -p "$HOME/.local" "$bin_dir" "$data_home/applications"\n'
         '\tstage_dir="$app_dir.new.$$"\n'
         '\tbackup_dir="$app_dir.old.$$"\n'
@@ -949,6 +963,7 @@ def linux_install_sh(config, version, goarch):
         '\t\tfail "archive is missing expected binaries"\n'
         "\tfi\n"
         '\tchmod +x "$stage_dir/$cmd_name" "$stage_dir/bin/markitai"\n'
+        '\tprintf "%s\\n" "$archive_name" > "$stage_dir/.markitai-installed"\n'
         "\thad_prev=0\n"
         '\tif [ -e "$app_dir" ]; then\n'
         '\t\tif ! mv "$app_dir" "$backup_dir"; then\n'
@@ -977,8 +992,11 @@ def linux_install_sh(config, version, goarch):
         '\techo "Installed $app_name in $app_dir."\n'
         "}\n\n"
         "uninstall() {\n"
-        '\t[ -d "$app_dir" ] || fail "$app_name is not installed in $app_dir"\n'
-        '\tif [ -L "$bin_dir/$cmd_name" ]; then\n'
+        '\t[ ! -L "$app_dir" ] && [ -d "$app_dir" ] || fail "$app_name is not installed in $app_dir"\n'
+        '\tif [ -n "$(ls -A "$app_dir" 2>/dev/null)" ] && [ ! -f "$app_dir/.markitai-installed" ] && [ ! -f "$app_dir/$cmd_name" ]; then\n'
+        '\t\tfail "refusing to remove unmanaged directory: $app_dir"\n'
+        "\tfi\n"
+        '\tif [ -L "$bin_dir/$cmd_name" ] && [ "$(readlink "$bin_dir/$cmd_name" 2>/dev/null || true)" = "$app_dir/$cmd_name" ]; then\n'
         '\t\trm -f "$bin_dir/$cmd_name"\n'
         "\tfi\n"
         '\tif [ -f "$desktop_file" ] && grep -qF "$app_dir/" "$desktop_file"; then\n'
@@ -1137,14 +1155,15 @@ def build_linux_native(platform, version, e2e, root, out):
     ])
     (out / f"{SLUG}_{deb_version(version)}_{goarch}.deb").write_bytes(deb_bytes)
 
-    # Write PKGBUILD
+    # Write PKGBUILD (Arch pkgver forbids '-', so prerelease hyphens normalize to '.')
+    arch_pkgver = version.replace("-", ".")
     quoted_entry = installed_entry_bytes.decode("utf-8").replace("'", "'\\''")
     sources = [(archive_name_str, archive_bytes),
                *((f"{SLUG}-{sz}.png", body) for sz, body in icons.items())]
     pkgbuild = (
         f"# Maintainer: {maintainer}\n"
         f"pkgname='{SLUG}'\n"
-        f"pkgver='{version}'\n"
+        f"pkgver='{arch_pkgver}'\n"
         "pkgrel=1\n"
         f"pkgdesc='{linux['comment']}'\n"
         f"arch=('{arch_map.get(goarch, goarch)}')\n"

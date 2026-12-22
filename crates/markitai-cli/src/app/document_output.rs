@@ -127,12 +127,22 @@ pub(super) fn write_index(
         && let Some(listed) = value.get("items").and_then(Value::as_array)
     {
         for item in listed {
-            if let Ok(item) = serde_json::from_value::<IndexItem>(item.clone()) {
+            if let Ok(mut item) = serde_json::from_value::<IndexItem>(item.clone()) {
+                // Re-redact any legacy unredacted entries when rewriting the index.
+                item.source = crate::report::shown_source_key(&item.source);
                 items.insert(item.source.clone(), item);
             }
         }
     }
+    let mut run_keys = std::collections::BTreeSet::new();
     for record in records {
+        let shown = crate::report::shown_source_key(&record.report_key);
+        let mut source = shown.clone();
+        let mut count = 2;
+        while !run_keys.insert(source.clone()) {
+            source = format!("{shown} ({count})");
+            count += 1;
+        }
         let markdown = record
             .output
             .as_ref()
@@ -151,9 +161,9 @@ pub(super) fn write_index(
             })
             .flatten();
         items.insert(
-            record.report_key.clone(),
+            source.clone(),
             IndexItem {
-                source: record.report_key.clone(),
+                source,
                 status: match record.status {
                     ItemStatus::Completed => "completed",
                     ItemStatus::Skipped => "skipped",

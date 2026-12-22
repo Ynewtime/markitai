@@ -82,6 +82,7 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
     let mut failed = 0usize;
     // One budget for the workbook, so sheets cannot multiply the cap.
     let mut slots = 0u64;
+    let mut text_bytes = 0u64;
     // markitai: formulas whose cell carries no cached value, workbook-wide.
     let mut uncached = 0usize;
     let mut people = None;
@@ -90,15 +91,18 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
     for (name, part) in &sheets {
         // markitai: the sheet's rows are read as the parser closes each one,
         // so its cells never stand as one XML tree.
-        let mut rows = Rows::new(&shared, &styles, date1904);
+        let mut rows = Rows::new(&shared, &styles, date1904, &mut text_bytes);
         let tree =
             pkg.optional_xml_part_with(part, ("sheetData", "row"), &mut |row| rows.read(&row))?;
         let Some(worksheet) = tree.as_ref().and_then(|r| r.find(ns::SML, "worksheet")) else {
+            if let Some(err) = rows.limit_err.take() {
+                return Err(err);
+            }
             log::warn!("skipping unreadable sheet {name:?}");
             failed += 1;
             continue;
         };
-        let mut content = read_sheet(worksheet, rows);
+        let mut content = read_sheet(worksheet, rows)?;
         content.checkboxes = read_vml_checkboxes(pkg, part)?;
         // markitai: cell hyperlinks and notes.
         let sheet_rels = read_rels(pkg, &rels_part_for(part))?;
@@ -399,21 +403,56 @@ pub(super) struct SheetContent {
     pub(super) merges: Vec<(u32, u32, u32, u32)>,
 }
 
+/// Charge expanded/materialized cell text bytes against the workbook-wide
+/// text expansion budget so shared-string reuse cannot amplify a small
+/// spreadsheet into gigabytes of owned cell strings.
+pub(super) fn charge_cell_text(budget: &mut u64, bytes: usize) -> Result<(), ConvertError> {
+    *budget = budget.saturating_add(bytes as u64);
+    if *budget > limits::MAX_EXPANSION_TEXT_BYTES {
+        return Err(ConvertError::ResourceLimit {
+            limit: "max_expansion_text_bytes",
+            detail: format!(
+                "spreadsheet cell text exceeds {} bytes",
+                limits::MAX_EXPANSION_TEXT_BYTES
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// markitai: a worksheet's rows, read one `row` element at a time.
 struct Rows<'a> {
     shared: &'a [String],
     styles: &'a Styles,
     date1904: bool,
     next_row: u32,
+    text_bytes: &'a mut u64,
+    limit_err: Option<ConvertError>,
     out: SheetContent,
 }
 
 impl<'a> Rows<'a> {
-    fn new(shared: &'a [String], styles: &'a Styles, date1904: bool) -> Self {
-        Rows { shared, styles, date1904, next_row: 0, out: SheetContent::default() }
+    fn new(
+        shared: &'a [String],
+        styles: &'a Styles,
+        date1904: bool,
+        text_bytes: &'a mut u64,
+    ) -> Self {
+        Rows {
+            shared,
+            styles,
+            date1904,
+            next_row: 0,
+            text_bytes,
+            limit_err: None,
+            out: SheetContent::default(),
+        }
     }
 
     fn read(&mut self, row: &Element) {
+        if self.limit_err.is_some() {
+            return;
+        }
         let out = &mut self.out;
         let r = row
             .attr_unqualified("r")
@@ -466,14 +505,31 @@ impl<'a> Rows<'a> {
                 let formula = clean_text(&formula.text());
                 let formula = formula.trim();
                 if !formula.is_empty() {
+                    if let Err(err) = charge_cell_text(self.text_bytes, formula.len() + 1) {
+                        self.limit_err = Some(err);
+                        return;
+                    }
                     out.cells.insert((cr, cc), format!("={formula}"));
                     out.formulas.insert((cr, cc));
                 }
                 continue;
             }
-            let text = cell_text(c, value, self.shared, self.styles, self.date1904);
-            if !text.is_empty() {
-                out.cells.insert((cr, cc), text);
+            match cell_text(
+                c,
+                value,
+                self.shared,
+                self.styles,
+                self.date1904,
+                self.text_bytes,
+            ) {
+                Ok(text) if !text.is_empty() => {
+                    out.cells.insert((cr, cc), text);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.limit_err = Some(err);
+                    return;
+                }
             }
         }
     }
@@ -481,9 +537,15 @@ impl<'a> Rows<'a> {
 
 /// A worksheet's hidden columns and merges, around the rows already read
 /// (any `sheetData/row` still in the tree is read here, in order).
-fn read_sheet(worksheet: &Element, mut rows: Rows<'_>) -> SheetContent {
+fn read_sheet(worksheet: &Element, mut rows: Rows<'_>) -> Result<SheetContent, ConvertError> {
     for row in worksheet.find_all(ns::SML, "sheetData").flat_map(|sd| sd.find_all(ns::SML, "row")) {
         rows.read(row);
+        if let Some(err) = rows.limit_err.take() {
+            return Err(err);
+        }
+    }
+    if let Some(err) = rows.limit_err.take() {
+        return Err(err);
     }
     let mut out = rows.out;
     for cols in worksheet.find_all(ns::SML, "cols") {
@@ -515,7 +577,7 @@ fn read_sheet(worksheet: &Element, mut rows: Rows<'_>) -> SheetContent {
             out.merges.push(region);
         }
     }
-    out
+    Ok(out)
 }
 
 /// A cell's rendered text, per its `t` type and resolved number format.
@@ -526,17 +588,21 @@ fn cell_text(
     shared: &[String],
     styles: &Styles,
     date1904: bool,
-) -> String {
+    text_bytes: &mut u64,
+) -> Result<String, ConvertError> {
     let fmt = styles.for_cell(c.attr_unqualified("s"));
     let value = || v.map(|v| v.text()).unwrap_or_default();
-    match c.attr_unqualified("t").unwrap_or("n") {
+    let text = match c.attr_unqualified("t").unwrap_or("n") {
         "s" => {
             let v = value();
             match v.trim().parse::<usize>().ok().and_then(|i| shared.get(i)) {
-                Some(text) => format_as_text(fmt, text),
+                Some(text) => {
+                    charge_cell_text(text_bytes, text.len())?;
+                    return Ok(format_as_text(fmt, text));
+                }
                 None => {
                     log::debug!("shared string index {v:?} out of range");
-                    String::new()
+                    return Ok(String::new());
                 }
             }
         }
@@ -555,15 +621,19 @@ fn cell_text(
             let v = value();
             let v = v.trim();
             if v.is_empty() {
-                return String::new();
+                return Ok(String::new());
             }
             let Ok(n) = v.parse::<f64>() else {
                 log::debug!("unparseable numeric cell value {v:?}");
-                return String::new();
+                return Ok(String::new());
             };
             render_number(fmt, n, date1904)
         }
+    };
+    if !text.is_empty() {
+        charge_cell_text(text_bytes, text.len())?;
     }
+    Ok(text)
 }
 
 /// Render a numeric cell through its resolved format. Shared with the BIFF

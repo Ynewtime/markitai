@@ -1139,18 +1139,67 @@ fn sanitize_js_undefined_to_null(input: &str) -> String {
     String::from_utf8(out).expect("only ASCII tokens were spliced inside valid UTF-8")
 }
 
+/// Extract one balanced JSON object `{ ... }` prefix from `input` (respecting
+/// JSON string quoting and escapes) so repeated assignments never rescan the
+/// entire remaining script suffix.
+fn extract_balanced_json_object(input: &str) -> Option<&str> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&input[..=i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn render_nyt_inline(item: &Value, out: &mut String) {
     let raw = item.get("text").and_then(Value::as_str).unwrap_or("");
     if raw.is_empty() {
         return;
     }
-    let mut frag = String::new();
-    escaped(raw, &mut frag);
+    // Emit opening tags in reverse nesting order, then escaped text once,
+    // then closing tags in forward order (O(n) instead of O(formats * text)).
+    const MAX_FORMATS: usize = 16;
+    let mut opens: Vec<String> = Vec::new();
+    let mut closes: Vec<&'static str> = Vec::new();
     if let Some(formats) = item.get("formats").and_then(Value::as_array) {
-        for fmt in formats {
+        for fmt in formats.iter().take(MAX_FORMATS) {
             match fmt.get("__typename").and_then(Value::as_str).unwrap_or("") {
-                "BoldFormat" => frag = format!("<strong>{frag}</strong>"),
-                "ItalicFormat" => frag = format!("<em>{frag}</em>"),
+                "BoldFormat" => {
+                    opens.push("<strong>".to_owned());
+                    closes.push("</strong>");
+                }
+                "ItalicFormat" => {
+                    opens.push("<em>".to_owned());
+                    closes.push("</em>");
+                }
                 "LinkFormat" => {
                     if let Some(url) = fmt
                         .get("url")
@@ -1160,14 +1209,21 @@ fn render_nyt_inline(item: &Value, out: &mut String) {
                     {
                         let mut href = String::new();
                         escaped(url, &mut href);
-                        frag = format!("<a href=\"{href}\">{frag}</a>");
+                        opens.push(format!("<a href=\"{href}\">"));
+                        closes.push("</a>");
                     }
                 }
                 _ => {}
             }
         }
     }
-    out.push_str(&frag);
+    for open in opens.iter().rev() {
+        out.push_str(open);
+    }
+    escaped(raw, out);
+    for close in closes {
+        out.push_str(close);
+    }
 }
 
 fn best_nyt_image_url(media: &Value) -> Option<&str> {
@@ -1332,15 +1388,17 @@ pub(super) fn read_nytimes(document: &Html) -> Option<Article> {
                 cursor = after_eq;
                 continue;
             }
-            let sanitized = sanitize_js_undefined_to_null(rhs);
-            let mut stream = serde_json::Deserializer::from_str(&sanitized).into_iter::<Value>();
-            if let Some(Ok(json)) = stream.next()
+            let Some(obj_slice) = extract_balanced_json_object(rhs) else {
+                break;
+            };
+            let sanitized = sanitize_js_undefined_to_null(obj_slice);
+            if let Ok(json) = serde_json::from_str::<Value>(&sanitized)
                 && let Some(article) = json.pointer("/initialData/data/article")
             {
                 article_val = Some(article.clone());
                 break;
             }
-            cursor = after_eq;
+            cursor = &rhs[obj_slice.len()..];
         }
         if article_val.is_some() {
             break;

@@ -91,7 +91,13 @@ export interface ConversionsApi {
   /** Jobs restored from this tab's seeds; their first outcome stays quiet. */
   restoredQuiet: Set<string>;
   activeCount: number;
-  submit(files: File[], urls: string[], options: JobOptions, hooks?: UploadHooks, label?: string | null): Promise<string | null>;
+  submit(
+    files: File[],
+    urls: string[],
+    options: JobOptions,
+    hooks?: UploadHooks,
+    label?: string | null,
+  ): Promise<{ jobId: string; itemCount: number; firstItemId: string } | null>;
   retry(item: SessionItem, options?: JobOptions): Promise<unknown>;
   removeItem(item: SessionItem): Promise<unknown>;
   removeJob(jobId: string): Promise<unknown>;
@@ -368,7 +374,11 @@ export function useConversions(
         const created = await createJob(files, urls, options, hooks, featuresRef.current?.job_labels ? label : null);
         // The service lists files first, then URLs, in submission order.
         adoptCreated(created, created.items.map((item, index) => (item.kind === "file" ? (files[index]?.size ?? null) : null)), options, label);
-        return created.job_id;
+        return {
+          jobId: created.job_id,
+          itemCount: created.items.length,
+          firstItemId: created.items[0]?.item_id ?? "i1",
+        };
       } catch (error) {
         if (!hooks.signal?.aborted) setSubmitError(error);
         return null;
@@ -594,21 +604,32 @@ export function useConversions(
     };
   }, []);
 
+  const renameSeq = useRef(new Map<string, number>());
   const renameJob = useCallback(
     async (jobId: string, label: string | null): Promise<unknown> => {
+      const seq = (renameSeq.current.get(jobId) ?? 0) + 1;
+      renameSeq.current.set(jobId, seq);
       try {
         const snapshot = await patchJobLabel(jobId, label);
-        applySnapshot(snapshot);
+        if (renameSeq.current.get(jobId) !== seq) return null;
+        const nextLabel = snapshot.label ?? null;
+        // Merge only `label` into an existing job so a late rename response
+        // can never regress a completed job back to `running` or resurrect a deleted one.
+        setJobs((previous) => {
+          const existing = previous[jobId];
+          if (!existing) return previous;
+          return { ...previous, [jobId]: { ...existing, label: nextLabel } };
+        });
         const seeds = readSeeds();
         if (seeds.some((seed) => seed.jobId === jobId)) {
-          writeSeeds(seeds.map((seed) => (seed.jobId === jobId ? { ...seed, label: snapshot.label ?? null } : seed)));
+          writeSeeds(seeds.map((seed) => (seed.jobId === jobId ? { ...seed, label: nextLabel } : seed)));
         }
         return null;
       } catch (error) {
         return error;
       }
     },
-    [applySnapshot],
+    [],
   );
 
   const activeCount = useMemo(() => items.filter((item) => item.status === "queued" || item.status === "running").length, [items]);

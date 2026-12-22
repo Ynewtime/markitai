@@ -869,6 +869,7 @@ static void sidecar_stop_pid(mw_sidecar_t *sc, int pid, mw_stop_mode_t mode) {
                 (void)WriteFile(hw, line, (DWORD)strlen(line), &wr, NULL);
             }
             if (mode == MW_STOP_NOW && sc->procs[i].ps) {
+                bool timer_started = false;
                 kill_timer_ctx_t *k = (kill_timer_ctx_t *)malloc(sizeof(*k));
                 if (k) {
                     proc_state_retain(sc->procs[i].ps);
@@ -876,10 +877,19 @@ static void sidecar_stop_pid(mw_sidecar_t *sc, int pid, mw_stop_mode_t mode) {
                     uintptr_t th = _beginthreadex(NULL, 0, kill_grace_thread_win, k, 0, NULL);
                     if (th != 0) {
                         CloseHandle((HANDLE)th);
+                        timer_started = true;
                     } else {
                         proc_state_release(k->ps);
                         free(k);
                     }
+                }
+                if (!timer_started) {
+                    proc_state_t *ps = sc->procs[i].ps;
+                    mw_mutex_lock(&ps->mu);
+                    if (!ps->reaped && ps->hproc) {
+                        TerminateProcess(ps->hproc, 1);
+                    }
+                    mw_mutex_unlock(&ps->mu);
                 }
             }
             return;
@@ -1471,6 +1481,7 @@ static void sidecar_stop_pid(mw_sidecar_t *sc, int pid, mw_stop_mode_t mode) {
                 }
             }
             if (mode == MW_STOP_NOW && sc->procs[i].ps) {
+                bool timer_started = false;
                 kill_timer_ctx_t *k = (kill_timer_ctx_t *)malloc(sizeof(*k));
                 if (k) {
                     proc_state_retain(sc->procs[i].ps);
@@ -1479,11 +1490,22 @@ static void sidecar_stop_pid(mw_sidecar_t *sc, int pid, mw_stop_mode_t mode) {
                     pthread_attr_init(&attr);
                     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
                     pthread_t th;
-                    if (pthread_create(&th, &attr, kill_grace_thread, k) != 0) {
+                    if (pthread_create(&th, &attr, kill_grace_thread, k) == 0) {
+                        timer_started = true;
+                    } else {
                         proc_state_release(k->ps);
                         free(k);
                     }
                     pthread_attr_destroy(&attr);
+                }
+                if (!timer_started) {
+                    proc_state_t *ps = sc->procs[i].ps;
+                    mw_mutex_lock(&ps->mu);
+                    if (!ps->reaped && ps->pid > 0) {
+                        (void)kill(-ps->pid, SIGKILL);
+                        (void)kill(ps->pid, SIGKILL);
+                    }
+                    mw_mutex_unlock(&ps->mu);
                 }
             }
             return;
@@ -1527,11 +1549,13 @@ static void sidecar_apply(mw_sidecar_t *sc, const mw_phase_t *next_p, const mw_e
 
     switch (eff->kind) {
         case MW_EFF_PREPARE: {
+            bool spawned = false;
             sidecar_worker_enter(sc);
 #ifdef _WIN32
             uintptr_t th = _beginthreadex(NULL, 0, prepare_thread_win, sc, 0, NULL);
             if (th != 0) {
                 CloseHandle((HANDLE)th);
+                spawned = true;
             } else {
                 sidecar_worker_exit(sc);
             }
@@ -1540,11 +1564,21 @@ static void sidecar_apply(mw_sidecar_t *sc, const mw_phase_t *next_p, const mw_e
             pthread_attr_init(&attr);
             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
             pthread_t th;
-            if (pthread_create(&th, &attr, prepare_thread, sc) != 0) {
+            if (pthread_create(&th, &attr, prepare_thread, sc) == 0) {
+                spawned = true;
+            } else {
                 sidecar_worker_exit(sc);
             }
             pthread_attr_destroy(&attr);
 #endif
+            if (!spawned) {
+                mw_env_free(&sc->env);
+                mw_build_fallback_env_from(&sc->base_env, &sc->env);
+                snprintf(sc->env_err, sizeof(sc->env_err), "failed to start environment worker");
+                memset(follow_ev, 0, sizeof(*follow_ev));
+                follow_ev->kind = MW_EV_PREPARED;
+                *has_follow = true;
+            }
             break;
         }
         case MW_EFF_SPAWN:
@@ -1660,9 +1694,37 @@ void mw_sidecar_start(mw_sidecar_t *sc) {
     sc->started = true;
 #ifdef _WIN32
     uintptr_t th = _beginthreadex(NULL, 0, sidecar_run_thread_win, sc, 0, NULL);
+    if (th == 0) {
+        sc->started = false;
+        mw_mutex_lock(&sc->mu);
+        memset(&sc->phase, 0, sizeof(sc->phase));
+        sc->phase.kind = MW_PHASE_FAILED;
+        sc->phase.cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(sc->phase.cause.detail, sizeof(sc->phase.cause.detail), "failed to start supervisor thread");
+        sc->done = true;
+        mw_cond_broadcast(&sc->done_cond);
+        mw_phase_t failed = sc->phase;
+        mw_mutex_unlock(&sc->mu);
+        if (sc->show_fn) sc->show_fn(&failed, sc->show_ctx);
+        return;
+    }
     sc->run_thread = (HANDLE)th;
 #else
-    (void)pthread_create(&sc->run_thread, NULL, sidecar_run_thread, sc);
+    int rc = pthread_create(&sc->run_thread, NULL, sidecar_run_thread, sc);
+    if (rc != 0) {
+        sc->started = false;
+        mw_mutex_lock(&sc->mu);
+        memset(&sc->phase, 0, sizeof(sc->phase));
+        sc->phase.kind = MW_PHASE_FAILED;
+        sc->phase.cause.kind = MW_CAUSE_SPAWN_FAILED;
+        snprintf(sc->phase.cause.detail, sizeof(sc->phase.cause.detail), "failed to start supervisor thread: %s", strerror(rc));
+        sc->done = true;
+        mw_cond_broadcast(&sc->done_cond);
+        mw_phase_t failed = sc->phase;
+        mw_mutex_unlock(&sc->mu);
+        if (sc->show_fn) sc->show_fn(&failed, sc->show_ctx);
+        return;
+    }
 #endif
 }
 
@@ -1770,7 +1832,7 @@ int mw_sidecar_unfinished(mw_sidecar_t *sc, int *out_n) {
     mw_buf_init(&resp);
     int rc = mw_http_get_json(p.child.port, "/api/update/control", "X-Markitai-Control", secret, 1000, &resp);
     int waiting = 0;
-    bool ok = (rc == 0 && resp.data && mw_json_get_int(resp.data, "waiting_jobs", &waiting));
+    bool ok = (rc == 0 && resp.data && mw_json_get_int(resp.data, "waiting_jobs", &waiting) && waiting >= 0);
     mw_buf_free(&resp);
     if (!ok) return -1;
     if (out_n) *out_n = waiting;
@@ -1782,10 +1844,32 @@ void mw_sidecar_destroy(mw_sidecar_t *sc) {
     mw_atomic_store(&sc->cancel_prepare, 1);
     if (sc->started) {
         mw_sidecar_stop(sc, MW_STOP_NOW);
-        mw_sidecar_wait_done(sc, MW_KILL_GRACE_MS + 1000);
+        if (!mw_sidecar_wait_done(sc, MW_KILL_GRACE_MS + 1000)) {
+            /* Force-kill any tracked children so wait threads unblock and the
+             * supervisor loop can finish cleanly without hanging on join. */
+            mw_mutex_lock(&sc->mu);
+            mw_phase_t cur = sc->phase;
+            mw_mutex_unlock(&sc->mu);
+            int pids[2] = { cur.stopping_pid, cur.child.pid };
+            for (int i = 0; i < 2; i++) {
+                if (pids[i] > 0) {
+#ifdef _WIN32
+                    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pids[i]);
+                    if (h) {
+                        TerminateProcess(h, 1);
+                        CloseHandle(h);
+                    }
+#else
+                    (void)kill(-pids[i], SIGKILL);
+                    (void)kill(pids[i], SIGKILL);
+#endif
+                }
+            }
+            (void)mw_sidecar_wait_done(sc, 2000);
+        }
 #ifdef _WIN32
         if (sc->run_thread) {
-            WaitForSingleObject(sc->run_thread, INFINITE);
+            WaitForSingleObject(sc->run_thread, 5000);
             CloseHandle(sc->run_thread);
             sc->run_thread = NULL;
         }

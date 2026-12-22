@@ -91,13 +91,25 @@ fn remove(
 }
 
 /// A job folder no scan registered (unreadable or damaged): its own record's
-/// `finished_at` decides, else its modification time.
+/// `finished_at` decides, else its modification time. Never deletes folders
+/// that hold pending retry transactions or an active `"running"` job.
 fn unregistered_expired(folder: &Path, now: SystemTime, period: Duration) -> bool {
-    let recorded = store::safe_file(folder, "meta.json")
+    if store::has_pending_transaction(folder).unwrap_or(true) {
+        return false;
+    }
+    let parsed = store::safe_file(folder, "meta.json")
         .ok()
         .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024))
         .and_then(|path| fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    if parsed
+        .as_ref()
+        .is_some_and(|value| value["status"] == "running")
+    {
+        return false;
+    }
+    let recorded = parsed
+        .as_ref()
         .and_then(|value| value["finished_at"].as_str().map(str::to_owned));
     past(finished(recorded.as_deref(), folder), now, period)
 }

@@ -168,6 +168,16 @@ fn claim_in(
                 break;
             }
         }
+        let json_exists = document_output::wanted(cfg)
+            && step.leaf_exists(leases.parent(), &format!("{candidate}.json"))?;
+        if retry.is_some() && json_exists && mode != "overwrite" {
+            return Err(ClaimError::Ownership(
+                "existing JSON output has no matching native publication evidence".into(),
+            ));
+        }
+        if !occupied && json_exists {
+            occupied = true;
+        }
         if retry.is_none() && mode == "rename" && occupied {
             continue;
         }
@@ -238,6 +248,13 @@ fn output_options(cli: &Cli, cfg: &Value) -> Vec<(&'static str, Value)> {
     }
     if let Some(strategy) = &cli.strategy {
         options.push(("fetch_strategy", json!(strategy)));
+    }
+    if let Some(attach) = cfg
+        .pointer("/fetch/playwright/attach")
+        .and_then(Value::as_str)
+        .filter(|mode| *mode != "off")
+    {
+        options.push(("attach", json!(attach)));
     }
     if cfg["output"]["format"].as_str() == Some("json") {
         options.push(("format", json!("json")));

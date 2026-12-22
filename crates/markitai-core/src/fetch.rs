@@ -990,12 +990,19 @@ fn fetch_with_services(
         services,
     );
     // Links X left as t.co shortlinks: their destinations. Never expand via
-    // anonymous HEAD requests when the document came from an authenticated session.
+    // anonymous HEAD requests when the document came from an authenticated session,
+    // is restricted to local-only fetching, or was already expanded during static fetch.
     if let Ok(FetchOutcome {
         content: FetchContent::Document(document),
         authenticated: false,
         ..
     }) = &mut result
+        && !policy::local_only(&url, cfg, &services.vars)
+        && document
+            .metadata
+            .get("fetch_strategy")
+            .and_then(Value::as_str)
+            != Some("static")
         && shortlinks::is_x_page(&url)
         && let Some(expanded) = shortlinks::expand(&document.markdown)
     {
@@ -1755,7 +1762,7 @@ fn fetch_browser_response(
         Ok((response, true))
     } else {
         let response = browser::fetch_with_runtime(source, cfg, capture, runtime)?;
-        Ok((response, false))
+        Ok((response, browser::identity_configured(cfg)))
     }
 }
 
@@ -2912,8 +2919,12 @@ fn fetch_static(
         document.markdown = expanded;
     }
     let html_url = page.html.as_ref().map(|_| page.final_url.clone());
+    let input_has_secrets = crate::output::redact_url(source) != source
+        || !url.username().is_empty()
+        || url.password().is_some();
     if let Some(cache) = cache {
         if page.cache_eligible
+            && !input_has_secrets
             && let FetchContent::Document(document) = &page.content
             && document.assets.is_empty()
             && document.warnings.is_empty()
@@ -2927,7 +2938,7 @@ fn fetch_static(
                     .get("title")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                final_url: Some(page.final_url),
+                final_url: Some(crate::output::redact_url(&page.final_url)),
                 etag: page.etag,
                 last_modified: page.last_modified,
                 ..Default::default()
@@ -3046,12 +3057,40 @@ struct StaticResponse {
     mime: String,
     etag: Option<String>,
     last_modified: Option<String>,
+    cacheable: bool,
     bytes: Vec<u8>,
+}
+
+fn response_is_cacheable(response: &Response, effective_url: &Url) -> bool {
+    if !effective_url.username().is_empty()
+        || effective_url.password().is_some()
+        || crate::output::redact_url(effective_url.as_str()) != effective_url.as_str()
+    {
+        return false;
+    }
+    for header in response.headers().get_all(reqwest::header::CACHE_CONTROL) {
+        let Ok(value) = header.to_str() else {
+            continue;
+        };
+        for directive in value.split(',') {
+            let token = directive
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(token.as_str(), "private" | "no-store") {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl StaticResponse {
     fn read(response: Response) -> Result<Self> {
         let effective_url = response.url().clone();
+        let cacheable = response_is_cacheable(&response, &effective_url);
         let content_type =
             header_text(&response, reqwest::header::CONTENT_TYPE).unwrap_or_default();
         let mime = content_type
@@ -3069,6 +3108,7 @@ impl StaticResponse {
             mime,
             etag,
             last_modified,
+            cacheable,
             bytes,
         })
     }
@@ -3358,16 +3398,21 @@ fn decode_static(response: Response, defer_pdf: bool, cfg: &Value) -> Result<Sta
             pdf: None,
         });
     }
-    let cache_eligible = matches!(
+    let cache_eligible = response.cacheable
+        && matches!(
+            kind,
+            StaticKind::Html | StaticKind::Text | StaticKind::Format(_)
+        );
+    if matches!(
         kind,
         StaticKind::Html | StaticKind::Text | StaticKind::Format(_)
-    );
-    if cache_eligible {
+    ) {
         response.check_text_body()?;
     }
     let mut converted_html = None;
     let mut converted_pdf = None;
     let mut original_attachments = HashSet::new();
+    let mut composite_representation = false;
     let mut doc = match kind {
         StaticKind::Html => {
             let (html, decode_warning) = decode_text(&response.bytes, &response.content_type, true);
@@ -3393,6 +3438,7 @@ fn decode_static(response: Response, defer_pdf: bool, cfg: &Value) -> Result<Sta
             } else {
                 None
             };
+            composite_representation |= enriched.is_some();
             let extracted = match enriched {
                 Some(script) => {
                     let combined = format!("{html}{script}");
@@ -3424,14 +3470,11 @@ fn decode_static(response: Response, defer_pdf: bool, cfg: &Value) -> Result<Sta
                 }
                 other => other,
             };
-            let words = extracted.as_ref().ok().map(|document| {
-                if !document.markdown.contains("](")
-                    && let Some(words) = document.metadata.get("word_count").and_then(Value::as_u64)
-                {
-                    return words as usize;
-                }
-                text_words(&document.markdown)
-            });
+            composite_representation |= substituted_fallback;
+            let words = extracted
+                .as_ref()
+                .ok()
+                .map(|document| text_words(&document.markdown));
             let empty =
                 matches!(&extracted, Err(Error::Conversion(message)) if message == NO_CONTENT);
             let short = words.is_some_and(|words| words < SHORT_PAGE_WORDS);
@@ -3528,8 +3571,12 @@ fn decode_static(response: Response, defer_pdf: bool, cfg: &Value) -> Result<Sta
         original_attachments,
         cache_eligible,
         final_url: response.effective_url.into(),
-        etag: response.etag,
-        last_modified: response.last_modified,
+        etag: (!composite_representation)
+            .then_some(response.etag)
+            .flatten(),
+        last_modified: (!composite_representation)
+            .then_some(response.last_modified)
+            .flatten(),
         refresh: None,
         html: converted_html,
         pdf: converted_pdf,
@@ -3762,12 +3809,9 @@ const SHELL_SCRIPT_BYTES: usize = 3000;
 /// The longest delay, in seconds, of a `<meta>` refresh that is followed.
 const MAX_REFRESH_SECONDS: f64 = 2.0;
 
-/// Words of extracted Markdown; the destinations of links are not words.
+/// Words of extracted Markdown; link destinations, images, and markup are not words.
 fn text_words(markdown: &str) -> usize {
-    use std::sync::LazyLock;
-    static DESTINATION: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\]\([^)]*\)").unwrap());
-    formats::word_count(&DESTINATION.replace_all(markdown, "]"))
+    crate::word_count::count_markdown(markdown)
 }
 
 /// Whether the markup says the page is built by scripts: a large inline

@@ -615,9 +615,6 @@ impl PythonPlan {
             let restored = restore(&cleaned, &self.mapping)?;
             document::plausible(&self.markdown, &restored, false)?;
             let mut markdown = crate::markdown::normalize(&restored);
-            if self.page_markers == Some(false) {
-                markdown = crate::output_profiles::remove_page_markers(&markdown);
-            }
             let mut descriptions = Vec::new();
             let mut alts = HashMap::new();
             let mut slots = images.iter();
@@ -699,6 +696,10 @@ impl PythonPlan {
                 &mut metadata,
                 &json!({"output":{"profile":self.profile,"wikilinks":self.wikilinks}}),
             );
+            if self.page_markers == Some(false) {
+                markdown = crate::output_profiles::remove_page_markers(&markdown);
+            }
+            crate::output::set_word_count(&mut metadata, &markdown);
             if !usage.cost_complete()
                 && let Some(warning) = usage.unpriced_warning()
             {

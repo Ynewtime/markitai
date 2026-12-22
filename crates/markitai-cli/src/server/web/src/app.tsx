@@ -436,7 +436,7 @@ export function App() {
         setSubmitting(true);
         setUpload(files.length ? { loaded: 0, total: 0 } : null);
         let last = 0;
-        const jobId = await conversionsRef.current.submit(
+        const submitted = await conversionsRef.current.submit(
           files,
           list,
           authorized,
@@ -456,18 +456,24 @@ export function App() {
         controllers.current.delete(controller);
         setSubmitting(controllers.current.size > 0);
         if (!controllers.current.size) setUpload(null);
-        if (jobId !== null) {
+        if (submitted !== null) {
           setBatchComposer(null);
-          // The new submission is selected in the list: one item, or its group.
-          const count = files.length + list.length;
+          // The new submission is selected in the list: one item, or its group
+          // using the server-expanded item count (e.g. `.urls` files).
           setRoute({ view: "jobs" });
           // One item opens on Preview once it is converted (Details while it runs or when it fails).
-          updateList({ selected: count > 1 ? jobKey(jobId) : `${jobId}/i1`, mode: OPEN_MODE }, location.pathname !== "/jobs");
+          updateList(
+            {
+              selected: submitted.itemCount > 1 ? jobKey(submitted.jobId) : `${submitted.jobId}/${submitted.firstItemId}`,
+              mode: OPEN_MODE,
+            },
+            location.pathname !== "/jobs",
+          );
           setFilter("all");
           setQuery("");
           setOnly(null);
         }
-        return jobId !== null;
+        return submitted !== null;
       } finally {
         sending.current = false;
       }
@@ -517,6 +523,8 @@ export function App() {
     },
     [maxItems, t, note, dismiss, navigate],
   );
+  const submitFilesRef = useRef(submitFiles);
+  submitFilesRef.current = submitFiles;
   const submitFolder = useCallback((files: File[], hidden: number) => submitFiles(files, { hidden, unreadable: 0, truncated: false, folder: true }), [submitFiles]);
   const submitWalked = useCallback((walked: Walked) => submitFiles(walked.files, walked), [submitFiles]);
 
@@ -537,13 +545,13 @@ export function App() {
         toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
         return;
       }
-      if (submitFiles([packed.file]) > 0) {
+      if (submitFilesRef.current([packed.file]) > 0) {
         toast({ id: "relay-staged", tone: "success", text: dicts[localeRef.current].relayStagedToast });
       }
     };
     window.addEventListener("markitai:desktop-capture", onDesktopCapture);
     return () => window.removeEventListener("markitai:desktop-capture", onDesktopCapture);
-  }, [submitFiles]);
+  }, []);
 
   // Zero-install Bookmarklet relay (`/?relay=1&nonce=...`): verify opener + nonce +
   // origin binding and stage the captured HTML into the Convert dropzone.
@@ -583,7 +591,7 @@ export function App() {
         toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
         return;
       }
-      if (submitFiles([packed.file]) > 0) {
+      if (submitFilesRef.current([packed.file]) > 0) {
         toast({ id: "relay-staged", tone: "success", text: dicts[localeRef.current].relayStagedToast });
       }
     };
@@ -598,7 +606,7 @@ export function App() {
       window.clearTimeout(timer);
       window.removeEventListener("message", onMessage);
     };
-  }, [submitFiles]);
+  }, []);
 
   const submitUrls = useCallback(
     async (text: string) => {
@@ -616,7 +624,9 @@ export function App() {
       }
       const files = staged?.files ?? [];
       const customLabel = batchLabel.trim();
-      const label = customLabel || (staged?.label.trim() ? staged.label.trim() : null);
+      const label = batchLabelDirty.current
+        ? customLabel || null
+        : customLabel || (staged?.label.trim() ? staged.label.trim() : null);
       if (!list.length && !files.length) return false;
       const ok = await send(files, list, label);
       if (ok) {
@@ -1028,7 +1038,7 @@ export function App() {
       const running = capsRef.current?.build?.version ?? capsRef.current?.version ?? "";
       const confirmDesktopRestart = (version: string) => {
         clearMenuUpdateTimer();
-        if (hasUnsaved() && !desktopRestartWarned.current) {
+        if ((typedRef.current || hasUnsaved()) && !desktopRestartWarned.current) {
           desktopRestartWarned.current = true;
           const curWords = dicts[localeRef.current];
           note({

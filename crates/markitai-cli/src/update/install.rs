@@ -854,8 +854,14 @@ pub(crate) fn dry_start(
 }
 
 /// The receipt the new release gets: the old one's fields, with the new
-/// version, the base it came from and the receipt format.
-fn new_receipt(install: &SetupInstall, release: &Release, names: Option<&[String]>) -> Receipt {
+/// version, the base it came from, the updated executable digest (for shell
+/// installs) and the receipt format.
+fn new_receipt(
+    install: &SetupInstall,
+    release: &Release,
+    names: Option<&[String]>,
+    binary_sha256: Option<&str>,
+) -> Receipt {
     let mut receipt = install.receipt.clone();
     receipt.set("version", &release.version.to_string());
     receipt.set("target", &install.target());
@@ -864,6 +870,9 @@ fn new_receipt(install: &SetupInstall, release: &Release, names: Option<&[String
         if receipt.get("installer").is_none() {
             receipt.set("installer", "setup.sh");
         }
+        if let Some(sha256) = binary_sha256 {
+            receipt.set("binary_sha256", sha256);
+        }
     }
     receipt.set("base", release.base.as_str());
     receipt.set("format", "1");
@@ -871,6 +880,20 @@ fn new_receipt(install: &SetupInstall, release: &Release, names: Option<&[String
         receipt.set_all("file", names);
     }
     receipt
+}
+
+fn file_sha256(path: &Path) -> io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(markitai_core::hex(hash.finalize()))
 }
 
 /// What a swap moved, to commit or undo it.
@@ -1054,6 +1077,11 @@ fn swap_split(
         }
         error
     };
+    let new_binary_sha256 = file_sha256(&unpacked.join("markitai")).map_err(|error| {
+        let _ = remove_any(&kept);
+        let _ = std::fs::remove_file(&journal);
+        io_error("Can't checksum the new program".into(), error, false)
+    })?;
     if let Err(error) = rename(&unpacked.join("markitai"), &program, "program") {
         let error = not_writable(&install.dir, &error).unwrap_or_else(|| {
             io_error(format!("Can't replace {}", program.display()), error, false)
@@ -1094,7 +1122,7 @@ fn swap_split(
         if markitai_core::platform::rename(unpacked, &fresh).is_err() {
             copy_tree(unpacked, &fresh)?;
         }
-        let receipt = new_receipt(install, release, None);
+        let receipt = new_receipt(install, release, None, Some(&new_binary_sha256));
         std::fs::write(fresh.join("receipt"), receipt.render())?;
         if current.exists() {
             rename(&current, &old, "current")?;
@@ -1211,7 +1239,7 @@ fn swap_folder(
             names: foreign,
         });
     }
-    let receipt = new_receipt(install, release, Some(&names));
+    let receipt = new_receipt(install, release, Some(&names), None);
     std::fs::write(unpacked.join("receipt"), receipt.render())
         .map_err(|error| io_error("Can't write the receipt".into(), error, false))?;
     let mut moving: Vec<String> = owned

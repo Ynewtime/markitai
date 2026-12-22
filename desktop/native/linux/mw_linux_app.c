@@ -823,23 +823,43 @@ static bool save_as_suggested(mw_linux_app_t *app, const char *suggested, char *
             if (fname) g_gtk.g_free(fname);
             return false;
         }
-        char chosen[1200];
-        snprintf(chosen, sizeof(chosen), "%s", fname);
+        size_t flen = strlen(fname);
+        size_t elen = strlen(dot_ext);
+        const char *chosen_ext = path_extension(fname);
+        bool needs_ext = (dot_ext[0] != '\0' && !mw_format_ext_matches(dot_ext, chosen_ext));
+        size_t needed = flen + (needs_ext ? elen : 0) + 1;
+        if (needed > cap) {
+            g_gtk.g_free(fname);
+            show_warning(app, app_texts(app)->save_failed, "file path is too long");
+            return false;
+        }
+        char *target = (char *)malloc(needed);
+        if (!target) {
+            g_gtk.g_free(fname);
+            return false;
+        }
+        if (needs_ext) {
+            snprintf(target, needed, "%s%s", fname, dot_ext);
+        } else {
+            snprintf(target, needed, "%s", fname);
+        }
         g_gtk.g_free(fname);
 
-        const char *chosen_ext = path_extension(chosen);
-        if (dot_ext[0] == '\0' || mw_format_ext_matches(dot_ext, chosen_ext)) {
-            snprintf(out, cap, "%s", chosen);
+        if (!needs_ext) {
+            snprintf(out, cap, "%s", target);
+            free(target);
             return true;
         }
-        char with_ext[1260];
-        snprintf(with_ext, sizeof(with_ext), "%s%s", chosen, dot_ext);
         struct stat st;
-        if (lstat(with_ext, &st) != 0 || ask_replace_file(app, with_ext)) {
-            snprintf(out, cap, "%s", with_ext);
+        if (lstat(target, &st) != 0 || ask_replace_file(app, target)) {
+            snprintf(out, cap, "%s", target);
+            free(target);
             return true;
         }
-        snprintf(at, sizeof(at), "%.1199s", with_ext);
+        if (strlen(target) < sizeof(at)) {
+            snprintf(at, sizeof(at), "%s", target);
+        }
+        free(target);
     }
 }
 

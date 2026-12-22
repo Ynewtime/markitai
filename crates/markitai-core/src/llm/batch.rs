@@ -528,9 +528,6 @@ impl Plan {
                 .restore(&answer.markdown)
                 .expect("validated protected markers"),
         );
-        if self.page_markers == Some(false) {
-            markdown = crate::output_profiles::remove_page_markers(&markdown);
-        }
         let mut metadata = self.metadata.clone();
         // A document's own description (an EPUB's) stays when the model
         // gives none.
@@ -543,6 +540,10 @@ impl Plan {
             &mut metadata,
             &json!({"output":{"profile":self.profile,"wikilinks":self.wikilinks}}),
         );
+        if self.page_markers == Some(false) {
+            markdown = crate::output_profiles::remove_page_markers(&markdown);
+        }
+        crate::output::set_word_count(&mut metadata, &markdown);
         let mut warnings = self.warnings.clone();
         if !usage.cost_complete()
             && let Some(warning) = usage.unpriced_warning()
@@ -644,6 +645,8 @@ mod tests {
         assert!(decoded.markdown.contains("let value = 7;"));
         assert!(decoded.markdown.contains("https://example.test/a"));
         assert!(!decoded.markdown.contains("⟦MKTI:"));
+        // The answer's words, not the link's address.
+        assert_eq!(decoded.metadata["word_count"], 7);
         assert_eq!(decoded.usage.requests, 1);
         assert_eq!(decoded.usage.input_tokens, 1000);
         assert!((decoded.usage.cost_usd - 0.0014).abs() < 1e-12);

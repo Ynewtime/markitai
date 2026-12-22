@@ -119,14 +119,14 @@ Errors return `{"detail", "code", "reason"}`. Full schema: `GET /api/openapi.jso
 | Endpoint | Description |
 |----------|-------------|
 | `GET /api/capabilities` | Build info, presets, features, OCR languages, limits, caller `access.role` |
-| `POST /api/jobs`, `GET /api/jobs/{job_id}`, `/events`, `/cancel` | Submit (`files`, `urls`, `options`, `label`; `.urls` expands), poll (`warnings`, `error_code`, `page_sources`, `pricing`), SSE stream, stop queued |
+| `POST /api/jobs`, `GET/PATCH /api/jobs/{job_id}`, `/events`, `/cancel` | Submit (`files`, `urls`, `options`, `label`; `.urls` expands), poll (`warnings`, `error_code`, `page_sources`, `pricing`), rename (`{"label": string \| null}`), SSE stream, stop queued |
 | `POST …/items/{item_id}/retry`, `DELETE …/items/{item_id}` | Retry or `operation: "enhance"` / permanently delete item & files |
 | `GET …/items/{item_id}/result`, `/document`, `/assets/{path}`, `/archive` | Markdown (`?max_bytes=N >= 1024`, 64 MiB cap), [document JSON](./cli.md#format), inline assets, item `.zip` |
 | `GET …/items/{item_id}/original` (`/file`, `/view`, `/pages/{n}`, `/outline`, `/blocks`), `POST …/original/capture` | Compare original metadata, PDF pages/text/bookmarks, web capture & blocks; on-demand Compare preview cache (`download: null`, excluded from Files and `.zip`) for URL items without a conversion-kept original |
 | `GET /api/jobs/{job_id}/archive`, `/files/{path}`, `POST /api/download-tickets` | Job `.zip`, sibling files, single-use 60 s `?ticket=` (max 64 active) |
 | `GET/DELETE /api/history`, `/archive`, `POST /api/history/delete` | List (`?include=items`), download all `.zip`, single or batch delete (`<=1000`) |
 | `/api/settings/llm*`, `/api/settings/browser*`, `GET/PUT /api/convert-defaults`, `GET/PUT /api/settings/config` | Admin models/providers, browser engine status/install/macOS App Management opener (`GET /api/settings/browser`, `POST /api/settings/browser/install`, `POST /api/settings/browser/open-app-management`), composer defaults (`GET` returns `{server, own, defaults, scope, can_save, revision}`; `PUT` with `expected_revision`, `defaults: null` clears), masked Config |
-| `GET/POST/DELETE /api/update`, `POST /api/update/check`, `POST /api/update/restart` | Loopback admin self-update and manual check (disabled under `--allowed-host`, `--no-auth`, or the desktop app's supervised server); `markitai update` restarts a running server via `/api/update/restart` using the owner-only secret in `MARKITAI_HOME/serve/control` (direct loopback only) |
+| `GET/POST/DELETE /api/update`, `POST /api/update/check`, `POST /api/update/restart` | Direct-loopback admin self-update and manual check (disabled on exposed hosts, under `--allowed-host`, or in the desktop app's supervised server; user tokens are refused); `markitai update` restarts a running server via `/api/update/restart` using the owner-only secret in `MARKITAI_HOME/serve/control` (direct loopback only) |
 | `POST /api/access-token/regenerate`, `/api/access-tokens[/{id}]` | Regenerate admin token; list/create/revoke user tokens (admin only) |
 | `/api/me/models*`, `GET/PUT /api/me/config` | User token's own models, shared weights (`PATCH …/shared/{id}`), shared test (`POST …/test`), masked Config |
 

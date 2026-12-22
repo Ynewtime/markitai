@@ -499,6 +499,10 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                 .map_err(ApiError::internal)?
                 .keeping_compare_screenshots();
             let explicit = work.explicit.as_deref();
+            let explicit_remote_consent = work
+                .cfg
+                .pointer("/fetch/_remote_consent_explicit")
+                .and_then(Value::as_bool);
             let options = markitai_core::ConvertOptions {
                 output_dir: Some(out.clone()),
                 config: Some(work.cfg.clone()),
@@ -514,6 +518,7 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                 // and uses no remote service.
                 public_only,
                 remote_services_refused: public_only,
+                explicit_remote_consent,
             };
             // A URL's newly kept page, its screenshots' blocks and compare
             // screenshots replace the old ones with the result, when the

@@ -346,6 +346,13 @@ TEST(json_and_memory) {
     char secret[64];
     assert(mw_json_get_int(sample, "format", &fmt) && fmt == 1);
     assert(mw_json_get_int(sample, "port", &port) && port == 23601);
+    /* Strict integer parsing rejects floats, trailing garbage, leading '+', and overflow. */
+    assert(!mw_json_get_int("{\"n\":12abc}", "n", &fmt));
+    assert(!mw_json_get_int("{\"n\":1.5}", "n", &fmt));
+    assert(!mw_json_get_int("{\"n\":+5}", "n", &fmt));
+    assert(!mw_json_get_int("{\"n\":-}", "n", &fmt));
+    assert(!mw_json_get_int("{\"n\":99999999999999999999}", "n", &fmt));
+    assert(mw_json_get_int("{\"n\":-42}", "n", &fmt) && fmt == -42);
     assert(mw_json_get_bool(sample, "supervised", &sup) && sup);
     assert(mw_json_get_string(sample, "secret", secret, sizeof(secret)));
     assert(strcmp(secret, "a\"b\\c") == 0);

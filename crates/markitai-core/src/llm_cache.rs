@@ -41,6 +41,9 @@ fn retrying<T>(attempt: impl FnMut() -> Attempt<T>) -> Result<T> {
 }
 
 fn enabled(cfg: &Value) -> bool {
+    if crate::config::enabled(cfg, "/llm/pure") {
+        return false;
+    }
     cfg.pointer("/cache/enabled")
         .and_then(Value::as_bool)
         .unwrap_or(true)

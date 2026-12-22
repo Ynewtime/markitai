@@ -15,14 +15,14 @@ use std::{
 
 use axum::{
     body::{Body, BodyDataStream, Bytes},
-    extract::Request,
+    extract::{Request, State as ExtractState},
     http::{HeaderValue, header},
     middleware::Next,
     response::Response,
 };
 use futures_util::{Stream, StreamExt};
 
-use super::types::MAX_UPLOAD;
+use super::{State, types::MAX_UPLOAD};
 
 /// The most a refused request's body is read: one upload's limit.
 const DRAIN_LIMIT: u64 = MAX_UPLOAD as u64;
@@ -56,7 +56,11 @@ impl Stream for Tracked {
     }
 }
 
-pub(super) async fn read_refused_bodies(request: Request, next: Next) -> Response {
+pub(super) async fn read_refused_bodies(
+    ExtractState(state): ExtractState<Arc<State>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let headers = request.headers();
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -92,12 +96,25 @@ pub(super) async fn read_refused_bodies(request: Request, next: Next) -> Respons
     if ended {
         return response;
     }
+    let mut shutdown = state.shutdown.subscribe();
     let _ = tokio::time::timeout(DRAIN_TIME, async {
         let mut read = read;
-        while let Some(Ok(bytes)) = stream.next().await {
-            read += bytes.len() as u64;
-            if read > DRAIN_LIMIT {
+        loop {
+            if *shutdown.borrow() {
                 break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|closing| *closing) => break,
+                chunk = stream.next() => match chunk {
+                    Some(Ok(bytes)) => {
+                        read += bytes.len() as u64;
+                        if read > DRAIN_LIMIT {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
             }
         }
     })

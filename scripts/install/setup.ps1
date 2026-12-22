@@ -383,7 +383,37 @@ function Get-ReleaseTarget {
 
 function Save-Download {
     param([string]$Url, [string]$Path)
-    Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing
+    $startHttps = $Url -match '^https://'
+    $current = $Url
+    for ($hop = 0; $hop -lt 10; $hop++) {
+        $req = [Net.HttpWebRequest]::Create($current)
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = 60000
+        $req.ReadWriteTimeout = 60000
+        $req.UserAgent = "markitai-setup"
+        $resp = $null
+        try {
+            $resp = $req.GetResponse()
+            $code = [int]$resp.StatusCode
+            if ($code -ge 300 -and $code -lt 400) {
+                $loc = $resp.Headers["Location"]
+                if (-not $loc) { throw "Redirect without Location header" }
+                $nextUri = [Uri]::new([Uri]$current, $loc)
+                if ($startHttps -and $nextUri.Scheme -ne "https") {
+                    throw "Refused redirect downgrade from HTTPS to $($nextUri.Scheme)"
+                }
+                $current = $nextUri.AbsoluteUri
+                continue
+            }
+            $stream = $resp.GetResponseStream()
+            $out = [IO.File]::Open($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write)
+            try { $stream.CopyTo($out) } finally { $out.Dispose(); $stream.Dispose() }
+            return
+        } finally {
+            if ($resp) { $resp.Dispose() }
+        }
+    }
+    throw "Too many redirects downloading $Url"
 }
 
 # The release named by MARKITAI_VERSION, else the latest, from its SHA256SUMS:
@@ -393,7 +423,7 @@ function Resolve-Release {
     if ($Wanted) {
         $Wanted = $Wanted -replace '^v', ''
         if ($Wanted -match '^[01]\.') { Stop-Setup (Msg "error_python_version") $Python1xInstall }
-        if ($Wanted -notmatch '^\d+\.\d+\.\d+') { Stop-Setup (Msg "error_version") $Wanted }
+        if ($Wanted -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$' -or $Wanted -match '\.\.') { Stop-Setup (Msg "error_version") $Wanted }
         $sumsUrl = "$Base/download/v$Wanted/SHA256SUMS"
     } else {
         $sumsUrl = "$Base/latest/download/SHA256SUMS"
@@ -402,11 +432,13 @@ function Resolve-Release {
     try { Save-Download $sumsUrl $sums } catch { Stop-Setup (Msg "error_download") "$sumsUrl ($($_.Exception.Message))" }
     $lines = [IO.File]::ReadAllLines($sums)
     foreach ($prefix in @("markitai-cli-v", "markitai-v")) {
-        $pattern = '^([0-9a-f]{64})  (' + [regex]::Escape($prefix) + '(\S+)-' + [regex]::Escape($Target) + '\.zip)$'
+        $pattern = '^([0-9a-f]{64})  (' + [regex]::Escape($prefix) + '([0-9A-Za-z._-]+)-' + [regex]::Escape($Target) + '\.zip)$'
         foreach ($line in $lines) {
             $match = [regex]::Match($line, $pattern)
             if ($match.Success) {
-                $release = @{ Sha256 = $match.Groups[1].Value; Archive = $match.Groups[2].Value; Version = $match.Groups[3].Value; Base = $Base }
+                $archive = $match.Groups[2].Value
+                if ($archive -match '[\\/]' -or $archive -match '\.\.') { continue }
+                $release = @{ Sha256 = $match.Groups[1].Value; Archive = $archive; Version = $match.Groups[3].Value; Base = $Base }
                 if ($Wanted -and $release.Version -ne $Wanted) { Stop-Setup (Msg "error_no_asset") $release.Archive }
                 return $release
             }
@@ -672,7 +704,32 @@ function Complete-Install {
         Remove-Item -LiteralPath $Stage.Path -Recurse -Force -ErrorAction SilentlyContinue
         Stop-Setup (Msg "error_install") $problem
     }
-    Remove-Item -LiteralPath $journal -Force -ErrorAction SilentlyContinue
+    # Removing the swap journal is the commit point: if it cannot be removed,
+    # roll back cleanly while backups are still intact instead of letting
+    # Remove-Leftovers undo the install after backups have been deleted.
+    try {
+        Remove-Item -LiteralPath $journal -Force -ErrorAction Stop
+    } catch {
+        $problem = $_.Exception.Message
+        $rolledBack = $true
+        foreach ($name in $placed) {
+            $path = [IO.Path]::Combine($Directory, $name)
+            if (Test-Path -LiteralPath $path) {
+                try { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop } catch { $rolledBack = $false }
+            }
+        }
+        foreach ($name in $aside) {
+            $path = [IO.Path]::Combine($Directory, $name)
+            if (Test-Path -LiteralPath "$path.old-$id") {
+                try { Move-Item -LiteralPath "$path.old-$id" -Destination $path -ErrorAction Stop } catch { $rolledBack = $false }
+            }
+        }
+        if ($rolledBack) {
+            Remove-Item -LiteralPath $journal -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath $Stage.Path -Recurse -Force -ErrorAction SilentlyContinue
+        Stop-Setup (Msg "error_install") $problem
+    }
     Remove-Item -LiteralPath $Stage.Path -Recurse -Force -ErrorAction SilentlyContinue
     $inUse = $false
     foreach ($name in $aside) {
@@ -992,6 +1049,9 @@ function Invoke-Install {
         Expand-Release $zip $unpacked
         try {
             $reported = Invoke-MarkitaiVersion (Join-Path $unpacked "markitai.exe")
+            if (" $reported " -notlike "* $($release.Version) *") {
+                throw "version mismatch: expected $($release.Version), got $reported"
+            }
         } catch {
             Stop-Setup (Msg "error_run") "$($_.Exception.Message)"
         }

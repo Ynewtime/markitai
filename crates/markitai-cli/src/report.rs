@@ -757,6 +757,21 @@ fn summary(mode: RunMode, items: &[&RunItem], finished: &RunFinished) -> Ordered
 
 // These observations describe each latest attempt. They never enter the
 // reference-shaped usage totals or acquire authority over an output path.
+/// Display form of a report or batch-index source key: any URL has its
+/// credentials stripped, keeping any space-separated output name suffix.
+pub(crate) fn shown_source_key(key: &str) -> String {
+    let (address, rest) = key
+        .split_once(' ')
+        .map_or((key, None), |(address, rest)| (address, Some(rest)));
+    match markitai_core::output::url_without_credentials(address) {
+        Some(address) => match rest {
+            Some(rest) => format!("{address} {rest}"),
+            None => address,
+        },
+        None => key.to_owned(),
+    }
+}
+
 /// URL entries keyed as a report shows them: each address without its
 /// credentials ([`markitai_core::output::url_without_credentials`]), an
 /// output name after it kept, and a key that only the redaction made equal
@@ -766,18 +781,7 @@ fn shown_urls(entries: Vec<(String, Ordered)>) -> Vec<(String, Ordered)> {
     entries
         .into_iter()
         .map(|(key, data)| {
-            let (address, rest) = key
-                .split_once(' ')
-                .map_or((key.as_str(), None), |(address, rest)| {
-                    (address, Some(rest))
-                });
-            let shown = match markitai_core::output::url_without_credentials(address) {
-                Some(address) => match rest {
-                    Some(rest) => format!("{address} {rest}"),
-                    None => address,
-                },
-                None => key.clone(),
-            };
+            let shown = shown_source_key(&key);
             let mut candidate = shown.clone();
             let mut count = 2;
             while !taken.insert(candidate.clone()) {

@@ -1146,7 +1146,24 @@ fn fetch_page(
     // The kept page is the page as drawn: style rules a script inserted
     // through the CSSOM (CSS-in-JS, as on X) are written into their `<style>`
     // elements first, and constructed style sheets are added as elements.
-    let page = browser.evaluate("(() => { const css=(sheet)=>{ try { return Array.from(sheet.cssRules,(rule)=>rule.cssText).join('\\n'); } catch (error) { return null; } }; for (const style of document.querySelectorAll('style')) { if (!style.sheet) continue; const text=css(style.sheet); if (text!==null && text.length>(style.textContent||'').length) style.textContent=text; } for (const sheet of document.adoptedStyleSheets||[]) { const text=css(sheet); if (text) { const style=document.createElement('style'); style.textContent=text; (document.head||document.documentElement).appendChild(style); } } const roots=[document], flattened=new WeakSet(); let seen=0; while(roots.length) { const root=roots.pop(); const walker=document.createTreeWalker(root,NodeFilter.SHOW_ELEMENT); const hosts=[]; let node; while((node=walker.nextNode())) { if(++seen>200000) throw new Error('DOM limit'); if(node.shadowRoot && !flattened.has(node)) { flattened.add(node); hosts.push(node); } } for(const host of hosts) { while(host.shadowRoot.firstChild) host.appendChild(host.shadowRoot.firstChild); roots.push(host); } } const html=(document.doctype?new XMLSerializer().serializeToString(document.doctype):'')+document.documentElement.outerHTML; if(html.length>52428800) throw new Error('DOM size limit'); return {html,title:document.title}; })()")?;
+    let page = browser.evaluate("(() => { const css=(sheet)=>{ try { return Array.from(sheet.cssRules,(rule)=>rule.cssText).join('\\n'); } catch (error) { return null; } }; const appendAdopted=(doc,sheets)=>{ for (const sheet of sheets||[]) { const text=css(sheet); if (text) { const style=doc.createElement('style'); style.textContent=text; (doc.head||doc.documentElement).appendChild(style); } } }; for (const style of document.querySelectorAll('style')) { if (!style.sheet) continue; const text=css(style.sheet); if (text!==null) style.textContent=text; } appendAdopted(document,document.adoptedStyleSheets); const roots=[document], flattened=new WeakSet(); let seen=0; while(roots.length) { const root=roots.pop(); const walker=document.createTreeWalker(root,NodeFilter.SHOW_ELEMENT); const hosts=[]; let node; while((node=walker.nextNode())) { if(++seen>200000) throw new Error('DOM limit'); if(node.shadowRoot && !flattened.has(node)) { flattened.add(node); hosts.push(node); } } for(const host of hosts) { appendAdopted(document,host.shadowRoot.adoptedStyleSheets); while(host.shadowRoot.firstChild) host.appendChild(host.shadowRoot.firstChild); roots.push(host); } } const html=(document.doctype?new XMLSerializer().serializeToString(document.doctype):'')+document.documentElement.outerHTML; if(html.length>52428800) throw new Error('DOM size limit'); return {html,title:document.title,url:location.href}; })()")?;
+    let dom_url = page
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Fetch("Chromium returned no final URL".into()))?
+        .to_owned();
+    final_http_url(&dom_url)?;
+    let final_url = if dom_url != final_url {
+        // The page navigated between screenshot capture and DOM serialization:
+        // keep the URL paired atomically with the serialized DOM and drop
+        // mismatched screenshots/blocks.
+        screenshots.clear();
+        compare.clear();
+        shown = None;
+        dom_url
+    } else {
+        final_url
+    };
     let html = page
         .get("html")
         .and_then(Value::as_str)

@@ -33,6 +33,9 @@ const WORK: u64 = 100_000;
 const LONGEST_STRING: usize = 1 << 28;
 /// The most a request can carry as a PNG image; matches `pixels::MAX_ENCODED`.
 const MAX_PNG_BYTES: usize = 128 * 1024 * 1024;
+/// Frame tag emitted immediately after reader startup to distinguish startup
+/// unavailability from post-ready recognition crashes.
+const READY_KIND: u8 = 4;
 
 /// When a reader counts as stopped.
 #[derive(Clone, Copy)]
@@ -147,6 +150,12 @@ pub(super) fn serve() -> ! {
     let _ = std::thread::Builder::new().spawn(|| {
         let _ = super::vision::languages();
     });
+    let mut answers = answers;
+    let ready = [0u8, 0, 0, 0, 0, 0, 0, 0, READY_KIND];
+    if answers.write_all(&ready).is_err() {
+        // SAFETY: Ends the process, with nobody listening.
+        unsafe { libc::_exit(0) };
+    }
     let answers = Arc::new(Mutex::new(answers));
     let mut input = std::io::stdin().lock();
     while let Ok((id, spelling, image)) = request(&mut input) {
@@ -273,6 +282,7 @@ fn encode(id: u64, read: &Result<OcrResult>) -> Vec<u8> {
 // The program's side.
 
 enum Reply {
+    Ready,
     Lines(f32, String, bool, Vec<Line>),
     Failed(Error),
 }
@@ -282,6 +292,7 @@ fn decode(input: &mut impl Read) -> Option<(u64, Reply)> {
     let mut kind = [0];
     input.read_exact(&mut kind).ok()?;
     let reply = match kind[0] {
+        READY_KIND if id == 0 => Reply::Ready,
         0 => {
             let scale = f32_of(input)?;
             let language = string_of(input)?;
@@ -349,6 +360,9 @@ struct Client {
     restarts: AtomicU32,
     /// Readers that went by themselves, which is no use counting once one answered.
     gone: AtomicU32,
+    /// At least one reader completed startup and signaled readiness; subsequent
+    /// crashes are recognition failures and must not disable process isolation.
+    ready: AtomicBool,
     answered: AtomicBool,
     unavailable: AtomicBool,
     /// A request ran out of readers and nothing has been answered since, so the next
@@ -367,6 +381,7 @@ impl Client {
             next: AtomicU64::new(1),
             restarts: AtomicU32::new(0),
             gone: AtomicU32::new(0),
+            ready: AtomicBool::new(false),
             answered: AtomicBool::new(false),
             unavailable: AtomicBool::new(false),
             failing: AtomicBool::new(false),
@@ -451,8 +466,13 @@ impl Client {
     fn listen(&self, reader: Arc<Reader>, output: ChildStdout) {
         let mut output = std::io::BufReader::with_capacity(1 << 16, output);
         while let Some((id, reply)) = decode(&mut output) {
+            if matches!(reply, Reply::Ready) {
+                self.ready.store(true, Ordering::SeqCst);
+                continue;
+            }
             if let Some(waiting) = lock(&reader.pending).remove(&id) {
                 self.restarts.store(0, Ordering::SeqCst);
+                self.ready.store(true, Ordering::SeqCst);
                 self.answered.store(true, Ordering::SeqCst);
                 self.failing.store(false, Ordering::SeqCst);
                 let _ = waiting.answer.send(reply);
@@ -526,9 +546,12 @@ impl Client {
         }
     }
 
-    /// Whether readers cannot be had here: the first ones went without ever answering.
+    /// Whether readers cannot be had here: the first ones went without ever
+    /// signaling readiness or answering.
     fn give_up(&self) -> bool {
-        !self.answered.load(Ordering::SeqCst) && self.gone.load(Ordering::SeqCst) >= 2
+        !self.ready.load(Ordering::SeqCst)
+            && !self.answered.load(Ordering::SeqCst)
+            && self.gone.load(Ordering::SeqCst) >= 2
     }
 
     /// Ask one reader for a request made at `since`: the answer, or nothing when it
@@ -632,30 +655,53 @@ fn compiling() -> bool {
 }
 
 /// What `ps` says, given `wait` to say it, for nothing may hold up [`Client::watch`].
+/// Retains the child handle and terminates + reaps it if `wait` expires.
 fn compiling_per(ps: &Path, wait: Duration) -> bool {
+    let Ok(mut child) = Command::new(ps)
+        .args(["-A", "-o", "pcpu=,comm="])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
     let (answer, answered) = mpsc::channel();
-    let ps = ps.to_owned();
-    let asked = std::thread::Builder::new().spawn(move || {
-        // The C locale, for others write a share as 0,4.
-        let listing = Command::new(ps)
-            .args(["-A", "-o", "pcpu=,comm="])
-            .env("LC_ALL", "C")
-            .output();
-        let _ = answer.send(listing.is_ok_and(|listing| {
-            String::from_utf8_lossy(&listing.stdout)
-                .lines()
-                .any(|line| {
-                    let line = line.trim_start();
-                    line.contains("ANECompilerService")
-                        && line
-                            .split_whitespace()
-                            .next()
-                            .and_then(|n| n.parse::<f32>().ok())
-                            .is_some_and(|n| n > 3.0)
-                })
-        }));
+    let reader = std::thread::Builder::new().spawn(move || {
+        let mut buf = Vec::new();
+        let ok = stdout.read_to_end(&mut buf).is_ok();
+        let _ = answer.send(ok.then_some(buf));
     });
-    asked.is_ok() && answered.recv_timeout(wait).unwrap_or(false)
+    if reader.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    match answered.recv_timeout(wait) {
+        Ok(Some(buf)) => {
+            let _ = child.wait();
+            String::from_utf8_lossy(&buf).lines().any(|line| {
+                let line = line.trim_start();
+                line.contains("ANECompilerService")
+                    && line
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<f32>().ok())
+                        .is_some_and(|n| n > 3.0)
+            })
+        }
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        }
+    }
 }
 
 /// What a reading through a reader came to.
@@ -676,11 +722,13 @@ fn outcome(exchange: Exchange, image: &pixels::Prepared, limits: &Limits) -> Out
             }),
         ),
         Exchange::Answered(Reply::Failed(error)) => Outcome::Read(Err(error)),
-        Exchange::Stopped => Outcome::Read(Err(failure(&format!(
-            "Vision stopped responding: a text recognition did not finish in up to {} tries. Run the \
+        Exchange::Answered(Reply::Ready) | Exchange::Stopped => {
+            Outcome::Read(Err(failure(&format!(
+                "Vision stopped responding: a text recognition did not finish in up to {} tries. Run the \
              program again, or read with the portable engine (MARKITAI_OCR_BACKEND=paddle)",
-            limits.attempts
-        )))),
+                limits.attempts
+            ))))
+        }
         Exchange::Unavailable => Outcome::NoReader,
     }
 }

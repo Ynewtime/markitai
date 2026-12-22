@@ -72,7 +72,7 @@ fn arguments<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> 
 }
 
 pub(super) fn is_url(source: &str) -> bool {
-    source.starts_with("http://") || source.starts_with("https://")
+    markitai_core::is_url(source)
 }
 
 fn absolute(path: &str, field: &str) -> Result<PathBuf, String> {

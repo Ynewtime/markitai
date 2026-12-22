@@ -64,7 +64,7 @@ test("chosen files wait for Convert, join what is staged once each, and come off
   assert.equal(full.dropped, 1);
   // Relay handlers only report success when submitFiles actually added the captured file (#34).
   const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
-  assert.equal(app.match(/if \(submitFiles\(\[packed\.file\]\) > 0\) \{\s*toast\(\{ id: "relay-staged"/g)?.length, 2);
+  assert.equal(app.match(/if \(submitFilesRef\.current\(\[packed\.file\]\) > 0\) \{\s*toast\(\{ id: "relay-staged"/g)?.length, 2);
   // Remove one; the last one leaves nothing staged.
   assert.deepEqual(removeStaged(both!, a)?.files, [b]);
   assert.equal(removeStaged(first.staged!, a), null);

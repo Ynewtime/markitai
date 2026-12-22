@@ -1318,7 +1318,7 @@ def main():
         artifact(built[0])
         wheel = wheels / built[0].name
         record["wheel_supplement"] = supplement_wheel_licenses(
-            built[0], wheel, licenses, root,
+            built[0], wheel, cli_licenses, root,
             programs={f"markitai/{VISION_READER}": vision_reader} if vision_reader else None)
         artifact(wheel)
         venv = work / "python-env"
@@ -1352,7 +1352,7 @@ print(json.dumps({'module': markitai.__file__, 'prefix': sys.prefix, 'licenses':
         installed_python = json.loads(run("installed-python-provenance", [python, "-c", python_probe], cwd=work))
         if not Path(installed_python["module"]).resolve().is_relative_to(venv.resolve()):
             raise RuntimeError("Python imported markitai outside the installed environment")
-        for name in licenses:
+        for name in cli_licenses:
             if installed_python["licenses"].get(name) != identity(root / name):
                 raise RuntimeError(f"Installed wheel {name} differs from the source")
         with zipfile.ZipFile(wheel) as bundle:

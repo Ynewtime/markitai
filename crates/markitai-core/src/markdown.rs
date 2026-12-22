@@ -26,8 +26,6 @@ static F_TRIPLE_DASH: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"---"));
 static F_HTML_COMMENT: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"<!-- "));
-static F_NONCHAR_LEAD: LazyLock<memchr::memmem::Finder<'static>> =
-    LazyLock::new(|| memchr::memmem::Finder::new(b"\xef\xb7"));
 
 #[inline]
 fn has(finder: &memchr::memmem::Finder<'static>, text: &str) -> bool {
@@ -52,9 +50,122 @@ static DOUBLE_ALT: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"!\[[^\]]*\](!\[[^\]]*\]\([^)]+\))"));
 static EMPTY_IMAGE: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"!\[[^\]]*\]\((?:\.markitai/assets/)?\)\s*\n?"));
-static EXTRA_PAREN: LazyLock<Regex> = LazyLock::new(|| pattern(r"(!\[[^\]]*\]\([^)]+\))\)+"));
 static PAGE: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"<!-- (?:Page|Slide) (?:number: ?)?\d+ -->"));
+
+/// Trim stray trailing `)` immediately after a balanced `![alt](dest)` image
+/// without breaking balanced destinations such as `![Plot](fig(1))`.
+fn strip_extra_image_parens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        let Some(rel) = F_BANG_BRACKET.find(&bytes[i..]) else {
+            break;
+        };
+        let start = i + rel;
+        let mut j = start + 2;
+        while j < bytes.len() && bytes[j] != b']' && bytes[j] != b'\n' {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            j += 1;
+        }
+        if j + 2 >= bytes.len() || bytes[j] != b']' || bytes[j + 1] != b'(' {
+            i = start + 2;
+            continue;
+        }
+        let mut k = j + 2;
+        let mut depth = 1usize;
+        while k < bytes.len() && depth > 0 && bytes[k] != b'\n' {
+            match bytes[k] {
+                b'\\' if k + 1 < bytes.len() => {
+                    k += 2;
+                    continue;
+                }
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            k += 1;
+        }
+        if depth == 0 && k > j + 3 && bytes.get(k) == Some(&b')') {
+            out.push_str(&text[copied..k]);
+            while bytes.get(k) == Some(&b')') {
+                k += 1;
+            }
+            copied = k;
+            i = k;
+        } else {
+            i = start + 2;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Apply image cleanup regexes and stray-paren trimming only outside inline
+/// backtick code spans so literal examples like `` `![]()` `` survive intact.
+fn clean_images_outside_inline_code(text: &str) -> String {
+    let clean_segment = |segment: &str| -> String {
+        if !has(&F_BANG_BRACKET, segment) {
+            return segment.to_owned();
+        }
+        let s = DOUBLE_ALT.replace_all(segment, "$1");
+        let s = EMPTY_IMAGE.replace_all(&s, "");
+        strip_extra_image_parens(&s)
+    };
+    let bytes = text.as_bytes();
+    if memchr::memchr(b'`', bytes).is_none() {
+        return clean_segment(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut prose_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = memchr::memchr(b'`', &bytes[i..]) else {
+            break;
+        };
+        let tick_start = i + rel;
+        let mut ticks = 0;
+        while tick_start + ticks < bytes.len() && bytes[tick_start + ticks] == b'`' {
+            ticks += 1;
+        }
+        // Locate exact matching closing backtick run (without crossing a blank line).
+        let mut search = tick_start + ticks;
+        let mut close_end = None;
+        while search < bytes.len() {
+            let Some(r) = memchr::memchr(b'`', &bytes[search..]) else {
+                break;
+            };
+            let pos = search + r;
+            if text[tick_start + ticks..pos].contains("\n\n") {
+                break;
+            }
+            let mut run = 0;
+            while pos + run < bytes.len() && bytes[pos + run] == b'`' {
+                run += 1;
+            }
+            if run == ticks {
+                close_end = Some(pos + run);
+                break;
+            }
+            search = pos + run;
+        }
+        if let Some(end) = close_end {
+            out.push_str(&clean_segment(&text[prose_start..tick_start]));
+            out.push_str(&text[tick_start..end]);
+            prose_start = end;
+            i = end;
+        } else {
+            i = tick_start + ticks;
+        }
+    }
+    out.push_str(&clean_segment(&text[prose_start..]));
+    out
+}
 static SLIDE: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^<!--\s*Slide\s+(number:\s*)?\d+\s*-->"));
 static DELIMITER_ROW: LazyLock<Regex> =
@@ -555,20 +666,19 @@ impl<'a> Literals<'a> {
         if ranges.is_empty() {
             return (Self { blocks: Vec::new() }, Cow::Borrowed(source));
         }
-        let delimiter = if has(&F_NONCHAR_LEAD, source) {
-            let mut counts = [0usize; 32];
-            for ch in source.chars() {
-                if (0xfdd0..=0xfdef).contains(&(ch as u32)) {
-                    counts[ch as usize - 0xfdd0] += 1;
-                }
+        // Pick a fixed-size collision-free sentinel prefix so marker length
+        // stays O(1) even when input contains many U+FDD0..=U+FDEF characters.
+        let mut nonce = 0u64;
+        let prefix = loop {
+            let candidate = if nonce == 0 {
+                "\u{fdd0}markitai-protected-fenced-literal-block-".to_owned()
+            } else {
+                format!("\u{fdd0}markitai-protected-fenced-literal-block-{nonce:x}-")
+            };
+            if !source.contains(&candidate) {
+                break candidate;
             }
-            let (index, count) = counts.iter().enumerate().min_by_key(|(_, n)| **n).unwrap();
-            char::from_u32(0xfdd0 + index as u32)
-                .unwrap()
-                .to_string()
-                .repeat(count + 1)
-        } else {
-            "\u{fdd0}".to_owned()
+            nonce += 1;
         };
         let protected_bytes: usize = ranges.iter().map(|r| r.len()).sum();
         let mut blocks = Vec::with_capacity(ranges.len());
@@ -577,8 +687,7 @@ impl<'a> Literals<'a> {
         let mut offset = 0;
         for (index, range) in ranges.into_iter().enumerate() {
             // Longer than a footer candidate and free of Markdown syntax.
-            let marker =
-                format!("{delimiter}markitai-protected-fenced-literal-block-{index}{delimiter}");
+            let marker = format!("{prefix}{index}\u{fdd0}");
             masked.push_str(&source[offset..range.start]);
             masked.push_str(&marker);
             blocks.push((marker, &source[range.clone()]));
@@ -699,9 +808,7 @@ pub(crate) fn normalize(source: &str) -> String {
             text = Cow::Owned(PLACEHOLDER.replace_all(&text, "").into_owned());
         }
         if has(&F_BANG_BRACKET, &text) {
-            text = Cow::Owned(DOUBLE_ALT.replace_all(&text, "$1").into_owned());
-            text = Cow::Owned(EMPTY_IMAGE.replace_all(&text, "").into_owned());
-            text = Cow::Owned(EXTRA_PAREN.replace_all(&text, "$1").into_owned());
+            text = Cow::Owned(clean_images_outside_inline_code(&text));
         }
         match without_stray_delimiters(&text) {
             Cow::Borrowed(_) => text,

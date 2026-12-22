@@ -43,14 +43,22 @@ pub(super) enum Mutation {
     },
 }
 impl Store {
-    pub fn new(base: Value, mut source: SettingsSource) -> ApiResult<Self> {
+    pub fn new(base: Value, source: SettingsSource) -> ApiResult<Self> {
+        let raw_bytes = read(&source.path)?;
+        Self::from_raw(base, source, raw_bytes)
+    }
+
+    pub fn from_raw(
+        base: Value,
+        mut source: SettingsSource,
+        raw_bytes: Option<Vec<u8>>,
+    ) -> ApiResult<Self> {
         if !source.path.is_absolute() {
             source.path = std::env::current_dir()
                 .map_err(|_| failure())?
                 .join(&source.path);
         }
-        let raw = read(&source.path)?;
-        let raw = parse(raw.as_deref())?;
+        let raw = parse(raw_bytes.as_deref())?;
         let models = list(&raw, "model_list")
             .unwrap_or_else(|| list(&base, "model_list").unwrap_or_default());
         let providers =
@@ -59,6 +67,9 @@ impl Store {
             v.pointer("/llm/model_list").is_some() || v.pointer("/llm/providers").is_some()
         });
         let mut written = raw.clone();
+        if source.origin == PROJECT {
+            markitai_core::config::seal_project_models(&mut written);
+        }
         if let Some(overrides) = source.overrides.clone() {
             markitai_core::config::merge(&mut written, overrides);
         }
@@ -720,29 +731,37 @@ fn durability_unknown() -> ApiError {
         "Configuration was written and activated, but directory durability could not be confirmed; reload settings before another change",
     )
 }
-/// The service's configuration as the user wrote it (file and overrides),
-/// before defaults are filled in.
-pub(in crate::server) fn load_written(source: &SettingsSource) -> ApiResult<Value> {
-    let bytes = read(&source.path)?;
-    let mut value = parse(bytes.as_deref())?;
-    if let Some(overrides) = source.overrides.clone() {
-        markitai_core::config::merge(&mut value, overrides);
-    }
-    Ok(value)
+/// Single immutable startup read of a service's configuration so base,
+/// written consent and store initialization derive from identical file bytes.
+pub(crate) struct StartupSnapshot {
+    pub cfg: Value,
+    pub written: Value,
+    pub raw_bytes: Option<Vec<u8>>,
 }
 
-pub(in crate::server) fn load_base(source: &SettingsSource) -> ApiResult<Value> {
-    let bytes = read(&source.path)?;
-    let mut value = parse(bytes.as_deref())?;
+pub(in crate::server) fn load_startup(source: &SettingsSource) -> ApiResult<StartupSnapshot> {
+    let raw_bytes = read(&source.path)?;
+    let mut written = parse(raw_bytes.as_deref())?;
     if source.origin == PROJECT {
-        for note in markitai_core::config::seal_project_models(&mut value) {
+        for note in markitai_core::config::seal_project_models(&mut written) {
             eprintln!("{note}");
         }
     }
     if let Some(overrides) = source.overrides.clone() {
-        markitai_core::config::merge(&mut value, overrides);
+        markitai_core::config::merge(&mut written, overrides);
     }
-    markitai_core::config::normalize(&value).map_err(|_| invalid("invalid service configuration"))
+    let cfg = markitai_core::config::normalize(&written)
+        .map_err(|_| invalid("invalid service configuration"))?;
+    Ok(StartupSnapshot {
+        cfg,
+        written,
+        raw_bytes,
+    })
+}
+
+#[cfg(test)]
+pub(in crate::server) fn load_base(source: &SettingsSource) -> ApiResult<Value> {
+    Ok(load_startup(source)?.cfg)
 }
 fn list(value: &Value, key: &str) -> Option<Vec<Value>> {
     value.get("llm")?.get(key)?.as_array().cloned()
@@ -879,15 +898,42 @@ fn save_bytes_with_sync(
             failure()
         }
     })?;
+    let directory = staged.directory().to_owned();
+    let lock_name = format!(
+        ".{}.lock",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("markitai.json")
+    );
+    let lock_path = directory.join(lock_name);
+    markitai_core::output::check_path(&lock_path, false).map_err(|_| failure())?;
+    let mut lock_options = std::fs::OpenOptions::new();
+    lock_options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options.mode(0o600);
+    }
+    let lock = markitai_core::platform::open_no_follow(&lock_options, &lock_path)
+        .map_err(|_| failure())?;
+    lock.lock().map_err(|_| failure())?;
     if read(path)?.as_deref() != original {
+        let _ = lock.unlock();
         return Err(ApiError::new(
             409,
             "config_changed",
             "Configuration changed during save; reload settings",
         ));
     }
-    let directory = staged.directory().to_owned();
-    staged.publish().map_err(|_| failure())?;
+    staged.publish().map_err(|_| {
+        let _ = lock.unlock();
+        failure()
+    })?;
+    let _ = lock.unlock();
     // The rename has committed. A later sync failure cannot truthfully roll back memory.
     Ok(sync(&directory).is_ok())
 }

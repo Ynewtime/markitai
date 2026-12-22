@@ -319,12 +319,15 @@ fn image_bytes(
 struct GraphicsState {
     render_mode: i64,
     font_size: f32,
+    /// Horizontal text scaling (`Tz`, percent; PDF default 100.0).
+    horiz_scale: f32,
     /// Area scale (square root of the determinant) of the transformation
     /// in force and of the text matrix: a producer that sets `1 Tf` and
     /// scales with `Tm` (Quartz) or `cm` still prints at the product.
     ctm_scale: f32,
     text_scale: f32,
     matrix: [f32; 6],
+    text_matrix: [f32; 6],
     fill: Option<[u8; 3]>,
     white_fill: bool,
     white_stroke: bool,
@@ -340,9 +343,11 @@ impl Default for GraphicsState {
         Self {
             render_mode: 0,
             font_size: 12.0,
+            horiz_scale: 100.0,
             ctm_scale: 1.0,
             text_scale: 1.0,
             matrix: sanitize::contrast::IDENTITY,
+            text_matrix: sanitize::contrast::IDENTITY,
             fill: Some([0; 3]),
             white_fill: false,
             white_stroke: false,
@@ -356,6 +361,19 @@ impl Default for GraphicsState {
 }
 
 impl GraphicsState {
+    fn effective_min_axis_size(self) -> f32 {
+        let combined = geometry::concat_matrix(self.matrix, self.text_matrix);
+        if combined.iter().take(4).all(|v| v.is_finite()) {
+            let x_axis = combined[0].hypot(combined[1]);
+            let y_axis = combined[2].hypot(combined[3]);
+            let x_size = (self.font_size * x_axis * (self.horiz_scale / 100.0)).abs();
+            let y_size = (self.font_size * y_axis).abs();
+            x_size.min(y_size)
+        } else {
+            (self.font_size * self.ctm_scale * self.text_scale * (self.horiz_scale / 100.0)).abs()
+        }
+    }
+
     fn suspicious(self) -> Option<&'static str> {
         if matches!(self.render_mode, 3 | 7) {
             Some(INVISIBLE_RENDERING)
@@ -366,7 +384,9 @@ impl GraphicsState {
                 && self.stroke_alpha <= 0.01)
         {
             Some("transparent text graphics state")
-        } else if (self.font_size * self.ctm_scale * self.text_scale).abs() <= 1.0 {
+        } else if (self.font_size * self.ctm_scale * self.text_scale).abs() <= 1.0
+            || self.effective_min_axis_size() <= 1.0
+        {
             Some("text at one point or smaller")
         } else if (matches!(self.render_mode, 0 | 4) && self.white_fill)
             || (matches!(self.render_mode, 1 | 5) && self.white_stroke)

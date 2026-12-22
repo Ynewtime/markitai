@@ -803,12 +803,6 @@ pub(super) async fn snapshot(
     ))
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RenameBody {
-    label: Option<String>,
-}
-
 /// `PATCH /api/jobs/{job_id}`: set or clear a submission's display label.
 /// Persists the updated metadata atomically and returns the updated JobSnapshot.
 pub(super) async fn rename(
@@ -839,27 +833,73 @@ pub(super) async fn rename(
             "renaming a job must use application/json",
         ));
     }
-    let body: RenameBody = serde_json::from_slice(&bytes)
+    let raw_body: Value = serde_json::from_slice(&bytes)
         .map_err(|_| ApiError::new(422, "invalid_json", "expected {\"label\": string | null}"))?;
-    let next_label = match body.label {
-        None => None,
-        Some(raw) => super::types::label(&raw).ok_or_else(invalid_label)?,
+    let object = raw_body
+        .as_object()
+        .filter(|map| map.len() == 1 && map.contains_key("label"))
+        .ok_or_else(|| ApiError::new(422, "invalid_json", "expected {\"label\": string | null}"))?;
+    let next_label = match object.get("label") {
+        Some(Value::Null) => None,
+        Some(Value::String(raw)) => super::types::label(raw).ok_or_else(invalid_label)?,
+        _ => {
+            return Err(ApiError::new(
+                422,
+                "invalid_json",
+                "expected {\"label\": string | null}",
+            ));
+        }
     };
     let job = registered(&state, &id).await?;
+    let registry_state = state.clone();
+    let job_id = id.clone();
     let snapshot = crate::task::blocking(move || -> ApiResult<Value> {
-        let mut data = job.data.lock().unwrap();
-        let prior = std::mem::replace(&mut data.label, next_label);
-        if let Err(error) = store::persist(&job.folder, &data) {
-            data.label = prior;
-            return Err(ApiError::new(
+        let _access = job.access.lock().unwrap();
+        if !registry_state
+            .jobs
+            .lock()
+            .unwrap()
+            .get(&job_id)
+            .is_some_and(|known| Arc::ptr_eq(known, &job))
+        {
+            return Err(ApiError::new(404, "job_not_found", "job not found"));
+        }
+        {
+            let data = job.data.lock().unwrap();
+            if data.persistence_error.is_some() {
+                return Err(ApiError::new(
+                    500,
+                    "persistence_failed",
+                    "job metadata is in a recovery-required state; restart before editing",
+                ));
+            }
+        }
+        match store::persist_label(&job.folder, next_label.as_deref()) {
+            Ok(store::LabelPersist::Replaced { synced }) => {
+                let mut data = job.data.lock().unwrap();
+                data.label = next_label;
+                let snapshot = data.snapshot();
+                drop(data);
+                let _ = job.events.send(("snapshot", snapshot.clone()));
+                if !synced {
+                    return Err(ApiError::new(
+                        500,
+                        "persistence_failed",
+                        "job label was saved, but directory durability could not be confirmed",
+                    ));
+                }
+                Ok(snapshot)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                registry_state.jobs.lock().unwrap().remove(&job_id);
+                Err(ApiError::new(404, "job_not_found", "job not found"))
+            }
+            Err(error) => Err(ApiError::new(
                 500,
                 "persistence_failed",
                 format!("could not save job metadata: {error}"),
-            ));
+            )),
         }
-        let snapshot = data.snapshot();
-        let _ = job.events.send(("snapshot", snapshot.clone()));
-        Ok(snapshot)
     })
     .await
     .map_err(ApiError::internal)??;

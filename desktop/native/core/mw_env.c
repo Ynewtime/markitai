@@ -554,15 +554,18 @@ static uint64_t fnv1a_update(uint64_t h, const void *data, size_t len) {
     return h;
 }
 
-/* Digest inherited desktop-session proxy and TLS CA variables (e.g. from
- * systemd environment.d, Hyprland/GNOME/KDE sessions or launchctl setenv) so
- * changing or clearing them invalidates env-cache.json on relaunch even when
- * shell startup files were not edited. */
+/* Digest inherited desktop-session proxy, TLS CA, locale and Markitai runtime
+ * variables (e.g. from systemd environment.d, Hyprland/GNOME/KDE sessions or
+ * launchctl setenv) so changing or clearing them invalidates env-cache.json on
+ * relaunch even when shell startup files were not edited. */
 static uint64_t inherited_net_env_hash(const mw_env_t *base) {
     static const char *const keys[] = {
         "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
         "https_proxy", "http_proxy", "all_proxy", "no_proxy",
         "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "PATH", "LANG", "LC_ALL", "LC_CTYPE",
+        "MARKITAI_HOME", "MARKITAI_NO_REMOTE_FETCH",
+        "MARKITAI_OCR_BACKEND", "MARKITAI_BROWSER_PATH",
     };
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
@@ -578,6 +581,54 @@ static uint64_t inherited_net_env_hash(const mw_env_t *base) {
         h = fnv1a_update(h, "\0", 1);
     }
     return h;
+}
+
+static bool contains_ci_substr(const char *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hay_len < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay_len; i++) {
+        bool match = true;
+        for (size_t j = 0; j < nlen; j++) {
+            if (toupper((unsigned char)hay[i + j]) != toupper((unsigned char)needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+/* Refuse to persist env-cache.json whenever the login shell environment
+ * carries secret-bearing variables (API keys, tokens, passwords, cookies,
+ * auth headers or private keys). The live child still receives the fresh
+ * shell environment in memory, without writing plaintext credentials to disk. */
+static bool is_sensitive_env_entry(const char *kv) {
+    if (!kv) return false;
+    const char *eq = strchr(kv, '=');
+    size_t klen = eq ? (size_t)(eq - kv) : strlen(kv);
+    if (klen == 0) return false;
+    static const char *const markers[] = {
+        "_KEY", "_TOKEN", "_SECRET", "_PASS",
+        "CREDENTIAL", "COOKIE", "AUTH", "PRIVATE",
+        "APIKEY", "ACCESS_ID", "SESSION_ID", "BEARER",
+    };
+    for (size_t i = 0; i < sizeof(markers) / sizeof(markers[0]); i++) {
+        if (contains_ci_substr(kv, klen, markers[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool env_has_sensitive_entries(const mw_env_t *env) {
+    if (!env) return false;
+    for (size_t i = 0; i < env->count; i++) {
+        if (is_sensitive_env_entry(env->items[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static char *shell_fingerprint(const mw_env_t *base, const char *home) {
@@ -645,12 +696,15 @@ static bool read_env_cache(const char *path, const char *shell, const char *home
 
     int ver = 0;
     char c_shell[512], c_home[1024], c_key[2048];
-    bool ok = mw_json_get_int(buf, "version", &ver) && ver == 1 &&
+    bool ok = mw_json_get_int(buf, "version", &ver) && ver == 2 &&
               mw_json_get_string(buf, "shell", c_shell, sizeof(c_shell)) && strcmp(c_shell, shell) == 0 &&
               mw_json_get_string(buf, "home", c_home, sizeof(c_home)) && strcmp(c_home, home) == 0 &&
               mw_json_get_string(buf, "key", c_key, sizeof(c_key)) && strcmp(c_key, key) == 0;
     if (!ok) {
         free(buf);
+        if (ver == 1) {
+            (void)unlink(path);
+        }
         return false;
     }
     char **items = NULL;
@@ -663,14 +717,19 @@ static bool read_env_cache(const char *path, const char *shell, const char *home
     out->items = items;
     out->count = count;
     const char *p = mw_env_get(out, "PATH");
-    if (!p || !p[0]) {
+    if (!p || !p[0] || env_has_sensitive_entries(out)) {
         mw_env_free(out);
+        (void)unlink(path);
         return false;
     }
     return true;
 }
 
 static void write_env_cache(const char *path, const char *shell, const char *home, const char *key, const mw_env_t *env) {
+    if (env_has_sensitive_entries(env)) {
+        (void)unlink(path);
+        return;
+    }
     char dir[1024];
     snprintf(dir, sizeof(dir), "%s", path);
     char *slash = strrchr(dir, '/');
@@ -680,7 +739,7 @@ static void write_env_cache(const char *path, const char *shell, const char *hom
     }
     mw_buf_t b;
     mw_buf_init(&b);
-    mw_buf_append_str(&b, "{\"version\":1,\"shell\":");
+    mw_buf_append_str(&b, "{\"version\":2,\"shell\":");
     mw_buf_append_json_escaped(&b, shell);
     mw_buf_append_str(&b, ",\"home\":");
     mw_buf_append_json_escaped(&b, home);

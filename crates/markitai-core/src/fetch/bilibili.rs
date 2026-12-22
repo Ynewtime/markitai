@@ -278,10 +278,16 @@ fn video_script_from(origin: &str, url: &Url) -> Option<String> {
         .get("pages")
         .and_then(Value::as_array)
         .and_then(|pages| {
-            pages
-                .get(page.saturating_sub(1) as usize)
-                .or_else(|| pages.first())
+            let idx = page.saturating_sub(1) as usize;
+            if page <= 1 {
+                pages.get(idx).or_else(|| pages.first())
+            } else {
+                pages.get(idx)
+            }
         });
+    if page > 1 && page_info.is_none() {
+        return None;
+    }
     let cid = page_info.and_then(|p| p.get("cid")).and_then(Value::as_u64);
     let part = page_info
         .and_then(|p| p.get("part"))

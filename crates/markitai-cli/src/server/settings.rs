@@ -18,7 +18,8 @@ pub(super) use me::ROUTES as USER_ROUTES;
 pub(super) use me::routes as user_routes;
 use serde_json::Value;
 use std::path::PathBuf;
-pub(super) use store::{Store, load_base, load_written};
+pub(crate) use store::StartupSnapshot;
+pub(super) use store::{Store, load_startup};
 pub(super) use users::{Users, capabilities as user_capabilities, conversion_config};
 pub(super) use views::llm_capabilities;
 

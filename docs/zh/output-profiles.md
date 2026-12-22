@@ -83,6 +83,7 @@ resource: report.pdf
 generated:
   by: markitai/2.0.0
   at: '2026-08-25T01:42:13Z'
+word_count: 1842
 ---
 ```
 

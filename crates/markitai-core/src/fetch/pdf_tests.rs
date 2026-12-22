@@ -192,6 +192,7 @@ fn response(mime: &str, path: &str, bytes: Vec<u8>) -> StaticResponse {
         mime: mime.into(),
         etag: None,
         last_modified: None,
+        cacheable: true,
         bytes,
     }
 }

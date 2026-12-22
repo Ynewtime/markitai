@@ -413,7 +413,7 @@ impl Cache {
         transaction.execute("INSERT INTO fetch_cache (key,url,content,strategy_used,title,final_url,metadata,created_at,accessed_at,size_bytes,etag,last_modified,screenshot_path,static_content,browser_content) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?11,NULL,NULL,NULL)",
             // The key identifies the page; the address column is only a
             // label, so it keeps no credentials.
-            params![key,crate::output::redact_url(url),entry.content,entry.strategy_used,entry.title,entry.final_url,metadata,timestamp,size,entry.etag,entry.last_modified])?;
+            params![key,crate::output::redact_url(url),entry.content,entry.strategy_used,entry.title,entry.final_url.as_deref().map(crate::output::redact_url),metadata,timestamp,size,entry.etag,entry.last_modified])?;
         transaction.commit()?;
         Ok(())
     }

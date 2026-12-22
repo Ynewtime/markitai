@@ -685,7 +685,7 @@ pub(super) fn try_extract_issue_raw(source: &str, base: &Url) -> Result<Option<A
     let mut result = thread(&post, header, &text, Some(base));
     result.markdown.push_str(&thread_comments);
     // Match DOM path metadata: populate `canonical_url` and `description` when present in `<head>`.
-    let head = &source[..source.len().min(32 * 1024)];
+    let head = &source[..source.floor_char_boundary(source.len().min(32 * 1024))];
     if !result.metadata.contains_key("canonical_url")
         && let Some(canon) = extract_head_link_canonical(head, base)
     {

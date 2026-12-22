@@ -460,6 +460,9 @@ async fn convert_one(
     };
     let mut cfg = cfg;
     cfg["output"]["filename"] = json!(format!("{base}.md"));
+    let explicit_remote_consent = cfg
+        .pointer("/fetch/_remote_consent_explicit")
+        .and_then(Value::as_bool);
     let json_cfg = json!({"output":{"format":cfg["output"]["format"].clone()}});
     // A URL item keeps the page it was converted from, for Compare.
     let snapshots = job.folder.join("snapshots");
@@ -486,6 +489,7 @@ async fn convert_one(
             // and it uses no remote service (defuddle.md, Jina, Cloudflare).
             public_only,
             remote_services_refused: public_only,
+            explicit_remote_consent,
         };
         match kept_id.filter(|_| create_private_dir(&snapshots).is_ok()) {
             Some(item_id) => {

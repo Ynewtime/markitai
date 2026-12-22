@@ -20,6 +20,19 @@ pub(in crate::server) struct Trusted(pub bool);
 #[derive(Clone)]
 pub(super) struct TokenGeneration(pub tokio::sync::watch::Receiver<u64>);
 
+/// Snapshot of `Tickets` generation observed BEFORE authentication so a
+/// concurrent token rotation/revocation prevents stale download ticket issuance.
+#[derive(Clone, Copy)]
+pub(super) struct TicketGeneration(pub u64);
+
+/// Whether the request carries any reverse-proxy forwarding header.
+pub(in crate::server) fn has_forwarding_headers(headers: &axum::http::HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        let s = name.as_str();
+        s == "forwarded" || s == "x-real-ip" || s.starts_with("x-forwarded-")
+    })
+}
+
 /// Who an API request acts for, resolved once by [`guard`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Principal {
@@ -300,9 +313,7 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0.ip());
-    let forwarded = ["forwarded", "x-forwarded-for", "x-real-ip"]
-        .iter()
-        .any(|name| request.headers().contains_key(*name));
+    let forwarded = has_forwarding_headers(request.headers());
     let loopback = !forwarded && peer.is_some_and(|ip| ip.to_canonical().is_loopback());
     let header = request
         .headers()
@@ -325,6 +336,7 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
     // Subscribe BEFORE checking credentials so a concurrent token rotation or
     // user-token revocation is guaranteed to trigger `has_changed()` in handlers.
     let token_generation = state.token_generation.subscribe();
+    let ticket_generation = state.tickets.generation();
     let token = state.token();
     let presented: Vec<&str> = [header.as_deref(), query.as_deref()]
         .into_iter()
@@ -483,6 +495,9 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
     request
         .extensions_mut()
         .insert(TokenGeneration(token_generation));
+    request
+        .extensions_mut()
+        .insert(TicketGeneration(ticket_generation));
     next.run(request).await
 }
 
@@ -1204,5 +1219,36 @@ mod router_tests {
                 .contains("requires loopback or token")
         );
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn any_x_forwarded_or_real_ip_header_blocks_loopback_trust() {
+        let temp = tempfile::tempdir().unwrap();
+        let auth_router = app(temp.path(), Some("secret-token"));
+        let open_router = app(temp.path(), None);
+        let peer = "127.0.0.1:4321";
+        for (name, val) in [
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "example.com"),
+            ("x-real-ip", "203.0.113.9"),
+            ("forwarded", "for=203.0.113.9"),
+        ] {
+            checked(
+                auth_router.clone(),
+                request("GET", "/api/probe", peer, &[(name, val)], ""),
+                401,
+            )
+            .await;
+            let probe = checked(
+                open_router.clone(),
+                request("GET", "/api/probe", peer, &[(name, val)], ""),
+                200,
+            )
+            .await;
+            assert_eq!(
+                probe["trusted"], false,
+                "header {name} must untrust loopback"
+            );
+        }
     }
 }

@@ -63,7 +63,9 @@ fn a_vision_reader_goes_when_its_input_closes() {
         .output()
         .unwrap();
     assert!(done.status.success(), "{done:?}");
-    assert!(done.stdout.is_empty(), "{done:?}");
+    // The reader announces readiness with the 9-byte READY frame before
+    // entering its request loop, then exits cleanly when stdin closes.
+    assert_eq!(done.stdout, [0, 0, 0, 0, 0, 0, 0, 0, 4], "{done:?}");
 }
 
 /// A stopped process is to the program what a stopped request is: work and no CPU.

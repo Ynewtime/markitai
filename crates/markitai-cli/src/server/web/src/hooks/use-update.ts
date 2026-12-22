@@ -99,9 +99,11 @@ export function useUpdate({
   const [now, setNow] = useState(() => Date.now());
   const loadedBuild = useRef<string | null>(null);
   const loadedVersion = useRef<string | null>(null);
+  const ackVersion = useRef<string | null>(null);
   if (caps && loadedBuild.current === null) {
     loadedBuild.current = buildOf(caps);
     loadedVersion.current = caps.update?.current ?? null;
+    ackVersion.current = loadedVersion.current;
   }
   // The server reports the installed version as soon as it is installed; the page keeps saying
   // the one it runs on until it has reconnected.
@@ -134,7 +136,7 @@ export function useUpdate({
       setCheckedOverride(undefined);
       setStatus(next);
       // A restart can be quicker than a poll: another version answering is the same news.
-      if (next.state === "restarting" || (loadedVersion.current !== null && next.current !== null && next.current !== loadedVersion.current)) setReconnecting(true);
+      if (next.state === "restarting" || (ackVersion.current !== null && next.current !== null && next.current !== ackVersion.current)) setReconnecting(true);
       return next;
     } catch (error) {
       if (checkBusy.current || checkEpoch.current !== epoch) return null;
@@ -244,6 +246,7 @@ export function useUpdate({
             }
             handlers.current.onReloadOffer(target);
           }
+          ackVersion.current = target;
           setReconnectedTo(target);
           setReconnecting(false);
           setOpen(false);

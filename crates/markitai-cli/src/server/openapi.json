@@ -4,7 +4,7 @@
     "title": "Markitai service API",
     "version": "set from the build when served",
     "summary": "Convert files and URLs to Markdown, manage saved jobs and model settings.",
-    "description": "The REST API of `markitai serve`. By default every API client, including loopback clients, sends the startup token as `Authorization: Bearer` (preferred) or `?token=`. Anonymous access in the security alternatives applies only when started with `--no-auth`; settings and URL conversion then remain restricted to direct loopback peers without forwarding headers. An admin may create user tokens (`/api/access-tokens`): a user token admits every route except the settings and the token routes (403 `settings_forbidden`), and its holder sees only the jobs it created (any other job is 404 `job_not_found`). Designated downloads can use a single-use ticket. Every error body is `{detail, code, reason}`; present text by `reason`, then `code`. See docs/serve-reference.md, docs/service-settings.md and docs/provider-management.md for the contracts this document summarizes.",
+    "description": "The REST API of `markitai serve`. By default every API client, including loopback clients, sends the startup token as `Authorization: Bearer` (preferred) or `?token=`. Anonymous access in the security alternatives applies only when started with `--no-auth`; settings, update, and URL conversion then remain restricted to direct loopback peers without forwarding headers. An admin may create user tokens (`/api/access-tokens`): a user token admits every route except the settings, token, and update routes (403 `settings_forbidden`), and its holder sees only the jobs it created (any other job is 404 `job_not_found`). Designated downloads can use a single-use ticket. Every error body is `{detail, code, reason}`; present text by `reason`, then `code`. See docs/serve-reference.md, docs/service-settings.md and docs/provider-management.md for the contracts this document summarizes.",
     "license": { "name": "MITNC-1.0", "identifier": "LicenseRef-MITNC-1.0" }
   },
   "servers": [{ "url": "/", "description": "The service that serves this document" }],
@@ -336,7 +336,8 @@
         "responses": {
           "200": { "description": "Document", "content": { "application/json": { "schema": { "type": "object", "required": ["schema_version"], "properties": { "schema_version": { "type": "string" } } } } } },
           "401": { "$ref": "#/components/responses/Error" },
-          "404": { "$ref": "#/components/responses/Error" }
+          "404": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" }
         }
       }
     },
@@ -1058,7 +1059,7 @@
         "summary": "The user's own weight for a model the admin shares",
         "description": "Body exactly `{expected_revision, weight}` (`weight` a whole number from 0 to 100 or null, else 422 `invalid_weight`; another key: 422 `invalid_settings_request`; not JSON: 422 `json_required` / `invalid_json`). `{id}` must be a shared model users see now (`SharedModel.id`), else 404 `settings_entry_missing`, nothing saved. A weight equal to the admin's, or null, removes the user's override; 0 turns that shared model off for this user only. Kept in the user's own file as `shared_weights`; the admin's view and routing do not change. Stale `expected_revision`: 409 with `detail` `{code: \"stale_revision\", current_revision}`. Only for a user token (403 `user_token_required`). `Cache-Control: no-store`.",
         "parameters": [{ "name": "id", "in": "path", "required": true, "description": "A `SharedModel.id` from `GET /api/me/models`", "schema": { "type": "string" } }],
-        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["expected_revision", "weight"], "additionalProperties": false, "properties": { "expected_revision": { "type": "string" }, "weight": { "type": ["integer", "null"], "minimum": 0 } } } } } },
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["expected_revision", "weight"], "additionalProperties": false, "properties": { "expected_revision": { "type": "string" }, "weight": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 } } } } } },
         "responses": { "200": { "$ref": "#/components/responses/UserModels" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "413": { "$ref": "#/components/responses/Error" }, "422": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" } }
       }
     },
@@ -1351,7 +1352,7 @@
         "type": "object",
         "required": ["path", "origin", "exists", "revision", "text", "masked", "problem", "read_only"],
         "properties": {
-          "path": { "type": "string", "description": "As `SettingsView.config_path`" },
+          "path": { "type": ["string", "null"], "description": "As `SettingsView.config_path`; null for user-scoped config (`/api/me/config`)" },
           "origin": { "type": "string", "description": "As `SettingsView.config_origin`" },
           "exists": { "type": "boolean" },
           "revision": { "type": "string", "description": "`sha256:` and the hex SHA-256 of the file's bytes; `absent` when there is no file" },

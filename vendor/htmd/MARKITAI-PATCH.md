@@ -215,6 +215,11 @@ tree construction rules `TreeWriter` follows are unchanged in 0.40. In the
 isolated copy the suite passes with the same 117 tests as before the move.
 
 
+- `src/element_handler/list.rs` and `src/element_handler/table.rs`: ordered-list
+  start index parsing clamps negative and overflowing values to a safe unsigned
+  start instead of panicking on `usize::MAX`, and table rendering checks column
+  span bounds when building alignment rows and cell pipes.
+
 ## Its own workspace
 
 `Cargo.toml` ends with an empty `[workspace]` table, marked `markitai`, so this

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildControlPoints, focusOffset, mapScrollTop, placeCollapsedGroup, syncScrollTop } from "./compare-sync.ts";
+import { normalizeJobLabel } from "../api/client.ts";
+import { buildControlPoints, focusOffset, mapScrollTop, placeCollapsedGroup, syncBidirectionalScrollTop, syncScrollTop } from "./compare-sync.ts";
 
 test("pins top and bottom endpoints exactly", () => {
   const src = { top: 0, max: 2000, height: 600 };
@@ -109,4 +110,33 @@ test("spreads collapsed <details> anchors across the visible summary bounds", ()
   // Right scrolling inside the expanded block holds the left pane on the collapsed <details>.
   const leftMid = syncScrollTop({ ...dst, top: 7000 }, { ...src, top: 0 }, dstA, srcA);
   assert.ok(leftMid >= 1000 && leftMid <= 1030, `expected leftMid in [1000, 1030], got ${leftMid}`);
+});
+
+test("syncBidirectionalScrollTop uses one canonical chain so reversing direction does not jump on crossed anchors", () => {
+  const height = 600;
+  const f = focusOffset(height);
+  const orig = { top: 0, max: 3000, height };
+  const md = { top: 0, max: 3000, height };
+  // Anchors a and b cross (different tie order in forward vs reverse LNDS without a canonical chain).
+  const origA = [
+    { id: "a", top: 400 + f },
+    { id: "b", top: 1200 + f },
+  ];
+  const mdA = [
+    { id: "a", top: 1200 + f },
+    { id: "b", top: 400 + f },
+  ];
+  const mappedMd = syncBidirectionalScrollTop("original", { ...orig, top: 400 }, md, origA, mdA);
+  const backOrig = syncBidirectionalScrollTop("markdown", orig, { ...md, top: mappedMd }, origA, mdA);
+  assert.ok(Math.abs(backOrig - 400) <= 1, `expected roundtrip near 400, got ${backOrig} (mappedMd=${mappedMd})`);
+});
+
+test("normalizeJobLabel counts Unicode code points and never splits surrogate pairs", () => {
+  const sixtyOneEmoji = "😀".repeat(61); // 122 UTF-16 code units, 61 Unicode code points
+  assert.equal(normalizeJobLabel(sixtyOneEmoji), sixtyOneEmoji);
+  const oneTwentyOneEmoji = "😀".repeat(121);
+  const trimmed = normalizeJobLabel(oneTwentyOneEmoji);
+  assert.ok(trimmed !== null);
+  assert.equal([...trimmed].length, 120);
+  assert.equal(trimmed, "😀".repeat(120));
 });

@@ -296,6 +296,20 @@ pub(crate) fn install_managed() -> Result<PathBuf> {
     let root = config::home().join("browsers/native");
     private_directory(&root)?;
     let _lock = lock(&root)?;
+    // Stored-data rule (docs/versioning.md): never overwrite a newer schema's receipt.
+    let receipt_path = root.join("current.json");
+    if let Ok(bytes) = fs::read(&receipt_path)
+        && let Ok(existing) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && existing
+            .get("schema")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|schema| schema > 1)
+    {
+        return Err(Error::Conversion(format!(
+            "Failed to install browser: {} was written by a newer markitai version and was left unchanged",
+            receipt_path.display()
+        )));
+    }
     let client = crate::proxy::http_api(
         crate::trust::client_builder()
             .connect_timeout(Duration::from_secs(15))

@@ -86,10 +86,11 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     let mut failed = 0usize;
     // One budget for the workbook, so sheets cannot multiply the cap.
     let mut slots = 0u64;
+    let mut text_bytes = 0u64;
     let mut pictures = crate::formats::ppt::pictures::Bank::read(&globals.drawing_group, &[])?;
     let mut hidden = super::xlsx::HiddenCells::default();
     for sheet in &visible {
-        let Some(content) = read_sheet(&data, &globals, sheet.offset, &mut records)? else {
+        let Some(content) = read_sheet(&data, &globals, sheet.offset, &mut records, &mut text_bytes)? else {
             log::warn!("skipping unreadable sheet {:?}", sheet.name);
             failed += 1;
             continue;
@@ -534,6 +535,7 @@ fn read_sheet(
     globals: &Globals,
     offset: usize,
     records: &mut u64,
+    text_bytes: &mut u64,
 ) -> Result<Option<SheetContent>, ConvertError> {
     let Some((rec_type, body, mut pos)) = record_at(data, offset) else {
         return Ok(None);
@@ -604,6 +606,7 @@ fn read_sheet(
                 {
                     match globals.sst.get(isst as usize) {
                         Some(text) => {
+                            super::xlsx::charge_cell_text(text_bytes, text.len())?;
                             put(&mut out, row, col, format_as_text(globals.format(ixfe), text));
                         }
                         None => log::debug!("shared string index {isst} out of range"),

@@ -16,6 +16,7 @@
 // checks everything listed, or clears once everything is.
 import { memo } from "preact/compat";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { normalizeJobLabel } from "../api/client.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { checkState, deletable, isGroup, jobKey, navigationOrder, presetOf, submissionLabel, type CheckState, type Submission } from "../lib/conversions.ts";
 import { fmtClock } from "../lib/format.ts";
@@ -191,11 +192,14 @@ export function ConversionList({
   const root = useRef<HTMLUListElement>(null);
   const renameInput = useRef<HTMLInputElement>(null);
   const renameSettled = useRef(false);
+  const renameEpoch = useRef(0);
   const [editingJob, setEditingJob] = useState<string | null>(null);
   const [draftLabel, setDraftLabel] = useState("");
   const [savingRename, setSavingRename] = useState(false);
 
   const startRename = (jobId: string, current: string | null) => {
+    if (savingRename) return;
+    renameEpoch.current += 1;
     renameSettled.current = false;
     setEditingJob(jobId);
     setDraftLabel(current ?? "");
@@ -206,6 +210,7 @@ export function ConversionList({
     });
   };
   const cancelRename = (jobId?: string) => {
+    renameEpoch.current += 1;
     renameSettled.current = true;
     setEditingJob(null);
     setDraftLabel("");
@@ -213,17 +218,21 @@ export function ConversionList({
   };
   const commitRename = async (jobId: string, original: string | null, restoreFocus = true) => {
     if (!onRenameGroup || savingRename || renameSettled.current) return;
+    const epoch = renameEpoch.current;
     renameSettled.current = true;
-    const cleaned = draftLabel.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120) || null;
-    if (cleaned === (original?.trim() || null)) {
-      setEditingJob(null);
-      setDraftLabel("");
-      if (restoreFocus) requestAnimationFrame(() => document.getElementById(rowId(jobKey(jobId)))?.focus({ preventScroll: true }));
+    const cleaned = normalizeJobLabel(draftLabel);
+    if (cleaned === normalizeJobLabel(original)) {
+      if (renameEpoch.current === epoch) {
+        setEditingJob(null);
+        setDraftLabel("");
+        if (restoreFocus) requestAnimationFrame(() => document.getElementById(rowId(jobKey(jobId)))?.focus({ preventScroll: true }));
+      }
       return;
     }
     setSavingRename(true);
     try {
       const ok = await onRenameGroup(jobId, cleaned);
+      if (renameEpoch.current !== epoch) return;
       if (ok) {
         setEditingJob(null);
         setDraftLabel("");
@@ -467,12 +476,14 @@ export function ConversionList({
                           ref={renameInput}
                           type="text"
                           class="group-rename-input"
-                          maxLength={120}
                           value={draftLabel}
                           placeholder={fallback}
                           aria-label={t.batchNameAria}
                           disabled={savingRename}
-                          onInput={(event) => setDraftLabel(event.currentTarget.value)}
+                          onInput={(event) => {
+                            const chars = Array.from(event.currentTarget.value);
+                            setDraftLabel(chars.length > 120 ? chars.slice(0, 120).join("") : event.currentTarget.value);
+                          }}
                           onBlur={() => void commitRename(job.jobId, job.label, false)}
                           onKeyDown={(event) => {
                             if (event.key === "Escape") {

@@ -278,12 +278,19 @@ pub fn publish_image_descriptions(
 }
 
 pub fn split_frontmatter(text: &str) -> (Map<String, Value>, &str) {
-    if let Some(rest) = text.strip_prefix("---\n") {
+    let rest = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"));
+    if let Some(rest) = rest {
         let mut offset = 0;
         for line in rest.split_inclusive('\n') {
-            if line == "---\n" || line == "---" {
+            let trimmed = line.strip_suffix('\n').unwrap_or(line);
+            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+            if trimmed == "---" {
                 if let Ok(Value::Object(meta)) = yaml_serde::from_str::<Value>(&rest[..offset]) {
-                    return (meta, rest[offset + line.len()..].trim_start_matches('\n'));
+                    let after = &rest[offset + line.len()..];
+                    let body = after.trim_start_matches(['\r', '\n']);
+                    return (meta, body);
                 }
                 break;
             }
@@ -490,6 +497,17 @@ pub fn content(result: &ConversionOutput, cfg: &Value, enhanced: bool) -> Result
     }
 }
 
+/// Count the finished body into its front matter. Everything that writes a
+/// document with front matter ends with this, so the count is of the text
+/// written. A source's own front matter, which stays in the body, is not text.
+pub(crate) fn set_word_count(metadata: &mut Map<String, Value>, markdown: &str) {
+    let (_, body) = split_frontmatter(markdown);
+    metadata.insert(
+        "word_count".into(),
+        json!(crate::word_count::count_markdown(body)),
+    );
+}
+
 pub(crate) fn apply_profiles(result: &mut ConversionOutput, cfg: &Value) {
     if matches!(
         cfg.pointer("/output/profile").and_then(Value::as_str),
@@ -551,6 +569,21 @@ pub(crate) fn apply_profiles(result: &mut ConversionOutput, cfg: &Value) {
                 let original = std::mem::replace(&mut result.markdown, filtered);
                 result.enhancement_source.get_or_insert(original);
             }
+        }
+    }
+    // Last, so that each body's count is of its own final text. Pure (except
+    // `okf`, which writes generated front matter) and text-only documents have
+    // no generated front matter.
+    if (!config::enabled(cfg, "/llm/pure") || cfg["output"]["profile"] == "okf")
+        && !result.text_only
+    {
+        if let Some(markdown) = &result.llm_markdown {
+            if let Some(base) = &mut result.base_frontmatter {
+                set_word_count(base, &result.markdown);
+            }
+            set_word_count(&mut result.frontmatter, markdown);
+        } else {
+            set_word_count(&mut result.frontmatter, &result.markdown);
         }
     }
 }
@@ -648,6 +681,9 @@ pub fn prepare(source: &str, name: &str, doc: &mut Document, cfg: &Value) -> Con
                     // Internal reader identity, not user-facing page metadata.
                     "converter",
                     "document_meta",
+                    // Counted in the finished body (`set_word_count`), whichever
+                    // reader or service the page came from.
+                    "word_count",
                 ]
                 .contains(&key.as_str())
                     && !value.is_null()
@@ -1271,6 +1307,11 @@ pub(crate) fn write_document_mode(
                 .filter(char::is_ascii_alphanumeric)
                 .take(12)
                 .collect();
+            let safe_extension = if safe_extension.is_empty() {
+                "bin"
+            } else {
+                safe_extension.as_str()
+            };
             let digest = crate::hex(Sha256::digest(&asset.bytes));
             let filename = format!("{}.{}", &digest[..24], safe_extension);
             let path = asset_dir.join(&filename);
@@ -1403,6 +1444,31 @@ pub(crate) fn write_document_mode(
         }
     }
     Ok(())
+}
+
+pub(crate) fn relink_screenshots(markdown: &str, renames: &[(String, String)]) -> String {
+    if renames.is_empty() {
+        return markdown.to_owned();
+    }
+    let mut owned_comments = Vec::with_capacity(renames.len());
+    let mut asset_map = HashMap::with_capacity(renames.len());
+    for (old, new) in renames {
+        asset_map.insert(
+            format!(".markitai/screenshots/{old}"),
+            format!(".markitai/screenshots/{new}"),
+        );
+        if let (Some(old_dest), Some(new_dest)) = (
+            stdout_assets::comment_destination(old),
+            stdout_assets::comment_destination(new),
+        ) {
+            owned_comments.push((old_dest, new_dest));
+        }
+    }
+    let comments: HashMap<&str, String> = owned_comments
+        .iter()
+        .map(|(old, new)| (old.as_str(), new.clone()))
+        .collect();
+    stdout_assets::relink_comments(&rewrite_asset_references(markdown, &asset_map), &comments)
 }
 
 pub(crate) fn publish_page_screenshots(
@@ -2268,10 +2334,59 @@ mod tests {
             document.metadata.insert(key.into(), value);
         }
         let cfg = config::defaults();
-        let output = prepare("https://example.test/page", "page", &mut document, &cfg);
+        let mut output = prepare("https://example.test/page", "page", &mut document, &cfg);
         assert_eq!(output.frontmatter["domain"], "example.test");
-        assert_eq!(output.frontmatter["word_count"], 3);
         assert!(!output.frontmatter.contains_key("converter"));
+        // A service's or an older cache entry's count is not this document's.
+        assert!(!output.frontmatter.contains_key("word_count"));
+        apply_profiles(&mut output, &cfg);
+        assert_eq!(output.frontmatter["word_count"], 2);
+    }
+
+    #[test]
+    fn each_written_body_has_the_count_of_its_own_words() {
+        let mut document = Document {
+            markdown: "---\ntitle: Source front matter\n---\n\n<!-- Page number: 1 -->\n\n# Report\n\nRead [the guide](https://example.test/a/b/c).\n".into(),
+            ..Default::default()
+        };
+        let cfg = config::defaults();
+        for (source, name) in [
+            ("report.md", "report.md"),
+            ("https://example.test/report", "report"),
+        ] {
+            let mut output = prepare(source, name, &mut document, &cfg);
+            apply_profiles(&mut output, &cfg);
+            assert_eq!(output.frontmatter["word_count"], 4, "{source}");
+
+            let mut enhanced = prepare(source, name, &mut document, &cfg);
+            enhanced.base_frontmatter = Some(enhanced.frontmatter.clone());
+            enhanced.llm_markdown = Some("# Report\n\n读指南。\n".into());
+            apply_profiles(&mut enhanced, &cfg);
+            assert_eq!(enhanced.frontmatter["word_count"], 4, "{source}");
+            assert_eq!(enhanced.base_frontmatter.unwrap()["word_count"], 4);
+            enhanced.base_frontmatter = Some(Map::new());
+            enhanced.llm_markdown = Some("读完整指南。\n".into());
+            apply_profiles(&mut enhanced, &cfg);
+            assert_eq!(enhanced.frontmatter["word_count"], 5, "{source}");
+            assert_eq!(enhanced.base_frontmatter.unwrap()["word_count"], 4);
+        }
+    }
+
+    #[test]
+    fn pure_and_text_only_documents_gain_no_word_count() {
+        let document = || Document {
+            markdown: "Two words.\n".into(),
+            ..Default::default()
+        };
+        let mut cfg = config::defaults();
+        let mut text_only = prepare("scan.pdf", "scan.pdf", &mut document(), &cfg);
+        text_only::apply(&mut text_only, None);
+        apply_profiles(&mut text_only, &cfg);
+        assert!(!text_only.frontmatter.contains_key("word_count"));
+        cfg["llm"]["pure"] = json!(true);
+        let mut pure = prepare("note.md", "note.md", &mut document(), &cfg);
+        apply_profiles(&mut pure, &cfg);
+        assert!(!pure.frontmatter.contains_key("word_count"));
     }
 
     #[test]

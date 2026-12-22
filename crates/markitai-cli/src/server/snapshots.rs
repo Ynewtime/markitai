@@ -387,6 +387,7 @@ pub(super) fn capture_url(
             stdout_assets: None,
             public_only,
             remote_services_refused: true,
+            explicit_remote_consent: None,
         },
     )?;
     if capture.pdf.is_some() {
@@ -417,6 +418,7 @@ pub(super) fn capture_url(
                 stdout_assets: None,
                 public_only,
                 remote_services_refused: true,
+                explicit_remote_consent: None,
             },
         ) {
             Ok(mut rendered)

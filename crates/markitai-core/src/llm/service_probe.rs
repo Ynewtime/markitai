@@ -394,7 +394,13 @@ fn perform(entry: &Deployment) -> Result<(), Failure> {
         if error.is_timeout() {
             return failure(Reason::Timeout, "Model connection test timed out");
         }
-        match diagnosis::cause(error, crate::proxy::describe(&entry.endpoint).as_deref()) {
+        match diagnosis::cause(
+            error,
+            (!entry.public_only)
+                .then(|| crate::proxy::describe(&entry.endpoint))
+                .flatten()
+                .as_deref(),
+        ) {
             Some(cause) => failure(
                 Reason::Network,
                 &format!("Model connection request failed: {cause}"),

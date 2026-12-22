@@ -457,6 +457,15 @@ fn fetch_attached_endpoint_with_pool(
             .begin_attached_page(&url, shots != Shots::None)
         {
             Ok(reused) => (entry.browser, reused),
+            Err(error)
+                if matches!(error, Error::InvalidInput(_))
+                    || error.to_string().contains(crate::public_net::PAGE_REFUSED) =>
+            {
+                // Deterministic URL refusal: keep the healthy authorized CDP
+                // session pooled instead of dropping it and re-prompting Chrome.
+                *pool = Some(entry);
+                return Err(error);
+            }
             Err(_) => {
                 let orphan_target = if entry.browser.finish_attached().is_ok() {
                     None

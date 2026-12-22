@@ -488,7 +488,7 @@ static void mwDetachDiskImage(NSString *mountPoint) {
     }
 }
 
-static BOOL mwVerifyAppBundle(NSString *appPath, NSString *expectedBundleID) {
+static BOOL mwVerifyAppBundle(NSString *appPath, NSString *expectedBundleID, NSString * _Nullable expectedVersion) {
     if (!appPath || appPath.length == 0) return NO;
     struct stat st;
     if (lstat(appPath.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -514,6 +514,14 @@ static BOOL mwVerifyAppBundle(NSString *appPath, NSString *expectedBundleID) {
     if (expectedBundleID.length > 0 && ![expectedBundleID hasSuffix:@".e2e"]) {
         NSString *newBid = [info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? info[@"CFBundleIdentifier"] : @"";
         if (![newBid isEqualToString:expectedBundleID]) {
+            return NO;
+        }
+    }
+    if (expectedVersion.length > 0) {
+        NSString *shortVer = [info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]
+            ? mwNormalizeVersion(info[@"CFBundleShortVersionString"])
+            : @"";
+        if (![shortVer isEqualToString:mwNormalizeVersion(expectedVersion)]) {
             return NO;
         }
     }
@@ -610,7 +618,9 @@ static BOOL mwSpawnRelaunchHelper(pid_t selfPid, NSString *appPath, NSString *ol
     const char *script =
         "pid=\"$1\"; app=\"$2\"; old=\"$3\"; i=0; "
         "while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 300 ]; do sleep 0.2; i=$((i+1)); done; "
-        "if ! kill -0 \"$pid\" 2>/dev/null; then rm -rf -- \"$old\" 2>/dev/null || true; open -n \"$app\"; fi";
+        "if ! kill -0 \"$pid\" 2>/dev/null; then "
+        "if open -n \"$app\"; then rm -rf -- \"$old\" 2>/dev/null || true; fi; "
+        "fi";
 
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions) != 0) return NO;
@@ -729,6 +739,7 @@ typedef struct {
 
     BOOL _leaving;
     _Atomic bool _asking;
+    _Atomic bool _waitingSidecarStop;
     BOOL _hasPainted;
     int _paints;
     mw_sight_t _latest;
@@ -741,6 +752,8 @@ typedef struct {
     BOOL _installingUpdate;
     BOOL _restartAfterQuit;
 
+    dispatch_queue_t _memoryQueue;
+    dispatch_group_t _quitWaitGroup;
     dispatch_source_t _sigTerm;
     dispatch_source_t _sigInt;
 #ifdef MARKITAI_E2E
@@ -762,6 +775,7 @@ typedef struct {
 @property (nonatomic, copy) NSString *stagedUpdateVersion;
 @property (nonatomic, copy) NSString *stagedUpdateAppPath;
 @property (nonatomic, copy) NSString *stagedUpdateTargetPath;
+@property (nonatomic, copy) NSString *stagedUpdateBinarySha256;
 @property (nonatomic, strong) MWRelayController *relayController;
 
 - (void)showPhase:(mw_phase_t)phase;
@@ -794,6 +808,10 @@ static NSString *const MWRelayExtractJS = @""
     "  const copyShadow = (shadow, target, depth) => {"
     "    if (depth > 8) return;"
     "    const frag = document.createDocumentFragment();"
+    "    for (const s of shadow.adoptedStyleSheets || []) {"
+    "      const t = css(s);"
+    "      if (t) { const el = document.createElement('style'); el.textContent = t; frag.appendChild(el); }"
+    "    }"
     "    const nested = [];"
     "    for (const ch of Array.from(shadow.childNodes)) {"
     "      const cl = ch.cloneNode(true);"
@@ -801,7 +819,7 @@ static NSString *const MWRelayExtractJS = @""
     "        const sub = collect(ch, cl);"
     "        for (const [sh, st] of sub.styles) {"
     "          const t = css(sh);"
-    "          if (t !== null && t.length > (st.textContent || '').length) st.textContent = t;"
+    "          if (t !== null) st.textContent = t;"
     "        }"
     "        nested.push(...sub.shadows);"
     "      }"
@@ -813,7 +831,7 @@ static NSString *const MWRelayExtractJS = @""
     "  const top = collect(root, clone);"
     "  for (const [sh, st] of top.styles) {"
     "    const t = css(sh);"
-    "    if (t !== null && t.length > (st.textContent || '').length) st.textContent = t;"
+    "    if (t !== null) st.textContent = t;"
     "  }"
     "  const head = clone.querySelector('head') || clone;"
     "  for (const s of document.adoptedStyleSheets || []) {"
@@ -953,12 +971,25 @@ static NSString *const MWRelayExtractJS = @""
     }
 }
 
+- (void)layoutExtractButton {
+    NSView *bar = self.extractButton.superview;
+    if (!bar) return;
+    CGFloat barW = bar.bounds.size.width;
+    [self.extractButton sizeToFit];
+    CGFloat btnW = MAX(self.extractButton.frame.size.width + 18.0, 124.0);
+    self.extractButton.frame = NSMakeRect(barW - btnW - 12.0, 8, btnW, 28);
+    CGFloat fieldX = 122.0;
+    CGFloat fieldW = MAX(180.0, self.extractButton.frame.origin.x - fieldX - 10.0);
+    self.urlField.frame = NSMakeRect(fieldX, 10, fieldW, 24);
+}
+
 - (void)applyTexts:(const mw_texts_t *)texts {
     if (!texts) return;
     self.window.title = [NSString stringWithUTF8String:texts->relay_title ?: "Browser Capture"];
     self.extractLabel = [NSString stringWithUTF8String:texts->relay_extract ?: "Extract Current Page"];
     self.extractingLabel = [NSString stringWithUTF8String:texts->relay_extracting ?: "Extracting\xE2\x80\xA6"];
     [self updateExtractButtonState];
+    [self layoutExtractButton];
 }
 
 - (void)openURL:(NSURL *)url texts:(const mw_texts_t *)texts {
@@ -1026,7 +1057,7 @@ static NSString *const MWRelayExtractJS = @""
     self.extractButton.title = self.extractingLabel.length > 0 ? self.extractingLabel : @"Extracting\u2026";
     NSUInteger gen = self.navGen;
     __weak typeof(self) weakSelf = self;
-    [self.webView evaluateJavaScript:MWRelayExtractJS completionHandler:^(id result, NSError *error) {
+    void (^handleResult)(id, NSError *) = ^(id result, NSError *error) {
         MWRelayController *strongSelf = weakSelf;
         if (!strongSelf) return;
         if (strongSelf.navGen != gen) return;
@@ -1036,17 +1067,30 @@ static NSString *const MWRelayExtractJS = @""
             NSBeep();
             return;
         }
-        NSDictionary *payload = (NSDictionary *)result;
-        NSString *html = [payload[@"html"] isKindOfClass:[NSString class]] ? payload[@"html"] : @"";
-        NSString *url = [payload[@"url"] isKindOfClass:[NSString class]] ? payload[@"url"] : @"";
+        NSDictionary *raw = (NSDictionary *)result;
+        NSString *html = [raw[@"html"] isKindOfClass:[NSString class]] ? raw[@"html"] : @"";
+        NSString *title = [raw[@"title"] isKindOfClass:[NSString class]] ? raw[@"title"] : @"";
+        NSURL *nativeURL = strongSelf.webView.URL;
+        NSString *url = ([strongSelf isAllowedWebURL:nativeURL] && nativeURL.absoluteString.length > 0)
+            ? nativeURL.absoluteString
+            : @"";
         NSUInteger utf8Bytes = [html lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
         if (html.length == 0 || url.length == 0 || utf8Bytes == 0 || utf8Bytes > 50UL * 1024UL * 1024UL) {
             NSBeep();
             return;
         }
-        [strongSelf.owner deliverRelayCapture:payload];
+        NSDictionary *sanitized = @{ @"url": url, @"title": title, @"html": html };
+        [strongSelf.owner deliverRelayCapture:sanitized];
         [strongSelf closeWindow];
-    }];
+    };
+    if (@available(macOS 11.0, *)) {
+        [self.webView evaluateJavaScript:MWRelayExtractJS
+                                 inFrame:nil
+                          inContentWorld:[WKContentWorld defaultClientWorld]
+                       completionHandler:handleResult];
+    } else {
+        [self.webView evaluateJavaScript:MWRelayExtractJS completionHandler:handleResult];
+    }
 }
 
 - (void)webView:(WKWebView *)webView
@@ -1169,6 +1213,9 @@ static void persist_apple_language(const char *locale_tag) {
     _inst = inst;
     _activeDownloads = [NSMutableSet set];
     _downloadTargets = [NSMapTable strongToStrongObjectsMapTable];
+    _memoryQueue = dispatch_queue_create("com.markitai.memory", DISPATCH_QUEUE_SERIAL);
+    _quitWaitGroup = dispatch_group_create();
+    atomic_store(&_waitingSidecarStop, false);
 
     char tok[MW_TOKEN_HEX_LEN + 1];
     if (!mw_new_token(tok)) {
@@ -1336,19 +1383,56 @@ static void persist_apple_language(const char *locale_tag) {
     NSApp.mainMenu = bar;
 }
 
+- (void)dispatchZoomKey:(NSString *)key fallback:(void (^)(void))fallback {
+    if (!self.webView) return;
+    NSString *script = [NSString stringWithFormat:
+        @"(() => {"
+        @"  const owned = Boolean("
+        @"    (document.activeElement instanceof Element && document.activeElement.closest('[data-zoom-owner]')) ||"
+        @"    document.querySelector('[data-zoom-owner]:hover')"
+        @"  );"
+        @"  if (!owned) return false;"
+        @"  const ev = new KeyboardEvent('keydown', { key: '%@', metaKey: true, cancelable: true, bubbles: true });"
+        @"  window.dispatchEvent(ev);"
+        @"  return ev.defaultPrevented;"
+        @"})()",
+        key];
+    __weak typeof(self) weakSelf = self;
+    [self.webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
+        MWAppController *s = weakSelf;
+        if (!s || !s.webView) return;
+        BOOL handled = (!error && [result isKindOfClass:[NSNumber class]] && [(NSNumber *)result boolValue]);
+        if (!handled && fallback) {
+            fallback();
+        }
+    }];
+}
+
 - (void)menuZoomReset:(id)sender {
     (void)sender;
-    if (self.webView) self.webView.pageZoom = 1.0;
+    __weak typeof(self) weakSelf = self;
+    [self dispatchZoomKey:@"0" fallback:^{
+        MWAppController *s = weakSelf;
+        if (s.webView) s.webView.pageZoom = 1.0;
+    }];
 }
 
 - (void)menuZoomIn:(id)sender {
     (void)sender;
-    if (self.webView) self.webView.pageZoom = mw_next_zoom(self.webView.pageZoom, true);
+    __weak typeof(self) weakSelf = self;
+    [self dispatchZoomKey:@"+" fallback:^{
+        MWAppController *s = weakSelf;
+        if (s.webView) s.webView.pageZoom = mw_next_zoom(s.webView.pageZoom, true);
+    }];
 }
 
 - (void)menuZoomOut:(id)sender {
     (void)sender;
-    if (self.webView) self.webView.pageZoom = mw_next_zoom(self.webView.pageZoom, false);
+    __weak typeof(self) weakSelf = self;
+    [self dispatchZoomKey:@"-" fallback:^{
+        MWAppController *s = weakSelf;
+        if (s.webView) s.webView.pageZoom = mw_next_zoom(s.webView.pageZoom, false);
+    }];
 }
 
 - (void)dispatchCheckUpdatesDetail:(NSDictionary *)detail
@@ -1393,6 +1477,7 @@ static void persist_apple_language(const char *locale_tag) {
     self.stagedUpdateVersion = nil;
     self.stagedUpdateAppPath = nil;
     self.stagedUpdateTargetPath = nil;
+    self.stagedUpdateBinarySha256 = nil;
     _restartAfterQuit = NO;
 }
 
@@ -1454,8 +1539,14 @@ static void persist_apple_language(const char *locale_tag) {
         return;
     }
     NSString *expectedBundleID = [NSString stringWithUTF8String:_cfg.bundle_id];
+    NSString *stagedLauncher = [stagePath stringByAppendingPathComponent:@"Contents/MacOS/Markitai"];
+    char curLauncherSha[65];
+    BOOL launcherMatch = (self.stagedUpdateBinarySha256.length == 64 &&
+                          mwComputeFileSHA256Hex(stagedLauncher, curLauncherSha) &&
+                          mw_sha256_hex_equal(curLauncherSha, self.stagedUpdateBinarySha256.UTF8String));
     if (![[NSFileManager defaultManager] fileExistsAtPath:stagePath] ||
-        !mwVerifyAppBundle(stagePath, expectedBundleID)) {
+        !launcherMatch ||
+        !mwVerifyAppBundle(stagePath, expectedBundleID, version)) {
         [self clearStagedUpdateAndDelete:YES];
         const mw_texts_t *t = [self currentTexts];
         NSString *failedTitle = [NSString stringWithUTF8String:t->update_failed_title];
@@ -1473,6 +1564,8 @@ static void persist_apple_language(const char *locale_tag) {
 - (void)commitStagedUpdateOnTerminate {
     NSString *stagePath = self.stagedUpdateAppPath;
     NSString *targetPath = self.stagedUpdateTargetPath;
+    NSString *version = self.stagedUpdateVersion ?: @"";
+    NSString *expectedSha = self.stagedUpdateBinarySha256 ?: @"";
     if (stagePath.length == 0 || targetPath.length == 0) {
         _restartAfterQuit = NO;
         return;
@@ -1483,21 +1576,51 @@ static void persist_apple_language(const char *locale_tag) {
         [self clearStagedUpdateAndDelete:NO];
         return;
     }
-    NSString *oldPath = [targetPath stringByAppendingString:@".old"];
+    NSString *expectedBundleID = [NSString stringWithUTF8String:_cfg.bundle_id];
+    NSString *stagedLauncher = [stagePath stringByAppendingPathComponent:@"Contents/MacOS/Markitai"];
+    char curLauncherSha[65];
+    if (expectedSha.length != 64 ||
+        !mwComputeFileSHA256Hex(stagedLauncher, curLauncherSha) ||
+        !mw_sha256_hex_equal(curLauncherSha, expectedSha.UTF8String) ||
+        !mwVerifyAppBundle(stagePath, expectedBundleID, version)) {
+        [fm removeItemAtPath:stagePath error:nil];
+        [self clearStagedUpdateAndDelete:NO];
+        return;
+    }
+    NSString *oldPath = [NSString stringWithFormat:@"%@.old.%d", targetPath, (int)getpid()];
     [fm removeItemAtPath:oldPath error:nil];
-    if (rename(targetPath.fileSystemRepresentation, oldPath.fileSystemRepresentation) == 0) {
-        if (rename(stagePath.fileSystemRepresentation, targetPath.fileSystemRepresentation) == 0) {
+    const char *stageC = stagePath.fileSystemRepresentation;
+    const char *targetC = targetPath.fileSystemRepresentation;
+    const char *oldC = oldPath.fileSystemRepresentation;
+    if (renamex_np(stageC, targetC, RENAME_SWAP) == 0) {
+        /* targetPath now holds the verified new app atomically; stagePath holds the previous app. */
+        NSString *cleanupOld = stagePath;
+        if (rename(stageC, oldC) == 0) {
+            cleanupOld = oldPath;
+        }
+        if (!mwSpawnRelaunchHelper(getpid(), targetPath, cleanupOld)) {
+            /* Rollback if relauncher could not be spawned. */
+            if (renamex_np(cleanupOld.fileSystemRepresentation, targetC, RENAME_SWAP) == 0) {
+                [fm removeItemAtPath:cleanupOld error:nil];
+            }
+        }
+        [self clearStagedUpdateAndDelete:NO];
+        return;
+    }
+    if (rename(targetC, oldC) == 0) {
+        if (rename(stageC, targetC) == 0) {
             if (!mwSpawnRelaunchHelper(getpid(), targetPath, oldPath)) {
                 /* Rollback if relauncher could not be spawned. */
-                (void)rename(targetPath.fileSystemRepresentation, stagePath.fileSystemRepresentation);
-                (void)rename(oldPath.fileSystemRepresentation, targetPath.fileSystemRepresentation);
+                if (rename(targetC, stageC) == 0) {
+                    (void)rename(oldC, targetC);
+                }
                 [fm removeItemAtPath:stagePath error:nil];
             }
             [self clearStagedUpdateAndDelete:NO];
             return;
         }
         /* Rollback current bundle on second rename failure. */
-        (void)rename(oldPath.fileSystemRepresentation, targetPath.fileSystemRepresentation);
+        (void)rename(oldC, targetC);
     }
     [fm removeItemAtPath:stagePath error:nil];
     [self clearStagedUpdateAndDelete:NO];
@@ -1858,7 +1981,7 @@ static void persist_apple_language(const char *locale_tag) {
             mounted = YES;
 
             NSString *mountedApp = [mntDir stringByAppendingPathComponent:@"Markitai.app"];
-            if (!mwVerifyAppBundle(mountedApp, expectedBundleID)) {
+            if (!mwVerifyAppBundle(mountedApp, expectedBundleID, version)) {
                 cleanup();
                 failWith(t->update_err_verify);
                 return;
@@ -1878,13 +2001,19 @@ static void persist_apple_language(const char *locale_tag) {
                              fallbackDetail:nil
                                     isError:NO];
 
-                NSString *stagePath = [currentBundlePath stringByAppendingString:@".new"];
+                NSString *stagePath = [NSString stringWithFormat:@"%@.new.%d", currentBundlePath, (int)getpid()];
                 NSFileManager *fm = [NSFileManager defaultManager];
                 [fm removeItemAtPath:stagePath error:nil];
 
                 int dittoRC = -1;
                 BOOL copied = mwRunSubprocess(@"/usr/bin/ditto", @[ mountedApp, stagePath ], 180, &dittoRC);
-                if (copied && mwVerifyAppBundle(stagePath, expectedBundleID)) {
+                char stagedLauncherSha[65];
+                NSString *stagedLauncher = [stagePath stringByAppendingPathComponent:@"Contents/MacOS/Markitai"];
+                BOOL verifiedStage = (copied &&
+                                      mwVerifyAppBundle(stagePath, expectedBundleID, version) &&
+                                      mwComputeFileSHA256Hex(stagedLauncher, stagedLauncherSha));
+                if (verifiedStage) {
+                    NSString *launcherShaStr = [NSString stringWithUTF8String:stagedLauncherSha];
                     /* Stage succeeded without touching the running bundle: wait for explicit user
                      * confirmation before swapping and restarting so active conversions or unsaved
                      * edits are never interrupted mid-flight. */
@@ -1897,6 +2026,7 @@ static void persist_apple_language(const char *locale_tag) {
                         ms.stagedUpdateVersion = version;
                         ms.stagedUpdateAppPath = stagePath;
                         ms.stagedUpdateTargetPath = currentBundlePath;
+                        ms.stagedUpdateBinarySha256 = launcherShaStr;
                         [ms emitUpdateReadyForVersion:version];
                     });
                     return;
@@ -2386,6 +2516,7 @@ static void persist_apple_language(const char *locale_tag) {
     }
 
     if (![message.name isEqualToString:@"markitaiWeb"]) return;
+    if (![dict[@"method"] isKindOfClass:[NSString class]]) return;
     NSString *method = dict[@"method"];
     NSArray *args = [dict[@"args"] isKindOfClass:[NSArray class]] ? dict[@"args"] : @[];
 
@@ -2429,7 +2560,7 @@ static void persist_apple_language(const char *locale_tag) {
             [self applyTheme:l.theme];
         }
         mw_memory_set_theme(&_memory, l.theme);
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        dispatch_async(_memoryQueue, ^{
             (void)mw_memory_save(&self->_memory);
         });
     } else if ([method isEqualToString:@"OpenRelay"] && args.count >= 1) {
@@ -2860,8 +2991,18 @@ static void persist_apple_language(const char *locale_tag) {
 }
 
 - (void)quitWhenSidecarStopped {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        mw_sidecar_wait_done(self->_sidecar, -1);
+    if (atomic_exchange(&_waitingSidecarStop, true)) {
+        return;
+    }
+    mw_sidecar_t *sc = _sidecar;
+    if (!sc) {
+        atomic_store(&_waitingSidecarStop, false);
+        _leaving = YES;
+        [NSApp terminate:nil];
+        return;
+    }
+    dispatch_group_async(_quitWaitGroup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        mw_sidecar_wait_done(sc, -1);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_leaving = YES;
             [NSApp terminate:nil];
@@ -2983,7 +3124,7 @@ typedef enum {
 }
 
 - (void)deliverRelayCapture:(NSDictionary *)payload {
-    if (!self.webView || !payload) return;
+    if (!self.webView || !payload || ![NSJSONSerialization isValidJSONObject:payload]) return;
     NSError *err = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&err];
     if (err || !data) return;
@@ -3011,8 +3152,15 @@ typedef enum {
         [self.webView removeObserver:self forKeyPath:@"title"];
     }
     if (_sidecar) {
+        mw_sidecar_stop(_sidecar, MW_STOP_NOW);
+        if (_quitWaitGroup) {
+            (void)dispatch_group_wait(_quitWaitGroup, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MW_KILL_GRACE_MS + 1500) * NSEC_PER_MSEC));
+        }
         mw_sidecar_destroy(_sidecar);
         _sidecar = NULL;
+    }
+    if (_memoryQueue) {
+        dispatch_sync(_memoryQueue, ^{});
     }
     mw_memory_destroy(&_memory);
     if (_inst) {

@@ -1183,6 +1183,7 @@ pub(crate) fn task_hash(scope: &Scope, options: &Value) -> Result<String> {
         "screenshot_only",
         "profile",
         "fetch_strategy",
+        "attach",
         "format",
         "text_only",
         "page_markers",

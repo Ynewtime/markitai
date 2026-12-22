@@ -140,13 +140,8 @@ fn get_ol_content(handlers: &dyn Handlers, element: &Element) -> (String, bool) 
     (join_blocks(&contents), all_translated)
 }
 
-// Add 1 before computing log10, then take the ceiling: it avoids log10(0) =
-// Nan, and changes log10(10) = 1 into 2, log10(100) into 3, etc.
 fn digits(num: usize) -> usize {
-    if num == 0 {
-        return 1;
-    }
-    ((num + 1) as f32).log10().ceil() as usize
+    num.max(1).ilog10() as usize + 1
 }
 
 fn add_ol_li_marker(

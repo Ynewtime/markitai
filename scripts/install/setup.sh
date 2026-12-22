@@ -373,9 +373,11 @@ resolve_release() {
         _wanted=${MARKITAI_VERSION#v}
         case "$_wanted" in
             0.*|1.*) fail "$(msg error_python_version)" "$PYTHON_1X_INSTALL" ;;
-            [0-9]*.[0-9]*.[0-9]*) ;;
-            *) fail "$(msg error_version)" "$MARKITAI_VERSION" ;;
         esac
+        if ! printf '%s' "$_wanted" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' ||
+            printf '%s' "$_wanted" | grep -q '\.\.'; then
+            fail "$(msg error_version)" "$MARKITAI_VERSION"
+        fi
         _sums_url="$BASE/download/v$_wanted/SHA256SUMS"
     else
         _sums_url="$BASE/latest/download/SHA256SUMS"
@@ -384,16 +386,19 @@ resolve_release() {
     _line=""
     for _prefix in markitai-cli-v markitai-v; do
         if can_extract_xz; then
-            _line=$(grep -E "^[0-9a-f]{64}  ${_prefix}[^ ]+-$TARGET\.tar\.xz\$" "$WORK/SHA256SUMS" | head -n 1) || true
+            _line=$(grep -E "^[0-9a-f]{64}  ${_prefix}[0-9A-Za-z._-]+-$TARGET\.tar\.xz\$" "$WORK/SHA256SUMS" | head -n 1) || true
         fi
         if [ -z "$_line" ]; then
-            _line=$(grep -E "^[0-9a-f]{64}  ${_prefix}[^ ]+-$TARGET\.tar\.gz\$" "$WORK/SHA256SUMS" | head -n 1) || true
+            _line=$(grep -E "^[0-9a-f]{64}  ${_prefix}[0-9A-Za-z._-]+-$TARGET\.tar\.gz\$" "$WORK/SHA256SUMS" | head -n 1) || true
         fi
         [ -z "$_line" ] || break
     done
     [ -n "$_line" ] || fail "$(msg error_no_asset)" "$TARGET ($_sums_url)"
     EXPECTED_SHA256=${_line%% *}
     ARCHIVE=${_line#*  }
+    case "$ARCHIVE" in
+        */*|*\\*|*..*) fail "$(msg error_no_asset)" "$ARCHIVE" ;;
+    esac
     case "$ARCHIVE" in
         markitai-cli-v*) VERSION=${ARCHIVE#markitai-cli-v} ;;
         *) VERSION=${ARCHIVE#markitai-v} ;;
@@ -417,6 +422,9 @@ owned_current() {
 }
 
 check_share_folder() {
+    if [ -L "$SHARE_ROOT/current" ] || { [ -e "$SHARE_ROOT/current" ] && [ ! -d "$SHARE_ROOT/current" ]; }; then
+        fail "$(msg error_foreign_folder)" "$(pretty "$SHARE_ROOT/current")"
+    fi
     [ -d "$SHARE_ROOT/current" ] || return 0
     ! owned_current || return 0
     [ -n "$(ls -A "$SHARE_ROOT/current" 2>/dev/null)" ] || return 0
@@ -463,30 +471,67 @@ install_release() {
     if ! _reported=$("$_unpacked/markitai" --version 2>&1); then
         fail "$(msg error_run)" "$_reported"
     fi
-    # Staged beside the old executable first: that proves the folder is
-    # writable and has room before uv's Python markitai is removed.
+    case " $_reported " in
+        *" $VERSION "*) ;;
+        *) fail "$(msg error_run)" "version mismatch: expected $VERSION, got $_reported" ;;
+    esac
+    # Stage BOTH the executable and the complete share tree + receipt BEFORE
+    # mutating any live target or removing a previous Python install.
     mkdir -p "$BIN_DIR" 2>"$WORK/error" || fail_install
+    case "$BIN_DIR" in
+        /*) ;;
+        *) BIN_DIR=$(cd "$BIN_DIR" && pwd -L) || fail_install ;;
+    esac
     STAGED="$BIN_DIR/.markitai.new.$$"
+    _bin_old="$BIN_DIR/.markitai.old.$$"
+    _share_new="$SHARE_ROOT/current.new.$$"
+    _share_old="$SHARE_ROOT/current.old.$$"
     { cp "$_unpacked/markitai" "$STAGED" && chmod 755 "$STAGED"; } 2>"$WORK/error" || fail_install
-    remove_python_markitai
-    # Renaming over the old executable is atomic, and a running markitai keeps its file.
     _bin_sha256=$(sha256_of "$STAGED") || fail "$(msg error_hash_tool)"
-    mv -f "$STAGED" "$BIN_DIR/markitai" 2>"$WORK/error" || fail_install
-    STAGED=""
-    link_alias markitai-mcp
-    ok "$(msg installed): $(pretty "$BIN_DIR/markitai") ($_reported)"
-
     rm -f "$_unpacked/markitai" "$_unpacked/mkai" "$_unpacked/markitai-mcp"
     {
         mkdir -p "$SHARE_ROOT" &&
-            rm -rf "$SHARE_ROOT/current.new" "$SHARE_ROOT/current.old" &&
-            mv "$_unpacked" "$SHARE_ROOT/current.new" &&
+            rm -rf "$_share_new" "$_share_old" &&
+            mv "$_unpacked" "$_share_new" &&
             printf 'version=%s\ntarget=%s\nbin_dir=%s\nbase=%s\ninstaller=setup.sh\nformat=1\nbinary_sha256=%s\n' \
-                "$VERSION" "$TARGET" "$BIN_DIR" "$BASE" "$_bin_sha256" >"$SHARE_ROOT/current.new/receipt" &&
-            { [ ! -d "$SHARE_ROOT/current" ] || mv "$SHARE_ROOT/current" "$SHARE_ROOT/current.old"; } &&
-            mv "$SHARE_ROOT/current.new" "$SHARE_ROOT/current" &&
-            rm -rf "$SHARE_ROOT/current.old"
-    } 2>"$WORK/error" || fail_install
+                "$VERSION" "$TARGET" "$BIN_DIR" "$BASE" "$_bin_sha256" >"$_share_new/receipt"
+    } 2>"$WORK/error" || {
+        rm -rf "$_share_new"
+        fail_install
+    }
+
+    # Transactional swap: keep old binary & old share tree until both succeed.
+    _had_bin=false
+    _had_share=false
+    if [ -e "$BIN_DIR/markitai" ] || [ -L "$BIN_DIR/markitai" ]; then
+        _had_bin=true
+        cp -p "$BIN_DIR/markitai" "$_bin_old" 2>/dev/null || _had_bin=false
+    fi
+    if ! mv -f "$STAGED" "$BIN_DIR/markitai" 2>"$WORK/error"; then
+        rm -f "$_bin_old"
+        rm -rf "$_share_new"
+        fail_install
+    fi
+    STAGED=""
+    if [ -d "$SHARE_ROOT/current" ]; then
+        _had_share=true
+        if ! mv "$SHARE_ROOT/current" "$_share_old" 2>"$WORK/error"; then
+            if [ "$_had_bin" = true ]; then mv -f "$_bin_old" "$BIN_DIR/markitai" 2>/dev/null || true; else rm -f "$BIN_DIR/markitai" 2>/dev/null || true; fi
+            rm -rf "$_share_new"
+            fail_install
+        fi
+    fi
+    if ! mv "$_share_new" "$SHARE_ROOT/current" 2>"$WORK/error"; then
+        if [ "$_had_share" = true ]; then mv "$_share_old" "$SHARE_ROOT/current" 2>/dev/null || true; fi
+        if [ "$_had_bin" = true ]; then mv -f "$_bin_old" "$BIN_DIR/markitai" 2>/dev/null || true; else rm -f "$BIN_DIR/markitai" 2>/dev/null || true; fi
+        rm -rf "$_share_new"
+        fail_install
+    fi
+    rm -f "$_bin_old"
+    rm -rf "$_share_old"
+    link_alias markitai-mcp
+    remove_python_markitai
+    ok "$(msg installed): $(pretty "$BIN_DIR/markitai") ($_reported)"
     info "$(msg notices): $(pretty "$SHARE_ROOT/current")"
 }
 
@@ -676,6 +721,10 @@ main() {
         BIN_DIR=$(sed -n 's/^bin_dir=//p' "$SHARE_ROOT/current/receipt" | head -n 1)
     fi
     [ -n "$BIN_DIR" ] || BIN_DIR=$HOME/.local/bin
+    case "$BIN_DIR" in
+        /*) ;;
+        *) BIN_DIR="$(pwd -P)/$BIN_DIR" ;;
+    esac
     ORIGINAL_PATH=$PATH
     WARNINGS=false
     if [ "$MODE" = uninstall ]; then

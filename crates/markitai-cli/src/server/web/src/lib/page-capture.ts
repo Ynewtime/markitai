@@ -256,6 +256,10 @@ export const READONLY_SERIALIZE_EXPR = `(() => {
   const copyShadow = (shadow, target, depth) => {
     if (depth > 8) return;
     const frag = document.createDocumentFragment();
+    for (const s of shadow.adoptedStyleSheets || []) {
+      const t = css(s);
+      if (t) { const el = document.createElement("style"); el.textContent = t; frag.appendChild(el); }
+    }
     const nested = [];
     for (const ch of Array.from(shadow.childNodes)) {
       const cl = ch.cloneNode(true);
@@ -263,7 +267,7 @@ export const READONLY_SERIALIZE_EXPR = `(() => {
         const sub = collect(ch, cl);
         for (const [sh, st] of sub.styles) {
           const t = css(sh);
-          if (t !== null && t.length > (st.textContent || "").length) st.textContent = t;
+          if (t !== null) st.textContent = t;
         }
         nested.push(...sub.shadows);
       }
@@ -275,7 +279,7 @@ export const READONLY_SERIALIZE_EXPR = `(() => {
   const top = collect(root, clone);
   for (const [sh, st] of top.styles) {
     const t = css(sh);
-    if (t !== null && t.length > (st.textContent || "").length) st.textContent = t;
+    if (t !== null) st.textContent = t;
   }
   const head = clone.querySelector("head") || clone;
   for (const s of document.adoptedStyleSheets || []) {

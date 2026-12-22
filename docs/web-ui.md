@@ -25,7 +25,7 @@ When `Capabilities.update` is present (loopback admin, non-supervised), the side
 
 ## Access token and Cloudflare processing
 
-- **Access token:** Startup `#token=` fragment is stripped immediately on load and held in tab memory only (never `localStorage`, never provider keys). Every API/SSE/image call sends `Authorization: Bearer`; downloads use single-use `?ticket=` URLs. User tokens see only Appearance, their own Models, and their own Edit config.
+- **Access token:** Startup `#token=` fragment is stripped immediately on load and held per browser tab (`sessionStorage` + tab memory, never `localStorage`, never provider keys; **Sign out** clears that tab only). Every API/SSE/image call sends `Authorization: Bearer`; downloads use single-use `?ticket=` URLs. User tokens see only Appearance, their own Models, and their own Edit config.
 - **Cloudflare processing:** Offered only to admins when server reports local Cloudflare readiness (never a saved default; dimmed with reason when unconfigured; hidden from user tokens). Every create, retry, or rerun selecting Cloudflare prompts explicit per-request confirmation sending `remote_processing: "cloudflare"`; Cloudflare charges are noted as separate from LLM subtotals.
 
 ## Language, appearance and stored values
