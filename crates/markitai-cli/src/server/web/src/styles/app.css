@@ -7049,11 +7049,11 @@ input[type="password"],
 .pdf-settings {
   display: inline-flex;
 }
+/* Not a size container: WebKit puts one that scrolls back at its top each time it is shown again. */
 .pane {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  container-type: inline-size;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--hairline-strong) transparent;

@@ -26,6 +26,16 @@ test("the window's reading column is centred at its reading width", () => {
   assert.ok(!/margin/.test(rule(".pane-note")));
 });
 
+test("nothing that scrolls is a size container, so a tab shown again keeps its place in Safari", () => {
+  const pdf = readFileSync(new URL("../styles/pdf-viewer.css", import.meta.url), "utf8");
+  const containers = [...`${css}\n${pdf}`.matchAll(/([^{}]*)\{([^{}]*\bcontainer(?:-type)?:[^{}]*)\}/g)];
+  assert.ok(containers.length > 0);
+  for (const [, selector, body] of containers) {
+    assert.ok(!/overflow(?:-[xy])?: (?:auto|scroll)/.test(body ?? ""), selector?.trim());
+  }
+  assert.ok(!/container/.test(rule(".pane")));
+});
+
 test("the window header's counter centres its figures on the header's line", () => {
   // A platform monospace box centres its figures higher than Inter's; the counter uses Inter.
   const body = rule(".peek-pos");
