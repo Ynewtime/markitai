@@ -212,6 +212,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
       originalCapture={props.originalCapture}
       supervised={props.supervised}
       originals={props.compareAvailable}
+      excerpts={ctx.excerpts}
       onDownloadAll={selectedItem ? props.downloadAll(selectedItem) : null}
       acts={acts()}
       url={url}

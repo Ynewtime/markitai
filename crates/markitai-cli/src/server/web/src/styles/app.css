@@ -3143,16 +3143,26 @@ main:focus {
   flex: none;
   margin-left: auto;
 }
-.peek-views button {
+/* Keep the first digit beside Files. Longer counts can use the end padding
+   without moving the label or any other tab. */
+.peek-files-text {
+  display: inline-flex;
+  align-items: baseline;
   gap: 5px;
+  padding-inline: 4px;
 }
-/* File counts can arrive twice (artifacts, then the retained original). */
-.peek-views .tab-count,
-.peek-tablist .tab-count {
-  display: inline-grid;
-  flex: none;
-  justify-content: center;
-  width: 4ch;
+.peek-files-text .tab-count {
+  min-width: 4.25ch;
+  margin-inline-end: -2ch;
+  text-align: start;
+}
+.peek-files-text .tab-count[data-long] {
+  text-indent: -2px;
+  letter-spacing: -0.08em;
+}
+.peek-tablist #peek-tab-files {
+  padding-inline-end: 10px;
+  margin-inline-end: -12px;
 }
 .peek-tools {
   margin-left: auto;

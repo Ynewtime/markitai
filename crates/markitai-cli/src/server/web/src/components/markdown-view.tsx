@@ -21,7 +21,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { fetchBlob, fetchText, filePath, imagePath, ticketDownloads } from "../api/client.ts";
 import { hasToken } from "../api/token.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
-import { useOriginal } from "../hooks/use-original.ts";
+import { useFileOriginal } from "../hooks/use-original.ts";
 import type { ResultDocument } from "../hooks/use-result-document.ts";
 import { compareLines, foldRows, sideBySide, type Comparison, type DiffRow, type SideCell, type SideRow } from "../lib/diff.ts";
 import { download, interceptDownload } from "../lib/download.ts";
@@ -201,8 +201,7 @@ export function MarkdownView({
   onCopy?: () => Promise<boolean>;
 }) {
   const { result, pair, shown, path, markdown } = doc;
-  const { descriptor: original } = useOriginal(item, originals && !compact);
-  const kept = original?.download ? original : null;
+  const { kept, loading: originalLoading, capturing } = useFileOriginal(item, originals && !compact);
   const fileCount = result ? result.artifacts.length + (kept ? 1 : 0) : undefined;
   const body = useRef<HTMLDivElement>(null);
   const printable = useRef<HTMLDivElement>(null);
@@ -1087,13 +1086,20 @@ export function MarkdownView({
 
       {!compact && (
         <div id={`${prefix}-pane-files`} {...panel("files")} class="pane" tabIndex={0} hidden={active !== "files"}>
-          {result === null ? (
+          {result === null || originalLoading ? (
             note(doc.error, "list")
-          ) : result.artifacts.length === 0 && !kept ? (
+          ) : result.artifacts.length === 0 && !kept && !capturing ? (
             <p class="pane-note">{t.filesNone}</p>
           ) : (
             <div class="files">
               <ul class="file-list" aria-label={t.filesAria}>
+                {capturing && !kept && (
+                  <li>
+                    <Icon name="Globe" size={14} />
+                    <span class="file-path" role="status">{t.urlPreviewLoading}</span>
+                    <span class="icon-btn" aria-hidden="true"><span class="spinner" /></span>
+                  </li>
+                )}
                 {kept && <OriginalRow t={t} item={item} original={kept} name={originalName} onError={(error) => onError?.(describe(error).text)} />}
                 {result.artifacts.map((artifact) => (
                   <li key={artifact.relpath}>
@@ -1117,7 +1123,7 @@ export function MarkdownView({
                 ))}
               </ul>
               <div class="files-foot">
-                <span class="files-total">{t.filesTotal(fileCount ?? 0, fmtBytes(result.artifacts.reduce((sum, artifact) => sum + artifact.size, kept?.size ?? 0)))}</span>
+                {!capturing && <span class="files-total">{t.filesTotal(fileCount ?? 0, fmtBytes(result.artifacts.reduce((sum, artifact) => sum + artifact.size, kept?.size ?? 0)))}</span>}
                 {onDownloadAll && (
                   <button type="button" class="btn" onClick={onDownloadAll}>
                     <Icon name="DownloadSimple" size={14} />

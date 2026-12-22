@@ -159,11 +159,6 @@ export function invalidateOriginalStore(): void {
   }
 }
 
-/** Cached original descriptor for an item, if already fetched. */
-export function cachedOriginal(item: Pick<SessionItem, "key" | "finishedAt">): OriginalDescriptor | null {
-  return descriptors.get(`${item.key}|${item.finishedAt ?? ""}`) ?? null;
-}
-
 /** Clear module caches (for unit tests). */
 export function resetOriginalStoreForTest(): void {
   storeGeneration += 1;
@@ -179,6 +174,7 @@ export interface OriginalState {
   descriptor: OriginalDescriptor | null;
   error: unknown;
   capturing: boolean;
+  canAutoCapture: boolean;
   captureError: unknown;
   capture: () => void;
 }
@@ -230,7 +226,19 @@ export function useOriginal(item: SessionItem, enabled = true, autoCapture = fal
     descriptor: snap.descriptor,
     error,
     capturing: snap.capturing,
+    canAutoCapture: shouldAutoCaptureOriginal(url, snap.descriptor, true, snap.attempted),
     captureError: snap.captureError,
     capture,
+  };
+}
+
+/** Files counts only downloadable originals. A failed lookup leaves the outputs available. */
+export function useFileOriginal(item: SessionItem, enabled: boolean, expectCapture = false) {
+  const { descriptor, capturing, canAutoCapture, error } = useOriginal(item, enabled);
+  return {
+    kept: enabled && descriptor?.download ? descriptor : null,
+    loading: enabled && !descriptor && !error,
+    // The descriptor reaches subscribers just before Compare starts the capture.
+    capturing: enabled && (capturing || (expectCapture && canAutoCapture)),
   };
 }

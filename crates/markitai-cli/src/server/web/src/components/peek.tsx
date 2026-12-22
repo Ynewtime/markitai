@@ -8,7 +8,7 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { useModal } from "../hooks/use-modal.ts";
-import { useOriginal, cachedOriginal } from "../hooks/use-original.ts";
+import { useFileOriginal } from "../hooks/use-original.ts";
 import { useResultDocument } from "../hooks/use-result-document.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { headerActs } from "../lib/acts.ts";
@@ -16,7 +16,7 @@ import { readFull, storeFull, takePreviewView } from "../lib/peek-pref.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { basename, readable } from "../lib/format.ts";
 import { printDocument, type PrintJob } from "../lib/print.ts";
-import { cachedExcerpt, loadExcerpt, resultKey } from "../lib/results.ts";
+import { cachedExcerpt, loadExcerpt, loadResult, resultKey } from "../lib/results.ts";
 import { dismissToast, toast } from "../lib/toast.ts";
 import type { SessionItem } from "../lib/session.ts";
 import { ActionMenu, type MenuAction } from "./action-menu.tsx";
@@ -62,6 +62,7 @@ export interface PeekProps {
   supervised: boolean;
   /** The server keeps originals (`features.original`): Files lists the item's own. */
   originals: boolean;
+  excerpts: boolean;
   /** Download all .zip of the item, or null when the server offers none. */
   onDownloadAll: (() => void) | null;
   acts: ActSet | null;
@@ -79,13 +80,43 @@ export interface PeekProps {
   describe: (error: unknown) => { text: string; detail: string };
 }
 
+/** Keyed by result. Share the document request, or just the excerpt on Details.
+ * Don't show the output count while the original may still add a file. */
+function FileCount({ item, tab, originals, excerpts, originalCapture }: Pick<PeekProps, "tab" | "originals" | "excerpts" | "originalCapture"> & { item: SessionItem }) {
+  const details = tab === "details";
+  const [outputs, setOutputs] = useState(() => cachedExcerpt(resultKey(item))?.artifacts.length);
+  const { kept, loading, capturing } = useFileOriginal(item, originals, tab === "compare" && originalCapture);
+  useEffect(() => {
+    if (outputs !== undefined) return;
+    let stale = false;
+    const result = details ? loadExcerpt(item, excerpts) : loadResult(item);
+    result.then(
+      (value) => !stale && setOutputs(value.artifacts.length),
+      () => undefined,
+    );
+    return () => {
+      stale = true;
+    };
+  }, [details, excerpts, outputs]);
+  // A retry or a switch from Preview to Compare may add a new file. Keep the
+  // last confirmed total visible until the capture settles for this result.
+  const settled = useRef<number | null>(null);
+  const count = outputs === undefined || loading ? null : capturing ? settled.current : outputs + (kept ? 1 : 0);
+  useEffect(() => {
+    settled.current = count;
+  }, [count]);
+  return (
+    <span class={count === null ? "tab-count is-pending" : "tab-count"} aria-hidden={count === null || undefined} data-long={(count ?? 0) >= 10000 || undefined}>
+      {count ?? 0}
+    </span>
+  );
+}
+
 export function Peek(props: PeekProps) {
   const { t, item, title, position, phone, compareAvailable, acts, url, failure, onTab, onPrevious, onNext, onClose } = props;
   const frame = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Record<PeekTab, HTMLButtonElement | null>>({ details: null, preview: null, compare: null, files: null });
   const [docTools, setTools] = useState<DocTools | null>(null);
-  const [docCount, setDocCount] = useState<{ key: string; count: number } | null>(null);
-  const [excerptCount, setExcerptCount] = useState<{ key: string; count: number } | null>(null);
   const [pdfOpen, setPdfOpen] = useState(false);
   const menuButton = useRef<HTMLButtonElement | null>(null);
   // Export PDF's card points at what opened it: Download's caret, or "⋯".
@@ -99,41 +130,6 @@ export function Peek(props: PeekProps) {
   const invKey = previewable && item ? resultKey(item) : null;
   const tools = docTools?.key === invKey ? docTools : null;
   useEffect(() => setPdfOpen(false), [invKey, tools === null]);
-  // Populate the Files count badge from the shared 16 KiB excerpt cache even when on
-  // Details (without mounting PeekDocument or issuing a redundant whole-document fetch).
-  useEffect(() => {
-    if (!previewable || !item || !invKey) return;
-    const origBonus = props.originals && cachedOriginal(item)?.download ? 1 : 0;
-    const known = cachedExcerpt(invKey);
-    if (known) {
-      setExcerptCount({ key: invKey, count: known.artifacts.length + origBonus });
-      return;
-    }
-    let stale = false;
-    loadExcerpt(item, true).then(
-      (value) => {
-        if (stale) return;
-        const bonus = props.originals && cachedOriginal(item)?.download ? 1 : 0;
-        setExcerptCount({ key: invKey, count: value.artifacts.length + bonus });
-      },
-      () => undefined,
-    );
-    return () => {
-      stale = true;
-    };
-  }, [previewable, invKey, props.originals]);
-  const fileCount =
-    invKey !== null && docCount?.key === invKey
-      ? docCount.count
-      : invKey !== null && excerptCount?.key === invKey
-        ? excerptCount.count
-        : undefined;
-  const handleFileCount = useCallback(
-    (key: string, count: number | undefined) => {
-      if (count !== undefined) setDocCount({ key, count });
-    },
-    [],
-  );
   // Preview first, then Compare, Files (the item's output inventory), and Details last.
   const tabs: PeekTab[] = previewable ? (compareAvailable ? ["preview", "compare", "files", "details"] : ["preview", "files", "details"]) : ["details"];
   const tab = tabs.includes(props.tab) ? props.tab : "details";
@@ -244,12 +240,12 @@ export function Peek(props: PeekProps) {
           onClick={() => onTab(value)}
           onKeyDown={onTabKey}
         >
-          {labels[value]}
-          {value === "files" && previewable && (
-            <span class={fileCount === undefined ? "tab-count is-pending" : "tab-count"} aria-hidden={fileCount === undefined ? "true" : undefined}>
-              {fileCount ?? 0}
+          {value === "files" && item ? (
+            <span class="peek-files-text">
+              {labels[value]}
+              <FileCount key={invKey} item={item} tab={tab} originals={props.originals} excerpts={props.excerpts} originalCapture={props.originalCapture} />
             </span>
-          )}
+          ) : labels[value]}
         </button>
       ))}
     </div>
@@ -341,7 +337,7 @@ export function Peek(props: PeekProps) {
         {tab === "details" || item === null ? (
           <div class="peek-details">{props.details}</div>
         ) : (
-          <PeekDocument key={invKey} {...props} item={item} mode={tab} onTools={setTools} onFileCount={handleFileCount} />
+          <PeekDocument key={invKey} {...props} item={item} mode={tab} onTools={setTools} />
         )}
       </div>
       {!phone && !summary && (
@@ -402,7 +398,6 @@ function PeekDocument({
   phone,
   onTab,
   onTools,
-  onFileCount,
   onCopied,
   onCopyFailed,
   announce,
@@ -410,9 +405,8 @@ function PeekDocument({
   originals,
   originalCapture = false,
   onDownloadAll,
-}: PeekProps & { item: SessionItem; mode: "preview" | "compare" | "files"; onTools: (tools: DocTools | null) => void; onFileCount: (key: string, count: number | undefined) => void }) {
+}: PeekProps & { item: SessionItem; mode: "preview" | "compare" | "files"; onTools: (tools: DocTools | null) => void }) {
   const doc = useResultDocument(item);
-  const { descriptor: original } = useOriginal(item, originals);
   const invKey = resultKey(item);
   // Rendered, or Source when Details' result start asked for it
   const [tab, setTab] = useState<Tab>(takePreviewView);
@@ -423,10 +417,6 @@ function PeekDocument({
   const printing = useRef<PrintJob | null>(null);
   const exportGen = useRef(0);
   useEffect(() => setError(null), [setError]);
-  useEffect(() => {
-    const kept = original?.download ? original : null;
-    onFileCount(invKey, doc.result ? doc.result.artifacts.length + (kept ? 1 : 0) : undefined);
-  }, [invKey, doc.result, original?.download, onFileCount]);
   useEffect(() => {
     exportGen.current += 1;
     printing.current?.cancel();
