@@ -79,6 +79,7 @@ impl Facts {
     pub(super) fn is_inactive_tabpanel(&self, element: ElementRef<'_>, id: &str) -> bool {
         let ids = self.inactive_tabpanels.get_or_init(|| {
             let mut has_active = false;
+            let mut active = std::collections::HashSet::new();
             let mut inactive = Vec::new();
             let Some(root) = ElementRef::wrap(element.tree().root())
                 .or_else(|| element.tree().root().children().find_map(ElementRef::wrap))
@@ -108,6 +109,9 @@ impl Facts {
                 }
                 if selected.is_some_and(|s| s.eq_ignore_ascii_case("true")) {
                     has_active = true;
+                    if let Some(ctrl) = controls.filter(|c| !c.is_empty()) {
+                        active.insert(ctrl.to_owned());
+                    }
                 } else if selected.is_some_and(|s| s.eq_ignore_ascii_case("false"))
                     && let Some(ctrl) = controls.filter(|c| !c.is_empty())
                 {
@@ -116,6 +120,10 @@ impl Facts {
             }
             if !has_active {
                 inactive.clear();
+            } else if !active.is_empty() {
+                // Any panel also controlled by an active tab (e.g. mobile/desktop dual tabs)
+                // is never treated as inactive.
+                inactive.retain(|id| !active.contains(id));
             }
             inactive
         });

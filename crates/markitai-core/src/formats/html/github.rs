@@ -684,7 +684,81 @@ pub(super) fn try_extract_issue_raw(source: &str, base: &Url) -> Result<Option<A
     let thread_comments = json_comments(&post, Some(base))?;
     let mut result = thread(&post, header, &text, Some(base));
     result.markdown.push_str(&thread_comments);
+    // Match DOM path metadata: populate `canonical_url` and `description` when present in `<head>`.
+    let head = &source[..source.len().min(32 * 1024)];
+    if !result.metadata.contains_key("canonical_url")
+        && let Some(canon) = extract_head_link_canonical(head, base)
+    {
+        result.metadata.insert("canonical_url".into(), canon.into());
+    }
+    if !result.metadata.contains_key("description")
+        && let Some(desc) = extract_head_meta_description(head)
+    {
+        result.metadata.insert("description".into(), desc.into());
+    }
     Ok(Some(result))
+}
+
+fn extract_head_link_canonical(head: &str, base: &Url) -> Option<String> {
+    let bytes = head.as_bytes();
+    let mut pos = 0usize;
+    while pos + 10 < bytes.len() {
+        let rel = memchr::memmem::find(&bytes[pos..], b"<link")?;
+        let lt = pos + rel;
+        let gt = lt + memchr::memchr(b'>', &bytes[lt..])?;
+        let tag = &head[lt..=gt];
+        pos = gt + 1;
+        if (tag.contains("rel=\"canonical\"") || tag.contains("rel='canonical'"))
+            && let Some(href) = extract_html_attr(tag, "href")
+            && let Some(resolved) = safe_url(&href, Some(base))
+        {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn extract_head_meta_description(head: &str) -> Option<String> {
+    let bytes = head.as_bytes();
+    let mut pos = 0usize;
+    while pos + 10 < bytes.len() {
+        let rel = memchr::memmem::find(&bytes[pos..], b"<meta")?;
+        let lt = pos + rel;
+        let gt = lt + memchr::memchr(b'>', &bytes[lt..])?;
+        let tag = &head[lt..=gt];
+        pos = gt + 1;
+        let is_desc = tag.contains("name=\"description\"")
+            || tag.contains("name='description'")
+            || tag.contains("property=\"og:description\"")
+            || tag.contains("property='og:description'");
+        if is_desc
+            && let Some(content) = extract_html_attr(tag, "content")
+            && !content.trim().is_empty()
+        {
+            return Some(content.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn extract_html_attr(tag: &str, name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        if let Some(idx) = tag.find(&pat) {
+            let val_start = idx + pat.len();
+            if let Some(end) = tag[val_start..].find(quote) {
+                let raw = &tag[val_start..val_start + end];
+                let decoded = raw
+                    .replace("&amp;", "&")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">");
+                return Some(decoded);
+            }
+        }
+    }
+    None
 }
 
 /// GitHub issue, pull request, or release page.

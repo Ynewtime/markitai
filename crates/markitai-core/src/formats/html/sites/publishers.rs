@@ -840,9 +840,7 @@ pub(super) fn read_wikipedia_in_tree<'a>(
     };
     let canonical = first(root, "link[rel=\"canonical\"]")
         .and_then(|l| l.value().attribute("href"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .and_then(|href| super::super::safe_url(href, address))
         .or_else(|| address.map(|u| u.as_str().to_owned()));
 
     let mut metadata = Map::new();
@@ -866,48 +864,6 @@ pub(super) fn read_wikipedia_in_tree<'a>(
         }),
         page: None,
         metadata,
-    })
-}
-
-#[allow(dead_code)]
-pub(super) fn read_wikipedia(document: &Html, address: Option<&Url>) -> Option<Article> {
-    let root = document.root_element();
-    let content = first(root, "#mw-content-text .mw-parser-output")
-        .or_else(|| first(root, "#mw-content-text"))?;
-
-    let body = clean_children(content, Dialect::Wikipedia);
-    if !substantial(&body) {
-        return None;
-    }
-
-    let raw_title = first(root, "h1#firstHeading")
-        .map(visible_text_ignoring_style)
-        .filter(|t| !t.is_empty())
-        .or_else(|| meta_content(document, "og:title"))
-        .or_else(|| text_at(root, "title"))?;
-    let title = strip_wikipedia_suffix(&raw_title);
-    let site = wikimedia_site_name(address);
-    let author = if site == "Wikisource" {
-        text_at(root, "#ws-author")
-    } else {
-        Some(site.into())
-    };
-
-    let canonical = first(root, "link[rel=\"canonical\"]")
-        .and_then(|l| l.value().attribute("href"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| address.map(|u| u.as_str().to_owned()));
-
-    Some(Article {
-        reader: "wikipedia",
-        title,
-        author,
-        site: Some(site.into()),
-        canonical,
-        body,
-        ..Article::default()
     })
 }
 

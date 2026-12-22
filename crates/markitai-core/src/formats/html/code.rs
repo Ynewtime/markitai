@@ -342,6 +342,78 @@ fn language_label(raw: &str) -> Option<String> {
     )
     .then(|| name.to_owned())
 }
+fn is_known_code_language(raw: &str) -> bool {
+    if language_label(raw).is_some() {
+        return true;
+    }
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "ts" | "js"
+            | "py"
+            | "rs"
+            | "rb"
+            | "yml"
+            | "md"
+            | "kt"
+            | "cs"
+            | "zig"
+            | "nix"
+            | "hcl"
+            | "terraform"
+            | "proto"
+            | "protobuf"
+            | "scss"
+            | "less"
+            | "sass"
+            | "vue"
+            | "svelte"
+            | "objc"
+            | "makefile"
+            | "cmake"
+            | "ini"
+            | "conf"
+            | "nginx"
+            | "vim"
+            | "awk"
+            | "ocaml"
+            | "clojure"
+            | "erlang"
+            | "julia"
+            | "fortran"
+            | "groovy"
+            | "latex"
+            | "tex"
+            | "asm"
+            | "wasm"
+            | "wat"
+            | "solidity"
+            | "shell"
+            | "console"
+            | "http"
+            | "csv"
+            | "tsv"
+            | "svg"
+            | "glsl"
+            | "wgsl"
+            | "hlsl"
+            | "cuda"
+            | "ziglang"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "r"
+            | "matlab"
+            | "lisp"
+            | "scheme"
+            | "racket"
+            | "fsharp"
+            | "fs"
+            | "nim"
+            | "crystal"
+            | "gleam"
+            | "typst"
+    )
+}
 pub(super) fn safe_language(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty()
@@ -724,6 +796,7 @@ fn code_language(root: ElementRef<'_>, scope: &LanguageScope<'_>) -> Option<Stri
             return Some(language);
         }
     }
+    let mut passed_scope = false;
     for node in std::iter::once(root).chain(root.ancestors().filter_map(ElementRef::wrap).take(8)) {
         if matches!(node.value().name(), "article" | "main" | "body" | "html") {
             break;
@@ -735,9 +808,12 @@ fn code_language(root: ElementRef<'_>, scope: &LanguageScope<'_>) -> Option<Stri
             if node != root {
                 break;
             }
+            passed_scope = true;
             continue;
         }
-        if let Some(language) = language_attribute(node) {
+        if let Some(language) = language_attribute(node)
+            && (!passed_scope || is_known_code_language(&language))
+        {
             return Some(language);
         }
     }

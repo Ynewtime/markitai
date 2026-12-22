@@ -79,11 +79,11 @@ struct Comment {
 }
 
 /// The username link inside an HN comment header or story subtext: matches
-/// classic `.hnuser` as well as modern live HN markup (`a[href^="user?id="]`).
+/// classic `.hnuser` as well as modern live/saved HN markup (`user?id=`).
 fn hn_user(scope: ElementRef<'_>) -> Option<String> {
     first(
         scope,
-        r#".hnuser, .comhead a[href^="user?id="], .subtext a[href^="user?id="], .subline a[href^="user?id="]"#,
+        r#".hnuser, .comhead a[href*="user?id="], .subtext a[href*="user?id="], .subline a[href*="user?id="]"#,
     )
     .map(text_of)
 }

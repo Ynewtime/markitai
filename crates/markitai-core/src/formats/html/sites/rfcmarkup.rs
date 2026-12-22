@@ -870,18 +870,34 @@ fn should_bridge_page_break(prev: &RfcLine, next: &RfcLine) -> bool {
     !pt.ends_with(['.', '!', '?', ':']) || nt.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
-fn emit_heading_md(out: &mut String, level: u8, md: &str) {
+fn emit_heading_md(out: &mut String, level: u8, md: &str, anchor_id: Option<&str>) {
     let lvl = level.clamp(2, 6) as usize;
     let start = out.len();
     if !out.is_empty() {
         out.push_str("\n\n");
     }
+    if let Some(id) = anchor_id {
+        out.push_str("<a id=\"");
+        for ch in id.chars() {
+            match ch {
+                '"' => out.push_str("&quot;"),
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                _ => out.push(ch),
+            }
+        }
+        out.push_str("\"></a>\n");
+    }
+    let heading_start = out.len();
     for _ in 0..lvl {
         out.push('#');
     }
     out.push(' ');
+    let content_start = out.len();
     if !push_collapsed_md(md.trim(), out) {
         out.truncate(start);
+        let _ = (heading_start, content_start);
     }
 }
 
@@ -960,7 +976,7 @@ fn emit_block_md(out: &mut String, block: &[&RfcLine]) {
         return;
     }
     if block.len() == 1 && is_unnumbered_section_heading(block[0]) {
-        emit_heading_md(out, 2, &block[0].html);
+        emit_heading_md(out, 2, &block[0].html, None);
         return;
     }
     if looks_like_header_metadata_block(block) || block.iter().any(|l| is_toc_line(l)) {
@@ -1095,12 +1111,29 @@ fn emit_block_md(out: &mut String, block: &[&RfcLine]) {
     }
     if out.len() == start {
         out.truncate(outer_start);
-    } else if out[start..].starts_with("# ")
-        || out[start..].starts_with("> ")
-        || out[start..].starts_with("- ")
-        || out[start..].starts_with("+ ")
-    {
-        out.insert(start, '\\');
+    } else {
+        let para = &out[start..];
+        if para.starts_with("# ")
+            || para.starts_with("> ")
+            || para.starts_with("- ")
+            || para.starts_with("+ ")
+            || para.starts_with("~~~")
+            || para.starts_with('=')
+        {
+            out.insert(start, '\\');
+        } else {
+            let digits = para.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0
+                && digits <= 9
+                && para
+                    .as_bytes()
+                    .get(digits)
+                    .is_some_and(|&b| b == b'.' || b == b')')
+                && para.as_bytes().get(digits + 1) == Some(&b' ')
+            {
+                out.insert(start + digits, '\\');
+            }
+        }
     }
 }
 
@@ -1194,6 +1227,27 @@ pub(super) fn read_direct(document: &Html, address: Option<&Url>) -> Option<Read
         super::text_at(root, "title")?
     };
 
+    // Collect internal `#fragment` link targets so referenced headings keep `<a id="..."></a>`.
+    let mut linked_fragments = std::collections::HashSet::<String>::new();
+    for line in &cleaned {
+        if !line.has_link {
+            continue;
+        }
+        let mut rest = line.html.as_str();
+        while let Some(pos) = rest.find("](#") {
+            let after = &rest[pos + 3..];
+            if let Some(end) = after.find(')') {
+                let frag = &after[..end];
+                if !frag.is_empty() && !frag.contains(char::is_whitespace) {
+                    linked_fragments.insert(frag.to_owned());
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+
     // Emit Markdown directly without building and re-parsing intermediate HTML.
     let body_estimate = cleaned
         .iter()
@@ -1211,7 +1265,11 @@ pub(super) fn read_direct(document: &Html, address: Option<&Url>) -> Option<Read
         if let Some(level) = line.heading_level {
             emit_block_md(&mut md, &block);
             block.clear();
-            emit_heading_md(&mut md, level, &line.html);
+            let anchor_id = line
+                .heading_id
+                .as_deref()
+                .filter(|id| linked_fragments.contains(*id));
+            emit_heading_md(&mut md, level, &line.html, anchor_id);
             continue;
         }
         if line.is_blank() {

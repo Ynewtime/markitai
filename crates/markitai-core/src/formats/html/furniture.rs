@@ -900,17 +900,35 @@ impl<'a> Region<'a> {
         if !triggered {
             return false;
         }
-        // Veto if the block contains a substantial ordinary prose paragraph.
+        // Veto if the block contains any non-footer prose paragraph (prevents
+        // wrapping a short docs page's sole content paragraph together with its
+        // trailing `Last modified` line inside one `<div>`).
         for inner in &self.nodes[idx..node.end] {
             let el = inner.element;
-            if el.value().name() == "p" && inner.text >= 28 {
+            if el.value().name() == "p" && inner.text >= 3 {
                 let pt = super::plain(el).trim().to_ascii_lowercase();
                 let is_footer_sentence = pt.starts_with("this page was last modified")
                     || pt.starts_with("last modified")
                     || pt.starts_with("last updated")
+                    || pt.starts_with("page updated")
+                    || pt.starts_with("was this page helpful")
+                    || pt.starts_with("is this page helpful")
                     || pt.starts_with("thanks for")
+                    || pt.starts_with("thank you for")
                     || pt.starts_with("found a ")
-                    || pt.starts_with("help improve");
+                    || pt.starts_with("help improve")
+                    || pt.starts_with("give feedback")
+                    || pt.starts_with("send feedback")
+                    || pt.starts_with("share your feedback")
+                    || pt.starts_with("edit this page")
+                    || pt.starts_with("view this page")
+                    || pt.starts_with("report a problem")
+                    || pt.starts_with("have a question")
+                    || pt.starts_with("need help")
+                    || pt.starts_with("rate this")
+                    || pt.starts_with("learn how to contribute")
+                    || pt.starts_with("see a typo")
+                    || pt.starts_with("suggest an edit");
                 if !is_footer_sentence {
                     return false;
                 }
@@ -2070,6 +2088,55 @@ pub(super) fn trailing_chrome_sections<'a>(
                 .to_ascii_lowercase();
             matches!(norm.as_str(), "about the author" | "about the authors")
         };
+        let is_author_name_subheading = |el: ElementRef<'_>, parent_tag: &str| -> bool {
+            let sub_tag = el.value().name();
+            let level = |t: &str| t.as_bytes().get(1).copied().unwrap_or(b'9');
+            if !matches!(sub_tag, "h3" | "h4" | "h5" | "h6") || level(sub_tag) <= level(parent_tag)
+            {
+                return false;
+            }
+            let text = super::plain(el);
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.len() > 48 {
+                return false;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "acknowledgements"
+                    | "acknowledgments"
+                    | "references"
+                    | "notes"
+                    | "footnotes"
+                    | "conclusion"
+                    | "appendix"
+                    | "credits"
+                    | "license"
+                    | "summary"
+                    | "further reading"
+                    | "see also"
+                    | "errata"
+                    | "updates"
+                    | "changelog"
+                    | "faq"
+                    | "glossary"
+                    | "bibliography"
+                    | "resources"
+                    | "next steps"
+                    | "related"
+                    | "comments"
+            ) {
+                return false;
+            }
+            let words: Vec<&str> = trimmed.split_whitespace().collect();
+            (2..=4).contains(&words.len())
+                && words.iter().all(|w| {
+                    w.chars()
+                        .next()
+                        .is_some_and(|c| c.is_uppercase() || !c.is_ascii())
+                })
+        };
+        let mut author_ranges: Vec<(usize, usize)> = Vec::new();
 
         for idx in (first_eligible..children.len()).rev() {
             let child = children[idx];
@@ -2081,14 +2148,52 @@ pub(super) fn trailing_chrome_sections<'a>(
                     if !(generic_heading && suffix_max_p_non_link >= 15) {
                         earliest_match = Some(idx);
                     }
-                } else if !suffix_has_major_block
-                    && suffix_total_words <= 400
-                    && is_author_section_heading(&heading_text)
-                {
+                } else if is_author_section_heading(&heading_text) {
                     // Multi-author bio footers (e.g. `<h2>About the authors</h2>
                     // <footer><h3>Name</h3><p>Bio...</p>...</footer>`) hold sub-headings
-                    // and bio paragraphs that exceed the generic 45-word prose cap.
-                    earliest_match = Some(idx);
+                    // and bio paragraphs, but MUST stop before any non-author section
+                    // heading (e.g. `<h3>Acknowledgements</h3>`).
+                    let mut end = idx + 1;
+                    let mut range_words = 0usize;
+                    let mut range_ok = true;
+                    while end < children.len() {
+                        let sib = children[end];
+                        let sib_tag = sib.value().name();
+                        if matches!(sib_tag, "h2" | "h3" | "h4" | "h5" | "h6") {
+                            if !is_author_name_subheading(sib, tag) {
+                                break;
+                            }
+                        } else if matches!(
+                            sib_tag,
+                            "pre" | "table" | "blockquote" | "figure" | "main" | "article"
+                        ) {
+                            range_ok = false;
+                            break;
+                        } else if sib
+                            .descendants()
+                            .skip(1)
+                            .filter_map(ElementRef::wrap)
+                            .any(|d| {
+                                matches!(d.value().name(), "pre" | "table" | "blockquote")
+                                    || (matches!(
+                                        d.value().name(),
+                                        "h2" | "h3" | "h4" | "h5" | "h6"
+                                    ) && sib_tag != "footer"
+                                        && !is_author_name_subheading(d, tag))
+                            })
+                        {
+                            break;
+                        }
+                        range_words += super::count_element_words_capped(sib, 401 - range_words);
+                        if range_words > 400 {
+                            range_ok = false;
+                            break;
+                        }
+                        end += 1;
+                    }
+                    if range_ok && end > idx + 1 {
+                        author_ranges.push((idx, end));
+                    }
                 }
             }
 
@@ -2230,7 +2335,7 @@ pub(super) fn trailing_chrome_sections<'a>(
             }
         }
 
-        if earliest_match.is_some() || !wrapper_matches.is_empty() {
+        if earliest_match.is_some() || !wrapper_matches.is_empty() || !author_ranges.is_empty() {
             let mut removed = Vec::new();
             let cascade_from = earliest_match.unwrap_or(children.len());
             if let Some(idx) = earliest_match {
@@ -2249,6 +2354,12 @@ pub(super) fn trailing_chrome_sections<'a>(
                     }
                 }
                 removed.extend_from_slice(&children[idx..]);
+            }
+            for (start, end) in author_ranges {
+                let clipped_end = end.min(cascade_from);
+                if start < clipped_end {
+                    removed.extend_from_slice(&children[start..clipped_end]);
+                }
             }
             for (idx, w) in wrapper_matches {
                 if idx < cascade_from {

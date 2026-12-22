@@ -3403,12 +3403,13 @@ fn serialize_clean(
     let has_attrs = !value.attrs.is_empty();
     // As in the reference, callouts are canonicalized before hidden and chrome
     // removal: a collapsed body is content; hidden elements inside it are not.
-    let callout =
-        if name == "aside" || (has_attrs && matches!(name, "div" | "blockquote" | "section")) {
-            callouts::detect(element)
-        } else {
-            None
-        };
+    let callout = if name == "aside"
+        || (has_attrs && matches!(name, "div" | "blockquote" | "section" | "details"))
+    {
+        callouts::detect(element)
+    } else {
+        None
+    };
     if callout.is_none()
         && (notes.facts.hidden(element)
             || (notes.prune_chrome && article::excluded(notes.facts, element))
@@ -4845,7 +4846,6 @@ fn media_link(
 fn is_duplicate_figcaption(element: ElementRef<'_>, notes: &Footnotes<'_>) -> bool {
     let Some(figure) = element
         .ancestors()
-        .skip(1)
         .filter_map(ElementRef::wrap)
         .find(|anc| anc.value().name() == "figure")
     else {
@@ -7658,6 +7658,40 @@ fn find_schema_container<'a>(
     None
 }
 
+/// Strip a trailing documentation feedback/contribution prompt (`## Feedback`,
+/// `Was this page helpful?`, `Help improve MDN`, `Last modified ...`) from a
+/// relaxed retry output so real recovered prose is kept while docs footer
+/// noise does not pollute or block the recovery.
+fn strip_trailing_docs_footer_md(markdown: &str) -> String {
+    let paragraphs: Vec<&str> = markdown.split("\n\n").collect();
+    let mut keep = paragraphs.len();
+    while keep > 0 {
+        let block = paragraphs[keep - 1].trim();
+        let lower = block.to_ascii_lowercase();
+        let is_footer_block = lower == "## feedback"
+            || lower == "### feedback"
+            || lower == "feedback"
+            || lower.contains("was this page helpful")
+            || lower.contains("is this page helpful")
+            || lower.contains("help improve mdn")
+            || (count_words(block) <= 35
+                && (lower.starts_with("last modified ")
+                    || lower.starts_with("this page was last modified")
+                    || lower.starts_with("view this page on github")
+                    || lower.starts_with("learn how to contribute")));
+        if is_footer_block {
+            keep -= 1;
+        } else {
+            break;
+        }
+    }
+    if keep == paragraphs.len() {
+        markdown.to_owned()
+    } else {
+        paragraphs[..keep].join("\n\n").trim_end().to_owned()
+    }
+}
+
 /// Whether a relaxed retry output looks like real article prose rather than a link nav menu.
 /// Count words outside Markdown links in linear time via `pulldown_cmark` so
 /// literal `[` brackets (e.g. Rust docs) are counted accurately and cannot go quadratic.
@@ -7901,7 +7935,12 @@ fn from_tree_inner(
                         let trimmed_title = in_tree.title.trim();
                         if !trimmed_title.is_empty() && !body.starts_with("# ") {
                             markdown.push_str("# ");
-                            markdown.push_str(trimmed_title);
+                            for ch in trimmed_title.chars() {
+                                if matches!(ch, '\\' | '`' | '*' | '_' | '[' | ']' | '<') {
+                                    markdown.push('\\');
+                                }
+                                markdown.push(ch);
+                            }
                             markdown.push_str("\n\n");
                         }
                         markdown.push_str(&body);
@@ -8085,17 +8124,12 @@ fn from_tree_inner(
                     Some(&landmarks),
                 )
             {
-                let relaxed = clean_markdown_edges(without_repeated_blocks(relaxed));
+                let relaxed = strip_trailing_docs_footer_md(&clean_markdown_edges(
+                    without_repeated_blocks(relaxed),
+                ));
                 let relaxed_words = count_words(&relaxed);
                 let relaxed_non_link = non_link_word_count(&relaxed);
-                let relaxed_lower = relaxed.to_ascii_lowercase();
-                let body_lower = body.to_ascii_lowercase();
-                let introduced_docs_footer = (relaxed_lower.contains("was this page helpful")
-                    && !body_lower.contains("was this page helpful"))
-                    || (relaxed_lower.contains("help improve mdn")
-                        && !body_lower.contains("help improve mdn"));
-                if !introduced_docs_footer
-                    && relaxed_words >= (current_words * 2 + 40).max(40)
+                if relaxed_words >= (current_words * 2 + 40).max(40)
                     && relaxed_non_link >= (non_link_word_count(&body) * 2 + 40).max(40)
                     && looks_like_prose(&relaxed)
                 {
@@ -12503,6 +12537,136 @@ not a heading inside code</code></pre>
                 .contains("Mixed-case shadow content survives."),
             "{}",
             shadow_doc.markdown
+        );
+    }
+
+    #[test]
+    fn opus56_p1_regressions_preserve_body_admonitions_gallery_and_rfc_anchors() {
+        // P1-1: "About the author" must not delete subsequent non-author sections (`Acknowledgements`).
+        let author_ack = format!(
+            r#"<html><body><main><article>
+                <h1>Distributed Tracing</h1>
+                <p>{}</p>
+                <h2>About the author</h2>
+                <p>Jane is a staff engineer.</p>
+                <h3>Acknowledgements</h3>
+                <p>Thanks to the open-source contributors who reviewed this design.</p>
+            </article></main></body></html>"#,
+            "Tracing distributed RPC calls across microservices requires context propagation. "
+                .repeat(10)
+        );
+        let d1 = extract_html(&author_ack, Some("https://example.com/tracing")).unwrap();
+        assert!(
+            !d1.markdown.contains("Jane is a staff engineer"),
+            "{}",
+            d1.markdown
+        );
+        assert!(d1.markdown.contains("Acknowledgements"), "{}", d1.markdown);
+        assert!(
+            d1.markdown.contains("open-source contributors"),
+            "{}",
+            d1.markdown
+        );
+
+        // P1-2: Short docs page with sole paragraph wrapped alongside `Last modified` keeps its paragraph.
+        let short_doc = r#"<html><body><main><h1>Delete API key</h1><div><p>Deletes the given API key.</p><p>Last modified January 10, 2026: <a href="https://github.com/o/r/commit/abc123">commit</a></p></div></main></body></html>"#;
+        let d2 = extract_html(short_doc, Some("https://docs.example.com/api/delete")).unwrap();
+        assert!(
+            d2.markdown.contains("Deletes the given API key."),
+            "{}",
+            d2.markdown
+        );
+        assert!(!d2.markdown.contains("Last modified"), "{}", d2.markdown);
+
+        // P1-3 & P1-4: On-screen article inside `d-print-none` / `no-print` survives even with feedback prompt.
+        let print_article = format!(
+            r#"<html><body><main><h1>Guide</h1>
+            <div class="d-print-none"><h2>Overview</h2><p>{}</p></div>
+            <div><p>Was this page helpful?</p><button>Yes</button><button>No</button></div>
+            </main></body></html>"#,
+            "This on-screen guide explains configuration options and deployment details clearly. "
+                .repeat(20)
+        );
+        let d3 = extract_html(&print_article, Some("https://example.com/guide")).unwrap();
+        assert!(
+            d3.markdown.contains("explains configuration options"),
+            "{}",
+            d3.markdown
+        );
+        assert!(
+            !d3.markdown.contains("Was this page helpful"),
+            "{}",
+            d3.markdown
+        );
+
+        // P1-5: Inactive Slick carousel slide with prose paragraphs survives.
+        let slick = r#"<html><body><main><h1>Steps</h1>
+            <div class="slick-slide"><p>Step 1: Prepare the environment and install tools.</p></div>
+            <div class="slick-slide" aria-hidden="true" tabindex="-1"><p>Step 2: Run the verification suite cleanly.</p></div>
+        </main></body></html>"#;
+        let d5 = extract_html(slick, Some("https://example.com/steps")).unwrap();
+        assert!(
+            d5.markdown.contains("Step 2: Run the verification suite"),
+            "{}",
+            d5.markdown
+        );
+
+        // P1-6: Prose tabpanel `#history` survives; dual active/inactive tab pair keeps active panel.
+        let tabs = format!(
+            r#"<html><body><main><h1>City Museum</h1>
+            <a role="tab" aria-selected="true" aria-controls="overview">Overview</a>
+            <a role="tab" aria-selected="false" aria-controls="history">History</a>
+            <div role="tabpanel" id="overview"><p>{}</p></div>
+            <div role="tabpanel" id="history"><p>The museum was founded in 1892 by local historians and architects to preserve regional heritage.</p></div>
+            </main></body></html>"#,
+            "Welcome to the City Museum visitor guide and exhibition schedule. ".repeat(10)
+        );
+        let d6 = extract_html(&tabs, Some("https://example.com/museum")).unwrap();
+        assert!(d6.markdown.contains("founded in 1892"), "{}", d6.markdown);
+
+        // P1-8: Collapsible `<details class="admonition warning">` keeps title and callout marker.
+        let details = r#"<html><body><main><details class="admonition warning"><summary class="admonition-title">Do not expose port 22</summary><p>Use a bastion host instead.</p></details></main></body></html>"#;
+        let d8 = extract_html(details, Some("https://example.com/sec")).unwrap();
+        assert!(
+            d8.markdown.contains("Do not expose port 22"),
+            "{}",
+            d8.markdown
+        );
+        assert!(d8.markdown.contains("[!warning]"), "{}", d8.markdown);
+
+        // P1-10: Nested gallery figures with repeated credit captions keep both credits.
+        let gallery = r#"<html><body><main><figure class="gallery">
+            <figure><img src="https://example.com/a.jpg" alt="A"><figcaption>Photo: Jane Doe</figcaption></figure>
+            <figure><img src="https://example.com/b.jpg" alt="B"><figcaption>Photo: Jane Doe</figcaption></figure>
+        </figure></main></body></html>"#;
+        let d10 = extract_html(gallery, Some("https://example.com/gallery")).unwrap();
+        assert_eq!(
+            d10.markdown.matches("Photo: Jane Doe").count(),
+            2,
+            "{}",
+            d10.markdown
+        );
+
+        // P2-8: `<div class="lang-en">` ancestor does not label fenced code as `en`.
+        let lang_en = r#"<html><body><main><div class="lang-en"><pre><code>ls -la</code></pre></div></main></body></html>"#;
+        let d_lang = extract_html(lang_en, Some("https://example.com/cmd")).unwrap();
+        assert!(!d_lang.markdown.contains("```en"), "{}", d_lang.markdown);
+        assert!(d_lang.markdown.contains("ls -la"), "{}", d_lang.markdown);
+
+        // P2-9: Wikipedia title with `*` is escaped in `#` heading.
+        let mash = r#"<html><head><title>M*A*S*H - Wikipedia</title><link rel="canonical" href="/wiki/M*A*S*H"></head><body>
+            <h1 id="firstHeading">M*A*S*H</h1>
+            <div id="mw-content-text"><div class="mw-parser-output"><p>M*A*S*H is an American television series that aired from 1972 to 1983 and became a classic.</p></div></div>
+        </body></html>"#;
+        let d_wiki = extract_html(mash, Some("https://en.wikipedia.org/wiki/M*A*S*H")).unwrap();
+        assert!(
+            d_wiki.markdown.starts_with(r"# M\*A\*S\*H"),
+            "{}",
+            d_wiki.markdown
+        );
+        assert_eq!(
+            d_wiki.metadata["canonical_url"],
+            "https://en.wikipedia.org/wiki/M*A*S*H"
         );
     }
 }

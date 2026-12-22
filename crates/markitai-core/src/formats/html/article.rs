@@ -371,6 +371,10 @@ fn poll(facts: &Facts, element: ElementRef<'_>) -> bool {
         |node: ElementRef<'_>| node.value().name() == "button" || token(node, "role", "button");
     let mut buttons = 0usize;
     'outer: for child in element.child_elements() {
+        if button(child) {
+            buttons += 1;
+            continue;
+        }
         let cn = child.value().name();
         if matches!(
             cn,
@@ -1544,6 +1548,8 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     // Elements that are both hidden from assistive tech (`aria-hidden="true"`) and
     // removed from keyboard navigation (`tabindex="-1"`), such as BBC's sticky
     // duplicate `PinnableTitle` or lightbox overlay links, are decorative UI chrome.
+    // Limit to links, empty elements, or short non-prose labels so inactive carousel
+    // slides (e.g. Slick `.slick-slide`) carrying real paragraphs/steps are preserved.
     if aria_hidden
         && tabindex == Some("-1")
         && !contains_math(element)
@@ -1557,14 +1563,24 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
                 )
             })
     {
-        return true;
+        if tag_name == "a" {
+            return true;
+        }
+        let has_prose_block = element
+            .descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .any(|node| matches!(node.value().name(), "p" | "ul" | "ol" | "blockquote" | "dl"));
+        if !has_prose_block && capped_words(element, 21) <= 20 {
+            return true;
+        }
     }
     // Inactive ARIA `role="tabpanel"` whose controlling `role="tab"` has
     // `aria-selected="false"` in an active tab group AND whose panel is an
     // auxiliary/UI section (e.g. PyPI `#history`/`#files`/`#security`/`#metadata`,
     // RFC `#toc-tab-pane`/`#pref-tab-pane`, Guardian `#tabs-popular-*`).
-    // Technical documentation tabs (OS/distro/language switchers with `<pre>` or
-    // prose instructions, such as Kubernetes install tabs) are always preserved.
+    // Technical documentation tabs (with `<pre>`) and prose tabs (containing
+    // real `<p>` body paragraphs, e.g. a museum `#history` tab) are preserved.
     if role_attr.is_some_and(|r| r.trim().eq_ignore_ascii_case("tabpanel"))
         && let Some(id) = id_attr.map(str::trim).filter(|id| !id.is_empty())
         && facts.is_inactive_tabpanel(element, id)
@@ -1577,12 +1593,15 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             .iter()
             .any(|kw| tok.eq_ignore_ascii_case(kw))
         });
-        let has_code = element
+        let has_code_or_prose = element
             .descendants()
             .skip(1)
             .filter_map(ElementRef::wrap)
-            .any(|d| d.value().name() == "pre");
-        if aux_panel_id && !has_code {
+            .any(|d| {
+                d.value().name() == "pre"
+                    || (d.value().name() == "p" && non_link_words_capped(d, 12) >= 12)
+            });
+        if aux_panel_id && !has_code_or_prose {
             return true;
         }
     }
@@ -1650,6 +1669,27 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             .any(pred)
     };
     if (class_attr.is_some() || id_attr.is_some()) && any_name(is_global_chrome_name) {
+        return true;
+    }
+    // Print-hidden utility classes (`d-print-none`, `no-print`, `print-hidden`,
+    // `hide-print`, `u-hide-print`): only match exact class tokens and cap size
+    // so an on-screen article wrapped in a print-hidden container is never lost.
+    if class_attr.is_some_and(|cls| {
+        cls.split_ascii_whitespace().any(|w| {
+            w.eq_ignore_ascii_case("d-print-none")
+                || w.eq_ignore_ascii_case("no-print")
+                || w.eq_ignore_ascii_case("print-hidden")
+                || w.eq_ignore_ascii_case("hide-print")
+                || w.eq_ignore_ascii_case("u-hide-print")
+        })
+    }) && !matches!(tag_name, "main" | "article" | "body" | "html")
+        && !element
+            .descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .any(|d| matches!(d.value().name(), "main" | "article" | "h1"))
+        && non_link_words_capped(element, 40) < 40
+    {
         return true;
     }
     if tag_name == "header" {
@@ -1752,13 +1792,94 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
                 | "share-buttons"
                 | "related-posts"
                 | "cookie-banner"
-        ) || (value == "topic-list" && !has_body_block_except_heading(element))
+        ) || (value == "topic-list"
+            && !has_body_block_except_heading(element)
+            && has_sibling_prose(element))
     }) || (data_block.is_some_and(|v| v.eq_ignore_ascii_case("topicList"))
-        && !has_body_block_except_heading(element))
+        && !has_body_block_except_heading(element)
+        && has_sibling_prose(element))
     {
         return true;
     }
     matches!(tag_name, "div" | "section" | "aside") && related_cards(facts, element)
+}
+
+/// Count whitespace-separated words inside `element`, stopping once `cap` is reached.
+fn capped_words(element: ElementRef<'_>, cap: usize) -> usize {
+    let mut words = 0usize;
+    for text in element.text() {
+        for _ in text.split_whitespace() {
+            words += 1;
+            if words >= cap {
+                return words;
+            }
+        }
+    }
+    words
+}
+
+/// Count words outside `<a>` links inside `element`, stopping once `cap` is reached.
+fn non_link_words_capped(element: ElementRef<'_>, cap: usize) -> usize {
+    let mut words = 0usize;
+    let mut stack: Vec<_> = element.children().collect();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            scraper::Node::Text(t) => {
+                for _ in t.split_whitespace() {
+                    words += 1;
+                    if words >= cap {
+                        return words;
+                    }
+                }
+            }
+            scraper::Node::Element(el) => {
+                if matches!(
+                    el.name(),
+                    "a" | "script" | "style" | "noscript" | "template"
+                ) {
+                    continue;
+                }
+                let start = stack.len();
+                stack.extend(node.children());
+                stack[start..].reverse();
+            }
+            _ => {}
+        }
+    }
+    words
+}
+
+/// Whether the container holding `element` (walking up to `<main>`/`<article>`/`<body>`)
+/// has substantive prose outside `element`, preventing a dedicated topics index page
+/// from losing its sole list.
+fn has_sibling_prose(element: ElementRef<'_>) -> bool {
+    let mut current = element;
+    for _ in 0..4 {
+        let Some(parent) = current.parent().and_then(ElementRef::wrap) else {
+            break;
+        };
+        for sibling in parent.child_elements() {
+            if sibling.id() == current.id() {
+                continue;
+            }
+            if sibling.value().name() == "p" && non_link_words_capped(sibling, 5) >= 5 {
+                return true;
+            }
+            if sibling
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .any(|d| d.value().name() == "p" && non_link_words_capped(d, 5) >= 5)
+            {
+                return true;
+            }
+        }
+        if matches!(parent.value().name(), "main" | "article" | "body") {
+            break;
+        }
+        current = parent;
+    }
+    false
 }
 
 #[inline]
@@ -1769,23 +1890,16 @@ fn is_global_chrome_name(word: &str) -> bool {
     match first.to_ascii_lowercase() {
         b'a' => word.eq_ignore_ascii_case("ambox"),
         b'c' => word.eq_ignore_ascii_case("contentSub"),
-        b'd' => word.eq_ignore_ascii_case("d-print-none"),
         b'g' => word.eq_ignore_ascii_case("gh-header-sticky"),
-        b'h' => word.eq_ignore_ascii_case("hide-print"),
         b'j' => word.eq_ignore_ascii_case("jump-to-nav"),
         b'm' => {
             word.eq_ignore_ascii_case("mw-editsection")
                 || word.eq_ignore_ascii_case("mw-jump-link")
                 || word.eq_ignore_ascii_case("mw-portlet-lang")
         }
-        b'n' => word.eq_ignore_ascii_case("noprint") || word.eq_ignore_ascii_case("no-print"),
-        b'p' => {
-            word.eq_ignore_ascii_case("printfooter")
-                || word.eq_ignore_ascii_case("p-lang-btn")
-                || word.eq_ignore_ascii_case("print-hidden")
-        }
+        b'n' => word.eq_ignore_ascii_case("noprint"),
+        b'p' => word.eq_ignore_ascii_case("printfooter") || word.eq_ignore_ascii_case("p-lang-btn"),
         b's' => word.eq_ignore_ascii_case("siteSub"),
-        b'u' => word.eq_ignore_ascii_case("u-hide-print"),
         _ => false,
     }
 }
