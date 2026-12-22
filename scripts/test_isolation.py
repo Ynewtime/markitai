@@ -124,13 +124,21 @@ class UnshimmedPath(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def test_a_shim_is_replaced_by_the_directory_it_resolves_to(self):
+    def test_a_shim_that_needs_home_is_replaced_by_the_directory_it_resolves_to(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             real = self.tool(root / "installs", "bun", "")
-            self.tool(root / "shims", "bun", real)
+            shim = self.tool(root / "shims", "bun", real)
+            shim.write_text(f"#!/bin/sh\n[ \"$HOME\" = '{Path.home()}' ] && echo '{real}'\n", encoding="utf-8")
             self.assertEqual(unshimmed_path(str(root / "shims")),
                              os.pathsep.join([str(root / "installs"), str(root / "shims")]))
+
+    def test_a_shim_that_needs_no_home_leaves_path_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real = self.tool(root / "tools", "python3", "")
+            self.tool(root / "bin", "python3", real)
+            self.assertEqual(unshimmed_path(str(root / "bin")), str(root / "bin"))
 
     def test_a_real_interpreter_leaves_path_unchanged(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -51,19 +52,27 @@ WORKFLOWS, WORKFLOW_TESTS = ".github/workflows/", "crates/markitai-cli/tests/wor
 
 
 def unshimmed_path(path):
-    """Put real interpreters first: HOME-relative shims (mise, asdf) stop resolving once HOME moves."""
-    directories = []
-    for tool, arguments in PROBES.items():
-        found = shutil.which(tool, path=path)
-        if not found:
-            continue
+    """Put real interpreters first where a shim (mise, asdf) stops resolving once HOME moves.
+
+    A shim that needs no HOME stays as it is: macOS's /usr/bin/python3 stands for one in the
+    command line tools, whose directory also holds a `cc` that finds no SDK headers.
+    """
+    def executable(found, arguments, environment=None):
         try:
-            real = subprocess.run([found, *arguments], capture_output=True, text=True,
+            return subprocess.run([found, *arguments], capture_output=True, text=True, env=environment,
                                   encoding="utf-8", errors="replace", timeout=120, check=True).stdout.strip()
         except (OSError, subprocess.SubprocessError):
-            continue
-        if real and Path(real).resolve() != Path(found).resolve():
-            directories.append(str(Path(real).parent))
+            return ""
+
+    directories = []
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+        for tool, arguments in PROBES.items():
+            found = shutil.which(tool, path=path)
+            real = executable(found, arguments) if found else ""
+            if not real or Path(real).resolve() == Path(found).resolve():
+                continue
+            if executable(found, arguments, isolated_env(home, Path(home) / "markitai")) != real:
+                directories.append(str(Path(real).parent))
     return os.pathsep.join(directories + ([path] if path else []))
 
 
