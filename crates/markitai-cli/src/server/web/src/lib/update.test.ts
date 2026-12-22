@@ -281,11 +281,15 @@ test("manual check offline and rate-limit errors expose host and exact re-enable
 test("manual check API posts no body, passes its signal and keeps nested error bodies", async () => {
   const origin = "http://127.0.0.1:3600";
   const originalFetch = globalThis.fetch;
-  const originalLocation = (globalThis as { location?: unknown }).location;
+  const originalLocationDesc = Object.getOwnPropertyDescriptor(globalThis, "location");
   const checkedAt = new Date(2026, 9, 27, 10, 36).toISOString();
   const seen: { url: string; init: RequestInit }[] = [];
   const controller = new AbortController();
-  (globalThis as { location?: unknown }).location = { origin, href: `${origin}/` };
+  Object.defineProperty(globalThis, "location", {
+    value: { origin, href: `${origin}/` },
+    writable: true,
+    configurable: true,
+  });
   try {
     globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
       seen.push({ url: String(url), init: init ?? {} });
@@ -317,7 +321,8 @@ test("manual check API posts no body, passes its signal and keeps nested error b
     }
   } finally {
     globalThis.fetch = originalFetch;
-    (globalThis as { location?: unknown }).location = originalLocation;
+    if (originalLocationDesc) Object.defineProperty(globalThis, "location", originalLocationDesc);
+    else delete (globalThis as { location?: unknown }).location;
   }
 });
 

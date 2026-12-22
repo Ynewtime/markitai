@@ -63,8 +63,8 @@ int main(int argc, const char *argv[]) {
         snprintf(cfg.app_name, sizeof(cfg.app_name), "Markitai E2E");
         snprintf(cfg.e2e_dir, sizeof(cfg.e2e_dir), "%s", e2e_env);
         snprintf(cfg.user_data_dir, sizeof(cfg.user_data_dir), "%s/data", e2e_env);
-        snprintf(cfg.web_data_dir, sizeof(cfg.web_data_dir), "%s/web-data", e2e_env);
-        snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s/cache", e2e_env);
+        snprintf(cfg.web_data_dir, sizeof(cfg.web_data_dir), "%s/web-data.%d", e2e_env, (int)getpid());
+        snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s/cache.%d", e2e_env, (int)getpid());
         snprintf(cfg.logs_dir, sizeof(cfg.logs_dir), "%s/logs", e2e_env);
         snprintf(cfg.downloads_dir, sizeof(cfg.downloads_dir), "%s/downloads", e2e_env);
     }

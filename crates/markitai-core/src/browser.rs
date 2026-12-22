@@ -180,7 +180,7 @@ fn plist_bundle_executable(xml: &str) -> Option<String> {
 }
 
 /// Resolve a macOS `.app` bundle directory to its inner `Contents/MacOS/<exe>` binary.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn resolve_macos_app_bundle(bundle: &Path) -> Option<PathBuf> {
     let is_app = bundle
         .extension()
@@ -260,7 +260,7 @@ pub(crate) fn detected_macos_app_browsers() -> Vec<DetectedBrowserApp> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn detected_app_browsers_in(roots: &[PathBuf]) -> Vec<DetectedBrowserApp> {
     const KNOWN_APPS: [(&str, &str); 4] = [
         ("Google Chrome", "Google Chrome.app"),
@@ -1267,38 +1267,44 @@ mod tests {
 
     #[test]
     fn macos_app_bundle_resolution_and_detection_work_without_launching() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("Google Chrome.app");
-        let exe = app.join("Contents/MacOS/Google Chrome");
-        program(&exe);
-        std::fs::create_dir_all(app.join("Contents")).unwrap();
-        std::fs::write(
-            app.join("Contents/Info.plist"),
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-  <key>CFBundleExecutable</key>
-  <string>Google Chrome</string>
-</dict></plist>"#,
-        )
-        .unwrap();
-        assert_eq!(resolve_macos_app_bundle(&app), Some(exe.clone()));
-        let detected = detected_app_browsers_in(&[dir.path().to_path_buf()]);
-        assert_eq!(
-            detected,
-            vec![DetectedBrowserApp {
-                name: "Google Chrome".into(),
-                app_path: app,
-                executable_path: exe,
-            }]
-        );
-        // Path traversal in Info.plist is rejected and falls back to stem.
+        // Path traversal in Info.plist is rejected and falls back to stem on all platforms.
         assert_eq!(
             plist_bundle_executable("<key>CFBundleExecutable</key><string>../evil</string>"),
             None
         );
+        // macOS `.app` bundle executables carry no Windows `.exe` extension, so
+        // `launchable()` only recognizes them on Unix targets.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let app = dir.path().join("Google Chrome.app");
+            let exe = app.join("Contents/MacOS/Google Chrome");
+            program(&exe);
+            std::fs::create_dir_all(app.join("Contents")).unwrap();
+            std::fs::write(
+                app.join("Contents/Info.plist"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key>
+  <string>Google Chrome</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            assert_eq!(resolve_macos_app_bundle(&app), Some(exe.clone()));
+            let detected = detected_app_browsers_in(&[dir.path().to_path_buf()]);
+            assert_eq!(
+                detected,
+                vec![DetectedBrowserApp {
+                    name: "Google Chrome".into(),
+                    app_path: app,
+                    executable_path: exe,
+                }]
+            );
+        }
     }
 
     #[test]
+    #[cfg(unix)]
     fn playwright_cache_can_skip_macos_app_bundles() {
         let cache = tempfile::tempdir().unwrap();
         let app_exe = cache.path().join("chromium-1243/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");

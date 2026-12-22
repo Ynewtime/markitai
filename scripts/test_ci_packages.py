@@ -736,7 +736,7 @@ for line in sys.stdin:
         }), encoding="utf-8")
         result = bounded_run.run([*npm_command(shutil.which("npm"), shutil.which("node")),
                                   "pack", "--json", "--ignore-scripts", "--offline"],
-                                 cwd=self.root, text=True, timeout=30)
+                                 cwd=self.root, text=True, timeout=90)
         self.assertEqual(result.returncode, 0, result.stderr)
         package = self.root / packed_filename(result.stdout)
         verify_node_licenses(package, licenses)

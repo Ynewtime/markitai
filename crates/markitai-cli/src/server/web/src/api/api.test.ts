@@ -149,8 +149,15 @@ class FakeRequest {
   }
 }
 
-const originalLocation = (globalThis as { location?: unknown }).location;
-(globalThis as { location?: unknown }).location = { origin: ORIGIN, href: `${ORIGIN}/` };
+const originalLocationDesc = Object.getOwnPropertyDescriptor(globalThis, "location");
+function setGlobalLocation(value: unknown): void {
+  Object.defineProperty(globalThis, "location", { value, writable: true, configurable: true });
+}
+function restoreGlobalLocation(desc: PropertyDescriptor | undefined = originalLocationDesc): void {
+  if (desc) Object.defineProperty(globalThis, "location", desc);
+  else delete (globalThis as { location?: unknown }).location;
+}
+setGlobalLocation({ origin: ORIGIN, href: `${ORIGIN}/` });
 
 test("uploads report byte progress, send the token and resolve with the job", async () => {
   setToken("up", memoryStore());
@@ -210,11 +217,11 @@ test("an upload can be cancelled; service, network and redirect failures keep th
   FakeRequest.last!.onload?.();
   assert.deepEqual(await prompt, { job_id: "x" });
   await new Promise((resolve) => setTimeout(resolve, 40));
-  (globalThis as { location?: unknown }).location = originalLocation;
+  restoreGlobalLocation();
 });
 
 test("requests stay same-origin, refuse redirects and turn unreachable into NetworkError", async () => {
-  (globalThis as { location?: unknown }).location = { origin: ORIGIN, href: `${ORIGIN}/` };
+  setGlobalLocation({ origin: ORIGIN, href: `${ORIGIN}/` });
   const realFetch = globalThis.fetch;
   const seen: { url: string; init: RequestInit }[] = [];
   try {
@@ -235,7 +242,7 @@ test("requests stay same-origin, refuse redirects and turn unreachable into Netw
     await assert.rejects(fetchCapabilities(), (error: Error) => error instanceof NetworkError);
   } finally {
     globalThis.fetch = realFetch;
-    (globalThis as { location?: unknown }).location = originalLocation;
+    restoreGlobalLocation();
   }
 });
 
@@ -257,9 +264,9 @@ test("progress redraws are throttled, keep the latest value and never drop compl
 });
 
 test("primeBoot prefetches initial workbench endpoints once and lets subsequent calls refetch", async () => {
-  const originalLocation = (globalThis as { location?: unknown }).location;
+  const prevLocationDesc = Object.getOwnPropertyDescriptor(globalThis, "location");
   const realFetch = globalThis.fetch;
-  (globalThis as { location?: unknown }).location = { origin: ORIGIN, href: `${ORIGIN}/` };
+  setGlobalLocation({ origin: ORIGIN, href: `${ORIGIN}/` });
   const requested: string[] = [];
   try {
     globalThis.fetch = (async (url: URL) => {
@@ -292,7 +299,7 @@ test("primeBoot prefetches initial workbench endpoints once and lets subsequent 
     assert.equal(requested.length, 4, "subsequent calls must fetch fresh data");
   } finally {
     globalThis.fetch = realFetch;
-    (globalThis as { location?: unknown }).location = originalLocation;
+    restoreGlobalLocation(prevLocationDesc);
   }
 });
 

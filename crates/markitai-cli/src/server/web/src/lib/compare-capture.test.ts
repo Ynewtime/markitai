@@ -39,8 +39,12 @@ test("shouldAutoCaptureOriginal triggers only once for URL items whose original 
 
 test("captureOriginal posts to /original/capture with Bearer auth and parses OriginalDescriptor", async () => {
   const originalFetch = globalThis.fetch;
-  const originalLocation = globalThis.location;
-  Object.defineProperty(globalThis, "location", { value: new URL("http://127.0.0.1:8787/jobs"), configurable: true });
+  const originalLocationDesc = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", {
+    value: new URL("http://127.0.0.1:8787/jobs"),
+    writable: true,
+    configurable: true,
+  });
   setToken("tok-capture", null);
   const calls: { url: string; method: string; auth: string | null }[] = [];
   const sample: OriginalDescriptor = {
@@ -72,7 +76,8 @@ test("captureOriginal posts to /original/capture with Bearer auth and parses Ori
     ]);
   } finally {
     globalThis.fetch = originalFetch;
-    Object.defineProperty(globalThis, "location", { value: originalLocation, configurable: true });
+    if (originalLocationDesc) Object.defineProperty(globalThis, "location", originalLocationDesc);
+    else delete (globalThis as { location?: unknown }).location;
     setToken("", null);
   }
 });
