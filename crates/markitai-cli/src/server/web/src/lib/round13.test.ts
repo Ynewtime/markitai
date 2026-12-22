@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { cliCommand, stagedPaths } from "./cli.ts";
-import { onShots, PAGE_BLOCKS, pairBlocks, shotBlocks, webViews, type PageBlock, type Target } from "./compare.ts";
+import { BLOCK_CHILDREN, onShots, PAGE_BLOCKS, pairBlocks, shotBlocks, webViews, type PageBlock, type Target } from "./compare.ts";
 import { compareLines, sideBySide, wordDiff } from "./diff.ts";
 import { ADVANCED_DEFAULTS, resolveOptions } from "./options.ts";
 import { listQuery, parseListState } from "./route.ts";
@@ -127,4 +127,5 @@ test("the capture script reads a page's blocks by the workbench's own rules", ()
   assert.ok(script.includes('"script, style, template, noscript, [hidden], nav, header > nav"'));
   assert.ok(script.includes('const CONTAINERS = new Set(["div", "section", "article", "blockquote", "td", "th", "li", "dd"]);'));
   assert.ok(script.includes('const SKIP = new Set(["UL", "OL", "P", "PRE", "TABLE", "BLOCKQUOTE", "DL"]);'));
+  assert.ok(script.includes(`const BLOCK_CHILDREN = "${BLOCK_CHILDREN}";`));
 });

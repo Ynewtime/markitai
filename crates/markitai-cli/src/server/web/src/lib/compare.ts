@@ -919,6 +919,7 @@ const CONTAINERS = new Set(["div", "section", "article", "blockquote", "td", "th
 /** A framed page's candidate blocks; `limit` bounds the work on a huge page. */
 export function pageBlocks(root: ParentNode, limit = 20_000): { element: Element; block: PageBlock }[] {
   const result: { element: Element; block: PageBlock }[] = [];
+  const bare: { element: Element; block: PageBlock }[] = [];
   for (const element of root.querySelectorAll(PAGE_BLOCKS)) {
     if (result.length >= limit) break;
     const tag = element.tagName.toLowerCase();
@@ -939,8 +940,41 @@ export function pageBlocks(root: ParentNode, limit = 20_000): { element: Element
       if (norm(text).length < 8) continue;
     }
     result.push({ element, block: { tag, text } });
+    if (tag === "td" || tag === "th") for (const run of bareRuns(element)) bare.push({ element: run.element, block: { tag: "p", text: run.text } });
   }
-  return result;
+  if (!bare.length) return result;
+  // In document order again: a run stands between the blocks around it.
+  return [...result, ...bare].sort((a, b) => (a.element === b.element ? 0 : a.element.compareDocumentPosition(b.element) & 4 ? -1 : 1));
+}
+
+/** What ends a run of bare text in a cell that lays out blocks. */
+export const BLOCK_CHILDREN = "h1, h2, h3, h4, h5, h6, p, ul, ol, dl, pre, blockquote, table, details, figure, hr, div, section, article";
+
+/** Text a layout cell holds directly between its blocks (a comment that ends in a bare line after a
+ * `</details>`), each run standing at its first inline element. Without it the Markdown's paragraph
+ * would pair with a later one that reads the same, and all that follows with it. */
+function bareRuns(cell: Element): { element: Element; text: string }[] {
+  const isBlock = (node: Node) => node.nodeType === 1 && ((node as Element).matches(BLOCK_CHILDREN) || (node as Element).querySelector(BLOCK_CHILDREN) !== null);
+  const nodes = [...cell.childNodes];
+  if (!nodes.some(isBlock)) return [];
+  const runs: { element: Element; text: string }[] = [];
+  let element: Element | null = null;
+  let text = "";
+  const end = () => {
+    if (element && norm(text).length >= 8) runs.push({ element, text });
+    element = null;
+    text = "";
+  };
+  for (const node of nodes) {
+    if (isBlock(node)) end();
+    else if (node.nodeType === 3) text += node.nodeValue ?? "";
+    else if (node.nodeType === 1) {
+      element ??= node as Element;
+      text += textWithoutFootnotes(node as Element);
+    }
+  }
+  end();
+  return runs;
 }
 
 const HEADING = /^h[1-6]$/;

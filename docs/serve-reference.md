@@ -45,6 +45,8 @@ Create up to 50 named tokens (`mku_` + 64 hex chars) under **Settings → Access
 | Web page | Sandboxed fetched HTML (scripts off, links new tab, hover sync) + compare-only browser screenshot (never sent to LLM; omitted for Jina/Defuddle/cache) |
 | Anything else | **Download the original** |
 
+When a web page folds content the Markdown holds in full, Compare opens those sections so both sides line up. Fold one by hand and it stays folded; **Unfold sections** in the original pane folds or opens them all. Screenshots stay as they were taken.
+
 Use **Sync scrolling** in the original pane to link or unlink the two views. For URLs, **Open the page** remains available while the preview loads or if it fails. In a narrow PDF pane, select the zoom percentage to see the fit options.
 
 ## LLM Settings Rules

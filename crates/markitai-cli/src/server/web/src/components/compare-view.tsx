@@ -16,11 +16,13 @@ import type { ComponentChildren } from "preact";
 import { ApiError, downloadTicket, fetchBlob, fetchShotBlocks, fetchText, filePath, originalPagePath } from "../api/client.ts";
 import { hasToken } from "../api/token.ts";
 import type { CaptureQuality, OriginalDescriptor } from "../api/types.ts";
+import { useFolds, type FoldSwitch } from "../hooks/use-folds.ts";
 import { useOriginal } from "../hooks/use-original.ts";
 import type { ResultDocument } from "../hooks/use-result-document.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { captureErrorText } from "../i18n/errors.ts";
 import { imagePages, norm, onShots, pageBlocks, pairBlocks, pairElements, placePictures, shotBlocks, TARGET_SELECTOR, targetsOf, unplacedPictures, webViews, type Located, type Target } from "../lib/compare.ts";
+import { foldedIn, isHidden, sectionsAround } from "../lib/compare-details.ts";
 import { placeCollapsedGroup, syncScrollTop, type ScrollAnchor, type ScrollPeer } from "../lib/compare-sync.ts";
 import { download } from "../lib/download.ts";
 import { fmtBytes, readable } from "../lib/format.ts";
@@ -33,19 +35,6 @@ import { Skeleton } from "./skeleton.tsx";
 import { MarkdownView, type Tab } from "./markdown-view.tsx";
 import { NO_IDS, PageMarks, PdfViewer, usePaired, type Linked } from "./pdf-viewer.tsx";
 
-/** Outermost closed `<details>` ancestor hiding `element`, or null if none. */
-function outerClosedDetails(element: Element): HTMLDetailsElement | null {
-  let found: HTMLDetailsElement | null = null;
-  let current = element.parentElement;
-  while (current) {
-    if (current.tagName === "DETAILS" && !(current as HTMLDetailsElement).open) {
-      found = current as HTMLDetailsElement;
-    }
-    current = current.parentElement;
-  }
-  return found;
-}
-
 /** Collect document-absolute scroll anchors for `pairs`, mapping descendants of
  * closed `<details>` across their outermost collapsed `<details>` bounds so
  * collapsed sections stay aligned with their expanded Markdown counterparts. */
@@ -56,15 +45,17 @@ function collectDomAnchors(pairs: ReadonlyMap<string, Element>, baseY: number): 
     if (!element.isConnected) continue;
     const tag = element.tagName;
     if (tag === "TD" || tag === "TH") continue;
-    const box = element.getBoundingClientRect();
-    if (box.width > 0 || box.height > 0) {
-      result.push({ id, top: box.top + baseY });
+    // Asked before its box: a folded element still reports one, far below the fold.
+    const details = foldedIn(element);
+    if (!details) {
+      if (isHidden(element)) continue;
+      const box = element.getBoundingClientRect();
+      if (box.width > 0 || box.height > 0) result.push({ id, top: box.top + baseY });
       continue;
     }
-    const details = outerClosedDetails(element);
-    if (!details) continue;
     let group = collapsed.get(details);
     if (!group) {
+      if (isHidden(details)) continue;
       const dBox = details.getBoundingClientRect();
       if (dBox.width === 0 && dBox.height === 0) continue;
       group = { top: dBox.top + baseY, bottom: dBox.bottom + baseY, ids: [] };
@@ -80,6 +71,8 @@ function collectDomAnchors(pairs: ReadonlyMap<string, Element>, baseY: number): 
 
 const ORIGINAL_TEXT_BYTES = 5 * 1024 * 1024;
 const SYNC_PREF_KEY = "markitai.compare.sync";
+/** Frames after a synced scroll over which the panes are aligned again. */
+const SETTLE_FRAMES = 3;
 
 const readSyncPref = (): boolean => {
   try {
@@ -134,6 +127,7 @@ export function CompareView({
   const markdownRoot = useRef<HTMLElement | null>(null);
   const compareDocRef = useRef<HTMLDivElement | null>(null);
   const [scrollPeer, setScrollPeer] = useState<ScrollPeer | null>(null);
+  const [folds, setFolds] = useState<FoldSwitch | null>(null);
   const syncLock = useRef<{ leader: "original" | "markdown" | null; suppressOrig: number; suppressMd: number; raf: number }>({
     leader: null,
     suppressOrig: 0,
@@ -319,6 +313,11 @@ export function CompareView({
   };
 
   // Bidirectional anchor-based scroll sync between the active original viewer and Markdown pane.
+  const alignOriginal = useRef<(() => void) | null>(null);
+  const followMarkdown = useCallback(() => {
+    alignOriginal.current?.();
+    return alignOriginal.current !== null;
+  }, []);
   const targetsRef = useRef(targets);
   targetsRef.current = targets;
   const tabRef = useRef(tab);
@@ -350,29 +349,17 @@ export function CompareView({
     };
 
     let settleRaf = 0;
-    const applySync = (dir: "original" | "markdown", allowSettle: boolean) => {
+    const applySync = (dir: "original" | "markdown") => {
       const lock = syncLock.current;
       const origM = scrollPeer.metrics();
       if (!origM) return;
       const mdM = mdMetrics();
       const ts = performance.now();
       if (dir === "original") {
-        const prevHeight = mdPane.scrollHeight;
         const dstTop = syncScrollTop(origM, mdM, scrollPeer.anchors(), mdAnchors());
         if (Math.abs(mdPane.scrollTop - dstTop) >= 1) {
           lock.suppressMd = ts + 180;
           mdPane.scrollTo({ top: dstTop, behavior: "instant" as ScrollBehavior });
-          // Chunks use `content-visibility: auto`; if jumping hydrated chunks and shifted
-          // `scrollHeight`, run one settle pass on the next frame with the settled geometry.
-          if (allowSettle) {
-            if (settleRaf) cancelAnimationFrame(settleRaf);
-            settleRaf = requestAnimationFrame(() => {
-              settleRaf = 0;
-              if (lock.leader === "original" && mdPane.scrollHeight !== prevHeight) {
-                applySync("original", false);
-              }
-            });
-          }
         }
       } else {
         const dstTop = syncScrollTop(mdM, origM, mdAnchors(), scrollPeer.anchors());
@@ -381,6 +368,19 @@ export function CompareView({
           scrollPeer.scrollTo(dstTop);
         }
       }
+    };
+    // Markdown chunks out of view have an estimated height (`content-visibility: auto`), and a jump
+    // to one lays it out a frame or two later: align again over the next frames, until the reader
+    // takes the other pane.
+    const follow = (dir: "original" | "markdown", frames = SETTLE_FRAMES) => {
+      if (settleRaf) cancelAnimationFrame(settleRaf);
+      settleRaf = 0;
+      applySync(dir);
+      if (frames <= 0) return;
+      settleRaf = requestAnimationFrame(() => {
+        settleRaf = 0;
+        if (syncLock.current.leader === dir) follow(dir, frames - 1);
+      });
     };
 
     const schedule = (from: "original" | "markdown") => {
@@ -394,7 +394,7 @@ export function CompareView({
         lock.raf = 0;
         const dir = lock.leader;
         if (!dir) return;
-        applySync(dir, true);
+        follow(dir);
       });
     };
 
@@ -410,6 +410,10 @@ export function CompareView({
     const onMdScroll = () => schedule("markdown");
     const onMdInput = () => claim("markdown");
 
+    alignOriginal.current = () => {
+      syncLock.current.leader = "markdown";
+      follow("markdown");
+    };
     const unsubOrig = scrollPeer.subscribe(onOrigScroll, onOrigInput);
     mdPane.addEventListener("scroll", onMdScroll, { passive: true });
     mdPane.addEventListener("wheel", onMdInput, { passive: true });
@@ -418,6 +422,7 @@ export function CompareView({
     mdPane.addEventListener("keydown", onMdInput, { passive: true });
 
     return () => {
+      alignOriginal.current = null;
       unsubOrig();
       mdPane.removeEventListener("scroll", onMdScroll);
       mdPane.removeEventListener("wheel", onMdInput);
@@ -442,6 +447,7 @@ export function CompareView({
       descriptor={descriptor}
       url={url}
       views={web?.page && web.shot && snapView ? { value: snapView, onChange: setSnapView } : null}
+      folds={folds}
       sync={{ value: syncScroll, onChange: setSyncScroll }}
       framed={webPage}
       shot={snapView === "shot"}
@@ -485,6 +491,9 @@ export function CompareView({
             onActivate={onOriginalActivate}
             onPaired={setPaired}
             onScrollPeer={setScrollPeer}
+            onFolds={setFolds}
+            pauseSync={pauseSync}
+            followMarkdown={followMarkdown}
           />
         ) : (
           <PageNotKept t={t} url={url} failed={web?.failed ?? null} />
@@ -588,6 +597,7 @@ function OriginalHeader({
   descriptor,
   url,
   views,
+  folds,
   sync,
   framed,
   shot,
@@ -598,6 +608,8 @@ function OriginalHeader({
   descriptor: OriginalDescriptor | null;
   url: string | null;
   views: { value: "page" | "shot"; onChange: (value: "page" | "shot") => void } | null;
+  /** The sections Compare unfolded in the original, when it holds any. */
+  folds: FoldSwitch | null;
   sync: { value: boolean; onChange: (value: boolean) => void };
   /** A web page: the page itself is the original, so no download here (Files keeps it). */
   framed: boolean;
@@ -647,6 +659,18 @@ function OriginalHeader({
             <Icon name="DownloadSimple" size={15} />
           </button>
         )}
+        {folds && (
+          <button
+            type="button"
+            class={folds.open ? "icon-btn is-on" : "icon-btn"}
+            aria-label={t.unfoldSections}
+            aria-pressed={folds.open}
+            title={folds.open ? t.unfoldSectionsOn(folds.count) : t.unfoldSectionsOff(folds.count)}
+            onClick={folds.toggle}
+          >
+            <Icon name={folds.open ? "ArrowsInSimple" : "ArrowsOutSimple"} size={15} />
+          </button>
+        )}
         <button
           type="button"
           class={sync.value ? "icon-btn is-on" : "icon-btn"}
@@ -685,6 +709,9 @@ function PageFrame({
   onActivate,
   onPaired,
   onScrollPeer,
+  onFolds,
+  pauseSync,
+  followMarkdown,
 }: {
   t: Dict;
   item: SessionItem;
@@ -697,6 +724,9 @@ function PageFrame({
   onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
   onScrollPeer: (peer: ScrollPeer | null) => void;
+  onFolds: (folds: FoldSwitch | null) => void;
+  pauseSync: () => void;
+  followMarkdown: () => boolean;
 }) {
   const [src, setSrc] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -737,6 +767,18 @@ function PageFrame({
     return new Map([...found].map(([id, index]) => [id, blocks[index]?.element as Element]));
   }, [page, targets]);
   usePaired(onPaired, pairs.keys(), pairs);
+  const reveal = useFolds({
+    root: page?.body ?? null,
+    ready: loaded,
+    pairs,
+    scroller: () => {
+      const view = page?.defaultView;
+      return view ? { top: 0, height: view.innerHeight, scrollBy: (delta) => view.scrollBy({ top: delta, behavior: "instant" as ScrollBehavior }) } : null;
+    },
+    onSwitch: onFolds,
+    pauseSync,
+    followMarkdown,
+  });
   const pairsRef = useRef(pairs);
   pairsRef.current = pairs;
   useEffect(() => {
@@ -829,7 +871,8 @@ function PageFrame({
   useEffect(() => {
     if (!page) return;
     const onClick = (event: MouseEvent) => {
-      if ((event.target as Element | null)?.closest?.("a")) return;
+      // A summary folds its section: that click is not a request to show the block's counterpart.
+      if ((event.target as Element | null)?.closest?.("a, summary")) return;
       if (page.defaultView?.getSelection()?.toString()) return;
       let node = event.target as Element | null;
       while (node) {
@@ -884,14 +927,8 @@ function PageFrame({
     if (!page || !element) return;
     element.setAttribute(LINKED, "");
     if (hover?.source !== "original" && hover?.focus) {
-      // Open any collapsed `<details>` ancestors on explicit click so the paired element is visible.
-      let ancestor = element.parentElement;
-      while (ancestor) {
-        if (ancestor.tagName === "DETAILS" && !(ancestor as HTMLDetailsElement).open) {
-          (ancestor as HTMLDetailsElement).open = true;
-        }
-        ancestor = ancestor.parentElement;
-      }
+      // Unfold what hides the paired element, so an explicit click always shows it.
+      reveal(element);
       const view = page.defaultView;
       const box = element.getBoundingClientRect();
       if (view && (box.top < 0 || box.bottom > view.innerHeight)) {
@@ -1317,6 +1354,7 @@ function HtmlOriginal({
     const element = hover && hover.source !== "original" && hover.focus ? pairs.get(hover.id) : undefined;
     const pane = root.current?.parentElement;
     if (element && pane) {
+      for (const details of sectionsAround(element)) details.open = true;
       const box = element.getBoundingClientRect();
       const frame = pane.getBoundingClientRect();
       if (box.top < frame.top || box.bottom > frame.bottom) element.scrollIntoView({ block: "center", behavior: scrollBehavior() });
