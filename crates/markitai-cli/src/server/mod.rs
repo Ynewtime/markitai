@@ -116,6 +116,7 @@ api_routes! {
     delete "/api/access-tokens/{id}" => access::revoke;
     post "/api/jobs" => http::create;
     get "/api/jobs/{job_id}" => http::snapshot;
+    patch "/api/jobs/{job_id}" => http::rename;
     get "/api/jobs/{job_id}/events" => http::events;
     post "/api/jobs/{job_id}/cancel" => http::stop;
     post "/api/jobs/{job_id}/items/{item_id}/retry" => rerun::retry;

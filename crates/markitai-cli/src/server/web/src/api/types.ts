@@ -320,6 +320,8 @@ export interface Features {
   original: boolean;
   result_excerpt: boolean;
   job_labels: boolean;
+  /** v1.33: PATCH /api/jobs/{id} sets or clears a submission's display label. */
+  job_rename?: boolean;
   /** v1.6: GET /api/jobs/{id}/items/{item}/assets/{relpath} serves the item's own images inline. */
   item_assets?: boolean;
   /** v1.11: GET /api/jobs/{id}/items/{item}/archive zips one item's files and its original. */

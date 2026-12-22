@@ -406,6 +406,12 @@ export function createJob(files: File[], urls: string[], options: JobOptions, ho
 
 export const stopJob = (job: string) => json<{ job_id: string; stopping: number }>(`/api/jobs/${enc(job)}/cancel`, { method: "POST" });
 
+/** Set or clear a submission's display label (`PATCH /api/jobs/{id}`). */
+export function renameJob(job: string, label: string | null) {
+  const cleaned = label === null ? null : label.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120) || null;
+  return json<JobSnapshot>(`/api/jobs/${enc(job)}`, { method: "PATCH", body: { label: cleaned } });
+}
+
 export function retryItem(job: string, item: string, options?: JobOptions, operation: "retry" | "enhance" = "retry") {
   const body = options === undefined ? { operation } : { operation, options };
   return json<CreateJobResponse>(`/api/jobs/${enc(job)}/items/${enc(item)}/retry`, { method: "POST", body });

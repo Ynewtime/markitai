@@ -7,7 +7,7 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { RemoveManyResult } from "../hooks/use-conversions.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
-import { checkable, checkState, counts, deletable, FILTERS, isJobKey, itemOrder, submissionLabel, submissions, toggleAll, type ConvJob, type Filter, type LabelWords } from "../lib/conversions.ts";
+import { checkable, checkState, counts, deletable, FILTERS, isGroup, isJobKey, itemOrder, submissionLabel, submissions, toggleAll, type ConvJob, type Filter, type LabelWords } from "../lib/conversions.ts";
 import { planBatchDelete, remainingChecked } from "../lib/delete-batch.ts";
 import { groupNotices, noticeEntries } from "../lib/notices.ts";
 import { listEntry, SUMMARY_ENTRY, type PaneMode } from "../lib/route.ts";
@@ -63,6 +63,10 @@ export interface ConversionsPageProps {
   onFilter: (filter: Filter) => void;
   onQuery: (query: string) => void;
   onToggleGroup: (jobId: string, open?: boolean) => void;
+  /** Expand or collapse every listed batch group at once. */
+  onToggleAllGroups: (jobIds: string[], open: boolean) => void;
+  /** Rename an existing batch submission (`PATCH /api/jobs/{id}`), or undefined when unsupported. */
+  onRenameGroup?: (jobId: string, label: string | null) => Promise<boolean>;
   onShowItems: (keys: string[]) => void;
   /** The list shows only these items (a notice's "Show items"), or all when null. */
   only: string[] | null;
@@ -93,6 +97,8 @@ export function ConversionsPage(props: ConversionsPageProps) {
   // The bar counts the narrowed items still there (a deleted one drops out).
   const onlyLeft = useMemo(() => (onlySet === null ? 0 : items.filter((item) => onlySet.has(item.key)).length), [onlySet, items]);
   const list = useMemo(() => submissions(jobs, items, filter, query, onlySet), [jobs, items, filter, query, onlySet]);
+  const groupIds = useMemo(() => list.filter(isGroup).map((submission) => submission.job.jobId), [list]);
+  const allGroupsExpanded = groupIds.length > 0 && groupIds.every((id) => !collapsed.has(id));
   const order = useMemo(() => itemOrder(list), [list]);
   const tally = useMemo(() => counts(items), [items]);
   const kinds = useMemo(() => groupNotices(items.flatMap((item) => noticeEntries(item))).length, [items]);
@@ -295,6 +301,18 @@ export function ConversionsPage(props: ConversionsPageProps) {
               </button>
             ))}
           </div>
+          {groupIds.length > 0 && (
+            <button
+              type="button"
+              class="toolbar-toggle-groups"
+              title={allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}
+              aria-label={allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}
+              onClick={() => props.onToggleAllGroups(groupIds, !allGroupsExpanded)}
+            >
+              <Icon name={allGroupsExpanded ? "ArrowsInSimple" : "ArrowsOutSimple"} size={13} />
+              <span>{allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}</span>
+            </button>
+          )}
           {/* Phones check rows in Select mode; wide screens always show the boxes. */}
           {phone && listed.length > 0 && (
             <button type="button" class="btn select-mode-btn" aria-pressed={selectMode} onClick={() => (selectMode ? leaveSelect() : setSelectMode(true))}>
@@ -345,6 +363,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
               onCheckAll={checkAll}
               onClearChecks={clearChecks}
               onDeleteChecked={() => chosen.length > 0 && setConfirming(true)}
+              onRenameGroup={props.onRenameGroup}
             />
           )}
           {selecting && list.length > 0 && (chosen.length > 0 || selectMode) && (

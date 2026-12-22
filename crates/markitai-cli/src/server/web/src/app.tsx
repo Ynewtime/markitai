@@ -394,10 +394,19 @@ export function App() {
   urlTextRef.current = urlText;
   const urls = useMemo(() => parseUrls(urlText).urls, [urlText]);
   const [staged, setStaged] = useState<StagedSubmission | null>(null);
+  const [batchLabel, setBatchLabel] = useState("");
+  const batchLabelDirty = useRef(false);
   // Re-convert…'s copy goes with its input: emptied, the Convert page's own choices show again.
   useEffect(() => {
-    if (!staged?.files.length && !urlText.trim()) setBatchComposer(null);
+    if (!staged?.files.length && !urlText.trim()) {
+      setBatchComposer(null);
+      setBatchLabel("");
+      batchLabelDirty.current = false;
+    }
   }, [staged, urlText]);
+  useEffect(() => {
+    if (!batchLabelDirty.current) setBatchLabel(staged?.label ?? "");
+  }, [staged?.label]);
   const [pickedAt, setPickedAt] = useState(0);
   const controllers = useRef(new Set<AbortController>());
   const [upload, setUpload] = useState<Upload | null>(null);
@@ -606,13 +615,18 @@ export function App() {
         list = list.slice(0, maxItems);
       }
       const files = staged?.files ?? [];
-      const label = staged?.label.trim() ? staged.label : null;
+      const customLabel = batchLabel.trim();
+      const label = customLabel || (staged?.label.trim() ? staged.label.trim() : null);
       if (!list.length && !files.length) return false;
       const ok = await send(files, list, label);
-      if (ok) setStaged(null);
+      if (ok) {
+        setStaged(null);
+        setBatchLabel("");
+        batchLabelDirty.current = false;
+      }
       return ok;
     },
-    [maxItems, send, staged, t, note, dismiss],
+    [batchLabel, maxItems, send, staged, t, note, dismiss],
   );
 
   // ---- a failed action on one conversion: an error toast (it stays until closed),
@@ -822,6 +836,18 @@ export function App() {
     },
     [describe, note, announce, clearFailure, failAction],
   );
+  const renameGroup = useCallback(
+    async (jobId: string, label: string | null) => {
+      clearFailure(`job:${jobId}`);
+      const error = await conversionsRef.current.renameJob(jobId, label);
+      if (error !== null) {
+        failAction(`job:${jobId}`, dicts[localeRef.current].renameBatchFailed, error);
+        return false;
+      }
+      return true;
+    },
+    [clearFailure, failAction],
+  );
   const jobActions: JobActionsApi = {
     zip: (jobId) => downloadArchive(`/api/jobs/${encodeURIComponent(jobId)}/archive`, `markitai-${jobId}.zip`, `job:${jobId}`),
     retryFailed: (jobId) => void retryItems(conversionsRef.current.items.filter((item) => item.jobId === jobId), `job:${jobId}`),
@@ -837,6 +863,7 @@ export function App() {
       return true;
     },
     select: (key) => updateList({ selected: key, mode: OPEN_MODE }),
+    rename: features?.job_rename === true ? renameGroup : undefined,
   };
 
   // Announce a newly settled item once (not on reloads or restored jobs).
@@ -1150,21 +1177,40 @@ export function App() {
       }}
       onFiles={(files) => submitFiles(files)}
       onFolder={submitFolder}
-      source={(tools) => (
-        <UrlInput
-          t={t}
-          text={urlText}
-          onText={setUrlText}
-          onConvert={submitUrls}
-          busy={submitting || cloudflare.pending !== null}
-          staged={staged}
-          onClearStaged={() => setStaged(null)}
-          onRemoveStaged={(file) => setStaged((current) => (current ? removeStaged(current, file) : null))}
-          tools={tools}
-          held={update.holding}
-          pickedAt={pickedAt}
-        />
-      )}
+      source={(tools) => {
+        const urlLines = urlText
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean).length;
+        const stagedCount = staged?.files.length ?? 0;
+        const isBatchDraft =
+          urlLines > 1 ||
+          stagedCount > 1 ||
+          (stagedCount >= 1 && urlLines >= 1) ||
+          Boolean(staged?.label) ||
+          batchLabel.trim() !== "";
+        return (
+          <UrlInput
+            t={t}
+            text={urlText}
+            onText={setUrlText}
+            onConvert={submitUrls}
+            busy={submitting || cloudflare.pending !== null}
+            staged={staged}
+            onClearStaged={() => setStaged(null)}
+            onRemoveStaged={(file) => setStaged((current) => (current ? removeStaged(current, file) : null))}
+            batchLabel={batchLabel}
+            onBatchLabel={(value) => {
+              batchLabelDirty.current = true;
+              setBatchLabel(value);
+            }}
+            showBatchLabel={features?.job_labels === true && isBatchDraft}
+            tools={tools}
+            held={update.holding}
+            pickedAt={pickedAt}
+          />
+        );
+      }}
     />
   );
 
@@ -1181,6 +1227,7 @@ export function App() {
     // v1.15: a user token opens a Models page of its own.
     admin: role === "admin" || userModels,
     browserSettings: role === "admin" && features?.browser_settings === true,
+    jobRename: features?.job_rename === true,
     docsUrl,
     busy,
     labelWords,
@@ -1271,6 +1318,17 @@ export function App() {
             return next;
           })
         }
+        onToggleAllGroups={(jobIds, open) =>
+          setCollapsedGroups((previous) => {
+            const next = new Set(previous);
+            for (const id of jobIds) {
+              if (open) next.delete(id);
+              else next.add(id);
+            }
+            return next;
+          })
+        }
+        onRenameGroup={features?.job_rename === true ? renameGroup : undefined}
         only={only}
         onOnly={(keys) => {
           setOnly(keys);

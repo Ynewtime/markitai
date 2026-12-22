@@ -218,7 +218,7 @@ pub(super) async fn capabilities(
         "ocr_languages":super::types::ocr_languages(&cfg),
         "ocr_lang":super::types::ocr_lang(&cfg),
         "features":{"cancel":true,"download_tickets":true,"url_lists":true,"history_items":true,
-            "original":true,"original_capture":true,"result_excerpt":true,"job_labels":true,"item_assets":true,
+            "original":true,"original_capture":true,"result_excerpt":true,"job_labels":true,"job_rename":true,"item_assets":true,
             "item_archive":true,"token_regenerate":state.issues_tokens(),
             "user_tokens":state.issues_tokens(),"config_edit":true,"batch_delete":true,
             "user_models":state.issues_tokens(),"user_config":state.issues_tokens(),
@@ -803,6 +803,69 @@ pub(super) async fn snapshot(
     ))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameBody {
+    label: Option<String>,
+}
+
+/// `PATCH /api/jobs/{job_id}`: set or clear a submission's display label.
+/// Persists the updated metadata atomically and returns the updated JobSnapshot.
+pub(super) async fn rename(
+    ExtractState(state): ExtractState<Arc<State>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    if state.closing.load(Ordering::SeqCst) {
+        return Err(ApiError::new(
+            503,
+            "shutting_down",
+            "server is shutting down",
+        ));
+    }
+    let json = request
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024)
+        .await
+        .map_err(|_| ApiError::new(413, "request_too_large", "request exceeds 4 KiB"))?;
+    if !json {
+        return Err(ApiError::new(
+            422,
+            "json_required",
+            "renaming a job must use application/json",
+        ));
+    }
+    let body: RenameBody = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::new(422, "invalid_json", "expected {\"label\": string | null}"))?;
+    let next_label = match body.label {
+        None => None,
+        Some(raw) => super::types::label(&raw).ok_or_else(invalid_label)?,
+    };
+    let job = registered(&state, &id).await?;
+    let snapshot = crate::task::blocking(move || -> ApiResult<Value> {
+        let mut data = job.data.lock().unwrap();
+        let prior = std::mem::replace(&mut data.label, next_label);
+        if let Err(error) = store::persist(&job.folder, &data) {
+            data.label = prior;
+            return Err(ApiError::new(
+                500,
+                "persistence_failed",
+                format!("could not save job metadata: {error}"),
+            ));
+        }
+        let snapshot = data.snapshot();
+        let _ = job.events.send(("snapshot", snapshot.clone()));
+        Ok(snapshot)
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    Ok(Json(snapshot))
+}
+
 pub(super) async fn events(
     ExtractState(state): ExtractState<Arc<State>>,
     Path(id): Path<String>,
@@ -1232,7 +1295,7 @@ mod error_code_tests {
         });
         let router = Router::new()
             .route("/api/jobs", post(create))
-            .route("/api/jobs/{job_id}", get(snapshot))
+            .route("/api/jobs/{job_id}", get(snapshot).patch(rename))
             .route("/api/history", get(history))
             .route(
                 "/api/jobs/{job_id}/items/{item_id}",
@@ -1929,5 +1992,132 @@ mod error_code_tests {
         let payload: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(payload["reason"], "result_too_large");
+    }
+
+    #[tokio::test]
+    async fn patch_job_label_renames_persists_clears_and_validates() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, router) = service(temp.path());
+        let id = "0123456789ee";
+        let folder = temp.path().join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        let data = JobData {
+            id: id.into(),
+            created_at: now(),
+            finished_at: Some(now()),
+            status: "done".into(),
+            persistence_error: None,
+            options: json!({}),
+            items: vec![
+                Item::new(1, "https://example.com/a".into(), "url", None),
+                Item::new(2, "https://example.com/b".into(), "url", None),
+            ],
+            size: 0,
+            bases: HashMap::new(),
+            assets: HashMap::new(),
+            item_options: HashMap::new(),
+            transactions: Vec::new(),
+            label: None,
+            owner: None,
+        };
+        store::persist(&folder, &data).unwrap();
+        state
+            .jobs
+            .lock()
+            .unwrap()
+            .insert(id.into(), Arc::new(Job::new(folder.clone(), data)));
+
+        // Rename to a valid trimmed label
+        let res = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/jobs/{id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"label":"  12站回归测试  "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["label"], "12站回归测试");
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join("meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["label"], "12站回归测试");
+
+        // Clear via empty string
+        let res = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/jobs/{id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"label":"   "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert!(body["label"].is_null());
+
+        // Reject control characters (422 invalid_label)
+        let res = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/jobs/{id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{\"label\":\"bad\\nname\"}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["reason"], "invalid_label");
+
+        // Reject unknown fields (422 invalid_json)
+        let res = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/jobs/{id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"label":"ok","extra":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["reason"], "invalid_json");
+
+        // Reject non-JSON content-type (422 json_required)
+        let res = router
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/jobs/{id}"))
+                    .header("content-type", "text/plain")
+                    .body(Body::from(r#"{"label":"ok"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["reason"], "json_required");
     }
 }

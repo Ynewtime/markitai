@@ -14,6 +14,7 @@ import {
   eventsPath,
   fetchHistory,
   fetchSnapshot,
+  renameJob as patchJobLabel,
   retryItem,
   stopJob,
   type UploadHooks,
@@ -44,7 +45,7 @@ const FOCUS_REFRESH_MS = 20_000;
 /** Snapshots fetched at once when the backend cannot list items with history. */
 const SNAPSHOT_WORKERS = 8;
 
-function fromSnapshot(snapshot: JobSnapshot, previous: ConvJob | undefined): ConvJob {
+function fromSnapshot(snapshot: JobSnapshot, previous: ConvJob | undefined, serverLabels = false): ConvJob {
   return {
     jobId: snapshot.job_id,
     status: snapshot.status,
@@ -53,7 +54,7 @@ function fromSnapshot(snapshot: JobSnapshot, previous: ConvJob | undefined): Con
     options: publicOptions(snapshot.options),
     settings: publicSettings(snapshot.settings),
     // A label this tab gave the submission stays when the backend keeps none.
-    label: snapshot.label ?? previous?.label ?? null,
+    label: serverLabels ? (snapshot.label ?? null) : (snapshot.label ?? previous?.label ?? null),
     origin: previous?.origin ?? "web",
     persistenceError: snapshot.persistence_error ?? null,
     durationMs: previous?.durationMs ?? null,
@@ -62,7 +63,7 @@ function fromSnapshot(snapshot: JobSnapshot, previous: ConvJob | undefined): Con
   };
 }
 
-function fromHistory(entry: HistoryEntry, previous: ConvJob | undefined): ConvJob {
+function fromHistory(entry: HistoryEntry, previous: ConvJob | undefined, serverLabels = false): ConvJob {
   return {
     jobId: entry.job_id,
     status: entry.status,
@@ -70,7 +71,7 @@ function fromHistory(entry: HistoryEntry, previous: ConvJob | undefined): ConvJo
     finishedAt: entry.finished_at,
     options: entry.options ? publicOptions(entry.options) : (previous?.options ?? null),
     settings: entry.items ? publicSettings(entry.settings) : (previous?.settings ?? null),
-    label: entry.label ?? previous?.label ?? null,
+    label: serverLabels ? (entry.label ?? null) : (entry.label ?? previous?.label ?? null),
     origin: entry.origin ?? "web",
     persistenceError: null,
     durationMs: entry.duration_ms,
@@ -94,6 +95,8 @@ export interface ConversionsApi {
   retry(item: SessionItem, options?: JobOptions): Promise<unknown>;
   removeItem(item: SessionItem): Promise<unknown>;
   removeJob(jobId: string): Promise<unknown>;
+  /** Set or clear a submission's display label (`PATCH /api/jobs/{id}`). */
+  renameJob(jobId: string, label: string | null): Promise<unknown>;
   /** Delete whole submissions and single items at once; each one succeeds or fails on its own. */
   removeMany(jobIds: string[], items: SessionItem[]): Promise<RemoveManyResult>;
   stop(jobIds: string[]): Promise<{ stopping: number; error: unknown }>;
@@ -181,7 +184,8 @@ export function useConversions(
 
   const applySnapshot = useCallback((snapshot: JobSnapshot) => {
     const now = Date.now();
-    setJobs((previous) => ({ ...previous, [snapshot.job_id]: fromSnapshot(snapshot, previous[snapshot.job_id]) }));
+    const serverLabels = featuresRef.current?.job_labels === true;
+    setJobs((previous) => ({ ...previous, [snapshot.job_id]: fromSnapshot(snapshot, previous[snapshot.job_id], serverLabels) }));
     setItems((previous) => reconcile(previous, snapshot.job_id, snapshot.items, now));
     // Only a running job needs its seed: history lists it once it has finished.
     writeSeeds(
@@ -208,11 +212,12 @@ export function useConversions(
       if (id !== historyRequest.current) return;
       const watched = (jobId: string) => sources.current.has(jobId) || reconnects.current.pending(jobId) || jobsRef.current[jobId]?.status === "running";
       const now = Date.now();
+      const serverLabels = featuresRef.current?.job_labels === true;
       setJobs((previous) => {
         const next: Record<string, ConvJob> = {};
         // Watched jobs stay; saved jobs that history no longer lists were deleted or expired.
         for (const [jobId, job] of Object.entries(previous)) if (watched(jobId)) next[jobId] = job;
-        for (const entry of entries) if (!watched(entry.job_id)) next[entry.job_id] = fromHistory(entry, previous[entry.job_id]);
+        for (const entry of entries) if (!watched(entry.job_id)) next[entry.job_id] = fromHistory(entry, previous[entry.job_id], serverLabels);
         return next;
       });
       setItems((previous) => {
@@ -589,6 +594,23 @@ export function useConversions(
     };
   }, []);
 
+  const renameJob = useCallback(
+    async (jobId: string, label: string | null): Promise<unknown> => {
+      try {
+        const snapshot = await patchJobLabel(jobId, label);
+        applySnapshot(snapshot);
+        const seeds = readSeeds();
+        if (seeds.some((seed) => seed.jobId === jobId)) {
+          writeSeeds(seeds.map((seed) => (seed.jobId === jobId ? { ...seed, label: snapshot.label ?? null } : seed)));
+        }
+        return null;
+      } catch (error) {
+        return error;
+      }
+    },
+    [applySnapshot],
+  );
+
   const activeCount = useMemo(() => items.filter((item) => item.status === "queued" || item.status === "running").length, [items]);
 
   return {
@@ -604,6 +626,7 @@ export function useConversions(
     retry: (item, options) => rerun(item, options),
     removeItem,
     removeJob,
+    renameJob,
     removeMany,
     stop,
     refresh,

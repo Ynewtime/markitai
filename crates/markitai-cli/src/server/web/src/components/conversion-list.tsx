@@ -164,6 +164,7 @@ export function ConversionList({
   onCheckAll,
   onClearChecks,
   onDeleteChecked,
+  onRenameGroup,
 }: {
   t: Dict;
   locale: Locale;
@@ -184,8 +185,44 @@ export function ConversionList({
   onCheckAll: () => void;
   onClearChecks: () => void;
   onDeleteChecked: () => void;
+  /** Set or clear a batch submission's display label (`PATCH /api/jobs/{id}`). */
+  onRenameGroup?: (jobId: string, label: string | null) => Promise<boolean>;
 }) {
   const root = useRef<HTMLUListElement>(null);
+  const renameInput = useRef<HTMLInputElement>(null);
+  const [editingJob, setEditingJob] = useState<string | null>(null);
+  const [draftLabel, setDraftLabel] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
+
+  const startRename = (jobId: string, current: string | null) => {
+    setEditingJob(jobId);
+    setDraftLabel(current ?? "");
+    requestAnimationFrame(() => {
+      const el = renameInput.current;
+      el?.focus();
+      el?.select();
+    });
+  };
+  const cancelRename = (jobId?: string) => {
+    setEditingJob(null);
+    setDraftLabel("");
+    if (jobId) requestAnimationFrame(() => document.getElementById(rowId(jobKey(jobId)))?.focus({ preventScroll: true }));
+  };
+  const commitRename = async (jobId: string, original: string | null) => {
+    if (!onRenameGroup || savingRename) return;
+    const cleaned = draftLabel.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120) || null;
+    if (cleaned === (original?.trim() || null)) {
+      cancelRename(jobId);
+      return;
+    }
+    setSavingRename(true);
+    try {
+      const ok = await onRenameGroup(jobId, cleaned);
+      if (ok) cancelRename(jobId);
+    } finally {
+      setSavingRename(false);
+    }
+  };
   const order = navigationOrder(list, collapsed);
   const duplicateNames = useMemo(() => {
     const counts = new Map<string, number>();
@@ -253,7 +290,7 @@ export function ConversionList({
 
   const onKeyDown = (event: KeyboardEvent) => {
     const origin = event.target as Element | null;
-    if (origin?.closest?.(".warn-wrap")) return;
+    if (origin?.closest?.(".warn-wrap") || origin?.closest?.(".group-rename-form")) return;
     const row = origin?.closest?.("[data-key]");
     const key = row?.getAttribute("data-key");
     if (!key || event.altKey) return;
@@ -298,6 +335,12 @@ export function ConversionList({
         if (selecting) toggle(key, event.shiftKey);
         else onSelect(key, "keyboard");
         break;
+      case "F2":
+        if (group !== null && onRenameGroup) {
+          const target = list.find((s) => isGroup(s) && s.job.jobId === group);
+          if (target) startRename(group, target.job.label);
+        } else return;
+        break;
       case "Escape":
         if (!checked.size) return;
         onClearChecks();
@@ -321,7 +364,9 @@ export function ConversionList({
       aria-label={t.itemsAria}
       onKeyDown={onKeyDown}
       onClick={(event) => {
-        const row = (event.target as Element | null)?.closest?.("[data-key]");
+        const target = event.target as Element | null;
+        if (target?.closest?.(".group-rename-form") || target?.closest?.(".group-rename-btn")) return;
+        const row = target?.closest?.("[data-key]");
         const key = row?.getAttribute("data-key");
         if (!key) return;
         if (selecting && (tapChecks || (event.target as Element).closest(".row-check"))) {
@@ -342,8 +387,9 @@ export function ConversionList({
         onSelect(key, "pointer");
       }}
       onDblClick={(event) => {
-        if (tapChecks || (event.target as Element).closest(".row-check")) return;
-        const key = (event.target as Element | null)?.closest?.("[data-key]")?.getAttribute("data-key");
+        const target = event.target as Element | null;
+        if (tapChecks || target?.closest?.(".row-check") || target?.closest?.(".group-rename-form") || target?.closest?.(".group-rename-btn")) return;
+        const key = target?.closest?.("[data-key]")?.getAttribute("data-key");
         if (key && !key.startsWith("job:")) onOpen(key);
       }}
     >
@@ -394,8 +440,66 @@ export function ConversionList({
               <Icon name={open ? "CaretDown" : "CaretRight"} size={14} />
             </span>
             <span class="group-label">
-              <b>{label}</b>
-              {preset && <span class="group-meta"> · {t.presetName(preset)}</span>}
+              {editingJob === job.jobId ? (
+                <form
+                  class="group-rename-form"
+                  onClick={(event) => event.stopPropagation()}
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void commitRename(job.jobId, job.label);
+                  }}
+                >
+                  <input
+                    ref={renameInput}
+                    type="text"
+                    class="group-rename-input"
+                    maxLength={120}
+                    value={draftLabel}
+                    placeholder={submissionLabel({ ...job, label: null }, submission.items, labelWords)}
+                    aria-label={t.batchNameAria}
+                    disabled={savingRename}
+                    onInput={(event) => setDraftLabel(event.currentTarget.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        cancelRename(job.jobId);
+                      }
+                    }}
+                  />
+                  <button type="submit" class="group-rename-act" aria-label={t.renameBatchSave} title={t.renameBatchSave} disabled={savingRename}>
+                    <Icon name="Check" size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    class="group-rename-act"
+                    aria-label={t.cancel}
+                    title={t.cancel}
+                    disabled={savingRename}
+                    onClick={() => cancelRename(job.jobId)}
+                  >
+                    <Icon name="X" size={12} />
+                  </button>
+                </form>
+              ) : (
+                <>
+                  <b class="group-title-text">{label}</b>
+                  {preset && <span class="group-meta"> · {t.presetName(preset)}</span>}
+                  {onRenameGroup && (
+                    <button
+                      type="button"
+                      class="group-rename-btn"
+                      aria-label={t.renameBatch}
+                      title={t.renameBatch}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        startRename(job.jobId, job.label);
+                      }}
+                    >
+                      <Icon name="PencilSimple" size={12} />
+                    </button>
+                  )}
+                </>
+              )}
               {running > 0 && <span class="sr-only"> · {t.groupProgress(settled, submission.items.length)}</span>}
             </span>
             <span class="group-side">{running > 0 ? `${settled}/${submission.items.length}` : fmtClock(job.finishedAt ?? job.createdAt, locale)}</span>

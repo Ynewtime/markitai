@@ -68,6 +68,9 @@ export function UrlInput({
   staged = null,
   onClearStaged,
   onRemoveStaged,
+  batchLabel = "",
+  onBatchLabel,
+  showBatchLabel = false,
   tools,
   held = false,
   pickedAt = 0,
@@ -81,6 +84,11 @@ export function UrlInput({
   staged?: StagedSubmission | null;
   onClearStaged?: () => void;
   onRemoveStaged?: (file: File) => void;
+  /** Optional custom name for a multi-item batch submission (`POST /api/jobs` `label`). */
+  batchLabel?: string;
+  onBatchLabel?: (label: string) => void;
+  /** Show the batch-name input (true when backend supports `job_labels` and input is a batch). */
+  showBatchLabel?: boolean;
   /** Controls placed at the start of the bottom bar. */
   tools?: ComponentChildren;
   /** v1.24: the server is updating and holds new conversions until it has restarted. */
@@ -124,6 +132,36 @@ export function UrlInput({
           }}
         />
       </div>
+      {showBatchLabel && onBatchLabel && (
+        <div class="batch-label-row">
+          <Icon name="Tag" size={13} />
+          <input
+            type="text"
+            class="batch-label-input"
+            maxLength={120}
+            value={batchLabel}
+            placeholder={t.batchNamePlaceholder}
+            aria-label={t.batchNameAria}
+            onInput={(event) => onBatchLabel(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || event.isComposing) return;
+              event.preventDefault();
+              if (!empty && !held) void submit();
+            }}
+          />
+          {batchLabel !== "" && (
+            <button
+              type="button"
+              class="batch-label-clear"
+              aria-label={t.batchNameClear}
+              title={t.batchNameClear}
+              onClick={() => onBatchLabel("")}
+            >
+              <Icon name="X" size={12} />
+            </button>
+          )}
+        </div>
+      )}
       {/* A press on the bar's empty space puts the caret back in the URL line. */}
       <div
         class="url-bar"

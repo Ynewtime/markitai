@@ -64,6 +64,7 @@ export interface JobActionsApi {
   stop(jobId: string): void;
   remove(jobId: string): Promise<boolean>;
   select(key: string): void;
+  rename?: (jobId: string, label: string | null) => Promise<boolean>;
 }
 
 /** An action on this conversion that failed (Retry, Delete, Download, Re-convert,
@@ -108,6 +109,8 @@ export interface InspectorContext {
   admin: boolean;
   /** Admin session on a backend exposing `/api/settings/browser*` (`features.browser_settings`). */
   browserSettings?: boolean;
+  /** Backend supports `PATCH /api/jobs/{id}` (`features.job_rename`). */
+  jobRename?: boolean;
   docsUrl: string;
   busy: ReadonlySet<string>;
   labelWords: LabelWords;
@@ -909,6 +912,37 @@ export function JobInspector({
   const hasCardRows = Boolean(legacyOptions) || job.origin === "cli";
   const noticeCount = notices.reduce((sum, group) => sum + group.count, 0);
   const [requestOpen, toggleRequest] = useRequestOpen();
+  const [renaming, setRenaming] = useState(false);
+  const [draftLabel, setDraftLabel] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
+  const renameField = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    setRenaming(false);
+    setDraftLabel("");
+  }, [job.jobId]);
+  const beginRename = () => {
+    setDraftLabel(job.label ?? "");
+    setRenaming(true);
+    requestAnimationFrame(() => {
+      renameField.current?.focus();
+      renameField.current?.select();
+    });
+  };
+  const submitRename = async () => {
+    if (!actions.rename || savingRename) return;
+    const cleaned = draftLabel.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120) || null;
+    if (cleaned === (job.label?.trim() || null)) {
+      setRenaming(false);
+      return;
+    }
+    setSavingRename(true);
+    try {
+      const ok = await actions.rename(job.jobId, cleaned);
+      if (ok) setRenaming(false);
+    } finally {
+      setSavingRename(false);
+    }
+  };
   return (
     <section class={peek ? "insp is-peek" : "insp"} aria-labelledby={peek ? undefined : headingId}>
       <ActionError t={t} failure={ctx.failure?.key === `job:${job.jobId}` ? ctx.failure : null} />
@@ -920,6 +954,49 @@ export function JobInspector({
         </header>
       )}
       <div class="insp-stack">
+        {ctx.jobRename && actions.rename && (
+          <div class="insp-rename-row">
+            {renaming ? (
+              <form
+                class="group-rename-form is-insp"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void submitRename();
+                }}
+              >
+                <Icon name="Tag" size={13} />
+                <input
+                  ref={renameField}
+                  type="text"
+                  class="group-rename-input"
+                  maxLength={120}
+                  value={draftLabel}
+                  placeholder={submissionLabel({ ...job, label: null }, items, ctx.labelWords)}
+                  aria-label={t.batchNameAria}
+                  disabled={savingRename}
+                  onInput={(event) => setDraftLabel(event.currentTarget.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      setRenaming(false);
+                    }
+                  }}
+                />
+                <button type="submit" class="btn" disabled={savingRename}>
+                  {t.renameBatchSave}
+                </button>
+                <button type="button" class="btn" disabled={savingRename} onClick={() => setRenaming(false)}>
+                  {t.cancel}
+                </button>
+              </form>
+            ) : (
+              <button type="button" class="insp-rename-trigger" onClick={beginRename}>
+                <Icon name="PencilSimple" size={13} />
+                <span>{t.renameBatch}</span>
+              </button>
+            )}
+          </div>
+        )}
         <ProgressStrip
           t={t}
           items={items}

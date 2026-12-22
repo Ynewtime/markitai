@@ -211,6 +211,35 @@
           "401": { "$ref": "#/components/responses/Error" },
           "404": { "$ref": "#/components/responses/Error" }
         }
+      },
+      "patch": {
+        "tags": ["jobs"],
+        "operationId": "renameJob",
+        "summary": "Set or clear a submission's display label",
+        "description": "Body exactly `{\"label\": string | null}` (else 422 `invalid_json`; non-JSON: 422 `json_required`; over 4 KiB: 413 `request_too_large`). Plain text without control characters, at most 120 characters after trimming; blank or `null` clears the label so the workbench falls back to the item-count summary. Otherwise 422 `invalid_label`. Persists atomically to `meta.json` and emits a `snapshot` SSE event.",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["label"],
+                "additionalProperties": false,
+                "properties": { "label": { "type": ["string", "null"], "maxLength": 120 } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Updated snapshot", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JobSnapshot" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "422": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
       }
     },
     "/api/jobs/{job_id}/events": {
@@ -1168,7 +1197,7 @@
       "Features": {
         "type": "object",
         "description": "What this service implements beyond the base job API, for a client shared with other backends",
-        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers", "browser_settings"],
+        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "job_rename", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers", "browser_settings"],
         "properties": {
           "cancel": { "type": "boolean", "description": "POST /api/jobs/{job_id}/cancel" },
           "download_tickets": { "type": "boolean", "description": "POST /api/download-tickets" },
@@ -1178,6 +1207,7 @@
           "original_capture": { "type": "boolean", "description": "v1.31: POST /api/jobs/{job_id}/items/{item_id}/original/capture (on-demand URL page snapshot capture for Compare)" },
           "result_excerpt": { "type": "boolean", "description": "GET …/result?max_bytes=" },
           "job_labels": { "type": "boolean", "description": "`label` on POST /api/jobs, echoed in snapshots and history" },
+          "job_rename": { "type": "boolean", "description": "v1.33: PATCH /api/jobs/{job_id} sets or clears a submission's display label" },
           "item_assets": { "type": "boolean", "description": "GET /api/jobs/{job_id}/items/{item_id}/assets/{relpath}" },
           "item_archive": { "type": "boolean", "description": "GET /api/jobs/{job_id}/items/{item_id}/archive" },
           "token_regenerate": { "type": "boolean", "description": "POST /api/access-token/regenerate; false when the server runs without a token (--no-auth)" },

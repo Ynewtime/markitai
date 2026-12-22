@@ -72,7 +72,8 @@ export function submissions(jobs: Record<string, ConvJob>, items: SessionItem[],
   const result: (Submission & { at: number; created: number })[] = [];
   for (const [jobId, list] of byJob) {
     const job = jobs[jobId] ?? placeholderJob(jobId);
-    const shown = list.filter((item) => (only === null || only.has(item.key)) && itemMatches(item, filter, needle));
+    const labelMatches = Boolean(needle && job.label?.toLowerCase().includes(needle));
+    const shown = list.filter((item) => (only === null || only.has(item.key)) && itemMatches(item, filter, labelMatches ? "" : needle));
     if (!shown.length && (filter !== "all" || needle || only !== null)) continue;
     result.push({ job, items: list, shown, at: activity(job, list), created: timestampMs(job.createdAt) ?? Number.POSITIVE_INFINITY });
   }

@@ -71,6 +71,12 @@ test("a submission is called what it was submitted as, never by its job id", () 
   assert.equal(submissionLabel(job("j"), urls, words), "1 web pages");
   assert.equal(submissionLabel(job("j"), [...files, ...urls], words), "2 files and 1 web pages");
   assert.equal(submissionLabel(job("j", { label: " sample-folder " }), files, words), "sample-folder");
+  // Searching by a batch's custom label keeps its items that pass the status filter.
+  const namedJobs = { j: job("j", { label: "Weekly Digest" }) };
+  assert.deepEqual(
+    submissions(namedJobs, files, "all", "digest").map((entry) => entry.shown.length),
+    [2],
+  );
 });
 
 test("an unknown cost is unknown, never $0, and no model reads as no model", () => {
