@@ -970,16 +970,15 @@ export function MarkdownView({
             <button
               type="button"
               class={copied ? "btn viewer-copy is-copied" : "btn viewer-copy"}
-              title={t.copyMarkdown}
+              title={copied ? t.copied : t.copyMarkdown}
               aria-label={copied ? t.copied : t.copyMarkdown}
               disabled={markdown === null}
               onClick={copySource}
             >
               <Icon name={copied ? "Check" : "Copy"} size={14} />
-              <span class="viewer-copy-label">{copied ? t.copied : compact ? t.copy : t.copyMarkdown}</span>
-              <span class="viewer-copy-short" aria-hidden="true">
-                {copied ? t.copied : t.copy}
-              </span>
+              <span class="viewer-copy-label">{compact ? t.copy : t.copyMarkdown}</span>
+              <span class="viewer-copy-short">{t.copy}</span>
+              <span class="viewer-copy-done">{t.copied}</span>
             </button>
           )}
         </span>

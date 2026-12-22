@@ -45,6 +45,8 @@ Create up to 50 named tokens (`mku_` + 64 hex chars) under **Settings → Access
 | Web page | Sandboxed fetched HTML (scripts off, links new tab, hover sync) + compare-only browser screenshot (never sent to LLM; omitted for Jina/Defuddle/cache) |
 | Anything else | **Download the original** |
 
+Use **Sync scrolling** in the original pane to link or unlink the two views. For URLs, **Open the page** remains available while the preview loads or if it fails. In a narrow PDF pane, select the zoom percentage to see the fit options.
+
 ## LLM Settings Rules
 
 **Provider picker & env keys.** The Models page starts empty when unconfigured (no background probing of local `codex`/`claude`/`copilot` sessions); per-provider detection runs on demand only when you click **Add models** and pick a provider. Search by name/prefix or filter by category (Clouds, Inference, Gateways, Local, Subscriptions, Model makers). Env vars set on the server (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MOONSHOT_API_KEY`, …) appear as ready connections ("Using `OPENAI_API_KEY`"), saving `env:<VAR>` for that provider's own endpoint only.

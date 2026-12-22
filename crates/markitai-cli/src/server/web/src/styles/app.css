@@ -3146,6 +3146,14 @@ main:focus {
 .peek-views button {
   gap: 5px;
 }
+/* File counts can arrive twice (artifacts, then the retained original). */
+.peek-views .tab-count,
+.peek-tablist .tab-count {
+  display: inline-grid;
+  flex: none;
+  justify-content: center;
+  width: 4ch;
+}
 .peek-tools {
   margin-left: auto;
 }
@@ -3721,6 +3729,7 @@ kbd {
   min-height: 0;
   border-right: 1px solid var(--hairline);
   background: var(--strip);
+  container: original / inline-size;
 }
 .compare.is-stacked .orig {
   border-right: 0;
@@ -3730,19 +3739,26 @@ kbd {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-height: 44px;
   padding: 0 8px 0 16px;
   border-bottom: 1px solid var(--hairline);
   font-size: var(--text-sm);
   color: var(--text-2);
+  white-space: nowrap;
 }
 .orig-label {
   font-weight: 600;
   color: var(--text-1);
 }
-.orig-size {
+.orig-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: inherit;
   margin-left: auto;
+}
+.orig-size {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--text-3);
@@ -3750,6 +3766,21 @@ kbd {
 .orig-head .icon-btn.is-on {
   color: var(--text-1);
   background: var(--sel-strong);
+}
+/* The PDF stylesheet is fetched after mount. Until it arrives, keep the
+   common header in place without laying out unstyled tools or page inputs. */
+:where(.pdfv-tools, .pdfv-body) {
+  display: none;
+}
+@container original (max-width: 620px) {
+  .orig-head.has-tools .orig-size {
+    display: none;
+  }
+}
+@container original (max-width: 520px) {
+  .orig-head.has-tools .orig-label {
+    display: none;
+  }
 }
 .orig-pages-wrap {
   position: relative;
@@ -3911,6 +3942,7 @@ kbd {
 }
 /* a web page as fetched: a white page in a frame, its caption under it */
 .orig-views {
+  flex: none;
   margin-left: 4px;
 }
 .orig-frame-wrap {
@@ -3946,6 +3978,27 @@ kbd {
   height: 24px;
   margin-left: -6px;
   color: var(--text-3);
+}
+@container original (max-width: 460px) {
+  .orig-head {
+    gap: 4px;
+    padding-left: 8px;
+  }
+  .orig-head .info-tip {
+    margin-left: -4px;
+  }
+  .orig-views {
+    margin-left: 0;
+  }
+  .orig-views ~ .orig-actions .orig-size {
+    display: none;
+  }
+}
+@container original (max-width: 380px) {
+  .orig-views button {
+    padding-inline: 5px;
+    font-size: var(--text-sm);
+  }
 }
 
 /* ------------------------------------------------------ settings pages */
@@ -6865,12 +6918,22 @@ input[type="password"],
   gap: 8px;
 }
 .viewer-copy {
+  display: inline-grid;
   gap: 5px;
+  min-width: 36px;
   padding: 0 9px;
 }
 .viewer-copy.is-copied {
   border-color: var(--success);
   color: var(--success);
+}
+/* Both states size one cell, so confirmation never moves the version switch. */
+.viewer-copy span {
+  grid-area: 1 / 2;
+}
+.viewer-copy:not(.is-copied) .viewer-copy-done,
+.viewer-copy.is-copied span:not(.viewer-copy-done) {
+  visibility: hidden;
 }
 .viewer-copy-short {
   display: none;
@@ -6881,6 +6944,30 @@ input[type="password"],
   }
   .viewer-copy-short {
     display: inline;
+  }
+}
+/* Make room for Diff and Base/LLM before the result arrives. */
+@container (max-width: 500px) {
+  .viewer .viewer-bar,
+  .viewer .viewer-side {
+    gap: 4px;
+  }
+  .viewer .viewer-bar,
+  .viewer.is-compact .viewer-bar {
+    padding-inline: 8px;
+  }
+  .viewer-bar .seg button {
+    padding-inline: 5px;
+  }
+}
+@container (max-width: 430px) {
+  .viewer:not(.is-compact) .viewer-copy span {
+    display: none;
+  }
+}
+@container (max-width: 390px) {
+  .viewer-copy span {
+    display: none;
   }
 }
 .tabs {

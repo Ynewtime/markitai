@@ -78,4 +78,4 @@ MARKITAI_BIN=target/debug/markitai uv run --no-project --with 'pytest==9.1.1' py
 
 - `docs/scripts/changelog.mjs` merges released `CHANGELOG*.md` + `docs/changelog/python-1.x*.md` gated by `vX.Y.Z` tags (`--check` fails on untagged/one-language sections). `docs/scripts/setup-scripts.mjs` copies `scripts/install/setup.{sh,ps1}` into `docs/public/`.
 - Mermaid blocks render to SVG at build time via `pele`; `docs/NOTICE` must name every `docs/package.json` dependency.
-- Workbench E2E helpers: `uv run scripts/website_shots.py`, `scripts/workbench_upload_e2e.py` (`--nginx`, `--ui DIR`), `scripts/workbench_address_e2e.py`.
+- Workbench E2E helpers: `uv run scripts/website_shots.py`, `scripts/workbench_upload_e2e.py` (`--nginx`, `--ui DIR`), `scripts/workbench_address_e2e.py`. After building `markitai-cli`, run `uv run scripts/workbench_compare_e2e.py` to check toolbar positions as the result, original and PDF styles load.

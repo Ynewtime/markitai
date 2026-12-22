@@ -50,6 +50,7 @@ test("Details' start in Source opens Preview in Source, once; Rendered stays the
   assert.match(inspector, /openPreviewAs\(shownSource \? "source" : "rendered"\);\s*onOpen\(\);/);
   const peek = read("../components/peek.tsx");
   assert.match(peek, /useState<Tab>\(takePreviewView\)/);
-  // another item opens in Rendered again
-  assert.match(peek, /if \(shownKey\.current !== item\.key\) setTab\("rendered"\);/);
+  // Another result starts in Rendered without first painting the previous text or copy action.
+  assert.match(peek, /<PeekDocument key=\{invKey\}/);
+  assert.match(peek, /docTools\?\.key === invKey \? docTools : null/);
 });

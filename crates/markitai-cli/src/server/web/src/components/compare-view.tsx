@@ -627,39 +627,42 @@ function OriginalHeader({
         </span>
       )}
       {children}
-      {descriptor?.size != null && <span class="orig-size">{fmtBytes(descriptor.size)}</span>}
-      <button
-        type="button"
-        class={sync.value ? "icon-btn is-on" : "icon-btn"}
-        aria-label={t.syncScroll}
-        aria-pressed={sync.value}
-        title={sync.value ? t.syncScrollOn : t.syncScrollOff}
-        onClick={() => sync.onChange(!sync.value)}
-      >
-        <Icon name={sync.value ? "PlugsConnected" : "LinkBreak"} size={15} />
-      </button>
-      {fetchable && (
+      {/* Keep the controls known at first paint at the trailing edge. The descriptor
+          can add a size and download, or change from not_kept to a page or PDF. */}
+      <span class="orig-actions">
+        {descriptor?.size != null && <span class="orig-size">{fmtBytes(descriptor.size)}</span>}
+        {fetchable && (
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label={t.downloadOriginal}
+            title={failed ? t.downloadFailed : t.downloadOriginal}
+            onClick={() =>
+              void download(fetchable, fallbackName).then(
+                () => setFailed(false),
+                () => setFailed(true),
+              )
+            }
+          >
+            <Icon name="DownloadSimple" size={15} />
+          </button>
+        )}
         <button
           type="button"
-          class="icon-btn"
-          aria-label={t.downloadOriginal}
-          title={failed ? t.downloadFailed : t.downloadOriginal}
-          onClick={() =>
-            void download(fetchable, fallbackName).then(
-              () => setFailed(false),
-              () => setFailed(true),
-            )
-          }
+          class={sync.value ? "icon-btn is-on" : "icon-btn"}
+          aria-label={t.syncScroll}
+          aria-pressed={sync.value}
+          title={sync.value ? t.syncScrollOn : t.syncScrollOff}
+          onClick={() => sync.onChange(!sync.value)}
         >
-          <Icon name="DownloadSimple" size={15} />
+          <Icon name={sync.value ? "PlugsConnected" : "LinkBreak"} size={15} />
         </button>
-      )}
-      {/* The one "Open the page" while Compare is open; a page not kept offers it in the body. */}
-      {url && descriptor?.kind !== "none" && (
-        <a class="icon-btn" href={url} target="_blank" rel="noopener noreferrer" aria-label={`${t.openPage} ${t.opensNewTab}`} title={t.openPage}>
-          <Icon name="ArrowSquareOut" size={15} />
-        </a>
-      )}
+        {url && (
+          <a class="icon-btn" href={url} target="_blank" rel="noopener noreferrer" aria-label={`${t.openPage} ${t.opensNewTab}`} title={t.openPage}>
+            <Icon name="ArrowSquareOut" size={15} />
+          </a>
+        )}
+      </span>
     </div>
   );
 }

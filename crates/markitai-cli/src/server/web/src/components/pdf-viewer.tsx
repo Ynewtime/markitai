@@ -824,8 +824,8 @@ function PdfTools({
           <Icon name="CaretDown" size={14} />
         </button>
       </span>
-      <span class="pdfv-sep pdfv-sep-zoom" aria-hidden="true" />
       <span class="pdfv-zoom">
+        <span class="pdfv-sep" aria-hidden="true" />
         <button
           type="button"
           class="icon-btn pdfv-zoom-step"
@@ -905,7 +905,7 @@ function ZoomMenu({ t, zoom, percent, zoomLabel, onZoom }: { t: Dict; zoom: Zoom
       {zoomLabel(value)}
     </button>
   );
-  const fit = typeof zoom !== "number";
+  const label = typeof zoom === "number" ? zoomLabel(zoom) : t.pdfZoomFitTitle(zoomLabel(zoom), percent);
   return (
     <span ref={wrap} class="menu-wrap pdfv-zoom-menu" onKeyDown={onKeyDown}>
       <button
@@ -914,11 +914,12 @@ function ZoomMenu({ t, zoom, percent, zoomLabel, onZoom }: { t: Dict; zoom: Zoom
         class="pdfv-zoom-btn"
         aria-haspopup="menu"
         aria-expanded={open}
-        title={fit ? t.pdfZoomFitTitle(zoomLabel(zoom), percent) : t.pdfZoom}
+        aria-label={`${label}, ${t.pdfZoom}`}
+        title={typeof zoom === "number" ? t.pdfZoom : label}
         onClick={() => setOpen((value) => !value)}
       >
         <span class="pdfv-zoom-label">{zoomLabel(zoom)}</span>
-        <span class="sr-only">, {t.pdfZoom}</span>
+        <span class="pdfv-zoom-percent">{t.pdfPercent(percent)}</span>
         <Icon name="CaretDown" size={12} />
       </button>
       {open && (

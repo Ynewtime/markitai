@@ -37,6 +37,7 @@ const typing = (target: EventTarget | null) =>
 
 /** What the open document lets the header's "⋯" do with it. */
 interface DocTools {
+  key: string;
   ready: boolean;
   copy: () => void;
   exportPdf: () => void;
@@ -82,7 +83,7 @@ export function Peek(props: PeekProps) {
   const { t, item, title, position, phone, compareAvailable, acts, url, failure, onTab, onPrevious, onNext, onClose } = props;
   const frame = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Record<PeekTab, HTMLButtonElement | null>>({ details: null, preview: null, compare: null, files: null });
-  const [tools, setTools] = useState<DocTools | null>(null);
+  const [docTools, setTools] = useState<DocTools | null>(null);
   const [docCount, setDocCount] = useState<{ key: string; count: number } | null>(null);
   const [excerptCount, setExcerptCount] = useState<{ key: string; count: number } | null>(null);
   const [pdfOpen, setPdfOpen] = useState(false);
@@ -94,9 +95,10 @@ export function Peek(props: PeekProps) {
     [],
   );
   const closePdf = useCallback(() => setPdfOpen(false), []);
-  useEffect(() => setPdfOpen(false), [item?.key, tools === null]);
   const previewable = item !== null && item.status === "done" && item.output !== null && !item.skipped;
   const invKey = previewable && item ? resultKey(item) : null;
+  const tools = docTools?.key === invKey ? docTools : null;
+  useEffect(() => setPdfOpen(false), [invKey, tools === null]);
   // Populate the Files count badge from the shared 16 KiB excerpt cache even when on
   // Details (without mounting PeekDocument or issuing a redundant whole-document fetch).
   useEffect(() => {
@@ -339,7 +341,7 @@ export function Peek(props: PeekProps) {
         {tab === "details" || item === null ? (
           <div class="peek-details">{props.details}</div>
         ) : (
-          <PeekDocument {...props} item={item} mode={tab} onTools={setTools} onFileCount={handleFileCount} />
+          <PeekDocument key={invKey} {...props} item={item} mode={tab} onTools={setTools} onFileCount={handleFileCount} />
         )}
       </div>
       {!phone && !summary && (
@@ -389,7 +391,8 @@ function PeekVeil({ frame, phone, full, onClose, children }: { frame: { current:
   );
 }
 
-/** Preview, Compare and Files: the whole result, read once and kept while the views switch. */
+/** Keep the document across views of one result. A different result gets fresh
+ * state immediately, before the first paint under the new title. */
 function PeekDocument({
   t,
   locale,
@@ -413,18 +416,13 @@ function PeekDocument({
   const invKey = resultKey(item);
   // Rendered, or Source when Details' result start asked for it
   const [tab, setTab] = useState<Tab>(takePreviewView);
-  const shownKey = useRef(item.key);
   // A failed export or download: an error toast, replaced by the next one.
   const setError = useCallback((message: string | null) => (message === null ? dismissToast(DOC_TOAST) : toast({ id: DOC_TOAST, tone: "error", text: message })), []);
   const [furniture, setFurniture] = useState(readFurniture);
   const rendered = useRef<RenderedState>({ printable: null, images: null, complete: null });
   const printing = useRef<PrintJob | null>(null);
   const exportGen = useRef(0);
-  useEffect(() => {
-    if (shownKey.current !== item.key) setTab("rendered");
-    shownKey.current = item.key;
-    setError(null);
-  }, [item.key]);
+  useEffect(() => setError(null), [setError]);
   useEffect(() => {
     const kept = original?.download ? original : null;
     onFileCount(invKey, doc.result ? doc.result.artifacts.length + (kept ? 1 : 0) : undefined);
@@ -491,6 +489,7 @@ function PeekDocument({
 
   useEffect(() => {
     onTools({
+      key: invKey,
       ready: doc.markdown !== null,
       copy: () => void copyMarkdown(),
       exportPdf: () => void exportPdf(),
@@ -501,7 +500,7 @@ function PeekDocument({
         storeFurniture(next);
       },
     });
-  }, [doc.path, doc.markdown, copyMarkdown, exportPdf, furniture]);
+  }, [invKey, doc.path, doc.markdown, copyMarkdown, exportPdf, furniture]);
   useEffect(() => () => onTools(null), []);
 
   return (

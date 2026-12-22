@@ -5,33 +5,24 @@
  * strip. The outline panel is a surface column beside the pages, or a sheet
  * over them when the pane is narrow. Sizes, radii, durations and shadows are
  * the tokens of app.css; the viewer drops its least needed tools first as
- * its pane narrows (container queries on .pdfv). build.mjs puts this file
- * before app.css, so a rule that meets one of app.css's names is more specific. */
+ * its pane narrows. This stylesheet loads on first use. */
 
 .pdfv {
   display: flex;
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  container-type: inline-size;
-  container-name: pdfv;
 }
 
 /* ---------------------------------------------------------------- tools */
 
-.orig-head.has-tools {
-  gap: 8px;
-  padding-left: 12px;
-}
-.orig-head.has-tools .orig-size {
-  margin-left: 0;
-}
 .pdfv-tools {
   display: flex;
   flex: 1;
   align-items: center;
   gap: 4px;
   min-width: 0;
+  container: pdf-tools / inline-size;
 }
 .pdfv-sep {
   flex: none;
@@ -52,7 +43,13 @@
   gap: 2px;
 }
 .pdfv-zoom {
-  margin-left: auto;
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-end;
+  container: pdf-zoom / inline-size;
+}
+.pdfv-zoom-percent {
+  display: none;
 }
 .pdfv-page-box {
   display: inline-flex;
@@ -98,6 +95,11 @@
 }
 .pdfv-zoom-btn svg {
   color: var(--text-3);
+}
+/* Reserve the eight-character Japanese Fit page label in every zoom mode. */
+.pdfv-zoom-label:lang(ja) {
+  min-width: 8em;
+  text-align: left;
 }
 .pdfv-zoom-btn[aria-expanded="true"] {
   background: var(--sel-strong);
@@ -346,31 +348,35 @@
 
 /* ------------------------------------------- narrower panes drop tools */
 
-@container pdfv (max-width: 620px) {
-  .orig-head.has-tools .orig-size {
-    display: none;
-  }
-}
-@container pdfv (max-width: 520px) {
-  .orig-head.has-tools .orig-label {
-    display: none;
-  }
-  .orig-head.has-tools {
-    padding-left: 6px;
-  }
-}
-@container pdfv (max-width: 460px) {
-  .pdfv .pdfv-zoom-step,
-  .pdfv-sep-zoom {
-    display: none;
-  }
-  .pdfv-zoom-btn {
-    min-width: 0;
-  }
-}
-@container pdfv (max-width: 340px) {
+/* Measure the room left by the actual actions and page number. A PDF
+   opened by URL has another button, and the page box grows with its digits. */
+@container pdf-tools (max-width: 325px) {
   .pdfv .pdfv-step {
     display: none;
+  }
+}
+@container pdf-tools (max-width: 245px) {
+  .pdfv-tools > .pdfv-sep,
+  .pdfv-total {
+    display: none;
+  }
+}
+@container pdf-zoom (max-width: 160px) {
+  .pdfv .pdfv-zoom-step,
+  .pdfv-zoom .pdfv-sep {
+    display: none;
+  }
+}
+@container pdf-zoom (max-width: 230px) {
+  .pdfv-zoom-btn {
+    min-width: 68px;
+    padding-inline: 4px;
+  }
+  .pdfv-zoom-label {
+    display: none;
+  }
+  .pdfv-zoom-percent {
+    display: inline;
   }
 }
 
