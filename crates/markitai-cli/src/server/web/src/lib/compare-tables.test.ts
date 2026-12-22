@@ -230,7 +230,7 @@ test("CompareView and PdfViewer separate hover highlighting from explicit activa
   const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8");
   assert.match(compare, /const cell = raw\?\.closest\?\.\("td, th"\);/);
   assert.match(compare, /pickMarkdown\(event, true\)/);
-  assert.match(compare, /const onOriginalActivate = \(id: string\) => \{\s*setHover\(linkOf\(id, "original", true\)\);\s*\};/);
+  assert.match(compare, /const onOriginalActivate = \(id: string\) => \{[\s\S]*?setHover\(linkOf\(id, "original", true\)\);\s*\};/);
   assert.match(compare, /if \(!hover \|\| hover\.source !== "original" \|\| !hover\.focus\) return;\s*reveal\(hover\.id\);/);
   // Every original view gates scrolling on explicit `hover.focus` and propagates `onActivate` on click/tap.
   assert.match(compare, /if \(!hover \|\| hover\.source === "original" \|\| !hover\.focus\) return;/);

@@ -115,5 +115,5 @@ test("on a touch screen a tap links and activates a block until the next tap", (
   assert.match(view, /const onMarkdownTap = \(event: MouseEvent\) => \{[\s\S]*?pickMarkdown\(event, true\);/);
   assert.match(view, /const onMarkdownOver = \(event: MouseEvent\) => \{\s*if \(!touched\.current\) pickMarkdown\(event\);/);
   assert.match(view, /if \(id === null && touched\.current\) return;/);
-  assert.match(view, /<div class="compare-doc" onMouseOver=\{onMarkdownOver\} onClick=\{onMarkdownTap\}>/);
+  assert.match(view, /<div[^>]*class="compare-doc"[^>]*onMouseOver=\{onMarkdownOver\}[^>]*onClick=\{onMarkdownTap\}>/);
 });

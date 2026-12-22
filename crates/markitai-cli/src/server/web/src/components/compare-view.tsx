@@ -21,6 +21,7 @@ import type { ResultDocument } from "../hooks/use-result-document.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { captureErrorText } from "../i18n/errors.ts";
 import { imagePages, norm, onShots, pageBlocks, pairBlocks, pairElements, placePictures, shotBlocks, TARGET_SELECTOR, targetsOf, unplacedPictures, webViews, type Located, type Target } from "../lib/compare.ts";
+import { syncScrollTop, type ScrollAnchor, type ScrollPeer } from "../lib/compare-sync.ts";
 import { download } from "../lib/download.ts";
 import { fmtBytes, readable } from "../lib/format.ts";
 import { scrollBehavior } from "../lib/motion.ts";
@@ -33,6 +34,22 @@ import { MarkdownView, type Tab } from "./markdown-view.tsx";
 import { NO_IDS, PageMarks, PdfViewer, usePaired, type Linked } from "./pdf-viewer.tsx";
 
 const ORIGINAL_TEXT_BYTES = 5 * 1024 * 1024;
+const SYNC_PREF_KEY = "markitai.compare.sync";
+
+const readSyncPref = (): boolean => {
+  try {
+    return localStorage.getItem(SYNC_PREF_KEY) !== "0";
+  } catch {
+    return true;
+  }
+};
+const writeSyncPref = (on: boolean) => {
+  try {
+    localStorage.setItem(SYNC_PREF_KEY, on ? "1" : "0");
+  } catch {
+    // Storage unavailable; keep preference for this session only.
+  }
+};
 
 /** Times a page refused as busy (429) is asked again before it reads as not drawn. */
 const RENDER_RETRIES = 4;
@@ -64,7 +81,25 @@ export function CompareView({
   const [hover, setHover] = useState<Linked | null>(null);
   // The blocks the original can show: only those are outlined when the Markdown is hovered.
   const [paired, setPaired] = useState<ReadonlySet<string>>(NO_IDS);
+  const [syncScroll, setSyncScrollState] = useState<boolean>(readSyncPref);
+  const setSyncScroll = useCallback((next: boolean) => {
+    setSyncScrollState(next);
+    writeSyncPref(next);
+  }, []);
   const markdownRoot = useRef<HTMLElement | null>(null);
+  const compareDocRef = useRef<HTMLDivElement | null>(null);
+  const [scrollPeer, setScrollPeer] = useState<ScrollPeer | null>(null);
+  const syncLock = useRef<{ leader: "original" | "markdown" | null; suppressOrig: number; suppressMd: number; raf: number }>({
+    leader: null,
+    suppressOrig: 0,
+    suppressMd: 0,
+    raf: 0,
+  });
+  const pauseSync = useCallback((ms = 420) => {
+    const until = performance.now() + ms;
+    syncLock.current.suppressOrig = Math.max(syncLock.current.suppressOrig, until);
+    syncLock.current.suppressMd = Math.max(syncLock.current.suppressMd, until);
+  }, []);
   const url = item.kind === "url" && /^https?:\/\//i.test(item.name) ? item.name : null;
   // A web page: its kept page, its screenshots, or neither when what was kept is not the page
   // (a check page, a blank page built by script).
@@ -148,6 +183,7 @@ export function CompareView({
   const onMarkdownTap = (event: MouseEvent) => {
     if ((event.target as Element | null)?.closest?.("a, button")) return;
     if (!touched.current && window.getSelection()?.toString()) return;
+    pauseSync();
     pickMarkdown(event, true);
   };
   const onMarkdownOver = (event: MouseEvent) => {
@@ -216,6 +252,7 @@ export function CompareView({
     });
   };
   const onOriginalActivate = (id: string) => {
+    pauseSync();
     setHover(linkOf(id, "original", true));
   };
   // Explicit click or touch tap on the original side reveals the matching Markdown block.
@@ -224,6 +261,7 @@ export function CompareView({
     reveal(hover.id);
   }, [hover]);
   const onOutlinePick = ({ targetId, title }: { page: number; title?: string; targetId?: string }) => {
+    pauseSync();
     if (targetId) {
       reveal(targetId, "top");
       return;
@@ -235,6 +273,101 @@ export function CompareView({
     if (match) reveal(match.target.id, "top");
   };
 
+  // Bidirectional anchor-based scroll sync between the active original viewer and Markdown pane.
+  const targetsRef = useRef(targets);
+  targetsRef.current = targets;
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  useEffect(() => {
+    if (!syncScroll || !scrollPeer) return;
+    const mdPane = compareDocRef.current?.querySelector<HTMLElement>(".pane:not([hidden])") ?? null;
+    if (!mdPane) return;
+
+    const mdMetrics = () => ({
+      top: mdPane.scrollTop,
+      max: Math.max(0, mdPane.scrollHeight - mdPane.clientHeight),
+      height: mdPane.clientHeight,
+    });
+    const mdAnchors = (): ScrollAnchor[] => {
+      if (tabRef.current !== "rendered") return [];
+      const paneRect = mdPane.getBoundingClientRect();
+      const base = mdPane.scrollTop - paneRect.top;
+      const result: ScrollAnchor[] = [];
+      for (const { element, target } of targetsRef.current) {
+        if (target.kind === "cell") continue;
+        const shown = shownAs(element);
+        if (!shown.isConnected) continue;
+        const box = shown.getBoundingClientRect();
+        if (box.width === 0 && box.height === 0) continue;
+        result.push({ id: target.id, top: box.top + base });
+      }
+      return result;
+    };
+
+    const schedule = (from: "original" | "markdown") => {
+      const lock = syncLock.current;
+      const now = performance.now();
+      if (from === "original" && now < lock.suppressOrig) return;
+      if (from === "markdown" && now < lock.suppressMd) return;
+      lock.leader = from;
+      if (lock.raf) return;
+      lock.raf = requestAnimationFrame(() => {
+        lock.raf = 0;
+        const dir = lock.leader;
+        if (!dir) return;
+        const origM = scrollPeer.metrics();
+        if (!origM) return;
+        const mdM = mdMetrics();
+        const ts = performance.now();
+        if (dir === "original") {
+          const dstTop = syncScrollTop(origM, mdM, scrollPeer.anchors(), mdAnchors());
+          if (Math.abs(mdPane.scrollTop - dstTop) >= 1) {
+            lock.suppressMd = ts + 180;
+            mdPane.scrollTop = dstTop;
+          }
+        } else {
+          const dstTop = syncScrollTop(mdM, origM, mdAnchors(), scrollPeer.anchors());
+          if (Math.abs(origM.top - dstTop) >= 1) {
+            lock.suppressOrig = ts + 180;
+            scrollPeer.scrollTo(dstTop);
+          }
+        }
+      });
+    };
+
+    const claim = (side: "original" | "markdown") => {
+      const lock = syncLock.current;
+      lock.leader = side;
+      if (side === "original") lock.suppressOrig = 0;
+      else lock.suppressMd = 0;
+    };
+
+    const onOrigScroll = () => schedule("original");
+    const onOrigInput = () => claim("original");
+    const onMdScroll = () => schedule("markdown");
+    const onMdInput = () => claim("markdown");
+
+    const unsubOrig = scrollPeer.subscribe(onOrigScroll, onOrigInput);
+    mdPane.addEventListener("scroll", onMdScroll, { passive: true });
+    mdPane.addEventListener("wheel", onMdInput, { passive: true });
+    mdPane.addEventListener("pointerdown", onMdInput, { passive: true });
+    mdPane.addEventListener("touchstart", onMdInput, { passive: true });
+    mdPane.addEventListener("keydown", onMdInput, { passive: true });
+
+    return () => {
+      unsubOrig();
+      mdPane.removeEventListener("scroll", onMdScroll);
+      mdPane.removeEventListener("wheel", onMdInput);
+      mdPane.removeEventListener("pointerdown", onMdInput);
+      mdPane.removeEventListener("touchstart", onMdInput);
+      mdPane.removeEventListener("keydown", onMdInput);
+      if (syncLock.current.raf) {
+        cancelAnimationFrame(syncLock.current.raf);
+        syncLock.current.raf = 0;
+      }
+    };
+  }, [syncScroll, scrollPeer, tab, rendered, item.key, snapView]);
+
   const header = (tools?: ComponentChildren) => (
     <OriginalHeader
       t={t}
@@ -242,6 +375,7 @@ export function CompareView({
       descriptor={descriptor}
       url={url}
       views={web?.page && web.shot && snapView ? { value: snapView, onChange: setSnapView } : null}
+      sync={{ value: syncScroll, onChange: setSyncScroll }}
       framed={webPage}
       shot={snapView === "shot"}
     >
@@ -254,7 +388,7 @@ export function CompareView({
   const pdf = !error && descriptor?.kind === "pdf" && !(webPage && url);
   const original = pdf ? (
     <div class="orig">
-      <PdfViewer t={t} item={item} descriptor={descriptor} doc={doc} targets={targets} hover={hover} onHover={onOriginalHover} onActivate={onOriginalActivate} onOutlinePick={onOutlinePick} onPaired={setPaired} header={header} phone={phone} />
+      <PdfViewer t={t} item={item} descriptor={descriptor} doc={doc} targets={targets} hover={hover} onHover={onOriginalHover} onActivate={onOriginalActivate} onOutlinePick={onOutlinePick} onPaired={setPaired} onScrollPeer={setScrollPeer} header={header} phone={phone} />
     </div>
   ) : (
     <div class="orig">
@@ -270,7 +404,7 @@ export function CompareView({
         <Skeleton label={t.loading} kind="page" />
       ) : webPage && url ? (
         snapView === "shot" ? (
-          <Pages t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} onHover={onOriginalHover} onActivate={onOriginalActivate} onPaired={setPaired} />
+          <Pages t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} onHover={onOriginalHover} onActivate={onOriginalActivate} onPaired={setPaired} onScrollPeer={setScrollPeer} />
         ) : snapView === "page" ? (
           <PageFrame
             t={t}
@@ -283,6 +417,7 @@ export function CompareView({
             onHover={onOriginalHover}
             onActivate={onOriginalActivate}
             onPaired={setPaired}
+            onScrollPeer={setScrollPeer}
           />
         ) : (
           <PageNotKept t={t} url={url} failed={web?.failed ?? null} />
@@ -292,7 +427,7 @@ export function CompareView({
       ) : url && descriptor.kind === "none" && descriptor.reason === "not_kept" ? (
         <UrlPreviewUnavailable t={t} url={url} detail={captureInfo?.text ?? null} busy={capturing} onRetry={originalCapture ? capture : null} />
       ) : (
-        <OriginalBody t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onOriginalHover} onActivate={onOriginalActivate} onPaired={setPaired} />
+        <OriginalBody t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onOriginalHover} onActivate={onOriginalActivate} onPaired={setPaired} onScrollPeer={setScrollPeer} />
       )}
     </div>
   );
@@ -304,7 +439,7 @@ export function CompareView({
       onMouseLeave={() => !touched.current && setHover(null)}
     >
       {original}
-      <div class="compare-doc" onMouseOver={onMarkdownOver} onClick={onMarkdownTap}>
+      <div ref={compareDocRef} class="compare-doc" onMouseOver={onMarkdownOver} onClick={onMarkdownTap}>
         <MarkdownView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} tab={tab} onTab={setTab} compact onRendered={onRendered} onCopy={onCopy} />
       </div>
     </div>
@@ -386,6 +521,7 @@ function OriginalHeader({
   descriptor,
   url,
   views,
+  sync,
   framed,
   shot,
   children,
@@ -395,6 +531,7 @@ function OriginalHeader({
   descriptor: OriginalDescriptor | null;
   url: string | null;
   views: { value: "page" | "shot"; onChange: (value: "page" | "shot") => void } | null;
+  sync: { value: boolean; onChange: (value: boolean) => void };
   /** A web page: the page itself is the original, so no download here (Files keeps it). */
   framed: boolean;
   /** Its screenshot is shown. */
@@ -424,6 +561,16 @@ function OriginalHeader({
       )}
       {children}
       {descriptor?.size != null && <span class="orig-size">{fmtBytes(descriptor.size)}</span>}
+      <button
+        type="button"
+        class={sync.value ? "icon-btn is-on" : "icon-btn"}
+        aria-label={t.syncScroll}
+        aria-pressed={sync.value}
+        title={sync.value ? t.syncScrollOn : t.syncScrollOff}
+        onClick={() => sync.onChange(!sync.value)}
+      >
+        <Icon name={sync.value ? "PlugsConnected" : "LinkBreak"} size={15} />
+      </button>
       {fetchable && (
         <button
           type="button"
@@ -467,6 +614,7 @@ function PageFrame({
   onHover,
   onActivate,
   onPaired,
+  onScrollPeer,
 }: {
   t: Dict;
   item: SessionItem;
@@ -478,6 +626,7 @@ function PageFrame({
   onHover: (id: string | null) => void;
   onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
+  onScrollPeer: (peer: ScrollPeer | null) => void;
 }) {
   const [src, setSrc] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -518,6 +667,93 @@ function PageFrame({
     return new Map([...found].map(([id, index]) => [id, blocks[index]?.element as Element]));
   }, [page, targets]);
   usePaired(onPaired, pairs.keys(), pairs);
+  const pairsRef = useRef(pairs);
+  pairsRef.current = pairs;
+  useEffect(() => {
+    if (!page) {
+      onScrollPeer(null);
+      return;
+    }
+    let lastY = page.defaultView?.scrollY ?? 0;
+    const peer: ScrollPeer = {
+      metrics() {
+        const view = page.defaultView;
+        const rootEl = page.documentElement;
+        if (!view || !rootEl) return null;
+        return {
+          top: view.scrollY,
+          max: Math.max(0, rootEl.scrollHeight - view.innerHeight),
+          height: view.innerHeight,
+        };
+      },
+      anchors() {
+        const view = page.defaultView;
+        if (!view) return [];
+        const scrollY = view.scrollY;
+        const result: ScrollAnchor[] = [];
+        for (const [id, element] of pairsRef.current) {
+          if (!element.isConnected) continue;
+          const tag = element.tagName;
+          if (tag === "TD" || tag === "TH") continue;
+          const box = element.getBoundingClientRect();
+          if (box.width === 0 && box.height === 0) continue;
+          result.push({ id, top: box.top + scrollY });
+        }
+        return result;
+      },
+      scrollTo(top) {
+        const view = page.defaultView;
+        if (view) {
+          view.scrollTo({ top, behavior: "auto" });
+          lastY = view.scrollY;
+        }
+      },
+      subscribe(onScrollCb, onUserInput) {
+        const view = page.defaultView;
+        if (!view) return () => undefined;
+        lastY = view.scrollY;
+        let sawNativeScroll = false;
+        const onNativeScroll = () => {
+          sawNativeScroll = true;
+          lastY = view.scrollY;
+          onScrollCb();
+        };
+        try {
+          view.addEventListener("scroll", onNativeScroll, { passive: true });
+          page.addEventListener("wheel", onUserInput, { passive: true });
+          page.addEventListener("pointerdown", onUserInput, { passive: true });
+          page.addEventListener("touchstart", onUserInput, { passive: true });
+          page.addEventListener("keydown", onUserInput, { passive: true });
+        } catch {
+          // Scriptless iframe listeners may be suppressed in WebKit; poll below covers it.
+        }
+        // WebKit/Safari does not fire listeners inside scriptless sandboxed iframes, so
+        // also poll `scrollY` gently when native scroll events have not been observed.
+        const pollTimer = window.setInterval(() => {
+          if (sawNativeScroll) return;
+          const y = view.scrollY;
+          if (Math.abs(y - lastY) >= 1) {
+            lastY = y;
+            onScrollCb();
+          }
+        }, 60);
+        return () => {
+          window.clearInterval(pollTimer);
+          try {
+            view.removeEventListener("scroll", onNativeScroll);
+            page.removeEventListener("wheel", onUserInput);
+            page.removeEventListener("pointerdown", onUserInput);
+            page.removeEventListener("touchstart", onUserInput);
+            page.removeEventListener("keydown", onUserInput);
+          } catch {
+            // Frame may already be detached.
+          }
+        };
+      },
+    };
+    onScrollPeer(peer);
+    return () => onScrollPeer(null);
+  }, [page, onScrollPeer]);
   const reverse = useMemo(() => new Map([...pairs].map(([id, element]) => [element, id])), [pairs]);
   // Pointer over the page: the innermost paired block under it. Read from the page's own
   // :hover while the pointer is over the frame: WebKit (Safari) runs no listener in a page
@@ -689,6 +925,7 @@ function OriginalBody({
   onHover,
   onActivate,
   onPaired,
+  onScrollPeer,
 }: {
   t: Dict;
   item: SessionItem;
@@ -699,15 +936,16 @@ function OriginalBody({
   onHover: (id: string | null) => void;
   onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
+  onScrollPeer: (peer: ScrollPeer | null) => void;
 }) {
   switch (descriptor.kind) {
     case "image":
     case "screenshots":
-      return <Pages t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} onHover={onHover} onActivate={onActivate} onPaired={onPaired} />;
+      return <Pages t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} onHover={onHover} onActivate={onActivate} onPaired={onPaired} onScrollPeer={onScrollPeer} />;
     case "html":
-      return <HtmlOriginal t={t} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onHover} onActivate={onActivate} onPaired={onPaired} />;
+      return <HtmlOriginal t={t} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onHover} onActivate={onActivate} onPaired={onPaired} onScrollPeer={onScrollPeer} />;
     case "text":
-      return <TextOriginal t={t} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onHover} onActivate={onActivate} onPaired={onPaired} />;
+      return <TextOriginal t={t} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onHover} onActivate={onActivate} onPaired={onPaired} onScrollPeer={onScrollPeer} />;
     default: {
       const url = item.kind === "url" && /^https?:\/\//i.test(item.name) ? item.name : null;
       return (
@@ -737,6 +975,7 @@ function Pages({
   onHover,
   onActivate,
   onPaired,
+  onScrollPeer,
 }: {
   t: Dict;
   item: SessionItem;
@@ -746,6 +985,7 @@ function Pages({
   onHover: (id: string | null) => void;
   onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
+  onScrollPeer: (peer: ScrollPeer | null) => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [urls, setUrls] = useState<Record<number, string>>({});
@@ -854,6 +1094,53 @@ function Pages({
     if (top < root.scrollTop + 40 || top > root.scrollTop + root.clientHeight - 80) root.scrollTo({ top: Math.max(0, top - root.clientHeight / 3), behavior: scrollBehavior() });
   }, [hover, located]);
 
+  const locatedRef = useRef(located);
+  locatedRef.current = located;
+  const pagesRef = useRef(pages);
+  pagesRef.current = pages;
+  useEffect(() => {
+    const peer: ScrollPeer = {
+      metrics() {
+        const root = scroller.current;
+        if (!root) return null;
+        return { top: root.scrollTop, max: Math.max(0, root.scrollHeight - root.clientHeight), height: root.clientHeight };
+      },
+      anchors() {
+        const root = scroller.current;
+        if (!root) return [];
+        const result: ScrollAnchor[] = [];
+        for (const [id, spot] of locatedRef.current) {
+          const node = root.querySelector<HTMLElement>(`.opage[data-page="${spot.page}"]`);
+          const size = pagesRef.current[spot.page - 1];
+          if (!node || !size || size.height <= 0) continue;
+          result.push({ id, top: node.offsetTop + (spot.box[1] / size.height) * node.clientHeight });
+        }
+        return result;
+      },
+      scrollTo(top) {
+        if (scroller.current) scroller.current.scrollTop = top;
+      },
+      subscribe(onScrollCb, onUserInput) {
+        const root = scroller.current;
+        if (!root) return () => undefined;
+        root.addEventListener("scroll", onScrollCb, { passive: true });
+        root.addEventListener("wheel", onUserInput, { passive: true });
+        root.addEventListener("pointerdown", onUserInput, { passive: true });
+        root.addEventListener("touchstart", onUserInput, { passive: true });
+        root.addEventListener("keydown", onUserInput, { passive: true });
+        return () => {
+          root.removeEventListener("scroll", onScrollCb);
+          root.removeEventListener("wheel", onUserInput);
+          root.removeEventListener("pointerdown", onUserInput);
+          root.removeEventListener("touchstart", onUserInput);
+          root.removeEventListener("keydown", onUserInput);
+        };
+      },
+    };
+    onScrollPeer(peer);
+    return () => onScrollPeer(null);
+  }, [onScrollPeer]);
+
   return (
     <div class="orig-pages-wrap">
       {descriptor.page_count > 1 && (
@@ -896,6 +1183,7 @@ function HtmlOriginal({
   onHover,
   onActivate,
   onPaired,
+  onScrollPeer,
 }: {
   t: Dict;
   descriptor: OriginalDescriptor;
@@ -905,7 +1193,9 @@ function HtmlOriginal({
   onHover: (id: string | null) => void;
   onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
+  onScrollPeer: (peer: ScrollPeer | null) => void;
 }) {
+  const scroller = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<"loading" | "ready" | { error: unknown }>("loading");
   const [pairs, setPairs] = useState<Map<string, HTMLElement>>(new Map());
@@ -963,9 +1253,55 @@ function HtmlOriginal({
     }
   }, [hover, pairs]);
   usePaired(onPaired, pairs.keys(), pairs);
+  const pairsRef = useRef(pairs);
+  pairsRef.current = pairs;
+  useEffect(() => {
+    const peer: ScrollPeer = {
+      metrics() {
+        const node = scroller.current;
+        if (!node) return null;
+        return { top: node.scrollTop, max: Math.max(0, node.scrollHeight - node.clientHeight), height: node.clientHeight };
+      },
+      anchors() {
+        const node = scroller.current;
+        if (!node) return [];
+        const base = node.scrollTop - node.getBoundingClientRect().top;
+        const result: ScrollAnchor[] = [];
+        for (const [id, element] of pairsRef.current) {
+          if (!element.isConnected) continue;
+          const box = element.getBoundingClientRect();
+          if (box.width === 0 && box.height === 0) continue;
+          result.push({ id, top: box.top + base });
+        }
+        return result;
+      },
+      scrollTo(top) {
+        if (scroller.current) scroller.current.scrollTop = top;
+      },
+      subscribe(onScrollCb, onUserInput) {
+        const node = scroller.current;
+        if (!node) return () => undefined;
+        node.addEventListener("scroll", onScrollCb, { passive: true });
+        node.addEventListener("wheel", onUserInput, { passive: true });
+        node.addEventListener("pointerdown", onUserInput, { passive: true });
+        node.addEventListener("touchstart", onUserInput, { passive: true });
+        node.addEventListener("keydown", onUserInput, { passive: true });
+        return () => {
+          node.removeEventListener("scroll", onScrollCb);
+          node.removeEventListener("wheel", onUserInput);
+          node.removeEventListener("pointerdown", onUserInput);
+          node.removeEventListener("touchstart", onUserInput);
+          node.removeEventListener("keydown", onUserInput);
+        };
+      },
+    };
+    onScrollPeer(peer);
+    return () => onScrollPeer(null);
+  }, [onScrollPeer]);
   const reverse = useMemo(() => new Map([...pairs].map(([id, element]) => [element, id])), [pairs]);
   return (
     <div
+      ref={scroller}
       class="orig-scroll is-html"
       tabIndex={0}
       aria-label={t.original}
@@ -997,6 +1333,7 @@ function TextOriginal({
   onHover,
   onActivate,
   onPaired,
+  onScrollPeer,
 }: {
   t: Dict;
   descriptor: OriginalDescriptor;
@@ -1006,7 +1343,9 @@ function TextOriginal({
   onHover: (id: string | null) => void;
   onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
+  onScrollPeer: (peer: ScrollPeer | null) => void;
 }) {
+  const scroller = useRef<HTMLDivElement>(null);
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   useEffect(() => {
@@ -1039,6 +1378,54 @@ function TextOriginal({
     return map;
   }, [lines, targets]);
   usePaired(onPaired, lineOf.keys(), lineOf);
+  const lineOfRef = useRef(lineOf);
+  lineOfRef.current = lineOf;
+  useEffect(() => {
+    if (text === null) {
+      onScrollPeer(null);
+      return;
+    }
+    const peer: ScrollPeer = {
+      metrics() {
+        const node = scroller.current;
+        if (!node) return null;
+        return { top: node.scrollTop, max: Math.max(0, node.scrollHeight - node.clientHeight), height: node.clientHeight };
+      },
+      anchors() {
+        const node = scroller.current;
+        if (!node) return [];
+        const base = node.scrollTop - node.getBoundingClientRect().top;
+        const result: ScrollAnchor[] = [];
+        for (const [id, line] of lineOfRef.current) {
+          const el = node.querySelector<HTMLElement>(`[data-line="${line}"]`);
+          if (!el) continue;
+          result.push({ id, top: el.getBoundingClientRect().top + base });
+        }
+        return result;
+      },
+      scrollTo(top) {
+        if (scroller.current) scroller.current.scrollTop = top;
+      },
+      subscribe(onScrollCb, onUserInput) {
+        const node = scroller.current;
+        if (!node) return () => undefined;
+        node.addEventListener("scroll", onScrollCb, { passive: true });
+        node.addEventListener("wheel", onUserInput, { passive: true });
+        node.addEventListener("pointerdown", onUserInput, { passive: true });
+        node.addEventListener("touchstart", onUserInput, { passive: true });
+        node.addEventListener("keydown", onUserInput, { passive: true });
+        return () => {
+          node.removeEventListener("scroll", onScrollCb);
+          node.removeEventListener("wheel", onUserInput);
+          node.removeEventListener("pointerdown", onUserInput);
+          node.removeEventListener("touchstart", onUserInput);
+          node.removeEventListener("keydown", onUserInput);
+        };
+      },
+    };
+    onScrollPeer(peer);
+    return () => onScrollPeer(null);
+  }, [text, onScrollPeer]);
   const byLine = useMemo(() => new Map([...lineOf].map(([id, line]) => [line, id])), [lineOf]);
   const hot = hover ? lineOf.get(hover.id) : undefined;
   useEffect(() => {
@@ -1048,7 +1435,7 @@ function TextOriginal({
   if (error) return <p class="pane-note line-error">{error instanceof RangeError ? t.originalTooLarge : describe(error).text}</p>;
   if (text === null) return <p class="pane-note">{t.loading}</p>;
   return (
-    <div class="orig-scroll" tabIndex={0} aria-label={t.original}>
+    <div ref={scroller} class="orig-scroll" tabIndex={0} aria-label={t.original}>
       <pre class="orig-text">
         {lines.map((line, index) => {
           const id = byLine.get(index);

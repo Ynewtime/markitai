@@ -14,6 +14,7 @@ import type { OriginalDescriptor } from "../api/types.ts";
 import type { ResultDocument } from "../hooks/use-result-document.ts";
 import type { Dict } from "../i18n/index.ts";
 import { locate, norm, type Box, type Located, type PageLines, type Target } from "../lib/compare.ts";
+import type { ScrollAnchor, ScrollPeer } from "../lib/compare-sync.ts";
 import {
   ancestors,
   entryAt,
@@ -196,6 +197,7 @@ export function PdfViewer({
   onActivate,
   onOutlinePick,
   onPaired,
+  onScrollPeer,
   header,
   phone,
 }: {
@@ -211,6 +213,7 @@ export function PdfViewer({
   onActivate?: (id: string) => void;
   onOutlinePick?: (entry: { page: number; title?: string; targetId?: string }) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
+  onScrollPeer?: (peer: ScrollPeer | null) => void;
   /** The original's header, holding the viewer's tools. */
   header: (tools: ComponentChildren) => VNode;
 }) {
@@ -501,6 +504,56 @@ export function PdfViewer({
     return () => controller.abort();
   }, [item.key, descriptor, targets]);
   usePaired(onPaired, located.keys(), located);
+
+  const syncRefs = useRef({ located, layout, sizes });
+  syncRefs.current = { located, layout, sizes };
+  useEffect(() => {
+    if (!onScrollPeer) return;
+    const peer: ScrollPeer = {
+      metrics() {
+        const node = scroller.current;
+        if (!node) return null;
+        return { top: node.scrollTop, max: Math.max(0, node.scrollHeight - node.clientHeight), height: node.clientHeight };
+      },
+      anchors() {
+        const { located: locs, layout: lay, sizes: sz } = syncRefs.current;
+        const result: ScrollAnchor[] = [];
+        for (const [id, spot] of locs) {
+          const index = spot.page - 1;
+          const size = sz[index];
+          const pageTop = lay.tops[index];
+          const pageHeight = lay.heights[index];
+          if (!size || size.height <= 0 || pageTop === undefined || pageHeight === undefined) continue;
+          result.push({ id, top: pageTop + (spot.box[1] / size.height) * pageHeight });
+        }
+        return result;
+      },
+      scrollTo(top) {
+        const node = scroller.current;
+        if (!node) return;
+        node.scrollTop = top;
+        setScroll((old) => (old.top === node.scrollTop ? old : { top: node.scrollTop, left: node.scrollLeft }));
+      },
+      subscribe(onScrollCb, onUserInput) {
+        const node = scroller.current;
+        if (!node) return () => undefined;
+        node.addEventListener("scroll", onScrollCb, { passive: true });
+        node.addEventListener("wheel", onUserInput, { passive: true });
+        node.addEventListener("pointerdown", onUserInput, { passive: true });
+        node.addEventListener("touchstart", onUserInput, { passive: true });
+        node.addEventListener("keydown", onUserInput, { passive: true });
+        return () => {
+          node.removeEventListener("scroll", onScrollCb);
+          node.removeEventListener("wheel", onUserInput);
+          node.removeEventListener("pointerdown", onUserInput);
+          node.removeEventListener("touchstart", onUserInput);
+          node.removeEventListener("keydown", onUserInput);
+        };
+      },
+    };
+    onScrollPeer(peer);
+    return () => onScrollPeer(null);
+  }, [onScrollPeer]);
 
   // Only an explicit click/tap (`hover.focus`) in the Markdown scrolls the PDF page into view.
   useEffect(() => {
