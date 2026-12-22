@@ -1008,4 +1008,34 @@ mod tests {
             "LLM cache read hit stalled for {elapsed:?} behind an active writer"
         );
     }
+
+    #[test]
+    fn concurrent_readers_survive_wal_sidecar_churn() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = configuration(root.path(), 1_000_000);
+        let seed = Cache::configured(&cfg, "report.md").unwrap();
+        seed.set_json("doc", "pool", &json!({"cleaned_markdown": "doc"}))
+            .unwrap();
+        seed.set_json("img", "pool", &json!({"caption": "chart"}))
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let cfg = cfg.clone();
+                let barrier = barrier.clone();
+                let key = if i % 2 == 0 { "doc" } else { "img" };
+                std::thread::spawn(move || {
+                    for _ in 0..32 {
+                        barrier.wait();
+                        let cache = Cache::configured(&cfg, "report.md").unwrap();
+                        let value = cache.get_json(key).unwrap();
+                        assert!(value.is_some(), "missing cached entry for {key}");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
 }

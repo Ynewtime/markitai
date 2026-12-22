@@ -533,7 +533,11 @@ pub(super) fn write_receipts_batch(
             if let Ok(status) = platform::status(&sidecar)
                 && !status.private()
             {
-                platform::restrict_to_owner(&sidecar)?;
+                match platform::restrict_to_owner(&sidecar) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
     }

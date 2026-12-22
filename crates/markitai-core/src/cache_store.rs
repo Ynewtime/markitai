@@ -59,16 +59,19 @@ pub(crate) fn prepare(path: &Path) -> Attempt<()> {
 
 /// Narrow the store and the SQLite side files present to their owner; a link
 /// or other non-file in their place is refused rather than written through.
+/// SQLite removes `-journal`, `-wal`, and `-shm` as connections close, so a
+/// side file that disappears before its permissions are tightened is ignored.
 pub(crate) fn private(path: &Path) -> Attempt<()> {
     for suffix in ["", "-journal", "-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         let file = PathBuf::from(name);
+        let sidecar = !suffix.is_empty();
         match std::fs::symlink_metadata(&file) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Ok(metadata) if metadata.is_file() => {
                 #[cfg(unix)]
-                {
+                let tightened = {
                     use std::os::unix::fs::PermissionsExt;
                     let mode = metadata.permissions().mode();
                     if mode & 0o077 != 0 {
@@ -78,12 +81,17 @@ pub(crate) fn private(path: &Path) -> Attempt<()> {
                         )
                         .and_then(|opened| {
                             opened.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))
-                        })?;
+                        })
+                    } else {
+                        Ok(())
                     }
-                }
+                };
                 #[cfg(windows)]
-                {
-                    crate::platform::restrict_to_owner(&file)?;
+                let tightened = crate::platform::restrict_to_owner(&file);
+                match tightened {
+                    Ok(()) => {}
+                    Err(error) if sidecar && error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
             }
             Ok(_) => return Err(Fault::permanent("a store file is not a regular file")),
