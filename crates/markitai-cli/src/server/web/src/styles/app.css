@@ -6744,7 +6744,7 @@ input[type="password"],
 }
 .tab-count {
   display: inline-block;
-  min-width: 1.5ch;
+  min-width: 2ch;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;

@@ -10,10 +10,12 @@
 
 use super::Attribute;
 use super::article::{
-    discarded, featured_comment, feed_link, furniture, heading, note, structured_page, teaser,
+    discarded, featured_comment, feed_link, first_heading, furniture, has_non_widget_furniture,
+    heading, name_word, note, structured_page, teaser,
 };
 use super::facts::Facts;
 use scraper::{ElementRef, Node};
+use std::collections::HashSet;
 
 /// The body must have this many words of running text ...
 const MIN_BODY: usize = 70;
@@ -106,6 +108,245 @@ struct Mass<'a> {
     inline: bool,
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn has_path_segment(href: &str, segments: &[&str]) -> bool {
+    let trimmed = href.trim();
+    let path = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| {
+            rest.split_once('/').map_or("", |(_, p)| p)
+        })
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    path.split('/')
+        .any(|seg| segments.iter().any(|s| seg.eq_ignore_ascii_case(s)))
+}
+
+/// Zero-allocation normalized short ASCII text extractor into a stack buffer.
+fn short_ascii_label<'b>(element: ElementRef<'_>, buf: &'b mut [u8; 48]) -> Option<&'b str> {
+    let mut len = 0usize;
+    let mut need_space = false;
+    for chunk in element.text() {
+        for &b in chunk.as_bytes() {
+            if b.is_ascii_whitespace() {
+                if len > 0 {
+                    need_space = true;
+                }
+                continue;
+            }
+            if !b.is_ascii() {
+                return None;
+            }
+            if need_space {
+                if len >= buf.len() {
+                    return None;
+                }
+                buf[len] = b' ';
+                len += 1;
+                need_space = false;
+            }
+            if len >= buf.len() {
+                return None;
+            }
+            buf[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+    }
+    (len > 0).then(|| std::str::from_utf8(&buf[..len]).unwrap_or_default())
+}
+
+fn element_has_footer_name(element: ElementRef<'_>) -> bool {
+    if name_word(element, &["footer", "lastmod", "feedback"]) {
+        return true;
+    }
+    let value = element.value();
+    if value.attrs.is_empty() {
+        return false;
+    }
+    value
+        .attribute("class")
+        .into_iter()
+        .chain(value.attribute("id"))
+        .any(|v| {
+            contains_ascii_ci(v, b"page-meta")
+                || contains_ascii_ci(v, b"post-meta")
+                || contains_ascii_ci(v, b"article-footer")
+                || contains_ascii_ci(v, b"doc-footer")
+                || contains_ascii_ci(v, b"pre-footer")
+        })
+}
+
+fn element_has_cta_name(element: ElementRef<'_>) -> bool {
+    let value = element.value();
+    if value.attrs.is_empty() {
+        return false;
+    }
+    value
+        .attribute("class")
+        .into_iter()
+        .chain(value.attribute("id"))
+        .any(|v| contains_ascii_ci(v, b"call-to-action") || contains_ascii_ci(v, b"recipe-cta"))
+}
+
+fn is_docs_footer_heading(label: &str) -> bool {
+    let norm = label
+        .trim()
+        .trim_end_matches([':', '?', '!'])
+        .to_ascii_lowercase();
+    norm == "feedback"
+        || norm == "contribute"
+        || norm == "page information"
+        || norm == "about this page"
+        || norm.starts_with("help improve")
+        || norm.starts_with("was this page helpful")
+        || norm.starts_with("is this page helpful")
+}
+
+fn is_supporting_section(element: ElementRef<'_>) -> bool {
+    first_heading(element).is_some_and(|h| {
+        let label = super::plain(h)
+            .trim()
+            .trim_end_matches(':')
+            .to_ascii_lowercase();
+        scholarly_label(&label)
+            || matches!(
+                label.as_str(),
+                "see also" | "further reading" | "external links"
+            )
+    })
+}
+
+/// Lazily collected link/widget signals for a single trailing candidate block
+/// (never computed eagerly on every DOM node during `Region::scan`).
+#[derive(Default)]
+struct TrailingSignals {
+    rel_tag_links: usize,
+    path_tag_links: usize,
+    author_links: usize,
+    has_bio_cta: bool,
+    docs_action_links: usize,
+    forge_commit_links: usize,
+    has_feedback_control: bool,
+    has_local_author_name: bool,
+    has_local_footer_name: bool,
+}
+
+fn scan_trailing_signals(element: ElementRef<'_>) -> TrailingSignals {
+    let mut sig = TrailingSignals::default();
+    let check_name_el = |el: ElementRef<'_>, sig: &mut TrailingSignals| {
+        if !sig.has_local_author_name && name_word(el, &["author", "authors", "bio", "byline"]) {
+            sig.has_local_author_name = true;
+        }
+        if !sig.has_local_footer_name && element_has_footer_name(el) {
+            sig.has_local_footer_name = true;
+        }
+    };
+    check_name_el(element, &mut sig);
+    // Also check direct wrapper children (e.g. `<section id="foot"><div class="article-footer__inner">`,
+    // `<div class="has-odd-items"><div class="wp-block-tc23-author-card">`), but NOT arbitrary
+    // descendant heading slugs (`<h2 id="negative-feedback">`).
+    for child in element.child_elements() {
+        if matches!(child.value().name(), "div" | "section" | "aside" | "footer") {
+            check_name_el(child, &mut sig);
+        }
+    }
+
+    let mut label_buf = [0u8; 48];
+    for node in element.descendants().filter_map(ElementRef::wrap) {
+        let value = node.value();
+        let tag = value.name();
+        if !sig.has_feedback_control
+            && (matches!(tag, "button" | "fieldset")
+                || (tag.contains('-') && (tag.ends_with("-feedback") || tag.ends_with("-button")))
+                || (tag == "template"
+                    && (value.attribute("shadowrootmode").is_some()
+                        || value.attribute("shadowroot").is_some())))
+        {
+            sig.has_feedback_control = true;
+        }
+        if tag != "a" {
+            continue;
+        }
+        let Some(href) = value.attribute("href") else {
+            continue;
+        };
+        let rel = value.attribute("rel");
+        if rel.is_some_and(|r| {
+            r.split_ascii_whitespace()
+                .any(|t| t.eq_ignore_ascii_case("tag"))
+        }) {
+            sig.rel_tag_links += 1;
+            sig.path_tag_links += 1;
+        } else if has_path_segment(
+            href,
+            &["tag", "tags", "topic", "topics", "category", "categories"],
+        ) {
+            sig.path_tag_links += 1;
+        }
+
+        let label = short_ascii_label(node, &mut label_buf);
+        let is_bio_label = label.is_some_and(|l| matches!(l, "view bio" | "read bio" | "full bio"));
+        if is_bio_label {
+            sig.has_bio_cta = true;
+        }
+        if value.attribute("itemprop") == Some("author")
+            || rel.is_some_and(|r| {
+                r.split_ascii_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("author"))
+            })
+            || has_path_segment(
+                href,
+                &["author", "authors", "writer", "writers", "contributors"],
+            )
+            || is_bio_label
+        {
+            sig.author_links += 1;
+        }
+
+        let explicit_docs_label = label.is_some_and(|l| {
+            matches!(
+                l,
+                "view this page on github"
+                    | "edit this page"
+                    | "edit this page on github"
+                    | "edit on github"
+                    | "report a problem"
+                    | "report a problem with this content"
+                    | "report an issue"
+                    | "learn how to contribute"
+                    | "suggest an edit"
+                    | "improve this page"
+                    | "view source"
+            )
+        });
+        if explicit_docs_label {
+            sig.docs_action_links += 1;
+        } else {
+            let trimmed = href.trim();
+            let is_forge = contains_ascii_ci(trimmed, b"github.com/")
+                || contains_ascii_ci(trimmed, b"gitlab.com/");
+            if is_forge {
+                if contains_ascii_ci(trimmed, b"/edit/")
+                    || contains_ascii_ci(trimmed, b"/issues/new")
+                {
+                    sig.docs_action_links += 1;
+                } else if contains_ascii_ci(trimmed, b"/commit/") {
+                    sig.forge_commit_links += 1;
+                }
+            }
+        }
+    }
+    sig
+}
+
 /// The elements of a region in document order, each before its descendants.
 struct Region<'a> {
     nodes: Vec<Mass<'a>>,
@@ -164,6 +405,12 @@ impl<'a> Region<'a> {
                 links: usize::from(has_href),
                 paragraphs,
                 keep: matches!(name, "pre" | "math")
+                    || (name == "dl"
+                        && element
+                            .descendants()
+                            .skip(1)
+                            .filter_map(ElementRef::wrap)
+                            .any(|n| n.value().name() == "code"))
                     || note(facts, element)
                     || (is_heading && scholarly_label(&super::plain(element))),
                 grid: name == "table" && {
@@ -270,22 +517,428 @@ impl<'a> Region<'a> {
         chain
     }
 
+    /// Typed trailing/spine cluster pruning that runs BEFORE `around()`'s
+    /// `MAX_AFTER` word budget so recognized semantic clusters (Taxonomy tags,
+    /// Author bio cards, Docs footers, Recipe/Newsletter CTAs) are pruned cleanly
+    /// without poisoning the fallback budget for neighboring siblings, and so
+    /// multi-section docs (MDN, Kubernetes) without a single 60% `chain` child
+    /// get the exact same tail pruning.
+    fn trailing_clusters(
+        &self,
+        facts: &Facts,
+        chain: &[usize],
+        authors: &[String],
+        found: &mut Vec<ElementRef<'a>>,
+    ) -> HashSet<usize> {
+        let mut pruned = HashSet::new();
+        let region_total = self.nodes.first().map_or(0, |n| n.total);
+        let h1_lower = self
+            .nodes
+            .iter()
+            .find(|n| n.element.value().name() == "h1" && n.title)
+            .map(|n| super::plain(n.element).to_ascii_lowercase())
+            .unwrap_or_default();
+        let authors_lower: Vec<String> = authors
+            .iter()
+            .map(|a| a.trim().to_ascii_lowercase())
+            .filter(|a| a.len() >= 3)
+            .collect();
+
+        // Scope A: trailing siblings at each level along `chain` (after the body branch).
+        for pair in chain.windows(2) {
+            let siblings: Vec<usize> = self.children(pair[0]).collect();
+            let Some(at) = siblings.iter().position(|child| *child == pair[1]) else {
+                continue;
+            };
+            for pos in (at + 1)..siblings.len() {
+                let sib = siblings[pos];
+                let prev = siblings[pos - 1];
+                if !pruned.contains(&prev) && introduces(facts, self.nodes[prev].element) {
+                    continue;
+                }
+                if self.is_typed_trailing_cluster(
+                    sib,
+                    chain,
+                    region_total,
+                    &authors_lower,
+                    &h1_lower,
+                ) {
+                    pruned.insert(sib);
+                    found.push(self.nodes[sib].element);
+                }
+            }
+        }
+
+        // Scope B: right-to-left scan along the trailing edge of `body` AND `root`
+        // (for multi-section docs like MDN where `layout__header` holds >=60% of
+        // text while `layout__body` holds the trailing footer, and recipe cards
+        // whose final nested child is a review CTA).
+        let body = *chain.last().unwrap_or(&0);
+        self.prune_trailing_edge(
+            facts,
+            body,
+            0,
+            chain,
+            region_total,
+            &authors_lower,
+            &h1_lower,
+            &mut pruned,
+            found,
+        );
+        if body != 0 {
+            self.prune_trailing_edge(
+                facts,
+                0,
+                0,
+                chain,
+                region_total,
+                &authors_lower,
+                &h1_lower,
+                &mut pruned,
+                found,
+            );
+        }
+        pruned
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prune_trailing_edge(
+        &self,
+        facts: &Facts,
+        container: usize,
+        depth: usize,
+        chain: &[usize],
+        region_total: usize,
+        authors_lower: &[String],
+        h1_lower: &str,
+        pruned: &mut HashSet<usize>,
+        found: &mut Vec<ElementRef<'a>>,
+    ) {
+        if depth > 5 || is_supporting_section(self.nodes[container].element) {
+            return;
+        }
+        let children: Vec<usize> = self.children(container).collect();
+        if children.len() < 2 {
+            if let Some(&only) = children.first() {
+                let tag = self.nodes[only].element.value().name();
+                if matches!(tag, "div" | "section" | "article" | "main") {
+                    self.prune_trailing_edge(
+                        facts,
+                        only,
+                        depth + 1,
+                        chain,
+                        region_total,
+                        authors_lower,
+                        h1_lower,
+                        pruned,
+                        found,
+                    );
+                }
+            }
+            return;
+        }
+        let mut saw_trailing_match = false;
+        for pos in (0..children.len()).rev() {
+            let child = children[pos];
+            if pruned.contains(&child) {
+                continue;
+            }
+            let node = &self.nodes[child];
+            // Skip empty spacers, rules, and textless icon-only share bars at the trailing edge.
+            if node.total == 0 && !node.picture && !node.keep {
+                continue;
+            }
+            if is_supporting_section(node.element) {
+                break;
+            }
+            // Never prune a trailing block introduced by a preceding colon sentence.
+            let introduced_by_prev = pos > 0
+                && !pruned.contains(&children[pos - 1])
+                && introduces(facts, self.nodes[children[pos - 1]].element);
+            if !introduced_by_prev
+                && self.is_typed_trailing_cluster(
+                    child,
+                    chain,
+                    region_total,
+                    authors_lower,
+                    h1_lower,
+                )
+            {
+                pruned.insert(child);
+                found.push(node.element);
+                saw_trailing_match = true;
+                continue;
+            }
+            // If this is the rightmost substantive container and we haven't exited the
+            // tail yet, inspect its own trailing children (e.g. a recipe card whose
+            // final block is a review CTA, or a doc wrapper ending in a footer).
+            if !saw_trailing_match
+                && matches!(
+                    node.element.value().name(),
+                    "div" | "section" | "article" | "main"
+                )
+            {
+                self.prune_trailing_edge(
+                    facts,
+                    child,
+                    depth + 1,
+                    chain,
+                    region_total,
+                    authors_lower,
+                    h1_lower,
+                    pruned,
+                    found,
+                );
+            }
+            break;
+        }
+    }
+
+    fn is_typed_trailing_cluster(
+        &self,
+        idx: usize,
+        chain: &[usize],
+        region_total: usize,
+        authors_lower: &[String],
+        h1_lower: &str,
+    ) -> bool {
+        let node = &self.nodes[idx];
+        // Never prune the main body spine container itself or kept blocks.
+        if chain.contains(&idx) || node.keep || node.total == 0 || node.total > 180 {
+            return false;
+        }
+        let sig = scan_trailing_signals(node.element);
+        // Docs footers may be >40% of a tiny stub doc (e.g. short MDN API page),
+        // provided at least a third of the page's text remains outside the footer.
+        if (region_total == 0 || node.total * 3 < region_total * 2)
+            && self.is_docs_footer_cluster(idx, &sig)
+        {
+            return true;
+        }
+        // All other trailing clusters must stay under 40% of the page's total words.
+        if region_total > 0 && node.total * 5 >= region_total * 2 {
+            return false;
+        }
+        self.is_taxonomy_cluster(idx, &sig, region_total)
+            || self.is_author_card(idx, &sig, authors_lower, h1_lower)
+            || self.is_trailing_cta_cluster(idx)
+    }
+
+    /// Universal taxonomy/tag pill cluster (`rel="tag"` >= 2, or explicit taxonomy
+    /// heading/label like "Topics" / "Tags" / "Related topics" paired with taxonomy
+    /// links and no explanatory prose). Never deletes unlabeled lists purely for `/tag/`
+    /// paths (such as GitHub `/releases/tag/v1`).
+    fn is_taxonomy_cluster(&self, idx: usize, sig: &TrailingSignals, region_total: usize) -> bool {
+        let node = &self.nodes[idx];
+        if node.keep
+            || node.paragraphs > 0
+            || node.picture
+            || node.links < 2
+            || node.links > 40
+            || node.total == 0
+            || node.total > 80
+            || node.text > 6
+            || (region_total > 0 && node.total * 3 > region_total)
+        {
+            return false;
+        }
+        // Standard W3C semantic `rel="tag"` covering >= 80% of links.
+        if sig.rel_tag_links >= 2 && sig.rel_tag_links * 5 >= node.links * 4 {
+            return true;
+        }
+        // Explicit taxonomy heading/label ("Topics", "Tags", "Related topics", "Categories")
+        // paired with at least 1 taxonomy link and short link labels.
+        let heading_label = first_heading(node.element)
+            .map(super::plain)
+            .unwrap_or_else(|| {
+                node.element
+                    .child_elements()
+                    .next()
+                    .filter(|c| matches!(c.value().name(), "p" | "span" | "div" | "strong" | "dt"))
+                    .map(super::plain)
+                    .unwrap_or_default()
+            });
+        let norm = heading_label
+            .trim()
+            .trim_end_matches(':')
+            .to_ascii_lowercase();
+        let is_tax_label = matches!(
+            norm.as_str(),
+            "topics" | "tags" | "related topics" | "categories" | "filed under" | "tagged"
+        );
+        is_tax_label && sig.path_tag_links >= 1 && node.total <= node.links * 4 + 4
+    }
+
+    /// Universal author biography card: requires S/B author link identity plus
+    /// corroborating structure (avatar, local author/bio naming, or metadata author
+    /// match) AND actual biography prose (or explicit "View Bio" CTA). Vetoed on
+    /// lists (`ul`/`ol`/`dl`), supporting-reference sections, and biography pages.
+    fn is_author_card(
+        &self,
+        idx: usize,
+        sig: &TrailingSignals,
+        authors_lower: &[String],
+        h1_lower: &str,
+    ) -> bool {
+        let node = &self.nodes[idx];
+        if matches!(node.element.value().name(), "ul" | "ol" | "dl")
+            || node.keep
+            || node.dated
+            || node.paragraphs > 4
+            || node.total < 8
+            || node.total > 180
+            || !(node.author || sig.author_links > 0)
+        {
+            return false;
+        }
+        // Require actual biography prose (a paragraph-long run) or an explicit
+        // bio CTA with >= 12 words; never drop a link list that merely holds an
+        // icon and a `/author/` link (e.g. Wikipedia External links -> LibriVox).
+        if node.paragraphs == 0 && !(sig.has_bio_cta && node.total >= 12) {
+            return false;
+        }
+        // Veto if the block contains a heading that isn't an author-bio heading.
+        if node.title {
+            let ok_heading = (idx..node.end)
+                .map(|i| self.nodes[i].element)
+                .filter(|el| heading(*el))
+                .all(|h| {
+                    let t = super::plain(h).trim().to_ascii_lowercase();
+                    matches!(
+                        t.as_str(),
+                        "about the author" | "about the authors" | "author" | "authors"
+                    ) || authors_lower.contains(&t)
+                });
+            if !ok_heading {
+                return false;
+            }
+        }
+        let lower_text = super::plain(node.element).to_ascii_lowercase();
+        let matches_meta_author = authors_lower.iter().any(|a| lower_text.contains(a));
+        // Veto on biography pages whose title itself names the author.
+        if matches_meta_author
+            && !h1_lower.is_empty()
+            && authors_lower.iter().any(|a| h1_lower.contains(a))
+        {
+            return false;
+        }
+        node.picture || sig.has_local_author_name || matches_meta_author
+    }
+
+    /// Universal documentation page footer / feedback / contribution card
+    /// (MDN "Help improve MDN", Kubernetes "Last modified ... commit", VitePress/Docusaurus
+    /// "Edit this page / Last updated"). Requires >= 2 independent signals, rejects
+    /// ordinary section headings (e.g. `<h2 id="negative-feedback">Negative feedback</h2>`),
+    /// and vetoes substantial non-footer prose paragraphs.
+    fn is_docs_footer_cluster(&self, idx: usize, sig: &TrailingSignals) -> bool {
+        let node = &self.nodes[idx];
+        if node.keep || node.total == 0 || node.total > 140 {
+            return false;
+        }
+        // Any heading inside a docs footer must be a feedback/contribute/page-info heading.
+        if node.title {
+            let ok_heading = (idx..node.end)
+                .map(|i| self.nodes[i].element)
+                .filter(|el| heading(*el))
+                .all(|h| is_docs_footer_heading(&super::plain(h)));
+            if !ok_heading {
+                return false;
+            }
+        }
+        let text = super::plain(node.element);
+        let lower = text.to_ascii_lowercase();
+        let has_last_modified = (lower.contains("last modified")
+            || lower.contains("last updated")
+            || lower.contains("page updated"))
+            && contains_date(&text);
+        let has_repo_link =
+            sig.docs_action_links > 0 || (has_last_modified && sig.forge_commit_links > 0);
+        let has_footer_name = sig.has_local_footer_name;
+        let has_feedback = sig.has_feedback_control
+            && (lower.contains("was this page helpful")
+                || lower.contains("help improve")
+                || lower.contains("found a typo")
+                || lower.contains("give feedback")
+                || lower.contains("is this page helpful"));
+
+        let triggered = (has_repo_link && (has_last_modified || has_feedback || has_footer_name))
+            || (has_last_modified && has_footer_name && node.total <= 45)
+            || (has_feedback && (has_last_modified || has_footer_name));
+        if !triggered {
+            return false;
+        }
+        // Veto if the block contains a substantial ordinary prose paragraph.
+        for inner in &self.nodes[idx..node.end] {
+            let el = inner.element;
+            if el.value().name() == "p" && inner.text >= 28 {
+                let pt = super::plain(el).trim().to_ascii_lowercase();
+                let is_footer_sentence = pt.starts_with("this page was last modified")
+                    || pt.starts_with("last modified")
+                    || pt.starts_with("last updated")
+                    || pt.starts_with("thanks for")
+                    || pt.starts_with("found a ")
+                    || pt.starts_with("help improve");
+                if !is_footer_sentence {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Short trailing social/review CTA box (e.g. recipe card "Have you tried this recipe?
+    /// Leave a rating and review below, or take a photo and tag it on Instagram...").
+    /// Vetoed if the candidate itself OR any descendant is a list, table, code, quote,
+    /// heading, picture, or structural section.
+    fn is_trailing_cta_cluster(&self, idx: usize) -> bool {
+        let node = &self.nodes[idx];
+        if node.keep
+            || node.dated
+            || node.title
+            || node.picture
+            || node.total == 0
+            || node.total > 50
+            || node.paragraphs > 1
+        {
+            return false;
+        }
+        if (idx..node.end).any(|i| {
+            matches!(
+                self.nodes[i].element.value().name(),
+                "ul" | "ol" | "dl" | "table" | "pre" | "blockquote" | "article" | "section"
+            )
+        }) {
+            return false;
+        }
+        let lower = super::plain(node.element).to_ascii_lowercase();
+        let has_review_cta = lower.contains("have you tried this recipe")
+            || lower.contains("leave a rating and review")
+            || (lower.contains("tag it on instagram") && node.total <= 40);
+        has_review_cta || (element_has_cta_name(node.element) && node.total <= 35)
+    }
+
     /// Siblings of the elements on the way to the body: before it, a block that
     /// is only a link or a label (a banner, a back link, a breadcrumb trail)
     /// and no title, date or picture; after it, what holds few words together.
     /// Replies that repeat the post they follow stay, and so does the block
     /// right after the body when the body introduces it with a colon or when
     /// it is a conclusion of plain prose.
-    fn around(&self, facts: &Facts, chain: &[usize], found: &mut Vec<ElementRef<'a>>) {
+    fn around(
+        &self,
+        facts: &Facts,
+        chain: &[usize],
+        pruned: &HashSet<usize>,
+        found: &mut Vec<ElementRef<'a>>,
+    ) {
         let last = *chain.last().unwrap_or(&0);
         let body = self.nodes[last].text;
-        // The first block after the body, from its own level outwards.
+        // The first non-pruned block after the body, from its own level outwards.
         let next = chain.windows(2).rev().find_map(|pair| {
             let siblings: Vec<usize> = self.children(pair[0]).collect();
             let at = siblings.iter().position(|child| *child == pair[1])?;
             siblings[at + 1..].iter().copied().find(|child| {
                 let node = &self.nodes[*child];
-                node.total > 0 || node.links > 0 || node.media
+                !pruned.contains(child) && (node.total > 0 || node.links > 0 || node.media)
             })
         });
         let introduced = next.is_some() && introduces(facts, self.nodes[last].element);
@@ -365,6 +1018,9 @@ impl<'a> Region<'a> {
                 .iter()
                 .copied()
                 .filter(|child| {
+                    if pruned.contains(child) {
+                        return false;
+                    }
                     let child_node = &self.nodes[*child];
                     !(self.repeats(pair[1], *child)
                         || (Some(*child) == next
@@ -373,12 +1029,22 @@ impl<'a> Region<'a> {
                 })
                 .partition(|child| furniture(self.nodes[*child].element));
             // A block named as furniture (`article-footer`, `share-bar`,
-            // `newsletter`) goes however much it says.
+            // `newsletter`) goes unless it is a substantial body block that
+            // only matched the generic layout word `widget` (e.g. Elementor).
             found.extend(
                 named
                     .iter()
                     .map(|child| &self.nodes[*child])
-                    .filter(|node| !node.keep)
+                    .filter(|node| {
+                        if node.keep {
+                            return false;
+                        }
+                        let only_generic_widget = node.paragraphs >= 2
+                            && node.text >= 80
+                            && name_word(node.element, &["widget"])
+                            && !has_non_widget_furniture(node.element);
+                        !only_generic_widget
+                    })
                     .map(|node| node.element),
             );
             // Include titled sibling `<section>` nodes in `words` so exempting
@@ -386,19 +1052,26 @@ impl<'a> Region<'a> {
             // `MAX_AFTER` (e.g. Docker API docs).
             let words: usize = after.iter().map(|child| self.nodes[*child].text).sum();
             if words <= MAX_AFTER && words * AFTER_SHARE <= body {
-                found.extend(
-                    after
-                        .iter()
-                        .map(|child| &self.nodes[*child])
-                        .filter(|node| {
-                            !node.keep
-                                && !is_inline_prose_node(node)
-                                && !(pair1_is_section
-                                    && node.element.value().name() == "section"
-                                    && node.title)
-                        })
-                        .map(|node| node.element),
-                );
+                for (pos, &child) in after.iter().enumerate() {
+                    let node = &self.nodes[child];
+                    if node.keep || is_inline_prose_node(node) {
+                        continue;
+                    }
+                    if pair1_is_section && node.element.value().name() == "section" && node.title {
+                        continue;
+                    }
+                    // Preserve a section heading that introduces a kept block
+                    // (e.g. `<h2>Re-exports</h2><dl>...</dl>` in rustdoc).
+                    if node.title
+                        && !trailing_chrome_heading(&super::plain(node.element))
+                        && after
+                            .get(pos + 1)
+                            .is_some_and(|&next_idx| self.nodes[next_idx].keep)
+                    {
+                        continue;
+                    }
+                    found.push(node.element);
+                }
             }
         }
     }
@@ -568,7 +1241,7 @@ impl<'a> Region<'a> {
         text.len() <= MAX_MARK_CHARS && {
             let words = label_words(&text);
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
-            reading_time(&words) || counter(&words)
+            reading_time(&words) || counter(&words) || rating_summary(&words)
         }
     }
 
@@ -1015,6 +1688,28 @@ fn counter(words: &[&str]) -> bool {
         )
 }
 
+/// A standalone rating summary mark: "4.77 from 294 reviews", "4.8 out of 5 stars".
+/// Avoids ambiguous vote counts like "3 of 5 votes".
+fn rating_summary(words: &[&str]) -> bool {
+    let number = |word: &str| {
+        !word.is_empty()
+            && word
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b','))
+    };
+    match words {
+        [score, "from", count, what] => {
+            number(score)
+                && number(count)
+                && matches!(*what, "review" | "reviews" | "rating" | "ratings")
+        }
+        [score, "out", "of", max, what] => {
+            number(score) && number(max) && matches!(*what, "star" | "stars")
+        }
+        _ => false,
+    }
+}
+
 /// The region's last block when it is a list of picks on other sites under
 /// its own heading (affiliate picks, a product roundup), as the reference
 /// removes it: a heading followed by a list of two or more items, each mostly
@@ -1128,6 +1823,7 @@ pub(super) fn beside_body<'a>(
     facts: &Facts,
     root: ElementRef<'a>,
     title: Option<&str>,
+    authors: &[String],
 ) -> Vec<ElementRef<'a>> {
     if structured_page(root) {
         return Vec::new();
@@ -1136,8 +1832,15 @@ pub(super) fn beside_body<'a>(
     let chain = region.chain();
     let body = chain.last().copied().unwrap_or(0);
     let mut found = Vec::new();
-    if region.nodes[body].paragraphs >= MIN_PARAGRAPHS && region.nodes[body].text >= MIN_BODY {
-        region.around(facts, &chain, &mut found);
+    let has_body =
+        region.nodes[body].paragraphs >= MIN_PARAGRAPHS && region.nodes[body].text >= MIN_BODY;
+    let pruned = if has_body || region.nodes[0].text >= 20 || region.nodes[0].keep {
+        region.trailing_clusters(facts, &chain, authors, &mut found)
+    } else {
+        HashSet::new()
+    };
+    if has_body {
+        region.around(facts, &chain, &pruned, &mut found);
         region.marks(&chain, &mut found);
         region.featured(body, &mut found);
     }
@@ -1172,6 +1875,7 @@ pub(super) fn trailing_chrome_heading(label: &str) -> bool {
             | "related reads"
             | "related reading"
             | "related content"
+            | "related topics"
             | "read next"
             | "up next"
             | "recommended"
@@ -1265,20 +1969,22 @@ pub(super) fn trailing_chrome_sections<'a>(
         }
 
         // Single-pass right-to-left suffix scan: each sibling subtree is
-        // inspected at most once, and we stop immediately as soon as any
-        // protected article content appears in the suffix.
+        // inspected at most once.
+        // - Flat headings (and heading-only wrappers like `<div><h2>Comments</h2></div>`)
+        //   cascade through to the end when no protected content follows.
+        // - Self-contained trailing wrapper containers (e.g. BBC's nested
+        //   `<div>...<h2>Related topics</h2><ul>...</ul></div>`) are removed
+        //   individually without cascading onto unrelated subsequent siblings.
         let mut suffix_hard_protected = false;
         let mut suffix_prose_words = 0usize;
         let mut suffix_max_p_non_link = 0usize;
         let mut earliest_match: Option<usize> = None;
+        let mut wrapper_matches: Vec<(usize, ElementRef<'a>)> = Vec::new();
 
         for idx in (first_eligible..children.len()).rev() {
-            if suffix_hard_protected {
-                break;
-            }
             let child = children[idx];
             let tag = child.value().name();
-            if matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6") {
+            if !suffix_hard_protected && matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6") {
                 let heading_text = super::plain(child);
                 if trailing_chrome_heading(&heading_text) {
                     let generic_heading = is_generic_section_heading(&heading_text);
@@ -1287,21 +1993,61 @@ pub(super) fn trailing_chrome_sections<'a>(
                     }
                 }
             }
-            // Fold `child` into the suffix summary for any earlier candidate.
+
+            let wrapped_heading = (!matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6"))
+                .then(|| first_heading(child))
+                .flatten()
+                .filter(|h| matches!(h.value().name(), "h2" | "h3" | "h4" | "h5" | "h6"))
+                .and_then(|h| {
+                    let label = super::plain(h);
+                    trailing_chrome_heading(&label).then_some((h, label))
+                });
+
+            // Once flat-suffix pruning is impossible, skip any sibling that
+            // isn't itself a wrapped chrome container.
+            if suffix_hard_protected && wrapped_heading.is_none() {
+                if idx * 4 < children.len() * 3 {
+                    break;
+                }
+                continue;
+            }
+
+            let mut child_hard_protected = false;
+            let mut child_prose_words = 0usize;
+            let mut child_max_p_non_link = 0usize;
+            let child_is_teaser = tag == "article" && teaser(child);
             for node in child
                 .descendants()
                 .filter_map(ElementRef::wrap)
                 .filter(|n| !facts.hidden(*n))
             {
                 let t = node.value().name();
-                if matches!(t, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-                    && !trailing_chrome_heading(&super::plain(node))
-                {
-                    suffix_hard_protected = true;
-                    break;
+                if matches!(t, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                    let in_teaser = child_is_teaser
+                        || node
+                            .ancestors()
+                            .filter_map(ElementRef::wrap)
+                            .take_while(|a| *a != child)
+                            .any(|a| {
+                                a.value().name() == "a"
+                                    || (a.value().name() == "article" && teaser(a))
+                            })
+                        || node.child_elements().any(|c| {
+                            c.value().name() == "a" && c.value().attribute("href").is_some()
+                        }) && node.children().all(|c| match c.value() {
+                            Node::Text(t) => t.trim().is_empty(),
+                            Node::Element(e) => e.name() == "a",
+                            _ => true,
+                        });
+                    if !in_teaser && !trailing_chrome_heading(&super::plain(node)) {
+                        child_hard_protected = true;
+                        break;
+                    }
                 }
-                if matches!(t, "article" | "pre" | "table" | "blockquote" | "math") {
-                    suffix_hard_protected = true;
+                if matches!(t, "pre" | "table" | "blockquote" | "math")
+                    || (t == "article" && !teaser(node))
+                {
+                    child_hard_protected = true;
                     break;
                 }
                 if t == "p" {
@@ -1317,36 +2063,81 @@ pub(super) fn trailing_chrome_sections<'a>(
                         .map(super::count_element_words)
                         .sum();
                     let non_link = super::count_words(&pt).saturating_sub(link_words);
-                    suffix_prose_words += non_link;
-                    if non_link > suffix_max_p_non_link {
-                        suffix_max_p_non_link = non_link;
+                    child_prose_words += non_link;
+                    if non_link > child_max_p_non_link {
+                        child_max_p_non_link = non_link;
                     }
-                    if non_link >= 45 || suffix_prose_words >= 45 {
-                        suffix_hard_protected = true;
+                    if non_link >= 45 || child_prose_words >= 45 {
+                        child_hard_protected = true;
                         break;
                     }
                 }
             }
-        }
 
-        if let Some(idx) = earliest_match {
-            let mut removed = Vec::new();
-            // Also remove an immediately preceding `<hr>` or short `"For more on/about ..."` lead-in.
-            if idx > 0 {
-                let prev = children[idx - 1];
-                let prev_tag = prev.value().name();
-                if prev_tag == "hr" {
-                    removed.push(prev);
-                } else if matches!(prev_tag, "p" | "div") {
-                    let pt = super::plain(prev).trim().to_ascii_lowercase();
-                    if super::count_words(&pt) <= 20
-                        && (pt.starts_with("for more on ") || pt.starts_with("for more about "))
-                    {
-                        removed.push(prev);
+            if let Some((heading_el, ref label)) = wrapped_heading {
+                let generic_heading = is_generic_section_heading(label);
+                let heading_words = super::count_element_words(heading_el);
+                let total_words = super::count_element_words(child);
+                let heading_only_wrapper = total_words <= heading_words;
+                if heading_only_wrapper {
+                    // Treat `<div><h2>Comments</h2></div>` identically to a flat `<h2>`.
+                    if !suffix_hard_protected && !(generic_heading && suffix_max_p_non_link >= 15) {
+                        earliest_match = Some(idx);
                     }
+                    continue;
+                }
+                if !child_hard_protected && !(generic_heading && child_max_p_non_link >= 15) {
+                    // Self-contained wrapper container: remove only `child`, never
+                    // cascading onto unrelated subsequent siblings.
+                    wrapper_matches.push((idx, child));
+                    continue;
                 }
             }
-            removed.extend_from_slice(&children[idx..]);
+
+            if child_hard_protected {
+                suffix_hard_protected = true;
+                if idx * 4 < children.len() * 3 {
+                    break;
+                }
+                continue;
+            }
+            suffix_prose_words += child_prose_words;
+            if child_max_p_non_link > suffix_max_p_non_link {
+                suffix_max_p_non_link = child_max_p_non_link;
+            }
+            if suffix_prose_words >= 45 {
+                suffix_hard_protected = true;
+                if idx * 4 < children.len() * 3 {
+                    break;
+                }
+            }
+        }
+
+        if earliest_match.is_some() || !wrapper_matches.is_empty() {
+            let mut removed = Vec::new();
+            let cascade_from = earliest_match.unwrap_or(children.len());
+            if let Some(idx) = earliest_match {
+                if idx > 0 {
+                    let prev = children[idx - 1];
+                    let prev_tag = prev.value().name();
+                    if prev_tag == "hr" {
+                        removed.push(prev);
+                    } else if matches!(prev_tag, "p" | "div") {
+                        let pt = super::plain(prev).trim().to_ascii_lowercase();
+                        if super::count_words(&pt) <= 20
+                            && (pt.starts_with("for more on ") || pt.starts_with("for more about "))
+                        {
+                            removed.push(prev);
+                        }
+                    }
+                }
+                removed.extend_from_slice(&children[idx..]);
+            }
+            for (idx, w) in wrapper_matches {
+                if idx < cascade_from {
+                    removed.push(w);
+                }
+            }
             return removed;
         }
     }
@@ -1618,7 +2409,7 @@ mod tests {
     fn left_out(html: &str) -> Vec<String> {
         let document = Html::parse_document(html);
         let facts = Facts::new(document.root_element());
-        let mut ids = beside_body(&facts, select(&document, &facts), None)
+        let mut ids = beside_body(&facts, select(&document, &facts), None, &[])
             .into_iter()
             .map(|element| {
                 element
@@ -1810,7 +2601,7 @@ mod tests {
             );
             let document = Html::parse_document(&html);
             let facts = Facts::new(document.root_element());
-            beside_body(&facts, select(&document, &facts), Some(title))
+            beside_body(&facts, select(&document, &facts), Some(title), &[])
                 .into_iter()
                 .filter_map(|element| element.value().attribute("id").map(str::to_owned))
                 .collect::<Vec<_>>()
@@ -2381,5 +3172,262 @@ mod tests {
             body()
         );
         assert_eq!(left_out(&page), ["kicker"]);
+    }
+
+    #[test]
+    fn trailing_taxonomy_and_long_author_card_are_pruned_before_budget() {
+        let page = format!(
+            r#"<html><head><meta name="author" content="Anthony Ha"></head><body><main>
+                <h1>AI Policy Update</h1>
+                <div class="entry-content">{}</div>
+                <div id="topics"><p>Topics</p><div>
+                    <a href="/category/ai/" rel="tag">AI</a>,
+                    <a href="/tag/policy/" rel="tag">Policy</a>,
+                    <a href="/tag/safety/" rel="tag">Safety</a>
+                </div></div>
+                <div id="author-wrap"><div class="author-card">
+                    <img src="anthony.jpg" alt="Anthony Ha">
+                    <p>Anthony Ha is a veteran reporter covering technology, startups, policy, and engineering teams across the country for more than fifteen years. Previously he worked as a senior editor at several publications and led editorial strategy at a venture firm. He lives in New York City and writes weekly columns on industry trends.</p>
+                    <a href="/author/anthony-ha/">View Bio</a>
+                </div></div>
+            </main></body>"#,
+            body()
+        );
+        let md = super::super::extract_html(&page, Some("https://example.com/2026/12/ai/"))
+            .unwrap()
+            .markdown;
+        assert!(!md.contains("Topics"), "got:\n{md}");
+        assert!(!md.contains("View Bio"), "got:\n{md}");
+        assert!(!md.contains("Anthony Ha is a veteran"), "got:\n{md}");
+    }
+
+    #[test]
+    fn docs_footer_lastmod_and_nested_bbc_related_topics_are_pruned_universally() {
+        let k8s_page = format!(
+            r#"<html><body><main><div class="td-content">
+                <h1>Managing Resources</h1>
+                {}
+                <div class="td-page-meta__lastmod">Last modified April 13, 2026 at 8:16 PM PST:
+                    <a href="https://github.com/kubernetes/website/commit/0f7d5b66bf">Update docs (0f7d5b66bf)</a>
+                </div>
+            </div></main></body>"#,
+            body()
+        );
+        let k8s_md = super::super::extract_html(&k8s_page, Some("https://kubernetes.io/docs/a/"))
+            .unwrap()
+            .markdown;
+        assert!(!k8s_md.contains("Last modified April 13"), "got:\n{k8s_md}");
+
+        let bbc_page = format!(
+            r#"<html><body><main><article>
+                <h1>Chip Industry Outlook</h1>
+                {}
+                <div><div><div><div><div><h2>Related topics</h2></div><ul>
+                    <li><a href="/news/topics/abc">Semiconductors</a></li>
+                    <li><a href="/news/topics/def">Artificial intelligence</a></li>
+                    <li><a href="/news/world/asia">Asia</a></li>
+                </ul></div></div></div></div>
+            </article></main></body>"#,
+            body()
+        );
+        let bbc_md = super::super::extract_html(&bbc_page, Some("https://www.bbc.com/news/1"))
+            .unwrap()
+            .markdown;
+        assert!(!bbc_md.contains("Related topics"), "got:\n{bbc_md}");
+    }
+
+    #[test]
+    fn recipe_utility_noise_and_affiliate_disclosure_are_cleaned() {
+        let page = format!(
+            r##"<html><body><main><article>
+                <h1>Chocolate Cookies</h1>
+                <a href="#recipe">Jump to Recipe</a>
+                <div>4.77 from 294 reviews</div>
+                {}
+                <p><em>When you purchase through links in our articles, <a href="/standards">we may earn a small commission</a>. This does not affect our editorial independence.</em></p>
+                <div class="recipe-card">
+                    <a href="/wprm_print/cookies">Print Recipe</a>
+                    <a href="https://www.pinterest.com/pin/create/bookmarklet/?url=x">Pin Recipe</a>
+                    <a href="#commentform">Leave a Review</a>
+                    <ul><li><input type="checkbox"><label><span class="sr-only">▢ </span></label> 1 cup sugar</li></ul>
+                    <div class="wprm-call-to-action"><span>Have you tried this recipe?</span> Leave a rating and review below, or tag it on Instagram.</div>
+                </div>
+            </article></main></body>"##,
+            body()
+        );
+        let md = super::super::extract_html(&page, Some("https://example.com/cookies/"))
+            .unwrap()
+            .markdown;
+        assert!(md.contains("1 cup sugar"), "got:\n{md}");
+        assert!(!md.contains("Jump to Recipe"), "got:\n{md}");
+        assert!(!md.contains("294 reviews"), "got:\n{md}");
+        assert!(!md.contains("earn a small commission"), "got:\n{md}");
+        assert!(!md.contains("Print Recipe"), "got:\n{md}");
+        assert!(!md.contains("Pin Recipe"), "got:\n{md}");
+        assert!(!md.contains("Leave a Review"), "got:\n{md}");
+        assert!(!md.contains('▢'), "got:\n{md}");
+        assert!(!md.contains("Have you tried this recipe"), "got:\n{md}");
+    }
+
+    #[test]
+    fn trailing_teaser_article_cards_do_not_block_related_section_pruning() {
+        let page = format!(
+            r#"<html><body><main><article>
+                <h1>Release Notes</h1>
+                {}
+                <h2>Related Posts</h2>
+                <div class="cards">
+                    <article><a href="/other-1"><h3>First Other Post</h3></a><p>Brief teaser summary.</p></article>
+                    <article><h3><a href="/other-2">Second Other Post</a></h3><p>Another teaser summary.</p></article>
+                </div>
+            </article></main></body>"#,
+            body()
+        );
+        let md = super::super::extract_html(&page, Some("https://example.com/notes/"))
+            .unwrap()
+            .markdown;
+        assert!(!md.contains("Related Posts"), "got:\n{md}");
+        assert!(!md.contains("First Other Post"), "got:\n{md}");
+        assert!(!md.contains("Second Other Post"), "got:\n{md}");
+    }
+
+    #[test]
+    fn codex_review_regression_guards_preserve_legitimate_trailing_content() {
+        // P1 #1: External links list with icons and a `/author/` link must NOT be dropped as an author card.
+        let ext_links = format!(
+            r#"<html><body><main><article>
+                <h1>Brothers Grimm</h1>
+                {}
+                <h2>External links</h2>
+                <ul>
+                    <li><img src="librivox.png" alt="LibriVox"> <a href="https://librivox.org/author/4098">Works by Brothers Grimm</a></li>
+                    <li><img src="gutenberg.png" alt="Gutenberg"> <a href="https://gutenberg.org/ebooks/2591">Grimms' Fairy Tales</a></li>
+                </ul>
+            </article></main></body>"#,
+            body()
+        );
+        let md = super::super::extract_html(
+            &ext_links,
+            Some("https://en.wikipedia.org/wiki/Brothers_Grimm"),
+        )
+        .unwrap()
+        .markdown;
+        assert!(md.contains("Works by Brothers Grimm"), "got:\n{md}");
+
+        // P1 #3: Wrapped generic heading `<div><h2>Comments</h2></div>` followed by prose must NOT drop the prose.
+        let wrapped_heading = format!(
+            r#"<html><body><main><article>
+                <h1>Rust Docs</h1>
+                {}
+                <div><h2>Comments</h2></div>
+                <p>In Rust, doc comments start with three slashes and are compiled into HTML documentation automatically for every public item in the crate.</p>
+            </article></main></body>"#,
+            body()
+        );
+        let md = super::super::extract_html(&wrapped_heading, Some("https://example.com/rust"))
+            .unwrap()
+            .markdown;
+        assert!(
+            md.contains("doc comments start with three slashes"),
+            "got:\n{md}"
+        );
+
+        // P1 #4: A pruned author card must NOT consume the conclusion exemption of a following paragraph.
+        let conclusion_after_bio = format!(
+            r#"<html><head><meta name="author" content="Ada Lovelace"></head><body><main><article>
+                <div class="body">{}</div>
+                <div class="author-card">
+                    <img src="ada.jpg" alt="Ada">
+                    <p>Ada Lovelace writes extensively on analytical engines, algorithms, and scientific computing systems for international journals.</p>
+                    <a href="/author/ada">View Bio</a>
+                </div>
+                <p>These measurements confirm that batching cuts tail latency dramatically across every workload we tested in production.</p>
+            </article></main></body>"#,
+            body()
+        );
+        let md =
+            super::super::extract_html(&conclusion_after_bio, Some("https://example.com/post"))
+                .unwrap()
+                .markdown;
+        assert!(!md.contains("View Bio"), "got:\n{md}");
+        assert!(
+            md.contains("batching cuts tail latency dramatically"),
+            "got:\n{md}"
+        );
+
+        // P1 #5: Release tag list introduced by a colon sentence must NOT be dropped as taxonomy.
+        let release_tags = format!(
+            r#"<html><body><main><article>
+                <h1>Downloads</h1>
+                {}
+                <p>Download the two supported releases:</p>
+                <ul>
+                    <li><a href="/repo/releases/tag/v1">Version 1</a></li>
+                    <li><a href="/repo/releases/tag/v2">Version 2</a></li>
+                </ul>
+            </article></main></body>"#,
+            body()
+        );
+        let md = super::super::extract_html(&release_tags, Some("https://example.com/dl"))
+            .unwrap()
+            .markdown;
+        assert!(
+            md.contains("Version 1") && md.contains("Version 2"),
+            "got:\n{md}"
+        );
+
+        // P1 #6a: Section with `<h2 id="negative-feedback">` and GitHub `/blob/` code link must NOT be dropped as DocsFooter.
+        let neg_feedback = format!(
+            r#"<html><body><main><article>
+                <h1>Control Theory</h1>
+                {}
+                <section>
+                    <h2 id="negative-feedback">Negative feedback</h2>
+                    <p>Compare the response with <a href="https://github.com/org/repo/blob/main/control.rs">the implementation</a>.</p>
+                </section>
+            </article></main></body>"#,
+            body()
+        );
+        let md = super::super::extract_html(&neg_feedback, Some("https://example.com/control"))
+            .unwrap()
+            .markdown;
+        assert!(
+            md.contains("Negative feedback") && md.contains("the implementation"),
+            "got:\n{md}"
+        );
+
+        // P1 #6b: Ordered list containing a `.call-to-action` link must NOT be dropped as TrailingCta.
+        let cta_in_ol = format!(
+            r#"<html><body><main><article>
+                <h1>Troubleshooting</h1>
+                {}
+                <ol>
+                    <li>Turn off power.</li>
+                    <li><a class="call-to-action" href="/reset">Reset the device</a></li>
+                </ol>
+            </article></main></body>"#,
+            body()
+        );
+        let md = super::super::extract_html(&cta_in_ol, Some("https://example.com/troubleshoot"))
+            .unwrap()
+            .markdown;
+        assert!(
+            md.contains("Turn off power") && md.contains("Reset the device"),
+            "got:\n{md}"
+        );
+
+        // P2: Standalone "3 of 5 votes" must NOT be stripped as a rating summary.
+        let votes = format!(
+            r#"<html><body><main><article>
+                <h1>Committee Decision</h1>
+                {}
+                <div>3 of 5 votes</div>
+            </article></main></body>"#,
+            body()
+        );
+        let md = super::super::extract_html(&votes, Some("https://example.com/vote"))
+            .unwrap()
+            .markdown;
+        assert!(md.contains("3 of 5 votes"), "got:\n{md}");
     }
 }

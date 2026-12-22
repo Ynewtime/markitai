@@ -980,7 +980,7 @@ const ATTACH_MS = 60_000;
 /** The outline the workbench draws in a framed page (the Markdown side's mark colour). */
 const LINKED = "data-markitai-linked";
 const STYLE_ID = "markitai-compare-style";
-const FRAME_STYLE = `[${LINKED}]{outline:2px solid #7c3aed!important;outline-offset:3px!important;border-radius:3px;background-color:rgb(124 58 237 / 0.08)!important;transition:outline-color 120ms ease}@media (prefers-reduced-motion:reduce){[${LINKED}]{transition:none}}`;
+const FRAME_STYLE = `[${LINKED}]{outline:2px solid #7c3aed!important;outline-offset:-2px!important;border-radius:3px;background-color:rgb(124 58 237 / 0.08)!important;transition:outline-color 120ms ease}@media (prefers-reduced-motion:reduce){[${LINKED}]{transition:none}}`;
 
 function OriginalBody({
   t,

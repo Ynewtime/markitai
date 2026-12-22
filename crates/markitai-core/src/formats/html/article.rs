@@ -126,10 +126,10 @@ pub(super) fn heading(element: ElementRef<'_>) -> bool {
     )
 }
 
-fn first_heading(mut element: ElementRef<'_>) -> Option<ElementRef<'_>> {
-    // A heading may be wrapped for layout, but arbitrary descendant headings do
-    // not label their outer article or page.
-    for _ in 0..3 {
+pub(super) fn first_heading(mut element: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    // A heading may be wrapped for layout (including React/CSS-in-JS nested
+    // spacers), but arbitrary descendant headings do not label their outer page.
+    for _ in 0..6 {
         if heading(element) {
             return Some(element);
         }
@@ -531,8 +531,8 @@ fn unlinked_text(element: ElementRef<'_>) -> bool {
 
 /// Screen-reader link annotations like `(opens in a new tab)` or `external link`
 /// inside an `<a>` tag.
-fn link_annotation(element: ElementRef<'_>) -> bool {
-    if !super::screen_reader_label(element)
+fn link_annotation(element: ElementRef<'_>, is_sr: bool) -> bool {
+    if !is_sr
         || !element
             .ancestors()
             .filter_map(ElementRef::wrap)
@@ -574,37 +574,405 @@ fn link_annotation(element: ElementRef<'_>) -> bool {
     )
 }
 
+/// Decorative ballot-box screen-reader glyph (e.g. `<span class="sr-only">▢</span>`
+/// inside a `<label>` paired with a custom `<input type="checkbox">`). Restricted
+/// strictly to checkbox box glyphs adjacent to a checkbox control so meaningful
+/// screen-reader symbols (`−`, `±`, `✓`, currency signs) are never removed.
+fn decorative_sr_symbol(element: ElementRef<'_>, is_sr: bool) -> bool {
+    if !is_sr {
+        return false;
+    }
+    let mut ch_opt: Option<char> = None;
+    for chunk in element.text() {
+        for ch in chunk.chars() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch_opt.is_some() || !matches!(ch, '▢' | '☐' | '☑' | '☒') {
+                return false;
+            }
+            ch_opt = Some(ch);
+        }
+    }
+    if ch_opt.is_none() {
+        return false;
+    }
+    element
+        .ancestors()
+        .skip(1)
+        .take(3)
+        .filter_map(ElementRef::wrap)
+        .any(|anc| {
+            anc.child_elements().any(|child| {
+                child.value().name() == "input"
+                    && child
+                        .value()
+                        .attribute("type")
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("checkbox"))
+            })
+        })
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
+fn contains_word_ci(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(word) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = abs + wlen >= bytes.len() || !bytes[abs + wlen].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Short standalone affiliate/commission disclosure block
+/// (e.g. "When you purchase through links in our articles, we may earn a small commission.").
+fn affiliate_disclosure(element: ElementRef<'_>) -> bool {
+    let tag = element.value().name();
+    if !matches!(tag, "p" | "div" | "aside") {
+        return false;
+    }
+    // Reject structural wrapper containers immediately before touching text.
+    if element.child_elements().any(|child| {
+        matches!(
+            child.value().name(),
+            "p" | "div"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "ul"
+                | "ol"
+                | "table"
+                | "pre"
+                | "code"
+                | "blockquote"
+                | "img"
+                | "picture"
+                | "video"
+                | "figure"
+                | "article"
+                | "section"
+                | "math"
+        )
+    }) {
+        return false;
+    }
+    // Single-pass zero-allocation prefilter: check length <= 420 bytes and
+    // look for leading bytes of "commission", "affiliate", or "qualifying".
+    let mut len = 0usize;
+    let mut candidate = false;
+    for chunk in element.text() {
+        len = len.saturating_add(chunk.len());
+        if len > 420 {
+            return false;
+        }
+        if !candidate {
+            let b = chunk.as_bytes();
+            for (i, &byte) in b.iter().enumerate() {
+                match byte {
+                    b'c' | b'C'
+                        if b.len() >= i + 10
+                            && b[i..i + 10].eq_ignore_ascii_case(b"commission") =>
+                    {
+                        candidate = true;
+                        break;
+                    }
+                    b'a' | b'A'
+                        if b.len() >= i + 9 && b[i..i + 9].eq_ignore_ascii_case(b"affiliate") =>
+                    {
+                        candidate = true;
+                        break;
+                    }
+                    b'q' | b'Q'
+                        if b.len() >= i + 10
+                            && b[i..i + 10].eq_ignore_ascii_case(b"qualifying") =>
+                    {
+                        candidate = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !candidate || len < 24 {
+        return false;
+    }
+    let mut buf = String::with_capacity(len);
+    for chunk in element.text() {
+        buf.push_str(chunk);
+    }
+    let word_count = super::count_words(&buf);
+    if !(6..=48).contains(&word_count) {
+        return false;
+    }
+    let lower = buf.to_ascii_lowercase();
+    let matched = lower.contains("we may earn a small commission")
+        || lower.contains("may earn a small commission")
+        || lower.contains("we may earn a commission")
+        || lower.contains("may earn a commission")
+        || lower.contains("we earn a small commission")
+        || lower.contains("earn an affiliate commission")
+        || lower.contains("receive a small commission")
+        || lower.contains("earn from qualifying purchases")
+        || (lower.contains("affiliate link")
+            && (contains_word_ci(&lower, "commission")
+                || lower.contains("no extra cost")
+                || lower.contains("we earn")
+                || lower.contains("may earn")));
+    if !matched {
+        return false;
+    }
+    !element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|node| {
+            matches!(
+                node.value().name(),
+                "p" | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "ul"
+                    | "ol"
+                    | "table"
+                    | "pre"
+                    | "code"
+                    | "blockquote"
+                    | "img"
+                    | "picture"
+                    | "video"
+                    | "figure"
+                    | "article"
+                    | "section"
+                    | "math"
+            )
+        })
+}
+
+/// Standalone print/pin/share utility action link (e.g. "Print Recipe", "Pin Recipe").
+/// Checks actual host/path (never query values) and requires standalone placement so
+/// inline prose links labeled "Print" or "Share" are never stripped.
+fn utility_action_link(element: ElementRef<'_>, href_attr: Option<&str>) -> bool {
+    let Some(href) = href_attr.map(str::trim) else {
+        return false;
+    };
+    let without_query = href.split(['?', '#']).next().unwrap_or("");
+    let without_scheme = without_query
+        .split_once("://")
+        .map_or(without_query, |(_, rest)| rest);
+    let is_action_url = contains_ascii_ci(without_query, b"/wprm_print/") || {
+        let trimmed = without_scheme
+            .strip_prefix("www.")
+            .or_else(|| without_scheme.strip_prefix("WWW."))
+            .unwrap_or(without_scheme);
+        let starts = |prefix: &[u8]| {
+            trimmed.len() >= prefix.len()
+                && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+        };
+        starts(b"pinterest.com/pin/create")
+            || starts(b"facebook.com/sharer")
+            || starts(b"twitter.com/intent/tweet")
+            || starts(b"linkedin.com/sharearticle")
+    };
+    if !is_action_url {
+        return false;
+    }
+    if element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|node| {
+            matches!(
+                node.value().name(),
+                "img" | "picture" | "h1" | "h2" | "h3" | "p"
+            )
+        })
+    {
+        return false;
+    }
+    // Require standalone placement: never strip an inline link embedded in a sentence.
+    if let Some(parent) = element.parent().and_then(ElementRef::wrap)
+        && matches!(
+            parent.value().name(),
+            "p" | "li" | "td" | "th" | "blockquote" | "dd" | "figcaption"
+        )
+        && parent
+            .children()
+            .any(|c| matches!(c.value(), Node::Text(t) if t.chars().any(char::is_alphanumeric)))
+    {
+        return false;
+    }
+    let mut buf = [0u8; 24];
+    let mut len = 0usize;
+    let mut need_space = false;
+    for chunk in element.text() {
+        for &b in chunk.as_bytes() {
+            if b.is_ascii_whitespace() {
+                if len > 0 {
+                    need_space = true;
+                }
+                continue;
+            }
+            if !b.is_ascii() {
+                return false;
+            }
+            if need_space {
+                if len >= buf.len() {
+                    return false;
+                }
+                buf[len] = b' ';
+                len += 1;
+                need_space = false;
+            }
+            if len >= buf.len() {
+                return false;
+            }
+            buf[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+    }
+    let norm = std::str::from_utf8(&buf[..len]).unwrap_or_default();
+    matches!(
+        norm,
+        "print" | "print recipe" | "pin" | "pin recipe" | "pin it" | "share" | "tweet"
+    )
+}
+
+/// Print-only inline QR code widget (`data:image/...` QR image inside an explicit
+/// print/recipe QR widget with zero surrounding prose). Never removes ordinary
+/// linked QR images such as event tickets (`<img src="/tickets/entry.png">`).
+fn print_qr_widget(
+    element: ElementRef<'_>,
+    class_attr: Option<&str>,
+    id_attr: Option<&str>,
+) -> bool {
+    if !matches!(element.value().name(), "span" | "div" | "a") {
+        return false;
+    }
+    let has_qr_widget_name = class_attr.into_iter().chain(id_attr).any(|v| {
+        contains_ascii_ci(v, b"wprm-qr-code")
+            || ((contains_ascii_ci(v, b"qr-code") || contains_ascii_ci(v, b"qrcode"))
+                && (contains_ascii_ci(v, b"print") || contains_ascii_ci(v, b"recipe")))
+    });
+    if !has_qr_widget_name || super::count_element_words_capped(element, 1) > 0 {
+        return false;
+    }
+    let mut saw_data_qr_img = false;
+    for node in element.descendants().skip(1).filter_map(ElementRef::wrap) {
+        match node.value().name() {
+            "img" => {
+                let src = node.value().attribute("src").unwrap_or_default();
+                if src.len() >= 11 && src.as_bytes()[..11].eq_ignore_ascii_case(b"data:image/") {
+                    saw_data_qr_img = true;
+                } else {
+                    return false;
+                }
+            }
+            "a" | "span" | "div" | "picture" | "source" => {}
+            _ => return false,
+        }
+    }
+    saw_data_qr_img
+}
+
 /// Skip-to-content or back-to-top utility anchor (`<a href="#main-content">Skip to main content</a>`).
 fn skip_link(element: ElementRef<'_>, href_attr: Option<&str>) -> bool {
     let Some(href) = href_attr.map(str::trim) else {
         return false;
     };
-    if !href.starts_with('#')
-        || !(href.eq_ignore_ascii_case("#top")
-            || href.eq_ignore_ascii_case("#content")
-            || href.eq_ignore_ascii_case("#main")
-            || href.eq_ignore_ascii_case("#main-content")
-            || href.eq_ignore_ascii_case("#site-content")
-            || href.eq_ignore_ascii_case("#page-header")
-            || href.eq_ignore_ascii_case("#skip-to-content")
-            || href.eq_ignore_ascii_case("#primary"))
-    {
+    if !href.starts_with('#') {
         return false;
     }
-    let text = element
-        .text()
-        .flat_map(str::split_whitespace)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    if text.is_empty() || text.split_whitespace().count() > 6 {
+    let is_skip_target = [
+        "#top",
+        "#content",
+        "#main",
+        "#main-content",
+        "#site-content",
+        "#page-header",
+        "#skip-to-content",
+        "#primary",
+        "#recipe",
+        "#commentform",
+        "#respond",
+        "#comments",
+    ]
+    .iter()
+    .any(|target| href.eq_ignore_ascii_case(target))
+        || (href.len() >= 22
+            && href.as_bytes()[..22].eq_ignore_ascii_case(b"#wprm-recipe-container"));
+    if !is_skip_target {
         return false;
     }
+    let mut buf = [0u8; 48];
+    let mut len = 0usize;
+    let mut need_space = false;
+    let mut word_count = 0usize;
+    for chunk in element.text() {
+        for &b in chunk.as_bytes() {
+            if b.is_ascii_whitespace() {
+                if len > 0 {
+                    need_space = true;
+                }
+                continue;
+            }
+            if !b.is_ascii() {
+                return false;
+            }
+            if len == 0 {
+                word_count = 1;
+            } else if need_space {
+                word_count += 1;
+                if word_count > 6 || len >= buf.len() {
+                    return false;
+                }
+                buf[len] = b' ';
+                len += 1;
+                need_space = false;
+            }
+            if len >= buf.len() {
+                return false;
+            }
+            buf[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+    }
+    if len == 0 {
+        return false;
+    }
+    let text = std::str::from_utf8(&buf[..len]).unwrap_or_default();
     text.starts_with("skip to ")
         || text.starts_with("jump to ")
         || matches!(
-            text.as_str(),
-            "back to top" | "return to top" | "go to top" | "top" | "scroll to top"
+            text,
+            "back to top"
+                | "return to top"
+                | "go to top"
+                | "top"
+                | "scroll to top"
+                | "leave a review"
+                | "leave a comment"
+                | "leave a reply"
         )
 }
 
@@ -963,19 +1331,18 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
         if hidden_class(element) && !contains_math(element) {
             return true;
         }
+        let is_sr = super::screen_reader_label(element);
         // Visually-hidden landmark subheadings (e.g. GitHub's `<h2 class="prc-src-InternalVisuallyHidden-...">Repository navigation</h2>`,
         // `<h2 class="sr-only">Footer navigation</h2>`) are navigation landmarks, never article headings.
-        if matches!(tag_name, "h2" | "h3" | "h4" | "h5" | "h6")
-            && super::screen_reader_label(element)
-            && !contains_math(element)
+        if is_sr && matches!(tag_name, "h2" | "h3" | "h4" | "h5" | "h6") && !contains_math(element)
         {
             return true;
         }
-        if link_annotation(element) {
+        if is_sr && (link_annotation(element, true) || decorative_sr_symbol(element, true)) {
             return true;
         }
     }
-    if boilerplate_ui_leaf(element) {
+    if boilerplate_ui_leaf(element) || affiliate_disclosure(element) {
         return true;
     }
     if !has_attrs {
@@ -1069,7 +1436,11 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             }
         }
     }
-    if tag_name == "a" && skip_link(element, href_attr) {
+    if tag_name == "a" && (skip_link(element, href_attr) || utility_action_link(element, href_attr))
+    {
+        return true;
+    }
+    if print_qr_widget(element, class_attr, id_attr) {
         return true;
     }
     if matches!(
@@ -1141,12 +1512,8 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             "p-lang-btn",
             "noprint",
             "gh-header-sticky",
-            "article-footer__inner",
         ])
     {
-        return true;
-    }
-    if tag_name == "mdn-content-feedback" {
         return true;
     }
     if tag_name == "header" {
@@ -1300,7 +1667,7 @@ fn words(element: ElementRef<'_>) -> usize {
 }
 
 /// The words of a class or id name, split at `-`, `_` and spaces.
-fn name_words(element: ElementRef<'_>) -> impl Iterator<Item = &str> {
+pub(super) fn name_words(element: ElementRef<'_>) -> impl Iterator<Item = &str> {
     let value = element.value();
     value
         .attribute("class")
@@ -1310,7 +1677,7 @@ fn name_words(element: ElementRef<'_>) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
-fn name_word(element: ElementRef<'_>, words: &[&str]) -> bool {
+pub(super) fn name_word(element: ElementRef<'_>, words: &[&str]) -> bool {
     name_words(element).any(|word| words.iter().any(|name| word.eq_ignore_ascii_case(name)))
 }
 
@@ -1622,6 +1989,13 @@ fn is_furniture_word(word: &str) -> bool {
         b'w' => len == 6 && word.eq_ignore_ascii_case("widget"),
         _ => false,
     }
+}
+
+/// Whether a class or id name carries any furniture word OTHER than the
+/// generic layout word `widget` (used to avoid stripping Elementor-style
+/// `elementor-widget-*` multi-paragraph body blocks on class name alone).
+pub(super) fn has_non_widget_furniture(element: ElementRef<'_>) -> bool {
+    name_words(element).any(|word| !word.eq_ignore_ascii_case("widget") && is_furniture_word(word))
 }
 
 /// Whether a class or id name, split into words at `-`, `_` and spaces,
@@ -2606,20 +2980,81 @@ mod tests {
     }
 
     #[test]
-    fn mdn_article_footer_feedback_card_is_chrome() {
-        let document = Html::parse_document(
-            r#"<body><main><article>
+    fn mdn_article_footer_feedback_card_is_cleaned_universally() {
+        // Long multi-section MDN page
+        let body = prose(4);
+        let page = format!(
+            r#"<html><body><main><article>
                 <h1>AesCtrParams</h1>
-                <p>The AesCtrParams dictionary represents the object passed into encrypt().</p>
+                <section>{body}</section>
+                <section><h2>See also</h2><ul><li><a href="/docs/a">SubtleCrypto.encrypt()</a></li></ul></section>
                 <section id="foot"><div class="article-footer__inner">
                     <h2 id="feedback">Help improve MDN</h2>
                     <mdn-content-feedback locale="en-US">Was this page helpful to you?</mdn-content-feedback>
                     <p>This page was last modified on Dec 15, 2025 by MDN contributors.</p>
                     <a href="https://github.com/mdn/content">View this page on GitHub</a>
                 </div></section>
-            </article></main></body>"#,
+            </article></main></body>"#
         );
-        assert!(excluded(element(&document, ".article-footer__inner")));
-        assert!(excluded(element(&document, "mdn-content-feedback")));
+        let md = super::super::extract_html(
+            &page,
+            Some("https://developer.mozilla.org/en-US/docs/Web/API/AesCtrParams"),
+        )
+        .unwrap()
+        .markdown;
+        assert!(md.contains("SubtleCrypto.encrypt()"));
+        assert!(!md.contains("Help improve MDN"), "got:\n{md}");
+        assert!(!md.contains("Was this page helpful"), "got:\n{md}");
+        assert!(!md.contains("View this page on GitHub"), "got:\n{md}");
+
+        // Short MDN stub page where the footer is >40% of total words
+        let short_page = r#"<html><body><main><article>
+            <h1>AesCtrParams</h1>
+            <p>The AesCtrParams dictionary represents the object passed into encrypt() when using AES-CTR mode in Web Crypto.</p>
+            <section id="foot"><div class="article-footer__inner">
+                <h2 id="feedback">Help improve MDN</h2>
+                <mdn-content-feedback locale="en-US">Was this page helpful to you?</mdn-content-feedback>
+                <p>This page was last modified on Dec 15, 2025 by MDN contributors.</p>
+                <a href="https://github.com/mdn/content">View this page on GitHub</a>
+            </div></section>
+        </article></main></body>"#;
+        let short_md = super::super::extract_html(
+            short_page,
+            Some("https://developer.mozilla.org/en-US/docs/Web/API/AesCtrParams"),
+        )
+        .unwrap()
+        .markdown;
+        assert!(short_md.contains("AesCtrParams dictionary"));
+        assert!(
+            !short_md.contains("Help improve MDN"),
+            "short got:\n{short_md}"
+        );
+        assert!(
+            !short_md.contains("View this page on GitHub"),
+            "short got:\n{short_md}"
+        );
+    }
+
+    #[test]
+    fn affiliate_qr_sr_and_action_link_guards_preserve_legitimate_content() {
+        let page = r#"<html><body><main><article>
+            <h1>Order Guide</h1>
+            <p>Learn how affiliate links work in our tutorial.</p>
+            <p>Sales representatives earn a commission on every completed sale.</p>
+            <p>You can <a href="https://twitter.com/intent/tweet?text=hi">Share</a> this guide with your team.</p>
+            <div class="qr-code"><img src="/tickets/entry.png" alt="Admission QR code"></div>
+            <p><span class="sr-only">−</span>5 degrees</p>
+        </article></main></body>"#;
+        let md = super::super::extract_html(page, Some("https://example.com/guide/"))
+            .unwrap()
+            .markdown;
+        assert!(md.contains("Learn how affiliate links work"), "got:\n{md}");
+        assert!(
+            md.contains("Sales representatives earn a commission"),
+            "got:\n{md}"
+        );
+        assert!(md.contains("[Share]("), "got:\n{md}");
+        assert!(md.contains("Admission QR code"), "got:\n{md}");
+        assert!(md.contains("−"), "got:\n{md}");
     }
 }

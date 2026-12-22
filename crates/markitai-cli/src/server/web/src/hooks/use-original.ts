@@ -159,6 +159,11 @@ export function invalidateOriginalStore(): void {
   }
 }
 
+/** Cached original descriptor for an item, if already fetched. */
+export function cachedOriginal(item: Pick<SessionItem, "key" | "finishedAt">): OriginalDescriptor | null {
+  return descriptors.get(`${item.key}|${item.finishedAt ?? ""}`) ?? null;
+}
+
 /** Clear module caches (for unit tests). */
 export function resetOriginalStoreForTest(): void {
   storeGeneration += 1;

@@ -2391,7 +2391,36 @@ impl<'a> Footnotes<'a> {
                 } else {
                     Vec::new()
                 };
-                furniture::beside_body(facts, root, title.as_deref())
+                let meta_authors: Vec<String> = {
+                    let extract_author = |el: &ElementRef<'_>| -> Option<String> {
+                        if el.value().name() != "meta" {
+                            return None;
+                        }
+                        let key = el
+                            .value()
+                            .attribute("name")
+                            .or_else(|| el.value().attribute("property"))?;
+                        if !(key.eq_ignore_ascii_case("author")
+                            || key.eq_ignore_ascii_case("article:author")
+                            || key.eq_ignore_ascii_case("dc.creator"))
+                        {
+                            return None;
+                        }
+                        let content = el.value().attribute("content")?.trim();
+                        (!content.is_empty() && !content.starts_with("http"))
+                            .then(|| content.to_owned())
+                    };
+                    if let Some(lm) = landmarks {
+                        lm.metas.iter().filter_map(extract_author).collect()
+                    } else {
+                        document
+                            .descendants()
+                            .filter_map(ElementRef::wrap)
+                            .filter_map(|el| extract_author(&el))
+                            .collect()
+                    }
+                };
+                furniture::beside_body(facts, root, title.as_deref(), &meta_authors)
                     .into_iter()
                     .chain(meta_blocks)
                     .chain(trailing)
@@ -7383,6 +7412,25 @@ fn find_schema_container<'a>(
 }
 
 /// Whether a relaxed retry output looks like real article prose rather than a link nav menu.
+/// Count words outside Markdown links in linear time via `pulldown_cmark` so
+/// literal `[` brackets (e.g. Rust docs) are counted accurately and cannot go quadratic.
+fn non_link_word_count(markdown: &str) -> usize {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let mut words = 0usize;
+    let mut link_depth = 0usize;
+    for event in Parser::new_ext(markdown, Options::ENABLE_TABLES) {
+        match event {
+            Event::Start(Tag::Link { .. }) => link_depth += 1,
+            Event::End(TagEnd::Link) => link_depth = link_depth.saturating_sub(1),
+            Event::Text(text) | Event::Code(text) if link_depth == 0 => {
+                words += count_words(&text);
+            }
+            _ => {}
+        }
+    }
+    words
+}
+
 fn looks_like_prose(markdown: &str) -> bool {
     // Strip `](...)` link destinations so URL dots (`.com`, `.html`) don't count as
     // sentence terminators and link char counts use Unicode chars, not byte offsets.
@@ -7688,7 +7736,11 @@ fn from_tree_inner(
             {
                 let relaxed = clean_markdown_edges(without_repeated_blocks(relaxed));
                 let relaxed_words = count_words(&relaxed);
-                if relaxed_words >= (current_words * 2 + 40).max(40) && looks_like_prose(&relaxed) {
+                let relaxed_non_link = non_link_word_count(&relaxed);
+                if relaxed_words >= (current_words * 2 + 40).max(40)
+                    && relaxed_non_link >= (non_link_word_count(&body) * 2 + 40).max(40)
+                    && looks_like_prose(&relaxed)
+                {
                     body = relaxed;
                     current_words = relaxed_words;
                 }
