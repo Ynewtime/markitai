@@ -609,6 +609,84 @@ fn issue(page: &Landmarks<'_>, base: Option<&Url>) -> Result<Option<Announcement
     Ok(None)
 }
 
+/// Fast pre-parse path for static SSR GitHub issue pages carrying
+/// `issueViewerRoute` JSON inside `<script type="application/json"
+/// data-target="react-app.embeddedData">`. Avoids parsing hundreds of KB of
+/// GitHub chrome HTML when no browser-rendered `issue-viewer-container` is
+/// present; falls back to full DOM parsing on any ambiguity or empty body.
+pub(super) fn try_extract_issue_raw(source: &str, base: &Url) -> Result<Option<Announcement>> {
+    let host = base
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if !matches!(host.as_str(), "github.com" | "www.github.com")
+        || !base.path().contains("/issues/")
+    {
+        return Ok(None);
+    }
+    let bytes = source.as_bytes();
+    if memchr::memmem::find(bytes, b"issueViewerRoute").is_none()
+        || memchr::memmem::find(bytes, b"issue-viewer-container").is_some()
+    {
+        return Ok(None);
+    }
+    let mut pos = 0usize;
+    let mut post_opt: Option<Value> = None;
+    while pos < bytes.len() {
+        let Some(rel) = memchr::memmem::find(&bytes[pos..], b"react-app.embeddedData") else {
+            break;
+        };
+        let at = pos + rel;
+        let search_start = at.saturating_sub(256);
+        let Some(lt_rel) = bytes[search_start..at].iter().rposition(|&b| b == b'<') else {
+            pos = at + 22;
+            continue;
+        };
+        let lt = search_start + lt_rel;
+        let Some(gt_rel) = memchr::memchr(b'>', &bytes[at..]) else {
+            break;
+        };
+        let gt = at + gt_rel;
+        let open_tag = &bytes[lt..=gt];
+        let Some(end_rel) = memchr::memmem::find(&bytes[gt + 1..], b"</script>") else {
+            break;
+        };
+        let body_start = gt + 1;
+        let body_end = body_start + end_rel;
+        pos = body_end + 9;
+        if memchr::memmem::find(open_tag, b"application/json").is_none() {
+            continue;
+        }
+        let script_body = &source[body_start..body_end];
+        if !script_body.contains("issueViewerRoute") {
+            continue;
+        }
+        if let Ok(mut data) = serde_json::from_str::<Value>(script_body)
+            && let Some(post) = data
+                .get_mut("payload")
+                .and_then(|p| p.get_mut("issueViewerRoute"))
+                .and_then(|r| r.pointer_mut("/data/repository/issue"))
+            && post.is_object()
+        {
+            post_opt = Some(post.take());
+            break;
+        }
+    }
+    let Some(post) = post_opt else {
+        return Ok(None);
+    };
+    let text = json_body(&post, Some(base))?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let header = json_header(&post, None, Some(base));
+    let thread_comments = json_comments(&post, Some(base))?;
+    let mut result = thread(&post, header, &text, Some(base));
+    result.markdown.push_str(&thread_comments);
+    Ok(Some(result))
+}
+
 /// GitHub issue, pull request, or release page.
 pub(super) fn page(
     document: &Html,

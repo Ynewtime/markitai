@@ -779,6 +779,97 @@ fn wikimedia_site_name(address: Option<&Url>) -> &'static str {
     }
 }
 
+/// Zero-reparse in-tree Wikimedia reader: selects `#mw-content-text .mw-parser-output`
+/// directly in the already-parsed `document` and renders it with Wikipedia chrome
+/// filtering, avoiding serializing and re-parsing hundreds of KB of MediaWiki HTML.
+pub(super) fn read_wikipedia_in_tree<'a>(
+    document: &'a Html,
+    address: Option<&Url>,
+) -> Option<super::Reading<'a>> {
+    let root = document.root_element();
+    let content = first(root, "#mw-content-text .mw-parser-output")
+        .or_else(|| first(root, "#mw-content-text"))?;
+
+    // Fast check that the content container holds visible text, an image, or code
+    // without serializing its entire subtree to HTML.
+    let mut has_content = false;
+    let mut stack: Vec<_> = content.children().rev().collect();
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            scraper::Node::Text(t) if !t.trim().is_empty() => {
+                has_content = true;
+                break;
+            }
+            scraper::Node::Element(val) => {
+                let Some(el) = ElementRef::wrap(node) else {
+                    continue;
+                };
+                let tag = val.name();
+                if matches!(
+                    tag,
+                    "script" | "style" | "template" | "noscript" | "nav" | "svg"
+                ) || super::super::is_hidden(el)
+                    || is_wikipedia_chrome(el)
+                {
+                    continue;
+                }
+                if matches!(tag, "img" | "pre") {
+                    has_content = true;
+                    break;
+                }
+                stack.extend(node.children().rev());
+            }
+            _ => {}
+        }
+    }
+    if !has_content {
+        return None;
+    }
+
+    let raw_title = first(root, "h1#firstHeading")
+        .map(visible_text_ignoring_style)
+        .filter(|t| !t.is_empty())
+        .or_else(|| meta_content(document, "og:title"))
+        .or_else(|| text_at(root, "title"))?;
+    let title = strip_wikipedia_suffix(&raw_title);
+    let site = wikimedia_site_name(address);
+    let author = if site == "Wikisource" {
+        text_at(root, "#ws-author")
+    } else {
+        Some(site.into())
+    };
+    let canonical = first(root, "link[rel=\"canonical\"]")
+        .and_then(|l| l.value().attribute("href"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| address.map(|u| u.as_str().to_owned()));
+
+    let mut metadata = Map::new();
+    if !title.is_empty() {
+        metadata.insert("title".into(), title.clone().into());
+    }
+    if let Some(author) = author {
+        metadata.insert("author".into(), author.into());
+    }
+    metadata.insert("site".into(), site.into());
+    if let Some(canonical) = canonical {
+        metadata.insert("canonical_url".into(), canonical.into());
+    }
+
+    Some(super::Reading {
+        markdown: None,
+        in_tree: Some(super::InTreeReading {
+            root: content,
+            title,
+            wikipedia: true,
+        }),
+        page: None,
+        metadata,
+    })
+}
+
+#[allow(dead_code)]
 pub(super) fn read_wikipedia(document: &Html, address: Option<&Url>) -> Option<Article> {
     let root = document.root_element();
     let content = first(root, "#mw-content-text .mw-parser-output")
@@ -855,7 +946,7 @@ fn strip_wikipedia_suffix(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-pub(super) fn is_wikipedia_chrome(element: ElementRef<'_>) -> bool {
+pub(in super::super) fn is_wikipedia_chrome(element: ElementRef<'_>) -> bool {
     let value = element.value();
     if matches!(
         value.id(),

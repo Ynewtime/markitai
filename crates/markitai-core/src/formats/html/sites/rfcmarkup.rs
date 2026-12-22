@@ -6,8 +6,10 @@
 //! fixtures all recover real headings, hyperlinks, prose reflow, and code blocks
 //! instead of collapsing the entire RFC into opaque fenced code blocks.
 
-use super::{Article, Attribute, escaped, first};
+use super::{Attribute, Reading, first};
+use crate::formats::link_destination;
 use scraper::{ElementRef, Html, Node};
+use serde_json::{Map, Value};
 use url::Url;
 
 /// Cumulative safety bounds against adversarial HTML expansion (newline floods
@@ -421,6 +423,82 @@ fn reserve_line(line: &mut RfcLine, incoming: usize) {
     }
 }
 
+/// Append plain RFC text escaped for Markdown prose (prevents raw HTML tags
+/// like `<foo@bar.com>` or `<token>`, stray emphasis/link markers like `*MUST*`,
+/// `_term_`, `[Section 3.2]`, and backslashes/backticks while keeping intraword
+/// `snake_case` underscores unescaped per CommonMark).
+fn push_md_text(text: &str, out: &mut String) {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let escape = match bytes[i] {
+            b'\\' | b'`' | b'*' | b'[' | b']' => true,
+            b'_' => {
+                let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                let next_alnum = bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric);
+                !(prev_alnum && next_alnum)
+            }
+            b'<' => bytes.get(i + 1).is_some_and(|&next| {
+                next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?')
+            }),
+            _ => false,
+        };
+        if escape {
+            if i > start {
+                out.push_str(&text[start..i]);
+            }
+            out.push('\\');
+            out.push(bytes[i] as char);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
+/// Append link label text escaped for `[label](dest)`.
+fn push_md_link_label(text: &str, out: &mut String) {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let escape = matches!(bytes[i], b'\\' | b'[' | b']' | b'`')
+            || (bytes[i] == b'<'
+                && bytes.get(i + 1).is_some_and(|&next| {
+                    next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?')
+                }));
+        if escape {
+            if i > start {
+                out.push_str(&text[start..i]);
+            }
+            out.push('\\');
+            out.push(bytes[i] as char);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
+/// Collapse runs of whitespace to single spaces while trimming edges.
+fn push_collapsed_md(md: &str, out: &mut String) -> bool {
+    let start = out.len();
+    let mut first = true;
+    for word in md.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(word);
+    }
+    out.len() > start
+}
+
 fn push_text_lines(
     lines: &mut Vec<RfcLine>,
     text: &str,
@@ -439,7 +517,7 @@ fn push_text_lines(
         reserve_line(line, seg.len());
         let before = line.html.len();
         line.raw.push_str(seg);
-        escaped(seg, &mut line.html);
+        push_md_text(seg, &mut line.html);
         if !budget.charge(line.html.len() - before + seg.len()) {
             return;
         }
@@ -562,16 +640,15 @@ fn walk_pre_children(
                             if budget.exceeded || raw_link_text.trim().is_empty() {
                                 continue;
                             }
-                            // Escape `href` once and cap multi-line href repetition
+                            // Format destination once and cap multi-line href repetition
                             // so adversarial huge href + newline inputs cannot amplify.
-                            let mut escaped_href = String::with_capacity(href.len());
-                            escaped(&href, &mut escaped_href);
+                            let dest = link_destination(&href);
                             let nonempty_segments = raw_link_text
                                 .split('\n')
                                 .filter(|seg| !seg.strip_suffix('\r').unwrap_or(seg).is_empty())
                                 .count();
                             let wrap_as_links = nonempty_segments <= MAX_ANCHOR_WRAP_LINES
-                                && escaped_href
+                                && dest
                                     .len()
                                     .checked_mul(nonempty_segments)
                                     .is_some_and(|total| total <= 64 * 1024);
@@ -597,14 +674,22 @@ fn walk_pre_children(
                                     }
                                 }
                                 let before = line.html.len();
-                                if wrap_as_links || idx == 0 {
-                                    line.html.push_str("<a href=\"");
-                                    line.html.push_str(&escaped_href);
-                                    line.html.push_str("\">");
-                                    escaped(seg, &mut line.html);
-                                    line.html.push_str("</a>");
+                                if (wrap_as_links || idx == 0) && !seg.trim().is_empty() {
+                                    let lead = seg.len() - seg.trim_start().len();
+                                    let tail_start = seg.trim_end().len();
+                                    if lead > 0 {
+                                        line.html.push_str(&seg[..lead]);
+                                    }
+                                    line.html.push('[');
+                                    push_md_link_label(&seg[lead..tail_start], &mut line.html);
+                                    line.html.push_str("](");
+                                    line.html.push_str(&dest);
+                                    line.html.push(')');
+                                    if tail_start < seg.len() {
+                                        line.html.push_str(&seg[tail_start..]);
+                                    }
                                 } else {
-                                    escaped(seg, &mut line.html);
+                                    push_md_text(seg, &mut line.html);
                                 }
                                 if !budget.charge(line.html.len() - before) {
                                     return;
@@ -697,7 +782,9 @@ fn is_bullet_start(raw: &str) -> Option<(usize, &str)> {
 
 fn strip_bullet_prefix_html(html: &str) -> String {
     let trimmed = html.trim_start();
-    for marker in ["o  ", "*  ", "-  ", "•  ", "o ", "* ", "- ", "• "] {
+    for marker in [
+        "\\*  ", "\\* ", "o  ", "*  ", "-  ", "•  ", "o ", "* ", "- ", "• ",
+    ] {
         if let Some(after) = trimmed.strip_prefix(marker) {
             return after.trim().to_owned();
         }
@@ -783,25 +870,24 @@ fn should_bridge_page_break(prev: &RfcLine, next: &RfcLine) -> bool {
     !pt.ends_with(['.', '!', '?', ':']) || nt.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
-fn emit_heading(out: &mut String, level: u8, id: Option<&str>, html: &str) {
-    let lvl = level.clamp(2, 6);
-    out.push_str("<h");
-    out.push((b'0' + lvl) as char);
-    if let Some(id) = id {
-        out.push_str(" id=\"");
-        escaped(id, out);
-        out.push('"');
+fn emit_heading_md(out: &mut String, level: u8, md: &str) {
+    let lvl = level.clamp(2, 6) as usize;
+    let start = out.len();
+    if !out.is_empty() {
+        out.push_str("\n\n");
     }
-    out.push('>');
-    // Collapse multiple spaces (e.g. `1.  Introduction` -> `1. Introduction`) while preserving HTML tags.
-    push_collapsed_html(html.trim(), out);
-    out.push_str("</h");
-    out.push((b'0' + lvl) as char);
-    out.push('>');
+    for _ in 0..lvl {
+        out.push('#');
+    }
+    out.push(' ');
+    if !push_collapsed_md(md.trim(), out) {
+        out.truncate(start);
+    }
 }
 
 /// Append `html` with runs of whitespace outside tags collapsed to one space,
 /// trimmed at both ends; returns whether anything was appended.
+#[cfg(test)]
 fn push_collapsed_html(html: &str, out: &mut String) -> bool {
     /// `char::is_whitespace` over ASCII (it includes vertical tab).
     fn ascii_space(b: u8) -> bool {
@@ -869,34 +955,32 @@ fn push_collapsed_html(html: &str, out: &mut String) -> bool {
     out.len() > start
 }
 
-fn emit_block(out: &mut String, block: &[&RfcLine]) {
+fn emit_block_md(out: &mut String, block: &[&RfcLine]) {
     if block.is_empty() {
         return;
     }
     if block.len() == 1 && is_unnumbered_section_heading(block[0]) {
-        emit_heading(out, 2, None, &block[0].html);
+        emit_heading_md(out, 2, &block[0].html);
         return;
     }
-    if looks_like_header_metadata_block(block) {
-        out.push_str("<p>");
-        for (i, line) in block.iter().enumerate() {
-            if i > 0 {
-                out.push_str("<br>");
-            }
-            push_collapsed_html(&line.html, out);
+    if looks_like_header_metadata_block(block) || block.iter().any(|l| is_toc_line(l)) {
+        let start = out.len();
+        if !out.is_empty() {
+            out.push_str("\n\n");
         }
-        out.push_str("</p>");
-        return;
-    }
-    if block.iter().any(|l| is_toc_line(l)) {
-        out.push_str("<p>");
-        for (i, line) in block.iter().enumerate() {
-            if i > 0 {
-                out.push_str("<br>");
+        let body_start = out.len();
+        for line in block {
+            let mark = out.len();
+            if mark > body_start {
+                out.push_str("  \n");
             }
-            push_collapsed_html(&line.html, out);
+            if !push_collapsed_md(&line.html, out) {
+                out.truncate(mark);
+            }
         }
-        out.push_str("</p>");
+        if out.len() == body_start {
+            out.truncate(start);
+        }
         return;
     }
     if block.iter().any(|l| is_bullet_start(&l.raw).is_some()) {
@@ -914,18 +998,33 @@ fn emit_block(out: &mut String, block: &[&RfcLine]) {
             }
         }
         if !lead.is_empty() {
-            out.push_str("<p>");
-            push_collapsed_html(&lead.join(" "), out);
-            out.push_str("</p>");
+            let start = out.len();
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            if !push_collapsed_md(&lead.join(" "), out) {
+                out.truncate(start);
+            }
         }
         if !items.is_empty() {
-            out.push_str("<ul>");
-            for item in items {
-                out.push_str("<li>");
-                push_collapsed_html(&item, out);
-                out.push_str("</li>");
+            let start = out.len();
+            if !out.is_empty() {
+                out.push_str("\n\n");
             }
-            out.push_str("</ul>");
+            let list_start = out.len();
+            for item in items {
+                let mark = out.len();
+                if mark > list_start {
+                    out.push('\n');
+                }
+                out.push_str("- ");
+                if !push_collapsed_md(&item, out) {
+                    out.truncate(mark);
+                }
+            }
+            if out.len() == list_start {
+                out.truncate(start);
+            }
         }
         return;
     }
@@ -936,7 +1035,27 @@ fn emit_block(out: &mut String, block: &[&RfcLine]) {
             .map(|l| l.indent())
             .min()
             .unwrap_or(0);
-        out.push_str("<pre><code>");
+        // Compute a fence longer than any consecutive backtick run in the block.
+        let mut max_ticks = 0usize;
+        for line in block {
+            let mut run = 0usize;
+            for b in line.raw.bytes() {
+                if b == b'`' {
+                    run += 1;
+                    max_ticks = max_ticks.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        let fence_len = (max_ticks + 1).max(3);
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        for _ in 0..fence_len {
+            out.push('`');
+        }
+        out.push('\n');
         for (i, line) in block.iter().enumerate() {
             if i > 0 {
                 out.push('\n');
@@ -946,13 +1065,19 @@ fn emit_block(out: &mut String, block: &[&RfcLine]) {
             } else {
                 line.raw.trim_start()
             };
-            escaped(slice.trim_end(), out);
+            out.push_str(slice.trim_end());
         }
-        out.push_str("</code></pre>");
+        out.push('\n');
+        for _ in 0..fence_len {
+            out.push('`');
+        }
         return;
     }
     // Standard prose paragraph (join soft line wraps; preserve hyphenated line breaks cleanly).
-    out.push_str("<p>");
+    let outer_start = out.len();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
     let start = out.len();
     for line in block {
         let mark = out.len();
@@ -963,15 +1088,23 @@ fn emit_block(out: &mut String, block: &[&RfcLine]) {
                 out.push(' ');
             }
         }
-        if !push_collapsed_html(&line.html, out) {
+        if !push_collapsed_md(&line.html, out) {
             // An empty piece adds neither itself nor a separator.
             out.truncate(mark);
         }
     }
-    out.push_str("</p>");
+    if out.len() == start {
+        out.truncate(outer_start);
+    } else if out[start..].starts_with("# ")
+        || out[start..].starts_with("> ")
+        || out[start..].starts_with("- ")
+        || out[start..].starts_with("+ ")
+    {
+        out.insert(start, '\\');
+    }
 }
 
-pub(super) fn read(document: &Html, address: Option<&Url>) -> Option<Article> {
+pub(super) fn read_direct(document: &Html, address: Option<&Url>) -> Option<Reading<'static>> {
     if !is_rfcmarkup_document(document) {
         return None;
     }
@@ -1061,40 +1194,55 @@ pub(super) fn read(document: &Html, address: Option<&Url>) -> Option<Article> {
         super::text_at(root, "title")?
     };
 
-    // Markup adds little to the lines' own HTML: size the body for all of it.
+    // Emit Markdown directly without building and re-parsing intermediate HTML.
     let body_estimate = cleaned
         .iter()
-        .map(|l| l.html.len() + 1)
+        .map(|l| l.html.len() + 2)
         .sum::<usize>()
-        .saturating_add(4096);
-    let mut body = String::with_capacity(body_estimate);
+        .saturating_add(title.len() + 64);
+    let mut md = String::with_capacity(body_estimate);
+    if !title.trim().is_empty() {
+        md.push_str("# ");
+        push_collapsed_md(title.trim(), &mut md);
+    }
+    let body_start = md.len();
     let mut block: Vec<&RfcLine> = Vec::new();
     for line in &cleaned {
         if let Some(level) = line.heading_level {
-            emit_block(&mut body, &block);
+            emit_block_md(&mut md, &block);
             block.clear();
-            emit_heading(&mut body, level, line.heading_id.as_deref(), &line.html);
+            emit_heading_md(&mut md, level, &line.html);
             continue;
         }
         if line.is_blank() {
-            emit_block(&mut body, &block);
+            emit_block_md(&mut md, &block);
             block.clear();
             continue;
         }
         block.push(line);
     }
-    emit_block(&mut body, &block);
+    emit_block_md(&mut md, &block);
 
-    if body.trim().is_empty() {
+    if md[body_start..].trim().is_empty() {
         return None;
     }
 
-    Some(Article {
-        reader: "rfcmarkup",
-        title,
-        canonical: address.map(|u| u.as_str().to_owned()),
-        body,
-        ..Default::default()
+    let mut metadata = Map::new();
+    if !title.trim().is_empty() {
+        metadata.insert("title".into(), Value::String(title));
+    }
+    if let Some(addr) = address {
+        metadata.insert(
+            "canonical_url".into(),
+            Value::String(addr.as_str().to_owned()),
+        );
+    }
+
+    Some(Reading {
+        markdown: Some(md),
+        in_tree: None,
+        page: None,
+        metadata,
     })
 }
 
@@ -1480,5 +1628,42 @@ September 1981
             "ordinary prose after a grey page opener must survive:\n{md}"
         );
         assert!(!md.contains("[Page"), "{md}");
+    }
+
+    #[test]
+    fn rfc_direct_markdown_escapes_prose_markers_and_keeps_bullets_and_snake_case() {
+        let html = r##"<!DOCTYPE html><html><head><title>RFC 9999</title></head><body><div class="content">
+<pre>
+<span class="h1">Escaping Test</span>
+
+<span class="h2"><a class="selflink" id="section-1" href="#section-1">1</a>.  Requirements</span>
+
+   Implementations *MUST* check _every_ max_len in [Section 3.2] per <a href="./rfc2119">RFC 2119</a>.
+
+   *  First bullet item with *emphasis*.
+
+   *  Second bullet item.
+
+<span class="grey">Author                       Standards Track                     [Page 1]</span></pre>
+<pre class="newpage"><hr class="noprint" id="page-2"><span class="grey">RFC 9999                     Escaping Test                     May 2026</span>
+   Second page prose keeps normal text readable.
+
+<span class="grey">Author                       Standards Track                     [Page 2]</span></pre></div></body></html>"##;
+        let doc = extract_html(html, Some("https://datatracker.ietf.org/doc/html/rfc9999"))
+            .expect("convert rfc 9999");
+        let md = &doc.markdown;
+        assert!(md.contains(r"\*MUST\*"), "{md}");
+        assert!(md.contains(r"\_every\_"), "{md}");
+        assert!(md.contains("max_len"), "{md}");
+        assert!(md.contains(r"\[Section 3.2\]"), "{md}");
+        assert!(
+            md.contains("[RFC 2119](https://datatracker.ietf.org/doc/html/rfc2119)"),
+            "{md}"
+        );
+        assert!(
+            md.contains(r"- First bullet item with \*emphasis\*."),
+            "{md}"
+        );
+        assert!(md.contains("- Second bullet item."), "{md}");
     }
 }

@@ -216,11 +216,16 @@ fn admonition(element: ElementRef<'_>) -> Option<Callout<'_>> {
 pub(super) fn detect(element: ElementRef<'_>) -> Option<Callout<'_>> {
     // Every kind is known by a class, or by its element (an aside); the
     // classes are read once for an element of none of them.
-    if element.value().name() != "aside"
-        && !classes(element)
+    if element.value().name() != "aside" {
+        let raw = element.value().attribute("class")?;
+        if !(raw.contains("callout") || raw.contains("alert") || raw.contains("admonition")) {
+            return None;
+        }
+        if !classes(element)
             .any(|class| matches!(class, "callout" | "markdown-alert" | "alert" | "admonition"))
-    {
-        return None;
+        {
+            return None;
+        }
     }
     obsidian(element)
         .or_else(|| github(element))
@@ -231,6 +236,12 @@ pub(super) fn detect(element: ElementRef<'_>) -> Option<Callout<'_>> {
 
 /// Whether `element` is the title a surrounding callout's marker replaces.
 pub(super) fn replaced_title(element: ElementRef<'_>) -> bool {
+    let Some(raw) = element.value().attribute("class") else {
+        return false;
+    };
+    if !(raw.contains("title") || raw.contains("heading")) {
+        return false;
+    }
     classes(element).any(|class| {
         matches!(
             class,

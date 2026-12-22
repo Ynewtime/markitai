@@ -78,10 +78,20 @@ struct Comment {
     lines: Vec<String>,
 }
 
+/// The username link inside an HN comment header or story subtext: matches
+/// classic `.hnuser` as well as modern live HN markup (`a[href^="user?id="]`).
+fn hn_user(scope: ElementRef<'_>) -> Option<String> {
+    first(
+        scope,
+        r#".hnuser, .comhead a[href^="user?id="], .subtext a[href^="user?id="], .subline a[href^="user?id="]"#,
+    )
+    .map(text_of)
+}
+
 /// A comment's header (`**user** · [date](permalink) · points`) and text,
 /// or `None` for a deleted comment without either.
 fn comment(container: ElementRef<'_>, site: &Url, linked: bool) -> Result<Option<Vec<String>>> {
-    let user = first(container, ".hnuser").map(text_of);
+    let user = hn_user(container);
     let age = first(container, ".age");
     let mut header = Vec::new();
     if let Some(user) = &user {
@@ -199,7 +209,12 @@ fn item(document: &Html, item: ElementRef<'_>, site: &Url) -> Result<Announcemen
         {
             blocks.push(format!("[{url}]({url})"));
         }
-        if let Some(user) = first(item, ".subtext .hnuser, .subline .hnuser").map(text_of) {
+        if let Some(user) = first(
+            item,
+            r#".subtext .hnuser, .subline .hnuser, .subtext a[href^="user?id="], .subline a[href^="user?id="]"#,
+        )
+        .map(text_of)
+        {
             metadata.insert("author".into(), user.into());
         }
         if let Some(day) = first(item, ".subtext .age, .subline .age").and_then(date) {
@@ -215,7 +230,7 @@ fn item(document: &Html, item: ElementRef<'_>, site: &Url) -> Result<Announcemen
             }
         }
     } else if let Some(lines) = comment(item, site, false)? {
-        let user = first(item, ".hnuser").map(text_of);
+        let user = hn_user(item);
         let text = first(item, ".commtext").map(text_of).unwrap_or_default();
         if let Some(user) = &user {
             metadata.insert("author".into(), user.clone().into());
@@ -277,7 +292,7 @@ fn listing(document: &Html, site: &Url) -> Option<Announcement> {
             if let Some(score) = first(details, ".score").map(text_of) {
                 facts.push(escaped(&score));
             }
-            if let Some(user) = first(details, ".hnuser").map(text_of) {
+            if let Some(user) = first(details, r#".hnuser, a[href^="user?id="]"#).map(text_of) {
                 facts.push(format!("by {}", escaped(&user)));
             }
             if let Some((label, href)) = details.select(&selector("a[href]")).find_map(|anchor| {
@@ -506,5 +521,27 @@ mod tests {
         assert!(page(&document, Some(&site)).unwrap().is_some());
         let profile = Html::parse_document("<table><tr><td>user: a</td></tr></table>");
         assert!(page(&profile, Some(&site)).unwrap().is_none());
+    }
+
+    #[test]
+    fn live_hn_comments_without_hnuser_class_preserve_author_names() {
+        let html = r#"<table id="hnmain"><tr><td><table class="fatitem">
+            <tr class="athing" id="100"><td class="title"><span class="titleline"><a href="https://example.com/post">Show HN: Fast Parser</a></span></td></tr>
+            <tr><td class="subtext"><span class="subline"><span class="score">42 points</span> by <a href="user?id=builder">builder</a> <span class="age" title="2026-12-20T10:00:00"><a href="item?id=100">2 hours ago</a></span></span></td></tr>
+        </table><table class="comment-tree">
+            <tr class="athing comtr" id="101"><td><table><tr><td class="ind" indent="0"></td><td class="default">
+                <div class="comhead"><a href="user?id=doginasuit">doginasuit</a> <span class="age" title="2026-12-20T10:06:28"><a href="item?id=101">1 hour ago</a></span></div>
+                <div class="comment"><div class="commtext c00">Great work on the parser!</div></div>
+            </td></tr></table></td></tr>
+        </table></td></tr></table>"#;
+        let page = convert(html);
+        assert_eq!(page.metadata["author"], "builder");
+        assert!(
+            page.markdown.contains(
+                "**doginasuit** · [2026-12-20](https://news.ycombinator.com/item?id=101)"
+            ),
+            "missing commenter username without .hnuser class:\n{}",
+            page.markdown
+        );
     }
 }

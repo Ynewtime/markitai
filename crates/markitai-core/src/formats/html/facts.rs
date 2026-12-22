@@ -8,7 +8,7 @@
 //! of the conversion.
 
 use scraper::ElementRef;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::hash::{Hash, Hasher};
 
 /// What is kept of an element: whether it is hidden ([`super::is_hidden`]),
@@ -49,6 +49,9 @@ pub(super) fn position(id: impl Hash) -> usize {
 /// node, whether it is known and whether it holds.
 pub(super) struct Facts {
     cells: Vec<Cell<u8>>,
+    /// Lazily populated IDs of `role="tabpanel"` elements whose controlling
+    /// `role="tab"` has `aria-selected="false"` in a tablist with an active tab.
+    inactive_tabpanels: OnceCell<Vec<String>>,
     /// The tree's address, to check that every element asked about is one of
     /// its own.
     #[cfg(debug_assertions)]
@@ -65,9 +68,58 @@ impl Facts {
         }
         Self {
             cells: vec![Cell::new(0); tree.values().len()],
+            inactive_tabpanels: OnceCell::new(),
             #[cfg(debug_assertions)]
             tree: std::ptr::from_ref(tree).addr(),
         }
+    }
+
+    /// Whether `id` is referenced by an inactive `[role="tab"][aria-selected="false"][aria-controls]`
+    /// on a page that also has an active `[role="tab"][aria-selected="true"]`.
+    pub(super) fn is_inactive_tabpanel(&self, element: ElementRef<'_>, id: &str) -> bool {
+        let ids = self.inactive_tabpanels.get_or_init(|| {
+            let mut has_active = false;
+            let mut inactive = Vec::new();
+            let Some(root) = ElementRef::wrap(element.tree().root())
+                .or_else(|| element.tree().root().children().find_map(ElementRef::wrap))
+            else {
+                return inactive;
+            };
+            for node in root.descendants().filter_map(ElementRef::wrap) {
+                let value = node.value();
+                if value.attrs.is_empty() {
+                    continue;
+                }
+                let mut is_tab = false;
+                let mut selected: Option<&str> = None;
+                let mut controls: Option<&str> = None;
+                for (key, val) in &value.attrs {
+                    if key.prefix.is_none() && key.ns.is_empty() {
+                        match &*key.local {
+                            "role" if val.trim().eq_ignore_ascii_case("tab") => is_tab = true,
+                            "aria-selected" => selected = Some(val.trim()),
+                            "aria-controls" => controls = Some(val.trim()),
+                            _ => {}
+                        }
+                    }
+                }
+                if !is_tab {
+                    continue;
+                }
+                if selected.is_some_and(|s| s.eq_ignore_ascii_case("true")) {
+                    has_active = true;
+                } else if selected.is_some_and(|s| s.eq_ignore_ascii_case("false"))
+                    && let Some(ctrl) = controls.filter(|c| !c.is_empty())
+                {
+                    inactive.push(ctrl.to_owned());
+                }
+            }
+            if !has_active {
+                inactive.clear();
+            }
+            inactive
+        });
+        ids.iter().any(|candidate| candidate == id)
     }
 
     /// Whether `fact` holds for `element`; `compute` says so the first time.

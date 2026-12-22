@@ -1017,42 +1017,44 @@ fn block_tag(name: &str) -> bool {
 }
 
 fn escaped_text(value: &str, output: &mut Out) {
-    // A soft hyphen (U+00AD) marks where a browser may break a word; it shows
-    // nothing on an unbroken line, and in Markdown text it would split the
-    // word for search and comparison.
+    // A soft hyphen (U+00AD = UTF-8 [0xC2, 0xAD]) marks where a browser may break a word.
     let unhyphenated;
-    let value = if value.contains('\u{ad}') {
+    let value = if memchr::memchr(0xC2, value.as_bytes()).is_some() && value.contains('\u{ad}') {
         unhyphenated = value.replace('\u{ad}', "");
         unhyphenated.as_str()
     } else {
         value
     };
+    let bytes = value.as_bytes();
+    let Some(first_nl) = memchr::memchr2(b'\n', b'\r', bytes) else {
+        output.text(value);
+        return;
+    };
     // HTML source line boundaries remain soft Markdown line breaks. The marker
     // prevents the renderer from collapsing them with ordinary inline spaces.
     let mut start = 0;
-    for (index, ch) in value.char_indices() {
-        if ch == '\n' || ch == '\r' {
-            let segment = &value[start..index];
-            // The first segment can follow an inline element. Its leading
-            // space separates words; only subsequent segments contain source
-            // indentation following a line boundary.
-            output.text(if start == 0 {
-                segment.trim_end_matches([' ', '\t'])
-            } else {
-                segment.trim_matches([' ', '\t'])
-            });
-            if !output.soft_break {
-                output.start(SOFT_BREAK);
-                output.end(SOFT_BREAK);
-            }
-            start = index + ch.len_utf8();
+    let mut pos = first_nl;
+    loop {
+        let segment = &value[start..pos];
+        // The first segment can follow an inline element. Its leading
+        // space separates words; only subsequent segments contain source
+        // indentation following a line boundary.
+        output.text(if start == 0 {
+            segment.trim_end_matches([' ', '\t'])
+        } else {
+            segment.trim_matches([' ', '\t'])
+        });
+        if !output.soft_break {
+            output.start(SOFT_BREAK);
+            output.end(SOFT_BREAK);
         }
+        start = pos + 1;
+        let Some(rel) = memchr::memchr2(b'\n', b'\r', &bytes[start..]) else {
+            break;
+        };
+        pos = start + rel;
     }
-    output.text(if start > 0 {
-        value[start..].trim_start_matches([' ', '\t'])
-    } else {
-        value
-    });
+    output.text(value[start..].trim_start_matches([' ', '\t']));
 }
 
 fn hidden_inline_style(style: &str) -> bool {
@@ -2213,6 +2215,7 @@ struct Footnote<'a> {
 struct Footnotes<'a> {
     facts: &'a Facts,
     prune_chrome: bool,
+    wikipedia: bool,
     definitions: Vec<Footnote<'a>>,
     /// Keys of all elements registered as definition roots for O(depth) containment checks.
     def_nodes: HashSet<usize>,
@@ -2269,8 +2272,12 @@ impl<'a> Footnotes<'a> {
 
     /// An in-page table of contents or page furniture of a full page.
     fn left_out(&self, element: ElementRef<'_>) -> bool {
+        if self.contents.is_empty() && self.furniture.is_empty() {
+            return false;
+        }
         let key = element_key(element);
-        self.contents.contains(&key) || self.furniture.contains(&key)
+        (!self.contents.is_empty() && self.contents.contains(&key))
+            || (!self.furniture.is_empty() && self.furniture.contains(&key))
     }
 
     /// The element or a block around it is left out.
@@ -2296,13 +2303,14 @@ impl<'a> Footnotes<'a> {
             .any(|parent| self.def_nodes.contains(&element_key(parent)))
     }
 
-    fn collect(
+    fn collect_ext(
         root: ElementRef<'a>,
         document: ElementRef<'a>,
         base: Option<&Url>,
         prune_chrome: bool,
         facts: &'a Facts,
         landmarks: Option<&Landmarks<'a>>,
+        wikipedia: bool,
     ) -> Self {
         // A saved page's own address stands for the missing one: links resolve
         // against it, and it names the page's host.
@@ -2314,6 +2322,7 @@ impl<'a> Footnotes<'a> {
         let mut notes = Self {
             facts,
             prune_chrome,
+            wikipedia,
             definitions: Vec::new(),
             def_nodes: HashSet::new(),
             references: HashMap::new(),
@@ -2328,7 +2337,7 @@ impl<'a> Footnotes<'a> {
             } else {
                 HashSet::new()
             },
-            furniture: if prune_chrome {
+            furniture: if prune_chrome && !wikipedia {
                 let title = landmarks
                     .and_then(|lm| lm.title)
                     .or_else(|| {
@@ -2420,17 +2429,28 @@ impl<'a> Footnotes<'a> {
                             .collect()
                     }
                 };
-                furniture::beside_body(facts, root, title.as_deref(), &meta_authors)
-                    .into_iter()
-                    .chain(meta_blocks)
-                    .chain(trailing)
-                    .chain(furniture::trailing_picks(
-                        root,
-                        base.or(saved.as_ref().map(|(url, _)| url)),
-                    ))
-                    .chain(quoted_mail)
-                    .map(element_key)
-                    .collect()
+                let meta_site = if let Some(lm) = landmarks {
+                    meta(&lm.metas, &["og:site_name", "application-name"])
+                } else {
+                    None
+                };
+                furniture::beside_body(
+                    facts,
+                    root,
+                    title.as_deref(),
+                    meta_site.as_deref(),
+                    &meta_authors,
+                )
+                .into_iter()
+                .chain(meta_blocks)
+                .chain(trailing)
+                .chain(furniture::trailing_picks(
+                    root,
+                    base.or(saved.as_ref().map(|(url, _)| url)),
+                ))
+                .chain(quoted_mail)
+                .map(element_key)
+                .collect()
             } else {
                 HashSet::new()
             },
@@ -2473,6 +2493,7 @@ impl<'a> Footnotes<'a> {
                 let self_ok = !notes.left_out(node)
                     && !facts.hidden(node)
                     && !(prune_chrome && article::excluded(facts, node))
+                    && !(wikipedia && sites::publishers::is_wikipedia_chrome(node))
                     && !boxes::left_out(node);
                 chain.push((pos, self_ok));
                 if !self_ok {
@@ -2492,7 +2513,13 @@ impl<'a> Footnotes<'a> {
         while let Some(element) = scan_stack.pop() {
             let value = element.value();
             let tag = value.name();
-            if matches!(tag, "math" | "svg" | "script" | "style") {
+            if matches!(tag, "math" | "svg" | "script" | "style" | "pre")
+                || notes.left_out(element)
+                || facts.hidden(element)
+                || (prune_chrome && article::excluded(facts, element))
+                || (wikipedia && sites::publishers::is_wikipedia_chrome(element))
+                || boxes::left_out(element)
+            {
                 continue;
             }
             scan_stack.extend(element.children().rev().filter_map(ElementRef::wrap));
@@ -2599,7 +2626,10 @@ impl<'a> Footnotes<'a> {
         let mut doc_stack = vec![document];
         while let Some(el) = doc_stack.pop() {
             elements.push(el);
-            if !matches!(el.value().name(), "math" | "svg" | "script" | "style") {
+            if !matches!(
+                el.value().name(),
+                "math" | "svg" | "script" | "style" | "pre"
+            ) {
                 doc_stack.extend(el.children().rev().filter_map(ElementRef::wrap));
             }
         }
@@ -3366,26 +3396,37 @@ fn serialize_clean(
     depth: usize,
     notes: &Footnotes<'_>,
     definition: bool,
+    in_code: bool,
 ) -> Result<()> {
+    let value = element.value();
+    let name = value.name();
+    let has_attrs = !value.attrs.is_empty();
     // As in the reference, callouts are canonicalized before hidden and chrome
     // removal: a collapsed body is content; hidden elements inside it are not.
-    let callout = callouts::detect(element);
+    let callout =
+        if name == "aside" || (has_attrs && matches!(name, "div" | "blockquote" | "section")) {
+            callouts::detect(element)
+        } else {
+            None
+        };
     if callout.is_none()
         && (notes.facts.hidden(element)
-            || (notes.prune_chrome && article::excluded(notes.facts, element)))
+            || (notes.prune_chrome && article::excluded(notes.facts, element))
+            || (notes.wikipedia && sites::publishers::is_wikipedia_chrome(element)))
         && !(definition && depth == 0)
     {
         return Ok(());
     }
-    if callouts::replaced_title(element) {
+    if has_attrs && callouts::replaced_title(element) {
         return Ok(());
     }
     // A spacer, tracking pixel or icon carries no content on a page; an
     // emoji drawn as an image keeps its character.
-    if notes.prune_chrome && semantic::header_padding(element) {
+    if notes.prune_chrome && matches!(name, "img" | "br") && semantic::header_padding(element) {
         return Ok(());
     }
     if notes.prune_chrome
+        && matches!(name, "img" | "svg")
         && let Some(kept) = small_image(element)
     {
         escaped_text(&kept, output);
@@ -3397,6 +3438,7 @@ fn serialize_clean(
         return Ok(());
     }
     if !(definition && depth == 0)
+        && !notes.references.is_empty()
         && let Some(number) = notes.references.get(&key)
     {
         let visible_text = element
@@ -3410,7 +3452,7 @@ fn serialize_clean(
                     .filter_map(ElementRef::wrap)
                     .take_while(|parent| *parent != element)
                     .any(|parent| {
-                        notes.removed.contains(&element_key(parent))
+                        (!notes.removed.is_empty() && notes.removed.contains(&element_key(parent)))
                             || !visible_reference(notes.facts, parent, notes.prune_chrome)
                     }))
                 .then_some(&**text)
@@ -3425,8 +3467,8 @@ fn serialize_clean(
         escaped_text(&visible_text[end..], output);
         return Ok(());
     }
-    if (notes.removed.contains(&key) && !(definition && depth == 0))
-        || (definition && notes.markers.contains(&key))
+    if (!notes.removed.is_empty() && notes.removed.contains(&key) && !(definition && depth == 0))
+        || (definition && !notes.markers.is_empty() && notes.markers.contains(&key))
     {
         return Ok(());
     }
@@ -3465,17 +3507,17 @@ fn serialize_clean(
     }
     // Code below the depth limit, read before anything is written, is kept
     // as plain text like any other content that deep.
-    match code::render(element, output, depth) {
-        Ok(true) => return Ok(()),
-        Ok(false) => {}
-        Err(_) => {
-            escaped_text(&flat_text(element), output);
-            FLATTENED.with(|flattened| flattened.set(true));
-            return Ok(());
+    if matches!(name, "pre" | "code" | "table" | "div" | "figure") || has_attrs {
+        match code::render(element, output, depth) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(_) => {
+                escaped_text(&flat_text(element), output);
+                FLATTENED.with(|flattened| flattened.set(true));
+                return Ok(());
+            }
         }
     }
-    let value = element.value();
-    let name = value.name();
     // Document metadata in the body (MediaWiki's TemplateStyles `link` beside
     // every inline template, microdata `meta`) draws nothing, and htmd, which
     // follows CommonMark's HTML blocks, would end the paragraph at it.
@@ -3491,14 +3533,10 @@ fn serialize_clean(
     if matches!(name, "div" | "span") && code::repeats_language(element) {
         return Ok(());
     }
-    if duplicate_math_preview(element) {
+    if has_attrs && duplicate_math_preview(element) {
         return Ok(());
     }
-    let in_code = element
-        .ancestors()
-        .filter_map(ElementRef::wrap)
-        .any(|ancestor| matches!(ancestor.value().name(), "pre" | "code"));
-    if !in_code {
+    if !in_code && (name == "math" || has_attrs) {
         match math_expression(element) {
             Ok(Some((latex, block))) => {
                 emit_math(&latex, block, output);
@@ -3515,7 +3553,10 @@ fn serialize_clean(
     }
     // Preserve embedded YouTube/Vimeo/Bilibili videos (`<lite-youtube>` and video `<iframe>`s)
     // as clean links before `boxes::left_out` drops generic/ad iframes.
-    if !in_code && let Some((label, embed_url)) = video_embed_link(element, base) {
+    if !in_code
+        && matches!(name, "iframe" | "lite-youtube")
+        && let Some((label, embed_url)) = video_embed_link(element, base)
+    {
         output.start("p");
         output.start("a");
         output.attribute("href", &embed_url);
@@ -3526,12 +3567,19 @@ fn serialize_clean(
     }
     // Merge decorative drop-cap letters (`<span class="dropcap">T</span>he`) inline
     // so they stay attached to the opening word instead of splitting or adding spaces.
-    if !in_code && let Some(letter) = drop_cap_letter(element) {
+    if !in_code
+        && has_attrs
+        && matches!(name, "span" | "div")
+        && let Some(letter) = drop_cap_letter(element)
+    {
         escaped_text(&letter, output);
         return Ok(());
     }
     // A task list's checkbox is its item's `[x]` or `[ ]`.
-    if let Some(checked) = boxes::task_checkbox(element) {
+    if name == "input"
+        && has_attrs
+        && let Some(checked) = boxes::task_checkbox(element)
+    {
         output.start("markitai-task");
         output.attribute("data-checked", if checked { "true" } else { "false" });
         output.end("markitai-task");
@@ -3564,6 +3612,9 @@ fn serialize_clean(
                 media_link(element, base, notes, output);
                 return Ok(());
             }
+            "figcaption" if is_duplicate_figcaption(element, notes) => {
+                return Ok(());
+            }
             "svg" => {
                 // A chart or diagram in a block of its own is kept as a
                 // drawing; an icon or a drawing inside a line, its text.
@@ -3584,7 +3635,7 @@ fn serialize_clean(
         }
     }
     // A quotation's footer is its attribution, written `— Name`.
-    if boxes::quote_attribution(element) {
+    if (name == "footer" || has_attrs) && boxes::quote_attribution(element) {
         output.start("p");
         if !boxes::opens_with_dash(&plain(element)) {
             output.text("— ");
@@ -3621,7 +3672,10 @@ fn serialize_clean(
             };
         }
     }
-    if !in_code && let Some(&(id, inline_anchor)) = notes.anchors.get(&key) {
+    if !in_code
+        && !notes.anchors.is_empty()
+        && let Some(&(id, inline_anchor)) = notes.anchors.get(&key)
+    {
         if inline_anchor {
             semantic::inline_anchor(id, output);
         } else {
@@ -3695,7 +3749,7 @@ fn serialize_clean(
     if styled_code {
         output.start("pre");
     }
-    if notes.block_links.contains(&key) {
+    if !notes.block_links.is_empty() && notes.block_links.contains(&key) {
         return serialize_children(
             element,
             name,
@@ -3709,11 +3763,12 @@ fn serialize_clean(
         );
     }
     if name == "ol" && !in_code {
-        return serialize_ordered_list(element, base, output, depth, notes, definition);
+        return serialize_ordered_list(element, base, output, depth, notes, definition, in_code);
     }
     let serialized_name = if definition && depth == 0 && name == "li" {
         "div"
     } else if !in_code
+        && !value.attrs.is_empty()
         && let Some(mapped) = aria_semantic_tag(element)
             .or_else(|| data_as_tag(element))
             .or_else(|| block_span_tag(element))
@@ -3722,6 +3777,30 @@ fn serialize_clean(
     } else {
         name
     };
+    // Parsoid MediaWiki wraps sections in `<section data-mw-section-id="...">`;
+    // unwrap them transparently when rendering Wikimedia pages in-tree.
+    if notes.wikipedia
+        && name == "section"
+        && has_attrs
+        && value.attribute("data-mw-section-id").is_some()
+    {
+        return serialize_children(
+            element, name, in_code, None, base, output, depth, notes, definition,
+        );
+    }
+    // Unwrap neutral inline `<span>` elements directly: htmd treats `<span>` as
+    // a transparent pass-through, so skipping `start("span")`/`end("span")`
+    // avoids tens of thousands of TreeWriter DOM allocations on token-dense pages.
+    if serialized_name == "span"
+        && !in_code
+        && !definition
+        && (notes.link_targets.is_empty() || !notes.link_targets.contains_key(&key))
+        && !screen_reader_label(element)
+    {
+        return serialize_children(
+            element, name, in_code, None, base, output, depth, notes, definition,
+        );
+    }
     output.start(serialized_name);
     if name == "time"
         && let Some(date) = value.attribute("datetime")
@@ -3742,41 +3821,83 @@ fn serialize_clean(
     } else {
         None
     };
-    for attribute in [
-        "href", "src", "alt", "title", "colspan", "rowspan", "start", "class", "id",
-    ] {
-        let raw = if attribute == "src" && name == "img" {
-            src
-        } else if attribute == "alt" && img_alt_fallback.is_some() {
-            img_alt_fallback.as_deref()
-        } else {
-            value.attribute(attribute)
-        };
-        if let Some(raw) = raw {
-            let normalized = if attribute == "src" && name == "img" {
-                image_source(raw, base)
-            } else if attribute == "href" && base.is_none() {
-                saved_page_link(raw, notes.link_base.as_ref())
-            } else if matches!(attribute, "href" | "src") {
-                safe_url(raw, base)
-            } else {
-                Some(raw.to_owned())
-            };
-            if let Some(normalized) = normalized {
-                output.attribute(attribute, &normalized);
+    if name == "img" {
+        if let Some(raw) = src
+            && let Some(normalized) = image_source(raw, base)
+        {
+            output.attribute("src", &normalized);
+        }
+        if let Some(alt) = img_alt_fallback.as_deref() {
+            output.attribute("alt", alt);
+        }
+    }
+    if !value.attrs.is_empty() {
+        let mut seen = 0u16;
+        for (attr_key, attr_val) in &value.attrs {
+            if attr_key.prefix.is_some() || !attr_key.ns.is_empty() {
+                continue;
+            }
+            let raw: &str = attr_val;
+            match &*attr_key.local {
+                "href" if seen & 1 == 0 => {
+                    seen |= 1;
+                    let normalized = if base.is_none() {
+                        saved_page_link(raw, notes.link_base.as_ref())
+                    } else {
+                        safe_url(raw, base)
+                    };
+                    if let Some(normalized) = normalized {
+                        output.attribute("href", &normalized);
+                    }
+                }
+                "src" if name != "img" && seen & 2 == 0 => {
+                    seen |= 2;
+                    if let Some(normalized) = safe_url(raw, base) {
+                        output.attribute("src", &normalized);
+                    }
+                }
+                "alt" if !(name == "img" && img_alt_fallback.is_some()) && seen & 4 == 0 => {
+                    seen |= 4;
+                    output.attribute("alt", raw);
+                }
+                "title" if seen & 8 == 0 => {
+                    seen |= 8;
+                    output.attribute("title", raw);
+                }
+                "colspan" if seen & 16 == 0 => {
+                    seen |= 16;
+                    output.attribute("colspan", raw);
+                }
+                "rowspan" if seen & 32 == 0 => {
+                    seen |= 32;
+                    output.attribute("rowspan", raw);
+                }
+                "start" if seen & 64 == 0 => {
+                    seen |= 64;
+                    output.attribute("start", raw);
+                }
+                "class" if matches!(serialized_name, "code" | "pre") && seen & 128 == 0 => {
+                    seen |= 128;
+                    output.attribute("class", raw);
+                }
+                _ => {}
             }
         }
     }
-    let text_marker = if definition && depth == 0 {
+    let text_marker = if definition && depth == 0 && !notes.text_markers.is_empty() {
         notes.text_markers.get(&key).map(String::as_str)
     } else {
         None
     };
-    let link = notes
-        .link_targets
-        .get(&key)
-        .and_then(|anchor| anchor.value().attribute("href"))
-        .and_then(|href| safe_url(href, base));
+    let link = if notes.link_targets.is_empty() {
+        None
+    } else {
+        notes
+            .link_targets
+            .get(&key)
+            .and_then(|anchor| anchor.value().attribute("href"))
+            .and_then(|href| safe_url(href, base))
+    };
     if let Some(link) = &link {
         output.start("a");
         output.attribute("href", link);
@@ -3839,6 +3960,7 @@ fn serialize_ordered_list(
     depth: usize,
     notes: &Footnotes<'_>,
     definition: bool,
+    in_code: bool,
 ) -> Result<()> {
     const MAX_OL_START: i64 = 999_999_999;
     let value = element.value();
@@ -3893,10 +4015,26 @@ fn serialize_ordered_list(
                     open_ol(output, rendered, first_run);
                     first_run = false;
                 }
-                serialize_clean(child_el, base, output, depth + 1, notes, definition)?;
+                serialize_clean(
+                    child_el,
+                    base,
+                    output,
+                    depth + 1,
+                    notes,
+                    definition,
+                    in_code,
+                )?;
                 open_expected = Some(ordinal.saturating_add(1));
             } else {
-                serialize_clean(child_el, base, output, depth + 1, notes, definition)?;
+                serialize_clean(
+                    child_el,
+                    base,
+                    output,
+                    depth + 1,
+                    notes,
+                    definition,
+                    in_code,
+                )?;
             }
         } else if let scraper::Node::Text(text) = child.value()
             && !text.trim().is_empty()
@@ -4166,6 +4304,9 @@ fn blank_paragraph(element: ElementRef<'_>) -> bool {
 /// Extract a canonical video link from `<lite-youtube>` or embedded YouTube/Vimeo/Bilibili `<iframe>`.
 fn video_embed_link(element: ElementRef<'_>, base: Option<&Url>) -> Option<(String, String)> {
     let tag = element.value().name();
+    if !matches!(tag, "lite-youtube" | "iframe") {
+        return None;
+    }
     let title = element
         .value()
         .attribute("title")
@@ -4512,6 +4653,37 @@ pub(super) fn screen_reader_label(element: ElementRef<'_>) -> bool {
     let Some(classes) = element.value().attribute("class") else {
         return false;
     };
+    if classes.len() < 6 {
+        return false;
+    }
+    let bytes = classes.as_bytes();
+    let contains_ci = |needle: &[u8]| -> bool {
+        if bytes.len() < needle.len() {
+            return false;
+        }
+        let lo = needle[0].to_ascii_lowercase();
+        let hi = needle[0].to_ascii_uppercase();
+        let limit = bytes.len() - needle.len() + 1;
+        let mut i = 0;
+        while i < limit {
+            let Some(rel) = memchr::memchr2(lo, hi, &bytes[i..limit]) else {
+                return false;
+            };
+            let p = i + rel;
+            if bytes[p..p + needle.len()].eq_ignore_ascii_case(needle) {
+                return true;
+            }
+            i = p + 1;
+        }
+        false
+    };
+    if !(contains_ci(b"sr-only")
+        || contains_ci(b"sronly")
+        || contains_ci(b"visually")
+        || contains_ci(b"screen-reader"))
+    {
+        return false;
+    }
     classes.split_ascii_whitespace().any(|class| {
         [
             "visually-hidden",
@@ -4665,6 +4837,35 @@ fn media_link(
     if alone {
         output.end("p");
     }
+}
+
+/// Skip duplicate responsive `<figcaption>` copies (e.g. mobile overlay +
+/// desktop inline caption inside the same `<figure>` with identical text).
+#[inline(never)]
+fn is_duplicate_figcaption(element: ElementRef<'_>, notes: &Footnotes<'_>) -> bool {
+    let Some(figure) = element
+        .ancestors()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .find(|anc| anc.value().name() == "figure")
+    else {
+        return false;
+    };
+    let mut prior = None;
+    for node in figure.descendants().filter_map(ElementRef::wrap) {
+        if node.id() == element.id() {
+            break;
+        }
+        if node.value().name() == "figcaption" && !element_skipped(node, notes) {
+            prior = Some(node);
+            break;
+        }
+    }
+    let Some(first_cap) = prior else {
+        return false;
+    };
+    let cur_text = plain(element);
+    !cur_text.is_empty() && cur_text == plain(first_cap)
 }
 
 /// Whether an embedded object (a drawing, a video) stands in a block of its
@@ -4962,6 +5163,9 @@ fn serialize_table(
 ) -> Result<bool> {
     const MAX_COLUMNS: usize = 256;
     let (caption, mut rows) = table_rows(table);
+    if notes.wikipedia {
+        rows.retain(|(row, _)| !sites::publishers::is_wikipedia_chrome(*row));
+    }
     if notes.prune_chrome
         && !definition
         && !table
@@ -4989,7 +5193,10 @@ fn serialize_table(
             definition,
         )
     };
-    if let Some(caption) = caption.filter(|caption| !is_hidden(*caption)) {
+    if let Some(caption) = caption.filter(|caption| {
+        !is_hidden(*caption)
+            && !(notes.wikipedia && sites::publishers::is_wikipedia_chrome(*caption))
+    }) {
         output.start("p");
         children(caption, output)?;
         output.end("p");
@@ -5233,7 +5440,15 @@ fn serialize_children(
                     continue;
                 }
             }
-            serialize_clean(child_el, base, output, depth + 1, notes, definition)?;
+            serialize_clean(
+                child_el,
+                base,
+                output,
+                depth + 1,
+                notes,
+                definition,
+                preformatted,
+            )?;
         } else if let scraper::Node::Text(text) = child.value() {
             let text = if let Some(prefix) = text_marker
                 && let Some(rest) = text.strip_prefix(prefix)
@@ -5332,13 +5547,42 @@ fn render_with_footnotes<'a>(
     facts: &Facts,
     landmarks: Option<&Landmarks<'a>>,
 ) -> Result<String> {
-    let notes = Footnotes::collect(root, document, base, prune_chrome, facts, landmarks);
-    let mut markdown =
-        render_cleaned(&|output| serialize_clean(root, base, output, 0, &notes, false))?;
+    render_with_footnotes_ext(root, document, base, prune_chrome, facts, landmarks, false)
+}
+
+fn render_with_footnotes_ext<'a>(
+    root: ElementRef<'a>,
+    document: ElementRef<'a>,
+    base: Option<&Url>,
+    prune_chrome: bool,
+    facts: &Facts,
+    landmarks: Option<&Landmarks<'a>>,
+    wikipedia: bool,
+) -> Result<String> {
+    let notes = Footnotes::collect_ext(
+        root,
+        document,
+        base,
+        prune_chrome,
+        facts,
+        landmarks,
+        wikipedia,
+    );
+    let root_in_code = root
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .any(|ancestor| matches!(ancestor.value().name(), "pre" | "code"));
+    let mut markdown = render_cleaned(&|output| {
+        serialize_clean(root, base, output, 0, &notes, false, root_in_code)
+    })?;
     for (index, note) in notes.definitions.iter().enumerate() {
         let content = render_cleaned(&|output| {
             for node in &note.nodes {
-                serialize_clean(*node, base, output, 0, &notes, true)?;
+                let node_in_code = node
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|ancestor| matches!(ancestor.value().name(), "pre" | "code"));
+                serialize_clean(*node, base, output, 0, &notes, true, node_in_code)?;
             }
             Ok(())
         })?;
@@ -6754,13 +6998,16 @@ pub(super) fn fragment(source: &str) -> Result<String> {
 /// attach that markup, while a static parser leaves it inert. Other templates
 /// are unchanged.
 fn flatten_shadow_roots(source: &str) -> std::borrow::Cow<'_, str> {
-    static MENTION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static OPENING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    // The word in any ASCII case, found by the regex engine's literal
-    // search: several times faster than comparing every ten bytes of a page.
-    let mention =
-        MENTION.get_or_init(|| regex::Regex::new("(?i-u)shadowroot").expect("static pattern"));
-    if !mention.is_match(source) {
+    static SHADOW_RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    // Single-pass ASCII case-insensitive byte scan for any casing of `"shadowroot"`
+    // (including mixed-case `ShadowRootMode`).
+    let has_shadowroot = SHADOW_RE
+        .get_or_init(|| {
+            regex::bytes::Regex::new(r"(?i-u)shadowroot").expect("static shadowroot regex")
+        })
+        .is_match(source.as_bytes());
+    if !has_shadowroot {
         return std::borrow::Cow::Borrowed(source);
     }
     let opening = OPENING.get_or_init(|| {
@@ -7511,12 +7758,42 @@ fn local_html(source: &str) -> Result<Document> {
         .split_once('<')
         .and_then(|(_, start)| start.split(['>', ' ', '\t', '\n', '\r']).next())
         .is_some_and(|tag| tag.eq_ignore_ascii_case("article") || tag.eq_ignore_ascii_case("main"));
-    from_tree(parse::document(&flatten_shadow_roots(source)), None, bare)
+    from_tree(
+        parse::document_for_extraction(&flatten_shadow_roots(source)),
+        None,
+        bare,
+    )
 }
 
 pub fn extract_html(source: &str, base_url: Option<&str>) -> Result<Document> {
+    if let Some(base) = base_url.and_then(|value| Url::parse(value).ok()) {
+        if let Some(reading) = sites::youtube::try_extract_raw(source, &base)
+            && let Some(page) = reading.page
+            && let Ok(mut converted) = from_site_page(&page, base_url)
+            && !converted.markdown.trim().is_empty()
+        {
+            converted.metadata.extend(reading.metadata);
+            return Ok(converted);
+        }
+        if let Some(gh) = github::try_extract_issue_raw(source, &base)?
+            && !gh.markdown.trim().is_empty()
+        {
+            let mut metadata = gh.metadata;
+            metadata.insert("source".into(), base.as_str().into());
+            if let Some(host) = base.host_str() {
+                metadata.insert("domain".into(), host.into());
+            }
+            metadata.insert("word_count".into(), count_words(&gh.markdown).into());
+            metadata.insert("converter".into(), "native-html".into());
+            return Ok(Document {
+                markdown: gh.markdown,
+                metadata,
+                ..Document::default()
+            });
+        }
+    }
     from_tree(
-        parse::document(&flatten_shadow_roots(source)),
+        parse::document_for_extraction(&flatten_shadow_roots(source)),
         base_url,
         false,
     )
@@ -7528,7 +7805,7 @@ pub fn extract_html(source: &str, base_url: Option<&str>) -> Result<Document> {
 pub(crate) fn checked_html(source: &str, base: &str, tree: Html) -> Result<Document> {
     let document = match flatten_shadow_roots(source) {
         std::borrow::Cow::Borrowed(_) => tree,
-        std::borrow::Cow::Owned(flat) => parse::document(&flat),
+        std::borrow::Cow::Owned(flat) => parse::document_for_extraction(&flat),
     };
     from_tree(document, Some(base), false)
 }
@@ -7579,8 +7856,82 @@ fn from_tree_inner(
         // The reader flattens nesting past MAX_DEPTH too; converting the page
         // it built starts the flag afresh, so its warning is carried over.
         let flattened = FLATTENED.with(|flattened| flattened.replace(false));
-        match reading.page {
-            Some(page) => {
+        match (reading.markdown, reading.in_tree, reading.page) {
+            (Some(markdown), _, _) if !markdown.trim().is_empty() => {
+                let mut metadata = reading.metadata;
+                if let Some(base) = &base {
+                    metadata
+                        .entry("source")
+                        .or_insert_with(|| base.as_str().into());
+                    if let Some(host) = base.host_str() {
+                        metadata.entry("domain").or_insert_with(|| host.into());
+                    }
+                    metadata
+                        .entry("word_count")
+                        .or_insert_with(|| count_words(&markdown).into());
+                }
+                metadata.insert("converter".into(), "native-html".into());
+                let mut warnings = Vec::new();
+                if flattened {
+                    warnings.push(flattened_warning());
+                }
+                return Ok(Document {
+                    markdown,
+                    metadata,
+                    warnings,
+                    ..Document::default()
+                });
+            }
+            (_, Some(in_tree), _) => {
+                let root_el = in_tree.root;
+                let facts = Facts::new(document.root_element());
+                if let Ok(raw_body) = render_with_footnotes_ext(
+                    root_el,
+                    document.root_element(),
+                    base.as_ref(),
+                    true,
+                    &facts,
+                    None,
+                    in_tree.wikipedia,
+                ) {
+                    let body = clean_markdown_edges(without_repeated_blocks(raw_body));
+                    if !body.trim().is_empty() {
+                        let mut markdown =
+                            String::with_capacity(body.len() + in_tree.title.len() + 8);
+                        let trimmed_title = in_tree.title.trim();
+                        if !trimmed_title.is_empty() && !body.starts_with("# ") {
+                            markdown.push_str("# ");
+                            markdown.push_str(trimmed_title);
+                            markdown.push_str("\n\n");
+                        }
+                        markdown.push_str(&body);
+                        let mut metadata = reading.metadata;
+                        if let Some(base) = &base {
+                            metadata
+                                .entry("source")
+                                .or_insert_with(|| base.as_str().into());
+                            if let Some(host) = base.host_str() {
+                                metadata.entry("domain").or_insert_with(|| host.into());
+                            }
+                            metadata
+                                .entry("word_count")
+                                .or_insert_with(|| count_words(&markdown).into());
+                        }
+                        metadata.insert("converter".into(), "native-html".into());
+                        let mut warnings = Vec::new();
+                        if flattened || FLATTENED.with(|f| f.replace(false)) {
+                            warnings.push(flattened_warning());
+                        }
+                        return Ok(Document {
+                            markdown,
+                            metadata,
+                            warnings,
+                            ..Document::default()
+                        });
+                    }
+                }
+            }
+            (_, _, Some(page)) => {
                 if let Ok(mut converted) = from_site_page(&page, base_url)
                     && !converted.markdown.trim().is_empty()
                 {
@@ -7592,33 +7943,9 @@ fn from_tree_inner(
                     return Ok(converted);
                 }
             }
-            None => site_metadata = reading.metadata,
+            _ => site_metadata = reading.metadata,
         }
     }
-    let facts = Facts::new(document.root_element());
-    let selected = if from_site_reader {
-        // Site readers emit `<body><article>...</article></body>`; grab `<article>`
-        // directly instead of rescanning the full tree with `article::select`.
-        document
-            .root_element()
-            .child_elements()
-            .find(|el| el.value().name() == "body")
-            .and_then(|body| {
-                let mut kids = body.child_elements();
-                match (kids.next(), kids.next()) {
-                    (Some(only), None) if only.value().name() == "article" => Some(only),
-                    _ => None,
-                }
-            })
-            .unwrap_or_else(|| article::select(&document, &facts))
-    } else {
-        article::select(&document, &facts)
-    };
-    let root = if bare {
-        fragment_with_text(selected).unwrap_or(selected)
-    } else {
-        selected
-    };
     let landmarks = Landmarks::read(&document);
     let mut metadata = Map::new();
     let jsonld = jsonld_documents(&landmarks.scripts);
@@ -7684,32 +8011,56 @@ fn from_tree_inner(
             metadata.insert("domain".into(), host.into());
         }
     }
-    let (markdown, cached_words) = if !from_site_reader
+    let (markdown, cached_words, widened_fragment) = if !from_site_reader
         && let Some(announcement) = structured_announcement(&landmarks, base.as_ref())?
     {
         metadata.extend(announcement.metadata);
-        (announcement.markdown, None)
+        (announcement.markdown, None, false)
     } else if !from_site_reader
         && let Some(note) = substack_note(&document, &landmarks, base.as_ref())?
     {
         metadata.extend(note.metadata);
-        (note.markdown, None)
+        (note.markdown, None, false)
     } else if !from_site_reader
         && let Some(post) = social::post(&document, &landmarks, base.as_ref())?
     {
         metadata.extend(post.metadata);
-        (post.markdown, None)
+        (post.markdown, None, false)
     } else if !from_site_reader
         && let Some(page) = hacker_news::page(&document, &landmarks, base.as_ref())?
     {
         metadata.extend(page.metadata);
-        (page.markdown, None)
+        (page.markdown, None, false)
     } else if !from_site_reader
         && let Some(gh) = github::page(&document, &landmarks, base.as_ref())?
     {
         metadata.extend(gh.metadata);
-        (gh.markdown, None)
+        (gh.markdown, None, false)
     } else {
+        let facts = Facts::new(document.root_element());
+        let selected = if from_site_reader {
+            // Site readers emit `<body><article>...</article></body>`; grab `<article>`
+            // directly instead of rescanning the full tree with `article::select`.
+            document
+                .root_element()
+                .child_elements()
+                .find(|el| el.value().name() == "body")
+                .and_then(|body| {
+                    let mut kids = body.child_elements();
+                    match (kids.next(), kids.next()) {
+                        (Some(only), None) if only.value().name() == "article" => Some(only),
+                        _ => None,
+                    }
+                })
+                .unwrap_or_else(|| article::select(&document, &facts))
+        } else {
+            article::select(&document, &facts)
+        };
+        let root = if bare {
+            fragment_with_text(selected).unwrap_or(selected)
+        } else {
+            selected
+        };
         let mut body = clean_markdown_edges(without_repeated_blocks(render_with_footnotes(
             root,
             document.root_element(),
@@ -7737,7 +8088,14 @@ fn from_tree_inner(
                 let relaxed = clean_markdown_edges(without_repeated_blocks(relaxed));
                 let relaxed_words = count_words(&relaxed);
                 let relaxed_non_link = non_link_word_count(&relaxed);
-                if relaxed_words >= (current_words * 2 + 40).max(40)
+                let relaxed_lower = relaxed.to_ascii_lowercase();
+                let body_lower = body.to_ascii_lowercase();
+                let introduced_docs_footer = (relaxed_lower.contains("was this page helpful")
+                    && !body_lower.contains("was this page helpful"))
+                    || (relaxed_lower.contains("help improve mdn")
+                        && !body_lower.contains("help improve mdn"));
+                if !introduced_docs_footer
+                    && relaxed_words >= (current_words * 2 + 40).max(40)
                     && relaxed_non_link >= (non_link_word_count(&body) * 2 + 40).max(40)
                     && looks_like_prose(&relaxed)
                 {
@@ -7812,7 +8170,7 @@ fn from_tree_inner(
             body.insert_str(0, &format!("{}\n\n", heading.trim()));
             known_words = None;
         }
-        (body, known_words)
+        (body, known_words, selected != root)
     };
     if markdown.is_empty() {
         return Err(Error::Conversion(
@@ -7827,7 +8185,7 @@ fn from_tree_inner(
     metadata.insert("converter".into(), "native-html".into());
     metadata.extend(site_metadata);
     let mut warnings = Vec::new();
-    if selected != root {
+    if widened_fragment {
         warnings.push("Kept unwrapped text beside the only content block in this local HTML fragment. Check the article boundaries.".into());
     }
     if FLATTENED.with(|flattened| flattened.replace(false)) {
@@ -12032,5 +12390,119 @@ not a heading inside code</code></pre>
                 doc.markdown
             );
         }
+    }
+
+    #[test]
+    fn duplicate_responsive_figcaption_is_emitted_once() {
+        let html = r#"<html><body><main><article>
+            <h1>Photo Essay</h1>
+            <figure>
+                <img src="https://example.com/photo.jpg" alt="Sunset over harbor">
+                <figcaption class="mobile-caption">Harbor at dusk. Photograph: Jane Doe</figcaption>
+                <figcaption class="desktop-caption">Harbor at dusk. Photograph: Jane Doe</figcaption>
+            </figure>
+            <p>A peaceful evening along the coastline.</p>
+        </article></main></body></html>"#;
+        let doc = extract_html(html, Some("https://example.com/essay")).unwrap();
+        assert_eq!(
+            doc.markdown
+                .matches("Harbor at dusk. Photograph: Jane Doe")
+                .count(),
+            1,
+            "duplicate figcaption should appear once:\n{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
+    fn raw_fast_paths_handle_youtube_and_github_issues_and_wikipedia_in_tree() {
+        // Served YouTube watch page fast path
+        let yt = r#"<html><head><title>Demo - YouTube</title></head><body>
+            <script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"abc123XYZ","title":"Fast Video","author":"Tech Channel","channelId":"UC99","shortDescription":"First line.\nSecond line.","viewCount":"999"},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-05-01T00:00:00Z"}}};</script>
+        </body></html>"#;
+        let yt_doc = extract_html(yt, Some("https://www.youtube.com/watch?v=abc123XYZ")).unwrap();
+        assert!(
+            yt_doc.markdown.starts_with("# Fast Video"),
+            "{}",
+            yt_doc.markdown
+        );
+        assert!(
+            yt_doc.markdown.contains("Tech Channel"),
+            "{}",
+            yt_doc.markdown
+        );
+        assert_eq!(yt_doc.metadata["video_id"], "abc123XYZ");
+
+        // Static SSR GitHub issue raw JSON fast path
+        let gh = r#"<html><body><script type="application/json" data-target="react-app.embeddedData">{"payload":{"issueViewerRoute":{"data":{"repository":{"issue":{"number":42,"title":"Parser speed","state":"OPEN","url":"https://github.com/org/repo/issues/42","createdAt":"2026-12-01T00:00:00Z","author":{"login":"octocat","profileUrl":"https://github.com/octocat"},"bodyHTML":"<p>Please speed up HTML extraction.</p>","timelineItems":{"nodes":[{"__typename":"IssueComment","id":"c1","url":"https://github.com/org/repo/issues/42#issuecomment-1","createdAt":"2026-12-02T00:00:00Z","author":{"login":"dev","profileUrl":"https://github.com/dev"},"bodyHTML":"<p>Done in Wave 6!</p>"}]}}}}}}}</script></body></html>"#;
+        let gh_doc = extract_html(gh, Some("https://github.com/org/repo/issues/42")).unwrap();
+        assert!(
+            gh_doc.markdown.contains("# Parser speed #42"),
+            "{}",
+            gh_doc.markdown
+        );
+        assert!(
+            gh_doc.markdown.contains("Please speed up HTML extraction."),
+            "{}",
+            gh_doc.markdown
+        );
+        assert!(
+            gh_doc.markdown.contains("Done in Wave 6!"),
+            "{}",
+            gh_doc.markdown
+        );
+
+        // In-tree Wikipedia path preserves headings and upgrades 2x srcset images
+        let wiki = r#"<html><head><title>Rust - Wikipedia</title></head><body>
+            <h1 id="firstHeading">Rust</h1>
+            <div id="mw-content-text"><div class="mw-parser-output">
+                <section data-mw-section-id="0">
+                    <p>Rust is a systems programming language.</p>
+                    <img src="//upload.wikimedia.org/wikipedia/commons/thumb/a/a1/Rust.png/220px-Rust.png" srcset="//upload.wikimedia.org/wikipedia/commons/thumb/a/a1/Rust.png/440px-Rust.png 2x" alt="Rust logo">
+                </section>
+                <section data-mw-section-id="1">
+                    <h2>History<span class="mw-editsection">[edit]</span></h2>
+                    <p>Rust began as a personal project.</p>
+                </section>
+                <div class="navbox"><a href="/wiki/Other">Navbox noise</a></div>
+            </div></div>
+        </body></html>"#;
+        let wiki_doc = extract_html(wiki, Some("https://en.wikipedia.org/wiki/Rust")).unwrap();
+        assert!(
+            wiki_doc.markdown.starts_with("# Rust"),
+            "{}",
+            wiki_doc.markdown
+        );
+        assert!(
+            wiki_doc.markdown.contains("## History"),
+            "{}",
+            wiki_doc.markdown
+        );
+        assert!(
+            wiki_doc.markdown.contains("440px-Rust.png"),
+            "{}",
+            wiki_doc.markdown
+        );
+        assert!(
+            !wiki_doc.markdown.contains("Navbox noise"),
+            "{}",
+            wiki_doc.markdown
+        );
+        assert!(
+            !wiki_doc.markdown.contains("[edit]"),
+            "{}",
+            wiki_doc.markdown
+        );
+
+        // Mixed-case declarative shadow root (`ShadowRootMode`) must still be flattened.
+        let shadow = r#"<html><body><main><my-card><template ShadowRootMode="open"><p>Mixed-case shadow content survives.</p></template></my-card></main></body></html>"#;
+        let shadow_doc = extract_html(shadow, Some("https://example.com/shadow")).unwrap();
+        assert!(
+            shadow_doc
+                .markdown
+                .contains("Mixed-case shadow content survives."),
+            "{}",
+            shadow_doc.markdown
+        );
     }
 }

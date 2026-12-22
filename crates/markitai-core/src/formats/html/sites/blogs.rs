@@ -144,7 +144,7 @@ pub(super) fn jianshu(document: &Html) -> Option<Article> {
 /// of its keys does not matter. A page whose article is only in that state
 /// (the static markup has no article text yet) is read from the state's
 /// `widgetTitle`, `authorName` and `widgetContent`.
-pub(super) fn kr36(document: &Html) -> Option<Reading> {
+pub(super) fn kr36(document: &Html) -> Option<Reading<'static>> {
     let state = document
         .select(&super::super::selector("script"))
         .filter(|script| script.value().attr("src").is_none())
@@ -198,6 +198,8 @@ pub(super) fn kr36(document: &Html) -> Option<Reading> {
     let mut metadata = Map::new();
     metadata.insert("published".into(), published?.into());
     Some(Reading {
+        markdown: None,
+        in_tree: None,
         page: None,
         metadata,
     })

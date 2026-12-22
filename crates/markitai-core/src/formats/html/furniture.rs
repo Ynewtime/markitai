@@ -387,13 +387,21 @@ impl<'a> Region<'a> {
             let title = is_heading && plain;
             let plain = plain && !is_heading && !has_href;
             let (mut text, mut total, mut paragraphs) = (0, 0, 0);
-            for child in element.children() {
-                if let Node::Text(run) = child.value() {
-                    let words = super::count_words(run);
-                    total += words;
-                    if plain {
-                        text += words;
-                        paragraphs += usize::from(words >= MIN_PARAGRAPH);
+            if name == "pre" {
+                let words: usize = element.text().map(super::count_words).sum();
+                total = words;
+                if plain {
+                    text = words;
+                }
+            } else {
+                for child in element.children() {
+                    if let Node::Text(run) = child.value() {
+                        let words = super::count_words(run);
+                        total += words;
+                        if plain {
+                            text += words;
+                            paragraphs += usize::from(words >= MIN_PARAGRAPH);
+                        }
                     }
                 }
             }
@@ -435,11 +443,10 @@ impl<'a> Region<'a> {
                 inline,
             });
             let inline = inline || sentence_or_cell(element);
-            // MathML subtrees (`<mrow>`, `<mi>`, `<mo>`, `<msub>`, ...) can
-            // hold tens of thousands of nodes on scientific papers and are
-            // always kept atomically (`keep: true`); never scan them for
-            // page furniture.
-            if name != "math" {
+            // MathML and `<pre>` subtrees can hold tens of thousands of token
+            // nodes and are always kept atomically (`keep: true`); never scan
+            // them for page furniture.
+            if !matches!(name, "math" | "pre") {
                 stack.extend(
                     element
                         .children()
@@ -528,6 +535,7 @@ impl<'a> Region<'a> {
         facts: &Facts,
         chain: &[usize],
         authors: &[String],
+        allow_other_clusters: bool,
         found: &mut Vec<ElementRef<'a>>,
     ) -> HashSet<usize> {
         let mut pruned = HashSet::new();
@@ -562,6 +570,7 @@ impl<'a> Region<'a> {
                     region_total,
                     &authors_lower,
                     &h1_lower,
+                    allow_other_clusters,
                 ) {
                     pruned.insert(sib);
                     found.push(self.nodes[sib].element);
@@ -582,6 +591,7 @@ impl<'a> Region<'a> {
             region_total,
             &authors_lower,
             &h1_lower,
+            allow_other_clusters,
             &mut pruned,
             found,
         );
@@ -594,6 +604,7 @@ impl<'a> Region<'a> {
                 region_total,
                 &authors_lower,
                 &h1_lower,
+                allow_other_clusters,
                 &mut pruned,
                 found,
             );
@@ -611,6 +622,7 @@ impl<'a> Region<'a> {
         region_total: usize,
         authors_lower: &[String],
         h1_lower: &str,
+        allow_other_clusters: bool,
         pruned: &mut HashSet<usize>,
         found: &mut Vec<ElementRef<'a>>,
     ) {
@@ -630,6 +642,7 @@ impl<'a> Region<'a> {
                         region_total,
                         authors_lower,
                         h1_lower,
+                        allow_other_clusters,
                         pruned,
                         found,
                     );
@@ -662,6 +675,7 @@ impl<'a> Region<'a> {
                     region_total,
                     authors_lower,
                     h1_lower,
+                    allow_other_clusters,
                 )
             {
                 pruned.insert(child);
@@ -686,6 +700,7 @@ impl<'a> Region<'a> {
                     region_total,
                     authors_lower,
                     h1_lower,
+                    allow_other_clusters,
                     pruned,
                     found,
                 );
@@ -701,19 +716,37 @@ impl<'a> Region<'a> {
         region_total: usize,
         authors_lower: &[String],
         h1_lower: &str,
+        allow_other_clusters: bool,
     ) -> bool {
         let node = &self.nodes[idx];
-        // Never prune the main body spine container itself or kept blocks.
-        if chain.contains(&idx) || node.keep || node.total == 0 || node.total > 180 {
+        // Never prune kept blocks or oversized blocks.
+        if node.keep || node.total == 0 || node.total > 180 {
+            return false;
+        }
+        // On prose-less stub/index pages (`!allow_other_clusters`), `chain()` can
+        // descend into a trailing `Last modified ...` footer simply because it is
+        // the only non-heading text on the page. Still prune it as long as a real
+        // title remains outside it.
+        let in_chain = chain.contains(&idx);
+        let stub_footer_chain = in_chain
+            && !allow_other_clusters
+            && idx != 0
+            && self.nodes[0].title
+            && (0..self.nodes.len())
+                .any(|i| (i < idx || i >= node.end) && heading(self.nodes[i].element));
+        if in_chain && !stub_footer_chain {
             return false;
         }
         let sig = scan_trailing_signals(node.element);
-        // Docs footers may be >40% of a tiny stub doc (e.g. short MDN API page),
-        // provided at least a third of the page's text remains outside the footer.
-        if (region_total == 0 || node.total * 3 < region_total * 2)
+        // Docs footers may dominate short stub/index pages (e.g. Kubernetes generated
+        // index pages), provided removing the footer still leaves at least a title.
+        if (region_total == 0 || node.total < region_total)
             && self.is_docs_footer_cluster(idx, &sig)
         {
             return true;
+        }
+        if !allow_other_clusters || in_chain {
+            return false;
         }
         // All other trailing clusters must stay under 40% of the page's total words.
         if region_total > 0 && node.total * 5 >= region_total * 2 {
@@ -1091,13 +1124,27 @@ impl<'a> Region<'a> {
     }
 
     /// The site's banner: a block with the site's search box or a link to its
-    /// feed, no running text, and one heading that is the site's name.
+    /// feed (or a top-of-page masthead whose sole heading links to `/`), no
+    /// running text, and one heading that is the site's name.
     fn site_banner(&self, block: usize, names: &[String]) -> bool {
         let node = &self.nodes[block];
         if names.is_empty() || node.keep || node.paragraphs > 0 || node.text > MAX_LABEL {
             return false;
         }
         let element = node.element;
+        let mut headings = (block..node.end)
+            .map(|index| self.nodes[index].element)
+            .filter(|inner| heading(*inner));
+        let Some(title) = headings.next() else {
+            return false;
+        };
+        if headings.next().is_some() {
+            return false;
+        }
+        let text = super::plain(title);
+        if !names.iter().any(|name| name == text.trim()) {
+            return false;
+        }
         let tools = element
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -1107,15 +1154,23 @@ impl<'a> Region<'a> {
                 "a" => feed_link(inner),
                 _ => inner.value().attribute("role") == Some("search"),
             });
-        let mut headings = (block..node.end)
-            .map(|index| self.nodes[index].element)
-            .filter(|inner| heading(*inner));
-        tools
-            && headings.next().is_some_and(|title| {
-                let text = super::plain(title);
-                names.iter().any(|name| name == text.trim())
+        if tools {
+            return true;
+        }
+        // Top-of-page masthead without a search form: e.g. `<div id="smallhead">
+        // <h1><a href="/">Site Name</a></h1><a href="/newsletters/">Newsletter</a></div>`.
+        // Only strip when another heading follows after the masthead so we never drop
+        // the sole title of a homepage, index page, or script-rendered shell.
+        !node.media
+            && node.links <= 3
+            && title.value().name() == "h1"
+            && (node.end..self.nodes.len()).any(|i| heading(self.nodes[i].element))
+            && title.child_elements().any(|c| {
+                c.value().name() == "a"
+                    && c.value()
+                        .attribute("href")
+                        .is_some_and(|href| href.trim() == "/")
             })
-            && headings.next().is_none()
     }
 
     /// A reply after the post it follows in a thread: the same element with
@@ -1610,23 +1665,27 @@ fn label_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The names a page's `<title>` gives its site: the whole title, and its
-/// first and last parts around a separator (`Post - Site`, `Site | Post`).
-fn site_names(title: Option<&str>) -> Vec<String> {
-    let Some(title) = title.map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
-    else {
-        return Vec::new();
-    };
-    if title.is_empty() {
-        return Vec::new();
+/// The names a page's `<title>` and `og:site_name` give its site: the whole
+/// title, its first and last parts around a separator (`Post - Site`, `Site | Post`),
+/// and any explicit site name from metadata.
+fn site_names(title: Option<&str>, site: Option<&str>) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(site) = site.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        && !site.is_empty()
+    {
+        names.push(site);
     }
-    let mut names = vec![title.clone()];
-    for separator in [" - ", " | ", " – ", " — ", " · ", " :: ", "｜", " » "] {
-        if let Some((first, _)) = title.split_once(separator) {
-            names.push(first.trim().to_owned());
-        }
-        if let Some((_, last)) = title.rsplit_once(separator) {
-            names.push(last.trim().to_owned());
+    if let Some(title) = title.map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
+        && !title.is_empty()
+    {
+        names.push(title.clone());
+        for separator in [" - ", " | ", " – ", " — ", " · ", " :: ", "｜", " » "] {
+            if let Some((first, _)) = title.split_once(separator) {
+                names.push(first.trim().to_owned());
+            }
+            if let Some((_, last)) = title.rsplit_once(separator) {
+                names.push(last.trim().to_owned());
+            }
         }
     }
     names.retain(|name| !name.is_empty());
@@ -1823,6 +1882,7 @@ pub(super) fn beside_body<'a>(
     facts: &Facts,
     root: ElementRef<'a>,
     title: Option<&str>,
+    site: Option<&str>,
     authors: &[String],
 ) -> Vec<ElementRef<'a>> {
     if structured_page(root) {
@@ -1834,8 +1894,9 @@ pub(super) fn beside_body<'a>(
     let mut found = Vec::new();
     let has_body =
         region.nodes[body].paragraphs >= MIN_PARAGRAPHS && region.nodes[body].text >= MIN_BODY;
-    let pruned = if has_body || region.nodes[0].text >= 20 || region.nodes[0].keep {
-        region.trailing_clusters(facts, &chain, authors, &mut found)
+    let allow_other_clusters = has_body || region.nodes[0].text >= 20 || region.nodes[0].keep;
+    let pruned = if allow_other_clusters || region.nodes[0].total >= 2 {
+        region.trailing_clusters(facts, &chain, authors, allow_other_clusters, &mut found)
     } else {
         HashSet::new()
     };
@@ -1848,7 +1909,7 @@ pub(super) fn beside_body<'a>(
         region.eyebrow(&mut found);
         region.clocks(&mut found);
     }
-    region.banner(&site_names(title), &mut found);
+    region.banner(&site_names(title, site), &mut found);
     region.tail(facts, body, &mut found);
     found
 }
@@ -1922,7 +1983,8 @@ pub(super) fn trailing_chrome_sections<'a>(
     if structured_page(root) {
         return Vec::new();
     }
-    // Check both `root` and its single main child wrapper if `root` wraps one container.
+    // Check `root` plus its dominant direct content wrapper (e.g. `<article>`
+    // containing `<header>` + `<section class="blog-post-content">` + empty `<footer>`).
     let mut containers = vec![root];
     let direct: Vec<ElementRef<'a>> = root
         .child_elements()
@@ -1935,6 +1997,24 @@ pub(super) fn trailing_chrome_sections<'a>(
         )
     {
         containers.push(direct[0]);
+    } else if direct.len() > 1 && direct.len() <= 8 {
+        let mut best: Option<(ElementRef<'a>, usize)> = None;
+        let mut total_direct = 0usize;
+        for &child in &direct {
+            let w = super::count_element_words_capped(child, 500);
+            total_direct += w;
+            if matches!(child.value().name(), "article" | "div" | "section" | "main")
+                && best.is_none_or(|(_, bw)| w > bw)
+            {
+                best = Some((child, w));
+            }
+        }
+        if let Some((dominant, bw)) = best
+            && bw >= 60
+            && bw * 5 >= total_direct * 3
+        {
+            containers.push(dominant);
+        }
     }
 
     let is_generic_section_heading = |heading: &str| {
@@ -1962,7 +2042,7 @@ pub(super) fn trailing_chrome_sections<'a>(
                 first_eligible = idx;
                 break;
             }
-            preceding_words += super::count_element_words(*child);
+            preceding_words += super::count_element_words_capped(*child, 60 - preceding_words);
         }
         if first_eligible >= children.len() {
             continue;
@@ -1976,21 +2056,39 @@ pub(super) fn trailing_chrome_sections<'a>(
         //   `<div>...<h2>Related topics</h2><ul>...</ul></div>`) are removed
         //   individually without cascading onto unrelated subsequent siblings.
         let mut suffix_hard_protected = false;
+        let mut suffix_has_major_block = false;
+        let mut suffix_total_words = 0usize;
         let mut suffix_prose_words = 0usize;
         let mut suffix_max_p_non_link = 0usize;
         let mut earliest_match: Option<usize> = None;
         let mut wrapper_matches: Vec<(usize, ElementRef<'a>)> = Vec::new();
+        let is_author_section_heading = |heading: &str| {
+            let norm = heading
+                .trim()
+                .trim_end_matches([':', '!', '—', '–', '-'])
+                .trim()
+                .to_ascii_lowercase();
+            matches!(norm.as_str(), "about the author" | "about the authors")
+        };
 
         for idx in (first_eligible..children.len()).rev() {
             let child = children[idx];
             let tag = child.value().name();
-            if !suffix_hard_protected && matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6") {
+            if matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6") {
                 let heading_text = super::plain(child);
-                if trailing_chrome_heading(&heading_text) {
+                if !suffix_hard_protected && trailing_chrome_heading(&heading_text) {
                     let generic_heading = is_generic_section_heading(&heading_text);
                     if !(generic_heading && suffix_max_p_non_link >= 15) {
                         earliest_match = Some(idx);
                     }
+                } else if !suffix_has_major_block
+                    && suffix_total_words <= 400
+                    && is_author_section_heading(&heading_text)
+                {
+                    // Multi-author bio footers (e.g. `<h2>About the authors</h2>
+                    // <footer><h3>Name</h3><p>Bio...</p>...</footer>`) hold sub-headings
+                    // and bio paragraphs that exceed the generic 45-word prose cap.
+                    earliest_match = Some(idx);
                 }
             }
 
@@ -2003,9 +2101,12 @@ pub(super) fn trailing_chrome_sections<'a>(
                     trailing_chrome_heading(&label).then_some((h, label))
                 });
 
-            // Once flat-suffix pruning is impossible, skip any sibling that
-            // isn't itself a wrapped chrome container.
-            if suffix_hard_protected && wrapped_heading.is_none() {
+            // Once flat-suffix pruning (including multi-author bio pruning) is
+            // impossible, skip any sibling that isn't itself a wrapped chrome container.
+            if suffix_hard_protected
+                && (suffix_has_major_block || suffix_total_words > 400)
+                && wrapped_heading.is_none()
+            {
                 if idx * 4 < children.len() * 3 {
                     break;
                 }
@@ -2013,6 +2114,7 @@ pub(super) fn trailing_chrome_sections<'a>(
             }
 
             let mut child_hard_protected = false;
+            let mut child_has_major_block = false;
             let mut child_prose_words = 0usize;
             let mut child_max_p_non_link = 0usize;
             let child_is_teaser = tag == "article" && teaser(child);
@@ -2041,13 +2143,17 @@ pub(super) fn trailing_chrome_sections<'a>(
                         });
                     if !in_teaser && !trailing_chrome_heading(&super::plain(node)) {
                         child_hard_protected = true;
-                        break;
+                        if matches!(t, "h1" | "h2") {
+                            child_has_major_block = true;
+                            break;
+                        }
                     }
                 }
                 if matches!(t, "pre" | "table" | "blockquote" | "math")
                     || (t == "article" && !teaser(node))
                 {
                     child_hard_protected = true;
+                    child_has_major_block = true;
                     break;
                 }
                 if t == "p" {
@@ -2069,15 +2175,22 @@ pub(super) fn trailing_chrome_sections<'a>(
                     }
                     if non_link >= 45 || child_prose_words >= 45 {
                         child_hard_protected = true;
-                        break;
                     }
                 }
+            }
+            if !child_has_major_block && suffix_total_words <= 400 {
+                let remaining = 401 - suffix_total_words;
+                suffix_total_words = suffix_total_words
+                    .saturating_add(super::count_element_words_capped(child, remaining));
+            }
+            if child_has_major_block {
+                suffix_has_major_block = true;
             }
 
             if let Some((heading_el, ref label)) = wrapped_heading {
                 let generic_heading = is_generic_section_heading(label);
-                let heading_words = super::count_element_words(heading_el);
-                let total_words = super::count_element_words(child);
+                let heading_words = super::count_element_words_capped(heading_el, 64);
+                let total_words = super::count_element_words_capped(child, heading_words + 1);
                 let heading_only_wrapper = total_words <= heading_words;
                 if heading_only_wrapper {
                     // Treat `<div><h2>Comments</h2></div>` identically to a flat `<h2>`.
@@ -2096,7 +2209,9 @@ pub(super) fn trailing_chrome_sections<'a>(
 
             if child_hard_protected {
                 suffix_hard_protected = true;
-                if idx * 4 < children.len() * 3 {
+                if (suffix_has_major_block || suffix_total_words > 400)
+                    && idx * 4 < children.len() * 3
+                {
                     break;
                 }
                 continue;
@@ -2107,7 +2222,9 @@ pub(super) fn trailing_chrome_sections<'a>(
             }
             if suffix_prose_words >= 45 {
                 suffix_hard_protected = true;
-                if idx * 4 < children.len() * 3 {
+                if (suffix_has_major_block || suffix_total_words > 400)
+                    && idx * 4 < children.len() * 3
+                {
                     break;
                 }
             }
@@ -2409,7 +2526,7 @@ mod tests {
     fn left_out(html: &str) -> Vec<String> {
         let document = Html::parse_document(html);
         let facts = Facts::new(document.root_element());
-        let mut ids = beside_body(&facts, select(&document, &facts), None, &[])
+        let mut ids = beside_body(&facts, select(&document, &facts), None, None, &[])
             .into_iter()
             .map(|element| {
                 element
@@ -2601,7 +2718,7 @@ mod tests {
             );
             let document = Html::parse_document(&html);
             let facts = Facts::new(document.root_element());
-            beside_body(&facts, select(&document, &facts), Some(title), &[])
+            beside_body(&facts, select(&document, &facts), Some(title), None, &[])
                 .into_iter()
                 .filter_map(|element| element.value().attribute("id").map(str::to_owned))
                 .collect::<Vec<_>>()
@@ -3429,5 +3546,67 @@ mod tests {
             .unwrap()
             .markdown;
         assert!(md.contains("3 of 5 votes"), "got:\n{md}");
+    }
+
+    #[test]
+    fn multi_author_footer_og_site_masthead_and_stub_docs_footer_are_pruned() {
+        // Multi-author "About the authors" trailing footer inside a dominant wrapper.
+        let aws_style = format!(
+            r#"<html><body><main><article>
+                <header><h1>Scaling Distributed Builds</h1></header>
+                <section class="blog-post-content">
+                    <p>{}</p>
+                    <h2>About the authors</h2>
+                    <footer>
+                        <h3>Alice Smith</h3>
+                        <p>Alice is a principal engineer focused on distributed systems and cloud infrastructure across regions.</p>
+                        <h3>Bob Jones</h3>
+                        <p>Bob is a senior solutions architect helping teams migrate workloads cleanly.</p>
+                    </footer>
+                </section>
+            </article></main></body>"#,
+            "This paragraph explains our architecture and performance benchmarks in detail. "
+                .repeat(12)
+        );
+        let md = super::super::extract_html(&aws_style, Some("https://aws.amazon.com/blogs/post"))
+            .unwrap()
+            .markdown;
+        assert!(md.contains("Scaling Distributed Builds"), "got:\n{md}");
+        assert!(!md.contains("About the authors"), "got:\n{md}");
+        assert!(!md.contains("Alice Smith"), "got:\n{md}");
+
+        // Site banner masthead matching `og:site_name` (`<h1><a href="/">Site Name</a></h1>`).
+        let masthead = format!(
+            r#"<html><head><meta property="og:site_name" content="Simon Willison's Weblog"></head><body>
+                <div id="content">
+                    <h1><a href="/">Simon Willison's Weblog</a></h1>
+                    <h2>SQLite Tips</h2>
+                    <p>{}</p>
+                </div>
+            </body></html>"#,
+            "SQLite supports WAL mode, expression indexes, and strict tables cleanly. ".repeat(10)
+        );
+        let md2 =
+            super::super::extract_html(&masthead, Some("https://simonwillison.net/2026/tip/"))
+                .unwrap()
+                .markdown;
+        assert!(md2.contains("SQLite Tips"), "got:\n{md2}");
+        assert!(!md2.contains("Simon Willison's Weblog"), "got:\n{md2}");
+
+        // Short stub docs page whose only trailing content is a Feedback/Last modified footer.
+        let stub = r#"<html><body><main>
+            <h1>Kubeadm Generated</h1>
+            <div class="feedback--container">
+                <h2>Feedback</h2>
+                <p>Was this page helpful?</p>
+                <button>Yes</button><button>No</button>
+                <p>Last modified January 10, 2026 at 12:00 PM: <a href="https://github.com/kubernetes/website/commit/abc1234">commit</a></p>
+            </div>
+        </main></body>"#;
+        let md3 = super::super::extract_html(stub, Some("https://kubernetes.io/docs/stub/"))
+            .unwrap()
+            .markdown;
+        assert!(md3.contains("# Kubeadm Generated"), "got:\n{md3}");
+        assert!(!md3.contains("Was this page helpful"), "got:\n{md3}");
     }
 }

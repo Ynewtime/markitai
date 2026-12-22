@@ -69,23 +69,42 @@ fn fallback_images(noscript: ElementRef<'_>) -> Vec<scraper::node::Element> {
 /// images beside it; and give a `<picture>` whose `<img>` shows only an inline
 /// placeholder the largest candidate of its first `<source>` set.
 pub(super) fn recover(document: &mut Html) {
+    let mut has_noscript = false;
+    let mut has_picture = false;
+    for node in document.tree.values() {
+        if let Node::Element(el) = node {
+            match el.name() {
+                "noscript" => has_noscript = true,
+                "picture" => has_picture = true,
+                _ => {}
+            }
+            if has_noscript && has_picture {
+                break;
+            }
+        }
+    }
+    if !has_noscript && !has_picture {
+        return;
+    }
     let mut fallbacks = Vec::new();
     let mut pictures = Vec::new();
     let mut noscripts = 0;
     // The boxes that already show an image, found once for the page: every
     // ancestor of an image with a shown address (a lazy `data-src` the
-    // reader follows). Such a box needs no fallback.
+    // reader follows). Only needed when `<noscript>` elements exist.
     let mut showing = std::collections::HashSet::new();
-    for image in document
-        .root_element()
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .filter(|image| image.value().name() == "img" && shown(image.value()).is_some())
-    {
-        // An ancestor already marked has its own ancestors marked too.
-        for ancestor in image.ancestors() {
-            if !showing.insert(ancestor.id()) {
-                break;
+    if has_noscript {
+        for image in document
+            .root_element()
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .filter(|image| image.value().name() == "img" && shown(image.value()).is_some())
+        {
+            // An ancestor already marked has its own ancestors marked too.
+            for ancestor in image.ancestors() {
+                if !showing.insert(ancestor.id()) {
+                    break;
+                }
             }
         }
     }

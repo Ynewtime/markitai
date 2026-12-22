@@ -39,12 +39,10 @@ const MAX_INLINE: usize = 400;
 /// The pieces of `text` when it holds raw math; `None` when it holds none.
 pub(super) fn split(text: &str) -> Option<Vec<Piece<'_>>> {
     let bytes = text.as_bytes();
-    if !bytes.iter().any(|byte| matches!(byte, b'$' | b'\\')) {
-        return None;
-    }
+    let first = memchr::memchr2(b'$', b'\\', bytes)?;
     let mut pieces = Vec::new();
     let mut plain = 0;
-    let mut at = 0;
+    let mut at = first;
     let (mut parens, mut brackets, mut dollar_pairs) = Default::default();
     while at < bytes.len() {
         let found = match bytes[at] {

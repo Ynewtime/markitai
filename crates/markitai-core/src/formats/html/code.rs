@@ -79,6 +79,13 @@ fn style_is(element: ElementRef<'_>, property_name: &str, values: &[&str]) -> bo
     element
         .value()
         .attribute("style")
+        .filter(|style| {
+            style.len() >= property_name.len()
+                && style
+                    .as_bytes()
+                    .windows(property_name.len())
+                    .any(|w| w.eq_ignore_ascii_case(property_name.as_bytes()))
+        })
         .and_then(|style| property(style, property_name))
         .is_some_and(|value| {
             let keyword = match value.split_once('!') {
@@ -201,7 +208,11 @@ fn visible_between(element: ElementRef<'_>, root: ElementRef<'_>) -> bool {
         .any(excluded)
 }
 fn code_mirror(element: ElementRef<'_>) -> bool {
-    any_class(element, &["cm-content", "CodeMirror-code"])
+    element
+        .value()
+        .attribute("class")
+        .is_some_and(|c| c.contains("cm-content") || c.contains("CodeMirror-code"))
+        && any_class(element, &["cm-content", "CodeMirror-code"])
 }
 fn styled_block(element: ElementRef<'_>) -> bool {
     element.value().name() == "code"
@@ -721,7 +732,10 @@ fn code_language(root: ElementRef<'_>, scope: &LanguageScope<'_>) -> Option<Stri
             if let Some(language) = scope.attribute() {
                 return Some(language.to_owned());
             }
-            break;
+            if node != root {
+                break;
+            }
+            continue;
         }
         if let Some(language) = language_attribute(node) {
             return Some(language);
@@ -927,7 +941,11 @@ fn excerpt_lines(text: &str) -> String {
 fn confirmed_targets(element: ElementRef<'_>, depth: usize) -> Result<Option<Vec<CodeTarget<'_>>>> {
     let value = element.value();
     let name = value.name();
-    if !matches!(name, "pre" | "code" | "table" | "div" | "figure") && value.attrs.is_empty() {
+    if !matches!(name, "pre" | "code" | "table" | "div" | "figure")
+        && !value
+            .attribute("class")
+            .is_some_and(|c| c.contains("cm-content") || c.contains("CodeMirror-code"))
+    {
         return Ok(None);
     }
     let is_target = target(element);
@@ -1437,6 +1455,15 @@ mod tests {
                 "div"
             ),
             (false, String::new())
+        );
+    }
+
+    #[test]
+    fn direct_pre_target_recovers_language_from_ancestor_highlight_source_wrapper() {
+        let source = r#"<article><div class="highlight highlight-source-ts"><pre><code>const answer: number = 42;</code></pre></div></article>"#;
+        assert_eq!(
+            code(source, "pre"),
+            "<pre><code class=\"language-ts\">const answer: number = 42;</code></pre>"
         );
     }
 }

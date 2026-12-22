@@ -1520,6 +1520,111 @@ fn served(document: &Html, address: Option<&Url>) -> Option<Article> {
     })
 }
 
+/// Fast pre-parse path for server-rendered YouTube watch/shorts/youtu.be pages:
+/// extracts `ytInitialPlayerResponse` directly from raw HTML without parsing
+/// 1.5 MB of Polymer shell DOM through `html5ever`. Falls back to the full DOM
+/// pipeline whenever browser-rendered `ytd-*` elements or an injected transcript
+/// script are present.
+pub(in super::super) fn try_extract_raw(
+    source: &str,
+    address: &Url,
+) -> Option<super::Reading<'static>> {
+    let host = address
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_youtube = host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com");
+    if !is_youtube {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    if memchr::memmem::find(bytes, b"ytInitialPlayerResponse").is_none()
+        || memchr::memmem::find(bytes, b"ytd-watch-metadata").is_some()
+        || memchr::memmem::find(bytes, b"ytd-transcript-segment-renderer").is_some()
+        || memchr::memmem::find(bytes, b"transcript-segment-view-model").is_some()
+        || memchr::memmem::find(bytes, b"ytd-comment-thread-renderer").is_some()
+        || memchr::memmem::find(bytes, TRANSCRIPT_SCRIPT_ID.as_bytes()).is_some()
+        || memchr::memmem::find(bytes, super::MARKER.as_bytes()).is_some()
+    {
+        return None;
+    }
+    let response = extract_inline_json_from_html(source, "ytInitialPlayerResponse")?;
+    let details = response.get("videoDetails")?;
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let title = text(details, "title")?;
+    let author = text(details, "author");
+    let video_id = text(details, "videoId")
+        .filter(|id| is_valid_video_id(id))
+        .or_else(|| video_id_from_url(address));
+    let microformat = response.pointer("/microformat/playerMicroformatRenderer");
+    let published =
+        microformat.and_then(|m| text(m, "publishDate").or_else(|| text(m, "uploadDate")));
+
+    let mut body = String::new();
+    let mut meta_parts = Vec::new();
+    if let Some(name) = &author {
+        let mut part = String::new();
+        match text(details, "channelId") {
+            Some(id) => {
+                part.push_str("<a href=\"https://www.youtube.com/channel/");
+                escaped(&id, &mut part);
+                part.push_str("\">");
+                escaped(name, &mut part);
+                part.push_str("</a>");
+            }
+            None => escaped(name, &mut part),
+        }
+        meta_parts.push(part);
+    }
+    if let Some(date) = &published {
+        let mut part = String::new();
+        escaped(&super::show_time(date), &mut part);
+        meta_parts.push(part);
+    }
+    if let Some(views) = text(details, "viewCount") {
+        let mut part = String::from("Views: ");
+        escaped(&views, &mut part);
+        meta_parts.push(part);
+    }
+    if !meta_parts.is_empty() {
+        body.push_str("<p>");
+        body.push_str(&meta_parts.join(" · "));
+        body.push_str("</p>");
+    }
+
+    let desc_text = text(details, "shortDescription");
+    if let Some(desc) = &desc_text {
+        description(desc, &mut body);
+    }
+
+    let mut extra_metadata = Map::new();
+    if let Some(id) = &video_id {
+        extra_metadata.insert("video_id".into(), id.clone().into());
+    }
+
+    Some(
+        Article {
+            reader: "youtube",
+            title,
+            author,
+            published,
+            byline: Vec::new(),
+            site: Some("YouTube".into()),
+            body,
+            metadata: extra_metadata,
+            ..Article::default()
+        }
+        .build(),
+    )
+}
+
 pub(super) fn read(document: &Html, address: Option<&Url>) -> Option<Article> {
     rendered(document, address).or_else(|| served(document, address))
 }

@@ -262,6 +262,13 @@ fn hidden_class(element: ElementRef<'_>) -> bool {
     let Some(classes) = element.value().attribute("class") else {
         return false;
     };
+    if classes.len() < 6
+        || (!contains_ascii_ci(classes, b"hidden")
+            && !contains_ascii_ci(classes, b"invisible")
+            && !contains_ascii_ci(classes, b"d-none"))
+    {
+        return false;
+    }
     let mut hidden = false;
     for class in classes.split_ascii_whitespace() {
         // Bootstrap shows a `d-none` element again at a breakpoint (`d-md-block`).
@@ -346,8 +353,10 @@ pub(super) fn feed_link(link: ElementRef<'_>) -> bool {
 /// A link to the site's feed that shows only a picture (an RSS icon).
 fn feed_icon(element: ElementRef<'_>) -> bool {
     element.value().name() == "a"
-        && feed_link(element)
+        && (element.value().attribute("href").is_some()
+            || element.value().attribute("type").is_some())
         && super::count_element_words_capped(element, 1) == 0
+        && feed_link(element)
 }
 
 /// The most words a poll's prompt has ("Was this page helpful?").
@@ -360,11 +369,46 @@ const MAX_PROMPT: usize = 12;
 fn poll(facts: &Facts, element: ElementRef<'_>) -> bool {
     let button =
         |node: ElementRef<'_>| node.value().name() == "button" || token(node, "role", "button");
-    let buttons = element
-        .child_elements()
-        .flat_map(|child| std::iter::once(child).chain(child.child_elements()))
-        .filter(|node| button(*node))
-        .count();
+    let mut buttons = 0usize;
+    'outer: for child in element.child_elements() {
+        let cn = child.value().name();
+        if matches!(
+            cn,
+            "a" | "img"
+                | "picture"
+                | "svg"
+                | "video"
+                | "audio"
+                | "iframe"
+                | "pre"
+                | "code"
+                | "table"
+                | "math"
+                | "ul"
+                | "ol"
+                | "blockquote"
+                | "figure"
+        ) && !facts.hidden(child)
+            && !hidden_class(child)
+        {
+            return false;
+        }
+        if button(child) {
+            buttons += 1;
+            if buttons >= 2 {
+                break;
+            }
+            continue;
+        }
+        for grand in child.child_elements() {
+            if button(grand) {
+                buttons += 1;
+                if buttons >= 2 {
+                    break 'outer;
+                }
+            }
+        }
+    }
     if buttons < 2 {
         return false;
     }
@@ -449,10 +493,14 @@ fn github_chrome(
     ];
     // CSS-module class names end in a hash that changes with the build.
     if class_attr.is_some_and(|classes| {
-        classes.split_ascii_whitespace().any(|class| {
-            class.starts_with("SignedOutBanner-module__signedOutBanner")
-                || class.starts_with("prc-TooltipV2-Tooltip")
-        })
+        classes.len() >= 21
+            && memchr::memchr(b'-', classes.as_bytes()).is_some()
+            && (classes.contains("SignedOutBanner-module__signedOutBanner")
+                || classes.contains("prc-TooltipV2-Tooltip"))
+            && classes.split_ascii_whitespace().any(|class| {
+                class.starts_with("SignedOutBanner-module__signedOutBanner")
+                    || class.starts_with("prc-TooltipV2-Tooltip")
+            })
     }) {
         return true;
     }
@@ -615,10 +663,30 @@ fn decorative_sr_symbol(element: ElementRef<'_>, is_sr: bool) -> bool {
 
 #[inline]
 fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
+    let bytes = haystack.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let limit = bytes.len() - needle.len() + 1;
+    let mut i = 0;
+    while i < limit {
+        let next = if first_lo == first_hi {
+            memchr::memchr(first_lo, &bytes[i..limit])
+        } else {
+            memchr::memchr2(first_lo, first_hi, &bytes[i..limit])
+        };
+        let Some(rel) = next else {
+            return false;
+        };
+        let pos = i + rel;
+        if bytes[pos..pos + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 #[inline]
@@ -683,32 +751,9 @@ fn affiliate_disclosure(element: ElementRef<'_>) -> bool {
             return false;
         }
         if !candidate {
-            let b = chunk.as_bytes();
-            for (i, &byte) in b.iter().enumerate() {
-                match byte {
-                    b'c' | b'C'
-                        if b.len() >= i + 10
-                            && b[i..i + 10].eq_ignore_ascii_case(b"commission") =>
-                    {
-                        candidate = true;
-                        break;
-                    }
-                    b'a' | b'A'
-                        if b.len() >= i + 9 && b[i..i + 9].eq_ignore_ascii_case(b"affiliate") =>
-                    {
-                        candidate = true;
-                        break;
-                    }
-                    b'q' | b'Q'
-                        if b.len() >= i + 10
-                            && b[i..i + 10].eq_ignore_ascii_case(b"qualifying") =>
-                    {
-                        candidate = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
+            candidate = contains_ascii_ci(chunk, b"commission")
+                || contains_ascii_ci(chunk, b"affiliate")
+                || contains_ascii_ci(chunk, b"qualifying");
         }
     }
     if !candidate || len < 24 {
@@ -1005,6 +1050,29 @@ fn has_body_block(element: ElementRef<'_>) -> bool {
         })
 }
 
+/// Like `has_body_block` but allows a short label heading (`<h2>Related topics</h2>`)
+/// inside a pure topic-tag link list container.
+fn has_body_block_except_heading(element: ElementRef<'_>) -> bool {
+    element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|node| {
+            matches!(
+                node.value().name(),
+                "p" | "table"
+                    | "pre"
+                    | "blockquote"
+                    | "article"
+                    | "img"
+                    | "picture"
+                    | "video"
+                    | "figure"
+                    | "math"
+            )
+        })
+}
+
 /// Breadcrumb navigation bar (`<ads-breadcrumbs>`, Schema.org `BreadcrumbList`,
 /// `[aria-label*="breadcrumb"]`, or `.breadcrumb`/`.breadcrumbs` list without body blocks).
 fn breadcrumb_bar(element: ElementRef<'_>) -> bool {
@@ -1085,7 +1153,40 @@ fn pagination_bar(element: ElementRef<'_>) -> bool {
 /// Pure UI boilerplate leaf (adapted from Defuddle's `content-patterns.ts`):
 /// standalone "Loading...", "Leave a reply", "Copy link", or bare social counter ("42 Likes").
 fn boilerplate_ui_leaf(element: ElementRef<'_>) -> bool {
-    if !matches!(element.value().name(), "p" | "div" | "span") {
+    let tag = element.value().name();
+    if !matches!(tag, "p" | "div" | "span") {
+        return false;
+    }
+    // Reject structural container `<div>`s immediately before touching text.
+    if tag == "div"
+        && element.child_elements().any(|child| {
+            matches!(
+                child.value().name(),
+                "div"
+                    | "p"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "ul"
+                    | "ol"
+                    | "table"
+                    | "pre"
+                    | "code"
+                    | "blockquote"
+                    | "img"
+                    | "picture"
+                    | "video"
+                    | "figure"
+                    | "article"
+                    | "section"
+                    | "math"
+                    | "a"
+            )
+        })
+    {
         return false;
     }
     // Zero-allocation fast path: normalize trimmed text directly into a stack
@@ -1410,6 +1511,8 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     let mut data_print_layout = None;
     let mut data_block = None;
     let mut aria_label = None;
+    let mut aria_hidden = false;
+    let mut tabindex = None;
     for (key, val) in &value.attrs {
         if key.prefix.is_none() && key.ns.is_empty() {
             match &*key.local {
@@ -1432,8 +1535,55 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
                 }
                 "data-block" if data_block.is_none() => data_block = Some(&**val),
                 "aria-label" if aria_label.is_none() => aria_label = Some(&**val),
+                "aria-hidden" if val.trim().eq_ignore_ascii_case("true") => aria_hidden = true,
+                "tabindex" if tabindex.is_none() => tabindex = Some(val.trim()),
                 _ => {}
             }
+        }
+    }
+    // Elements that are both hidden from assistive tech (`aria-hidden="true"`) and
+    // removed from keyboard navigation (`tabindex="-1"`), such as BBC's sticky
+    // duplicate `PinnableTitle` or lightbox overlay links, are decorative UI chrome.
+    if aria_hidden
+        && tabindex == Some("-1")
+        && !contains_math(element)
+        && !element
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .any(|node| {
+                matches!(
+                    node.value().name(),
+                    "img" | "picture" | "figure" | "table" | "pre"
+                )
+            })
+    {
+        return true;
+    }
+    // Inactive ARIA `role="tabpanel"` whose controlling `role="tab"` has
+    // `aria-selected="false"` in an active tab group AND whose panel is an
+    // auxiliary/UI section (e.g. PyPI `#history`/`#files`/`#security`/`#metadata`,
+    // RFC `#toc-tab-pane`/`#pref-tab-pane`, Guardian `#tabs-popular-*`).
+    // Technical documentation tabs (OS/distro/language switchers with `<pre>` or
+    // prose instructions, such as Kubernetes install tabs) are always preserved.
+    if role_attr.is_some_and(|r| r.trim().eq_ignore_ascii_case("tabpanel"))
+        && let Some(id) = id_attr.map(str::trim).filter(|id| !id.is_empty())
+        && facts.is_inactive_tabpanel(element, id)
+    {
+        let aux_panel_id = id.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+            [
+                "history", "files", "security", "metadata", "toc", "pref", "prefs", "popular",
+                "trending", "comments", "related",
+            ]
+            .iter()
+            .any(|kw| tok.eq_ignore_ascii_case(kw))
+        });
+        let has_code = element
+            .descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .any(|d| d.value().name() == "pre");
+        if aux_panel_id && !has_code {
+            return true;
         }
     }
     if tag_name == "a" && (skip_link(element, href_attr) || utility_action_link(element, href_attr))
@@ -1492,28 +1642,14 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     if has_popover || github_chrome(element, class_attr, href_attr) {
         return true;
     }
-    let has_named = |names: &[&str]| {
+    let any_name = |pred: fn(&str) -> bool| {
         class_attr
             .into_iter()
             .flat_map(str::split_ascii_whitespace)
             .chain(id_attr)
-            .any(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name)))
+            .any(pred)
     };
-    if (class_attr.is_some() || id_attr.is_some())
-        && has_named(&[
-            "ambox",
-            "mw-editsection",
-            "printfooter",
-            "mw-jump-link",
-            "siteSub",
-            "contentSub",
-            "jump-to-nav",
-            "mw-portlet-lang",
-            "p-lang-btn",
-            "noprint",
-            "gh-header-sticky",
-        ])
-    {
+    if (class_attr.is_some() || id_attr.is_some()) && any_name(is_global_chrome_name) {
         return true;
     }
     if tag_name == "header" {
@@ -1586,57 +1722,18 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     {
         return true;
     }
-    if (class_attr.is_some() || id_attr.is_some())
-        && has_named(&[
-            "related-posts",
-            "related-articles",
-            "related-stories",
-            "recommended-posts",
-            "recommended-articles",
-            "post-related",
-            "read-next",
-            "jp-relatedposts",
-            "newsletter-signup",
-            "newsletter-form",
-            "newsletter-box",
-            "subscribe-widget",
-            "subscription-widget",
-            "subscription-widget-wrap",
-            "subscription-box",
-            "post-subscribe",
-            "subscribe-form",
-            "cta-section",
-            "share-buttons",
-            "share-bar",
-            "social-share",
-            "sharing-buttons",
-            "post-share",
-            "share-tools",
-            "article-share",
-            "cookie-banner",
-            "cookie-consent-banner",
-            "cookie-notice",
-            "cookie-consent",
-            "gdpr-banner",
-            "js-clipboard-copy",
-            "zeroclipboard-container",
-            // GitHub's (Primer) page sidebar: assignees, labels,
-            // notifications and sign-up prompts beside an issue.
-            "Layout-sidebar",
-            "discussion-sidebar",
-            // arXiv's abstract page, as the reference names it: the column of
-            // download, browse, citation-service and bookmark links, the
-            // arXivLabs tool tabs ("Bibliographic Explorer Toggle") and the
-            // endorser and MathJax switches below them.
-            "extra-services",
-            "labstabs",
-            "endorsers",
-        ])
-    {
+    if (class_attr.is_some() || id_attr.is_some()) && any_name(is_block_chrome_name) {
         return true;
     }
     if (class_attr.is_some() || id_attr.is_some())
-        && has_named(&["toc", "toc-container", "table-of-contents", "article-toc"])
+        && any_name(|w| {
+            w.len() >= 3
+                && matches!(w.as_bytes()[0], b't' | b'T' | b'a' | b'A')
+                && (w.eq_ignore_ascii_case("toc")
+                    || w.eq_ignore_ascii_case("toc-container")
+                    || w.eq_ignore_ascii_case("table-of-contents")
+                    || w.eq_ignore_ascii_case("article-toc"))
+        })
         && element
             .child_elements()
             .any(|child| matches!(child.value().name(), "ul" | "ol"))
@@ -1655,11 +1752,103 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
                 | "share-buttons"
                 | "related-posts"
                 | "cookie-banner"
-        )
-    }) {
+        ) || (value == "topic-list" && !has_body_block_except_heading(element))
+    }) || (data_block.is_some_and(|v| v.eq_ignore_ascii_case("topicList"))
+        && !has_body_block_except_heading(element))
+    {
         return true;
     }
     matches!(tag_name, "div" | "section" | "aside") && related_cards(facts, element)
+}
+
+#[inline]
+fn is_global_chrome_name(word: &str) -> bool {
+    let Some(&first) = word.as_bytes().first() else {
+        return false;
+    };
+    match first.to_ascii_lowercase() {
+        b'a' => word.eq_ignore_ascii_case("ambox"),
+        b'c' => word.eq_ignore_ascii_case("contentSub"),
+        b'd' => word.eq_ignore_ascii_case("d-print-none"),
+        b'g' => word.eq_ignore_ascii_case("gh-header-sticky"),
+        b'h' => word.eq_ignore_ascii_case("hide-print"),
+        b'j' => word.eq_ignore_ascii_case("jump-to-nav"),
+        b'm' => {
+            word.eq_ignore_ascii_case("mw-editsection")
+                || word.eq_ignore_ascii_case("mw-jump-link")
+                || word.eq_ignore_ascii_case("mw-portlet-lang")
+        }
+        b'n' => word.eq_ignore_ascii_case("noprint") || word.eq_ignore_ascii_case("no-print"),
+        b'p' => {
+            word.eq_ignore_ascii_case("printfooter")
+                || word.eq_ignore_ascii_case("p-lang-btn")
+                || word.eq_ignore_ascii_case("print-hidden")
+        }
+        b's' => word.eq_ignore_ascii_case("siteSub"),
+        b'u' => word.eq_ignore_ascii_case("u-hide-print"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_block_chrome_name(word: &str) -> bool {
+    let Some(&first) = word.as_bytes().first() else {
+        return false;
+    };
+    match first.to_ascii_lowercase() {
+        b'a' => word.eq_ignore_ascii_case("article-share"),
+        b'c' => {
+            word.eq_ignore_ascii_case("cta-section")
+                || word.eq_ignore_ascii_case("cookie-banner")
+                || word.eq_ignore_ascii_case("cookie-consent-banner")
+                || word.eq_ignore_ascii_case("cookie-notice")
+                || word.eq_ignore_ascii_case("cookie-consent")
+        }
+        b'd' => word.eq_ignore_ascii_case("discussion-sidebar"),
+        b'e' => {
+            word.eq_ignore_ascii_case("extra-services") || word.eq_ignore_ascii_case("endorsers")
+        }
+        b'g' => word.eq_ignore_ascii_case("gdpr-banner"),
+        b'j' => {
+            word.eq_ignore_ascii_case("jp-relatedposts")
+                || word.eq_ignore_ascii_case("js-clipboard-copy")
+        }
+        b'l' => {
+            word.eq_ignore_ascii_case("Layout-sidebar") || word.eq_ignore_ascii_case("labstabs")
+        }
+        b'n' => {
+            word.eq_ignore_ascii_case("newsletter-signup")
+                || word.eq_ignore_ascii_case("newsletter-form")
+                || word.eq_ignore_ascii_case("newsletter-box")
+        }
+        b'p' => {
+            word.eq_ignore_ascii_case("post-related")
+                || word.eq_ignore_ascii_case("post-subscribe")
+                || word.eq_ignore_ascii_case("post-share")
+        }
+        b'r' => {
+            word.eq_ignore_ascii_case("related-posts")
+                || word.eq_ignore_ascii_case("related-articles")
+                || word.eq_ignore_ascii_case("related-stories")
+                || word.eq_ignore_ascii_case("recommended-posts")
+                || word.eq_ignore_ascii_case("recommended-articles")
+                || word.eq_ignore_ascii_case("read-next")
+        }
+        b's' => {
+            word.eq_ignore_ascii_case("subscribe-widget")
+                || word.eq_ignore_ascii_case("subscription-widget")
+                || word.eq_ignore_ascii_case("subscription-widget-wrap")
+                || word.eq_ignore_ascii_case("subscription-box")
+                || word.eq_ignore_ascii_case("subscribe-form")
+                || word.eq_ignore_ascii_case("share-buttons")
+                || word.eq_ignore_ascii_case("share-bar")
+                || word.eq_ignore_ascii_case("social-share")
+                || word.eq_ignore_ascii_case("sharing-buttons")
+                || word.eq_ignore_ascii_case("share-tools")
+        }
+        b'z' => word.eq_ignore_ascii_case("zeroclipboard-container"),
+        _ => false,
+    }
 }
 
 fn words(element: ElementRef<'_>) -> usize {
@@ -1887,28 +2076,29 @@ fn kind(element: ElementRef<'_>) -> Kind {
     if tag == "article"
         || token(element, "itemprop", "articleBody")
         || token(element, "role", "article")
-        || matches!(tag, "div" | "section")
-            && named(
-                element,
-                &[
-                    "article",
-                    "article-body",
-                    "article-content",
-                    "article-text",
-                    "entry-content",
-                    "post-content",
-                    "post-body",
-                    "blog-post-content",
-                    "story-body",
-                    "story-content",
-                    // The rest of defuddle's specific entry points.
-                    "js-article-content",
-                    "article_post",
-                    "article-wrapper",
-                    "content-article",
-                    "instapaper_body",
-                ],
-            )
+        || (matches!(tag, "div" | "section")
+            && (element.value().attribute("data-pagefind-body").is_some()
+                || named(
+                    element,
+                    &[
+                        "article",
+                        "article-body",
+                        "article-content",
+                        "article-text",
+                        "entry-content",
+                        "post-content",
+                        "post-body",
+                        "blog-post-content",
+                        "story-body",
+                        "story-content",
+                        // The rest of defuddle's specific entry points.
+                        "js-article-content",
+                        "article_post",
+                        "article-wrapper",
+                        "content-article",
+                        "instapaper_body",
+                    ],
+                )))
     {
         return Kind::Content;
     }
@@ -2026,6 +2216,7 @@ pub(super) fn featured_comment(element: ElementRef<'_>) -> bool {
     ["class", "id"]
         .iter()
         .filter_map(|attribute| element.value().attribute(attribute))
+        .filter(|val| val.contains("omment"))
         .flat_map(str::split_ascii_whitespace)
         .any(|token| {
             let block = token.split("__").next().unwrap_or(token);
@@ -2289,9 +2480,10 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
         let ancillary = ancillary_parent || ancillary(facts, element);
         let score = if ancillary {
             0
-        } else if element.value().name() == "math" {
-            // Treat MathML equations as atomic scored leaves without pushing
-            // tens of thousands of `<mrow>`/`<mi>`/`<mo>` nodes onto `nodes`.
+        } else if matches!(element.value().name(), "math" | "pre") {
+            // Treat MathML equations and syntax-highlighted `<pre>` blocks as
+            // atomic scored leaves without pushing tens of thousands of `<mrow>`
+            // or token `<span>` nodes onto `nodes`.
             element
                 .text()
                 .map(|text| text.trim().len())
@@ -2321,7 +2513,7 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
         if element.value().name() == "body" {
             body = Some(index);
         }
-        if element.value().name() == "math" {
+        if matches!(element.value().name(), "math" | "pre") {
             continue;
         }
         let content_parent = if matches!(kind, Kind::Content | Kind::Readme | Kind::Discussion) {
@@ -3056,5 +3248,38 @@ mod tests {
         assert!(md.contains("[Share]("), "got:\n{md}");
         assert!(md.contains("Admission QR code"), "got:\n{md}");
         assert!(md.contains("−"), "got:\n{md}");
+    }
+
+    #[test]
+    fn aria_hidden_tabindex_print_hidden_pagefind_topic_list_and_tabpanels() {
+        let doc = Html::parse_document(
+            r##"<html><body>
+                <div class="lang-dropdown"><select><option>EN</option></select></div>
+                <div data-pagefind-body>
+                    <h1>Git Reference</h1>
+                    <h2 id="sticky" aria-hidden="true" tabindex="-1">Git Reference</h2>
+                    <a id="lightbox" aria-hidden="true" tabindex="-1" href="#img-1"></a>
+                    <div id="print-jobs" class="u-hide-print"><p>Jobs widget</p></div>
+                    <footer id="dev-foot" class="print-hidden"><p>Actions</p></footer>
+                    <div id="topics" data-block="topicList"><div data-testid="topic-list"><h2>Related topics</h2><ul><li><a href="/t/a">A</a></li></ul></div></div>
+                    <a role="tab" aria-selected="true" aria-controls="desc">Desc</a>
+                    <a role="tab" aria-selected="false" aria-controls="history">History</a>
+                    <a role="tab" aria-selected="false" aria-controls="linux-install">Linux</a>
+                    <div id="desc" role="tabpanel"><p>Main package description with real prose.</p></div>
+                    <div id="history" role="tabpanel"><p>Release 0.1</p></div>
+                    <div id="linux-install" role="tabpanel"><pre>curl -LO https://example.com/bin</pre></div>
+                </div>
+            </body></html>"##,
+        );
+        let chosen = select(&doc);
+        assert!(chosen.value().attribute("data-pagefind-body").is_some());
+        assert!(excluded(element(&doc, "#sticky")));
+        assert!(excluded(element(&doc, "#lightbox")));
+        assert!(excluded(element(&doc, "#print-jobs")));
+        assert!(excluded(element(&doc, "#dev-foot")));
+        assert!(excluded(element(&doc, "#topics")));
+        assert!(!excluded(element(&doc, "#desc")));
+        assert!(excluded(element(&doc, "#history")));
+        assert!(!excluded(element(&doc, "#linux-install")));
     }
 }

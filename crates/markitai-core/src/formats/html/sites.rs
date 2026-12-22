@@ -17,7 +17,7 @@ pub(crate) mod c2_wiki;
 mod conversations;
 mod douban;
 mod forums;
-mod publishers;
+pub(super) mod publishers;
 mod rfcmarkup;
 mod social_feeds;
 mod wechat;
@@ -33,8 +33,21 @@ use url::Url;
 /// The marker a built page carries, so that it is never read a second time.
 const MARKER: &str = "markitai-reader";
 
+/// An in-tree article selection inside the already-parsed `document`, avoiding
+/// HTML serialization and a second `html5ever` parse.
+pub(super) struct InTreeReading<'a> {
+    pub root: ElementRef<'a>,
+    pub title: String,
+    pub wikipedia: bool,
+}
+
 /// What a reader made of a page.
-pub(super) struct Reading {
+pub(super) struct Reading<'a> {
+    /// Direct Markdown output when a site reader emits finished Markdown
+    /// without needing a second HTML parse/conversion pass.
+    pub markdown: Option<String>,
+    /// In-tree root selection inside the already-parsed document.
+    pub in_tree: Option<InTreeReading<'a>>,
     /// A cleaned page for the generic reader, in place of the original.
     pub page: Option<String>,
     /// Metadata that replaces what the generic reader finds.
@@ -310,7 +323,7 @@ impl SiteSignals {
 
             let mut next_in_gemini = in_gemini_container;
             if value.attrs.is_empty() {
-                if tag == "math" {
+                if matches!(tag, "math" | "pre" | "svg") {
                     continue;
                 }
                 if tag == "script" && !s.has_substack_preloads {
@@ -318,6 +331,55 @@ impl SiteSignals {
                         t.contains("window._preloads") && t.contains("body_html")
                     });
                 }
+                stack.extend(
+                    element
+                        .children()
+                        .rev()
+                        .filter_map(ElementRef::wrap)
+                        .map(|child| (child, next_in_gemini)),
+                );
+                continue;
+            }
+
+            // When `collect_addressless` is false, pure prose/table/inline tags
+            // never hold custom-domain site markers; push their children directly
+            // without inspecting attributes.
+            if !collect_addressless
+                && matches!(
+                    tag,
+                    "p" | "td"
+                        | "th"
+                        | "tr"
+                        | "em"
+                        | "strong"
+                        | "b"
+                        | "i"
+                        | "code"
+                        | "img"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "br"
+                        | "hr"
+                        | "sup"
+                        | "sub"
+                        | "small"
+                        | "time"
+                        | "label"
+                        | "dt"
+                        | "dd"
+                        | "figcaption"
+                        | "tbody"
+                        | "thead"
+                        | "tfoot"
+                        | "table"
+                        | "ul"
+                        | "ol"
+                )
+            {
                 stack.extend(
                     element
                         .children()
@@ -476,47 +538,68 @@ impl SiteSignals {
             }
 
             if let Some(classes) = class_val {
-                let mut has_body = false;
-                let mut has_markup = false;
-                let mut has_thing = false;
-                let mut has_link = false;
-                let mut has_linkedin_feed = false;
-                for class in classes.split_ascii_whitespace() {
-                    match class {
-                        "topic-post" => s.has_topic_post = true,
-                        "crawler-post" => s.has_crawler_post = true,
-                        "detailed-status__wrapper" => s.mastodon_status = true,
-                        "detailed-status__display-name" => s.mastodon_display_name = true,
-                        "meteredContent" if tag == "article" => s.has_medium_article = true,
-                        "body" if tag == "div" => has_body = true,
-                        "markup" if tag == "div" => has_markup = true,
-                        "conversation-container" if collect_addressless && tag == "div" => {
-                            next_in_gemini = true;
+                let should_split_classes = if collect_addressless {
+                    true
+                } else if tag == "pre" {
+                    classes.contains("newpage")
+                } else if tag == "article" {
+                    classes.contains("meteredContent")
+                        || classes.contains("topic-post")
+                        || classes.contains("crawler-post")
+                        || classes.contains("detailed-status")
+                } else if tag == "div" {
+                    classes.contains("body")
+                        || classes.contains("topic-post")
+                        || classes.contains("crawler-post")
+                        || classes.contains("detailed-status")
+                } else {
+                    classes.contains("topic-post")
+                        || classes.contains("crawler-post")
+                        || classes.contains("detailed-status")
+                };
+                if should_split_classes {
+                    let mut has_body = false;
+                    let mut has_markup = false;
+                    let mut has_thing = false;
+                    let mut has_link = false;
+                    let mut has_linkedin_feed = false;
+                    for class in classes.split_ascii_whitespace() {
+                        match class {
+                            "topic-post" => s.has_topic_post = true,
+                            "crawler-post" => s.has_crawler_post = true,
+                            "detailed-status__wrapper" => s.mastodon_status = true,
+                            "detailed-status__display-name" => s.mastodon_display_name = true,
+                            "meteredContent" if tag == "article" => s.has_medium_article = true,
+                            "body" if tag == "div" => has_body = true,
+                            "markup" if tag == "div" => has_markup = true,
+                            "conversation-container" if collect_addressless && tag == "div" => {
+                                next_in_gemini = true;
+                            }
+                            "newpage" if tag == "pre" => s.has_pre_newpage = true,
+                            "bili-opus-view" if collect_addressless => s.bilibili_opus = true,
+                            "font-claude-response" if collect_addressless && tag == "div" => {
+                                s.claude_resp = true;
+                            }
+                            "thing" if collect_addressless => has_thing = true,
+                            "link" if collect_addressless => has_link = true,
+                            "commentarea" if collect_addressless => s.old_reddit_comments = true,
+                            "feed-shared-update-v2" if collect_addressless => {
+                                has_linkedin_feed = true;
+                            }
+                            "PageHeadline" if collect_addressless => s.lwn_headline = true,
+                            "ArticleText" if collect_addressless => s.lwn_text = true,
+                            _ => {}
                         }
-                        "newpage" if tag == "pre" => s.has_pre_newpage = true,
-                        "bili-opus-view" if collect_addressless => s.bilibili_opus = true,
-                        "font-claude-response" if collect_addressless && tag == "div" => {
-                            s.claude_resp = true;
-                        }
-                        "thing" if collect_addressless => has_thing = true,
-                        "link" if collect_addressless => has_link = true,
-                        "commentarea" if collect_addressless => s.old_reddit_comments = true,
-                        "feed-shared-update-v2" if collect_addressless => {
-                            has_linkedin_feed = true;
-                        }
-                        "PageHeadline" if collect_addressless => s.lwn_headline = true,
-                        "ArticleText" if collect_addressless => s.lwn_text = true,
-                        _ => {}
                     }
-                }
-                if has_body && has_markup {
-                    s.has_body_markup = true;
-                }
-                if has_thing && has_link {
-                    s.old_reddit_thing = true;
-                }
-                if has_linkedin_feed && role_val == Some("article") {
-                    s.linkedin = true;
+                    if has_body && has_markup {
+                        s.has_body_markup = true;
+                    }
+                    if has_thing && has_link {
+                        s.old_reddit_thing = true;
+                    }
+                    if has_linkedin_feed && role_val == Some("article") {
+                        s.linkedin = true;
+                    }
                 }
             }
 
@@ -538,7 +621,7 @@ impl SiteSignals {
                 }
             }
 
-            if tag == "math" {
+            if matches!(tag, "math" | "pre" | "svg") {
                 continue;
             }
             stack.extend(
@@ -702,7 +785,7 @@ fn recognize(document: &Html, base: Option<&Url>) -> Option<(Site, Option<Url>)>
 
 /// What the site's reader makes of the page, or nothing when the page is not
 /// one of the site's, or has none of the markers the reader needs.
-pub(super) fn read(document: &Html, base: Option<&Url>) -> Option<Reading> {
+pub(super) fn read<'a>(document: &'a Html, base: Option<&Url>) -> Option<Reading<'a>> {
     let (site, address) = recognize(document, base)?;
     let address = address.as_ref();
     match site {
@@ -724,7 +807,7 @@ pub(super) fn read(document: &Html, base: Option<&Url>) -> Option<Reading> {
         Site::V2ex => forums::read_v2ex(document, address).map(Article::build),
         Site::Medium => publishers::read_medium(document, address).map(Article::build),
         Site::Substack => publishers::read_substack(document, address).map(Article::build),
-        Site::Wikipedia => publishers::read_wikipedia(document, address).map(Article::build),
+        Site::Wikipedia => publishers::read_wikipedia_in_tree(document, address),
         Site::Bluesky => social_feeds::read_bluesky(document).map(Article::build),
         Site::Mastodon => social_feeds::read_mastodon(document, address).map(Article::build),
         Site::Threads => social_feeds::read_threads(document).map(Article::build),
@@ -733,7 +816,7 @@ pub(super) fn read(document: &Html, base: Option<&Url>) -> Option<Reading> {
         Site::Lwn => forums::read_lwn(document).map(Article::build),
         Site::LeetCode => publishers::read_leetcode(document).map(Article::build),
         Site::C2Wiki => c2_wiki::read(document).map(Article::build),
-        Site::RfcMarkup => rfcmarkup::read(document, address).map(Article::build),
+        Site::RfcMarkup => rfcmarkup::read_direct(document, address),
     }
 }
 
@@ -762,7 +845,7 @@ struct Article {
 }
 
 impl Article {
-    fn build(self) -> Reading {
+    fn build(self) -> Reading<'static> {
         let mut page = String::from("<!doctype html><html><head><meta charset=\"utf-8\">");
         let mut meta = |name: &str, value: &str, property: bool| {
             page.push_str(if property {
@@ -811,6 +894,8 @@ impl Article {
         page.push_str(&self.body);
         page.push_str("</article></body></html>");
         Reading {
+            markdown: None,
+            in_tree: None,
             page: Some(page),
             metadata: self.metadata,
         }
