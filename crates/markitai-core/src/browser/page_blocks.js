@@ -8,7 +8,7 @@
 // navigation; at most 5000. Both backends evaluate this exact text (Python
 // reads it from the workbench bundle as capture/page-blocks.js).
 (() => {
-  const SELECTOR = "h1, h2, h3, h4, h5, h6, p, li, pre, dt, dd, td, th, blockquote, figcaption, caption, table, img, div, section, article";
+  const SELECTOR = "h1, h2, h3, h4, h5, h6, p, li, pre, dt, dd, td, th, blockquote, figcaption, caption, summary, table, img, div, section, article";
   const CONTAINERS = new Set(["div", "section", "article", "blockquote", "td", "th", "li", "dd"]);
   const SKIP = new Set(["UL", "OL", "P", "PRE", "TABLE", "BLOCKQUOTE", "DL"]);
   const LIMIT = 5000;

@@ -348,3 +348,25 @@ test("Compare normalizes citation superscripts consistently across headings, tab
   } as unknown as ParentNode);
   assert.equal(pairedHtml.get(headingTarget!.target.id), sanitizedHeading as unknown as HTMLElement);
 });
+
+test("pairBlocks matches tables by header cells and cursor so extra diff/layout tables never shift downstream tables", () => {
+  const targets: Target[] = [
+    { id: "s1", kind: "block", text: ["Client Bundles"] },
+    { id: "t1", kind: "table", text: ["File", "Size", "Delta"] },
+    { id: "s2", kind: "block", text: ["Serverless Mode"] },
+    { id: "t2", kind: "table", text: ["Route", "Duration", "Status"] },
+  ];
+  const blocks = [
+    { tag: "table", text: "10 +const extra = diffTable();" }, // extra GitHub diff-table before content
+    { tag: "summary", text: "Client Bundles" },
+    { tag: "table", text: "File Size Delta main.js 12 kB +1 B" },
+    { tag: "table", text: "22 -oldLine(); +newLine();" }, // extra diff-table between sections
+    { tag: "summary", text: "Serverless Mode" },
+    { tag: "table", text: "Route Duration Status /api 12ms OK" },
+  ];
+  const pairs = pairBlocks(targets, blocks);
+  assert.equal(pairs.get("s1"), 1);
+  assert.equal(pairs.get("t1"), 2);
+  assert.equal(pairs.get("s2"), 4);
+  assert.equal(pairs.get("t2"), 5);
+});

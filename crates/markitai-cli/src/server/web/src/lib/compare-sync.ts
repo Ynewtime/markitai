@@ -141,6 +141,19 @@ export function mapScrollTop(srcTop: number, points: readonly ControlPoint[]): n
   return a.dst + ratio * (b.dst - a.dst);
 }
 
+/** Spread `ids` belonging to a collapsed `<details>` across its visible `[top, bottom]`
+ * vertical bounds so both the start and end of its expanded counterpart stay anchored. */
+export function placeCollapsedGroup(ids: readonly string[], top: number, bottom: number): ScrollAnchor[] {
+  const n = ids.length;
+  if (n === 0) return [];
+  if (n === 1) return [{ id: ids[0]!, top }];
+  const span = Math.max(0, bottom - top);
+  return ids.map((id, index) => ({
+    id,
+    top: top + (span * index) / (n - 1),
+  }));
+}
+
 /** Compute the destination scrollTop corresponding to the source pane's current position. */
 export function syncScrollTop(
   srcMetrics: ScrollMetrics,

@@ -912,7 +912,7 @@ export function onShots(box: Box, pageWidth: number, shots: { width: number; hei
 }
 
 /** The frame's elements a block of the Markdown can stand for, in document order. */
-export const PAGE_BLOCKS = "h1, h2, h3, h4, h5, h6, p, li, pre, dt, dd, td, th, blockquote, figcaption, caption, table, img, div, section, article";
+export const PAGE_BLOCKS = "h1, h2, h3, h4, h5, h6, p, li, pre, dt, dd, td, th, blockquote, figcaption, caption, summary, table, img, div, section, article";
 /** Containers count only for the words they hold directly (a page that writes paragraphs as `<div>`s). */
 const CONTAINERS = new Set(["div", "section", "article", "blockquote", "td", "th", "li", "dd"]);
 
@@ -956,10 +956,8 @@ const HEADING = /^h[1-6]$/;
 export function pairBlocks(targets: Target[], blocks: PageBlock[]): Map<string, number> {
   const pairs = new Map<string, number>();
   const words = blocks.map((block) => (block.tag === "img" ? "" : norm(block.text)));
-  const tables = blocks.flatMap((block, index) => (block.tag === "table" ? [index] : []));
   const used = new Set<number>();
   let cursor = 0;
-  let tableIndex = 0;
   const search = (test: (index: number) => boolean): number => {
     for (const [from, to] of [
       [cursor, blocks.length],
@@ -973,8 +971,11 @@ export function pairBlocks(targets: Target[], blocks: PageBlock[]): Map<string, 
     if (target.kind === "cell") continue;
     let found = -1;
     if (target.kind === "table") {
-      const index = tables[tableIndex++];
-      if (index !== undefined) found = index;
+      const cells = target.text.map(norm).filter((cell) => cell.length >= 2);
+      if (cells.length > 0) {
+        found = search((index) => blocks[index]?.tag === "table" && cells.every((cell) => (words[index] ?? "").includes(cell)));
+      }
+      if (found < 0) found = search((index) => blocks[index]?.tag === "table");
     } else if (target.kind === "image") {
       const src = target.src;
       const alt = norm(target.text.join(" "));
@@ -1012,7 +1013,7 @@ export function pairBlocks(targets: Target[], blocks: PageBlock[]): Map<string, 
     }
     if (found < 0) continue;
     pairs.set(target.id, found);
-    if (target.kind !== "table") used.add(found);
+    used.add(found);
     if (found >= cursor) cursor = found + 1;
   }
   // Pictures the Markdown names otherwise (a downloaded copy, a description a model wrote): the

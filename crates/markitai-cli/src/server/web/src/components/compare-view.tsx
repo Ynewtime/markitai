@@ -21,7 +21,7 @@ import type { ResultDocument } from "../hooks/use-result-document.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { captureErrorText } from "../i18n/errors.ts";
 import { imagePages, norm, onShots, pageBlocks, pairBlocks, pairElements, placePictures, shotBlocks, TARGET_SELECTOR, targetsOf, unplacedPictures, webViews, type Located, type Target } from "../lib/compare.ts";
-import { syncScrollTop, type ScrollAnchor, type ScrollPeer } from "../lib/compare-sync.ts";
+import { placeCollapsedGroup, syncScrollTop, type ScrollAnchor, type ScrollPeer } from "../lib/compare-sync.ts";
 import { download } from "../lib/download.ts";
 import { fmtBytes, readable } from "../lib/format.ts";
 import { scrollBehavior } from "../lib/motion.ts";
@@ -32,6 +32,51 @@ import { Icon } from "./icons.tsx";
 import { Skeleton } from "./skeleton.tsx";
 import { MarkdownView, type Tab } from "./markdown-view.tsx";
 import { NO_IDS, PageMarks, PdfViewer, usePaired, type Linked } from "./pdf-viewer.tsx";
+
+/** Outermost closed `<details>` ancestor hiding `element`, or null if none. */
+function outerClosedDetails(element: Element): HTMLDetailsElement | null {
+  let found: HTMLDetailsElement | null = null;
+  let current = element.parentElement;
+  while (current) {
+    if (current.tagName === "DETAILS" && !(current as HTMLDetailsElement).open) {
+      found = current as HTMLDetailsElement;
+    }
+    current = current.parentElement;
+  }
+  return found;
+}
+
+/** Collect document-absolute scroll anchors for `pairs`, mapping descendants of
+ * closed `<details>` across their outermost collapsed `<details>` bounds so
+ * collapsed sections stay aligned with their expanded Markdown counterparts. */
+function collectDomAnchors(pairs: ReadonlyMap<string, Element>, baseY: number): ScrollAnchor[] {
+  const result: ScrollAnchor[] = [];
+  const collapsed = new Map<HTMLDetailsElement, { top: number; bottom: number; ids: string[] }>();
+  for (const [id, element] of pairs) {
+    if (!element.isConnected) continue;
+    const tag = element.tagName;
+    if (tag === "TD" || tag === "TH") continue;
+    const box = element.getBoundingClientRect();
+    if (box.width > 0 || box.height > 0) {
+      result.push({ id, top: box.top + baseY });
+      continue;
+    }
+    const details = outerClosedDetails(element);
+    if (!details) continue;
+    let group = collapsed.get(details);
+    if (!group) {
+      const dBox = details.getBoundingClientRect();
+      if (dBox.width === 0 && dBox.height === 0) continue;
+      group = { top: dBox.top + baseY, bottom: dBox.bottom + baseY, ids: [] };
+      collapsed.set(details, group);
+    }
+    group.ids.push(id);
+  }
+  for (const group of collapsed.values()) {
+    result.push(...placeCollapsedGroup(group.ids, group.top, group.bottom));
+  }
+  return result;
+}
 
 const ORIGINAL_TEXT_BYTES = 5 * 1024 * 1024;
 const SYNC_PREF_KEY = "markitai.compare.sync";
@@ -304,6 +349,40 @@ export function CompareView({
       return result;
     };
 
+    let settleRaf = 0;
+    const applySync = (dir: "original" | "markdown", allowSettle: boolean) => {
+      const lock = syncLock.current;
+      const origM = scrollPeer.metrics();
+      if (!origM) return;
+      const mdM = mdMetrics();
+      const ts = performance.now();
+      if (dir === "original") {
+        const prevHeight = mdPane.scrollHeight;
+        const dstTop = syncScrollTop(origM, mdM, scrollPeer.anchors(), mdAnchors());
+        if (Math.abs(mdPane.scrollTop - dstTop) >= 1) {
+          lock.suppressMd = ts + 180;
+          mdPane.scrollTo({ top: dstTop, behavior: "instant" as ScrollBehavior });
+          // Chunks use `content-visibility: auto`; if jumping hydrated chunks and shifted
+          // `scrollHeight`, run one settle pass on the next frame with the settled geometry.
+          if (allowSettle) {
+            if (settleRaf) cancelAnimationFrame(settleRaf);
+            settleRaf = requestAnimationFrame(() => {
+              settleRaf = 0;
+              if (lock.leader === "original" && mdPane.scrollHeight !== prevHeight) {
+                applySync("original", false);
+              }
+            });
+          }
+        }
+      } else {
+        const dstTop = syncScrollTop(mdM, origM, mdAnchors(), scrollPeer.anchors());
+        if (Math.abs(origM.top - dstTop) >= 1) {
+          lock.suppressOrig = ts + 180;
+          scrollPeer.scrollTo(dstTop);
+        }
+      }
+    };
+
     const schedule = (from: "original" | "markdown") => {
       const lock = syncLock.current;
       const now = performance.now();
@@ -315,23 +394,7 @@ export function CompareView({
         lock.raf = 0;
         const dir = lock.leader;
         if (!dir) return;
-        const origM = scrollPeer.metrics();
-        if (!origM) return;
-        const mdM = mdMetrics();
-        const ts = performance.now();
-        if (dir === "original") {
-          const dstTop = syncScrollTop(origM, mdM, scrollPeer.anchors(), mdAnchors());
-          if (Math.abs(mdPane.scrollTop - dstTop) >= 1) {
-            lock.suppressMd = ts + 180;
-            mdPane.scrollTop = dstTop;
-          }
-        } else {
-          const dstTop = syncScrollTop(mdM, origM, mdAnchors(), scrollPeer.anchors());
-          if (Math.abs(origM.top - dstTop) >= 1) {
-            lock.suppressOrig = ts + 180;
-            scrollPeer.scrollTo(dstTop);
-          }
-        }
+        applySync(dir, true);
       });
     };
 
@@ -361,6 +424,10 @@ export function CompareView({
       mdPane.removeEventListener("pointerdown", onMdInput);
       mdPane.removeEventListener("touchstart", onMdInput);
       mdPane.removeEventListener("keydown", onMdInput);
+      if (settleRaf) {
+        cancelAnimationFrame(settleRaf);
+        settleRaf = 0;
+      }
       if (syncLock.current.raf) {
         cancelAnimationFrame(syncLock.current.raf);
         syncLock.current.raf = 0;
@@ -689,22 +756,14 @@ function PageFrame({
       anchors() {
         const view = page.defaultView;
         if (!view) return [];
-        const scrollY = view.scrollY;
-        const result: ScrollAnchor[] = [];
-        for (const [id, element] of pairsRef.current) {
-          if (!element.isConnected) continue;
-          const tag = element.tagName;
-          if (tag === "TD" || tag === "TH") continue;
-          const box = element.getBoundingClientRect();
-          if (box.width === 0 && box.height === 0) continue;
-          result.push({ id, top: box.top + scrollY });
-        }
-        return result;
+        return collectDomAnchors(pairsRef.current, view.scrollY);
       },
       scrollTo(top) {
         const view = page.defaultView;
         if (view) {
-          view.scrollTo({ top, behavior: "auto" });
+          // Use `instant` so target-site CSS `html { scroll-behavior: smooth }` never
+          // turns programmatic sync jumps into multi-frame animations that echo back.
+          view.scrollTo({ top, behavior: "instant" as ScrollBehavior });
           lastY = view.scrollY;
         }
       },
@@ -822,6 +881,14 @@ function PageFrame({
     if (!page || !element) return;
     element.setAttribute(LINKED, "");
     if (hover?.source !== "original" && hover?.focus) {
+      // Open any collapsed `<details>` ancestors on explicit click so the paired element is visible.
+      let ancestor = element.parentElement;
+      while (ancestor) {
+        if (ancestor.tagName === "DETAILS" && !(ancestor as HTMLDetailsElement).open) {
+          (ancestor as HTMLDetailsElement).open = true;
+        }
+        ancestor = ancestor.parentElement;
+      }
       const view = page.defaultView;
       const box = element.getBoundingClientRect();
       if (view && (box.top < 0 || box.bottom > view.innerHeight)) {
@@ -1265,18 +1332,10 @@ function HtmlOriginal({
       anchors() {
         const node = scroller.current;
         if (!node) return [];
-        const base = node.scrollTop - node.getBoundingClientRect().top;
-        const result: ScrollAnchor[] = [];
-        for (const [id, element] of pairsRef.current) {
-          if (!element.isConnected) continue;
-          const box = element.getBoundingClientRect();
-          if (box.width === 0 && box.height === 0) continue;
-          result.push({ id, top: box.top + base });
-        }
-        return result;
+        return collectDomAnchors(pairsRef.current, node.scrollTop - node.getBoundingClientRect().top);
       },
       scrollTo(top) {
-        if (scroller.current) scroller.current.scrollTop = top;
+        scroller.current?.scrollTo({ top, behavior: "instant" as ScrollBehavior });
       },
       subscribe(onScrollCb, onUserInput) {
         const node = scroller.current;

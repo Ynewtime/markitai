@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildControlPoints, focusOffset, mapScrollTop, syncScrollTop } from "./compare-sync.ts";
+import { buildControlPoints, focusOffset, mapScrollTop, placeCollapsedGroup, syncScrollTop } from "./compare-sync.ts";
 
 test("pins top and bottom endpoints exactly", () => {
   const src = { top: 0, max: 2000, height: 600 };
@@ -80,4 +80,33 @@ test("falls back smoothly to proportional scroll when no anchors are paired", ()
 test("handles non-scrollable panes safely", () => {
   assert.equal(syncScrollTop({ top: 0, max: 0, height: 600 }, { top: 0, max: 1000, height: 600 }, [], []), 0);
   assert.equal(syncScrollTop({ top: 500, max: 1000, height: 600 }, { top: 0, max: 0, height: 600 }, [], []), 0);
+});
+
+test("spreads collapsed <details> anchors across the visible summary bounds", () => {
+  const height = 600;
+  const f = focusOffset(height); // 72
+  // Closed <details> spans leftY = [1000 + f, 1030 + f] while expanded right spans [2000 + f, 12000 + f].
+  const collapsed = placeCollapsedGroup(["c1", "c2", "c3"], 1000 + f, 1030 + f);
+  assert.deepEqual(collapsed, [
+    { id: "c1", top: 1000 + f },
+    { id: "c2", top: 1015 + f },
+    { id: "c3", top: 1030 + f },
+  ]);
+  const srcA = [{ id: "before", top: 200 + f }, ...collapsed, { id: "after", top: 1200 + f }];
+  const dstA = [
+    { id: "before", top: 200 + f },
+    { id: "c1", top: 2000 + f },
+    { id: "c2", top: 7000 + f },
+    { id: "c3", top: 12000 + f },
+    { id: "after", top: 12500 + f },
+  ];
+  const src = { max: 2000, height };
+  const dst = { max: 15000, height };
+  // Left reaching the collapsed details lands on the start of its expanded block on the right.
+  assert.equal(Math.round(syncScrollTop({ ...src, top: 1000 }, { ...dst, top: 0 }, srcA, dstA)), 2000);
+  // Left passing the collapsed details lands on the end of its expanded block on the right.
+  assert.equal(Math.round(syncScrollTop({ ...src, top: 1030 }, { ...dst, top: 0 }, srcA, dstA)), 12000);
+  // Right scrolling inside the expanded block holds the left pane on the collapsed <details>.
+  const leftMid = syncScrollTop({ ...dst, top: 7000 }, { ...src, top: 0 }, dstA, srcA);
+  assert.ok(leftMid >= 1000 && leftMid <= 1030, `expected leftMid in [1000, 1030], got ${leftMid}`);
 });
