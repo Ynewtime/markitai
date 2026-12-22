@@ -81,32 +81,29 @@ export interface PeekProps {
 }
 
 /** Keyed by result. Share the document request, or just the excerpt on Details.
- * Don't show the output count while the original may still add a file. */
-function FileCount({ item, tab, originals, excerpts, originalCapture }: Pick<PeekProps, "tab" | "originals" | "excerpts" | "originalCapture"> & { item: SessionItem }) {
+ * Wait for the original descriptor before showing the count so a kept upload or
+ * conversion snapshot never appears as a delayed +1 jump. */
+function FileCount({ item, tab, originals, excerpts }: Pick<PeekProps, "tab" | "originals" | "excerpts"> & { item: SessionItem }) {
   const details = tab === "details";
   const [outputs, setOutputs] = useState(() => cachedExcerpt(resultKey(item))?.artifacts.length);
-  const { kept, loading, capturing } = useFileOriginal(item, originals, tab === "compare" && originalCapture);
+  const [failed, setFailed] = useState(false);
+  const { kept, loading } = useFileOriginal(item, originals);
   useEffect(() => {
     if (outputs !== undefined) return;
     let stale = false;
     const result = details ? loadExcerpt(item, excerpts) : loadResult(item);
     result.then(
       (value) => !stale && setOutputs(value.artifacts.length),
-      () => undefined,
+      () => !stale && setFailed(true),
     );
     return () => {
       stale = true;
     };
   }, [details, excerpts, outputs]);
-  // A retry or a switch from Preview to Compare may add a new file. Keep the
-  // last confirmed total visible until the capture settles for this result.
-  const settled = useRef<number | null>(null);
-  const count = outputs === undefined || loading ? null : capturing ? settled.current : outputs + (kept ? 1 : 0);
-  useEffect(() => {
-    settled.current = count;
-  }, [count]);
+  if (failed && outputs === undefined) return null;
+  const count = outputs === undefined || loading ? null : outputs + (kept ? 1 : 0);
   return (
-    <span class={count === null ? "tab-count is-pending" : "tab-count"} aria-hidden={count === null || undefined} data-long={(count ?? 0) >= 10000 || undefined}>
+    <span class={count === null ? "tab-count is-pending" : "tab-count"} aria-hidden={count === null || undefined}>
       {count ?? 0}
     </span>
   );
@@ -240,12 +237,10 @@ export function Peek(props: PeekProps) {
           onClick={() => onTab(value)}
           onKeyDown={onTabKey}
         >
-          {value === "files" && item ? (
-            <span class="peek-files-text">
-              {labels[value]}
-              <FileCount key={invKey} item={item} tab={tab} originals={props.originals} excerpts={props.excerpts} originalCapture={props.originalCapture} />
-            </span>
-          ) : labels[value]}
+          {labels[value]}
+          {value === "files" && item && (
+            <FileCount key={invKey} item={item} tab={tab} originals={props.originals} excerpts={props.excerpts} />
+          )}
         </button>
       ))}
     </div>

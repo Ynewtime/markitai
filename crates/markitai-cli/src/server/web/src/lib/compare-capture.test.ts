@@ -48,7 +48,7 @@ test("captureOriginal posts to /original/capture with Bearer auth and parses Ori
     name: "https://example.com",
     media_type: "text/html",
     size: 2048,
-    download: "/api/jobs/j1/items/i1/original/file",
+    download: null,
     view: "/api/jobs/j1/items/i1/original/view",
     pages: [],
     page_count: 0,
@@ -107,9 +107,13 @@ test("CompareView wires web preview loading, honest fallback with Retry + Open p
   assert.match(mdView, /kept\?\.kind === "pdf"/);
   assert.match(mdView, /original\.kind !== "pdf"/);
   assert.match(mdView, /\/\\\.html\?\$\/i\.test\(docName\)/);
+  // On-demand Compare captures are preview-only and never inject placeholder rows into Files.
+  assert.ok(!/capturing && !kept/.test(mdView));
   assert.match(view, /<UrlUnsupportedFormat/);
   assert.match(view, /orig-frame-loading/);
   assert.match(hook, /captureErrors/);
+  assert.match(hook, /kept: enabled && descriptor\?\.download \? descriptor : null/);
+  assert.ok(!/expectCapture/.test(hook));
 });
 
 test("startOriginalCapture deduplicates concurrent requests and persists errors until retried or rerun", async () => {

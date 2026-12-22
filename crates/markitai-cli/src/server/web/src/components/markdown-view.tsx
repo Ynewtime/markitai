@@ -201,7 +201,7 @@ export function MarkdownView({
   onCopy?: () => Promise<boolean>;
 }) {
   const { result, pair, shown, path, markdown } = doc;
-  const { kept, loading: originalLoading, capturing } = useFileOriginal(item, originals && !compact);
+  const { kept, loading: originalLoading } = useFileOriginal(item, originals && !compact);
   const fileCount = result ? result.artifacts.length + (kept ? 1 : 0) : undefined;
   const body = useRef<HTMLDivElement>(null);
   const printable = useRef<HTMLDivElement>(null);
@@ -1088,18 +1088,11 @@ export function MarkdownView({
         <div id={`${prefix}-pane-files`} {...panel("files")} class="pane" tabIndex={0} hidden={active !== "files"}>
           {result === null || originalLoading ? (
             note(doc.error, "list")
-          ) : result.artifacts.length === 0 && !kept && !capturing ? (
+          ) : result.artifacts.length === 0 && !kept ? (
             <p class="pane-note">{t.filesNone}</p>
           ) : (
             <div class="files">
               <ul class="file-list" aria-label={t.filesAria}>
-                {capturing && !kept && (
-                  <li>
-                    <Icon name="Globe" size={14} />
-                    <span class="file-path" role="status">{t.urlPreviewLoading}</span>
-                    <span class="icon-btn" aria-hidden="true"><span class="spinner" /></span>
-                  </li>
-                )}
                 {kept && <OriginalRow t={t} item={item} original={kept} name={originalName} onError={(error) => onError?.(describe(error).text)} />}
                 {result.artifacts.map((artifact) => (
                   <li key={artifact.relpath}>
@@ -1123,7 +1116,7 @@ export function MarkdownView({
                 ))}
               </ul>
               <div class="files-foot">
-                {!capturing && <span class="files-total">{t.filesTotal(fileCount ?? 0, fmtBytes(result.artifacts.reduce((sum, artifact) => sum + artifact.size, kept?.size ?? 0)))}</span>}
+                <span class="files-total">{t.filesTotal(fileCount ?? 0, fmtBytes(result.artifacts.reduce((sum, artifact) => sum + artifact.size, kept?.size ?? 0)))}</span>
                 {onDownloadAll && (
                   <button type="button" class="btn" onClick={onDownloadAll}>
                     <Icon name="DownloadSimple" size={14} />

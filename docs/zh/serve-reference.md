@@ -32,7 +32,7 @@
 | **转换与选项** | 文件/文件夹/`.urls` 暂存至点**转换**才提交。选项继承服务器默认值（`llm.enabled`、`ocr.enabled`、`image.alt_enabled`、`image.desc_enabled`、`screenshot.enabled`、`screenshot.screenshot_only`、`llm.pure`、`cache.no_cache`、`image.compress`、`output.profile`、`fetch.strategy`、`output.format`、`ocr.lang`、`ocr.per_page_routing`、`output.page_markers`）。**选项**圆点表示已改默认值；底部可复制命令行或**设为默认**（管理员写 `config.json`，用户写自己的文件；Cloudflare 永不为默认）。 |
 | **转换任务列表** | 按来源文件夹/`.urls` 命名；勾选已完成行（`空格`勾选、`Shift`连选、`Ctrl/⌘+A`全选、`Esc`清除）批量删除；**停止剩余**取消排队项；后台标签页完成时发通知。 |
 | **转换窗口** | `↑`/`↓` 切换条目，**F** 全屏。标题栏含**下载**（Markdown、PDF…、[JSON](./cli.md#format)、`.zip`、文件列表）及快捷修复（**重试**、**添加模型**、**启用 OCR 并重试**）；“⋯”含复制、**重新转换…**、不用 LLM 重试、删除。**查看请求参数**显示等效命令行（开 LLM 时带 `--keep-base`）与无参数标签（`--config-json`）。 |
-| **预览与文件** | **预览**配备独立文档工具栏，提供**渲染** / **源码**（及**差异**）、目录开关、**Base** / **LLM** 与一键**复制 Markdown**；**PDF…** 可选页眉页脚打印。清单就绪后，**文件**标签显示输出文件和可下载原件的总数。可将它们一起打包下载为 `.zip`。`https://` 图片不发来源页；视频封面图点击才加载播放；超 500 行表格分段加载（**显示全部行**）。 |
+| **预览与文件** | **预览**配备独立文档工具栏，提供**渲染** / **源码**（及**差异**）、目录开关、**Base** / **LLM** 与一键**复制 Markdown**；**PDF…** 可选页眉页脚打印。清单就绪后，**文件**标签显示输出文件及上传/转换阶段保留的可下载原件总数（点击**对照**按需补抓的快照仅作预览缓存，不加入**文件**列表或 `.zip`）。可将它们一起打包下载为 `.zip`。`https://` 图片不发来源页；视频封面图点击才加载播放；超 500 行表格分段加载（**显示全部行**）。 |
 | **提示** | 按条目归类并以区间合并页码（`pages 3–5, 9`）：疑似扫描件（≥90% 合并为单条提示）、PDF 隐藏文字、OCR 无文字、幻灯片/截图/图片分析失败、LLM 回退，或被拒的模型回答（重试成功的回答不算提示）。 |
 
 **对照**在 Markdown 旁并排显示原件：
@@ -122,7 +122,7 @@ flowchart LR
 | `POST /api/jobs`、`GET /api/jobs/{job_id}`、`/events`、`/cancel` | 提交（`files`、`urls`、`options`、`label`；展开 `.urls`）、查询（`warnings`、`error_code`、`page_sources`、`pricing`）、SSE 进度流、停止排队项 |
 | `POST …/items/{item_id}/retry`、`DELETE …/items/{item_id}` | 重试或 `operation: "enhance"` / 永久删除条目及文件 |
 | `GET …/items/{item_id}/result`、`/document`、`/assets/{path}`、`/archive` | Markdown（`?max_bytes=N >= 1024`，上限 64 MiB）、[文档 JSON](./cli.md#format)、内联图片、单条 `.zip` |
-| `GET …/items/{item_id}/original`（`/file`、`/view`、`/pages/{n}`、`/outline`、`/blocks`）、`POST …/original/capture` | 对照原件元数据、PDF 页面/文本/书签、网页快照与区块；对未保留原件的 URL 条目按需抓拍 |
+| `GET …/items/{item_id}/original`（`/file`、`/view`、`/pages/{n}`、`/outline`、`/blocks`）、`POST …/original/capture` | 对照原件元数据、PDF 页面/文本/书签、网页快照与区块；对转换时未保留原件的 URL 条目按需抓拍并仅作为对照预览缓存（`download: null`，不计入文件列表与 `.zip`） |
 | `GET /api/jobs/{job_id}/archive`、`/files/{path}`、`POST /api/download-tickets` | 任务 `.zip`、配套文件、60 秒单次 `?ticket=`（最多 64 个活跃票据） |
 | `GET/DELETE /api/history`、`/archive`、`POST /api/history/delete` | 列表（`?include=items`）、打包全部 `.zip`、单条或批量删除（≤1000） |
 | `/api/settings/llm*`、`/api/settings/browser*`、`GET/PUT /api/convert-defaults`、`GET/PUT /api/settings/config` | 管理员模型/服务商、浏览器引擎状态/一键安装与 macOS App 管理授权入口（`GET /api/settings/browser`、`POST /api/settings/browser/install`、`POST /api/settings/browser/open-app-management`）、选项默认值（`GET` 返回 `{server, own, defaults, scope, can_save, revision}`；`PUT` 校验 `expected_revision`，`defaults: null` 清空）、打码配置 |

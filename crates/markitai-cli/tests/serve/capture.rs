@@ -705,7 +705,8 @@ fn on_demand_url_capture_fetches_cli_history_page_and_is_idempotent() {
         non_url.text()
     );
 
-    // On-demand capture fetches the loopback HTML page and persists it under snapshots/.
+    // On-demand capture fetches the loopback HTML page and caches it under snapshots/
+    // as a Compare-only preview (never downloadable via /original/file or included in .zip).
     let captured = server.request(
         "POST",
         &format!("/api/jobs/{cli_id}/items/i1/original/capture"),
@@ -727,18 +728,16 @@ fn on_demand_url_capture_fetches_cli_history_page_and_is_idempotent() {
         descriptor["view"],
         format!("/api/jobs/{cli_id}/items/i1/original/view")
     );
-    assert_eq!(
-        descriptor["download"],
-        format!("/api/jobs/{cli_id}/items/i1/original/file")
-    );
+    assert_eq!(descriptor["download"], Value::Null, "{descriptor}");
     assert_eq!(descriptor["capture"]["page"]["title"], "Local page");
     assert_eq!(origin.entered.load(Ordering::SeqCst), 1);
 
-    // Saved snapshot bytes are private, viewable, and returned by GET .../original.
+    // Cached Compare preview bytes are private, viewable, and kept out of Files and .zip.
+    assert!(!folder.join("snapshots/i1.html").exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(folder.join("snapshots/i1.html"))
+        let mode = std::fs::metadata(folder.join("snapshots/i1.compare.html"))
             .unwrap()
             .permissions()
             .mode();
@@ -746,6 +745,27 @@ fn on_demand_url_capture_fetches_cli_history_page_and_is_idempotent() {
     }
     let after = server.json(&format!("/api/jobs/{cli_id}/items/i1/original"));
     assert_eq!(after["kind"], "html", "{after}");
+    assert_eq!(after["download"], Value::Null, "{after}");
+    let raw_file = server.request(
+        "GET",
+        &format!("/api/jobs/{cli_id}/items/i1/original/file"),
+        &[],
+        &[],
+    );
+    assert_eq!(raw_file.status, 404, "{}", raw_file.text());
+    let archive = server.request(
+        "GET",
+        &format!("/api/jobs/{cli_id}/items/i1/archive"),
+        &[],
+        &[],
+    );
+    assert_eq!(archive.status, 200);
+    let members = zip_contents(&archive.body);
+    assert!(members.contains_key("article.md"), "{members:?}");
+    assert!(
+        !members.keys().any(|name| name.starts_with("original/")),
+        "on-demand Compare cache must not enter item archive: {members:?}"
+    );
     let view = server.request(
         "GET",
         &format!("/api/jobs/{cli_id}/items/i1/original/view"),
@@ -773,6 +793,7 @@ fn on_demand_url_capture_fetches_cli_history_page_and_is_idempotent() {
     );
     assert_eq!(again.status, 200, "{}", again.text());
     assert_eq!(again.json()["kind"], "html");
+    assert_eq!(again.json()["download"], Value::Null);
     assert_eq!(origin.entered.load(Ordering::SeqCst), 1);
 
     server.stop();
@@ -1071,7 +1092,37 @@ fn url_pdf_is_kept_and_on_demand_captured_as_pdf_original() {
     assert_eq!(cap_json["media_type"], "application/pdf");
     assert_eq!(cap_json["page_count"], 3);
     assert_eq!(cap_json["capture"], Value::Null);
+    assert_eq!(cap_json["download"], Value::Null, "{cap_json}");
     assert_eq!(hits.load(Ordering::SeqCst), hits_before + 1);
+    assert!(cli_folder.join("snapshots/i1.compare.pdf").is_file());
+    assert!(!cli_folder.join("snapshots/i1.pdf").exists());
+    let cli_page1 = server.request(
+        "GET",
+        &format!("/api/jobs/{cli_id}/items/i1/original/pages/1?width=400"),
+        &[],
+        &[],
+    );
+    assert_eq!(cli_page1.status, 200, "{}", cli_page1.text());
+    assert!(cli_page1.body.starts_with(b"\x89PNG"));
+    let cli_raw = server.request(
+        "GET",
+        &format!("/api/jobs/{cli_id}/items/i1/original/file"),
+        &[],
+        &[],
+    );
+    assert_eq!(cli_raw.status, 404, "{}", cli_raw.text());
+    let cli_archive = server.request(
+        "GET",
+        &format!("/api/jobs/{cli_id}/items/i1/archive"),
+        &[],
+        &[],
+    );
+    assert_eq!(cli_archive.status, 200);
+    assert!(
+        !zip_contents(&cli_archive.body)
+            .keys()
+            .any(|name| name.starts_with("original/"))
+    );
 
     // Idempotent second call makes no extra fetch.
     let again = server.request(
@@ -1082,6 +1133,7 @@ fn url_pdf_is_kept_and_on_demand_captured_as_pdf_original() {
     );
     assert_eq!(again.status, 200);
     assert_eq!(again.json()["kind"], "pdf");
+    assert_eq!(again.json()["download"], Value::Null);
     assert_eq!(hits.load(Ordering::SeqCst), hits_before + 1);
 
     server.stop();

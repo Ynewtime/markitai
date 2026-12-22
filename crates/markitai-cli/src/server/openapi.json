@@ -380,7 +380,7 @@
         "tags": ["jobs"],
         "operationId": "downloadItemArchive",
         "summary": "Download one item's result files and its kept original as a ZIP",
-        "description": "Holds every file the item's result lists in `artifacts`, at those relpaths, and the item's kept original (the upload, or a URL item's page snapshot: the bytes `…/original/file` sends) at `original/<the file name that route sends>`. Sent as `Content-Disposition: attachment; filename*=UTF-8''<item output base name>.zip` with `nosniff`. 404 `job_not_found`, `item_not_found`, or `result_unavailable` when the item has no result; 409 `item_busy` while the item runs or waits for a retry; 413 `archive_too_large` past the job archive's limit. Its path may be named by a download ticket.",
+        "description": "Holds every file the item's result lists in `artifacts`, at those relpaths, and the item's kept original (the upload, or a URL item's conversion-time page snapshot: the bytes `…/original/file` sends; excludes on-demand Compare preview caches) at `original/<the file name that route sends>`. Sent as `Content-Disposition: attachment; filename*=UTF-8''<item output base name>.zip` with `nosniff`. 404 `job_not_found`, `item_not_found`, or `result_unavailable` when the item has no result; 409 `item_busy` while the item runs or waits for a retry; 413 `archive_too_large` past the job archive's limit. Its path may be named by a download ticket.",
         "security": [{}, { "bearerAuth": [] }, { "tokenQuery": [] }, { "ticketQuery": [] }],
         "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/ItemId" }],
         "responses": {
@@ -410,8 +410,8 @@
       "post": {
         "tags": ["jobs"],
         "operationId": "captureOriginal",
-        "summary": "Capture and keep a URL item's original PDF or page snapshot on demand for Compare",
-        "description": "For a URL item whose source PDF or page snapshot was not kept (for example a CLI-recorded history item). Idempotent: when a PDF, snapshot, compare screenshot, or known non-previewable document URL (`unsupported_format`) is already determined, returns the current `OriginalDescriptor` without fetching. Enforces trusted client access (`403 remote_url_forbidden`), job ownership, and public-only URL validation for user tokens and user-owned jobs (`403 remote_url_forbidden`). Rejects non-URL or invalid URLs (`400 invalid_url`, `400 unsupported_url_scheme`, `400 original_unavailable`), credential-stripped URLs (`409 no_source`), non-previewable content types (`422 unsupported_format`), fetch/render failures (`422 render_failed`), and shutdown/update draining (`503 shutting_down`, `503 updating`). Responses carry `Cache-Control: no-store` and the sandboxed original headers.",
+        "summary": "Capture and cache a URL item's PDF or page snapshot on demand for Compare preview",
+        "description": "For a URL item whose source PDF or page snapshot was not kept at conversion time (for example a fetch-cache hit, a `text/markdown` response, a remote reader, or a CLI-recorded history item). Stored as a Compare-only preview cache (`download: null`, excluded from `…/original/file`, Files, and `.zip`). Idempotent: when a kept original, cached Compare preview, compare screenshot, or known non-previewable document URL (`unsupported_format`) is already determined, returns the current `OriginalDescriptor` without fetching. Enforces trusted client access (`403 remote_url_forbidden`), job ownership, and public-only URL validation for user tokens and user-owned jobs (`403 remote_url_forbidden`). Rejects non-URL or invalid URLs (`400 invalid_url`, `400 unsupported_url_scheme`, `400 original_unavailable`), credential-stripped URLs (`409 no_source`), non-previewable content types (`422 unsupported_format`), fetch/render failures (`422 render_failed`), and shutdown/update draining (`503 shutting_down`, `503 updating`). Responses carry `Cache-Control: no-store` and the sandboxed original headers.",
         "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/ItemId" }],
         "responses": {
           "200": { "description": "Descriptor", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OriginalDescriptor" } } } },
@@ -430,7 +430,7 @@
         "tags": ["jobs"],
         "operationId": "downloadOriginal",
         "summary": "The stored original bytes: the kept upload, or a URL item's kept PDF or page snapshot",
-        "description": "Sent as an attachment with the original's media type, except that HTML and SVG are sent as `text/plain; charset=utf-8`, so a direct visit never renders them; also `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`. 404 `original_unavailable` when nothing is kept. Its path may be named by a download ticket.",
+        "description": "Sent as an attachment with the original's media type, except that HTML and SVG are sent as `text/plain; charset=utf-8`, so a direct visit never renders them; also `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`. 404 `original_unavailable` when nothing was kept at upload or conversion time (including when only an on-demand Compare preview cache exists). Its path may be named by a download ticket.",
         "security": [{}, { "bearerAuth": [] }, { "tokenQuery": [] }, { "ticketQuery": [] }],
         "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/ItemId" }],
         "responses": {
@@ -1607,7 +1607,7 @@
           "name": { "type": "string", "description": "The upload name or URL" },
           "media_type": { "type": ["string", "null"], "description": "Of the stored original bytes" },
           "size": { "type": ["integer", "null"], "description": "Bytes of the stored original" },
-          "download": { "type": ["string", "null"], "description": "API path of the stored original bytes (also a download ticket path); null when none is kept" },
+          "download": { "type": ["string", "null"], "description": "API path of the stored original bytes (also a download ticket path); null when none was kept at upload or conversion time (including on-demand Compare preview caches)" },
           "view": { "type": ["string", "null"], "description": "API path of the page for a sandboxed frame (`…/original/view`, also a download ticket path) when `kind` is `html`; else null" },
           "pages": { "type": "array", "description": "Page boxes, in order, at most 2000: points of the visible page box after rotation for a PDF, pixels for an image or screenshot; for a URL item's `html` page, its page screenshots when the conversion saved any, else the compare screenshots a browser that loaded the page took (a fallback view; not result files, never sent to a model); else empty for html, text and none", "items": { "type": "object", "required": ["width", "height"], "properties": { "width": { "type": "number" }, "height": { "type": "number" } } } },
           "page_count": { "type": "integer", "description": "PDF pages, 1 for an image, the number of screenshots (also for a URL item's `html` page that has them), else 0" },

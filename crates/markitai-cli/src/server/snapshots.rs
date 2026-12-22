@@ -1,13 +1,16 @@
 //! What a URL item keeps of its page in the job's `snapshots/` folder, for
 //! the workbench's Compare view (contract v1.14): the page it was converted
-//! from (`<item>.html`), how usable that page and its screenshots were when
-//! they were captured (`<item>.capture.json`), where the screenshots show the
-//! page's blocks (`<item>.blocks.json`) and, when the conversion saved no
-//! screenshots of its own, compare screenshots (`<item>.shots/<n>.jpg`).
+//! from (`<item>.html` / `<item>.pdf`, also downloadable in Files and `.zip`),
+//! an on-demand Compare preview cache (`<item>.compare.html` /
+//! `<item>.compare.pdf`, preview-only and never listed in Files or `.zip`), how
+//! usable that page and its screenshots were when they were captured
+//! (`<item>.capture.json`), where the screenshots show the page's blocks
+//! (`<item>.blocks.json`) and, when the conversion saved no screenshots of its
+//! own, compare screenshots (`<item>.shots/<n>.jpg`).
 //! A PDF item that local OCR read keeps where its recognized lines and cut
 //! out pictures are (`<item>.ocr.json`), for the Compare view of its pages.
-//! None of them is a result file: they are not listed in a result, not
-//! archived and never sent to a model; they go with the item.
+//! None of them is a result file: they are not listed in a result and never
+//! sent to a model; they go with the item.
 use super::store;
 use markitai_core::page_capture::{CaptureQuality, MAX_BLOCKS_BYTES, PageCapture};
 use serde_json::{Value, json};
@@ -27,6 +30,8 @@ const MAX_CAPTURE: u64 = 64 * 1024;
 pub(super) struct Names {
     pub html: String,
     pub pdf: String,
+    pub compare_html: String,
+    pub compare_pdf: String,
     pub capture: String,
     pub blocks: String,
     pub shots: String,
@@ -43,6 +48,8 @@ pub(super) fn names(item_id: &str) -> Option<Names> {
     plain.then(|| Names {
         html: format!("{item_id}.html"),
         pdf: format!("{item_id}.pdf"),
+        compare_html: format!("{item_id}.compare.html"),
+        compare_pdf: format!("{item_id}.compare.pdf"),
         capture: format!("{item_id}.capture.json"),
         blocks: format!("{item_id}.blocks.json"),
         shots: format!("{item_id}.shots"),
@@ -70,14 +77,36 @@ fn write(path: &Path, bytes: &[u8]) -> bool {
 /// only beside screenshots: the conversion's own (`screenshots`) or the
 /// compare screenshots kept here.
 pub(super) fn keep(folder: &Path, item_id: &str, capture: &PageCapture, screenshots: bool) {
+    keep_with(folder, item_id, capture, screenshots, false);
+}
+
+/// Keep an on-demand Compare preview capture (`POST .../original/capture`) in
+/// `folder`. Stored under `.compare.{html,pdf}` so it caches Compare rendering
+/// without entering the item's downloadable Files list or `.zip` archive.
+pub(super) fn keep_compare(folder: &Path, item_id: &str, capture: &PageCapture) {
+    keep_with(folder, item_id, capture, false, true);
+}
+
+fn keep_with(
+    folder: &Path,
+    item_id: &str,
+    capture: &PageCapture,
+    screenshots: bool,
+    compare_only: bool,
+) {
     let Some(names) = names(item_id) else {
         return;
     };
+    let (pdf_name, html_name) = if compare_only {
+        (&names.compare_pdf, &names.compare_html)
+    } else {
+        (&names.pdf, &names.html)
+    };
     if let Some(pdf) = &capture.pdf {
-        write(&folder.join(&names.pdf), pdf);
+        write(&folder.join(pdf_name), pdf);
     }
     if let Some(html) = &capture.html {
-        write(&folder.join(&names.html), html.as_bytes());
+        write(&folder.join(html_name), html.as_bytes());
     }
     let mut shots = 0;
     if !capture.compare_shots.is_empty() && !screenshots {
@@ -150,6 +179,8 @@ pub(super) fn files(job: &Path, item_id: &str) -> Vec<String> {
     let mut found: Vec<String> = [
         &names.html,
         &names.pdf,
+        &names.compare_html,
+        &names.compare_pdf,
         &names.capture,
         &names.blocks,
         &names.ocr,
@@ -568,5 +599,23 @@ mod tests {
         // Pruning leaves a folder that still holds files.
         prune(job.path(), "i1");
         assert_eq!(shots(job.path(), "i1").len(), 2);
+        // On-demand Compare captures use separate preview-only filenames and stay listed for cleanup.
+        let preview = PageCapture {
+            html: Some("<p>preview</p>".into()),
+            pdf: Some(b"%PDF-1.4".to_vec()),
+            page: Some(quality(CaptureState::Ok)),
+            screenshot: None,
+            compare_shots: Vec::new(),
+            blocks: None,
+        };
+        keep_compare(&folder, "i5", &preview);
+        assert_eq!(
+            files(job.path(), "i5"),
+            [
+                "snapshots/i5.capture.json",
+                "snapshots/i5.compare.html",
+                "snapshots/i5.compare.pdf",
+            ]
+        );
     }
 }

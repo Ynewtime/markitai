@@ -174,7 +174,6 @@ export interface OriginalState {
   descriptor: OriginalDescriptor | null;
   error: unknown;
   capturing: boolean;
-  canAutoCapture: boolean;
   captureError: unknown;
   capture: () => void;
 }
@@ -226,19 +225,17 @@ export function useOriginal(item: SessionItem, enabled = true, autoCapture = fal
     descriptor: snap.descriptor,
     error,
     capturing: snap.capturing,
-    canAutoCapture: shouldAutoCaptureOriginal(url, snap.descriptor, true, snap.attempted),
     captureError: snap.captureError,
     capture,
   };
 }
 
-/** Files counts only downloadable originals. A failed lookup leaves the outputs available. */
-export function useFileOriginal(item: SessionItem, enabled: boolean, expectCapture = false) {
-  const { descriptor, capturing, canAutoCapture, error } = useOriginal(item, enabled);
+/** Files counts only downloadable originals (uploads and conversion-kept snapshots,
+ * never on-demand Compare preview caches). A failed lookup leaves the outputs available. */
+export function useFileOriginal(item: SessionItem, enabled: boolean) {
+  const { descriptor, error } = useOriginal(item, enabled);
   return {
     kept: enabled && descriptor?.download ? descriptor : null,
     loading: enabled && !descriptor && !error,
-    // The descriptor reaches subscribers just before Compare starts the capture.
-    capturing: enabled && (capturing || (expectCapture && canAutoCapture)),
   };
 }

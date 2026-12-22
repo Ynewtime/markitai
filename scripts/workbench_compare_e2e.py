@@ -37,23 +37,34 @@ async def positions(page: Page) -> dict:
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const boxes = {};
         for (const selector of ['.orig-head button[aria-pressed]:not(.pdfv-panel-btn):not(.orig-views button)',
-                                '.orig-head a', '.viewer-copy', '.viewer-bar', '#peek-tab-preview', '#peek-tab-files']) {
+                                '.orig-head a', '.viewer-copy', '.viewer-bar']) {
             const box = document.querySelector(selector)?.getBoundingClientRect();
             if (!box?.width) throw Error('Missing control: ' + selector);
             boxes[selector] = [box.x, box.y, box.width, box.height];
         }
         const files = document.querySelector('#peek-tab-files');
+        const preview = document.querySelector('#peek-tab-preview');
         const count = files.querySelector('.tab-count');
+        const filesBox = files.getBoundingClientRect();
+        const previewBox = preview.getBoundingClientRect();
+        if (!filesBox.width || !previewBox.width) throw Error('Missing peek tabs');
         const range = document.createRange();
         range.selectNodeContents(document.createTreeWalker(files, NodeFilter.SHOW_TEXT).nextNode());
         const label = range.getBoundingClientRect();
-        boxes.filesLabel = [label.x, label.y];
+        const tabBoxes = {
+            '#peek-tab-preview': [previewBox.x, previewBox.y, previewBox.width, previewBox.height],
+            '#peek-tab-files': [filesBox.x, filesBox.y, filesBox.width, filesBox.height],
+            filesLabel: [label.x, label.y],
+        };
         if (getComputedStyle(count).visibility === 'visible') {
             range.selectNodeContents(count);
             const digits = range.getBoundingClientRect();
+            const borderLeft = parseFloat(getComputedStyle(files).borderLeftWidth) || 0;
+            const leftPad = label.left - (filesBox.left + borderLeft);
+            const rightPad = filesBox.right - digits.right;
             const gap = digits.left - label.right;
-            if (gap < 2 || gap > 7 || digits.right > files.getBoundingClientRect().right)
-                throw Error('Files count spacing: ' + gap);
+            if (gap < 3 || gap > 7 || digits.right > filesBox.right || Math.abs(leftPad - rightPad) > 1.5)
+                throw Error('Files count spacing: ' + JSON.stringify({ leftPad, gap, rightPad }));
         }
         for (const bar of document.querySelectorAll('.orig-head,.viewer-bar')) {
             for (const group of bar.querySelectorAll('.seg')) {
@@ -72,7 +83,7 @@ async def positions(page: Page) -> dict:
                 }
             }
         }
-        return boxes;
+        return { toolbar: boxes, tabs: tabBoxes };
     }""")
 
 
@@ -104,7 +115,7 @@ async def check(browser: Browser, base: str, locale: str, width: int, pdf: bool)
         elif path == ORIGINAL + "/capture":
             await capture.wait()
             await route.fulfill(json=dict(kind="pdf" if pdf else "html", name=URL, size=12345,
-                                          view=None if pdf else ORIGINAL + "/view", download=ORIGINAL + "/file",
+                                          view=None if pdf else ORIGINAL + "/view", download=None,
                                           pages=[dict(width=612, height=792)], page_count=1, text_layer=False))
         elif path == ORIGINAL + "/view":
             await route.fulfill(body="<h1>Guide</h1>", content_type="text/html")
@@ -122,6 +133,7 @@ async def check(browser: Browser, base: str, locale: str, width: int, pdf: bool)
     await page.goto(f"{base}/jobs?sel=j/i&view=compare", wait_until="domcontentloaded")
     await page.locator(".orig-head").wait_for()
     initial = await positions(page)
+    settled_tabs = None
     count = page.locator("#peek-tab-files .tab-count")
     assert not await count.is_visible()
     for release, selector in [
@@ -133,16 +145,27 @@ async def check(browser: Browser, base: str, locale: str, width: int, pdf: bool)
         release.set()
         await page.locator(selector).wait_for()
         current = await positions(page)
-        assert current == initial, (locale, width, selector, initial, current)
-        if not capture.is_set():
+        assert current["toolbar"] == initial["toolbar"], (locale, width, selector, initial["toolbar"], current["toolbar"])
+        if not original.is_set():
             assert not await count.is_visible(), (locale, width, "partial file count")
+            assert current["tabs"] == initial["tabs"], (locale, width, selector, initial["tabs"], current["tabs"])
         else:
-            assert await count.is_visible() and await count.inner_text() == str(len(paths) + 1)
+            # On-demand Compare capture is preview-only: Files count settles as soon as result + original
+            # arrive and never mutates when Compare capture finishes.
+            assert await count.is_visible() and await count.inner_text() == str(len(paths))
+            if len(paths) < 10:
+                assert current["tabs"] == initial["tabs"], (locale, width, selector, initial["tabs"], current["tabs"])
+            elif settled_tabs is None:
+                settled_tabs = current["tabs"]
+            else:
+                assert current["tabs"] == settled_tabs, (locale, width, selector, settled_tabs, current["tabs"])
     assert result_queries == [""], result_queries
     await page.locator(".viewer-copy").click()
     await page.locator(".viewer-copy.is-copied").wait_for()
     assert await page.evaluate("window.copied") == "# Guide"
-    assert await positions(page) == initial, (locale, width, "copy")
+    after_copy = await positions(page)
+    assert after_copy["toolbar"] == initial["toolbar"], (locale, width, "copy")
+    assert after_copy["tabs"] == (settled_tabs or initial["tabs"]), (locale, width, "copy tabs")
     if pdf:
         zoom = page.locator(".pdfv-zoom-btn")
         before = await zoom.bounding_box()
@@ -151,9 +174,60 @@ async def check(browser: Browser, base: str, locale: str, width: int, pdf: bool)
         assert await zoom.bounding_box() == before, (locale, width, "fit page")
     await page.locator("#peek-tab-files").click()
     await page.locator(".file-list:visible").wait_for()
-    assert await page.locator(".file-list:visible li").count() == int(await count.inner_text()) == len(paths) + 1
+    assert await page.locator(".file-list:visible li").count() == int(await count.inner_text()) == len(paths)
     await page.close()
     print(f"{locale} {width} {'pdf' if pdf else 'web'}: stable")
+
+
+async def check_preview_then_compare(browser: Browser, base: str, kept_original: bool) -> None:
+    """Opening Preview first then switching to Compare must keep Files count constant."""
+    page = await browser.new_page(viewport={"width": 1280, "height": 850}, locale="zh", reduced_motion="reduce")
+    await page.add_init_script("""if (window === window.top) {
+        localStorage.setItem('markitai.lang', 'zh');
+        localStorage.setItem('markitai.peek', 'full');
+    }""")
+    paths = ["guide.md"]
+    expected = len(paths) + (1 if kept_original else 0)
+
+    async def respond(route: Route) -> None:
+        path = urlsplit(route.request.url).path
+        if path == "/api/history":
+            await route.fulfill(json=[JOB])
+        elif path == "/api/jobs/j":
+            await route.fulfill(json=JOB)
+        elif path.endswith("/result"):
+            await route.fulfill(json=dict(name=URL, variant="base", markdown="# Guide", truncated=False,
+                                          artifacts=[dict(relpath=name, size=10) for name in paths]))
+        elif path == ORIGINAL:
+            if kept_original:
+                await route.fulfill(json=dict(kind="html", name=URL, size=12345,
+                                              view=ORIGINAL + "/view", download=ORIGINAL + "/file",
+                                              pages=[], page_count=0, text_layer=False, reason=None))
+            else:
+                await route.fulfill(json=dict(kind="none", name=URL, reason="not_kept", download=None, view=None,
+                                              pages=[], page_count=0, text_layer=False))
+        elif path == ORIGINAL + "/capture":
+            await route.fulfill(json=dict(kind="html", name=URL, size=12345,
+                                          view=ORIGINAL + "/view", download=None,
+                                          pages=[], page_count=0, text_layer=False, reason=None))
+        elif path == ORIGINAL + "/view":
+            await route.fulfill(body="<h1>Guide</h1>", content_type="text/html")
+        else:
+            await route.continue_()
+
+    await page.route("**/api/**", respond)
+    await page.goto(f"{base}/jobs?sel=j/i&view=preview", wait_until="domcontentloaded")
+    count = page.locator("#peek-tab-files .tab-count:not(.is-pending)")
+    await count.wait_for()
+    assert await count.inner_text() == str(expected)
+    await page.locator("#peek-tab-compare").click()
+    await page.locator(".orig-frame").wait_for()
+    assert await count.inner_text() == str(expected)
+    await page.locator("#peek-tab-files").click()
+    await page.locator(".file-list:visible").wait_for()
+    assert await page.locator(".file-list:visible li").count() == expected
+    await page.close()
+    print(f"zh preview->compare kept={kept_original}: count={expected} stable")
 
 
 async def run(base: str, engine: str) -> None:
@@ -163,6 +237,8 @@ async def run(base: str, engine: str) -> None:
         for locale, width, pdf in [("zh", 1500, False), ("ja", 390, False), ("en", 1080, True),
                                    ("ja", 320, True), ("ja", 1500, True)]:
             await check(browser, base, locale, width, pdf)
+        await check_preview_then_compare(browser, base, kept_original=False)
+        await check_preview_then_compare(browser, base, kept_original=True)
         await browser.close()
 
 

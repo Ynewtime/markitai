@@ -187,7 +187,8 @@ fn sent_type(format: Format, media: &'static str) -> &'static str {
     }
 }
 
-/// The stored original: an item's kept upload, or a URL item's page snapshot.
+/// The stored original: an item's kept upload, a URL item's kept snapshot,
+/// or an on-demand Compare preview cache (`kept == false`).
 #[derive(Clone)]
 struct Stored {
     path: PathBuf,
@@ -197,6 +198,9 @@ struct Stored {
     format: Format,
     media: &'static str,
     filename: String,
+    /// True when kept at upload/conversion time (exposed via `…/original/file`,
+    /// listed in Files, and included in `.zip`); false for Compare-only preview cache.
+    kept: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -250,7 +254,7 @@ fn version(metadata: &fs::Metadata) -> String {
     format!("{}-{modified}", metadata.len())
 }
 
-fn stored(path: PathBuf, name: &str, filename: String) -> Option<Stored> {
+fn stored(path: PathBuf, name: &str, filename: String, kept: bool) -> Option<Stored> {
     let metadata = fs::metadata(&path).ok()?;
     let (format, media) = format(name);
     Some(Stored {
@@ -260,6 +264,7 @@ fn stored(path: PathBuf, name: &str, filename: String) -> Option<Stored> {
         format,
         media,
         filename,
+        kept,
     })
 }
 
@@ -267,34 +272,46 @@ fn item_missing() -> ApiError {
     ApiError::new(404, "item_not_found", "item not found")
 }
 
-/// The stored original of `item`: its kept upload, or a URL item's kept PDF
-/// or page snapshot. The caller holds the job's access lock.
+/// The stored original of `item`: its kept upload, a URL item's conversion-kept
+/// PDF or page snapshot (`kept: true`), or its on-demand Compare preview cache
+/// (`kept: false`). The caller holds the job's access lock.
 fn stored_original(job: &Job, data: &jobs::JobData, item: &Item) -> Option<Stored> {
     if item.kind == "file" {
         store::safe_file(&job.folder.join("uploads"), &item.name)
             .ok()
-            .and_then(|path| stored(path, &item.name, item.name.clone()))
+            .and_then(|path| stored(path, &item.name, item.name.clone(), true))
     } else {
         let base = files::item_base(data, item).unwrap_or_else(|_| "page".into());
         let names = snapshots::names(&item.item_id)?;
         let dir = job.folder.join("snapshots");
-        if let Ok(path) = store::safe_file(&dir, &names.pdf) {
-            let filename = if base.to_ascii_lowercase().ends_with(".pdf") {
-                base
+        let pdf_filename = || {
+            if base.to_ascii_lowercase().ends_with(".pdf") {
+                base.clone()
             } else {
                 format!("{base}.pdf")
-            };
-            return stored(path, "document.pdf", filename);
-        }
-        store::safe_file(&dir, &names.html).ok().and_then(|path| {
+            }
+        };
+        let html_filename = || {
             let lower = base.to_ascii_lowercase();
-            let filename = if lower.ends_with(".html") || lower.ends_with(".htm") {
-                base
+            if lower.ends_with(".html") || lower.ends_with(".htm") {
+                base.clone()
             } else {
                 format!("{base}.html")
-            };
-            stored(path, "page.html", filename)
-        })
+            }
+        };
+        for (name, kind_name, filename, kept) in [
+            (&names.pdf, "document.pdf", pdf_filename(), true),
+            (&names.html, "page.html", html_filename(), true),
+            (&names.compare_pdf, "document.pdf", pdf_filename(), false),
+            (&names.compare_html, "page.html", html_filename(), false),
+        ] {
+            if let Ok(path) = store::safe_file(&dir, name)
+                && let Some(found) = stored(path, kind_name, filename, kept)
+            {
+                return Some(found);
+            }
+        }
+        None
     }
 }
 
@@ -314,12 +331,15 @@ fn url_unsupported_format(url: &str) -> bool {
     kind == Format::Other && media != "application/octet-stream"
 }
 
-/// The kept original of an item, as `…/original/file` sends it: its path
-/// and file name. The caller holds the job's access lock.
+/// The kept original of an item, as `…/original/file` and `.zip` send it: its
+/// path and file name. Excludes on-demand Compare preview caches. The caller
+/// holds the job's access lock.
 pub(super) fn kept(job: &Job, item_id: &str) -> Option<(PathBuf, String)> {
     let data = job.data.lock().unwrap().clone();
     let item = data.items.iter().find(|item| item.item_id == item_id)?;
-    stored_original(job, &data, item).map(|stored| (stored.path, stored.filename))
+    stored_original(job, &data, item)
+        .filter(|stored| stored.kept)
+        .map(|stored| (stored.path, stored.filename))
 }
 
 /// Find an item's original. Holds the job's access lock, as every reader of
@@ -597,7 +617,7 @@ fn describe(original: Original, previews: &Previews) -> Value {
         "name": original.name,
         "media_type": stored.map(|stored| stored.media),
         "size": stored.map(|stored| stored.size),
-        "download": stored.map(|_| download_path(&original)),
+        "download": stored.filter(|stored| stored.kept).map(|_| download_path(&original)),
         "view": (kind == Kind::Html).then(|| original_path(&original, "view")),
         "pages": pages,
         "page_count": count,
@@ -694,8 +714,9 @@ fn plan_capture(job: &Job, item_id: &str) -> ApiResult<CapturePlan> {
 }
 
 /// `POST /api/jobs/{job_id}/items/{item_id}/original/capture`: capture and
-/// persist a URL item's page snapshot on demand for the Compare view, or
-/// return its existing descriptor when a snapshot or screenshot is already kept.
+/// cache a URL item's page snapshot on demand for the Compare view (preview
+/// cache only; does not add to Files or `.zip`), or return its existing
+/// descriptor when a snapshot or screenshot is already available.
 pub(super) async fn capture_url(
     ExtractState(state): ExtractState<Arc<State>>,
     Path((id, item_id)): Path<(String, String)>,
@@ -794,7 +815,7 @@ pub(super) async fn capture_url(
                 let snapshots_dir = save_job.folder.join("snapshots");
                 markitai_core::output::create_private_dir(&snapshots_dir)
                     .map_err(ApiError::internal)?;
-                snapshots::keep(&snapshots_dir, &save_item, &captured, false);
+                snapshots::keep_compare(&snapshots_dir, &save_item, &captured);
                 let fresh = resolve_locked(&save_job, &save_item)?;
                 if fresh.stored.is_none() && fresh.screenshots.is_empty() {
                     return Err(ApiError::new(
@@ -834,7 +855,10 @@ pub(super) async fn file(
     Path((id, item_id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let original = original(&state, &id, item_id).await?;
-    let stored = original.stored.ok_or_else(unavailable)?;
+    let stored = original
+        .stored
+        .filter(|stored| stored.kept)
+        .ok_or_else(unavailable)?;
     let opened = File::open(&stored.path).map_err(|_| unavailable())?;
     let mut response = files::body(
         opened,

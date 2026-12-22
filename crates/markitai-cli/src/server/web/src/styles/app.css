@@ -1411,6 +1411,7 @@ main:focus {
   position: relative;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   height: 26px;
   padding: 0 10px;
@@ -3143,26 +3144,8 @@ main:focus {
   flex: none;
   margin-left: auto;
 }
-/* Keep the first digit beside Files. Longer counts can use the end padding
-   without moving the label or any other tab. */
-.peek-files-text {
-  display: inline-flex;
-  align-items: baseline;
+.peek-views button {
   gap: 5px;
-  padding-inline: 4px;
-}
-.peek-files-text .tab-count {
-  min-width: 4.25ch;
-  margin-inline-end: -2ch;
-  text-align: start;
-}
-.peek-files-text .tab-count[data-long] {
-  text-indent: -2px;
-  letter-spacing: -0.08em;
-}
-.peek-tablist #peek-tab-files {
-  padding-inline-end: 10px;
-  margin-inline-end: -12px;
 }
 .peek-tools {
   margin-left: auto;
@@ -7004,13 +6987,14 @@ input[type="password"],
   color: var(--text-1);
 }
 .tab-count {
-  display: inline-block;
-  min-width: 2ch;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
+  line-height: 1;
   color: var(--text-3);
-  text-align: center;
 }
 .tab-count.is-pending {
   visibility: hidden;
