@@ -8,6 +8,21 @@
 1.x 版本是 Python 实现，见
 [1.2.0 更新日志](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.zh.md)。
 
+## [2.10.0] - 2026-12-23
+
+工作台文档内搜索（`Cmd+F` / `Ctrl+F`）与 macOS 原生查找菜单集成、跨平台本机浏览器权限诊断，以及 Gemini 回答末尾追问清洗。
+
+### 新增
+
+- **工作台文档内搜索（`Cmd+F` / `Ctrl+F`）**：预览（渲染、源码、对比）与对照（渲染、源码）视图新增悬浮查找栏，支持实时匹配计数、区分大小写（`Aa`）、`Enter`/`⇧Enter` 与 `⌘G`/`Ctrl+G` 循环跳转、跨内联节点与精确 Unicode 大小写偏移匹配、CSS Custom Highlight API 零改写高亮（Preact 源码/对比声明式回退、PDF 导出自动剥离）、对照原件 iframe 快捷键转发，以及 macOS 原生「编辑 → 查找… / 查找下一个 / 查找上一个」菜单集成。
+- **macOS 完全磁盘访问快捷入口（`POST /api/settings/browser/open-full-disk-access`）**：新增本机回环管理员接口及 `BrowserStatus` 可选诊断字段（`attach_permission_blocked`、`attach_port_open`、`can_open_full_disk_access`），精准识别 `DevToolsActivePort` 读取权限受阻。
+
+### 修复
+
+- **本机浏览器复用与 macOS「App 管理」权限诊断**：在 `always` 与 `fallback` 模式下均区分 `PermissionDenied` 与文件缺失，按平台给出准确指引（macOS 完全磁盘访问权限 / Linux 与 Windows 文件系统权限），新增工作台三语报错映射（`errLiveBrowserPermission`）、防并发覆盖的浏览器状态刷新，并在权限提示中说明版本更新后若开关仍显示开启需先关闭再重新开启。
+- **Gemini 追问建议过滤清洗**：将追问建议卡片探测严格限定在单个 `model-response` 轮次内，准确过滤追问卡片、末尾冒号追问引导语及相邻分割线，同时保留加粗标签、技术性结语问句与正常正文。
+- **设置界面优化**：移除「设置 → 模型」底部多余的配置来源路径脚标，并在书签小工具说明中明确新标签页与 `chrome://` 等内置页会被浏览器屏蔽脚本。
+
 ## [2.9.0] - 2026-12-23
 
 持久化短访问码与认证限流、作用域书签剪藏收件箱、静默 macOS App 管理检测、AI 对话与调研报告混合提取，以及全保真网页对照与同步滚动。

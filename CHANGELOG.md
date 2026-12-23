@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases 1.x were the Python implementation; see the
 [1.2.0 changelog](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.md).
 
+## [2.10.0] - 2026-12-23
+
+Workbench in-page document search (`Cmd+F` / `Ctrl+F`) with macOS native Edit menu support, cross-platform live-browser attach permission diagnostics, and Gemini follow-up prompt filtering.
+
+### Added
+
+- **Workbench in-page document search (`Cmd+F` / `Ctrl+F`):** Preview (Rendered, Source, Diff) and Compare (Rendered, Source) include a floating Find bar with live match counts, case-sensitive toggle (`Aa`), `Enter`/`⇧Enter` and `⌘G`/`Ctrl+G` cycling, cross-inline-node matching with exact Unicode case-folding offsets, CSS Custom Highlight API highlighting (declarative fallback on Preact Source/Diff, reversible marks on Rendered, excluded from PDF export), Compare HTML iframe shortcut forwarding, and macOS native `Edit → Find…` / `Find Next` / `Find Previous` menu support.
+- **macOS Full Disk Access settings shortcut (`POST /api/settings/browser/open-full-disk-access`):** Loopback admin endpoint plus optional `BrowserStatus` fields (`attach_permission_blocked`, `attach_port_open`, `can_open_full_disk_access`) to diagnose blocked `DevToolsActivePort` reads.
+
+### Fixed
+
+- **Live browser attach & macOS App Management diagnostics:** Distinguished `PermissionDenied` from missing `DevToolsActivePort` files across `always` and `fallback` modes with platform-aware messages (macOS Full Disk Access vs Linux/Windows filesystem permissions), localized workbench error mapping (`errLiveBrowserPermission`), concurrency-safe browser status refresh, and explicit guidance to toggle macOS privacy switches off→on after ad-hoc app updates.
+- **Gemini follow-up prompt filtering:** Scoped suggestion-widget detection strictly to each `model-response` turn and stripped trailing follow-up suggestion cards, colon lead-in prompts, and adjacent dividers without affecting standalone bold labels, concluding technical questions, or normal prose.
+- **Settings UI polish:** Removed the redundant config-source footer from **Settings → Models** and clarified that browsers restrict bookmarklets on New Tab and `chrome://` internal pages.
+
 ## [2.9.0] - 2026-12-23
 
 Persistent short admin access code with rate limiting, scoped Bookmarklet Clip Inbox, silent macOS App Management checks, structured AI conversation + report extraction, and full-fidelity HTML Compare & sync.
