@@ -48,9 +48,11 @@ export function FindBar({
       dismiss: () => closeRef.current(),
     });
     const onEscape = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape" || !isTopLayer(layerId)) return;
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       closeRef.current();
     };
     document.addEventListener("keydown", onEscape, true);
@@ -84,6 +86,7 @@ export function FindBar({
         autoComplete="off"
         onInput={(event) => onQuery(event.currentTarget.value)}
         onKeyDown={(event) => {
+          if (event.isComposing || event.keyCode === 229) return;
           if (event.key === "Enter") {
             event.preventDefault();
             if (event.shiftKey) onPrev();
@@ -91,7 +94,7 @@ export function FindBar({
           } else if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
-            onClose();
+            closeRef.current();
           }
         }}
       />

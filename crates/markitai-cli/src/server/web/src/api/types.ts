@@ -354,7 +354,7 @@ export interface Features {
   convert_defaults?: boolean;
   /** POST /api/jobs/{id}/items/{item_id}/original/capture: on-demand URL snapshot capture for Compare. */
   original_capture?: boolean;
-  /** v1.32: GET /api/settings/browser, POST /api/settings/browser/install, POST /api/settings/browser/open-app-management. */
+  /** v1.32: GET /api/settings/browser, POST /api/settings/browser/install, POST /api/settings/browser/open-app-management, and optional POST /api/settings/browser/open-full-disk-access. */
   browser_settings?: boolean;
   /** v1.34: GET /api/clips/key, POST /api/clips, GET /api/clips/events, POST /api/clips/{clip_id}/claim. */
   clip_inbox?: boolean;

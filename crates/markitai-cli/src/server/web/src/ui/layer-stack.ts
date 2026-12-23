@@ -59,6 +59,15 @@ export function isTopLayer(id: string): boolean {
   return topRegisteredLayer()?.id === id;
 }
 
+/** Whether the given layer ID is currently the topmost modal layer (even when non-modal popovers sit above it). */
+export function isTopModal(id: string): boolean {
+  for (let i = stack.length - 1; i >= 0; i -= 1) {
+    const entry = stack[i];
+    if (entry?.modal) return entry.id === id;
+  }
+  return false;
+}
+
 /** Topmost modal's portal host element (falls back to document.body when no modal is open). */
 export function topModalHost(): HTMLElement | null {
   for (let i = stack.length - 1; i >= 0; i -= 1) {

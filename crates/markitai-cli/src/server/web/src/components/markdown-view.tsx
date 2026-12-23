@@ -25,7 +25,15 @@ import { useFileOriginal } from "../hooks/use-original.ts";
 import type { ResultDocument } from "../hooks/use-result-document.ts";
 import { compareLines, foldRows, sideBySide, type Comparison, type DiffRow, type SideCell, type SideRow } from "../lib/diff.ts";
 import { download, interceptDownload } from "../lib/download.ts";
-import { FIND_EVENT, FindHighlighter, findTextMatches, type FindAction } from "../lib/find.ts";
+import {
+  FIND_EVENT,
+  FindHighlighter,
+  MAX_FIND_MATCHES,
+  findStringMatches,
+  findTextMatches,
+  supportsCssHighlights,
+  type FindAction,
+} from "../lib/find.ts";
 import { basename, fmtBytes, localeTag, readable } from "../lib/format.ts";
 import { scrollBehavior } from "../lib/motion.ts";
 import { cardFacts, parseFrontMatter } from "../lib/frontmatter.ts";
@@ -239,6 +247,7 @@ export function MarkdownView({
   const findInput = useRef<HTMLInputElement>(null);
   const findHighlighter = useRef<FindHighlighter | null>(null);
   const findKeyRef = useRef("");
+  const findScrolledKeyRef = useRef("");
   const findIndexRef = useRef(-1);
   const findTotalRef = useRef(0);
   const [findOpen, setFindOpen] = useState(false);
@@ -247,8 +256,12 @@ export function MarkdownView({
   const [findIndex, setFindIndex] = useState(-1);
   const [findTotal, setFindTotal] = useState(0);
   const [findTruncated, setFindTruncated] = useState(false);
-  const [findEpoch, setFindEpoch] = useState(0);
+  const [contentEpoch, setContentEpoch] = useState(0);
   const searchable = active === "rendered" || active === "source" || active === "diff";
+  const declarativeFind = !supportsCssHighlights() && findOpen && findQuery.length > 0 && (active === "source" || active === "diff");
+  const findSpec: DeclarativeFind | null = declarativeFind
+    ? { query: findQuery, caseSensitive: findCase, activeIndex: findIndex }
+    : null;
   /** Draws every chunk up to the given one now (a contents jump past the drawn part). */
   const drawUpTo = useRef<(chunk: number) => void>(() => undefined);
   /** Incrementally draws remaining chunks across animation slices until `predicate()` succeeds. */
@@ -347,7 +360,7 @@ export function MarkdownView({
       if (!root.querySelector("pre > code")) return;
       loadHighlighter().then(
         (module) => {
-          if (!stale) stops.push(module.highlightAll(root));
+          if (!stale) stops.push(module.highlightAll(root, () => !stale && setContentEpoch((n) => n + 1)));
         },
         () => undefined,
       );
@@ -572,8 +585,8 @@ export function MarkdownView({
             }
             target.append(chunk);
             observeTables(chunk);
-            void typeset(chunk);
-            void drawDiagrams(chunk, t);
+            void typeset(chunk).then(() => !stale && setContentEpoch((n) => n + 1));
+            void drawDiagrams(chunk, t).then(() => !stale && setContentEpoch((n) => n + 1));
             current.nodes.push(chunk);
             loads.add(chunk);
             highlight(chunk);
@@ -695,7 +708,7 @@ export function MarkdownView({
     if (!findOpen || active !== "rendered" || !ready) return;
     let cancelled = false;
     void drawUntil.current(() => cancelled).then(() => {
-      if (!cancelled) setFindEpoch((n) => n + 1);
+      if (!cancelled) setContentEpoch((n) => n + 1);
     });
     return () => {
       cancelled = true;
@@ -704,8 +717,12 @@ export function MarkdownView({
 
   useEffect(() => {
     const hl = ensureHighlighter();
+    // Always clear previous imperative fallback highlights BEFORE scanning so
+    // repeated queries never scan fragmented `<mark>` DOM or disconnect matches.
+    hl.clear();
     if (!findOpen || !searchable || !findQuery) {
-      hl.clear();
+      findKeyRef.current = "";
+      findScrolledKeyRef.current = "";
       findTotalRef.current = 0;
       findIndexRef.current = -1;
       setFindTotal(0);
@@ -716,7 +733,6 @@ export function MarkdownView({
     const scroller = activeScroller();
     const searchRoot = active === "rendered" ? (printable.current ?? pane.current) : scroller;
     if (!searchRoot || !scroller) {
-      hl.clear();
       findTotalRef.current = 0;
       findIndexRef.current = -1;
       setFindTotal(0);
@@ -727,6 +743,33 @@ export function MarkdownView({
     const searchKey = `${item.key}|${path}|${active}|${findCase ? "1" : "0"}|${findQuery}`;
     const sameQuery = findKeyRef.current === searchKey;
     findKeyRef.current = searchKey;
+
+    if (declarativeFind) {
+      const idxSet = new Set<number>();
+      for (const mark of searchRoot.querySelectorAll<HTMLElement>("mark.find-hit[data-find-idx]")) {
+        const parsed = Number(mark.getAttribute("data-find-idx"));
+        if (Number.isInteger(parsed) && parsed >= 0) idxSet.add(parsed);
+      }
+      const total = idxSet.size;
+      const truncated = searchRoot.querySelector("[data-find-truncated='1']") !== null;
+      const nextIdx =
+        total === 0
+          ? -1
+          : sameQuery && findIndexRef.current >= 0
+            ? Math.min(findIndexRef.current, total - 1)
+            : 0;
+      findTotalRef.current = total;
+      findIndexRef.current = nextIdx;
+      setFindTotal(total);
+      setFindIndex(nextIdx);
+      setFindTruncated(truncated);
+      hl.setDeclarativeActive(searchRoot, nextIdx);
+      if (nextIdx >= 0 && findScrolledKeyRef.current !== searchKey) {
+        findScrolledKeyRef.current = searchKey;
+        requestAnimationFrame(() => hl.scrollActiveIntoView(scroller));
+      }
+      return;
+    }
 
     const { matches, truncated } = findTextMatches(searchRoot, findQuery, findCase);
     const total = matches.length;
@@ -741,11 +784,12 @@ export function MarkdownView({
     setFindTotal(total);
     setFindIndex(nextIdx);
     setFindTruncated(truncated);
-    hl.apply(matches, nextIdx);
-    if (nextIdx >= 0 && !sameQuery) {
+    hl.apply(matches, nextIdx, { allowDomFallback: active === "rendered" });
+    if (nextIdx >= 0 && findScrolledKeyRef.current !== searchKey) {
+      findScrolledKeyRef.current = searchKey;
       hl.scrollActiveIntoView(scroller);
     }
-  }, [findOpen, searchable, findQuery, findCase, active, ready, sourceSeen, diff, opened, item.key, path, markdown, findEpoch]);
+  }, [findOpen, searchable, declarativeFind, findQuery, findCase, active, ready, sourceSeen, diff, opened, wide, item.key, path, markdown, contentEpoch]);
 
   const stepFind = (delta: 1 | -1) => {
     const total = findTotalRef.current;
@@ -756,7 +800,12 @@ export function MarkdownView({
     setFindIndex(next);
     const hl = ensureHighlighter();
     hl.setActive(next);
-    hl.scrollActiveIntoView(activeScroller());
+    const scroller = activeScroller();
+    if (declarativeFind) {
+      requestAnimationFrame(() => hl.scrollActiveIntoView(scroller));
+    } else {
+      hl.scrollActiveIntoView(scroller);
+    }
   };
 
   const openFind = () => {
@@ -812,10 +861,11 @@ export function MarkdownView({
   };
 
   useEffect(() => {
+    const blockedByOverlay = () =>
+      Boolean(document.querySelector(".confirm-card, .pdf-card, .menu, .toc-sheet"));
     const onKey = (event: KeyboardEvent) => {
       const state = findActionsRef.current;
-      if (!state.searchable) return;
-      if (document.querySelector(".confirm-card, .pdf-card")) return;
+      if (!state.searchable || blockedByOverlay()) return;
       if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
       const key = event.key.toLowerCase();
       if (key === "f") {
@@ -830,9 +880,9 @@ export function MarkdownView({
     };
     const onFindEvent = (event: Event) => {
       const state = findActionsRef.current;
-      if (!state.searchable) return;
-      if (document.querySelector(".confirm-card, .pdf-card")) return;
+      if (!state.searchable || blockedByOverlay()) return;
       const action = (event as CustomEvent<{ action?: FindAction }>).detail?.action ?? "open";
+      event.preventDefault();
       if (action === "open") {
         state.openFind();
       } else if (action === "next") {
@@ -893,6 +943,7 @@ export function MarkdownView({
       delete wrap.dataset.wrapWidth;
       syncTableWrapNeed(wrap);
     }
+    setContentEpoch((n) => n + 1);
   };
 
   // ---- Diff
@@ -1280,7 +1331,7 @@ export function MarkdownView({
         {markdown === null || split === null ? (
           note(failure, "source")
         ) : sourceSeen ? (
-          <SourceText label={t.srcAria} frontmatter={split.frontmatter} body={split.body} />
+          <SourceText label={t.srcAria} frontmatter={split.frontmatter} body={split.body} find={active === "source" ? findSpec : null} />
         ) : null}
       </div>
 
@@ -1293,22 +1344,33 @@ export function MarkdownView({
           ) : diff.kind === "too-large" ? (
             <p class="pane-note">{t.diffTooLarge}</p>
           ) : (
-            <div class={sideBySideDiff ? "diff is-split" : "diff"} aria-label={t.diffAria}>
-              <p class="doc-meta diff-meta">
-                {basename(pair.base)} → {basename(pair.llm)} · +{diff.added} -{diff.removed}
-                {diff.added === 0 && diff.removed === 0 && ` · ${t.diffSame}`}
-              </p>
-              {foldRows(diff.rows).map((segment, index) =>
-                segment.kind === "rows" || opened.has(index) ? (
-                  sideBySideDiff ? <DiffSplit key={index} rows={segment.rows} marks={{ add: t.diffAdded, del: t.diffRemoved }} /> : <DiffRows key={index} rows={segment.rows} />
-                ) : (
-                  <button key={index} type="button" class="diff-fold" onClick={() => setOpened((previous) => new Set(previous).add(index))}>
-                    <Icon name="CaretDown" size={13} />
-                    {t.diffFold(words.format(segment.rows.length))}
-                  </button>
-                ),
-              )}
-            </div>
+            (() => {
+              const diffCounter: DeclarativeCounter = { count: 0, truncated: false };
+              const diffFind = active === "diff" ? findSpec : null;
+              return (
+                <div class={sideBySideDiff ? "diff is-split" : "diff"} aria-label={t.diffAria}>
+                  <p class="doc-meta diff-meta">
+                    {basename(pair.base)} → {basename(pair.llm)} · +{diff.added} -{diff.removed}
+                    {diff.added === 0 && diff.removed === 0 && ` · ${t.diffSame}`}
+                  </p>
+                  {foldRows(diff.rows).map((segment, index) =>
+                    segment.kind === "rows" || opened.has(index) ? (
+                      sideBySideDiff ? (
+                        <DiffSplit key={index} rows={segment.rows} marks={{ add: t.diffAdded, del: t.diffRemoved }} find={diffFind} counter={diffCounter} />
+                      ) : (
+                        <DiffRows key={index} rows={segment.rows} find={diffFind} counter={diffCounter} />
+                      )
+                    ) : (
+                      <button key={index} type="button" class="diff-fold" onClick={() => setOpened((previous) => new Set(previous).add(index))}>
+                        <Icon name="CaretDown" size={13} />
+                        {t.diffFold(words.format(segment.rows.length))}
+                      </button>
+                    ),
+                  )}
+                  {diffCounter.truncated && <span data-find-truncated="1" hidden />}
+                </div>
+              );
+            })()
           )}
         </div>
       )}
@@ -1421,32 +1483,133 @@ function OriginalRow({
 /** Lines per block of Source and Diff: a block off screen is not laid out. */
 const BLOCK_LINES = 200;
 
+interface DeclarativeFind {
+  query: string;
+  caseSensitive: boolean;
+  activeIndex: number;
+}
+
+interface DeclarativeCounter {
+  count: number;
+  truncated: boolean;
+}
+
+/** Render plain text with declarative `<mark class="find-hit">` spans for fallback browsers
+ * (used only when CSS Custom Highlight API is absent so Preact owns every DOM node). */
+function renderMarkedPlain(text: string, find: DeclarativeFind | null, counter: DeclarativeCounter): ComponentChildren {
+  if (!find || !text) return text;
+  const remaining = MAX_FIND_MATCHES - counter.count;
+  if (remaining <= 0) {
+    if (!counter.truncated && findStringMatches(text, find.query, find.caseSensitive, 1).matches.length > 0) {
+      counter.truncated = true;
+    }
+    return text;
+  }
+  const { matches, truncated } = findStringMatches(text, find.query, find.caseSensitive, remaining);
+  if (truncated) counter.truncated = true;
+  if (matches.length === 0) return text;
+  const out: ComponentChildren[] = [];
+  let cursor = 0;
+  for (const m of matches) {
+    if (m.start > cursor) out.push(text.slice(cursor, m.start));
+    const idx = counter.count++;
+    out.push(
+      <mark key={`f-${idx}`} class={idx === find.activeIndex ? "find-hit is-active" : "find-hit"} data-find-idx={idx}>
+        {text.slice(m.start, m.end)}
+      </mark>,
+    );
+    cursor = m.end;
+  }
+  if (cursor < text.length) out.push(text.slice(cursor));
+  return out;
+}
+
+/** Render a DiffSplit cell's inline parts with declarative fallback find marks that span across `diff-word` boundaries. */
+function renderMarkedDiffParts(
+  text: string,
+  parts: readonly { text: string; changed: boolean }[],
+  find: DeclarativeFind | null,
+  counter: DeclarativeCounter,
+): ComponentChildren {
+  if (!find) {
+    return parts.map((part, index) => (part.changed ? <mark key={index} class="diff-word">{part.text}</mark> : part.text));
+  }
+  const remaining = MAX_FIND_MATCHES - counter.count;
+  const found =
+    remaining > 0
+      ? findStringMatches(text, find.query, find.caseSensitive, remaining)
+      : { matches: [], truncated: !counter.truncated && findStringMatches(text, find.query, find.caseSensitive, 1).matches.length > 0 };
+  if (found.truncated) counter.truncated = true;
+  if (found.matches.length === 0) {
+    return parts.map((part, index) => (part.changed ? <mark key={index} class="diff-word">{part.text}</mark> : part.text));
+  }
+  const baseIdx = counter.count;
+  counter.count += found.matches.length;
+  let partOffset = 0;
+  return parts.map((part, pIndex) => {
+    const pStart = partOffset;
+    const pEnd = pStart + part.text.length;
+    partOffset = pEnd;
+    const pieces: ComponentChildren[] = [];
+    let cursor = pStart;
+    found.matches.forEach((m, offset) => {
+      const ovStart = Math.max(cursor, m.start);
+      const ovEnd = Math.min(pEnd, m.end);
+      if (ovStart >= ovEnd) return;
+      if (ovStart > cursor) pieces.push(part.text.slice(cursor - pStart, ovStart - pStart));
+      const idx = baseIdx + offset;
+      pieces.push(
+        <mark key={`f-${pIndex}-${idx}`} class={idx === find.activeIndex ? "find-hit is-active" : "find-hit"} data-find-idx={idx}>
+          {part.text.slice(ovStart - pStart, ovEnd - pStart)}
+        </mark>,
+      );
+      cursor = ovEnd;
+    });
+    if (cursor < pEnd) pieces.push(part.text.slice(cursor - pStart));
+    const inner = pieces.length > 0 ? pieces : part.text;
+    return part.changed ? <mark key={pIndex} class="diff-word">{inner}</mark> : <span key={pIndex}>{inner}</span>;
+  });
+}
+
 /** The Markdown as written, in blocks of lines the browser lays out only near the viewport. */
-function SourceText({ label, frontmatter, body }: { label: string; frontmatter: string | null; body: string }) {
+function SourceText({ label, frontmatter, body, find = null }: { label: string; frontmatter: string | null; body: string; find?: DeclarativeFind | null }) {
   const blocks = useMemo(() => {
     const lines = (frontmatter !== null ? body.replace(/^\n/, "") : body).split("\n");
     const out: string[] = [];
     for (let index = 0; index < lines.length; index += BLOCK_LINES) out.push(lines.slice(index, index + BLOCK_LINES).join("\n"));
     return out;
   }, [frontmatter, body]);
+  const counter: DeclarativeCounter = { count: 0, truncated: false };
   return (
     <pre class="source" aria-label={label}>
-      {frontmatter !== null && <span class="fm source-block">{frontmatter}</span>}
+      {frontmatter !== null && <span class="fm source-block">{renderMarkedPlain(frontmatter, find, counter)}</span>}
       {blocks.map((text, index) => (
         <span key={index} class="source-block" style={{ containIntrinsicSize: `auto ${Math.max(1, Math.ceil(text.length / 60)) * 23}px` }}>
-          {text}
+          {renderMarkedPlain(text, find, counter)}
         </span>
       ))}
+      {counter.truncated && <span data-find-truncated="1" hidden />}
     </pre>
   );
 }
 
 /** The diff side by side: the base on the left, the LLM version on the right, a change's lines
  * beside each other with the words that changed marked; blocks of rows the browser skips off screen. */
-function DiffSplit({ rows, marks }: { rows: DiffRow[]; marks: { add: string; del: string } }) {
+function DiffSplit({
+  rows,
+  marks,
+  find = null,
+  counter,
+}: {
+  rows: DiffRow[];
+  marks: { add: string; del: string };
+  find?: DeclarativeFind | null;
+  counter?: DeclarativeCounter;
+}) {
   const sides = useMemo(() => sideBySide(rows), [rows]);
   const blocks: SideRow[][] = [];
   for (let index = 0; index < sides.length; index += BLOCK_LINES) blocks.push(sides.slice(index, index + BLOCK_LINES));
+  const localCounter: DeclarativeCounter = counter ?? { count: 0, truncated: false };
   const cell = (side: SideCell | null, which: "a" | "b") =>
     side === null ? (
       <span class={`dsplit-cell is-${which} is-empty`} aria-hidden="true">
@@ -1459,7 +1622,11 @@ function DiffSplit({ rows, marks }: { rows: DiffRow[]; marks: { add: string; del
           {side.no}
         </span>
         {side.type !== "ctx" && <span class="sr-only">{side.type === "add" ? marks.add : marks.del} </span>}
-        <span class="diff-text">{side.parts ? side.parts.map((part, index) => (part.changed ? <mark key={index}>{part.text}</mark> : part.text)) : side.text}</span>
+        <span class="diff-text">
+          {side.parts
+            ? renderMarkedDiffParts(side.text, side.parts, find, localCounter)
+            : renderMarkedPlain(side.text, find, localCounter)}
+        </span>
       </span>
     );
   return (
@@ -1479,9 +1646,20 @@ function DiffSplit({ rows, marks }: { rows: DiffRow[]; marks: { add: string; del
 }
 
 /** Diff lines in blocks; `marks` names an added or removed line for screen readers. */
-export function DiffRows({ rows, marks }: { rows: DiffRow[]; marks?: { add: string; del: string } }) {
+export function DiffRows({
+  rows,
+  marks,
+  find = null,
+  counter,
+}: {
+  rows: DiffRow[];
+  marks?: { add: string; del: string };
+  find?: DeclarativeFind | null;
+  counter?: DeclarativeCounter;
+}) {
   const blocks: DiffRow[][] = [];
   for (let index = 0; index < rows.length; index += BLOCK_LINES) blocks.push(rows.slice(index, index + BLOCK_LINES));
+  const localCounter: DeclarativeCounter = counter ?? { count: 0, truncated: false };
   return (
     <>
       {blocks.map((block, index) => (
@@ -1498,7 +1676,7 @@ export function DiffRows({ rows, marks }: { rows: DiffRow[]; marks?: { add: stri
                 {row.type === "add" ? "+" : row.type === "del" ? "-" : " "}
               </span>
               {marks && row.type !== "ctx" && <span class="sr-only">{row.type === "add" ? marks.add : marks.del} </span>}
-              <span class="diff-text">{row.text}</span>
+              <span class="diff-text">{renderMarkedPlain(row.text, find, localCounter)}</span>
             </div>
           ))}
         </div>

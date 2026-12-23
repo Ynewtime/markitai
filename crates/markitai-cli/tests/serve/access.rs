@@ -210,6 +210,9 @@ fn a_user_token_is_shown_once_kept_as_a_digest_and_sees_only_its_own_jobs() {
             Some(json!({"provider":"openai"})),
         ),
         ("POST", "/api/settings/llm/config/open", None),
+        ("GET", "/api/settings/browser", None),
+        ("POST", "/api/settings/browser/open-app-management", None),
+        ("POST", "/api/settings/browser/open-full-disk-access", None),
         ("GET", "/api/settings/config", None),
         (
             "PUT",
@@ -1072,4 +1075,62 @@ fn a_user_url_job_cannot_reach_this_machine() {
     let admin_item = done_as(&server, ADMIN, &theirs)["items"][0].clone();
     assert_eq!(admin_item["status"], "done", "{admin_item}");
     assert!(origin.entered.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn browser_settings_status_and_full_disk_access_route_enforce_loopback_trust() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start_with(
+        temp.path(),
+        &[("MARKITAI_SERVE_TOKEN", std::ffi::OsStr::new(ADMIN))],
+    );
+
+    // Direct loopback admin receives browser status with attach permission diagnostic fields.
+    let status = call(&server, "GET", "/api/settings/browser", ADMIN, None);
+    assert_eq!(status.status, 200, "{}", status.text());
+    let body = status.json();
+    assert!(body["attach_permission_blocked"].is_array(), "{body}");
+    assert!(body["attach_port_open"].is_boolean(), "{body}");
+    assert_eq!(
+        body["can_open_full_disk_access"],
+        json!(cfg!(target_os = "macos")),
+        "{body}"
+    );
+
+    // Forwarded (proxied) requests must never trigger native macOS System Settings openers.
+    let forwarded = server.request(
+        "POST",
+        "/api/settings/browser/open-full-disk-access",
+        &[
+            ("Authorization", &format!("Bearer {ADMIN}")),
+            ("X-Forwarded-For", "203.0.113.9"),
+        ],
+        b"",
+    );
+    assert_eq!(
+        reason(&forwarded),
+        (403, json!("client_not_trusted")),
+        "{}",
+        forwarded.text()
+    );
+
+    // On non-macOS platforms, direct loopback admin gets an explicit 400 unsupported_platform.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let reply = call(
+            &server,
+            "POST",
+            "/api/settings/browser/open-full-disk-access",
+            ADMIN,
+            None,
+        );
+        assert_eq!(
+            reason(&reply),
+            (400, json!("unsupported_platform")),
+            "{}",
+            reply.text()
+        );
+    }
+
+    server.stop();
 }

@@ -6,8 +6,9 @@
 // (fixed position, so nothing clips it), because assistive technology treats
 // content outside an aria-modal dialog as inert. Escape, ✕, Cancel or a click
 // elsewhere close it; focus returns to "⋯".
-import { useCallback, useEffect, useLayoutEffect, useRef } from "preact/hooks";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef } from "preact/hooks";
 import type { Dict } from "../i18n/index.ts";
+import { isTopLayer, pushLayer } from "../ui/layer-stack.ts";
 import { Icon } from "./icons.tsx";
 
 export const PDF_FURNITURE_KEY = "markitai.pdf.custom-header-footer";
@@ -48,6 +49,7 @@ export function PdfExportCard({
   onClose: () => void;
 }) {
   const card = useRef<HTMLDivElement>(null);
+  const layerId = `pdf-card-${useId()}`;
 
   const close = useCallback(
     (returnFocus = true) => {
@@ -91,6 +93,13 @@ export function PdfExportCard({
   }, [place]);
 
   useEffect(() => {
+    const pop = pushLayer({
+      id: layerId,
+      kind: "popover",
+      modal: false,
+      getHost: () => card.current,
+      dismiss: () => close(),
+    });
     card.current?.querySelector<HTMLButtonElement>(".pdf-card-actions .btn-primary")?.focus();
     const away = (event: PointerEvent) => {
       if (event.target instanceof Node && (card.current?.contains(event.target) || anchor()?.contains(event.target))) return;
@@ -98,13 +107,15 @@ export function PdfExportCard({
     };
     const keys = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (!isTopLayer(layerId)) return;
         event.preventDefault();
         event.stopPropagation();
+        event.stopImmediatePropagation();
         close();
         return;
       }
       // Focus stays in the card while it is open.
-      if (event.key !== "Tab" || !card.current) return;
+      if (event.key !== "Tab" || !isTopLayer(layerId) || !card.current) return;
       const nodes = [...card.current.querySelectorAll<HTMLElement>("button:not(:disabled)")];
       const first = nodes[0];
       const last = nodes[nodes.length - 1];
@@ -120,10 +131,11 @@ export function PdfExportCard({
     document.addEventListener("pointerdown", away, true);
     document.addEventListener("keydown", keys, true);
     return () => {
+      pop();
       document.removeEventListener("pointerdown", away, true);
       document.removeEventListener("keydown", keys, true);
     };
-  }, [close, anchor]);
+  }, [close, anchor, layerId]);
 
   return (
     <div ref={card} class="pdf-card" role="dialog" aria-modal="false" aria-labelledby="pdf-card-title" aria-describedby="pdf-card-hint" onClick={(event) => event.stopPropagation()}>

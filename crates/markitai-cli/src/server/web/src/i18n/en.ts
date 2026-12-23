@@ -450,8 +450,6 @@ export const en = {
   deleteModelDescription: "The provider credentials will be kept for adding models later.",
   setStatusNone: "No models configured",
   modelsEmptyText: "For LLM enhancement and image descriptions. Converting works without them.",
-  setSourceLbl: "Source:",
-  openConfigFile: "Open the config file in your editor",
   setApiKey: "API key",
   setApiBase: "API base",
   setKeyPh: "Paste the key",
@@ -553,16 +551,6 @@ export const en = {
   settingsConflict: "Settings were changed in another window · your draft is kept",
   useCurrentRevision: "Use current revision",
   draftKept: "Draft kept. Submit again when ready.",
-  originLabel: (origin: string) =>
-    (
-      ({
-        explicit: "command line",
-        environment: "environment",
-        project: "project",
-        user: "user",
-        default: "default",
-      }) as Record<string, string>
-    )[origin] ?? origin,
 
   cloudflareBatchTitle: (n: number) => `Retry these ${n} items?`,
   cloudflareTitle: "Send this request to Cloudflare?",
@@ -1158,23 +1146,29 @@ export const en = {
   configBrowserAttachAlways: "Always",
   configBrowserAttachDetected: (summary: string) => `Detected debugging port: ${summary}. Click Allow in the browser prompt on first connect.`,
   configBrowserAttachNotFound: "No running browser with remote debugging found. Open chrome://inspect/#remote-debugging in Chrome (144+) or Edge and enable remote debugging once.",
-  configBrowserAttachPermPortTitle: "Remote debugging port (:9222) detected, but macOS blocked access to browser data",
+  configBrowserAttachPermPortTitle: "Port 9222 is listening locally, but access to browser profile data was denied",
   configBrowserAttachPermPortDesc: (browsers: string, host?: string | null) => {
     const app = host && host !== "Markitai" ? host : "Markitai";
-    return `macOS blocked reading DevToolsActivePort for ${browsers}. Enable ${app} in Privacy & Security → Full Disk Access (after an update, toggle it off and back on if already enabled), then return here.`;
+    return `Access to DevToolsActivePort for ${browsers} was denied. If macOS privacy controls blocked access, enable ${app} in Privacy & Security → Full Disk Access (after an update, toggle it off and back on if already enabled), then return here.`;
   },
-  configBrowserAttachPermTitle: "macOS blocked inspecting browser remote debugging",
+  configBrowserAttachPermTitle: "Access to browser remote-debugging profile data was denied",
   configBrowserAttachPermDesc: (browsers: string, host?: string | null) => {
     const app = host && host !== "Markitai" ? host : "Markitai";
-    return `macOS blocked reading ${browsers}'s profile directory. Enable chrome://inspect/#remote-debugging in Chrome/Edge and grant ${app} Privacy & Security → Full Disk Access (after an update, toggle off and back on if already enabled).`;
+    return `Access to ${browsers}'s profile directory was denied. Enable chrome://inspect/#remote-debugging in Chrome/Edge and, if macOS privacy controls blocked access, grant ${app} Privacy & Security → Full Disk Access (after an update, toggle off and back on if already enabled).`;
   },
+  configBrowserAttachPermFsPortTitle: "Port 9222 is listening locally, but filesystem permission to browser data was denied",
+  configBrowserAttachPermFsTitle: "Filesystem permission to inspect browser remote debugging was denied",
+  configBrowserAttachPermFsDesc: (browsers: string) =>
+    `Markitai lacked filesystem permission to read ${browsers}'s DevToolsActivePort. Enable chrome://inspect/#remote-debugging and ensure Markitai runs under the same user account with read access to the browser profile directory.`,
   configBrowserAttachPermBtn: "Open Full Disk Access",
   configBrowserAttachPermOpened: "Opened macOS Privacy & Security → Full Disk Access.",
   configBrowserAttachRecheckFound: (summary: string) => `Detected live browser: ${summary}.`,
   configBrowserAttachRecheckBlocked: (host?: string | null) => {
     const app = host && host !== "Markitai" ? host : "Markitai";
-    return `Still blocked by macOS. Enable ${app} in Privacy & Security → Full Disk Access (toggle off and back on after updates) and reopen Markitai if macOS prompts.`;
+    return `Access is still denied. Enable ${app} in Privacy & Security → Full Disk Access (toggle off and back on after updates) and reopen Markitai if macOS prompts.`;
   },
+  configBrowserAttachRecheckBlockedFs: (browsers: string) =>
+    `Filesystem permission to read ${browsers}'s DevToolsActivePort is still denied. Check profile directory permissions and user account.`,
   configBrowserAttachRecheckNone: "No browser with remote debugging enabled was found yet.",
   configBrowserAttachCopyUrl: "Copy URL",
   configBrowserAttachCopied: "Copied chrome://inspect/#remote-debugging. Paste it into Chrome or Edge.",

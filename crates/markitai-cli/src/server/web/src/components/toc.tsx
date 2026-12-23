@@ -2,10 +2,11 @@
 // column beside the document on a wide window or as a sheet from the bottom
 // on a phone or a narrow window. The entry of the section being read is
 // marked as the document scrolls; choosing one scrolls the document to it.
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useId, useRef } from "preact/hooks";
 import type { Dict } from "../i18n/index.ts";
 import { mathTitle } from "../lib/math-syntax.ts";
 import type { TocEntry } from "../lib/toc.ts";
+import { isTopLayer, pushLayer } from "../ui/layer-stack.ts";
 import { Icon } from "./icons.tsx";
 import { MathText } from "./math-text.tsx";
 
@@ -61,17 +62,29 @@ export function TocAside({ t, entries, active, onPick }: { t: Dict; entries: Toc
 export function TocSheet({ t, entries, active, onPick, onClose }: { t: Dict; entries: TocEntry[]; active: number; onPick: (index: number) => void; onClose: () => void }) {
   const card = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLOListElement>(null);
+  const layerId = `toc-sheet-${useId()}`;
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
+    const pop = pushLayer({
+      id: layerId,
+      kind: "sheet",
+      modal: true,
+      getHost: () => card.current,
+      dismiss: () => closeRef.current(),
+    });
     (card.current?.querySelector<HTMLElement>(".toc-link.is-on") ?? card.current)?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (!isTopLayer(layerId)) return;
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        event.stopImmediatePropagation();
+        closeRef.current();
         return;
       }
-      if (event.key !== "Tab" || !card.current) return;
+      if (event.key !== "Tab" || !isTopLayer(layerId) || !card.current) return;
       const nodes = [...card.current.querySelectorAll<HTMLElement>("button")];
       const first = nodes[0];
       const last = nodes[nodes.length - 1];
@@ -86,10 +99,11 @@ export function TocSheet({ t, entries, active, onPick, onClose }: { t: Dict; ent
     };
     document.addEventListener("keydown", onKey, true);
     return () => {
+      pop();
       document.removeEventListener("keydown", onKey, true);
       opener?.focus?.();
     };
-  }, []);
+  }, [layerId]);
   useFollow(list, active);
   return (
     <div class="toc-veil" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>

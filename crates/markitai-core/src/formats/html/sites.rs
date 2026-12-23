@@ -1508,6 +1508,12 @@ impl Cleaner {
                     || has_class(element, "follow-up-chip")
                     || has_class(element, "follow-up-button")
                     || has_class(element, "next-step-prompt")
+                    || element.value().attribute("data-test-id").is_some_and(|id| {
+                        let lower = id.to_ascii_lowercase();
+                        lower.contains("suggestion")
+                            || lower.contains("follow-up")
+                            || lower.contains("suggested-prompt")
+                    })
             }
             Dialect::Grok => {
                 (has_class(element, "bg-surface-base") && has_class(element, "border-border-l1"))

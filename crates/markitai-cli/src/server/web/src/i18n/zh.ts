@@ -423,8 +423,6 @@ export const zh: Dict = {
   deleteModelDescription: "服务商鉴权信息会保留，之后仍可添加模型。",
   setStatusNone: "未配置模型",
   modelsEmptyText: "用于 LLM 增强和图片描述；不配置也能转换。",
-  setSourceLbl: "来源：",
-  openConfigFile: "在本地编辑器中打开配置文件",
   setApiKey: "API key",
   setApiBase: "API 地址",
   setKeyPh: "粘贴新的 key",
@@ -524,16 +522,6 @@ export const zh: Dict = {
   settingsConflict: "设置已在其他窗口被修改 · 草稿仍保留",
   useCurrentRevision: "使用当前版本",
   draftKept: "草稿已保留 · 准备好后再次提交",
-  originLabel: (origin) =>
-    (
-      ({
-        explicit: "命令行",
-        environment: "环境变量",
-        project: "项目",
-        user: "用户",
-        default: "默认",
-      }) as Record<string, string>
-    )[origin] ?? origin,
 
   cloudflareBatchTitle: (n: number) => `重试这 ${n} 项？`,
   cloudflareTitle: "将本次请求发送给 Cloudflare？",
@@ -1105,23 +1093,29 @@ export const zh: Dict = {
   configBrowserAttachAlways: "始终使用",
   configBrowserAttachDetected: (summary: string) => `已检测到远程调试端口：${summary}。首次连接时请在浏览器弹窗中点击“允许”。`,
   configBrowserAttachNotFound: "未检测到开启远程调试的浏览器。请在 Chrome（144+）或 Edge 地址栏打开 chrome://inspect/#remote-debugging 并开启一次即可。",
-  configBrowserAttachPermPortTitle: "已检测到远程调试端口（:9222），但 macOS 拦截了读取浏览器数据",
+  configBrowserAttachPermPortTitle: "本地 9222 端口正在监听，但读取浏览器数据被拒绝",
   configBrowserAttachPermPortDesc: (browsers: string, host?: string | null) => {
     const app = host && host !== "Markitai" ? host : "Markitai";
-    return `macOS 阻止了读取 ${browsers} 的 DevToolsActivePort。请在「隐私与安全 → 完全磁盘访问权限」中开启「${app}」（若更新后开关已开启，请先关闭再重新开启），授权后切回本页即可识别。`;
+    return `读取 ${browsers} 的 DevToolsActivePort 权限被拒。若被 macOS 隐私保护拦截，请在「隐私与安全 → 完全磁盘访问权限」中开启「${app}」（更新后若已开启请先关闭再重新开启），授权后切回本页即可识别。`;
   },
-  configBrowserAttachPermTitle: "macOS 拦截了检测浏览器远程调试状态",
+  configBrowserAttachPermTitle: "检测浏览器远程调试配置目录时权限被拒",
   configBrowserAttachPermDesc: (browsers: string, host?: string | null) => {
     const app = host && host !== "Markitai" ? host : "Markitai";
-    return `macOS 阻止了访问 ${browsers} 配置目录。请在浏览器开启 chrome://inspect/#remote-debugging，并在「隐私与安全 → 完全磁盘访问权限」中开启「${app}」（更新后若已开启请先关闭再重新开启）。`;
+    return `访问 ${browsers} 配置目录权限被拒。请在浏览器开启 chrome://inspect/#remote-debugging，若被 macOS 拦截请在「隐私与安全 → 完全磁盘访问权限」中开启「${app}」（更新后若已开启请先关闭再重新开启）。`;
   },
+  configBrowserAttachPermFsPortTitle: "本地 9222 端口正在监听，但缺少浏览器目录的文件读取权限",
+  configBrowserAttachPermFsTitle: "缺少读取浏览器配置目录的文件系统权限",
+  configBrowserAttachPermFsDesc: (browsers: string) =>
+    `Markitai 没有权限读取 ${browsers} 的 DevToolsActivePort。请确认已在浏览器开启 chrome://inspect/#remote-debugging，且 Markitai 与浏览器使用同一系统账户并具备配置目录读取权限。`,
   configBrowserAttachPermBtn: "前往完全磁盘访问设置",
   configBrowserAttachPermOpened: "已打开 macOS「隐私与安全 → 完全磁盘访问权限」。",
   configBrowserAttachRecheckFound: (summary: string) => `已检测到本机浏览器：${summary}。`,
   configBrowserAttachRecheckBlocked: (host?: string | null) => {
     const app = host && host !== "Markitai" ? host : "Markitai";
-    return `仍被 macOS 拦截。请在「隐私与安全 → 完全磁盘访问权限」中开启「${app}」（更新后若已开启请先关再开），若系统提示请重启 Markitai。`;
+    return `权限仍被拒绝。请在「隐私与安全 → 完全磁盘访问权限」中开启「${app}」（更新后若已开启请先关再开），若系统提示请重启 Markitai。`;
   },
+  configBrowserAttachRecheckBlockedFs: (browsers: string) =>
+    `仍无权限读取 ${browsers} 的 DevToolsActivePort，请检查浏览器配置目录权限与运行账户。`,
   configBrowserAttachRecheckNone: "尚未检测到开启远程调试的浏览器。",
   configBrowserAttachCopyUrl: "复制地址",
   configBrowserAttachCopied: "已复制 chrome://inspect/#remote-debugging，请粘贴到 Chrome 或 Edge 地址栏打开。",

@@ -1263,8 +1263,16 @@ fn fetch_strategies(
     {
         match browser::attach::attach_mode(cfg) {
             browser::attach::AttachMode::Fallback => {
-                if browser::attach::find_live_browser().is_some() {
-                    match fetch_attached_browser(source, cfg, capture, output_available, runtime) {
+                let inventory = browser::attach::inspect_live_browsers();
+                if let Some(endpoint) = inventory.live_browsers.into_iter().next() {
+                    match fetch_attached_browser_endpoint(
+                        &endpoint,
+                        source,
+                        cfg,
+                        capture,
+                        output_available,
+                        runtime,
+                    ) {
                         Ok(outcome) => result = Ok(outcome),
                         Err(Error::Fetch(message))
                             if message.starts_with("Live browser connection was rejected") =>
@@ -1273,6 +1281,14 @@ fn fetch_strategies(
                         }
                         Err(_) => {}
                     }
+                } else if !inventory.permission_blocked.is_empty()
+                    && let Err(Error::Fetch(message)) = result
+                {
+                    let note = browser::attach::attach_fallback_permission_note(
+                        &inventory.permission_blocked,
+                        inventory.debugging_port_open,
+                    );
+                    result = Err(Error::Fetch(format!("{message}; {note}")));
                 } else if let Err(Error::Fetch(message)) = result {
                     result = Err(Error::Fetch(format!(
                         "{message}; {ATTACH_FALLBACK_NO_BROWSER}"
@@ -1284,7 +1300,8 @@ fn fetch_strategies(
                 if sites::says_what_works(&message)
                     && let Err(Error::Fetch(message)) = result
                 {
-                    let hint = if browser::attach::find_live_browser().is_some() {
+                    let inventory = browser::attach::inspect_live_browsers();
+                    let hint = if !inventory.live_browsers.is_empty() {
                         ATTACH_BROWSER_AVAILABLE
                     } else {
                         ATTACH_BROWSER_HINT
@@ -1842,7 +1859,8 @@ fn should_attach_fallback(error: &Error) -> bool {
     }
 }
 
-fn fetch_attached_browser(
+fn fetch_attached_browser_endpoint(
+    endpoint: &browser::attach::LiveBrowserEndpoint,
     source: &str,
     cfg: &Value,
     capture: bool,
@@ -1852,7 +1870,8 @@ fn fetch_attached_browser(
     // Always treat attached-browser outcomes as authenticated: never forward URLs
     // to third-party X mirrors or run anonymous supplementary API requests.
     browser_response_outcome_inner(
-        browser::attach::fetch_attached(
+        browser::attach::fetch_attached_with_endpoint(
+            endpoint,
             source,
             cfg,
             capture,

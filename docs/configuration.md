@@ -550,7 +550,7 @@ markitai drives Chrome or Chromium itself; the keys keep their 1.x name `playwri
 | `fetch.playwright.user_agent` | `null` | Custom User-Agent |
 | `fetch.playwright.http_credentials` | `null` | `{username, password}` |
 | `fetch.playwright.executable_path` | `null` | Explicit Chrome/Chromium executable or macOS `.app` bundle path (e.g. `/Applications/Google Chrome.app`; requires macOS App Management permission when pointing to a `.app` bundle; overridden by `MARKITAI_BROWSER_EXECUTABLE`) |
-| `fetch.playwright.attach` | `"off"` | Reuse a running local Chromium browser's signed-in session via its loopback `DevToolsActivePort` (enable once at `chrome://inspect/#remote-debugging` in Chrome 144+/Edge): `"off"`, `"fallback"` (only after a login/CAPTCHA/Cloudflare refusal), or `"always"`. Reuses an already-open matching tab read-only or opens a temporary background tab; never closes the browser, never persists cookies, and is disabled for `serve` user tokens. Override user-data directory via `MARKITAI_BROWSER_USER_DATA_DIR`. |
+| `fetch.playwright.attach` | `"off"` | Reuse a running local Chromium browser's signed-in session via its loopback `DevToolsActivePort` (enable once at `chrome://inspect/#remote-debugging` in Chrome 144+/Edge; in macOS `Markitai.app`, reading Chrome/Edge's `DevToolsActivePort` also requires macOS **Full Disk Access**): `"off"`, `"fallback"` (only after a login/CAPTCHA/Cloudflare refusal), or `"always"`. Reuses an already-open matching tab read-only or opens a temporary background tab; never closes the browser, never persists cookies, and is disabled for `serve` user tokens. Override user-data directory via `MARKITAI_BROWSER_USER_DATA_DIR`. |
 
 ### Jina Settings
 

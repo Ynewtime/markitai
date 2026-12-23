@@ -103,6 +103,8 @@ const en = {
   errBrowserMissing: "A local browser is required for this page. Install Chrome Headless Shell in Settings → Config, or select a local browser app and authorize it.",
   errLiveBrowserMissing:
     "No running local browser with remote debugging enabled was found. Open chrome://inspect/#remote-debugging in Chrome or Edge, enable remote debugging, then retry.",
+  errLiveBrowserPermission:
+    "Permission was denied when inspecting the local browser's DevToolsActivePort. On macOS, grant Markitai Full Disk Access in System Settings → Privacy & Security; on Linux/Windows, check profile directory permissions, then retry.",
   errLiveBrowserRejected:
     "Could not attach to the running browser. Click Allow in Chrome's remote debugging prompt and verify chrome://inspect/#remote-debugging is enabled.",
   errBrowserInstallInProgress: "Chrome Headless Shell is already being installed.",
@@ -459,6 +461,7 @@ const ITEM_SHAPES: Shape[] = [
   [/^No model configured\b/, () => ["errNoModel"]],
   [BROWSER_MISSING, () => ["errBrowserMissing"]],
   [/^No running local browser with remote debugging enabled was found\b/, () => ["errLiveBrowserMissing"]],
+  [/^Local browser remote-debugging permission denied:/, () => ["errLiveBrowserPermission"]],
   [/^(?:Live browser connection was rejected or timed out|Cannot connect to local browser debugging port)\b/, () => ["errLiveBrowserRejected"]],
   ...OCR_SETUP_SHAPES,
   [OCR_READING_FAILED, () => ["errOcrFailed"]],

@@ -436,8 +436,6 @@ export const ja: Dict = {
   deleteModelDescription: "プロバイダーの認証情報は保持されるため、後でモデルを追加できます。",
   setStatusNone: "モデルが設定されていません",
   modelsEmptyText: "LLM 強化と画像の説明に使います。なくても変換できます。",
-  setSourceLbl: "設定元：",
-  openConfigFile: "エディターで設定ファイルを開く",
   setApiKey: "API キー",
   setApiBase: "API ベース URL",
   setKeyPh: "キーを貼り付け",
@@ -537,16 +535,6 @@ export const ja: Dict = {
   settingsConflict: "設定が別のウィンドウで変更されました · 下書きは保持されています",
   useCurrentRevision: "最新の設定を使用",
   draftKept: "下書きを保持しました · 準備ができたら、もう一度送信してください",
-  originLabel: (origin: string) =>
-    (
-      ({
-        explicit: "コマンドライン",
-        environment: "環境変数",
-        project: "プロジェクト",
-        user: "ユーザー",
-        default: "既定",
-      }) as Record<string, string>
-    )[origin] ?? origin,
 
   cloudflareBatchTitle: (n: number) => `これらの ${n} 件を再試行しますか？`,
   cloudflareTitle: "このリクエストを Cloudflare に送信しますか？",
@@ -1126,23 +1114,29 @@ export const ja: Dict = {
   configBrowserAttachAlways: "常に使用",
   configBrowserAttachDetected: (summary: string) => `リモートデバッグポートを検出しました：${summary}。初回接続時はブラウザーの確認ダイアログで「許可」をクリックしてください。`,
   configBrowserAttachNotFound: "リモートデバッグ有効なブラウザーが見つかりません。Chrome（144+）または Edge で chrome://inspect/#remote-debugging を開き、リモートデバッグを有効にしてください。",
-  configBrowserAttachPermPortTitle: "リモートデバッグポート（:9222）を検出しましたが、macOS がブラウザーデータの読み取りをブロックしました",
+  configBrowserAttachPermPortTitle: "ローカルの 9222 ポートが待ち受け中ですが、ブラウザーデータへのアクセスが拒否されました",
   configBrowserAttachPermPortDesc: (browsers: string, host?: string | null) => {
     const app = host && host !== "Markitai" ? host : "Markitai";
-    return `macOS が ${browsers} の DevToolsActivePort の読み取りをブロックしました。「プライバシーとセキュリティ → フルディスクアクセス」で「${app}」を許可し（アップデート後にオンの場合は一度オフにして再オン）、この画面に戻ってください。`;
+    return `${browsers} の DevToolsActivePort の読み取り権限がありません。macOS のプライバシー保護による場合は「プライバシーとセキュリティ → フルディスクアクセス」で「${app}」を許可し（アップデート後にオンの場合は一度オフにして再オン）、この画面に戻ってください。`;
   },
-  configBrowserAttachPermTitle: "macOS がブラウザーのリモートデバッグ検出をブロックしました",
+  configBrowserAttachPermTitle: "ブラウザーのリモートデバッグ設定ディレクトリへのアクセスが拒否されました",
   configBrowserAttachPermDesc: (browsers: string, host?: string | null) => {
     const app = host && host !== "Markitai" ? host : "Markitai";
-    return `macOS が ${browsers} のプロファイルディレクトリへのアクセスをブロックしました。chrome://inspect/#remote-debugging を有効にし、「プライバシーとセキュリティ → フルディスクアクセス」で「${app}」を許可してください。`;
+    return `${browsers} のプロファイルディレクトリへのアクセスが拒否されました。chrome://inspect/#remote-debugging を有効にし、macOS によるブロックの場合は「プライバシーとセキュリティ → フルディスクアクセス」で「${app}」を許可してください。`;
   },
+  configBrowserAttachPermFsPortTitle: "ローカルの 9222 ポートが待ち受け中ですが、プロファイル読み取り権限がありません",
+  configBrowserAttachPermFsTitle: "ブラウザーのプロファイルディレクトリへのファイル権限がありません",
+  configBrowserAttachPermFsDesc: (browsers: string) =>
+    `${browsers} の DevToolsActivePort を読み取るファイルシステム権限がありません。chrome://inspect/#remote-debugging を有効にし、ブラウザーと同じユーザーアカウントと読み取り権限を確認してください。`,
   configBrowserAttachPermBtn: "フルディスクアクセスを開く",
   configBrowserAttachPermOpened: "macOS の「プライバシーとセキュリティ → フルディスクアクセス」を開きました。",
   configBrowserAttachRecheckFound: (summary: string) => `ローカルブラウザーを検出しました：${summary}。`,
   configBrowserAttachRecheckBlocked: (host?: string | null) => {
     const app = host && host !== "Markitai" ? host : "Markitai";
-    return `まだ macOS にブロックされています。「プライバシーとセキュリティ → フルディスクアクセス」で「${app}」を許可し（アップデート後は再オン）、必要に応じて Markitai を再起動してください。`;
+    return `引き続きアクセスが拒否されています。「プライバシーとセキュリティ → フルディスクアクセス」で「${app}」を許可し（アップデート後は再オン）、必要に応じて Markitai を再起動してください。`;
   },
+  configBrowserAttachRecheckBlockedFs: (browsers: string) =>
+    `${browsers} の DevToolsActivePort へのファイルシステム権限が拒否されています。プロファイルディレクトリの権限を確認してください。`,
   configBrowserAttachRecheckNone: "リモートデバッグ有効なブラウザーはまだ見つかりません。",
   configBrowserAttachCopyUrl: "URL をコピー",
   configBrowserAttachCopied: "chrome://inspect/#remote-debugging をコピーしました。ブラウザーのアドレスバーに貼り付けて開いてください。",

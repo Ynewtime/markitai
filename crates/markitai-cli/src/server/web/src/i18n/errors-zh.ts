@@ -95,6 +95,8 @@ export const zh: Record<MessageKey, string> = {
   errBrowserMissing: "此页面需要本地无头浏览器渲染。请在「设置 → 配置」中一键安装 Chrome Headless Shell，或显式选择本机浏览器并授权。",
   errLiveBrowserMissing:
     "未检测到已开启远程调试的本机浏览器。请在 Chrome 或 Edge 地址栏打开 chrome://inspect/#remote-debugging 并开启远程调试后重试。",
+  errLiveBrowserPermission:
+    "读取本机浏览器 DevToolsActivePort 时权限被拒。macOS 请在「隐私与安全 → 完全磁盘访问权限」为 Markitai 授权；Linux/Windows 请检查浏览器配置目录权限与运行账户后重试。",
   errLiveBrowserRejected:
     "无法连接到正在运行的本机浏览器。请在浏览器弹出的远程调试提示中点击“允许”，并确认已开启 chrome://inspect/#remote-debugging。",
   errBrowserInstallInProgress: "正在安装 Chrome Headless Shell，请稍候。",

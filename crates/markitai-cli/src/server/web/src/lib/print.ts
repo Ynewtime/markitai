@@ -82,6 +82,9 @@ export function printDocument({
     link.removeAttribute("target");
     link.removeAttribute("download");
   }
+  for (const mark of [...clone.querySelectorAll("mark.find-hit")]) {
+    mark.replaceWith(doc.createTextNode(mark.textContent ?? ""));
+  }
   host.append(clone);
   doc.body.append(host);
   const previousTitle = doc.title;

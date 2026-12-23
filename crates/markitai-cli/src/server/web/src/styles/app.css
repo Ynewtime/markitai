@@ -453,7 +453,6 @@ textarea {
 }
 :root[data-shell] .text-link,
 :root[data-shell] .notice-name,
-:root[data-shell] .dotted-link,
 :root[data-shell] a.is-external,
 :root[data-shell] .doc-body a {
   cursor: pointer;
@@ -6039,12 +6038,6 @@ kbd {
   font-size: var(--text-sm);
   color: var(--text-3);
 }
-.dialog-source {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--text-3);
-  overflow-wrap: anywhere;
-}
 .dialog-error {
   margin-top: 0;
 }
@@ -6069,9 +6062,6 @@ kbd {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-}
-.form-actions .dialog-source {
-  margin-right: auto;
 }
 /* the settings dialog's actions stay in view while its body scrolls */
 .dialog-foot {
@@ -6295,13 +6285,6 @@ kbd {
   letter-spacing: 0.02em;
   color: var(--text-3);
   white-space: nowrap;
-}
-.dotted-link {
-  font: inherit;
-  color: inherit;
-  text-decoration: underline dotted;
-  text-underline-offset: 3px;
-  overflow-wrap: anywhere;
 }
 .models-card > .settings-summary {
   padding: 14px 20px;
@@ -8158,16 +8141,16 @@ mark.find-hit.is-active {
 .dsplit-cell.is-del .diff-text {
   color: var(--text-1);
 }
-.dsplit-cell mark {
+.dsplit-cell mark.diff-word {
   border-radius: 2px;
   color: inherit;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
 }
-.dsplit-cell.is-del mark {
+.dsplit-cell.is-del mark.diff-word {
   background: var(--diff-del-word);
 }
-.dsplit-cell.is-add mark {
+.dsplit-cell.is-add mark.diff-word {
   background: var(--diff-add-word);
 }
 .diff.is-split .diff-fold {
@@ -8593,10 +8576,6 @@ mark.find-hit.is-active {
     background: var(--strip);
     color: var(--text-1);
   }
-  .dotted-link:hover {
-    color: var(--text-1);
-    text-decoration-style: solid;
-  }
 }
 
 /* ---------------------------------------------------------------- focus */
@@ -8614,7 +8593,6 @@ mark.find-hit.is-active {
 .tool:focus-visible,
 .text-link:focus-visible,
 .text-btn:focus-visible,
-.dotted-link:focus-visible,
 .row-icon:focus-visible,
 .note-action:focus-visible,
 .toast-detail-toggle:focus-visible,
@@ -9335,6 +9313,10 @@ mark.find-hit.is-active {
   .print-host .pdf-doc {
     display: block;
     padding-right: 1mm;
+  }
+  .print-host mark.find-hit {
+    background: transparent !important;
+    color: inherit !important;
   }
   body.print-furniture .print-head,
   body.print-furniture .print-foot {

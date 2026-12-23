@@ -1318,7 +1318,7 @@
           "ocr_lang": { "type": "boolean", "description": "v1.20: `ocr_lang` in job options and convert defaults; `ocr_languages` and `ocr_lang` in the capabilities" },
           "ocr_all_pages": { "type": "boolean", "description": "v1.20: `ocr_all_pages` in job options and convert defaults" },
           "page_markers": { "type": "boolean", "description": "v1.20: `page_markers` in job options and convert defaults" },
-          "browser_settings": { "type": "boolean", "description": "v1.32: GET /api/settings/browser, POST /api/settings/browser/install and POST /api/settings/browser/open-app-management" },
+          "browser_settings": { "type": "boolean", "description": "v1.32: GET /api/settings/browser, POST /api/settings/browser/install, POST /api/settings/browser/open-app-management, and optional POST /api/settings/browser/open-full-disk-access" },
           "clip_inbox": { "type": "boolean", "description": "v1.34: GET /api/clips/key, POST /api/clips, GET /api/clips/events and POST /api/clips/{clip_id}/claim (scoped bookmarklet clip inbox)" }
         }
       },

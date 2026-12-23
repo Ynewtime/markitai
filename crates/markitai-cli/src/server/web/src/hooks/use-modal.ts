@@ -5,7 +5,7 @@
 // LayerStack so nested popovers can mount inside the topmost modal host.
 import type { RefObject } from "preact";
 import { useEffect, useRef } from "preact/hooks";
-import { isTopLayer, pushLayer } from "../ui/layer-stack.ts";
+import { isTopLayer, isTopModal, pushLayer } from "../ui/layer-stack.ts";
 
 const FOCUSABLE = 'button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])';
 let modals = 0;
@@ -39,16 +39,15 @@ export function useModal(
     document.body.classList.add("has-modal");
     dialog.current?.focus();
     const onKey = (event: KeyboardEvent) => {
-      if (!isTopLayer(id)) return;
       const layer = topLayer();
       if (event.key === "Escape") {
-        if (layer !== null) return;
+        if (!isTopLayer(id) || layer !== null) return;
         event.preventDefault();
         event.stopPropagation();
         if (!busy.current?.()) escape.current();
         return;
       }
-      if (event.key !== "Tab") return;
+      if (event.key !== "Tab" || !isTopModal(id)) return;
       const root = layer ?? dialog.current;
       if (!root) return;
       const nodes = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(

@@ -103,8 +103,12 @@ pub(crate) struct LiveBrowserInventory {
     pub debugging_port_open: bool,
 }
 
-/// Read and validate a `DevToolsActivePort` file without TOCTOU symlink races,
-/// preserving `ErrorKind::PermissionDenied` so callers can explain macOS TCC blocks.
+/// Read and validate a `DevToolsActivePort` file, preserving `ErrorKind::PermissionDenied`
+/// so callers can distinguish OS/filesystem permission blocks from missing files.
+///
+/// On Unix, opens with `O_NOFOLLOW | O_NONBLOCK` and validates regular-file type and UID
+/// on the opened file descriptor. On Windows, rejects symlinks/non-files via
+/// `symlink_metadata` before opening and re-checks regular-file metadata on the opened handle.
 pub(crate) fn read_active_port_file(path: &Path) -> ActivePortRead {
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
@@ -269,53 +273,55 @@ fn candidate_user_data_dirs() -> Vec<(String, PathBuf)> {
 }
 
 /// Discover reachable local Chromium browsers and record any browser profile
-/// directories that the OS denied permission to inspect (e.g. macOS TCC).
+/// directories that the OS denied permission to inspect (e.g. macOS TCC or
+/// filesystem ACL/mode restrictions).
 pub(crate) fn inspect_live_browsers() -> LiveBrowserInventory {
+    inspect_live_browsers_in(&candidate_user_data_dirs(), port_reachable)
+}
+
+fn inspect_live_browsers_in<F>(
+    candidates: &[(String, PathBuf)],
+    probe_port: F,
+) -> LiveBrowserInventory
+where
+    F: Fn(u16) -> bool,
+{
     let mut live_browsers = Vec::new();
     let mut permission_blocked = Vec::new();
     let mut seen = HashSet::new();
     let mut seen_blocked = HashSet::new();
-    for (name, dir) in candidate_user_data_dirs() {
+    for (name, dir) in candidates {
         let port_file = dir.join("DevToolsActivePort");
         match read_active_port_file(&port_file) {
             ActivePortRead::Ready(port, ws_path) => {
                 if !seen.insert((port, ws_path.clone())) {
                     continue;
                 }
-                if !port_reachable(port) {
+                if !probe_port(port) {
                     continue;
                 }
                 live_browsers.push(LiveBrowserEndpoint {
-                    name,
+                    name: name.clone(),
                     port,
                     ws_path,
-                    user_data_dir: dir,
+                    user_data_dir: dir.clone(),
                 });
             }
             ActivePortRead::PermissionDenied => {
                 if seen_blocked.insert(name.clone()) {
-                    permission_blocked.push(name);
+                    permission_blocked.push(name.clone());
                 }
             }
             ActivePortRead::AbsentOrInvalid => {}
         }
     }
     let debugging_port_open =
-        live_browsers.is_empty() && !permission_blocked.is_empty() && port_reachable(9222);
+        live_browsers.is_empty() && !permission_blocked.is_empty() && probe_port(9222);
     LiveBrowserInventory {
         live_browsers,
         permission_blocked,
         debugging_port_open,
     }
-}
-
-/// Discover all currently reachable local Chromium browsers with remote debugging enabled.
-pub(crate) fn discover_live_browsers() -> Vec<LiveBrowserEndpoint> {
-    inspect_live_browsers().live_browsers
-}
-
-pub(crate) fn find_live_browser() -> Option<LiveBrowserEndpoint> {
-    discover_live_browsers().into_iter().next()
 }
 
 /// Whether an already-open tab's URL matches `target` closely enough to read
@@ -444,17 +450,75 @@ pub(crate) fn no_live_browser_error() -> Error {
     )
 }
 
-pub(crate) fn live_browser_permission_error(browsers: &[String], port_open: bool) -> Error {
+fn format_live_browser_permission_message(
+    browsers: &[String],
+    port_open: bool,
+    is_macos: bool,
+) -> String {
     let names = browsers.join(", ");
-    if port_open {
-        Error::Fetch(format!(
-            "Local remote-debugging port :9222 is open, but the OS blocked Markitai from reading DevToolsActivePort for {names}; grant Full Disk Access to Markitai in System Settings → Privacy & Security, then retry"
-        ))
-    } else {
-        Error::Fetch(format!(
-            "The OS blocked Markitai from inspecting {names} for DevToolsActivePort; grant Full Disk Access to Markitai in System Settings → Privacy & Security and enable chrome://inspect/#remote-debugging, then retry"
-        ))
+    match (is_macos, port_open) {
+        (true, true) => format!(
+            "Local browser remote-debugging permission denied: port 9222 is listening locally, but the OS denied reading DevToolsActivePort for {names}; if macOS privacy controls blocked access, grant Full Disk Access to Markitai in System Settings → Privacy & Security (toggle off and back on after updates), then retry"
+        ),
+        (true, false) => format!(
+            "Local browser remote-debugging permission denied: the OS denied inspecting {names} for DevToolsActivePort; enable chrome://inspect/#remote-debugging and, if macOS privacy controls blocked access, grant Full Disk Access to Markitai in System Settings → Privacy & Security, then retry"
+        ),
+        (false, true) => format!(
+            "Local browser remote-debugging permission denied: port 9222 is listening locally, but Markitai lacked filesystem permission to read DevToolsActivePort for {names}; check profile directory permissions and run Markitai under the same user account as the browser, then retry"
+        ),
+        (false, false) => format!(
+            "Local browser remote-debugging permission denied: Markitai lacked filesystem permission to inspect {names} for DevToolsActivePort; enable chrome://inspect/#remote-debugging and check profile directory permissions under the same user account, then retry"
+        ),
     }
+}
+
+pub(crate) fn live_browser_permission_error(browsers: &[String], port_open: bool) -> Error {
+    Error::Fetch(format_live_browser_permission_message(
+        browsers,
+        port_open,
+        cfg!(target_os = "macos"),
+    ))
+}
+
+pub(crate) fn attach_fallback_permission_note(browsers: &[String], port_open: bool) -> String {
+    let names = browsers.join(", ");
+    if cfg!(target_os = "macos") {
+        if port_open {
+            format!(
+                "live browser attach fallback is enabled and port 9222 is listening locally, but access to DevToolsActivePort for {names} was denied (if macOS privacy controls blocked access, grant Markitai Full Disk Access in System Settings → Privacy & Security)"
+            )
+        } else {
+            format!(
+                "live browser attach fallback is enabled, but access to {names}'s DevToolsActivePort was denied (enable chrome://inspect/#remote-debugging and grant Markitai Full Disk Access in macOS System Settings → Privacy & Security if blocked)"
+            )
+        }
+    } else if port_open {
+        format!(
+            "live browser attach fallback is enabled and port 9222 is listening locally, but filesystem permission to read DevToolsActivePort for {names} was denied (check profile permissions and user account)"
+        )
+    } else {
+        format!(
+            "live browser attach fallback is enabled, but filesystem permission to inspect {names} for DevToolsActivePort was denied (enable chrome://inspect/#remote-debugging and check profile permissions)"
+        )
+    }
+}
+
+/// Fetch `source` through a specific discovered local browser endpoint using the shared attach pool.
+pub(crate) fn fetch_attached_with_endpoint(
+    endpoint: &LiveBrowserEndpoint,
+    source: &str,
+    cfg: &Value,
+    screenshot: bool,
+    compare_screenshots: bool,
+) -> Result<BrowserResponse> {
+    let shots = if screenshot {
+        Shots::Output
+    } else if compare_screenshots {
+        Shots::Compare
+    } else {
+        Shots::None
+    };
+    fetch_attached_endpoint_with_pool(endpoint, source, cfg, shots, true)
 }
 
 /// Fetch `source` through an already-running local browser discovered via `DevToolsActivePort`.
@@ -475,14 +539,7 @@ pub(crate) fn fetch_attached(
             no_live_browser_error()
         }
     })?;
-    let shots = if screenshot {
-        Shots::Output
-    } else if compare_screenshots {
-        Shots::Compare
-    } else {
-        Shots::None
-    };
-    fetch_attached_endpoint_with_pool(&endpoint, source, cfg, shots, true)
+    fetch_attached_with_endpoint(&endpoint, source, cfg, screenshot, compare_screenshots)
 }
 
 #[cfg(test)]
@@ -1504,33 +1561,38 @@ mod tests {
     }
 
     #[test]
-    fn read_active_port_distinguishes_permission_denied_and_formats_errors() {
-        let port_open_err =
-            live_browser_permission_error(&["Google Chrome".into()], true).to_string();
-        assert!(port_open_err.contains(":9222"), "{port_open_err}");
-        assert!(port_open_err.contains("Google Chrome"), "{port_open_err}");
+    fn read_active_port_distinguishes_permission_denied_and_formats_platform_errors() {
+        let mac_open =
+            format_live_browser_permission_message(&["Google Chrome".into()], true, true);
+        assert!(mac_open.starts_with("Local browser remote-debugging permission denied:"));
         assert!(
-            port_open_err.contains("Full Disk Access"),
-            "{port_open_err}"
+            mac_open.contains("port 9222 is listening locally"),
+            "{mac_open}"
+        );
+        assert!(mac_open.contains("Google Chrome"), "{mac_open}");
+        assert!(mac_open.contains("Full Disk Access"), "{mac_open}");
+
+        let linux_open =
+            format_live_browser_permission_message(&["Google Chrome".into()], true, false);
+        assert!(linux_open.starts_with("Local browser remote-debugging permission denied:"));
+        assert!(linux_open.contains("filesystem permission"), "{linux_open}");
+        assert!(
+            !linux_open.contains("Full Disk Access") && !linux_open.contains("macOS"),
+            "non-macOS error must not prescribe macOS Full Disk Access: {linux_open}"
         );
 
-        let port_closed_err = live_browser_permission_error(
+        let linux_closed = format_live_browser_permission_message(
             &["Google Chrome".into(), "Microsoft Edge".into()],
             false,
-        )
-        .to_string();
-        assert!(
-            port_closed_err.contains("Google Chrome"),
-            "{port_closed_err}"
+            false,
         );
+        assert!(linux_closed.contains("Google Chrome"), "{linux_closed}");
+        assert!(linux_closed.contains("Microsoft Edge"), "{linux_closed}");
         assert!(
-            port_closed_err.contains("Microsoft Edge"),
-            "{port_closed_err}"
+            linux_closed.contains("chrome://inspect/#remote-debugging"),
+            "{linux_closed}"
         );
-        assert!(
-            port_closed_err.contains("chrome://inspect/#remote-debugging"),
-            "{port_closed_err}"
-        );
+        assert!(!linux_closed.contains("Full Disk Access"), "{linux_closed}");
 
         #[cfg(unix)]
         {
@@ -1538,16 +1600,47 @@ mod tests {
             // Root ignores DAC permission bits, so skip the chmod-000 assertion as root.
             if unsafe { libc::geteuid() } != 0 {
                 let dir = tempfile::tempdir().unwrap();
-                let protected = dir.path().join("locked");
-                std::fs::create_dir_all(&protected).unwrap();
-                let port_file = protected.join("DevToolsActivePort");
-                std::fs::write(&port_file, "9222\n/devtools/browser/abc\n").unwrap();
-                std::fs::set_permissions(&port_file, std::fs::Permissions::from_mode(0o000))
+                let locked = dir.path().join("locked");
+                let ready = dir.path().join("ready");
+                let absent = dir.path().join("absent");
+                std::fs::create_dir_all(&locked).unwrap();
+                std::fs::create_dir_all(&ready).unwrap();
+                std::fs::create_dir_all(&absent).unwrap();
+
+                let locked_file = locked.join("DevToolsActivePort");
+                std::fs::write(&locked_file, "9222\n/devtools/browser/abc\n").unwrap();
+                std::fs::set_permissions(&locked_file, std::fs::Permissions::from_mode(0o000))
                     .unwrap();
-                let read = read_active_port_file(&port_file);
+
+                let ready_file = ready.join("DevToolsActivePort");
+                std::fs::write(&ready_file, "9333\n/devtools/browser/ready-1\n").unwrap();
+
+                let blocked_only = inspect_live_browsers_in(
+                    &[
+                        ("Google Chrome".into(), locked.clone()),
+                        ("Microsoft Edge".into(), absent.clone()),
+                    ],
+                    |port| port == 9222,
+                );
+                assert!(blocked_only.live_browsers.is_empty());
+                assert_eq!(blocked_only.permission_blocked, vec!["Google Chrome"]);
+                assert!(blocked_only.debugging_port_open);
+
+                // When another browser is reachable, debugging_port_open stays false.
+                let mixed = inspect_live_browsers_in(
+                    &[
+                        ("Google Chrome".into(), locked.clone()),
+                        ("Brave Browser".into(), ready.clone()),
+                    ],
+                    |port| port == 9333,
+                );
+                assert_eq!(mixed.live_browsers.len(), 1);
+                assert_eq!(mixed.live_browsers[0].name, "Brave Browser");
+                assert_eq!(mixed.permission_blocked, vec!["Google Chrome"]);
+                assert!(!mixed.debugging_port_open);
+
                 let _ =
-                    std::fs::set_permissions(&port_file, std::fs::Permissions::from_mode(0o600));
-                assert_eq!(read, ActivePortRead::PermissionDenied);
+                    std::fs::set_permissions(&locked_file, std::fs::Permissions::from_mode(0o600));
             }
         }
     }

@@ -98,6 +98,8 @@ export const ja: Record<MessageKey, string> = {
   errBrowserMissing: "このページにはローカルブラウザーが必要です。「設定 → 設定」で Chrome Headless Shell をインストールするか、ローカルのブラウザーアプリを選択して許可してください。",
   errLiveBrowserMissing:
     "リモートデバッグが有効なローカルブラウザーが見つかりませんでした。Chrome または Edge で chrome://inspect/#remote-debugging を開いて有効にしてから再試行してください。",
+  errLiveBrowserPermission:
+    "ローカルブラウザーの DevToolsActivePort の読み取り権限が拒否されました。macOS では「プライバシーとセキュリティ → フルディスクアクセス」で Markitai を許可し、Linux/Windows ではプロファイルディレクトリの権限を確認して再試行してください。",
   errLiveBrowserRejected:
     "実行中のブラウザーに接続できませんでした。ブラウザーのリモートデバッグ許可ダイアログで「許可」をクリックし、chrome://inspect/#remote-debugging が有効であることを確認してください。",
   errBrowserInstallInProgress: "Chrome Headless Shell はすでにインストール中です。",

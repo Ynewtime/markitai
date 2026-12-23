@@ -268,6 +268,10 @@ test("site verification, login, Cloudflare, and anti-bot fetch refusals show act
       "errLiveBrowserMissing",
     ],
     [
+      "Local browser remote-debugging permission denied: port 9222 is listening locally, but the OS denied reading DevToolsActivePort for Google Chrome; if macOS privacy controls blocked access, grant Full Disk Access to Markitai in System Settings → Privacy & Security (toggle off and back on after updates), then retry",
+      "errLiveBrowserPermission",
+    ],
+    [
       "Live browser connection was rejected or timed out; click Allow in the browser's remote debugging prompt and verify chrome://inspect/#remote-debugging is enabled",
       "errLiveBrowserRejected",
     ],

@@ -81,7 +81,7 @@ The token URL is a credential. Whoever holds it can run conversions with your LL
 | **Conversion window** | Click an item: **Preview** (Rendered with tables, math and diagrams, Source, Diff, and one-click **Copy Markdown**), **Compare** (the original beside the Markdown, with matching parts outlined and **Copy**), **Files** (every output file and the kept original), **Details** (status, sizes, models, cost, the request options as a command line, notices, the result's start) |
 | **Settings** | Appearance and language, Models, Access token, Config |
 
-In the window, ↑/↓ moves between items, **C** opens Compare, **F** fills the browser and Escape closes it. On a phone the places move to a bottom bar and the window fills the screen.
+In the window, ↑/↓ moves between items, **⌘F** / **Ctrl+F** searches the document (Preview and Compare), **C** opens Compare, **F** fills the browser and Escape closes it. On a phone the places move to a bottom bar and the window fills the screen.
 
 - **Cost** is shown only when it is known: an unpriced model reads "unknown", never `$0`, and a partly priced item "at least" its amount.
 - **Notices** flag what did not fail but deserves a look: pages that look scanned, hidden PDF text, OCR that found nothing, slides that could not be rendered, an LLM step that failed and kept the plain result.

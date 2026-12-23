@@ -399,6 +399,7 @@ export function ConfigSettings({
   const editor = useRef<HTMLTextAreaElement>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
   const editEpoch = useRef(0);
+  const browserReqId = useRef(0);
 
   const syncDraftsFromText = (sourceText: string) => {
     const configured = readBrowserExecutable(sourceText);
@@ -407,12 +408,19 @@ export function ConfigSettings({
     setCostDraft(formatCostDraft(readLlmMaxCost(sourceText)));
   };
 
+  const applyBrowserStatus = (reqId: number, value: BrowserSettingsStatus) => {
+    if (reqId !== browserReqId.current) return false;
+    setBrowser(value);
+    setInstallingBrowser(value.installing);
+    return true;
+  };
+
   const loadBrowser = () => {
     if (!browserEditable || user) return;
+    const reqId = ++browserReqId.current;
     fetchBrowserSettings().then(
       (value) => {
-        setBrowser(value);
-        setInstallingBrowser(value.installing);
+        applyBrowserStatus(reqId, value);
       },
       () => {},
     );
@@ -599,13 +607,13 @@ export function ConfigSettings({
   useEffect(() => {
     if (!browserEditable || user) return;
     const watchMacFocus = browser?.platform === "macos" && (browserMode === "local" || hasAttachPermissionBlock);
-    const watchAttachFocus = configuredAttach !== "off" && !(browser?.live_browsers && browser.live_browsers.length > 0);
+    const watchAttachFocus = configuredAttach !== "off";
     if (!watchMacFocus && !watchAttachFocus) return;
-    // Refresh on focus so grants/revocations in System Settings or enabling Chrome remote debugging apply automatically.
+    // Refresh on focus so grants/revocations in System Settings or starting/stopping Chrome reflect automatically.
     const onFocus = () => loadBrowser();
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [browserEditable, user, browser?.platform, browserMode, hasAttachPermissionBlock, configuredAttach, browser?.live_browsers?.length]);
+  }, [browserEditable, user, browser?.platform, browserMode, hasAttachPermissionBlock, configuredAttach]);
 
   const saveBrowserAttach = async (value: BrowserAttachMode) => {
     if (!doc || doc.read_only || saving || configuredAttach === value) return;
@@ -705,17 +713,17 @@ export function ConfigSettings({
 
   const recheckMacAuth = async () => {
     if (!browserEditable || user) return;
+    const reqId = ++browserReqId.current;
     try {
       const next = await fetchBrowserSettings();
-      setBrowser(next);
-      setInstallingBrowser(next.installing);
+      if (!applyBrowserStatus(reqId, next)) return;
       if (next.app_management_status === "granted") {
         toast({ id: "browser-mac-auth-recheck", tone: "success", text: t.configBrowserMacAuthRecheckGranted });
       } else if (next.app_management_status === "denied") {
         toast({ id: "browser-mac-auth-recheck", tone: "warning", text: t.configBrowserMacAuthRecheckDenied(next.app_management_host) });
       }
-    } catch {
-      // Ignore transient network errors; existing state stays visible.
+    } catch (error) {
+      toast({ id: "browser-mac-auth-recheck", tone: "error", text: describe(error).text });
     }
   };
 
@@ -789,9 +797,10 @@ export function ConfigSettings({
     if (installingBrowser || saving) return;
     setInstallingBrowser(true);
     setFailure(null);
+    const reqId = ++browserReqId.current;
     try {
       const next = await installManagedBrowser();
-      setBrowser(next);
+      applyBrowserStatus(reqId, next);
       toast({ id: "browser-installed", tone: "success", text: t.configBrowserInstalledToast });
       onSaved();
     } catch (error) {
@@ -834,20 +843,27 @@ export function ConfigSettings({
 
   const recheckAttach = async () => {
     if (!browserEditable || user) return;
+    const reqId = ++browserReqId.current;
     try {
       const next = await fetchBrowserSettings();
-      setBrowser(next);
-      setInstallingBrowser(next.installing);
+      if (!applyBrowserStatus(reqId, next)) return;
       if (next.live_browsers && next.live_browsers.length > 0) {
         const summary = next.live_browsers.map((b) => `${b.name} (:${b.port})`).join(", ");
         toast({ id: "browser-attach-recheck", tone: "success", text: t.configBrowserAttachRecheckFound(summary) });
       } else if (next.attach_permission_blocked && next.attach_permission_blocked.length > 0) {
-        toast({ id: "browser-attach-recheck", tone: "warning", text: t.configBrowserAttachRecheckBlocked(next.app_management_host) });
+        toast({
+          id: "browser-attach-recheck",
+          tone: "warning",
+          text:
+            next.platform === "macos"
+              ? t.configBrowserAttachRecheckBlocked(next.app_management_host)
+              : t.configBrowserAttachRecheckBlockedFs(next.attach_permission_blocked.join(" / ")),
+        });
       } else {
         toast({ id: "browser-attach-recheck", tone: "warning", text: t.configBrowserAttachRecheckNone });
       }
-    } catch {
-      // Ignore transient network errors; existing state stays visible.
+    } catch (error) {
+      toast({ id: "browser-attach-recheck", tone: "error", text: describe(error).text });
     }
   };
 
@@ -1501,36 +1517,47 @@ export function ConfigSettings({
                                 )}
                               </span>
                             </div>
+                            <div class="config-browser-attach-actions">
+                              <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
+                                {t.configBrowserAttachRefresh}
+                              </button>
+                            </div>
                           </div>
-                        ) : browser.attach_permission_blocked && browser.attach_permission_blocked.length > 0 ? (
+                        ) : browser.attach_permission_blocked && browser.attach_permission_blocked.length > 0 && configuredAttach !== "off" ? (
                           <div class="config-browser-auth is-warn">
                             <div class="config-browser-auth-copy">
                               <p class="config-browser-auth-title">
                                 <Icon name="Warning" size={14} />
-                                {browser.attach_port_open ? t.configBrowserAttachPermPortTitle : t.configBrowserAttachPermTitle}
+                                {browser.platform === "macos"
+                                  ? browser.attach_port_open
+                                    ? t.configBrowserAttachPermPortTitle
+                                    : t.configBrowserAttachPermTitle
+                                  : browser.attach_port_open
+                                    ? t.configBrowserAttachPermFsPortTitle
+                                    : t.configBrowserAttachPermFsTitle}
                               </p>
                               <p class="config-browser-auth-desc">
-                                {browser.attach_port_open
-                                  ? t.configBrowserAttachPermPortDesc(
-                                      browser.attach_permission_blocked.join(" / "),
-                                      browser.app_management_host,
-                                    )
-                                  : t.configBrowserAttachPermDesc(
-                                      browser.attach_permission_blocked.join(" / "),
-                                      browser.app_management_host,
-                                    )}
+                                {browser.platform === "macos"
+                                  ? browser.attach_port_open
+                                    ? t.configBrowserAttachPermPortDesc(
+                                        browser.attach_permission_blocked.join(" / "),
+                                        browser.app_management_host,
+                                      )
+                                    : t.configBrowserAttachPermDesc(
+                                        browser.attach_permission_blocked.join(" / "),
+                                        browser.app_management_host,
+                                      )
+                                  : t.configBrowserAttachPermFsDesc(browser.attach_permission_blocked.join(" / "))}
                               </p>
                             </div>
                             <div class="config-browser-auth-actions">
-                              {!browser.attach_port_open && (
-                                <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
-                                  {t.configBrowserAttachCopyUrl}
-                                </button>
-                              )}
+                              <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
+                                {t.configBrowserAttachCopyUrl}
+                              </button>
                               <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
                                 {t.configBrowserAttachRefresh}
                               </button>
-                              {browser.can_open_full_disk_access && (
+                              {browser.platform === "macos" && browser.can_open_full_disk_access && (
                                 <button
                                   type="button"
                                   class="btn btn-sm"

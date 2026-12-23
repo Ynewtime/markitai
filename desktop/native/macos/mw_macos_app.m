@@ -1397,12 +1397,34 @@ static void persist_apple_language(const char *locale_tag) {
     NSApp.mainMenu = bar;
 }
 
+- (BOOL)validateMenuItem:(NSMenuItem *)menuItem {
+    SEL action = menuItem.action;
+    if (action == @selector(menuFind:) ||
+        action == @selector(menuFindNext:) ||
+        action == @selector(menuFindPrevious:)) {
+        return self.window != nil && NSApp.keyWindow == self.window && self.webView != nil;
+    }
+    return YES;
+}
+
 - (void)dispatchFindAction:(NSString *)action {
-    if (!self.webView) return;
+    if (!self.window || NSApp.keyWindow != self.window || !self.webView) {
+        NSBeep();
+        return;
+    }
     NSString *script = [NSString stringWithFormat:
-        @"window.dispatchEvent(new CustomEvent('markitai:find',{detail:{action:'%@'}}))",
+        @"(() => {"
+        @"  const ev = new CustomEvent('markitai:find', { detail: { action: '%@' }, cancelable: true });"
+        @"  window.dispatchEvent(ev);"
+        @"  return ev.defaultPrevented;"
+        @"})()",
         action];
-    [self.webView evaluateJavaScript:script completionHandler:nil];
+    [self.webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
+        BOOL handled = (!error && [result isKindOfClass:[NSNumber class]] && [(NSNumber *)result boolValue]);
+        if (!handled) {
+            NSBeep();
+        }
+    }];
 }
 
 - (void)menuFind:(id)sender {
