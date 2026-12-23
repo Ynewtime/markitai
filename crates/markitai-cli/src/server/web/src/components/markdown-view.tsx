@@ -1030,7 +1030,7 @@ export function MarkdownView({
                 </details>
               )}
               {front && <FrontCard t={t} front={front} />}
-              <div ref={body} class="doc-body" onClick={onDocumentLink} onAuxClick={onDocumentLink} />
+              <div ref={body} class={(markdown?.length ?? 0) > 400_000 ? "doc-body is-huge" : "doc-body"} onClick={onDocumentLink} onAuxClick={onDocumentLink} />
               {Object.entries(expanding).map(([key, from]) => {
                 const index = Number(key);
                 const table = capped.current[index];

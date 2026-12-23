@@ -120,6 +120,8 @@ pub struct BrowserStatus {
     pub managed_path: Option<PathBuf>,
     pub is_app_bundle: bool,
     pub app_management_required: bool,
+    pub app_management_status: &'static str,
+    pub app_management_host: Option<String>,
     pub can_install_managed: bool,
     pub detected_apps: Vec<DetectedBrowserApp>,
     pub live_browsers: Vec<DetectedLiveBrowser>,
@@ -355,6 +357,138 @@ pub(crate) fn discover() -> Option<PathBuf> {
     discover_for(&Value::Null)
 }
 
+/// Query macOS TCC `kTCCServiceSystemPolicyAppBundles` (App Management)
+/// silently via `TCCAccessPreflight` without showing a system dialog.
+///
+/// The function pointer is loaded once via `dlopen`/`dlsym`, while the status
+/// itself is queried live on every call so granting permission in System
+/// Settings is detected immediately without restarting.
+#[cfg(target_os = "macos")]
+fn macos_app_management_status() -> &'static str {
+    use objc2_core_foundation::CFString;
+    use std::ffi::{CStr, c_int, c_void};
+    use std::sync::OnceLock;
+
+    type PreflightFn = unsafe extern "C" fn(*const c_void, *const c_void) -> c_int;
+
+    static PREFLIGHT: OnceLock<Option<PreflightFn>> = OnceLock::new();
+    let Some(func) = *PREFLIGHT.get_or_init(|| unsafe {
+        const TCC_PATH: &CStr = c"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC";
+        const SYM: &CStr = c"TCCAccessPreflight";
+        let handle = libc::dlopen(TCC_PATH.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+        if handle.is_null() {
+            return None;
+        }
+        let ptr = libc::dlsym(handle, SYM.as_ptr());
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<*mut c_void, PreflightFn>(ptr))
+    }) else {
+        return "unknown";
+    };
+
+    let service = CFString::from_static_str("kTCCServiceSystemPolicyAppBundles");
+    let raw_ptr = (&*service as *const CFString).cast::<c_void>();
+    // SAFETY: `TCCAccessPreflight(CFStringRef, CFDictionaryRef)` is a read-only
+    // status check and accepts NULL for the options dictionary.
+    match unsafe { func(raw_ptr, std::ptr::null()) } {
+        0 => "granted",
+        1 | 2 => "denied",
+        _ => "unknown",
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_app_management_status() -> &'static str {
+    "not_applicable"
+}
+
+/// Resolve the macOS responsible host app name evaluated by TCC (for example
+/// `"Markitai"` under `Markitai.app`, or `"Terminal"` / `"Antigravity"` when
+/// running `markitai serve` from a terminal or IDE).
+#[cfg(target_os = "macos")]
+fn macos_app_management_host() -> Option<String> {
+    use std::ffi::{CStr, c_int, c_uint, c_void};
+    use std::sync::OnceLock;
+
+    type ResponsibleFn = unsafe extern "C" fn(c_int) -> c_int;
+    type ProcPidPathFn = unsafe extern "C" fn(c_int, *mut c_void, c_uint) -> c_int;
+
+    static FNS: OnceLock<(Option<ResponsibleFn>, Option<ProcPidPathFn>)> = OnceLock::new();
+    let (resp_fn, path_fn) = *FNS.get_or_init(|| unsafe {
+        let q = libc::dlopen(
+            c"/usr/lib/system/libquarantine.dylib".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        );
+        let resp = if q.is_null() {
+            None
+        } else {
+            let sym = libc::dlsym(q, c"responsibility_get_pid_responsible_for_pid".as_ptr());
+            (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, ResponsibleFn>(sym))
+        };
+        let p = libc::dlopen(
+            c"/usr/lib/libproc.dylib".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        );
+        let pidpath = if p.is_null() {
+            None
+        } else {
+            let sym = libc::dlsym(p, c"proc_pidpath".as_ptr());
+            (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, ProcPidPathFn>(sym))
+        };
+        (resp, pidpath)
+    });
+
+    let (resp_fn, pidpath) = (resp_fn?, path_fn?);
+    let self_pid = std::process::id() as c_int;
+    // Return None if responsibility cannot be determined instead of guessing self_pid.
+    let target_pid = unsafe { resp_fn(self_pid) };
+    if target_pid <= 0 {
+        return None;
+    }
+    let mut buf = [0u8; 4096];
+    let len = unsafe {
+        pidpath(
+            target_pid,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf.len() as c_uint,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    let raw = CStr::from_bytes_until_nul(&buf[..=(len as usize).min(buf.len() - 1)])
+        .ok()?
+        .to_str()
+        .ok()?;
+    let path = Path::new(raw);
+    // Take the outermost `.app` bundle so nested Helper `.app` executables report
+    // their enclosing host application name (e.g. "Antigravity", not "Helper").
+    if let Some(outer_app) = path
+        .ancestors()
+        .filter(|ancestor| {
+            ancestor
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        })
+        .last()
+        && let Some(stem) = outer_app.file_stem().and_then(|s| s.to_str())
+        && !stem.is_empty()
+    {
+        return Some(stem.to_owned());
+    }
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_app_management_host() -> Option<String> {
+    None
+}
+
 /// Inspect active browser resolution, managed headless-shell status, and
 /// macOS `.app` bundle opt-in candidates without launching any browser.
 pub(crate) fn status(cfg: &Value) -> BrowserStatus {
@@ -364,6 +498,8 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
     let detected_apps = detected_macos_app_browsers();
     let live_browsers = attach::detected_live_browsers();
     let attach_mode = attach::attach_mode(cfg).as_str();
+    let app_management_status = macos_app_management_status();
+    let app_management_host = macos_app_management_host();
 
     if let Some((resolved, source, raw)) = configured_executable(cfg) {
         if executable(&resolved) {
@@ -377,7 +513,9 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
                 managed_installed,
                 managed_path,
                 is_app_bundle,
-                app_management_required: is_app_bundle,
+                app_management_required: is_app_bundle && app_management_status != "granted",
+                app_management_status,
+                app_management_host,
                 can_install_managed,
                 detected_apps,
                 live_browsers,
@@ -395,6 +533,8 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
             managed_path,
             is_app_bundle: false,
             app_management_required: false,
+            app_management_status,
+            app_management_host,
             can_install_managed,
             detected_apps,
             live_browsers,
@@ -414,6 +554,8 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
             managed_path,
             is_app_bundle: false,
             app_management_required: false,
+            app_management_status,
+            app_management_host,
             can_install_managed,
             detected_apps,
             live_browsers,
@@ -434,7 +576,9 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
             managed_installed,
             managed_path,
             is_app_bundle,
-            app_management_required: is_app_bundle,
+            app_management_required: is_app_bundle && app_management_status != "granted",
+            app_management_status,
+            app_management_host,
             can_install_managed,
             detected_apps,
             live_browsers,
@@ -453,6 +597,8 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
         managed_path,
         is_app_bundle: false,
         app_management_required: false,
+        app_management_status,
+        app_management_host,
         can_install_managed,
         detected_apps,
         live_browsers,

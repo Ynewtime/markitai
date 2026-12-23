@@ -8,6 +8,26 @@
 1.x 版本是 Python 实现，见
 [1.2.0 更新日志](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.zh.md)。
 
+## [2.9.0] - 2026-12-23
+
+持久化短访问码与认证限流、作用域书签剪藏收件箱、静默 macOS App 管理检测、AI 对话与调研报告混合提取，以及全保真网页对照与同步滚动。
+
+### 新增
+
+- **持久化短访问码与认证限流**：首次生成的 8 位短访问码（`XXXX-XXXX`）持久化保存在 `~/.markitai/serve/admin-token`（`0600`，可用 `MARKITAI_SERVE_TOKEN` 覆盖），新增按来源与全局总量限流（`429 auth_rate_limited`）、先落盘后切换轮换、校验后浏览器持久化、单标签页退出隔离及同源轮换同步。
+- **作用域书签剪藏收件箱（`/api/clips/*`、`/clip`）**：独立本机回环 `X-Markitai-Clip-Key`（`~/.markitai/serve/clip-key`）支持外部浏览器将最大 50 MiB 渲染页直传桌面端或已登录工作台，通过仅推 ID 的 SSE 与原子单收件人认领暂存草稿，不打断未保存的设置编辑。
+- **静默 macOS「App 管理」权限与宿主检测**：`GET /api/settings/browser` 不触发系统弹窗即返回 `app_management_status`（`granted`/`denied`/`unknown`/`not_applicable`）与归属 `.app` 宿主，切回窗口时自动复检。
+
+### 变更
+
+- **AI 对话与调研报告混合提取**：ChatGPT、Claude、Gemini、Grok 阅读器分离围栏式用户提问、主对话回复与侧栏深度调研报告 / Canvas / Artifact（写入 `report_count` 元数据），统一规范标题层级、过滤工作流与界面噪音并保留 ZWJ 表情及引用标注。
+- **工作台配置与对照体验**：精简本机浏览器路径选择，单文档 LLM 费用上限保持 `$1` 步进并改用底部通知提示，新增对照视图可拖拽分栏，并为上传的本地 HTML 启用全保真沙箱预览（自动移除 `<meta refresh>` 重定向及已渲染页面的 `<noscript>` 拦截提示）。
+
+### 修复
+
+- **对照同步、HTML 地址与 CJK 加粗**：为对照视图引入缓存的最近滚动容器归属与多栏同步（未匹配标签页不误重置滚动），修复 `pre-wrap` 段落拆分与非法嵌套 `<p>`；保留本地 HTML 相对图片路径同时按 `<base href>` / canonical / `saved from url` 还原链接，收紧 X 时间线状态 ID 匹配，并避免 CJK 加粗误伤链接、标签与公式。
+- **鉴权、剪藏收件箱与桌面桥接加固**：修复跨账户退出串号与 CLI/桌面端私密文件初始化竞态，增加剪藏收件箱 `128 MiB`/8 条上限与定时 TTL 清理，统一三端桌面 `window.__mwPost` 聚焦桥接（含 Windows `FlashWindowEx` 回退），并加固 Windows Sidecar 退出线程同步。
+
 ## [2.8.0] - 2026-12-22
 
 新增本机已登录浏览器 CDP 附着、桌面端捕获窗口与书签小工具、批次命名与重命名、全格式可见字数 `word_count`，以及 HTML/PDF 提速与全仓安全加固。

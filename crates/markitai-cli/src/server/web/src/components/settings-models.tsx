@@ -217,13 +217,14 @@ function SharedModels({
   onWeight: (model: SharedModel, weight: number | null) => Promise<boolean>;
 }) {
   return (
-    <section class="shared-models" aria-labelledby="shared-models-title">
+    <section class="settings-section shared-models" aria-labelledby="shared-models-title">
       <div class="group-head-row">
         <h2 id="shared-models-title" class="group-title">
           {t.sharedByAdmin}
         </h2>
         <InfoTip label={t.sharedInfo} text={models.some((model) => model.default_weight !== undefined) ? t.sharedByAdminWeights : t.sharedByAdminText} />
       </div>
+      <div class="settings-card models-card">
       <ul class="model-rows" aria-labelledby="shared-models-title">
         {models.map((model) => {
           // An older backend sends no `default_weight`: its shared models can only be read.
@@ -276,6 +277,7 @@ function SharedModels({
           );
         })}
       </ul>
+      </div>
     </section>
   );
 }
@@ -1517,7 +1519,7 @@ export function ModelsSettings({
           </nav>
         </div>
         {/* A provider's page is a few sections: they take more room between them. */}
-        <div class={adding && provider !== null ? "settings-body is-sections" : "settings-body"}>
+        <div class={adding && provider !== null ? "settings-body is-sections" : adding ? "settings-body" : "settings-body settings-sections"}>
           {settings === null ? (
             <p class={loadError ? "line-error" : "dialog-dim"}>{loadError ? describe(loadError).text : t.loading}</p>
           ) : adding ? (
@@ -1754,7 +1756,8 @@ export function ModelsSettings({
                   primary={{ label: t.addModels, run: () => setAdding(true), ref: addButton }}
                 />
               ) : (
-                <>
+                <section class="settings-section">
+                  <div class="settings-card models-card">
                   <div class="settings-summary">
                     <span class="summary-label">
                       {settings.deployments.length === 0 ? t.userModelsOwnNone : user ? t.userModelsOwn(settings.deployments.length) : t.modelsConfigured(settings.deployments.length)}
@@ -1916,7 +1919,8 @@ export function ModelsSettings({
                     </section>
                   )}
                   {settings.deployments.length > 0 && <div class="model-rows">{settings.deployments.map((deployment) => modelRow(deployment))}</div>}
-                </>
+                  </div>
+                </section>
               )}
               {user && shared.length > 0 && (
                 <SharedModels
@@ -1939,9 +1943,11 @@ export function ModelsSettings({
                 const detected = visibleDetected(settings.detected);
                 return (
                   detected.length > 0 && (
-                    <section class="detected">
+                    <section class="settings-section detected">
                       <h2 class="group-title">{t.detectedSession}</h2>
-                      <div class="model-rows">{detected.map((deployment) => modelRow(deployment, true))}</div>
+                      <div class="settings-card models-card">
+                        <div class="model-rows">{detected.map((deployment) => modelRow(deployment, true))}</div>
+                      </div>
                     </section>
                   )
                 );

@@ -4,12 +4,14 @@
 // fetched with the header token. Hovering a heading or table on either side
 // outlines its counterpart: PDF pages are matched through their text layer,
 // HTML by element; a PDF opens in the PDF viewer (pdf-viewer.tsx: zoom, page
-// box, outline). A web page opens on its screenshot when the conversion took
-// one; its other view is the kept snapshot in a sandboxed frame that runs no
-// script and loads only the site's pictures, styles and fonts. The frame shares
-// the workbench's origin (it still runs nothing: no `allow-scripts`, and its
-// policy has no script source), so the workbench reads its blocks, pairs them
-// with the Markdown's by their words and outlines them with a style of its own.
+// box, outline). A web page opens on its kept HTML snapshot first (it links
+// block by block in a sandboxed frame that runs no script and supports
+// independent inner scroll regions for split-pane SPAs), with the conversion's
+// page screenshots available as an alternate view; uploaded HTML files use the
+// same sandboxed frame when `/original/view` is within its 10 MiB limit. The
+// frame shares the workbench's origin (it still runs nothing: no `allow-scripts`,
+// and its policy has no script source), so the workbench reads its blocks, pairs
+// them with the Markdown's by their words and outlines them with a style of its own.
 // On phones the original sits above the Markdown.
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
@@ -23,7 +25,7 @@ import type { Dict, Locale } from "../i18n/index.ts";
 import { captureErrorText } from "../i18n/errors.ts";
 import { imagePages, norm, onShots, pageBlocks, pairBlocks, pairElements, placePictures, shotBlocks, TARGET_SELECTOR, targetsOf, unplacedPictures, webViews, type Located, type Target } from "../lib/compare.ts";
 import { foldedIn, isHidden, sectionsAround } from "../lib/compare-details.ts";
-import { placeCollapsedGroup, syncBidirectionalScrollTop, type ScrollAnchor, type ScrollPeer } from "../lib/compare-sync.ts";
+import { placeCollapsedGroup, syncBidirectionalScrollTop, type ScrollAnchor, type ScrollPeer, type ScrollRegion } from "../lib/compare-sync.ts";
 import { download } from "../lib/download.ts";
 import { fmtBytes, readable } from "../lib/format.ts";
 import { scrollBehavior } from "../lib/motion.ts";
@@ -35,10 +37,360 @@ import { Skeleton } from "./skeleton.tsx";
 import { MarkdownView, type Tab } from "./markdown-view.tsx";
 import { NO_IDS, PageMarks, PdfViewer, usePaired, type Linked } from "./pdf-viewer.tsx";
 
+/** Compact scriptless snapshots of virtualized infinite lists (X/Twitter
+ * `react-virtualized`, Discord, Slack, Reddit, Linear) where a `position: relative`
+ * container retains a huge `min-height` (e.g. 18000px) and places only mounted
+ * full-width `position: absolute; transform: translateY(Npx)` rows inside it.
+ * Sorts mounted rows by visual Y and reflows them into normal block flow so
+ * Compare shows zero blank virtualizer gaps and scroll sync reaches every item. */
+function compactVirtualizedLists(doc: Document): boolean {
+  const view = doc.defaultView;
+  const body = doc.body;
+  if (!view || !body) return false;
+  let changed = false;
+
+  const parseTranslateY = (el: HTMLElement): number | null => {
+    const inline = el.style.transform;
+    if (inline) {
+      const m = /translate(?:3d|Y)\(\s*(?:[^,]+,\s*)?(-?[\d.]+)px/i.exec(inline);
+      if (m) return Number(m[1]);
+    }
+    const computed = view.getComputedStyle(el).transform;
+    if (computed && computed !== "none") {
+      const m2 = /^matrix\(([^)]+)\)$/.exec(computed);
+      if (m2) {
+        const parts = m2[1]!.split(",").map(Number);
+        if (parts.length === 6 && Number.isFinite(parts[5]) && Math.abs(parts[4] ?? 0) < 2) {
+          return parts[5]!;
+        }
+      }
+      const m3 = /^matrix3d\(([^)]+)\)$/.exec(computed);
+      if (m3) {
+        const parts = m3[1]!.split(",").map(Number);
+        if (parts.length === 16 && Number.isFinite(parts[13]) && Math.abs(parts[12] ?? 0) < 2) {
+          return parts[13]!;
+        }
+      }
+    }
+    const top = parseFloat(view.getComputedStyle(el).top);
+    return Number.isFinite(top) ? top : null;
+  };
+
+  const candidates = body.querySelectorAll<HTMLElement>("div, section, ul, ol");
+  const limit = Math.min(candidates.length, 4000);
+  for (let i = 0; i < limit; i += 1) {
+    const container = candidates[i];
+    if (!container || container.dataset.markitaiCompacted === "1") continue;
+    const cStyle = view.getComputedStyle(container);
+    if (cStyle.position !== "relative") continue;
+    const cRect = container.getBoundingClientRect();
+    if (cRect.width < 200 || cRect.height < 900) continue;
+
+    const kids = [...container.children].filter((c): c is HTMLElement => c.nodeType === 1);
+    if (kids.length < 2) continue;
+
+    const virtualRows: { el: HTMLElement; y: number; height: number }[] = [];
+    let totalHeight = 0;
+    let hasTransformRow = false;
+    const hasExplicitContainerHeight = Boolean(container.style.minHeight || container.style.height);
+    for (const kid of kids) {
+      const ks = view.getComputedStyle(kid);
+      if (ks.display === "none" || ks.position !== "absolute") continue;
+      const kr = kid.getBoundingClientRect();
+      if (kr.width < cRect.width * 0.78) continue;
+      if (kid.style.transform || (ks.transform && ks.transform !== "none")) {
+        hasTransformRow = true;
+      }
+      const y = parseTranslateY(kid);
+      if (y === null) continue;
+      virtualRows.push({ el: kid, y, height: kr.height });
+      totalHeight += kr.height;
+    }
+    if (!hasTransformRow && !hasExplicitContainerHeight) continue;
+    if (virtualRows.length < 2 || virtualRows.length < kids.length * 0.7) continue;
+    if (new Set(virtualRows.map((r) => Math.round(r.y))).size < 2) continue;
+    const deadSpace = cRect.height - totalHeight;
+    const minY = Math.min(...virtualRows.map((r) => r.y));
+    if (deadSpace < 240 && minY < 160) continue;
+
+    virtualRows.sort((a, b) => a.y - b.y);
+    for (const row of virtualRows) {
+      row.el.style.setProperty("position", "relative", "important");
+      row.el.style.setProperty("transform", "none", "important");
+      row.el.style.setProperty("top", "auto", "important");
+      row.el.style.setProperty("width", "100%", "important");
+      container.appendChild(row.el);
+    }
+    container.style.setProperty("min-height", "0px", "important");
+    container.style.setProperty("height", "auto", "important");
+    container.dataset.markitaiCompacted = "1";
+    changed = true;
+  }
+  return changed;
+}
+
+/** Split multi-paragraph `white-space: pre-wrap` / `pre-line` leaf text blocks
+ * (such as X/Twitter `tweetText`, Bluesky, Threads, Discord, Slack, or plain
+ * chat bubbles where paragraphs are separated by blank lines `\n\n` inside a
+ * single `<div>`/`<p>`) into individual `[data-markitai-para="1"]` blocks
+ * (`<span>` inside `<p>` to avoid invalid nested `<p>`, `<p>` otherwise) with
+ * exact line-height spacing and preserved inline wrappers (`<span>`, `<a>`,
+ * emojis, `<svg>`). Skips flex/grid containers and blocks holding inline code. */
+export function splitPreWrapParagraphs(doc: Document): boolean {
+  const view = doc.defaultView;
+  const body = doc.body;
+  if (!view || !body) return false;
+  const EXCLUDED_DESC = "h1, h2, h3, h4, h5, h6, p, div, section, article, ul, ol, li, table, pre, code, kbd, samp, blockquote, hr";
+  const SEP_RE = /(\r?\n[ \t]*\r?\n+)/;
+  let changed = false;
+
+  const candidates = body.querySelectorAll<HTMLElement>("div, p, blockquote, dd");
+  const limit = Math.min(candidates.length, 4000);
+  for (let i = 0; i < limit; i += 1) {
+    const container = candidates[i];
+    if (!container || container.dataset.markitaiParasSplit === "1") continue;
+    if (container.closest("pre, code, kbd, samp, textarea, script, style, svg, template, noscript, [hidden], [data-markitai-paras-split]")) continue;
+    if (container.querySelector(EXCLUDED_DESC)) continue;
+    const rawText = container.textContent ?? "";
+    if (!SEP_RE.test(rawText)) continue;
+    const style = view.getComputedStyle(container);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.display.includes("flex") ||
+      style.display.includes("grid")
+    ) {
+      continue;
+    }
+    const ws = style.whiteSpace;
+    if (ws !== "pre-wrap" && ws !== "pre-line" && ws !== "pre") continue;
+
+    // Partition the inline subtree into paragraph fragments while preserving
+    // every ancestor inline element (`<span>`, `<a>`, `<strong>`, etc.).
+    const paragraphs: { frag: DocumentFragment; gapBefore: number; hasContent: boolean }[] = [
+      { frag: doc.createDocumentFragment(), gapBefore: 0, hasContent: false },
+    ];
+    let lastChain: { orig: Element[]; clones: Element[] } | null = null;
+
+    const startNewPara = (gapLines: number) => {
+      paragraphs.push({ frag: doc.createDocumentFragment(), gapBefore: gapLines, hasContent: false });
+      lastChain = null;
+    };
+
+    const appendLeaf = (leaf: Node, wrappers: Element[], countsAsContent: boolean) => {
+      const current = paragraphs[paragraphs.length - 1]!;
+      if (countsAsContent) current.hasContent = true;
+      if (wrappers.length === 0) {
+        current.frag.appendChild(leaf);
+        lastChain = null;
+        return;
+      }
+      // Reuse matching cloned wrapper prefix inside the same paragraph so links
+      // and styled spans stay intact instead of fragmenting per text node.
+      let shared = 0;
+      if (lastChain) {
+        const max = Math.min(lastChain.orig.length, wrappers.length);
+        while (shared < max && lastChain.orig[shared] === wrappers[shared]) shared += 1;
+      }
+      const clones: Element[] = lastChain ? lastChain.clones.slice(0, shared) : [];
+      let parent: Node = shared > 0 ? clones[shared - 1]! : current.frag;
+      for (let w = shared; w < wrappers.length; w += 1) {
+        const clone = wrappers[w]!.cloneNode(false) as Element;
+        clone.removeAttribute("id");
+        parent.appendChild(clone);
+        clones.push(clone);
+        parent = clone;
+      }
+      parent.appendChild(leaf);
+      lastChain = { orig: [...wrappers], clones };
+    };
+
+    const walk = (node: Node, wrappers: Element[]) => {
+      if (node.nodeType === 3) {
+        const text = node.nodeValue ?? "";
+        if (!text) return;
+        const parts = text.split(SEP_RE);
+        for (let p = 0; p < parts.length; p += 1) {
+          const piece = parts[p] ?? "";
+          if (p % 2 === 1) {
+            const newlines = (piece.match(/\n/g) ?? []).length;
+            startNewPara(Math.max(1, newlines - 1));
+          } else if (piece.length > 0) {
+            appendLeaf(doc.createTextNode(piece), wrappers, piece.trim().length > 0);
+          }
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const el = node as Element;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "img" || tag === "svg" || tag === "br" || tag === "wbr" || el.childNodes.length === 0) {
+        appendLeaf(el.cloneNode(true), wrappers, tag !== "br" && tag !== "wbr");
+        return;
+      }
+      const nextWrappers = [...wrappers, el];
+      for (const child of [...el.childNodes]) walk(child, nextWrappers);
+    };
+
+    for (const child of [...container.childNodes]) walk(child, []);
+    const nonEmpty = paragraphs.filter((p) => p.hasContent);
+    if (nonEmpty.length < 2) continue;
+
+    const fontSize = parseFloat(style.fontSize) || 15;
+    const lineHeight = parseFloat(style.lineHeight) || fontSize * 1.35;
+    const itemTag = container.tagName.toLowerCase() === "p" ? "span" : "p";
+    const replacement = doc.createDocumentFragment();
+    for (let k = 0; k < nonEmpty.length; k += 1) {
+      const entry = nonEmpty[k]!;
+      const block = doc.createElement(itemTag);
+      block.setAttribute("data-markitai-para", "1");
+      const gapPx = k > 0 ? Math.round(Math.max(1, entry.gapBefore) * lineHeight) : 0;
+      block.style.cssText = `display:block;margin:${gapPx}px 0 0 0;padding:0;font:inherit;color:inherit;line-height:inherit;white-space:inherit;overflow-wrap:inherit`;
+      block.appendChild(entry.frag);
+      replacement.appendChild(block);
+    }
+    container.replaceChildren(replacement);
+    container.dataset.markitaiParasSplit = "1";
+    changed = true;
+  }
+  return changed;
+}
+
+/** Fit desktop-captured snapshots (e.g. X's 1200px 3-column layout) cleanly
+ * inside narrower Compare panes so they never clip content or produce an
+ * unwanted horizontal scrollbar. Re-runs automatically when the pane resizes. */
+function fitFrameWidth(doc: Document): void {
+  const view = doc.defaultView;
+  const root = doc.documentElement;
+  if (!view || !root) return;
+  root.style.removeProperty("zoom");
+  root.style.removeProperty("overflow-x");
+  const avail = root.clientWidth || view.innerWidth;
+  if (avail < 120) return;
+  const natural = Math.max(root.scrollWidth, doc.body?.scrollWidth ?? 0);
+  if (natural > avail + 12) {
+    const ratio = Math.max(0.35, Math.min(1, Math.floor(((avail - 2) / natural) * 1000) / 1000));
+    root.style.setProperty("zoom", String(ratio));
+  }
+  root.style.setProperty("overflow-x", "hidden");
+}
+
+/** Effective CSS `zoom` applied to the framed document's root by `fitFrameWidth`.
+ * In Chromium, `getBoundingClientRect()` returns zoom-scaled coordinates while
+ * `scrollTop` / `scrollHeight` / `clientHeight` stay in unzoomed CSS layout pixels. */
+function frameZoom(doc: Document): number {
+  const view = doc.defaultView;
+  if (!view || !doc.documentElement) return 1;
+  const raw = parseFloat(view.getComputedStyle(doc.documentElement).zoom);
+  return Number.isFinite(raw) && raw > 0.1 ? raw : 1;
+}
+
+function isScrollableContainer(doc: Document, view: Window, el: HTMLElement): boolean {
+  if (el === doc.documentElement || el === doc.body) return false;
+  if (el.scrollHeight - el.clientHeight <= 24) return false;
+  const rect = el.getBoundingClientRect();
+  if (rect.height < 80 || rect.width < 120) return false;
+  const style = view.getComputedStyle(el);
+  return (
+    style.display !== "none" &&
+    style.visibility !== "hidden" &&
+    (style.overflowY === "auto" || style.overflowY === "scroll" || style.overflowY === "overlay")
+  );
+}
+
+interface ScrollerIndex {
+  scrollers: HTMLElement[];
+  /** Unique ownership map: each paired anchor belongs ONLY to its nearest scrollable ancestor. */
+  owned: Map<HTMLElement, Map<string, Element>>;
+}
+
+/** Discover independent inner scroll containers of a framed SPA and assign each
+ * paired element to its SINGLE nearest scrollable ancestor (preventing nested
+ * scrollers from sharing anchors). Returns empty scrollers for ordinary pages
+ * that use native document scrolling. */
+function indexFrameScrollers(doc: Document, pairs: ReadonlyMap<string, Element>): ScrollerIndex {
+  const view = doc.defaultView;
+  const root = doc.scrollingElement ?? doc.documentElement;
+  if (!view || !root) return { scrollers: [], owned: new Map() };
+  if (root.scrollHeight - view.innerHeight > 24) return { scrollers: [], owned: new Map() };
+
+  const owned = new Map<HTMLElement, Map<string, Element>>();
+  for (const [id, el] of pairs) {
+    let cur = el.parentElement;
+    while (cur && cur !== doc.body && cur !== doc.documentElement) {
+      if (isScrollableContainer(doc, view, cur)) {
+        let bucket = owned.get(cur);
+        if (!bucket) {
+          bucket = new Map();
+          owned.set(cur, bucket);
+        }
+        bucket.set(id, el);
+        break;
+      }
+      cur = cur.parentElement;
+    }
+  }
+  if (owned.size > 0) {
+    const scrollers = [...owned.entries()]
+      .sort((a, b) => b[1].size - a[1].size || (b[0].scrollHeight - b[0].clientHeight) - (a[0].scrollHeight - a[0].clientHeight))
+      .map(([el]) => el);
+    return { scrollers, owned };
+  }
+
+  const body = doc.body;
+  if (!body) return { scrollers: [], owned };
+  let best: HTMLElement | null = null;
+  let bestRange = 0;
+  const nodes = body.querySelectorAll<HTMLElement>("*");
+  const limit = Math.min(nodes.length, 4000);
+  for (let i = 0; i < limit; i += 1) {
+    const el = nodes[i];
+    if (!el || !isScrollableContainer(doc, view, el)) continue;
+    const range = el.scrollHeight - el.clientHeight;
+    if (range > bestRange) {
+      best = el;
+      bestRange = range;
+    }
+  }
+  if (best) {
+    owned.set(best, new Map());
+    return { scrollers: [best], owned };
+  }
+  return { scrollers: [], owned };
+}
+
+/** Primary inner scroll container (highest paired-block count), or `null` for native window scroll. */
+function findFrameScroller(doc: Document, pairs: ReadonlyMap<string, Element>): HTMLElement | null {
+  return indexFrameScrollers(doc, pairs).scrollers[0] ?? null;
+}
+
+/** Nearest visible inner scroll container enclosing `node`, or `null`. */
+function closestFrameScroller(doc: Document, node: Element | null): HTMLElement | null {
+  const view = doc.defaultView;
+  if (!view || !node) return null;
+  let cur: Element | null = node;
+  while (cur && cur !== doc.body && cur !== doc.documentElement) {
+    if (cur.nodeType === 1 && isScrollableContainer(doc, view, cur as HTMLElement)) {
+      return cur as HTMLElement;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
 /** Collect document-absolute scroll anchors for `pairs`, mapping descendants of
  * closed `<details>` across their outermost collapsed `<details>` bounds so
- * collapsed sections stay aligned with their expanded Markdown counterparts. */
-function collectDomAnchors(pairs: ReadonlyMap<string, Element>, baseY: number): ScrollAnchor[] {
+ * collapsed sections stay aligned with their expanded Markdown counterparts.
+ * When `zoom != 1` (e.g. desktop snapshots scaled via `fitFrameWidth`), divides
+ * viewport deltas by `zoom` so anchor positions match unzoomed `scrollTop`. */
+function collectDomAnchors(
+  pairs: ReadonlyMap<string, Element>,
+  scrollTop: number,
+  originRectTop = 0,
+  zoom = 1,
+): ScrollAnchor[] {
+  const scale = zoom > 0.1 ? zoom : 1;
+  const toDocY = (clientY: number) => scrollTop + (clientY - originRectTop) / scale;
   const result: ScrollAnchor[] = [];
   const collapsed = new Map<HTMLDetailsElement, { top: number; bottom: number; ids: string[] }>();
   for (const [id, element] of pairs) {
@@ -50,7 +402,7 @@ function collectDomAnchors(pairs: ReadonlyMap<string, Element>, baseY: number): 
     if (!details) {
       if (isHidden(element)) continue;
       const box = element.getBoundingClientRect();
-      if (box.width > 0 || box.height > 0) result.push({ id, top: box.top + baseY });
+      if (box.width > 0 || box.height > 0) result.push({ id, top: toDocY(box.top) });
       continue;
     }
     let group = collapsed.get(details);
@@ -58,7 +410,7 @@ function collectDomAnchors(pairs: ReadonlyMap<string, Element>, baseY: number): 
       if (isHidden(details)) continue;
       const dBox = details.getBoundingClientRect();
       if (dBox.width === 0 && dBox.height === 0) continue;
-      group = { top: dBox.top + baseY, bottom: dBox.bottom + baseY, ids: [] };
+      group = { top: toDocY(dBox.top), bottom: toDocY(dBox.bottom), ids: [] };
       collapsed.set(details, group);
     }
     group.ids.push(id);
@@ -71,8 +423,32 @@ function collectDomAnchors(pairs: ReadonlyMap<string, Element>, baseY: number): 
 
 const ORIGINAL_TEXT_BYTES = 5 * 1024 * 1024;
 const SYNC_PREF_KEY = "markitai.compare.sync";
+const SPLIT_PREF_KEY = "markitai.compare.split";
+const SPLIT_DEFAULT = 50;
+const SPLIT_MIN = 25;
+const SPLIT_MAX = 75;
 /** Frames after a synced scroll over which the panes are aligned again. */
 const SETTLE_FRAMES = 3;
+
+const clampSplit = (pct: number): number => Math.min(SPLIT_MAX, Math.max(SPLIT_MIN, Math.round(pct * 10) / 10));
+
+const readSplitPref = (): number => {
+  try {
+    const raw = localStorage.getItem(SPLIT_PREF_KEY);
+    if (!raw) return SPLIT_DEFAULT;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampSplit(parsed) : SPLIT_DEFAULT;
+  } catch {
+    return SPLIT_DEFAULT;
+  }
+};
+const writeSplitPref = (pct: number) => {
+  try {
+    localStorage.setItem(SPLIT_PREF_KEY, String(clampSplit(pct)));
+  } catch {
+    // Storage unavailable; keep preference for this session only.
+  }
+};
 
 const readSyncPref = (): boolean => {
   try {
@@ -124,8 +500,72 @@ export function CompareView({
     setSyncScrollState(next);
     writeSyncPref(next);
   }, []);
+  const [split, setSplit] = useState<number>(readSplitPref);
+  const splitRef = useRef(split);
+  splitRef.current = split;
+  const [resizing, setResizing] = useState(false);
+  const compareRef = useRef<HTMLDivElement | null>(null);
   const markdownRoot = useRef<HTMLElement | null>(null);
   const compareDocRef = useRef<HTMLDivElement | null>(null);
+
+  const commitSplit = useCallback((next: number) => {
+    const clamped = clampSplit(next);
+    splitRef.current = clamped;
+    setSplit(clamped);
+    writeSplitPref(clamped);
+  }, []);
+
+  const onSplitterDown = useCallback((event: PointerEvent) => {
+    if (event.button !== 0 || !compareRef.current) return;
+    event.preventDefault();
+    const handle = event.currentTarget as HTMLElement;
+    try {
+      handle.setPointerCapture(event.pointerId);
+    } catch {
+      // Pointer capture may fail in synthetic or non-primary environments.
+    }
+    setResizing(true);
+    const updateFromClientX = (clientX: number) => {
+      const box = compareRef.current?.getBoundingClientRect();
+      if (!box || box.width <= 0) return;
+      const clamped = clampSplit(((clientX - box.left) / box.width) * 100);
+      splitRef.current = clamped;
+      setSplit(clamped);
+    };
+    const onMove = (moveEvent: PointerEvent) => updateFromClientX(moveEvent.clientX);
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      setResizing(false);
+      writeSplitPref(splitRef.current);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  }, []);
+
+  const onSplitterKeyDown = useCallback(
+    (event: KeyboardEvent) => {
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        commitSplit(splitRef.current - 2);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        commitSplit(splitRef.current + 2);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        commitSplit(SPLIT_MIN);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        commitSplit(SPLIT_MAX);
+      } else if (event.key === "Enter" || event.key === "0") {
+        event.preventDefault();
+        commitSplit(SPLIT_DEFAULT);
+      }
+    },
+    [commitSplit],
+  );
   const [scrollPeer, setScrollPeer] = useState<ScrollPeer | null>(null);
   const [folds, setFolds] = useState<FoldSwitch | null>(null);
   const syncLock = useRef<{ leader: "original" | "markdown" | null; suppressOrig: number; suppressMd: number; raf: number }>({
@@ -145,9 +585,15 @@ export function CompareView({
   const web = useMemo(() => (url !== null && descriptor ? webViews(descriptor) : null), [url, descriptor]);
   const webPage = web !== null && (web.page || web.shot || web.failed !== null);
   const [chosenView, setSnapView] = useState<"page" | "shot" | null>(null);
-  useEffect(() => setSnapView(null), [item.key]);
+  const [frameFallback, setFrameFallback] = useState(false);
+  useEffect(() => {
+    setSnapView(null);
+    setFrameFallback(false);
+  }, [item.key]);
   // The page itself first (it links block by block and shows what the site serves), else its screenshot.
   const snapView = web && chosenView && web[chosenView] ? chosenView : web?.page ? "page" : web?.shot ? "shot" : null;
+  // Uploaded or bookmarked HTML files also use the sandboxed full-fidelity frame when `/original/view` is available.
+  const htmlFrame = !webPage && !frameFallback && descriptor?.kind === "html" && typeof descriptor.view === "string";
 
   useEffect(() => setHover(null), [item.key, snapView]);
 
@@ -192,11 +638,13 @@ export function CompareView({
   const byId = useMemo(() => new Map(targets.map((entry) => [entry.target.id, entry])), [targets]);
   const byElement = useMemo(() => new Map(targets.map((entry) => [entry.element as Element, entry])), [targets]);
   const focusSeq = useRef(0);
-  const linkOf = (id: string, source: "markdown" | "original", force = false): Linked | null => {
+  const linkOf = (id: string, source: "markdown" | "original", force = false, ids?: readonly string[]): Linked | null => {
     const entry = byId.get(id);
     if (!entry) return null;
+    const validIds = ids && ids.length > 1 ? ids.filter((itemId) => byId.has(itemId)) : undefined;
     return {
       id,
+      ...(validIds && validIds.length > 1 ? { ids: validIds } : {}),
       kind: entry.target.kind,
       ordinal: ordinals.get(id) ?? 1,
       source,
@@ -204,16 +652,24 @@ export function CompareView({
     };
   };
 
-  // Markdown side: the hovered block (a table's scrolling frame, so the outline is not clipped;
-  // an individual matched table cell highlights itself directly).
+  // Markdown side: the hovered block (or every Markdown block mapped to the same
+  // multi-paragraph original element, such as X's `tweetText` pre-wrap block).
   useEffect(() => {
-    const entry = hover ? byId.get(hover.id) : undefined;
-    if (!entry) return;
-    // A picture that could not load is outlined as the placeholder shown in its place.
-    const shown = shownAs(entry.element);
-    const element = entry.target.kind === "table" ? (shown.closest(".table-scroll") ?? shown) : shown;
-    element.classList.add("is-linked");
-    return () => element.classList.remove("is-linked");
+    if (!hover) return;
+    const ids = hover.ids && hover.ids.length > 0 ? hover.ids : [hover.id];
+    const elements: Element[] = [];
+    for (const id of ids) {
+      const entry = byId.get(id);
+      if (!entry) continue;
+      // A picture that could not load is outlined as the placeholder shown in its place.
+      const shown = shownAs(entry.element);
+      const element = entry.target.kind === "table" ? (shown.closest(".table-scroll") ?? shown) : shown;
+      element.classList.add("is-linked");
+      elements.push(element);
+    }
+    return () => {
+      for (const element of elements) element.classList.remove("is-linked");
+    };
   }, [hover, byId]);
   // On a touch screen a tap links a block until the next tap, and only a tap does: the mouse
   // events a browser makes up when a pane scrolls (at the finger's or the last mouse's place) do
@@ -282,17 +738,19 @@ export function CompareView({
       element.scrollIntoView({ block: "center", inline: "nearest", behavior: scrollBehavior() });
     }
   };
-  const onOriginalHover = (id: string | null) => {
+  const onOriginalHover = (id: string | null, ids?: readonly string[]) => {
     if (id === null && touched.current) return;
     setHover((previous) => {
       if (id === null) return null;
-      if (previous?.id === id && previous.source === "original") return previous;
-      return linkOf(id, "original");
+      if (previous?.id === id && previous.source === "original" && (previous.ids?.length ?? 0) === (ids && ids.length > 1 ? ids.length : 0)) {
+        return previous;
+      }
+      return linkOf(id, "original", false, ids);
     });
   };
-  const onOriginalActivate = (id: string) => {
+  const onOriginalActivate = (id: string, ids?: readonly string[]) => {
     pauseSync();
-    setHover(linkOf(id, "original", true));
+    setHover(linkOf(id, "original", true, ids));
   };
   // Explicit click or touch tap on the original side reveals the matching Markdown block.
   useEffect(() => {
@@ -351,19 +809,51 @@ export function CompareView({
     let settleRaf = 0;
     const applySync = (dir: "original" | "markdown") => {
       const lock = syncLock.current;
+      const mdM = mdMetrics();
+      const mdA = mdAnchors();
+      const ts = performance.now();
+      const regions = scrollPeer.regions?.() ?? [];
+      if (regions.length > 1) {
+        if (dir === "original") {
+          const active = scrollPeer.activeRegion?.() ?? regions[0]!;
+          const origM = active.metrics();
+          if (!origM) return;
+          const origA = active.anchors();
+          if (origA.length === 0) return;
+          const dstTop = syncBidirectionalScrollTop("original", origM, mdM, origA, mdA, { partition: true });
+          if (dstTop !== null && Math.abs(mdPane.scrollTop - dstTop) >= 1) {
+            lock.suppressMd = ts + 180;
+            mdPane.scrollTo({ top: dstTop, behavior: "instant" as ScrollBehavior });
+          }
+        } else {
+          let moved = false;
+          for (const region of regions) {
+            const origM = region.metrics();
+            if (!origM || origM.max <= 0) continue;
+            const origA = region.anchors();
+            if (origA.length === 0) continue;
+            const dstTop = syncBidirectionalScrollTop("markdown", origM, mdM, origA, mdA, { partition: true });
+            if (dstTop !== null && Math.abs(origM.top - dstTop) >= 1) {
+              moved = true;
+              region.scrollTo(dstTop);
+            }
+          }
+          if (moved) lock.suppressOrig = ts + 180;
+        }
+        return;
+      }
+
       const origM = scrollPeer.metrics();
       if (!origM) return;
-      const mdM = mdMetrics();
-      const ts = performance.now();
       if (dir === "original") {
-        const dstTop = syncBidirectionalScrollTop("original", origM, mdM, scrollPeer.anchors(), mdAnchors());
-        if (Math.abs(mdPane.scrollTop - dstTop) >= 1) {
+        const dstTop = syncBidirectionalScrollTop("original", origM, mdM, scrollPeer.anchors(), mdA);
+        if (dstTop !== null && Math.abs(mdPane.scrollTop - dstTop) >= 1) {
           lock.suppressMd = ts + 180;
           mdPane.scrollTo({ top: dstTop, behavior: "instant" as ScrollBehavior });
         }
       } else {
-        const dstTop = syncBidirectionalScrollTop("markdown", origM, mdM, scrollPeer.anchors(), mdAnchors());
-        if (Math.abs(origM.top - dstTop) >= 1) {
+        const dstTop = syncBidirectionalScrollTop("markdown", origM, mdM, scrollPeer.anchors(), mdA);
+        if (dstTop !== null && Math.abs(origM.top - dstTop) >= 1) {
           lock.suppressOrig = ts + 180;
           scrollPeer.scrollTo(dstTop);
         }
@@ -449,7 +939,7 @@ export function CompareView({
       views={web?.page && web.shot && snapView ? { value: snapView, onChange: setSnapView } : null}
       folds={folds}
       sync={{ value: syncScroll, onChange: setSyncScroll }}
-      framed={webPage}
+      framed={webPage || htmlFrame}
       shot={snapView === "shot"}
     >
       {tools}
@@ -498,6 +988,23 @@ export function CompareView({
         ) : (
           <PageNotKept t={t} url={url} failed={web?.failed ?? null} />
         )
+      ) : htmlFrame ? (
+        <PageFrame
+          t={t}
+          item={item}
+          view={descriptor.view as string}
+          describe={describe}
+          onFailed={() => setFrameFallback(true)}
+          targets={targets}
+          hover={hover}
+          onHover={onOriginalHover}
+          onActivate={onOriginalActivate}
+          onPaired={setPaired}
+          onScrollPeer={setScrollPeer}
+          onFolds={setFolds}
+          pauseSync={pauseSync}
+          followMarkdown={followMarkdown}
+        />
       ) : urlUnsupported ? (
         <UrlUnsupportedFormat t={t} url={url} />
       ) : url && descriptor.kind === "none" && descriptor.reason === "not_kept" ? (
@@ -509,12 +1016,30 @@ export function CompareView({
   );
   return (
     <div
-      class={phone ? "compare is-stacked" : "compare"}
+      ref={compareRef}
+      class={phone ? "compare is-stacked" : resizing ? "compare is-resizing" : "compare"}
+      style={!phone ? ({ "--compare-split": `${split}%` } as Record<string, string>) : undefined}
       onPointerDown={(event) => (touched.current = event.pointerType === "touch")}
       onPointerMove={(event) => event.pointerType === "mouse" && (touched.current = false)}
       onMouseLeave={() => !touched.current && setHover(null)}
     >
       {original}
+      {!phone && (
+        <div
+          class="compare-splitter"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t.compareResize}
+          aria-valuemin={SPLIT_MIN}
+          aria-valuemax={SPLIT_MAX}
+          aria-valuenow={Math.round(split)}
+          title={t.compareResizeHint}
+          tabIndex={0}
+          onPointerDown={onSplitterDown}
+          onDblClick={() => commitSplit(SPLIT_DEFAULT)}
+          onKeyDown={onSplitterKeyDown}
+        />
+      )}
       <div ref={compareDocRef} class="compare-doc" onMouseOver={onMarkdownOver} onClick={onMarkdownTap}>
         <MarkdownView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} tab={tab} onTab={setTab} compact onRendered={onRendered} onCopy={onCopy} />
       </div>
@@ -720,8 +1245,8 @@ function PageFrame({
   onFailed: (() => void) | null;
   targets: { element: HTMLElement; target: Target }[];
   hover: Linked | null;
-  onHover: (id: string | null) => void;
-  onActivate: (id: string) => void;
+  onHover: (id: string | null, ids?: readonly string[]) => void;
+  onActivate: (id: string, ids?: readonly string[]) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
   onScrollPeer: (peer: ScrollPeer | null) => void;
   onFolds: (folds: FoldSwitch | null) => void;
@@ -734,6 +1259,7 @@ function PageFrame({
   const frame = useRef<HTMLIFrameElement>(null);
   const loadedTimer = useRef(0);
   const [page, setPage] = useState<Document | null>(null);
+  const [layoutTick, setLayoutTick] = useState(0);
   useEffect(() => {
     let stale = false;
     clearTimeout(loadedTimer.current);
@@ -756,6 +1282,33 @@ function PageFrame({
       loadedTimer.current = 0;
     };
   }, [item.key, view]);
+  // Re-fit frame zoom and re-align synced scroll whenever the Compare pane width
+  // changes (e.g. dragging the split divider or toggling fullscreen).
+  const followMdRef = useRef(followMarkdown);
+  followMdRef.current = followMarkdown;
+  useEffect(() => {
+    const el = frame.current;
+    if (!page || !el || typeof ResizeObserver === "undefined") return;
+    let raf = 0;
+    let lastW = Math.round(el.getBoundingClientRect().width);
+    const observer = new ResizeObserver(() => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        fitFrameWidth(page);
+        const nextW = Math.round(el.getBoundingClientRect().width);
+        if (Math.abs(nextW - lastW) >= 4) {
+          lastW = nextW;
+          followMdRef.current();
+        }
+      });
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [page]);
   // The page's blocks paired with the Markdown's; an empty map when the frame cannot be read.
   const pairs = useMemo(() => {
     if (!page?.body) return new Map<string, Element>();
@@ -765,33 +1318,95 @@ function PageFrame({
       blocks.map((entry) => entry.block),
     );
     return new Map([...found].map(([id, index]) => [id, blocks[index]?.element as Element]));
-  }, [page, targets]);
+  }, [page, targets, layoutTick]);
   usePaired(onPaired, pairs.keys(), pairs);
+  const pairsRef = useRef(pairs);
+  pairsRef.current = pairs;
   const reveal = useFolds({
     root: page?.body ?? null,
     ready: loaded,
     pairs,
     scroller: () => {
-      const view = page?.defaultView;
+      if (!page) return null;
+      const inner = findFrameScroller(page, pairsRef.current);
+      if (inner) {
+        return {
+          top: inner.getBoundingClientRect().top,
+          height: inner.clientHeight,
+          scrollBy: (delta) => inner.scrollBy({ top: delta, behavior: "instant" as ScrollBehavior }),
+        };
+      }
+      const view = page.defaultView;
       return view ? { top: 0, height: view.innerHeight, scrollBy: (delta) => view.scrollBy({ top: delta, behavior: "instant" as ScrollBehavior }) } : null;
     },
     onSwitch: onFolds,
     pauseSync,
     followMarkdown,
   });
-  const pairsRef = useRef(pairs);
-  pairsRef.current = pairs;
   useEffect(() => {
     if (!page) {
       onScrollPeer(null);
       return;
     }
-    let lastY = page.defaultView?.scrollY ?? 0;
+    const lastByScroller = new WeakMap<HTMLElement, number>();
+    let lastWindowY = page.defaultView?.scrollY ?? 0;
+    let activeEl: HTMLElement | null = null;
+    // Cache scroller discovery & unique anchor ownership until `pairs` changes,
+    // a viewport resize occurs, or a cached scroller disconnects — avoiding
+    // repeated `getComputedStyle` & DOM walks on every scroll event and 60ms poll.
+    let cachedIndex: ScrollerIndex | null = null;
+    let cachedPairsRef: ReadonlyMap<string, Element> | null = null;
+    const getIndex = (): ScrollerIndex => {
+      if (
+        cachedIndex !== null &&
+        cachedPairsRef === pairsRef.current &&
+        cachedIndex.scrollers.every((el) => el.isConnected)
+      ) {
+        return cachedIndex;
+      }
+      cachedPairsRef = pairsRef.current;
+      cachedIndex = indexFrameScrollers(page, pairsRef.current);
+      return cachedIndex;
+    };
+    const invalidateIndex = () => {
+      cachedIndex = null;
+    };
+
+    const makeRegion = (el: HTMLElement, ownedPairs: ReadonlyMap<string, Element>): ScrollRegion => ({
+      key: el,
+      metrics() {
+        if (!el.isConnected) return null;
+        return {
+          top: el.scrollTop,
+          max: Math.max(0, el.scrollHeight - el.clientHeight),
+          height: el.clientHeight,
+        };
+      },
+      anchors() {
+        if (!el.isConnected || ownedPairs.size === 0) return [];
+        const rect = el.getBoundingClientRect();
+        return collectDomAnchors(ownedPairs, el.scrollTop, rect.top, frameZoom(page));
+      },
+      scrollTo(top) {
+        if (!el.isConnected) return;
+        el.scrollTo({ top, behavior: "instant" as ScrollBehavior });
+        lastByScroller.set(el, el.scrollTop);
+      },
+    });
+
     const peer: ScrollPeer = {
       metrics() {
         const view = page.defaultView;
-        const rootEl = page.documentElement;
+        const rootEl = page.scrollingElement ?? page.documentElement;
         if (!view || !rootEl) return null;
+        const inner = getIndex().scrollers[0] ?? null;
+        if (inner) {
+          return {
+            top: inner.scrollTop,
+            max: Math.max(0, inner.scrollHeight - inner.clientHeight),
+            height: inner.clientHeight,
+          };
+        }
         return {
           top: view.scrollY,
           max: Math.max(0, rootEl.scrollHeight - view.innerHeight),
@@ -801,53 +1416,124 @@ function PageFrame({
       anchors() {
         const view = page.defaultView;
         if (!view) return [];
-        return collectDomAnchors(pairsRef.current, view.scrollY);
+        const zoom = frameZoom(page);
+        const index = getIndex();
+        const inner = index.scrollers[0] ?? null;
+        if (inner) {
+          const owned = index.owned.get(inner) ?? pairsRef.current;
+          const rect = inner.getBoundingClientRect();
+          return collectDomAnchors(owned, inner.scrollTop, rect.top, zoom);
+        }
+        return collectDomAnchors(pairsRef.current, view.scrollY, 0, zoom);
       },
       scrollTo(top) {
+        const inner = getIndex().scrollers[0] ?? null;
+        if (inner) {
+          inner.scrollTo({ top, behavior: "instant" as ScrollBehavior });
+          lastByScroller.set(inner, inner.scrollTop);
+          return;
+        }
         const view = page.defaultView;
         if (view) {
           // Use `instant` so target-site CSS `html { scroll-behavior: smooth }` never
           // turns programmatic sync jumps into multi-frame animations that echo back.
           view.scrollTo({ top, behavior: "instant" as ScrollBehavior });
-          lastY = view.scrollY;
+          lastWindowY = view.scrollY;
         }
+      },
+      regions() {
+        const index = getIndex();
+        if (index.scrollers.length <= 1) return [];
+        const active: ScrollRegion[] = [];
+        for (const el of index.scrollers) {
+          const owned = index.owned.get(el);
+          if (owned && owned.size > 0) active.push(makeRegion(el, owned));
+        }
+        return active.length > 1 ? active : [];
+      },
+      activeRegion() {
+        const index = getIndex();
+        if (index.scrollers.length <= 1) return null;
+        const chosen = activeEl && index.scrollers.includes(activeEl) ? activeEl : index.scrollers[0]!;
+        const owned = index.owned.get(chosen);
+        return owned && owned.size > 0 ? makeRegion(chosen, owned) : null;
       },
       subscribe(onScrollCb, onUserInput) {
         const view = page.defaultView;
         if (!view) return () => undefined;
-        lastY = view.scrollY;
+        lastWindowY = view.scrollY;
+        for (const s of getIndex().scrollers) {
+          lastByScroller.set(s, s.scrollTop);
+        }
         let sawNativeScroll = false;
-        const onNativeScroll = () => {
+        const onWindowScroll = () => {
+          if (getIndex().scrollers.length > 0) return;
           sawNativeScroll = true;
-          lastY = view.scrollY;
+          lastWindowY = view.scrollY;
           onScrollCb();
         };
+        // Scroll events do not bubble, but they do capture on `document`, which
+        // lets us observe EVERY inner scroll container (e.g. Gemini Chat + Deep
+        // Research report panel side-by-side) without re-subscribing.
+        const onCaptureScroll = (event: Event) => {
+          const target = event.target as HTMLElement | null;
+          if (!target || target.nodeType !== 1) return;
+          const scrollers = getIndex().scrollers;
+          if (!scrollers.includes(target)) return;
+          sawNativeScroll = true;
+          activeEl = target;
+          lastByScroller.set(target, target.scrollTop);
+          onScrollCb();
+        };
+        const onPointerOrWheel = (event: Event) => {
+          const target = event.target as Element | null;
+          const owner = closestFrameScroller(page, target);
+          if (owner) activeEl = owner;
+          onUserInput();
+        };
         try {
-          view.addEventListener("scroll", onNativeScroll, { passive: true });
-          page.addEventListener("wheel", onUserInput, { passive: true });
-          page.addEventListener("pointerdown", onUserInput, { passive: true });
-          page.addEventListener("touchstart", onUserInput, { passive: true });
+          view.addEventListener("resize", invalidateIndex, { passive: true });
+          view.addEventListener("scroll", onWindowScroll, { passive: true });
+          page.addEventListener("scroll", onCaptureScroll, { passive: true, capture: true });
+          page.addEventListener("wheel", onPointerOrWheel, { passive: true, capture: true });
+          page.addEventListener("pointerdown", onPointerOrWheel, { passive: true, capture: true });
+          page.addEventListener("touchstart", onPointerOrWheel, { passive: true, capture: true });
           page.addEventListener("keydown", onUserInput, { passive: true });
         } catch {
           // Scriptless iframe listeners may be suppressed in WebKit; poll below covers it.
         }
         // WebKit/Safari does not fire listeners inside scriptless sandboxed iframes, so
-        // also poll `scrollY` gently when native scroll events have not been observed.
+        // also poll every active scroller gently when native scroll events have not fired.
         const pollTimer = window.setInterval(() => {
           if (sawNativeScroll) return;
-          const y = view.scrollY;
-          if (Math.abs(y - lastY) >= 1) {
-            lastY = y;
+          const scrollers = getIndex().scrollers;
+          if (scrollers.length > 0) {
+            for (const s of scrollers) {
+              const prev = lastByScroller.get(s) ?? s.scrollTop;
+              if (Math.abs(s.scrollTop - prev) >= 1) {
+                lastByScroller.set(s, s.scrollTop);
+                activeEl = s;
+                onScrollCb();
+                return;
+              }
+              lastByScroller.set(s, s.scrollTop);
+            }
+            return;
+          }
+          if (Math.abs(view.scrollY - lastWindowY) >= 1) {
+            lastWindowY = view.scrollY;
             onScrollCb();
           }
         }, 60);
         return () => {
           window.clearInterval(pollTimer);
           try {
-            view.removeEventListener("scroll", onNativeScroll);
-            page.removeEventListener("wheel", onUserInput);
-            page.removeEventListener("pointerdown", onUserInput);
-            page.removeEventListener("touchstart", onUserInput);
+            view.removeEventListener("resize", invalidateIndex);
+            view.removeEventListener("scroll", onWindowScroll);
+            page.removeEventListener("scroll", onCaptureScroll, { capture: true });
+            page.removeEventListener("wheel", onPointerOrWheel, { capture: true });
+            page.removeEventListener("pointerdown", onPointerOrWheel, { capture: true });
+            page.removeEventListener("touchstart", onPointerOrWheel, { capture: true });
             page.removeEventListener("keydown", onUserInput);
           } catch {
             // Frame may already be detached.
@@ -858,7 +1544,15 @@ function PageFrame({
     onScrollPeer(peer);
     return () => onScrollPeer(null);
   }, [page, onScrollPeer]);
-  const reverse = useMemo(() => new Map([...pairs].map(([id, element]) => [element, id])), [pairs]);
+  const reverse = useMemo(() => {
+    const grouped = new Map<Element, string[]>();
+    for (const [id, element] of pairs) {
+      const list = grouped.get(element);
+      if (list) list.push(id);
+      else grouped.set(element, [id]);
+    }
+    return grouped;
+  }, [pairs]);
   // Pointer over the page: the innermost paired block under it. Read from the page's own
   // :hover while the pointer is over the frame: WebKit (Safari) runs no listener in a page
   // that may run no script, not even one the workbench adds, so events cannot carry it.
@@ -876,9 +1570,9 @@ function PageFrame({
       if (page.defaultView?.getSelection()?.toString()) return;
       let node = event.target as Element | null;
       while (node) {
-        const id = reverseRef.current.get(node);
-        if (id) {
-          onActivateRef.current(id);
+        const ids = reverseRef.current.get(node);
+        if (ids && ids.length > 0) {
+          onActivateRef.current(ids[0]!, ids);
           return;
         }
         node = node.parentElement;
@@ -904,11 +1598,14 @@ function PageFrame({
     const state = { timer: 0, id: null as string | null };
     const read = () => {
       const hovered = page.querySelectorAll(HOVERED);
-      let id: string | null = null;
-      for (let index = hovered.length - 1; index >= 0 && id === null; index--) id = reverseRef.current.get(hovered[index] as Element) ?? null;
-      if (id === state.id) return;
-      state.id = id;
-      onHoverRef.current(id);
+      let ids: string[] | null = null;
+      for (let index = hovered.length - 1; index >= 0 && ids === null; index--) {
+        ids = reverseRef.current.get(hovered[index] as Element) ?? null;
+      }
+      const nextId = ids?.[0] ?? null;
+      if (nextId === state.id) return;
+      state.id = nextId;
+      onHoverRef.current(nextId, ids ?? undefined);
     };
     state.timer = window.setInterval(read, HOVER_POLL_MS);
     watch.current = state;
@@ -929,10 +1626,22 @@ function PageFrame({
     if (hover?.source !== "original" && hover?.focus) {
       // Unfold what hides the paired element, so an explicit click always shows it.
       reveal(element);
-      const view = page.defaultView;
+      const zoom = frameZoom(page);
+      const inner = closestFrameScroller(page, element) ?? findFrameScroller(page, pairsRef.current);
       const box = element.getBoundingClientRect();
-      if (view && (box.top < 0 || box.bottom > view.innerHeight)) {
-        view.scrollTo({ top: view.scrollY + box.top - Math.max(16, (view.innerHeight - box.height) / 2), behavior: scrollBehavior() });
+      if (inner && inner.contains(element)) {
+        const ir = inner.getBoundingClientRect();
+        if (box.top < ir.top || box.bottom > ir.bottom) {
+          inner.scrollTo({
+            top: inner.scrollTop + (box.top - ir.top) / zoom - Math.max(16, (inner.clientHeight - box.height / zoom) / 2),
+            behavior: scrollBehavior(),
+          });
+        }
+      } else {
+        const view = page.defaultView;
+        if (view && (box.top < 0 || box.bottom > view.innerHeight)) {
+          view.scrollTo({ top: view.scrollY + box.top / zoom - Math.max(16, (view.innerHeight - box.height / zoom) / 2), behavior: scrollBehavior() });
+        }
       }
     }
     return () => element.removeAttribute(LINKED);
@@ -955,6 +1664,10 @@ function PageFrame({
       style.textContent = FRAME_STYLE;
       doc.head.append(style);
     }
+    const compacted = compactVirtualizedLists(doc);
+    const splitParas = splitPreWrapParagraphs(doc);
+    fitFrameWidth(doc);
+    if (compacted || splitParas) setLayoutTick((n) => n + 1);
     setPage((current) => (current === doc ? current : doc));
     if (doc.readyState === "complete") {
       clearTimeout(loadedTimer.current);
@@ -1373,7 +2086,7 @@ function HtmlOriginal({
       anchors() {
         const node = scroller.current;
         if (!node) return [];
-        return collectDomAnchors(pairsRef.current, node.scrollTop - node.getBoundingClientRect().top);
+        return collectDomAnchors(pairsRef.current, node.scrollTop, node.getBoundingClientRect().top);
       },
       scrollTo(top) {
         scroller.current?.scrollTo({ top, behavior: "instant" as ScrollBehavior });

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { imagePages, locate, pageBlocks, pairBlocks, pairElements, targetsOf, textWithoutFootnotes, type PageLines, type Target } from "./compare.ts";
+import { splitPreWrapParagraphs } from "../components/compare-view.tsx";
 
 test("headerless horizontal-rule tables match every wrapped cell without cross-column bleed", () => {
   // Layout modelled on arXiv 1705.08807 page 13 Table S4:
@@ -230,7 +231,7 @@ test("CompareView and PdfViewer separate hover highlighting from explicit activa
   const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8");
   assert.match(compare, /const cell = raw\?\.closest\?\.\("td, th"\);/);
   assert.match(compare, /pickMarkdown\(event, true\)/);
-  assert.match(compare, /const onOriginalActivate = \(id: string\) => \{[\s\S]*?setHover\(linkOf\(id, "original", true\)\);\s*\};/);
+  assert.match(compare, /const onOriginalActivate = \(id: string(?:, ids\?: readonly string\[\])?\) => \{[\s\S]*?setHover\(linkOf\(id, "original", true(?:, ids)?\)\);\s*\};/);
   assert.match(compare, /if \(!hover \|\| hover\.source !== "original" \|\| !hover\.focus\) return;\s*reveal\(hover\.id\);/);
   // Every original view gates scrolling on explicit `hover.focus` and propagates `onActivate` on click/tap.
   assert.match(compare, /if \(!hover \|\| hover\.source === "original" \|\| !hover\.focus\) return;/);
@@ -369,4 +370,170 @@ test("pairBlocks matches tables by header cells and cursor so extra diff/layout 
   assert.equal(pairs.get("t1"), 2);
   assert.equal(pairs.get("s2"), 4);
   assert.equal(pairs.get("t2"), 5);
+});
+
+test("split multi-paragraph pre-wrap blocks pair 1:1 per paragraph without matching the outer wrapper", () => {
+  const makePara = (text: string) => ({
+    tagName: "P",
+    textContent: text,
+    childNodes: [],
+    closest: () => null,
+    getAttribute: () => null,
+    hasAttribute: (name: string) => name === "data-markitai-para",
+  });
+  const p1 = makePara("First paragraph about GPL licensing.");
+  const p2 = makePara("Second paragraph about model weights.");
+  const p3 = makePara("Third paragraph about court rulings.");
+  const wrapper = {
+    tagName: "DIV",
+    textContent: `${p1.textContent}\n\n${p2.textContent}\n\n${p3.textContent}`,
+    childNodes: [p1, p2, p3],
+    closest: () => null,
+    getAttribute: () => null,
+    hasAttribute: (name: string) => name === "data-markitai-paras-split",
+  };
+  const blocks = pageBlocks({
+    querySelectorAll: () => [wrapper, p1, p2, p3] as unknown as NodeListOf<Element>,
+  } as unknown as ParentNode);
+  assert.equal(blocks.length, 3);
+  const targets: Target[] = [
+    { id: "m1", kind: "block", text: ["First paragraph about GPL licensing."] },
+    { id: "m2", kind: "block", text: ["Second paragraph about model weights."] },
+    { id: "m3", kind: "block", text: ["Third paragraph about court rulings."] },
+  ];
+  const pairs = pairBlocks(targets, blocks.map((b) => b.block));
+  assert.equal(blocks[pairs.get("m1")!]!.element, p1 as unknown as Element);
+  assert.equal(blocks[pairs.get("m2")!]!.element, p2 as unknown as Element);
+  assert.equal(blocks[pairs.get("m3")!]!.element, p3 as unknown as Element);
+});
+
+test("splitPreWrapParagraphs splits real pre-wrap DOM nodes while preserving svg, avoiding nested <p>, and skipping flex/code", () => {
+  type MiniNode = {
+    nodeType: number;
+    tagName?: string;
+    nodeValue?: string;
+    childNodes: MiniNode[];
+    dataset: Record<string, string>;
+    attrs: Map<string, string>;
+    style: { cssText: string };
+    display: string;
+    whiteSpace: string;
+    appendChild(child: MiniNode): MiniNode;
+    replaceChildren(...nodes: MiniNode[]): void;
+    cloneNode(deep?: boolean): MiniNode;
+    setAttribute(k: string, v: string): void;
+    removeAttribute(k: string): void;
+    hasAttribute(k: string): boolean;
+    closest(sel: string): null;
+    querySelector(sel: string): MiniNode | null;
+    readonly textContent: string;
+  };
+  const makeText = (val: string): MiniNode => ({
+    nodeType: 3,
+    nodeValue: val,
+    childNodes: [],
+    dataset: {},
+    attrs: new Map(),
+    style: { cssText: "" },
+    display: "",
+    whiteSpace: "",
+    appendChild(c) { return c; },
+    replaceChildren() {},
+    cloneNode() { return makeText(val); },
+    setAttribute() {},
+    removeAttribute() {},
+    hasAttribute() { return false; },
+    closest() { return null; },
+    querySelector() { return null; },
+    get textContent() { return val; },
+  });
+  const makeEl = (tag: string, children: MiniNode[] = [], display = "block", whiteSpace = "pre-wrap"): MiniNode => {
+    const node: MiniNode = {
+      nodeType: 1,
+      tagName: tag,
+      childNodes: [...children],
+      dataset: {},
+      attrs: new Map(),
+      style: { cssText: "" },
+      display,
+      whiteSpace,
+      appendChild(child) {
+        if (child.nodeType === 11) node.childNodes.push(...child.childNodes);
+        else node.childNodes.push(child);
+        return child;
+      },
+      replaceChildren(...nodes) {
+        node.childNodes = [];
+        for (const n of nodes) node.appendChild(n);
+      },
+      cloneNode(deep = false) {
+        return makeEl(tag, deep ? node.childNodes.map((c) => c.cloneNode(true)) : [], display, whiteSpace);
+      },
+      setAttribute(k, v) { node.attrs.set(k, v); },
+      removeAttribute(k) { node.attrs.delete(k); },
+      hasAttribute(k) { return node.attrs.has(k); },
+      closest() { return null; },
+      querySelector(sel: string) {
+        const wanted = sel.split(",").map((s) => s.trim().toLowerCase());
+        const find = (n: MiniNode): MiniNode | null => {
+          for (const ch of n.childNodes) {
+            if (ch.nodeType === 1) {
+              if (wanted.includes((ch.tagName ?? "").toLowerCase())) return ch;
+              const sub = find(ch);
+              if (sub) return sub;
+            }
+          }
+          return null;
+        };
+        return find(node);
+      },
+      get textContent() {
+        return node.childNodes.map((c) => c.textContent).join("");
+      },
+    };
+    return node;
+  };
+  const makeFrag = (): MiniNode => {
+    const f = makeEl("#frag");
+    f.nodeType = 11;
+    return f;
+  };
+
+  // 1. Pre-wrap <div> with an SVG-only paragraph between text paragraphs keeps the SVG paragraph intact.
+  const svgIcon = makeEl("svg", [makeEl("path")]);
+  const divWithSvg = makeEl("DIV", [makeText("First para\n\n"), svgIcon, makeText("\n\nThird para")]);
+  // 2. Pre-wrap <p> splits into <span data-markitai-para="1"> rather than invalid nested <p>.
+  const paraContainer = makeEl("P", [makeText("Alpha\n\nBeta")]);
+  // 3. Flex container and inline-<code> container are skipped completely.
+  const flexContainer = makeEl("DIV", [makeText("Flex one\n\nFlex two")], "flex", "pre-wrap");
+  const codeContainer = makeEl("DIV", [makeText("Before\n\n"), makeEl("CODE", [makeText("x\n\ny")])]);
+
+  const fakeDoc = {
+    defaultView: {
+      getComputedStyle: (el: MiniNode) => ({
+        display: el.display,
+        visibility: "visible",
+        whiteSpace: el.whiteSpace,
+        fontSize: "15px",
+        lineHeight: "20px",
+      }),
+    },
+    body: {
+      querySelectorAll: () => [divWithSvg, paraContainer, flexContainer, codeContainer],
+    },
+    createDocumentFragment: makeFrag,
+    createTextNode: makeText,
+    createElement: (tag: string) => makeEl(tag.toUpperCase()),
+  };
+
+  assert.equal(splitPreWrapParagraphs(fakeDoc as unknown as Document), true);
+  assert.equal(divWithSvg.dataset.markitaiParasSplit, "1");
+  assert.equal(divWithSvg.childNodes.length, 3);
+  assert.equal(divWithSvg.childNodes[1]!.childNodes[0]!.tagName, "svg");
+  assert.equal(paraContainer.dataset.markitaiParasSplit, "1");
+  assert.equal(paraContainer.childNodes.length, 2);
+  assert.equal(paraContainer.childNodes[0]!.tagName, "SPAN");
+  assert.equal(paraContainer.childNodes[0]!.hasAttribute("data-markitai-para"), true);
+  assert.equal(flexContainer.dataset.markitaiParasSplit, undefined);
+  assert.equal(codeContainer.dataset.markitaiParasSplit, undefined);
 });

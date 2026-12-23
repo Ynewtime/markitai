@@ -610,6 +610,10 @@ fn describe(original: Original, previews: &Previews) -> Value {
     let blocks = (original.blocks.is_some() && original.screenshot_pages())
         .then(|| original_path(&original, "blocks"));
     let stored = original.stored.as_ref();
+    let html_too_large = kind == Kind::Html && stored.is_some_and(|stored| stored.size > MAX_VIEW);
+    if html_too_large && reason.is_none() {
+        reason = Some("too_large");
+    }
     json!({
         "capture": capture,
         "blocks": blocks,
@@ -618,7 +622,7 @@ fn describe(original: Original, previews: &Previews) -> Value {
         "media_type": stored.map(|stored| stored.media),
         "size": stored.map(|stored| stored.size),
         "download": stored.filter(|stored| stored.kept).map(|_| download_path(&original)),
-        "view": (kind == Kind::Html).then(|| original_path(&original, "view")),
+        "view": (kind == Kind::Html && !html_too_large).then(|| original_path(&original, "view")),
         "pages": pages,
         "page_count": count,
         "text_layer": kind == Kind::Pdf,
@@ -950,12 +954,191 @@ fn find_caseless(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window.eq_ignore_ascii_case(needle))
 }
 
-/// The kept page with one insertion: no DNS prefetching, and a base that
-/// resolves relative links against the page's address (for a URL item) and
-/// opens them outside the frame. It goes after the first `<head>` tag, else
-/// after the first `<html>` tag, else at the start after a leading doctype.
+/// Find the end index (exclusive, right after `>`) of an HTML tag starting at
+/// `open`, respecting single- and double-quoted attribute values so a literal
+/// `>` inside an attribute never ends the tag early.
+fn html_tag_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i + 1),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `bytes[pos..]` starts with an ASCII case-insensitive tag name `name`
+/// followed by whitespace, `>`, or `/`.
+fn starts_with_tag(bytes: &[u8], pos: usize, prefix: &[u8]) -> bool {
+    bytes
+        .get(pos..pos + prefix.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        && bytes
+            .get(pos + prefix.len())
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+}
+
+/// Whether a `<noscript>` inner fragment contains a real content image/picture
+/// (excluding 1×1 tracking pixels).
+fn noscript_has_content_image(inner_lower: &str) -> bool {
+    if inner_lower.contains("<picture") {
+        return true;
+    }
+    let Some(at) = inner_lower.find("<img") else {
+        return false;
+    };
+    let rest = &inner_lower[at..];
+    let Some(end) = html_tag_end(rest.as_bytes(), 0) else {
+        return false;
+    };
+    let tag = &rest[..end];
+    let is_pixel =
+        (tag.contains("width=\"1\"") || tag.contains("width='1'") || tag.contains("width=1 "))
+            && (tag.contains("height=\"1\"")
+                || tag.contains("height='1'")
+                || tag.contains("height=1 "));
+    !is_pixel
+}
+
+/// Collect non-overlapping byte ranges to remove from `html`:
+/// - `<meta http-equiv="refresh" …>` tags (outside comments and raw-text tags),
+/// - `<noscript>…</noscript>` blocks in `<head>`, or containing `<style>` /
+///   `<meta>` / `<link>`, or non-image `<noscript>` blocks when `<body>`
+///   already holds substantial rendered content (evaluated with `scraper`).
+///
+/// Respects HTML comments (`<!-- … -->`), raw-text elements (`<script>`,
+/// `<style>`), and quoted attributes so `<meta>`/`<noscript>` inside scripts
+/// or attributes are never altered.
+fn strip_scriptless_blockers(html: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = html.as_bytes();
+    let has_noscript = find_caseless(bytes, b"<noscript").is_some();
+    let has_refresh =
+        find_caseless(bytes, b"<meta").is_some() && find_caseless(bytes, b"refresh").is_some();
+    if !has_noscript && !has_refresh {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    let has_rendered_body =
+        has_noscript && markitai_core::formats::has_rendered_body_outside_noscript(html);
+    let mut removals: Vec<(usize, usize)> = Vec::new();
+    let mut in_body = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // Skip HTML comments cleanly.
+        if bytes[i..].starts_with(b"<!--") {
+            i = match find_caseless(&bytes[i + 4..], b"-->") {
+                Some(rel) => i + 4 + rel + 3,
+                None => bytes.len(),
+            };
+            continue;
+        }
+        // Skip raw-text `<script>` / `<style>` bodies so embedded strings cannot trigger strips.
+        if starts_with_tag(bytes, i, b"<script") || starts_with_tag(bytes, i, b"<style") {
+            let close: &[u8] = if starts_with_tag(bytes, i, b"<script") {
+                b"</script"
+            } else {
+                b"</style"
+            };
+            let Some(tag_end) = html_tag_end(bytes, i) else {
+                break;
+            };
+            i = match find_caseless(&bytes[tag_end..], close) {
+                Some(rel) => html_tag_end(bytes, tag_end + rel).unwrap_or(bytes.len()),
+                None => bytes.len(),
+            };
+            continue;
+        }
+        if !in_body && starts_with_tag(bytes, i, b"<body") {
+            in_body = true;
+            i = html_tag_end(bytes, i).unwrap_or(bytes.len());
+            continue;
+        }
+        if has_refresh && starts_with_tag(bytes, i, b"<meta") {
+            let Some(tag_end) = html_tag_end(bytes, i) else {
+                break;
+            };
+            let tag_bytes = &bytes[i..tag_end];
+            if find_caseless(tag_bytes, b"http-equiv").is_some()
+                && find_caseless(tag_bytes, b"refresh").is_some()
+            {
+                removals.push((i, tag_end));
+            }
+            i = tag_end;
+            continue;
+        }
+        if has_noscript && starts_with_tag(bytes, i, b"<noscript") {
+            let Some(content_start) = html_tag_end(bytes, i) else {
+                break;
+            };
+            let Some(rel_close) = find_caseless(&bytes[content_start..], b"</noscript") else {
+                i = content_start;
+                continue;
+            };
+            let close_start = content_start + rel_close;
+            let Some(block_end) = html_tag_end(bytes, close_start) else {
+                break;
+            };
+            let inner_lower = html[content_start..close_start].to_ascii_lowercase();
+            let has_override_tags = inner_lower.contains("<style")
+                || inner_lower.contains("<meta")
+                || inner_lower.contains("<link");
+            let strip = !in_body
+                || has_override_tags
+                || (has_rendered_body && !noscript_has_content_image(&inner_lower));
+            if strip {
+                removals.push((i, block_end));
+            }
+            i = block_end;
+            continue;
+        }
+        i = html_tag_end(bytes, i).unwrap_or(i + 1);
+    }
+
+    if removals.is_empty() {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    for (start, end) in removals {
+        out.push_str(&html[cursor..start]);
+        cursor = end;
+    }
+    out.push_str(&html[cursor..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Frame a kept HTML original for the sandboxed Compare iframe:
+/// 1. Strips `<meta http-equiv="refresh">` and scriptless `<noscript>` blockers
+///    that would otherwise hide rendered pages or redirect the iframe.
+/// 2. Inserts `<meta http-equiv="x-dns-prefetch-control" content="off">` and a
+///    `<base>` tag after the first `<head>` start tag, else after `<html>`,
+///    else after a leading doctype. Preserves an upload's own explicit
+///    `<base href>` (inserting `<base target="_blank">` without `href`), or
+///    resolves relative links against `url` / `saved from url=` otherwise.
 fn framed(html: &str, url: Option<&str>) -> String {
-    let base = match url {
+    let cleaned = strip_scriptless_blockers(html);
+    let html = cleaned.as_ref();
+    let keep_existing_base = url.is_none() && markitai_core::formats::has_base_href(html);
+    let saved = (url.is_none() && !keep_existing_base)
+        .then(|| markitai_core::formats::extract_saved_from_url(html))
+        .flatten();
+    let effective = if keep_existing_base {
+        None
+    } else {
+        url.or(saved.as_deref())
+    };
+    let base = match effective {
         Some(url) => format!("<base href=\"{}\" target=\"_blank\">", attribute(url)),
         None => "<base target=\"_blank\">".to_owned(),
     };
@@ -1420,6 +1603,56 @@ mod tests {
             format!(
                 "<head>{META}<base href=\"https://example.test/a?b=1&amp;c=&quot;&lt;&#39;&gt;\" target=\"_blank\"><title>T</title>"
             )
+        );
+    }
+
+    #[test]
+    fn framed_strips_js_disabled_noscript_blockers_while_keeping_lazy_images() {
+        let x_snapshot = r#"<!-- saved from url=(0046)https://x.com/Rakel076/status/2135520020054638 -->
+        <!doctype html><html><head><meta http-equiv="refresh" content="0;url=/nojs"><noscript><style>body > :not(noscript) { display: none; }</style></noscript><title>X</title></head>
+        <body><noscript><div class="errorContainer">Activez JavaScript pour continuer sur ce site.</div></noscript>
+        <div id="react-root"><article>Real tweet content with enough rendered text outside noscript so any language JS warning is stripped structurally.</article></div>
+        <noscript><img src="https://pbs.twimg.com/media/photo.jpg" alt="Lazy"></noscript></body></html>"#;
+        let out = framed(x_snapshot, None);
+        assert!(!out.contains("http-equiv=\"refresh\""), "{out}");
+        assert!(
+            !out.contains("Activez JavaScript"),
+            "Any-language JS-disabled blocker must be stripped structurally: {out}"
+        );
+        assert!(
+            !out.contains("body > :not(noscript)"),
+            "head noscript stylesheet must be stripped: {out}"
+        );
+        assert!(out.contains("Real tweet content"), "{out}");
+        assert!(
+            out.contains(r#"<noscript><img src="https://pbs.twimg.com/media/photo.jpg" alt="Lazy"></noscript>"#),
+            "benign lazy-image noscript fallback should stay intact: {out}"
+        );
+
+        // Unrendered crawler-only noscript (empty body outside noscript, e.g. static Discourse,
+        // even when a logo <img> is present) is preserved!
+        let discourse_crawler = r#"<!doctype html><html><head><title>Topic</title></head><body><div id="main"><img src="/logo.png" alt="Logo"></div><noscript data-path="/t/1"><article>Full server-rendered topic body.</article></noscript></body></html>"#;
+        let crawler_out = framed(discourse_crawler, Some("https://forum.example/t/1"));
+        assert!(
+            crawler_out.contains("Full server-rendered topic body."),
+            "crawler-only noscript must be preserved when body outside noscript has no rendered text: {crawler_out}"
+        );
+
+        // Explicit `<base href>` in an uploaded page is preserved rather than overridden,
+        // and trailing hyphens in `saved from url=` are kept intact.
+        let with_base = r#"<!-- saved from url=(0033)https://example.test/posts/hello- --><html><head><base href="https://example.test/assets/"></head><body><p>Hi</p></body></html>"#;
+        let framed_base = framed(with_base, None);
+        assert!(
+            framed_base
+                .contains(r#"<base target="_blank"><base href="https://example.test/assets/">"#),
+            "existing <base href> must remain effective: {framed_base}"
+        );
+        let trailing_hyphen = r#"<!-- saved from url=(0033)https://example.test/posts/hello- --><html><head><title>T</title></head><body><p>Hi</p></body></html>"#;
+        let framed_hyphen = framed(trailing_hyphen, None);
+        assert!(
+            framed_hyphen
+                .contains(r#"<base href="https://example.test/posts/hello-" target="_blank">"#),
+            "trailing hyphen in saved-from URL must not be stripped: {framed_hyphen}"
         );
     }
 

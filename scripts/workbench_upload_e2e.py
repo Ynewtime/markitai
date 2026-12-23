@@ -122,7 +122,7 @@ def start_server(binary: Path, home: Path, port: int) -> tuple[subprocess.Popen[
             server.kill()
             sys.exit(f"serve did not start:\n{seen.decode(errors='replace')}")
         seen += chunk
-    token = re.search(rb"#token=([0-9a-f]+)", seen)
+    token = re.search(rb"#token=([A-Za-z0-9_-]+)", seen)
     assert token is not None
     return server, token.group(1).decode()
 

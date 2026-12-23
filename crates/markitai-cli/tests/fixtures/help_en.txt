@@ -624,8 +624,9 @@ Run the native REST conversion service and web interface
 Usage: markitai serve [OPTIONS]
 
 Options:
-      --host <HOST>              Interface to bind. All API clients need the access token printed at
-                                 startup (or MARKITAI_SERVE_TOKEN) [default: 127.0.0.1]
+      --host <HOST>              Interface to bind. API clients require the admin access token
+                                 (saved in serve/admin-token or MARKITAI_SERVE_TOKEN) or a user
+                                 token [default: 127.0.0.1]
       --port <PORT>              Port to listen on [default: 3600]
       --no-open                  Do not open a browser after startup
       --no-auth                  Disable API token authentication. Remote clients can upload files
@@ -651,8 +652,9 @@ Run the native REST conversion service and web interface
 Usage: markitai serve [OPTIONS]
 
 Options:
-      --host <HOST>              Interface to bind. All API clients need the access token printed at
-                                 startup (or MARKITAI_SERVE_TOKEN) [default: 127.0.0.1]
+      --host <HOST>              Interface to bind. API clients require the admin access token
+                                 (saved in serve/admin-token or MARKITAI_SERVE_TOKEN) or a user
+                                 token [default: 127.0.0.1]
       --port <PORT>              Port to listen on [default: 3600]
       --no-open                  Do not open a browser after startup
       --no-auth                  Disable API token authentication. Remote clients can upload files
@@ -1735,10 +1737,10 @@ Examples:
 
 --- stderr ---
 === markitai --version (exit 0, stderr 0 bytes) ===
-markitai 2.8.0
+markitai 2.9.0
 --- stderr ---
 === markitai -V (exit 0, stderr 0 bytes) ===
-markitai 2.8.0
+markitai 2.9.0
 --- stderr ---
 === markitai config (exit 2, stderr 1194 bytes) ===
 --- stderr ---

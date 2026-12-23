@@ -2,6 +2,7 @@
 // refused, Bearer token when one is held, and connectivity reported as window
 // events (`markitai:offline`, `markitai:online`, `markitai:unauthorized`).
 import { settingsSections, type Section } from "../lib/route.ts";
+import { EventStream } from "./events.ts";
 import { bearer, serviceURL, tokenRevision } from "./token.ts";
 import type {
   ConvertDefaults,
@@ -9,6 +10,7 @@ import type {
   BatchDeleteResult,
   BrowserSettingsStatus,
   Capabilities,
+  ClipPayload,
   ConfigDocument,
   CreateJobResponse,
   DiscoveryResult,
@@ -41,7 +43,8 @@ export class ApiError extends Error {
   readonly code: string | null;
   readonly detail: string;
   readonly currentRevision: string | null;
-  constructor(status: number, body: unknown) {
+  readonly retryAfter: number | null;
+  constructor(status: number, body: unknown, retryAfter: number | null = null) {
     const value = (body ?? {}) as { detail?: unknown; reason?: unknown; code?: unknown };
     const structured =
       value.detail !== null && typeof value.detail === "object"
@@ -62,7 +65,14 @@ export class ApiError extends Error {
     this.code = typeof value.code === "string" ? value.code : null;
     this.detail = detail;
     this.currentRevision = typeof structured?.current_revision === "string" ? structured.current_revision : null;
+    this.retryAfter = retryAfter;
   }
+}
+
+function parseRetryAfter(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const seconds = Number(raw.trim());
+  return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : null;
 }
 
 /** The service could not be reached (stopped server, dropped network, refused redirect). */
@@ -87,8 +97,8 @@ export class NoAnswerError extends Error {
 export const isAbort = (error: unknown): boolean =>
   error instanceof DOMException ? error.name === "AbortError" : (error as { name?: string })?.name === "AbortError";
 
-function signal(name: string): void {
-  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(name));
+function signal(name: string, detail?: unknown): void {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(name, { detail }));
 }
 
 interface RequestOptions {
@@ -130,8 +140,13 @@ async function send(path: string, options: RequestOptions = {}): Promise<Respons
     } catch {
       value = null;
     }
+    const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
+    const error = new ApiError(response.status, value, retryAfter);
     if (response.status === 401) signal("markitai:unauthorized");
-    throw new ApiError(response.status, value);
+    else if (response.status === 429 && error.reason === "auth_rate_limited") {
+      signal("markitai:rate-limited", { retryAfter });
+    }
+    throw error;
   }
   return response;
 }
@@ -253,8 +268,14 @@ export function upload<T>(path: string, body: FormData, hooks: UploadHooks = {})
         settle(() => resolve(value as T));
         return;
       }
+      const retryAfter =
+        typeof request.getResponseHeader === "function" ? parseRetryAfter(request.getResponseHeader("retry-after")) : null;
+      const error = new ApiError(request.status, value, retryAfter);
       if (request.status === 401) signal("markitai:unauthorized");
-      settle(() => reject(new ApiError(request.status, value)));
+      else if (request.status === 429 && error.reason === "auth_rate_limited") {
+        signal("markitai:rate-limited", { retryAfter });
+      }
+      settle(() => reject(error));
     };
     hooks.signal?.addEventListener("abort", cancel, { once: true });
     request.send(body);
@@ -543,6 +564,9 @@ export const openConfig = () => json<null>(`${MODELS_BASE.admin}/config/open`, {
 export const fetchBrowserSettings = () => json<BrowserSettingsStatus>("/api/settings/browser");
 export const installManagedBrowser = () => json<BrowserSettingsStatus>("/api/settings/browser/install", { method: "POST" });
 export const openAppManagementSettings = () => json<null>("/api/settings/browser/open-app-management", { method: "POST" });
+export const fetchClipKey = () => json<{ key: string }>("/api/clips/key");
+export const claimClip = (clipId: string) => json<ClipPayload>(`/api/clips/${enc(clipId)}/claim`, { method: "POST" });
+export const openClipStream = () => new EventStream("/api/clips/events");
 export const regenerateToken = () => json<RegeneratedToken>("/api/access-token/regenerate", { method: "POST", body: {} });
 
 /** v1.24: the update of a loopback server (admin only). */

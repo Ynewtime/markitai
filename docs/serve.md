@@ -51,9 +51,9 @@ flowchart LR
   T -->|none| N[Refused, 401]
 ```
 
-- **`MARKITAI_SERVE_TOKEN`** keeps the same token across restarts (set it in the environment, not in `.env`).
+- **Persisted by default:** The generated 8-character access code (`XXXX-XXXX`) is saved with owner-only permissions in `~/.markitai/serve/admin-token` and reused across restarts, so signed-in local and LAN browsers keep working without re-copying the URL. Repeated wrong credentials against a generated short code are rate-limited (`429` with `Retry-After`). Set **`MARKITAI_SERVE_TOKEN`** in the environment (not `.env`) to override it with a custom value.
 - **`--no-auth`** drops the token: this machine gets everything; other devices may upload, download and use history, but submit no URL and reach no settings.
-- **Settings → Access token** regenerates the token, signs a tab out, and creates **user tokens** for other people: they convert files and public URLs, see only their own conversions and can bring their own models.
+- **Settings → Access token** regenerates (and persists) a new admin token, signs out, and creates **user tokens** for other people: they convert files and public URLs, see only their own conversions and can bring their own models.
 
 Downloads use single-use links that expire after a minute, so the token never lands in the browser history. Details: [access tokens](./serve-reference.md#access-tokens) and [user tokens](./serve-reference.md#user-tokens).
 

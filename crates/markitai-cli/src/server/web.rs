@@ -144,6 +144,9 @@ static MERMAID_JS: Asset = Asset::dist_gzip(dist!("mermaid.js.gz"), JS, "mermaid
 static LOGO: Asset = Asset::dist_raw(dist!("logo.svg"), "image/svg+xml", "logo.svg");
 static MARKED: Asset = Asset::dist_gzip(dist!("marked.js.gz"), JS, "marked.js.gz");
 static PURIFY: Asset = Asset::dist_gzip(dist!("purify.js.gz"), JS, "purify.js.gz");
+static CLIP_HTML: Asset = Asset::raw(super::clips::CLIP_HTML, "text/html; charset=utf-8");
+static CLIP_CSS: Asset = Asset::raw(super::clips::CLIP_CSS, "text/css; charset=utf-8");
+static CLIP_JS: Asset = Asset::raw(super::clips::CLIP_JS, JS);
 static FONT: Asset = Asset::raw(vendor!("inter-latin-wght-normal.woff2"), "font/woff2");
 // The other Inter subsets: a browser fetches one only for text that needs it.
 static FONT_LATIN_EXT: Asset =
@@ -403,6 +406,9 @@ pub(super) fn routes() -> Router<Arc<State>> {
         .route("/settings/appearance", route(&INDEX))
         .route("/settings/access", route(&INDEX))
         .route("/settings/config", route(&INDEX))
+        .route("/clip", route(&CLIP_HTML))
+        .route("/ui/clip.css", route(&CLIP_CSS))
+        .route("/ui/clip.js", route(&CLIP_JS))
         .route("/ui/app.js", route(&APP_JS))
         .route("/ui/shared.js", route(&SHARED_JS))
         .route("/ui/shared-jobs.js", route(&SHARED_JOBS_JS))

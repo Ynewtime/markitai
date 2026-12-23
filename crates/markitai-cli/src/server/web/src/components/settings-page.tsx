@@ -6,10 +6,11 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { createUserToken, fetchUserTokens, regenerateToken, revokeUserToken } from "../api/client.ts";
-import { hasToken, setToken } from "../api/token.ts";
+import { hasToken, rotateToken, setToken } from "../api/token.ts";
 import type { RegeneratedToken, UserToken } from "../api/types.ts";
 import { commitLabel, type VersionLine } from "../lib/build.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
+import { apiErrorText } from "../i18n/errors.ts";
 import { LOCALES } from "../i18n/locale.ts";
 import { ownClick, type Route, type Section } from "../lib/route.ts";
 import { applyTheme, storedTheme, THEMES, type Theme } from "../lib/theme.ts";
@@ -90,39 +91,55 @@ export function AppearanceSettings({
       <div class="page-head">
         <h1 id="appearance-title">{t.navAppearance}</h1>
       </div>
-      <div class="settings-body">
-        <div class="setting">
-          <div class="setting-copy">
-            <h2 id="language-label">{t.langAria}</h2>
+      <div class="settings-body settings-sections">
+        <section class="settings-section" aria-labelledby="appearance-display-title">
+          <h2 id="appearance-display-title" class="group-title">
+            {t.appearanceDisplaySection}
+          </h2>
+          <div class="settings-card">
+            <div class="setting">
+              <div class="setting-copy">
+                <h3 id="language-label">{t.langAria}</h3>
+                <p>{t.appearanceLanguageDesc}</p>
+              </div>
+              <Choice label={t.langAria} value={locale} options={LOCALES.map((value) => ({ value, label: LANGUAGE_NAMES[value], lang: LANGUAGE_TAGS[value] }))} onChange={onLocale} />
+            </div>
+            <div class="setting">
+              <div class="setting-copy">
+                <h3>{t.themeAria}</h3>
+                <p>{t.appearanceThemeDesc}</p>
+              </div>
+              <Choice label={t.themeAria} value={theme} options={THEMES.map((value) => ({ value, label: names[value], icon: icons[value] }))} onChange={setTheme} />
+            </div>
           </div>
-          <Choice label={t.langAria} value={locale} options={LOCALES.map((value) => ({ value, label: LANGUAGE_NAMES[value], lang: LANGUAGE_TAGS[value] }))} onChange={onLocale} />
-        </div>
-        <div class="setting">
-          <div class="setting-copy">
-            <h2>{t.themeAria}</h2>
-          </div>
-          <Choice label={t.themeAria} value={theme} options={THEMES.map((value) => ({ value, label: names[value], icon: icons[value] }))} onChange={setTheme} />
-        </div>
+        </section>
         {userAccess && (
-          <div class="setting">
-            <div class="setting-copy">
-              <h2>{t.userAccessTitle}</h2>
-              <p>{userAccess.label ? t.userAccessNamed(userAccess.label) : t.userAccessText}</p>
+          <section class="settings-section" aria-labelledby="appearance-access-title">
+            <h2 id="appearance-access-title" class="group-title">
+              {t.userAccessTitle}
+            </h2>
+            <div class="settings-card">
+              <div class="setting">
+                <div class="setting-copy">
+                  <h3>{t.userAccessTitle}</h3>
+                  <p>{userAccess.label ? t.userAccessNamed(userAccess.label) : t.userAccessText}</p>
+                </div>
+                <div class="setting-actions">
+                  <button
+                    type="button"
+                    class="btn"
+                    title={t.signOutTabHint}
+                    onClick={() => {
+                      setToken("");
+                      location.reload();
+                    }}
+                  >
+                    {t.signOutTab}
+                  </button>
+                </div>
+              </div>
             </div>
-            <div class="setting-actions">
-              <button
-                type="button"
-                class="btn"
-                title={t.signOutTabHint}
-                onClick={() => {
-                  setToken("");
-                  location.reload();
-                }}
-              >
-                {t.signOutTab}
-              </button>
-            </div>
-          </div>
+          </section>
         )}
       </div>
     </section>
@@ -161,100 +178,104 @@ function UserTokens({ t, locale, describe }: { t: Dict; locale: Locale; describe
     }
   };
   return (
-    <section class="access-section user-tokens" aria-labelledby="user-tokens-title">
+    <section class="settings-section user-tokens" aria-labelledby="user-tokens-title">
       <div class="group-head-row">
         <h2 id="user-tokens-title" class="group-title">
           {t.userTokensTitle}
         </h2>
         <InfoTip label={t.userTokensInfo} text={t.userTokensText} />
       </div>
-      {fresh?.token ? (
-        <NewToken
-          t={t}
-          heading={t.userTokenCreated(fresh.label)}
-          token={{ token: fresh.token, network_url: null, persistent: true, startup_variable: null }}
-          onDone={() => {
-            setFresh(null);
-            void load();
-          }}
-        />
-      ) : (
-        <form class="token-create" onSubmit={create}>
-          <label class="field-label" for="user-token-label">
-            {t.userTokenLabel}
-          </label>
-          <div class="input-group">
-            <input
-              id="user-token-label"
-              type="text"
-              value={label}
-              maxLength={60}
-              autoComplete="off"
-              placeholder={t.userTokenPlaceholder}
-              onInput={(event) => setLabel(event.currentTarget.value)}
+      <div class="settings-card">
+        <div class="access-card-body">
+          {fresh?.token ? (
+            <NewToken
+              t={t}
+              heading={t.userTokenCreated(fresh.label)}
+              token={{ token: fresh.token, network_url: null, persistent: true, startup_variable: null }}
+              onDone={() => {
+                setFresh(null);
+                void load();
+              }}
             />
-            <button type="submit" class="btn btn-primary" disabled={!label.trim() || creating} aria-busy={creating || undefined}>
-              <Icon name="Plus" size={14} />
-              {t.userTokenCreate}
-            </button>
-          </div>
-        </form>
-      )}
-      {failure && (
-        <p class="line-error" role="alert">
-          {failure}
-        </p>
-      )}
-      {tokens === null ? (
-        !failure && <p class="field-hint">{t.loading}</p>
-      ) : listed.length === 0 ? (
-        // While a new token is shown, the list waits for Done.
-        fresh ? null : (
-        <p class="token-empty">{t.userTokensNone}</p>
-        )
-      ) : (
-        <ul class="token-list" aria-label={t.userTokensTitle}>
-          {listed.map((token) => (
-            <li key={token.id}>
-              <span class="token-name">{token.label}</span>
-              <code class="token-hint" title={t.userTokenHint}>
-                …{token.hint}
-              </code>
-              <span class="token-when">
-                {token.last_used_at ? t.userTokenUsed(fmtClock(token.last_used_at, locale)) : t.userTokenCreatedAt(fmtClock(token.created_at, locale))}
-                {/* v1.15: how many models of its own it keeps (never which keys). */}
-                {token.model_count !== undefined && token.model_count > 0 && (
-                  <>
-                    {" · "}
-                    <span class="token-models" title={t.userTokenModelsHint}>
-                      {t.userTokenModels(token.model_count)}
-                    </span>
-                  </>
-                )}
-              </span>
-              <ConfirmPopover
-                triggerLabel={t.userTokenRevokeAria(token.label)}
-                triggerText={t.userTokenRevoke}
-                title={t.userTokenRevokeTitle(token.label)}
-                description={t.userTokenRevokeText(token.model_count ?? 0)}
-                confirmLabel={t.userTokenRevoke}
-                cancelLabel={t.cancel}
-                busyLabel={t.userTokenRevoking}
-                onConfirm={async () => {
-                  setFailure(null);
-                  try {
-                    await revokeUserToken(token.id);
-                  } catch (error) {
-                    setFailure(describe(error).text);
-                  }
-                  await load();
-                  return true;
-                }}
-              />
-            </li>
-          ))}
-        </ul>
-      )}
+          ) : (
+            <form class="token-create" onSubmit={create}>
+              <label class="field-label" for="user-token-label">
+                {t.userTokenLabel}
+              </label>
+              <div class="input-group">
+                <input
+                  id="user-token-label"
+                  type="text"
+                  value={label}
+                  maxLength={60}
+                  autoComplete="off"
+                  placeholder={t.userTokenPlaceholder}
+                  onInput={(event) => setLabel(event.currentTarget.value)}
+                />
+                <button type="submit" class="btn btn-primary" disabled={!label.trim() || creating} aria-busy={creating || undefined}>
+                  <Icon name="Plus" size={14} />
+                  {t.userTokenCreate}
+                </button>
+              </div>
+            </form>
+          )}
+          {failure && (
+            <p class="line-error" role="alert">
+              {failure}
+            </p>
+          )}
+        </div>
+        {tokens === null ? (
+          !failure && <p class="token-empty">{t.loading}</p>
+        ) : listed.length === 0 ? (
+          // While a new token is shown, the list waits for Done.
+          fresh ? null : (
+            <p class="token-empty">{t.userTokensNone}</p>
+          )
+        ) : (
+          <ul class="token-list" aria-label={t.userTokensTitle}>
+            {listed.map((token) => (
+              <li key={token.id}>
+                <span class="token-name">{token.label}</span>
+                <code class="token-hint" title={t.userTokenHint}>
+                  …{token.hint}
+                </code>
+                <span class="token-when">
+                  {token.last_used_at ? t.userTokenUsed(fmtClock(token.last_used_at, locale)) : t.userTokenCreatedAt(fmtClock(token.created_at, locale))}
+                  {/* v1.15: how many models of its own it keeps (never which keys). */}
+                  {token.model_count !== undefined && token.model_count > 0 && (
+                    <>
+                      {" · "}
+                      <span class="token-models" title={t.userTokenModelsHint}>
+                        {t.userTokenModels(token.model_count)}
+                      </span>
+                    </>
+                  )}
+                </span>
+                <ConfirmPopover
+                  triggerLabel={t.userTokenRevokeAria(token.label)}
+                  triggerText={t.userTokenRevoke}
+                  title={t.userTokenRevokeTitle(token.label)}
+                  description={t.userTokenRevokeText(token.model_count ?? 0)}
+                  confirmLabel={t.userTokenRevoke}
+                  cancelLabel={t.cancel}
+                  busyLabel={t.userTokenRevoking}
+                  onConfirm={async () => {
+                    setFailure(null);
+                    try {
+                      await revokeUserToken(token.id);
+                    } catch (error) {
+                      setFailure(describe(error).text);
+                    }
+                    await load();
+                    return true;
+                  }}
+                />
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
     </section>
   );
 }
@@ -263,6 +284,7 @@ export function AccessSettings({
   t,
   locale,
   unauthorized,
+  authThrottled = null,
   canRegenerate,
   userTokens,
   describe,
@@ -271,141 +293,173 @@ export function AccessSettings({
   t: Dict;
   locale: Locale;
   unauthorized: boolean;
+  /** Seconds remaining when `429 auth_rate_limited` is active. */
+  authThrottled?: number | null;
   /** The server can replace its token (`features.token_regenerate`). */
   canRegenerate: boolean;
   /** v1.13: the admin's user tokens (`features.user_tokens`). */
   userTokens: boolean;
   describe: (error: unknown) => { text: string; detail: string };
-  onToken: () => void;
+  onToken: () => Promise<"ok" | "unauthorized" | "throttled" | "error"> | void;
 }) {
   const [value, setValue] = useState("");
   const [held, setHeld] = useState(hasToken);
   const [saved, setSaved] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [fresh, setFresh] = useState<RegeneratedToken | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const regenerate = useRef<HTMLButtonElement>(null);
   // One status line: what this tab holds, with Sign out beside it; then making a
   // new token for the server; then one field with Save for using another token.
-  const refused = unauthorized && !saved;
-  const state = refused ? t.accessRefused : saved ? t.tokenSaved : held ? t.accessHeld : t.accessNone;
+  const throttled = authThrottled !== null;
+  const refused = (unauthorized || throttled) && !saved;
+  const rateLimitText = throttled ? (apiErrorText(locale, { reason: "auth_rate_limited" })?.text ?? t.accessRefused) : "";
+  const state = throttled
+    ? `${rateLimitText}${authThrottled > 0 ? ` (${authThrottled}s)` : ""}`
+    : refused
+      ? t.accessRefused
+      : saved
+        ? t.tokenSaved
+        : held
+          ? t.accessHeld
+          : t.accessNone;
   const hint = refused ? t.accessRefusedHint : t.accessExplain;
   return (
     <section class="settings-page" aria-labelledby="access-title">
       <div class="page-head">
         <h1 id="access-title">{t.accessTitle}</h1>
       </div>
-      <div class="settings-body access">
-        <p class={refused ? "access-state is-error" : "access-state"} role="status">
-          <Icon name={refused ? "Warning" : held ? "Check" : "Key"} size={15} />
-          <span>{state}</span>
-          {held && (
-            <button
-              type="button"
-              class="text-link"
-              title={t.signOutTabHint}
-              onClick={() => {
-                // Another token signs in from the sign-in screen the page opens on.
-                setToken("");
-                location.reload();
-              }}
-            >
-              {t.signOutTab}
-            </button>
-          )}
-        </p>
-        {canRegenerate && (
-          <section class="access-section" aria-labelledby="regenerate-title">
-            <h2 id="regenerate-title" class="group-title">
-              {t.regenerateTitle}
-            </h2>
-            {fresh ? (
-              <NewToken t={t} token={fresh} onDone={() => setFresh(null)} />
-            ) : (
-              <>
-                <p class="field-hint">{t.regenerateText}</p>
-                <div>
-                  <button ref={regenerate} type="button" class="btn" aria-haspopup="dialog" aria-expanded={confirming} onClick={() => setConfirming(true)}>
-                    <Icon name="ArrowCounterClockwise" size={14} />
-                    {t.regenerateButton}
-                  </button>
-                  <ConfirmPopover
-                    triggerLabel={t.regenerateButton}
-                    title={t.regenerateConfirmTitle}
-                    description={t.regenerateConfirmText}
-                    confirmLabel={t.regenerateConfirm}
-                    cancelLabel={t.cancel}
-                    busyLabel={t.regenerating}
-                    anchor={() => regenerate.current}
-                    open={confirming}
-                    onClose={() => setConfirming(false)}
-                    onConfirm={async () => {
-                      setFailure(null);
-                      try {
-                        const next = await regenerateToken();
-                        // This tab signs in with the new token at once; every other one must again.
-                        setToken(next.token);
-                        setHeld(true);
-                        setSaved(false);
-                        setFresh(next);
-                        onToken();
-                        return true;
-                      } catch (error) {
-                        setFailure(describe(error).text);
-                        return true;
-                      }
-                    }}
-                  />
+      <div class="settings-body settings-sections access">
+        <section class="settings-section" aria-labelledby="access-session-title">
+          <h2 id="access-session-title" class="group-title">
+            {t.accessSessionSection}
+          </h2>
+          <div class="settings-card">
+            <div class="setting access-status-row">
+              <p class={refused ? "access-state is-error" : "access-state"} role="status">
+                <Icon name={refused ? "Warning" : held ? "Check" : "Key"} size={15} />
+                <span>{state}</span>
+              </p>
+              {held && (
+                <button
+                  type="button"
+                  class="btn"
+                  title={t.signOutTabHint}
+                  onClick={() => {
+                    // Another token signs in from the sign-in screen the page opens on.
+                    setToken("");
+                    location.reload();
+                  }}
+                >
+                  {t.signOutTab}
+                </button>
+              )}
+            </div>
+            {canRegenerate && (
+              fresh ? (
+                <div class="access-card-body access-card-divider">
+                  <NewToken t={t} token={fresh} onDone={() => setFresh(null)} />
                 </div>
-                {failure && (
-                  <p class="line-error" role="alert">
-                    {t.regenerateFailed} · {failure}
-                  </p>
-                )}
-              </>
+              ) : (
+                <div class="setting">
+                  <div class="setting-copy">
+                    <h3 id="regenerate-title">{t.regenerateTitle}</h3>
+                    <p>{t.regenerateText}</p>
+                    {failure && (
+                      <p class="line-error" role="alert">
+                        {t.regenerateFailed} · {failure}
+                      </p>
+                    )}
+                  </div>
+                  <div class="setting-actions">
+                    <button ref={regenerate} type="button" class="btn" aria-haspopup="dialog" aria-expanded={confirming} onClick={() => setConfirming(true)}>
+                      <Icon name="ArrowCounterClockwise" size={14} />
+                      {t.regenerateButton}
+                    </button>
+                    <ConfirmPopover
+                      triggerLabel={t.regenerateButton}
+                      title={t.regenerateConfirmTitle}
+                      description={t.regenerateConfirmText}
+                      confirmLabel={t.regenerateConfirm}
+                      cancelLabel={t.cancel}
+                      busyLabel={t.regenerating}
+                      anchor={() => regenerate.current}
+                      open={confirming}
+                      onClose={() => setConfirming(false)}
+                      onConfirm={async () => {
+                        setFailure(null);
+                        try {
+                          const next = await regenerateToken();
+                          // Persist the new token and update sibling tabs holding the exact previous token.
+                          rotateToken(next.token);
+                          setHeld(true);
+                          setSaved(false);
+                          setFresh(next);
+                          void onToken();
+                          return true;
+                        } catch (error) {
+                          setFailure(describe(error).text);
+                          return true;
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+              )
             )}
-          </section>
-        )}
-        {userTokens && <UserTokens t={t} locale={locale} describe={describe} />}
-        {/* Only a refused or missing token needs a field here; switching tokens is Sign out. */}
-        {(refused || !held) && (
-        <form
-          class="access-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!value.trim()) return;
-            setToken(value);
-            setValue("");
-            setHeld(true);
-            setSaved(true);
-            onToken();
-          }}
-        >
-          <label class="field-label" for="access-token">
-            {t.tokenField}
-          </label>
-          <div class="input-group">
-            <input
-              id="access-token"
-              type="password"
-              value={value}
-              autoComplete="off"
-              spellcheck={false}
-              aria-describedby="access-hint"
-              onInput={(event) => {
-                setValue(event.currentTarget.value);
-                setSaved(false);
-              }}
-            />
-            <button type="submit" class="btn btn-primary" disabled={!value.trim()}>
-              {t.save}
-            </button>
+            {/* Only a refused or missing token needs a field here; switching tokens is Sign out. */}
+            {(refused || !held) && (
+              <div class="access-card-body access-card-divider">
+                <form
+                  class="access-form"
+                  onSubmit={async (event) => {
+                    event.preventDefault();
+                    if (!value.trim() || checking) return;
+                    setChecking(true);
+                    setSaved(false);
+                    setToken(value);
+                    setHeld(true);
+                    try {
+                      const result = await onToken();
+                      if (result === "ok" || result === undefined) {
+                        setValue("");
+                        setSaved(true);
+                      }
+                    } finally {
+                      setChecking(false);
+                    }
+                  }}
+                >
+                  <label class="field-label" for="access-token">
+                    {t.tokenField}
+                  </label>
+                  <div class="input-group">
+                    <input
+                      id="access-token"
+                      type="password"
+                      value={value}
+                      autoComplete="off"
+                      spellcheck={false}
+                      aria-describedby="access-hint"
+                      onInput={(event) => {
+                        setValue(event.currentTarget.value);
+                        setSaved(false);
+                      }}
+                    />
+                    <button type="submit" class="btn btn-primary" disabled={!value.trim() || checking} aria-busy={checking || undefined}>
+                      {t.save}
+                    </button>
+                  </div>
+                  <p id="access-hint" class="field-hint">
+                    {hint} {t.tokenNote}
+                  </p>
+                </form>
+              </div>
+            )}
           </div>
-          <p id="access-hint" class="field-hint">
-            {hint} {t.tokenNote}
-          </p>
-        </form>
-        )}
+        </section>
+        {userTokens && <UserTokens t={t} locale={locale} describe={describe} />}
       </div>
     </section>
   );

@@ -25,7 +25,7 @@ When `Capabilities.update` is present (loopback admin, non-supervised), the side
 
 ## Access token and Cloudflare processing
 
-- **Access token:** Startup `#token=` fragment is stripped immediately on load and held per browser tab (`sessionStorage` + tab memory, never `localStorage`, never provider keys; **Sign out** clears that tab only). Every API/SSE/image call sends `Authorization: Bearer`; downloads use single-use `?ticket=` URLs. User tokens see only Appearance, their own Models, and their own Edit config.
+- **Access token:** Startup `#token=` fragment is stripped immediately on load and held per tab (`sessionStorage` + tab memory; never provider keys). Once `/api/capabilities` accepts the token in a browser session (never inside the desktop `[data-shell]` WebView), it is also persisted in `localStorage` (`markitai.service-token`) so reloads and new tabs reuse the persistent admin code. **Sign out** clears that tab and marks a per-tab signed-out sentinel in `sessionStorage` so reloading that tab stays signed out without leaking or overriding another account's tab; admin token rotation broadcasts across same-origin tabs via `BroadcastChannel("markitai.auth")` only to tabs holding the exact rotated token. Every API/SSE/image call sends `Authorization: Bearer`; downloads use single-use `?ticket=` URLs. User tokens see only Appearance, their own Models, and their own Edit config.
 - **Cloudflare processing:** Offered only to admins when server reports local Cloudflare readiness (never a saved default; dimmed with reason when unconfigured; hidden from user tokens). Every create, retry, or rerun selecting Cloudflare prompts explicit per-request confirmation sending `remote_processing: "cloudflare"`; Cloudflare charges are noted as separate from LLM subtotals.
 
 ## Language, appearance and stored values
@@ -36,8 +36,11 @@ The workbench starts API reads after capturing the launch token. Model and confi
 
 | `localStorage` key | Purpose |
 |---|---|
+| `markitai.service-token` | Verified browser access token (reused across reloads/new tabs; never written in desktop `[data-shell]`, blocked per-tab after Sign out via `sessionStorage`) |
 | `markitai.lang`, `markitai.theme`, `markitai.sidebar` | UI language, theme, collapsed rail |
 | `markitai.peek` | Conversion dialog mode (`full` or `window`; legacy `docked` → `window`) |
+| `markitai.compare.sync`, `markitai.compare.split` | Compare scroll-sync toggle and desktop pane split ratio |
+| `markitai.macAppMgmtAck` | Remembers acknowledged macOS App Management permission guidance |
 | `markitai.options` | Fallback options only for backends lacking `/api/convert-defaults` (never stores strategy/backend/cache/source) |
 | `markitai.pdf.custom-header-footer`, `markitai.notify-denied` | Print header/footer preference and declined notification state (asked on first submit only) |
 
@@ -56,8 +59,9 @@ The workbench depends exclusively on `openapi.json` and feature-gates optional c
 | `Capabilities.supervised` | v1.29 | Hides Access token & update UI; labels PDF export **Export…** |
 | `reasoning_effort` (on `Deployment`, `NewDeployment`, `DeploymentPatch`, `UserDeploymentPatch`), `default_model` / `default_effort` / `default_source` (on `DiscoveryResult`) | v1.30 | Per-provider reasoning effort selector (hidden on Anthropic/Claude deployments) and local-CLI / runtime default prefill on subscription discovery |
 | `reasoning_efforts` (on `ProviderCard`, `DiscoveryResult`, and `DiscoveryResult.models[]`), `"ultra"` effort level, `original_capture` | v1.31 | Dynamic per-provider and per-model reasoning effort options (empty `[]` hides the selector; collapsed effort variants for `agy` and `cursor-agent`; Codex `ultra` support); on-demand Compare URL PDF/page preview cache (`POST …/original/capture`, returning `download: null` so it never alters Files or `.zip`, and reporting `unsupported_format` for non-previewable document links) and direct PDF viewer support for PDF URLs |
-| `browser_settings` (`/api/settings/browser*`) | v1.32 | **Browser engine** card in Settings → Config (one-click Chrome Headless Shell install, explicit local browser/`.app` path selection hot-reloaded without restart, macOS App Management settings shortcut) and **Set up browser** action on missing-browser URL failures |
+| `browser_settings` (`/api/settings/browser*`) | v1.32 | **Browser engine** card in Settings → Config (one-click Chrome Headless Shell install, explicit local browser/`.app` path selection hot-reloaded without restart, silent macOS App Management status `app_management_status`/`app_management_host` & settings shortcut) and **Set up browser** action on missing-browser URL failures |
 | `job_rename` (`PATCH /api/jobs/{job_id}`) | v1.33 | Inline and inspector **Rename** controls for existing batch submissions (`{"label": string \| null}`); compose-time batch naming uses `job_labels` |
+| `clip_inbox` (`/api/clips/*`) | v1.34 | Direct-loopback Bookmarklet Clip Inbox (`GET /api/clips/key`, `POST /api/clips`, ID-only `GET /api/clips/events` SSE, atomic `POST /api/clips/{clip_id}/claim`) |
 
 - **Docs links:** `docs_url` targets `https://markitai.dev/` (Chinese opens `/zh/`); `docsPage()` resolves `guide/<page>` (or sibling `<page>.md` for legacy `index.md` URLs). Subscription Setup guides always open `markitai.dev` in the page's language.
 - **Desktop shell identity & zoom ownership (`data-shell`, `data-zoom-owner`):** Native desktop shells inject `document.documentElement.dataset.shell` (`"macos"` | `"windows"` | `"linux"`) on the workbench document so the UI can apply desktop HIG chrome behaviors (non-selectable UI chrome, locked app-frame viewport with `overscroll-behavior: none`, desktop cursor semantics, unfocused window dimming, and internal link guards). Interactive zoom containers such as the PDF viewer set `data-zoom-owner=""` so Linux/Windows preload zoom handlers (`Ctrl+wheel`, `Ctrl+=/-/0`) yield to local PDF zoom instead of double-zooming.

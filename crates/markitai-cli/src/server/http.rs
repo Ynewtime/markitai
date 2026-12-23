@@ -201,6 +201,21 @@ pub(super) async fn capabilities(
     // A release's own version; a debug build posing as a release (the update
     // tests) reports the posed one, as it does after a restart into it.
     let version = crate::update::current_identity().0;
+    let direct_loopback = !super::security::has_forwarding_headers(request.headers())
+        && request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_none_or(|info| info.0.ip().to_canonical().is_loopback());
+    let features = json!({
+        "cancel":true,"download_tickets":true,"url_lists":true,"history_items":true,
+        "original":true,"original_capture":true,"result_excerpt":true,"job_labels":true,"job_rename":true,"item_assets":true,
+        "item_archive":true,"token_regenerate":state.issues_tokens(),
+        "user_tokens":state.issues_tokens(),"config_edit":true,"batch_delete":true,
+        "user_models":state.issues_tokens(),"user_config":state.issues_tokens(),
+        "convert_defaults":true,"pdf_outline":true,"document_json":true,"text_only":true,
+        "ocr_lang":true,"ocr_all_pages":true,"page_markers":true,"browser_settings":true,
+        "clip_inbox":direct_loopback
+    });
     let mut capabilities = json!({
         "version":version,
         "build":build(),
@@ -217,13 +232,7 @@ pub(super) async fn capabilities(
         "supervised":state.supervised,
         "ocr_languages":super::types::ocr_languages(&cfg),
         "ocr_lang":super::types::ocr_lang(&cfg),
-        "features":{"cancel":true,"download_tickets":true,"url_lists":true,"history_items":true,
-            "original":true,"original_capture":true,"result_excerpt":true,"job_labels":true,"job_rename":true,"item_assets":true,
-            "item_archive":true,"token_regenerate":state.issues_tokens(),
-            "user_tokens":state.issues_tokens(),"config_edit":true,"batch_delete":true,
-            "user_models":state.issues_tokens(),"user_config":state.issues_tokens(),
-            "convert_defaults":true,"pdf_outline":true,"document_json":true,"text_only":true,
-            "ocr_lang":true,"ocr_all_pages":true,"page_markers":true,"browser_settings":true},
+        "features":features,
     });
     // Only the admin of a loopback server hears of updates (contract v1.24).
     if let Some(update) = update {
@@ -1322,8 +1331,10 @@ mod error_code_tests {
             shutdown,
             tasks: Mutex::new(Vec::new()),
             token: std::sync::RwLock::new(None),
+            token_rotation: tokio::sync::Mutex::new(()),
             token_generation: watch::channel(0).0,
             token_from_environment: false,
+            admin_token_path: None,
             supervised: false,
             address: Default::default(),
             allowed_hosts: HashSet::new(),
@@ -1332,6 +1343,8 @@ mod error_code_tests {
             access: super::super::access::Access::load(root.join("access.json")).unwrap(),
             users: super::super::settings::Users::new(root.join("user-models")),
             update: Default::default(),
+            clips: super::super::clips::ClipInbox::ephemeral(),
+            auth_failures: Default::default(),
         });
         let router = Router::new()
             .route("/api/jobs", post(create))

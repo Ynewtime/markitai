@@ -995,6 +995,21 @@ static bool json_parse_string_at(const char **pp, char *out, size_t cap) {
     return true;
 }
 
+static void focus_window_hwnd(HWND hwnd) {
+    if (!hwnd) return;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    ShowWindow(hwnd, SW_SHOW);
+    if (!SetForegroundWindow(hwnd)) {
+        FLASHWINFO fi;
+        memset(&fi, 0, sizeof(fi));
+        fi.cbSize = sizeof(fi);
+        fi.hwnd = hwnd;
+        fi.dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG;
+        fi.uCount = 3;
+        FlashWindowEx(&fi);
+    }
+}
+
 static void handle_web_message(mw_win_app_t *app, const char *json) {
     if (!json) return;
     char method[32];
@@ -1066,6 +1081,8 @@ static void handle_web_message(mw_win_app_t *app, const char *json) {
         int step = mw_wheel_add_linux(&app->wheel, delta * app->zoom);
         if (step > 0) wv2_set_zoom(app, mw_next_zoom(app->zoom, true));
         else if (step < 0) wv2_set_zoom(app, mw_next_zoom(app->zoom, false));
+    } else if (strcmp(method, "FocusWindow") == 0) {
+        focus_window_hwnd(app->hwnd);
     }
 }
 
@@ -2110,9 +2127,7 @@ static LRESULT CALLBACK mw_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                         finish_quit_async(app);
                     }
                 } else if (cmd == MW_INST_FOCUS) {
-                    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-                    ShowWindow(hwnd, SW_SHOW);
-                    SetForegroundWindow(hwnd);
+                    focus_window_hwnd(hwnd);
                 }
             }
             return 0;

@@ -18,6 +18,8 @@ pub(crate) use html::{
     bilibili, c2_wiki, canonical_status_url, clean_plain_fragment, encode_x_video_script,
     extract_x_videos_from_json, status_address, video_data_scripts, youtube,
 };
+#[doc(hidden)]
+pub use html::{extract_saved_from_url, has_base_href, has_rendered_body_outside_noscript};
 pub(crate) use native::extract_presentation_count;
 #[cfg(test)]
 pub(crate) use native::pdf::extract_pages as extract_pdf_pages;

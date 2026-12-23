@@ -203,11 +203,19 @@ static void sidecar_worker_exit(mw_sidecar_t *sc) {
 
 static void sidecar_post(mw_sidecar_t *sc, const mw_event_t *ev) {
     mw_mutex_lock(&sc->mu);
-    if (!sc->done && sc->q_count < EV_QUEUE_CAP) {
-        size_t idx = (sc->q_head + sc->q_count) % EV_QUEUE_CAP;
-        sc->queue[idx] = *ev;
-        sc->q_count++;
-        mw_cond_signal(&sc->ev_cond);
+    if (!sc->done) {
+        if (sc->q_count < EV_QUEUE_CAP) {
+            size_t idx = (sc->q_head + sc->q_count) % EV_QUEUE_CAP;
+            sc->queue[idx] = *ev;
+            sc->q_count++;
+            mw_cond_signal(&sc->ev_cond);
+        } else if (ev->kind == MW_EV_STOP) {
+            /* Never drop a stop request when the queue is full: overwrite the
+             * newest non-stop entry so shutdown always reaches the supervisor. */
+            size_t tail = (sc->q_head + sc->q_count - 1) % EV_QUEUE_CAP;
+            sc->queue[tail] = *ev;
+            mw_cond_signal(&sc->ev_cond);
+        }
     }
     mw_mutex_unlock(&sc->mu);
 }
@@ -1869,7 +1877,12 @@ void mw_sidecar_destroy(mw_sidecar_t *sc) {
         }
 #ifdef _WIN32
         if (sc->run_thread) {
-            WaitForSingleObject(sc->run_thread, 5000);
+            /* Confirm the supervisor thread has fully exited before touching
+             * sc->procs or destroying synchronization primitives / freeing sc. */
+            if (WaitForSingleObject(sc->run_thread, 5000) != WAIT_OBJECT_0) {
+                mw_sidecar_stop(sc, MW_STOP_NOW);
+                WaitForSingleObject(sc->run_thread, INFINITE);
+            }
             CloseHandle(sc->run_thread);
             sc->run_thread = NULL;
         }

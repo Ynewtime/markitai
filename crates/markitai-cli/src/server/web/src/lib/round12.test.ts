@@ -4,7 +4,7 @@ import test from "node:test";
 import { jsonProblem } from "./config-text.ts";
 import { compareLines } from "./diff.ts";
 import { editorText, fileText, textLayout } from "./line-endings.ts";
-import { readRemoteConsent } from "../components/settings-config.tsx";
+import { readRemoteConsent, parseCostLimitDraft } from "../components/settings-config.tsx";
 
 const CRLF_CONFIG = '{\r\n  "llm": {\r\n    "enabled": true,\r\n    "concurrency": 4\r\n  },\r\n  "output": {\r\n    "dir": "out"\r\n  }\r\n}\r\n';
 
@@ -144,6 +144,35 @@ test("the admin Config page separates general settings from a default-collapsed 
   assert.match(css, /\.config-file-toggle\[aria-expanded="true"\] \.config-file-action > svg \{[^}]*transform: rotate\(180deg\);/);
 });
 
+test("config settings step LLM cost by $1, avoid inline unlimited clutter, fill browser grid width, and unify cursor", () => {
+  const source = readFileSync(new URL("../components/settings-config.tsx", import.meta.url), "utf8");
+  const settingsPage = readFileSync(new URL("../components/settings-page.tsx", import.meta.url), "utf8");
+  const modelsPage = readFileSync(new URL("../components/settings-models.tsx", import.meta.url), "utf8");
+  const compareView = readFileSync(new URL("../components/compare-view.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8");
+  assert.match(source, /id=\{costInputId\}[\s\S]*?step="1"/);
+  assert.equal(/id=\{costInputId\}[\s\S]*?step="0\.1"/.test(source), false);
+  assert.equal(/config-cost-hint/.test(source), false);
+  assert.match(source, /\["unset", t\.configRemoteConsentDefault\]/);
+  assert.match(source, /browser\.managed_installed \|\| \(browser\.available && browser\.source === "system"\)/);
+  assert.match(source, /class="config-browser-local-row"[\s\S]*?class="config-browser-select"[\s\S]*?class="config-browser-input-row"/);
+  assert.equal(/t\.configBrowserReadyLocal/.test(source), false);
+  assert.equal(/config-browser-apps-label/.test(source), false);
+  assert.match(source, /hintBookmarkletDrag\(\)/);
+  assert.match(compareView, /const htmlFrame = !webPage && !frameFallback && descriptor\?\.kind === "html" && typeof descriptor\.view === "string";/);
+  assert.match(css, /\.orig-head\s*\{[^}]*background:\s*var\(--surface-bar\);/);
+  assert.match(css, /\.settings-page input\.config-cost-input::-webkit-inner-spin-button\s*\{[^}]*margin-left:\s*8px;/);
+  assert.match(css, /\.config-browser\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+  assert.match(css, /\.config-browser\s*\{[^}]*justify-content:\s*stretch;/);
+  assert.match(css, /\.config-browser-local-row\s*\{[^}]*display:\s*flex;/);
+  assert.match(css, /:root\[data-shell\] \.btn,/);
+  assert.equal(/\.config-bookmarklet-link\s*\{[^}]*cursor:\s*grab/.test(css), false);
+  // All settings pages share the unified settings-section / settings-card layout.
+  assert.match(settingsPage, /class="settings-body settings-sections"/);
+  assert.match(settingsPage, /class="settings-body settings-sections access"/);
+  assert.match(modelsPage, /class="settings-card models-card"/);
+});
+
 test("readRemoteConsent distinguishes unwritten config defaults from explicit values (#30)", () => {
   assert.equal(readRemoteConsent(""), "unset");
   assert.equal(readRemoteConsent("{}"), "unset");
@@ -154,4 +183,16 @@ test("readRemoteConsent distinguishes unwritten config defaults from explicit va
   assert.equal(readRemoteConsent('{"fetch": {"remote_consent": "bogus"}}'), "invalid");
   assert.equal(readRemoteConsent('{"fetch": "bad"}'), "invalid");
   assert.equal(readRemoteConsent("not json"), "invalid");
+});
+
+test("parseCostLimitDraft rejects blank and underflowing positive budgets while keeping explicit 0 and micro-dollar precision", () => {
+  assert.equal(parseCostLimitDraft(""), null);
+  assert.equal(parseCostLimitDraft("   "), null);
+  assert.equal(parseCostLimitDraft("-1"), null);
+  assert.equal(parseCostLimitDraft("abc"), null);
+  assert.equal(parseCostLimitDraft("0"), 0);
+  assert.equal(parseCostLimitDraft("0.00001"), 0.00001);
+  assert.equal(parseCostLimitDraft("0.000001"), 0.000001);
+  assert.equal(parseCostLimitDraft("0.0000001"), null);
+  assert.equal(parseCostLimitDraft("12.5"), 12.5);
 });

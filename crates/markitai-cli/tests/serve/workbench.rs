@@ -463,7 +463,7 @@ fn an_uploaded_pdf_is_described_drawn_and_read_by_line() {
             "item_archive":true,"token_regenerate":false,"user_tokens":false,"user_models":false,"user_config":false,
             "config_edit":true,"batch_delete":true,"pdf_outline":true,"convert_defaults":true,
             "document_json":true,"text_only":true,"ocr_lang":true,"ocr_all_pages":true,
-            "page_markers":true,"browser_settings":true})
+            "page_markers":true,"browser_settings":true,"clip_inbox":true})
     );
     assert_eq!(capabilities["ocr_languages"][0], "en");
     assert_eq!(capabilities["ocr_lang"], "en");
@@ -1374,10 +1374,16 @@ fn a_hostile_kept_page_is_served_verbatim_under_a_script_less_same_origin_policy
     ] {
         assert_eq!(view.headers[name], value, "{name}");
     }
-    // Only the one insertion; every hostile part is still there, unchanged.
+    // Meta-refresh redirects are stripped because they navigate even without
+    // scripts; every other hostile construct remains intact under the CSP.
     let inserted = "<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\"><base href=\"https://example.test/page\" target=\"_blank\">";
     let body = view.text();
-    assert_eq!(body.replacen(inserted, "", 1), hostile);
+    assert!(!body.contains("http-equiv=\"refresh\""));
+    let expected = hostile.replace(
+        "<meta http-equiv=\"refresh\" content=\"0;url=https://attacker.invalid/\">",
+        "",
+    );
+    assert_eq!(body.replacen(inserted, "", 1), expected);
     assert!(body.starts_with(&format!("<!DOCTYPE html><html><head>{inserted}<title>")));
     server.stop();
 }

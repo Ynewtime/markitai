@@ -2,7 +2,7 @@
   "name": "Markitai",
   "slug": "markitai",
   "identifier": "dev.markitai.app",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "copyright": "Copyright (c) 2026 Ynewtime",
   "icon": "../icon.png",
   "macos": {

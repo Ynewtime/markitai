@@ -677,7 +677,7 @@ const ARGUMENTS: &[(&str, &str, &str)] = &[
     (
         "serve",
         "host",
-        "监听的网卡地址。所有 API 客户端都需要启动时打印的访问令牌（或 MARKITAI_SERVE_TOKEN）",
+        "监听的网卡地址。API 客户端需要管理员访问令牌（保存在 serve/admin-token 或 MARKITAI_SERVE_TOKEN）或用户令牌",
     ),
     ("serve", "port", "监听端口"),
     ("update", "check", "只检查，不做改动。有新版本时退出 10"),

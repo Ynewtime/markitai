@@ -525,3 +525,72 @@ fn every_system_lists_its_interfaces() {
         assert!(network_address().is_some(), "{interfaces:?}");
     }
 }
+
+#[test]
+fn private_secret_helpers_enforce_owner_permissions_and_preserve_existing_winner() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("serve").join("secret-key");
+
+    let created =
+        load_or_create_private_secret(&path, 256, |s| s.len() == 9, || "K7M3-P9W2".to_owned())
+            .unwrap();
+    assert_eq!(created, "K7M3-P9W2");
+    assert_eq!(
+        read_private_text(&path, 256)
+            .unwrap()
+            .as_deref()
+            .map(str::trim),
+        Some("K7M3-P9W2")
+    );
+    let st = status(&path).unwrap();
+    assert!(st.owned_by_current_user());
+    assert!(st.private());
+
+    // Subsequent loads return the existing winning secret without clobbering it.
+    let loaded =
+        load_or_create_private_secret(&path, 256, |s| s.len() == 9, || "XXXX-YYYY".to_owned())
+            .unwrap();
+    assert_eq!(loaded, "K7M3-P9W2");
+
+    // Corrupt content is replaced atomically with a valid owner-only secret.
+    write_private(&path, b"corrupt\n", true).unwrap();
+    let healed =
+        load_or_create_private_secret(&path, 256, |s| s.len() == 9, || "N4Q8-R6T5".to_owned())
+            .unwrap();
+    assert_eq!(healed, "N4Q8-R6T5");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Overly permissive secret files are refused on read and replaced on load.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_private_text(&path, 256).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let replaced =
+            load_or_create_private_secret(&path, 256, |s| s.len() == 9, || "V2W3-X4Y5".to_owned())
+                .unwrap();
+        assert_eq!(replaced, "V2W3-X4Y5");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Symlinks are refused by read_private_text and replaced atomically.
+        let target = temp.path().join("outside.txt");
+        fs::write(&target, "K7M3-P9W2\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = temp.path().join("serve").join("link-secret");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_private_text(&link, 256).is_err());
+        let from_link =
+            load_or_create_private_secret(&link, 256, |s| s.len() == 9, || "Z9A8-B7C6".to_owned())
+                .unwrap();
+        assert_eq!(from_link, "Z9A8-B7C6");
+        assert!(
+            !fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+}

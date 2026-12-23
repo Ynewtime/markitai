@@ -13,8 +13,8 @@
 | 其他设备，`--no-auth` | 仅文件（不能提交 URL） | 所有转换 | 无 |
 
 - **本机也需要令牌**：仅在使用 `--no-auth` 且本机直连（无代理请求头）时开放全部功能；其他设备始终无法访问设置和令牌路由。
-- **标签页会话与下载**：缺少令牌时按需提示（**系统设置 → 访问**仅保存在当前标签页；**退出此标签页**只清除该页）。浏览器下载使用 60 秒单次 `?ticket=` 链接，避免令牌进入 URL 或历史。
-- **重新生成令牌…** 立即使其他标签页/设备和未使用票据失效；重启保留令牌请设 `MARKITAI_SERVE_TOKEN`。拒绝跨源状态变更请求。
+- **持久化短访问码与浏览器登录**：首次启动生成的 8 位管理员短码（`XXXX-XXXX`）以仅当前用户可读权限保存在 `~/.markitai/serve/admin-token`，重启后自动沿用（除非进程环境变量 `MARKITAI_SERVE_TOKEN` 覆盖）。启用短访问码时，认证会按来源与全局总量对不同错误凭据实施限流（`429 auth_rate_limited` 及 `Retry-After`）。浏览器工作台会在 `/api/capabilities` 校验通过后再按同源持久化令牌供刷新和新标签页复用；**退出登录**只清空当前标签页并标记该页为已退出（刷新保持退出，不串号也不影响其他账户标签页）。浏览器下载使用 60 秒单次 `?ticket=` 链接，避免令牌进入 URL 或历史。
+- **重新生成令牌…** 会先将新管理员短码持久化写入 `~/.markitai/serve/admin-token` 再切换内存状态（若 `MARKITAI_SERVE_TOKEN` 覆盖则仅本次生效；落盘失败保留旧令牌并返回 `500 token_persistence_failed`），同源持有旧令牌的标签页自动同步，其余设备与未使用票据立即失效。拒绝跨源状态变更请求。
 
 ## 用户令牌 {#user-tokens}
 
@@ -106,7 +106,7 @@ flowchart LR
 | 代码 | 何时出现 |
 |------|----------|
 | 400 `host_not_allowed` | 未放行的 `Host`（加 `--allowed-host`） |
-| 401 `token_required` / `ticket_invalid` | 缺少/已撤销令牌，或下载票据无效/过期/复用 |
+| 401 `token_required` / `ticket_invalid` / `clip_key_invalid` | 缺少/已撤销令牌、下载票据无效/过期/复用，或 `POST /api/clips` 缺少/错误 `X-Markitai-Clip-Key` |
 | 403 `remote_processing_forbidden` / `remote_url_forbidden` | 用户令牌请求远程抓取/Cloudflare，或 `--no-auth` 下远程提交 URL |
 | 403 `settings_forbidden` / `origin_not_allowed` / `user_token_required` | 无权访问设置/令牌、跨源变更，或非用户令牌访问 `/api/me/*` |
 | 404 `job_not_found` | 未知/过期任务，或非该用户令牌创建的任务 |
@@ -114,7 +114,7 @@ flowchart LR
 | 413 `file_too_large` | 文件超过 100 MB（拒收上传最多排空 100 MiB / 120 s，以便反向代理转发真实错误） |
 | 422 `invalid_options` / `invalid_url` / `invalid_label` / `unsupported_url_scheme` / `unsupported_format` / `llm_unavailable` | 参数、URL 或标签（超过 120 字符）无效、对照抓拍遇到不支持预览的链接，或请求 LLM 却无可用模型（单条增强为 409） |
 | 422 `server_credentials` / `server_address` / `invalid_convert_defaults` | 用户模型请求服务器/云凭据或非公网/内网地址，或保存不允许的默认转换选项（Cloudflare；用户令牌同样禁止 `defuddle`/`jina`） |
-| 429 `too_many_tickets` / 503 `updating` | 活跃下载票据超过 64 个，或服务正在排空等待原地更新 |
+| 429 `auth_rate_limited` / `too_many_tickets` / 500 `token_persistence_failed` / 503 `updating` | 针对短访问码的连续不同错误尝试触发限流（含 `Retry-After`）、活跃下载票据超过 64 个、重新生成令牌落盘失败（保留旧令牌），或服务正在排空等待原地更新 |
 
 | 端点 | 说明 |
 |------|------|
@@ -125,7 +125,8 @@ flowchart LR
 | `GET …/items/{item_id}/original`（`/file`、`/view`、`/pages/{n}`、`/outline`、`/blocks`）、`POST …/original/capture` | 对照原件元数据、PDF 页面/文本/书签、网页快照与区块；对转换时未保留原件的 URL 条目按需抓拍并仅作为对照预览缓存（`download: null`，不计入文件列表与 `.zip`） |
 | `GET /api/jobs/{job_id}/archive`、`/files/{path}`、`POST /api/download-tickets` | 任务 `.zip`、配套文件、60 秒单次 `?ticket=`（最多 64 个活跃票据） |
 | `GET/DELETE /api/history`、`/archive`、`POST /api/history/delete` | 列表（`?include=items`）、打包全部 `.zip`、单条或批量删除（≤1000） |
-| `/api/settings/llm*`、`/api/settings/browser*`、`GET/PUT /api/convert-defaults`、`GET/PUT /api/settings/config` | 管理员模型/服务商、浏览器引擎状态/一键安装与 macOS App 管理授权入口（`GET /api/settings/browser`、`POST /api/settings/browser/install`、`POST /api/settings/browser/open-app-management`）、选项默认值（`GET` 返回 `{server, own, defaults, scope, can_save, revision}`；`PUT` 校验 `expected_revision`，`defaults: null` 清空）、打码配置 |
+| `/api/settings/llm*`、`/api/settings/browser*`、`GET/PUT /api/convert-defaults`、`GET/PUT /api/settings/config` | 管理员模型/服务商、浏览器引擎状态（含静默 macOS `app_management_status` 与 `app_management_host`）/一键安装与 macOS App 管理授权入口（`GET /api/settings/browser`、`POST /api/settings/browser/install`、`POST /api/settings/browser/open-app-management`）、选项默认值（`GET` 返回 `{server, own, defaults, scope, can_save, revision}`；`PUT` 校验 `expected_revision`，`defaults: null` 清空）、打码配置 |
+| `GET /api/clips/key`、`POST /api/clips`、`GET /api/clips/events`、`POST /api/clips/{clip_id}/claim` | 本机回环书签剪藏收件箱：管理员读取持久化 `~/.markitai/serve/clip-key`，`/clip` 中继凭 `X-Markitai-Clip-Key` 暂存网页 HTML（上限 50 MiB HTML / 64 MiB 请求体，无需管理员令牌），SSE 仅推送轻量 ID，首个调用 `claim` 的工作台原子认领（队列上限 8 条 / 总计 128 MiB，120 秒过期） |
 | `GET/POST/DELETE /api/update`、`POST /api/update/check`、`POST /api/update/restart` | 本机直连回环管理员原地更新与手动检查（对外暴露监听地址、`--allowed-host` 或桌面应用托管服务下禁用；用户令牌被拒绝）；`markitai update` 使用 `MARKITAI_HOME/serve/control` 中仅当前用户可读的密钥通过 `/api/update/restart` 重启运行中的服务（仅本机回环直连） |
 | `POST /api/access-token/regenerate`、`/api/access-tokens[/{id}]` | 重新生成管理员令牌；列表/创建/撤销用户令牌（仅管理员） |
 | `/api/me/models*`、`GET/PUT /api/me/config` | 用户令牌自有模型、共享权重（`PATCH …/shared/{id}`）、共享测试（`POST …/test`）、打码配置 |

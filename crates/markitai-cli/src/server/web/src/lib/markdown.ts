@@ -5,6 +5,7 @@
 // plan of chunks and drawn a chunk at a time (`renderChunk`), so the first
 // screen never waits for the last.
 import type { Artifact } from "../api/types.ts";
+import { cjkEmphasisExtensions } from "./cjk-emphasis.ts";
 import { FN_TRUST_ATTR, FN_TRUST_TOKEN, footnoteExtensions } from "./footnote-syntax.ts";
 import { mathExtensions } from "./math-syntax.ts";
 
@@ -125,9 +126,10 @@ let libraries: Promise<Libraries> | null = null;
 /** marked and DOMPurify are separate same-origin files, fetched the first time a preview opens. */
 export function loadLibraries(): Promise<Libraries> {
   libraries ??= Promise.all([import("/ui/marked.js"), import("/ui/purify.js")]).then(([markedModule, purifyModule]) => {
-    // Formulas are read as `.math` elements (drawn later, by lib/math.ts), and GFM footnotes
-    // become clickable `#fn-…` / `#fnref-…` jump links inside the rendered preview.
-    markedModule.marked.use({ extensions: [...mathExtensions, ...footnoteExtensions] });
+    // Formulas are read as `.math` elements (drawn later, by lib/math.ts), GFM footnotes
+    // become clickable `#fn-…` / `#fnref-…` jump links, and CJK strong emphasis handles
+    // `**“…”**` / `**（…）**` adjacent to CJK characters where CommonMark flanking fails.
+    markedModule.marked.use({ extensions: [...mathExtensions, ...footnoteExtensions, ...cjkEmphasisExtensions] });
     return { marked: markedModule.marked, purify: purifyModule.default };
   });
   libraries.catch(() => {

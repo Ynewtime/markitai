@@ -11,6 +11,8 @@ const en = {
   errNotFound: "The service could not find what was requested.",
   errConflict: "This request conflicts with the current state. Refresh and try again.",
   errBusy: "The service is busy. Try again in a moment.",
+  errAuthRateLimited: "Too many failed sign-in attempts. Wait a minute and try again.",
+  errTokenPersistenceFailed: "Could not save the regenerated access token to disk; the previous token remains active.",
   errUnavailable: "The service is temporarily unavailable. Try again shortly.",
   errInternal: "The service hit an internal error. Try again; if it keeps happening, check the server log.",
   errTryAgain: "The service could not create the job this time. Submit it again.",
@@ -107,6 +109,9 @@ const en = {
   errBrowserInstallFailed: "Could not install Chrome Headless Shell. Check your network or proxy and try again.",
   errUnsupportedPlatform: "This action is only supported on macOS.",
   errClientNotTrusted: "This action is only allowed from a local loopback connection.",
+  errClipKeyInvalid: "Bookmarklet key is missing or outdated. Re-copy the bookmarklet from Settings → Config.",
+  errClipNotFound: "That captured page was already claimed or has expired. Click the bookmarklet again.",
+  errInvalidClip: "Captured page payload is empty, invalid, or exceeds the 50 MiB limit.",
   errOcrUnavailable: "Local OCR is not available on this system.",
   errOcrVisionSelection:
     "This setting selects macOS Vision, which requires macOS 11 or later. Unset MARKITAI_OCR_BACKEND or choose paddle, then restart the service.",
@@ -322,6 +327,11 @@ const API_REASONS: Record<string, MessageKey> = {
   browser_install_failed: "errBrowserInstallFailed",
   unsupported_platform: "errUnsupportedPlatform",
   client_not_trusted: "errClientNotTrusted",
+  clip_key_invalid: "errClipKeyInvalid",
+  clip_not_found: "errClipNotFound",
+  invalid_clip: "errInvalidClip",
+  auth_rate_limited: "errAuthRateLimited",
+  token_persistence_failed: "errTokenPersistenceFailed",
 };
 
 /** The credential a cloud-login refusal names: a token variable as it is, the Google login in words. */

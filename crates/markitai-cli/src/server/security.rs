@@ -8,8 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy)]
@@ -163,6 +165,7 @@ pub(super) async fn guard(
     let private = admin_path(request.uri().path())
         || me_path(request.uri().path())
         || super::update::control_path(request.uri().path())
+        || super::clips::is_ingest_request(request.method(), request.uri().path())
         || request.uri().path() == "/api/convert-defaults";
     let mut response = guard_inner(state, request, next).await;
     if private {
@@ -197,6 +200,7 @@ fn admin_path(path: &str) -> bool {
     settings_path(path)
         || path == REGENERATE
         || tokens_path(path)
+        || super::clips::is_admin_path(path)
         || super::update::update_path(path)
 }
 
@@ -211,7 +215,245 @@ fn path_job<'a>(method: &axum::http::Method, path: &'a str) -> Option<&'a str> {
     (method == axum::http::Method::DELETE && !rest.contains('/')).then_some(rest)
 }
 
-/// A fresh access token: 64 hexadecimal characters from two random UUIDs.
+/// Unambiguous 32-character Base32 alphabet for interactive access codes
+/// (`XXXX-XXXX`, omitting `0`, `1`, `I`, `O`). 8 characters provide 40 bits
+/// of entropy (about 1.1 trillion codes), paired with [`AuthRateLimiter`].
+const SHORT_TOKEN_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+const AUTH_MAX_FAILURES: usize = 10;
+const AUTH_REMOTE_AGGREGATE_MAX_FAILURES: usize = 100;
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_MAX_TRACKED_BUCKETS: usize = 4096;
+
+/// How the active admin token is managed and compared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AdminToken {
+    pub(super) value: String,
+    /// True only for generated interactive short codes (`XXXX-XXXX`), which
+    /// accept case-insensitive and optional-hyphen input and are guarded by
+    /// [`AuthRateLimiter`]. Custom `MARKITAI_SERVE_TOKEN` secrets and
+    /// supervised machine tokens keep `false` regardless of character shape.
+    pub(super) short_code: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RateBucket {
+    V4(std::net::Ipv4Addr),
+    V6Prefix([u8; 8]),
+}
+
+impl RateBucket {
+    fn of(ip: IpAddr) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => Self::V4(v4),
+            IpAddr::V6(v6) => {
+                let o = v6.octets();
+                Self::V6Prefix([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
+            }
+        }
+    }
+}
+
+struct FailureWindow {
+    start: Instant,
+    distinct: Vec<[u8; 32]>,
+}
+
+#[derive(Default)]
+struct LimiterState {
+    peers: HashMap<RateBucket, FailureWindow>,
+    remote_aggregate: Option<FailureWindow>,
+}
+
+/// Bounded fixed-window failure tracker capping online short-code guessing.
+/// Tracks distinct wrong credential digests per IPv4 address or IPv6 `/64`
+/// prefix (so repeated retries of one stale token never lock out the owner)
+/// plus an aggregate budget across non-loopback clients.
+#[derive(Default)]
+pub(super) struct AuthRateLimiter {
+    state: Mutex<LimiterState>,
+}
+
+impl AuthRateLimiter {
+    pub(super) fn retry_after(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = RateBucket::of(ip);
+        if let Some(window) = state.peers.get(&bucket) {
+            let elapsed = now.saturating_duration_since(window.start);
+            if elapsed >= AUTH_WINDOW {
+                state.peers.remove(&bucket);
+            } else if window.distinct.len() >= AUTH_MAX_FAILURES {
+                return Some(AUTH_WINDOW.saturating_sub(elapsed).as_secs().max(1));
+            }
+        }
+        if !ip.to_canonical().is_loopback()
+            && let Some(agg) = &state.remote_aggregate
+        {
+            let elapsed = now.saturating_duration_since(agg.start);
+            if elapsed >= AUTH_WINDOW {
+                state.remote_aggregate = None;
+            } else if agg.distinct.len() >= AUTH_REMOTE_AGGREGATE_MAX_FAILURES {
+                return Some(AUTH_WINDOW.saturating_sub(elapsed).as_secs().max(1));
+            }
+        }
+        None
+    }
+
+    pub(super) fn record_failure(&self, ip: IpAddr, digest: [u8; 32], now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = RateBucket::of(ip);
+        if !state.peers.contains_key(&bucket) && state.peers.len() >= AUTH_MAX_TRACKED_BUCKETS {
+            state
+                .peers
+                .retain(|_, window| now.saturating_duration_since(window.start) < AUTH_WINDOW);
+            if state.peers.len() >= AUTH_MAX_TRACKED_BUCKETS
+                && let Some(oldest) = state
+                    .peers
+                    .iter()
+                    .min_by_key(|(_, window)| window.start)
+                    .map(|(key, _)| *key)
+            {
+                state.peers.remove(&oldest);
+            }
+        }
+        match state.peers.get_mut(&bucket) {
+            Some(window) if now.saturating_duration_since(window.start) < AUTH_WINDOW => {
+                if window.distinct.len() < AUTH_MAX_FAILURES && !window.distinct.contains(&digest) {
+                    window.distinct.push(digest);
+                }
+            }
+            _ => {
+                state.peers.insert(
+                    bucket,
+                    FailureWindow {
+                        start: now,
+                        distinct: vec![digest],
+                    },
+                );
+            }
+        }
+        if !ip.to_canonical().is_loopback() {
+            match &mut state.remote_aggregate {
+                Some(agg) if now.saturating_duration_since(agg.start) < AUTH_WINDOW => {
+                    if agg.distinct.len() < AUTH_REMOTE_AGGREGATE_MAX_FAILURES
+                        && !agg.distinct.contains(&digest)
+                    {
+                        agg.distinct.push(digest);
+                    }
+                }
+                slot => {
+                    *slot = Some(FailureWindow {
+                        start: now,
+                        distinct: vec![digest],
+                    });
+                }
+            }
+        }
+    }
+
+    /// Clear this peer's failure budget after a verified **Admin** sign-in.
+    pub(super) fn clear(&self, ip: IpAddr) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peers
+            .remove(&RateBucket::of(ip));
+    }
+}
+
+fn credential_digest(presented: &[&str]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"markitai-auth-fail-v1:");
+    for value in presented {
+        let trimmed = value.trim();
+        hasher.update((trimmed.len() as u64).to_le_bytes());
+        hasher.update(trimmed.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// Whether `value` has the shape of a generated 8-character short access code
+/// (`XXXX-XXXX`). Used only for validating persisted/handed-over files, never
+/// to infer provenance of environment-supplied credentials.
+pub(super) fn is_short_token(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 9
+        && bytes[4] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || SHORT_TOKEN_ALPHABET.contains(b))
+}
+
+/// A human-friendly 8-character access code (`XXXX-XXXX`, 40 bits of uniform
+/// CSPRNG entropy) for interactive `markitai serve` sign-in.
+pub(super) fn new_short_token() -> String {
+    let raw = uuid::Uuid::new_v4().into_bytes();
+    // Skip RFC 4122 version byte (6) and variant byte (8) so all 8 indices
+    // draw from unbiased CSPRNG bits.
+    const RANDOM_INDICES: [usize; 8] = [0, 1, 2, 3, 4, 5, 7, 9];
+    let mut out = String::with_capacity(9);
+    for (pos, idx) in RANDOM_INDICES.into_iter().enumerate() {
+        if pos == 4 {
+            out.push('-');
+        }
+        let ch = SHORT_TOKEN_ALPHABET[(raw[idx] & 0x1f) as usize] as char;
+        out.push(ch);
+    }
+    out
+}
+
+/// Constant-time admin token match: accepts case-insensitive and optional
+/// hyphen/space formatting ONLY when `expected.short_code` is true (generated
+/// short access codes), while keeping strict exact comparison for custom
+/// `MARKITAI_SERVE_TOKEN` and supervised machine secrets.
+fn match_admin_token(presented: &str, expected: &AdminToken) -> bool {
+    if !expected.short_code || !is_short_token(&expected.value) {
+        return equal_secret(presented.as_bytes(), expected.value.as_bytes());
+    }
+    let exp = expected.value.as_bytes();
+    let expected_code: [u8; 8] = [
+        exp[0], exp[1], exp[2], exp[3], exp[5], exp[6], exp[7], exp[8],
+    ];
+    let mut normalized = [0u8; 8];
+    let mut len = 0usize;
+    for b in presented.trim().bytes() {
+        if b == b'-' || b == b' ' {
+            continue;
+        }
+        if len >= 8 || !b.is_ascii() {
+            return false;
+        }
+        normalized[len] = b.to_ascii_uppercase();
+        len += 1;
+    }
+    len == 8 && equal_secret(&normalized, &expected_code)
+}
+
+/// Load the persisted short admin access code from `<serve>/admin-token`
+/// (owner-only permissions on Unix and Windows), or atomically create and
+/// persist a fresh one on first run.
+pub(super) fn load_or_create_admin_token(serve_home: &std::path::Path) -> String {
+    let path = serve_home.join("admin-token");
+    match markitai_core::platform::load_or_create_private_secret(
+        &path,
+        256,
+        is_short_token,
+        new_short_token,
+    ) {
+        Ok(token) => token,
+        Err(error) => {
+            eprintln!(
+                "Warning: Serve: could not persist admin token at {}: {error}; using an ephemeral token for this run.",
+                path.display()
+            );
+            new_short_token()
+        }
+    }
+}
+
+/// A fresh machine secret: 64 hexadecimal characters from two random UUIDs.
 pub(super) fn new_token() -> String {
     format!(
         "{}{}",
@@ -220,10 +462,13 @@ pub(super) fn new_token() -> String {
     )
 }
 
-/// `POST /api/access-token/regenerate`: replace the access token, revoke
+/// `POST /api/access-token/regenerate`: replace the admin access token, revoke
 /// every download ticket and end every open event stream, so other tabs and
-/// devices must sign in again with the new token. The token lives in memory
-/// only; a restart takes `MARKITAI_SERVE_TOKEN` or a fresh one again.
+/// devices must sign in again with the new token. Rotations are serialized;
+/// for server-managed tokens (`<serve>/admin-token`), the new token is durably
+/// written to disk before becoming active in memory (`persistent: true`). When
+/// started with `MARKITAI_SERVE_TOKEN`, the replacement is in-memory only
+/// (`persistent: false`, `startup_variable: "MARKITAI_SERVE_TOKEN"`).
 pub(super) async fn regenerate(
     ExtractState(state): ExtractState<Arc<State>>,
     request: Request,
@@ -250,7 +495,38 @@ pub(super) async fn regenerate(
             "token regeneration takes no body or {}",
         ));
     }
-    let token = new_token();
+    let _rotation = state.token_rotation.lock().await;
+    if !state.issues_tokens() {
+        return Err(token_disabled());
+    }
+    let token = new_short_token();
+    let managed_path = (!state.token_from_environment && !state.supervised)
+        .then(|| state.admin_token_path.clone())
+        .flatten();
+    let persistent = if let Some(path) = managed_path {
+        let payload = format!("{token}\n");
+        crate::task::blocking(move || {
+            markitai_core::platform::write_private(&path, payload.as_bytes(), true)
+        })
+        .await
+        .map_err(|error| {
+            ApiError::new(
+                500,
+                "token_persistence_failed",
+                format!("failed to persist regenerated access token: {error}"),
+            )
+        })?
+        .map_err(|error| {
+            ApiError::new(
+                500,
+                "token_persistence_failed",
+                format!("failed to persist regenerated access token: {error}"),
+            )
+        })?;
+        true
+    } else {
+        false
+    };
     {
         let mut current = state
             .token
@@ -259,7 +535,10 @@ pub(super) async fn regenerate(
         if current.is_none() {
             return Err(token_disabled());
         }
-        *current = Some(token.clone());
+        *current = Some(AdminToken {
+            value: token.clone(),
+            short_code: true,
+        });
     }
     state.tickets.clear();
     state
@@ -282,7 +561,7 @@ pub(super) async fn regenerate(
     let mut response = axum::Json(serde_json::json!({
         "token": token,
         "network_url": network_url,
-        "persistent": false,
+        "persistent": persistent,
         "startup_variable": state.token_from_environment.then_some("MARKITAI_SERVE_TOKEN"),
     }))
     .into_response();
@@ -309,6 +588,60 @@ fn settings_forbidden() -> ApiError {
 }
 
 async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Response {
+    // Validate Host and reject cross-site requests BEFORE touching auth or the
+    // rate limiter so DNS rebinding or a cross-site page cannot consume the
+    // loopback failure budget.
+    let api = request.uri().path().starts_with("/api/");
+    let authority = request.headers().get("host").and_then(|v| v.to_str().ok());
+    let host = authority.and_then(hostname);
+    if host.as_deref().is_none_or(|host| {
+        !(host == "localhost"
+            || host.parse::<IpAddr>().is_ok()
+            || state.allowed_hosts.contains(host))
+    }) {
+        return ApiError::new(
+            400,
+            "host_not_allowed",
+            "host is not allowed; use localhost, an IP address, or --allowed-host",
+        )
+        .into_response();
+    }
+    let safe_method = matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS");
+    if (!safe_method || api)
+        && let Some(origin) = request.headers().get("origin")
+    {
+        let origin = origin.to_str().ok().and_then(origin_url);
+        if origin.as_ref().is_none_or(|origin| {
+            let name = origin
+                .host_str()
+                .unwrap_or_default()
+                .trim_matches(['[', ']']);
+            !(state.allowed_hosts.contains(name)
+                || authority.is_some_and(|host| same_authority(origin, host)))
+        }) {
+            return ApiError::new(
+                403,
+                "origin_not_allowed",
+                "cross-site request from this origin is not allowed",
+            )
+            .into_response();
+        }
+    }
+    if api
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
+    {
+        return ApiError::new(
+            403,
+            "origin_not_allowed",
+            "cross-site request to the API is not allowed",
+        )
+        .into_response();
+    }
+
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -337,18 +670,49 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
     // user-token revocation is guaranteed to trigger `has_changed()` in handlers.
     let token_generation = state.token_generation.subscribe();
     let ticket_generation = state.tickets.generation();
-    let token = state.token();
+    let token = state.admin_token();
+    let short_code_active = token.as_ref().is_some_and(|t| t.short_code);
     let presented: Vec<&str> = [header.as_deref(), query.as_deref()]
         .into_iter()
         .flatten()
         .collect();
+    // The control routes carry the control secret instead (`update.rs`), and
+    // `POST /api/clips` carries the scoped bookmarklet clip key (`clips.rs`).
+    let control = super::update::control_path(request.uri().path())
+        || super::clips::is_ingest_request(request.method(), request.uri().path());
+    let client_ip = peer.map(|ip| ip.to_canonical());
+    let now = Instant::now();
+    if api
+        && short_code_active
+        && !control
+        && !presented.is_empty()
+        && let Some(ip) = client_ip
+        && let Some(wait) = state.auth_failures.retry_after(ip, now)
+    {
+        let mut response = ApiError::new(
+            429,
+            "auth_rate_limited",
+            format!("too many failed authentication attempts; retry in {wait}s"),
+        )
+        .into_response();
+        if let Ok(value) = axum::http::HeaderValue::from_str(&wait.to_string()) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, value);
+        }
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        return response;
+    }
     // The admin token first, then the stored user-token digests where the
     // server issues them. Without an admin token (`--no-auth`) there are no
     // tokens at all.
     let mut principal = token.as_ref().and_then(|token| {
         if presented
             .iter()
-            .any(|value| equal_secret(value.as_bytes(), token.as_bytes()))
+            .any(|value| match_admin_token(value, token))
         {
             return Some(Principal::Admin);
         }
@@ -362,7 +726,14 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
                 .map(|(id, label)| Principal::User { id, label })
         })
     });
-    let api = request.uri().path().starts_with("/api/");
+    // Only a verified Admin authentication clears this peer's failure budget;
+    // a low-privilege user token must never reset admin brute-force limits.
+    if principal == Some(Principal::Admin)
+        && !presented.is_empty()
+        && let Some(ip) = client_ip
+    {
+        state.auth_failures.clear(ip);
+    }
     // A download ticket stands in for the token on exactly one GET of the path
     // it was issued for (see `tickets`), for the caller it was issued to; any
     // other use spends it for nothing.
@@ -392,9 +763,15 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
             }
         }
     }
-    // The control routes carry the control secret instead (`update.rs`).
-    let control = super::update::control_path(request.uri().path());
     if api && token.is_some() && principal.is_none() && !control {
+        if short_code_active
+            && !presented.is_empty()
+            && let Some(ip) = client_ip
+        {
+            state
+                .auth_failures
+                .record_failure(ip, credential_digest(&presented), now);
+        }
         let mut response = ApiError::new(
             401,
             "token_required",
@@ -408,7 +785,7 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
             && loopback
             && request.method() == axum::http::Method::GET
             && request.uri().path() == "/api/capabilities"
-            && let Some(startup_token) = token.as_deref()
+            && let Some(startup_token) = token.as_ref().map(|t| t.value.as_str())
             && let Some(challenge) = request
                 .headers()
                 .get("x-markitai-challenge")
@@ -428,40 +805,6 @@ async fn guard_inner(state: Arc<State>, mut request: Request, next: Next) -> Res
             }
         }
         return response;
-    }
-    let authority = request.headers().get("host").and_then(|v| v.to_str().ok());
-    let host = authority.and_then(hostname);
-    if host.as_deref().is_none_or(|host| {
-        !(host == "localhost"
-            || host.parse::<IpAddr>().is_ok()
-            || state.allowed_hosts.contains(host))
-    }) {
-        return ApiError::new(
-            400,
-            "host_not_allowed",
-            "host is not allowed; use localhost, an IP address, or --allowed-host",
-        )
-        .into_response();
-    }
-    if !matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS")
-        && let Some(origin) = request.headers().get("origin")
-    {
-        let origin = origin.to_str().ok().and_then(origin_url);
-        if origin.as_ref().is_none_or(|origin| {
-            let name = origin
-                .host_str()
-                .unwrap_or_default()
-                .trim_matches(['[', ']']);
-            !(state.allowed_hosts.contains(name)
-                || authority.is_some_and(|host| same_authority(origin, host)))
-        }) {
-            return ApiError::new(
-                403,
-                "origin_not_allowed",
-                "cross-site request from this origin is not allowed",
-            )
-            .into_response();
-        }
     }
     let principal = principal.unwrap_or(if token.is_none() && loopback {
         Principal::Admin
@@ -564,9 +907,14 @@ mod router_tests {
             persistence_failed: AtomicBool::new(false),
             shutdown,
             tasks: Mutex::new(Vec::new()),
-            token: std::sync::RwLock::new(token.map(str::to_owned)),
+            token: std::sync::RwLock::new(token.map(|value| AdminToken {
+                value: value.to_owned(),
+                short_code: is_short_token(value),
+            })),
+            token_rotation: tokio::sync::Mutex::new(()),
             token_generation: watch::channel(0).0,
             token_from_environment: false,
+            admin_token_path: None,
             supervised: false,
             address: Default::default(),
             allowed_hosts: HashSet::from(["trusted.example".into()]),
@@ -575,6 +923,8 @@ mod router_tests {
             access: super::super::access::Access::load(root.join("access.json")).unwrap(),
             users: super::super::settings::Users::new(root.join("user-models")),
             update: Default::default(),
+            clips: super::super::clips::ClipInbox::ephemeral(),
+            auth_failures: Default::default(),
         });
         Router::new()
             .route(
@@ -1250,5 +1600,209 @@ mod router_tests {
                 "header {name} must untrust loopback"
             );
         }
+    }
+
+    #[test]
+    fn short_access_token_format_and_case_hyphen_tolerance() {
+        let code = new_short_token();
+        assert!(is_short_token(&code), "{code}");
+        assert_ne!(code, new_short_token());
+        let generated = AdminToken {
+            value: code.clone(),
+            short_code: true,
+        };
+        assert!(match_admin_token(&code, &generated));
+        assert!(match_admin_token(&code.to_ascii_lowercase(), &generated));
+        assert!(match_admin_token(&code.replace('-', ""), &generated));
+        assert!(match_admin_token(
+            &format!(" {} ", code.to_ascii_lowercase().replace('-', " ")),
+            &generated
+        ));
+        assert!(!match_admin_token("AAAA-BBBB", &generated) || code == "AAAA-BBBB");
+
+        // Custom env tokens keep strict exact comparison EVEN IF shaped like XXXX-XXXX.
+        let env_shaped = AdminToken {
+            value: code.clone(),
+            short_code: false,
+        };
+        assert!(match_admin_token(&code, &env_shaped));
+        assert!(!match_admin_token(&code.to_ascii_lowercase(), &env_shaped));
+        assert!(!match_admin_token(&code.replace('-', ""), &env_shaped));
+
+        let custom = AdminToken {
+            value: "Custom-Secret".into(),
+            short_code: false,
+        };
+        assert!(match_admin_token("Custom-Secret", &custom));
+        assert!(!match_admin_token("custom-secret", &custom));
+        assert!(!match_admin_token("CustomSecret", &custom));
+    }
+
+    #[tokio::test]
+    async fn auth_rate_limiter_blocks_repeated_bad_credentials_per_ip() {
+        let temp = tempfile::tempdir().unwrap();
+        let code = "K7M3-P9W2";
+        let router = app(temp.path(), Some(code));
+        let attacker = "203.0.113.55:1111";
+        let bystander = "203.0.113.56:2222";
+
+        // Requests with no credentials never consume rate-limit attempts.
+        for _ in 0..12 {
+            assert_eq!(
+                checked(
+                    router.clone(),
+                    request("GET", "/api/probe", attacker, &[], ""),
+                    401
+                )
+                .await["reason"],
+                "token_required"
+            );
+        }
+
+        // Cross-site requests are rejected BEFORE touching the rate limiter so
+        // an external webpage cannot lock out loopback.
+        for i in 0..15 {
+            let bad = format!("Bearer EVIL-X{i:03}");
+            assert_eq!(
+                checked(
+                    router.clone(),
+                    request(
+                        "GET",
+                        "/api/probe",
+                        "127.0.0.1:4321",
+                        &[("authorization", &bad), ("sec-fetch-site", "cross-site")],
+                        ""
+                    ),
+                    403
+                )
+                .await["reason"],
+                "origin_not_allowed"
+            );
+        }
+        assert_eq!(
+            checked(
+                router.clone(),
+                request(
+                    "GET",
+                    "/api/probe",
+                    "127.0.0.1:4321",
+                    &[("authorization", "Bearer K7M3-P9W2")],
+                    ""
+                ),
+                200
+            )
+            .await["trusted"],
+            true
+        );
+
+        // Stale tabs retrying the exact same old token only consume ONE slot.
+        for _ in 0..15 {
+            assert_eq!(
+                checked(
+                    router.clone(),
+                    request(
+                        "GET",
+                        "/api/probe",
+                        attacker,
+                        &[("authorization", "Bearer OLD1-OLD2")],
+                        ""
+                    ),
+                    401
+                )
+                .await["reason"],
+                "token_required"
+            );
+        }
+
+        // Case-insensitive and hyphen-optional short codes authenticate cleanly
+        // and clear this peer's failure budget.
+        assert_eq!(
+            checked(
+                router.clone(),
+                request(
+                    "GET",
+                    "/api/probe",
+                    attacker,
+                    &[("authorization", "Bearer k7m3p9w2")],
+                    ""
+                ),
+                200
+            )
+            .await["trusted"],
+            true
+        );
+
+        // Ten DISTINCT wrong tokens trigger temporary lockout for this IP only.
+        for i in 0..AUTH_MAX_FAILURES {
+            let bad = format!("Bearer AAAA-B{:03}", i + 10);
+            assert_eq!(
+                checked(
+                    router.clone(),
+                    request(
+                        "GET",
+                        "/api/probe",
+                        attacker,
+                        &[("authorization", &bad)],
+                        ""
+                    ),
+                    401
+                )
+                .await["reason"],
+                "token_required"
+            );
+        }
+
+        // Even the real code is blocked from the locked-out IP with 429.
+        let blocked = router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/probe",
+                attacker,
+                &[("authorization", "Bearer K7M3-P9W2")],
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(blocked.status().as_u16(), 429);
+        assert!(blocked.headers().contains_key("retry-after"));
+        assert_eq!(blocked.headers()["cache-control"], "no-store");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(blocked.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "rate_limited");
+        assert_eq!(body["reason"], "auth_rate_limited");
+
+        // Another IP is unaffected.
+        assert_eq!(
+            checked(
+                router,
+                request(
+                    "GET",
+                    "/api/probe",
+                    bystander,
+                    &[("authorization", "Bearer K7M3-P9W2")],
+                    ""
+                ),
+                200
+            )
+            .await["trusted"],
+            true
+        );
+    }
+
+    #[test]
+    fn rate_limiter_buckets_ipv6_by_64_and_never_wipes_on_cap() {
+        let limiter = AuthRateLimiter::default();
+        let now = Instant::now();
+        // Distinct host IDs in the same IPv6 /64 share one bucket.
+        for i in 0..AUTH_MAX_FAILURES {
+            let ip: IpAddr = format!("2001:db8:abcd:1234::{}", i + 1).parse().unwrap();
+            let guess = format!("GUESS-{i:04}");
+            limiter.record_failure(ip, credential_digest(&[&guess]), now);
+        }
+        let sibling: IpAddr = "2001:db8:abcd:1234::ffff".parse().unwrap();
+        assert!(limiter.retry_after(sibling, now).is_some());
+        let other_net: IpAddr = "2001:db8:abcd:5678::1".parse().unwrap();
+        assert!(limiter.retry_after(other_net, now).is_none());
     }
 }

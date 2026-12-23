@@ -920,9 +920,10 @@ const CONTAINERS = new Set(["div", "section", "article", "blockquote", "td", "th
 export function pageBlocks(root: ParentNode, limit = 20_000): { element: Element; block: PageBlock }[] {
   const result: { element: Element; block: PageBlock }[] = [];
   const bare: { element: Element; block: PageBlock }[] = [];
-  for (const element of root.querySelectorAll(PAGE_BLOCKS)) {
+  for (const element of root.querySelectorAll(`${PAGE_BLOCKS}, [data-markitai-para]`)) {
     if (result.length >= limit) break;
-    const tag = element.tagName.toLowerCase();
+    const rawTag = element.tagName.toLowerCase();
+    const tag = element.hasAttribute?.("data-markitai-para") ? "p" : rawTag;
     if (tag === "img") {
       const block: PageBlock = { tag, text: element.getAttribute("alt") ?? "", src: (element as HTMLImageElement).src || element.getAttribute("src") || "" };
       if (statedSmall(element)) block.small = true;
@@ -931,6 +932,9 @@ export function pageBlocks(root: ParentNode, limit = 20_000): { element: Element
     }
     // Text in a hidden part of the page (menus, templates) is no match for what the reader sees.
     if (element.closest("script, style, template, noscript, [hidden], nav, header > nav")) continue;
+    // A multi-paragraph `white-space: pre-wrap` container normalized into per-paragraph
+    // `<p data-markitai-para>` blocks is represented by those individual paragraphs.
+    if (element.hasAttribute?.("data-markitai-paras-split")) continue;
     const text =
       CONTAINERS.has(tag) && tag !== "td" && tag !== "th"
         ? textWithoutFootnotes(element, true)
@@ -1023,17 +1027,21 @@ export function pairBlocks(targets: Target[], blocks: PageBlock[]): Map<string, 
       if (heading) found = search((index) => HEADING.test(blocks[index]?.tag ?? "") && words[index] === wanted);
       if (found < 0) found = search((index) => words[index] === wanted);
       // The smallest block that holds them (the page wraps a paragraph with more, or sets two of
-      // the Markdown's list items in one paragraph): it may hold a block paired before, but not
-      // a whole article around a few words.
+      // the Markdown's list items in one paragraph, or puts a multi-paragraph post inside a single
+      // `white-space: pre-wrap` div such as X's `tweetText`): allow a higher cap for leaf text
+      // blocks while still preventing a huge `<section>`/`<article>` wrapper from matching.
       if (found < 0 && wanted.length >= 6) {
         let best = -1;
-        const most = wanted.length * 4 + 400;
+        const baseMost = wanted.length * 4 + 400;
         for (const [from, to] of [
           [Math.max(0, cursor - 1), blocks.length],
           [0, Math.max(0, cursor - 1)],
         ] as const) {
           for (let index = from; index < to; index++) {
             const text = words[index] ?? "";
+            const tag = blocks[index]?.tag ?? "";
+            const leafText = tag === "div" || tag === "p" || tag === "pre";
+            const most = leafText ? Math.max(baseMost, 3200) : baseMost;
             if (text.length < wanted.length || text.length > most || !text.includes(wanted)) continue;
             if (best < 0 || text.length < (words[best] ?? "").length) best = index;
             if (text.length < wanted.length * 1.5) break;

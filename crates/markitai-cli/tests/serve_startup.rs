@@ -106,6 +106,17 @@ impl Drop for Serve {
     }
 }
 
+fn is_short_access_code(token: &str) -> bool {
+    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let bytes = token.as_bytes();
+    bytes.len() == 9
+        && bytes[4] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || ALPHABET.contains(b))
+}
+
 fn port_of(line: &str) -> u16 {
     line.rsplit(':').next().unwrap().parse().unwrap()
 }
@@ -125,7 +136,7 @@ fn a_local_server_prints_the_address_the_data_location_and_how_to_stop() {
     let token = lines[2]
         .strip_prefix("  • Access token: ")
         .unwrap_or_else(|| panic!("{lines:?}"));
-    assert_eq!(token.len(), 64, "{lines:?}");
+    assert!(is_short_access_code(token), "{lines:?}");
     // The address to open sits on a line of its own, so it copies whole.
     assert_eq!(lines[3], "  → Open in your browser:");
     assert_eq!(
@@ -170,10 +181,7 @@ fn with_colour_forced_the_title_still_ends_with_the_bare_address() {
         assert_eq!(address, format!("http://127.0.0.1:{port}"), "{lines:?}");
         let token = lines[2].split_whitespace().last().unwrap();
         let token = token.rsplit('：').next().unwrap();
-        assert!(
-            token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()),
-            "{lines:?}"
-        );
+        assert!(is_short_access_code(token), "{lines:?}");
     }
 }
 
@@ -195,7 +203,7 @@ fn the_terminal_language_changes_every_line_but_not_where_the_values_are() {
     let token = lines[2]
         .strip_prefix("  • 访问令牌：")
         .unwrap_or_else(|| panic!("{lines:?}"));
-    assert_eq!(token.len(), 64, "{lines:?}");
+    assert!(is_short_access_code(token), "{lines:?}");
     assert_eq!(lines[3], "  → 在浏览器中打开：", "{lines:?}");
     assert_eq!(
         lines[4],
@@ -554,4 +562,76 @@ fn cli_and_desktop_supervised_coexist_on_the_same_home() {
 
     let access_json = std::fs::read_to_string(temp.path().join("home/serve/access.json")).unwrap();
     assert!(access_json.contains("coexist-cli-user"), "{access_json}");
+}
+
+#[test]
+fn admin_token_persists_across_restarts_and_regeneration() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    // 1. First run generates and persists an 8-char access code under home/serve/admin-token (0600).
+    let first = Serve::start(temp.path(), None, &["--host", "127.0.0.1", "--port", "0"]);
+    let lines1 = first.until("Ctrl-C");
+    let token1 = lines1[2]
+        .strip_prefix("  • Access token: ")
+        .unwrap_or_else(|| panic!("{lines1:?}"))
+        .to_owned();
+    assert!(is_short_access_code(&token1), "{token1}");
+    let token_file = temp.path().join("home/serve/admin-token");
+    assert_eq!(std::fs::read_to_string(&token_file).unwrap().trim(), token1);
+    let mode = std::fs::metadata(&token_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "admin-token must be owner-only: {mode:o}");
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &first.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (code1, _) = first.finish();
+    assert_eq!(code1, Some(0));
+
+    // 2. Second run reuses the exact same token without forcing re-login.
+    let second = Serve::start(temp.path(), None, &["--host", "127.0.0.1", "--port", "0"]);
+    let lines2 = second.until("Ctrl-C");
+    let port2 = port_of(&lines2[0]);
+    let token2 = lines2[2]
+        .strip_prefix("  • Access token: ")
+        .unwrap_or_else(|| panic!("{lines2:?}"))
+        .to_owned();
+    assert_eq!(token2, token1);
+
+    // 3. Regenerating via the API persists the new token (`persistent: true`) across the next restart.
+    let auth2 = format!("Bearer {token2}");
+    let (status, bytes) = http_request(
+        port2,
+        "POST",
+        "/api/access-token/regenerate",
+        &[("Authorization", &auth2)],
+        b"",
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let regen = payload["token"].as_str().unwrap().to_owned();
+    assert_eq!(payload["persistent"], true, "{payload}");
+    assert_eq!(payload["startup_variable"], serde_json::Value::Null);
+    assert!(is_short_access_code(&regen) && regen != token1, "{regen}");
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &second.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (code2, _) = second.finish();
+    assert_eq!(code2, Some(0));
+
+    // 4. Third run boots directly with the regenerated token.
+    let third = Serve::start(temp.path(), None, &["--host", "127.0.0.1", "--port", "0"]);
+    let lines3 = third.until("Ctrl-C");
+    let token3 = lines3[2]
+        .strip_prefix("  • Access token: ")
+        .unwrap_or_else(|| panic!("{lines3:?}"))
+        .to_owned();
+    assert_eq!(token3, regen);
 }

@@ -4,7 +4,7 @@
     "title": "Markitai service API",
     "version": "set from the build when served",
     "summary": "Convert files and URLs to Markdown, manage saved jobs and model settings.",
-    "description": "The REST API of `markitai serve`. By default every API client, including loopback clients, sends the startup token as `Authorization: Bearer` (preferred) or `?token=`. Anonymous access in the security alternatives applies only when started with `--no-auth`; settings, update, and URL conversion then remain restricted to direct loopback peers without forwarding headers. An admin may create user tokens (`/api/access-tokens`): a user token admits every route except the settings, token, and update routes (403 `settings_forbidden`), and its holder sees only the jobs it created (any other job is 404 `job_not_found`). Designated downloads can use a single-use ticket. Every error body is `{detail, code, reason}`; present text by `reason`, then `code`. See docs/serve-reference.md, docs/service-settings.md and docs/provider-management.md for the contracts this document summarizes.",
+    "description": "The REST API of `markitai serve`. By default every API client, including loopback clients, sends the admin token (persisted as an 8-character `XXXX-XXXX` code in `MARKITAI_HOME/serve/admin-token`, or overridden via `MARKITAI_SERVE_TOKEN`) or a user token as `Authorization: Bearer` (preferred) or `?token=`. When the generated short admin code is active, authentication enforces per-peer and aggregate rate limiting (`429 auth_rate_limited` with `Retry-After`). Anonymous access in the security alternatives applies only when started with `--no-auth`; settings, update, and URL conversion then remain restricted to direct loopback peers without forwarding headers. An admin may create user tokens (`/api/access-tokens`): a user token admits every route except the settings, token, clip, and update routes (403 `settings_forbidden`), and its holder sees only the jobs it created (any other job is 404 `job_not_found`). Designated downloads can use a single-use ticket (`?ticket=`), `POST /api/update/restart` uses `X-Markitai-Control`, and `POST /api/clips` uses the loopback-only scoped `X-Markitai-Clip-Key`. Every error body is `{detail, code, reason}`; present text by `reason`, then `code`. See docs/serve-reference.md, docs/service-settings.md and docs/provider-management.md for the contracts this document summarizes.",
     "license": { "name": "MITNC-1.0", "identifier": "LicenseRef-MITNC-1.0" }
   },
   "servers": [{ "url": "/", "description": "The service that serves this document" }],
@@ -15,6 +15,7 @@
     { "name": "history", "description": "Saved jobs" },
     { "name": "settings", "description": "Saved model deployments, provider connections and the configuration file; the admin token required by default (a user token is refused), direct loopback only with --no-auth" },
     { "name": "providers", "description": "Provider detection, model discovery and connection tests; token required by default, direct loopback only with --no-auth" },
+    { "name": "clips", "description": "Scoped loopback bookmarklet clip inbox: admin retrieves the clip key and streams or claims captures; same-origin `/clip` posts unexecuted HTML drafts with `X-Markitai-Clip-Key`" },
     { "name": "me", "description": "A user token's own models (user tokens only), routed with the admin's shared models for that user's conversions" }
   ],
   "paths": {
@@ -25,7 +26,8 @@
         "summary": "Version, effective model configuration, presets and limits",
         "responses": {
           "200": { "description": "Capabilities", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Capabilities" } } } },
-          "401": { "$ref": "#/components/responses/Error" }
+          "401": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
         }
       }
     },
@@ -92,7 +94,7 @@
         "tags": ["service"],
         "operationId": "regenerateAccessToken",
         "summary": "Replace the access token; other tabs and devices must sign in again",
-        "description": "Trusted like the settings: the current token is required (403 `settings_forbidden` otherwise), and a server started with `--no-auth` has no token to replace, nor does one started with `--supervised`, whose token the app that started it holds (409 `token_disabled`). The body is empty or `{}`. Generates a new 64-character token, replaces the old one at once (it is refused with 401 from then on), revokes every outstanding download ticket and ends every open event stream. The token lives in memory only: a restart takes `MARKITAI_SERVE_TOKEN` or a fresh random token again. User tokens are kept. Admin only: a user token is refused with 403 `settings_forbidden`. The answer carries `Cache-Control: no-store`.",
+        "description": "Trusted like the settings: the current token is required (403 `settings_forbidden` otherwise), and a server started with `--no-auth` has no token to replace, nor does one started with `--supervised`, whose token the app that started it holds (409 `token_disabled`). The body is empty or `{}`. Generates a new 8-character short access code (`XXXX-XXXX`). Unless `MARKITAI_SERVE_TOKEN` overrides startup, durably writes `<MARKITAI_HOME>/serve/admin-token` (`0600`) before activating the new code (write failure keeps the previous token active and returns 500 `token_persistence_failed`). On success, replaces the old token at once (it is refused with 401 from then on), revokes every outstanding download ticket and ends every open event stream. User tokens are kept. Admin only: a user token is refused with 403 `settings_forbidden`. The answer carries `Cache-Control: no-store`.",
         "security": [{ "bearerAuth": [] }, { "tokenQuery": [] }],
         "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "object", "additionalProperties": false } } } },
         "responses": {
@@ -100,7 +102,8 @@
           "401": { "$ref": "#/components/responses/Error" },
           "403": { "$ref": "#/components/responses/Error" },
           "409": { "$ref": "#/components/responses/Error" },
-          "422": { "$ref": "#/components/responses/Error" }
+          "422": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" }
         }
       }
     },
@@ -398,7 +401,7 @@
         "tags": ["jobs"],
         "operationId": "describeOriginal",
         "summary": "What the Compare view can show of the item's source",
-        "description": "Chooses, in order: a kept upload of a PDF (`pdf`), of a raster image (`image`: png, jpeg, gif, webp, avif, bmp, tiff, heic/heif), of HTML (`html`) or of a text format (`text`: md, markdown, txt, csv, tsv, json, xml, yaml, yml, log); a URL item's kept PDF (`pdf`) or page snapshot (`html`); the item's page screenshots, else a URL item's compare screenshots (`screenshots`); otherwise `none` with a `reason`. Page boxes come from the PDF's pages or the image headers (HEIF and AVIF are decoded); no page is drawn. Every original response carries `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.",
+        "description": "Chooses, in order: a kept upload of a PDF (`pdf`), of a raster image (`image`: png, jpeg, gif, webp, avif, bmp, tiff, heic/heif), of HTML (`html`) or of a text format (`text`: md, markdown, txt, csv, tsv, json, xml, yaml, yml, log); a URL item's kept PDF (`pdf`) or page snapshot (`html`); the item's page screenshots, else a URL item's compare screenshots (`screenshots`); otherwise `none` with a `reason`. When an `html` original exceeds 10 MiB, `view` is `null` and `reason` is `too_large` (kept uploads still expose `download`). Page boxes come from the PDF's pages or the image headers (HEIF and AVIF are decoded); no page is drawn. Every original response carries `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.",
         "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/ItemId" }],
         "responses": {
           "200": { "description": "Descriptor", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OriginalDescriptor" } } } },
@@ -446,7 +449,7 @@
         "tags": ["jobs"],
         "operationId": "viewOriginalPage",
         "summary": "A kept HTML original, for a sandboxed frame of the workbench",
-        "description": "Only for `html` originals (404 `original_unavailable` otherwise); over 10 MiB: 413 `result_too_large`. The stored bytes as UTF-8 text with one insertion right after the first `<head>` start tag, else after the first `<html>` start tag, else at the start after a leading doctype: `<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">` and `<base href=\"<the item's URL>\" target=\"_blank\">` for a URL item (`<base target=\"_blank\">` for an upload). Sent with `Content-Type: text/html; charset=utf-8`, `Content-Security-Policy: sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox; default-src 'none'; img-src https: data:; style-src https: 'unsafe-inline'; font-src https: data:; media-src https:; form-action 'none'; frame-ancestors 'self'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-DNS-Prefetch-Control: off`, `Cache-Control: no-store` and `Content-Disposition: inline`: the frame keeps the service's origin (so the workbench can read the page it shows), but no script runs (no `allow-scripts`, no `script-src`: `default-src 'none'` refuses every script, inline handler and `javascript:` URL), no form is sent, and only the site's pictures, style sheets, fonts and media are fetched, over HTTPS. A frame cannot send `Authorization`, so its path may be named by a download ticket.",
+        "description": "Only for `html` originals (404 `original_unavailable` otherwise); over 10 MiB: 413 `result_too_large`. Strips `<meta http-equiv=\"refresh\">` redirects and scriptless `<noscript>` blockers when real rendered content exists outside `<noscript>`, then inserts `<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">` and `<base href=\"<effective URL>\" target=\"_blank\">` (using the item's URL or an embedded `<!-- saved from url=... -->` address when the document has no explicit `<base href>`, else `<base target=\"_blank\">`) right after the first `<head>` start tag, else after the first `<html>` start tag, else after a leading doctype. Sent with `Content-Type: text/html; charset=utf-8`, `Content-Security-Policy: sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox; default-src 'none'; img-src https: data:; style-src https: 'unsafe-inline'; font-src https: data:; media-src https:; form-action 'none'; frame-ancestors 'self'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-DNS-Prefetch-Control: off`, `Cache-Control: no-store` and `Content-Disposition: inline`: the frame keeps the service's origin (so the workbench can read the page it shows), but no script runs (no `allow-scripts`, no `script-src`: `default-src 'none'` refuses every script, inline handler and `javascript:` URL), no form is sent, and only the site's pictures, style sheets, fonts and media are fetched, over HTTPS. A frame cannot send `Authorization`, so its path may be named by a download ticket.",
         "security": [{}, { "bearerAuth": [] }, { "tokenQuery": [] }, { "ticketQuery": [] }],
         "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/ItemId" }],
         "responses": {
@@ -910,6 +913,81 @@
         }
       }
     },
+    "/api/clips/key": {
+      "get": {
+        "tags": ["clips"],
+        "operationId": "getClipKey",
+        "summary": "Return this server's scoped bookmarklet clip key",
+        "description": "Admin only (`Cache-Control: no-store`). Returns the persistent 64-hex key that allows the same-origin `/clip` relay to stage unexecuted HTML drafts via `POST /api/clips` without disclosing the admin bearer token.",
+        "responses": {
+          "200": { "description": "Clip key", "content": { "application/json": { "schema": { "type": "object", "required": ["key"], "properties": { "key": { "type": "string" } } } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/clips": {
+      "post": {
+        "tags": ["clips"],
+        "operationId": "ingestClip",
+        "summary": "Stage a webpage captured by the bookmarklet into the Clip Inbox",
+        "description": "Direct loopback same-origin only, authenticated with `X-Markitai-Clip-Key` (no admin bearer token required). Accepts JSON `{url, title?, html}` up to 64 MiB request body / 50 MiB HTML. Stores each clip once in memory (bounded to 8 clips and 128 MiB aggregate, 120 s TTL) and notifies connected admin workbenches over `GET /api/clips/events` (`delivered: \"live\"`) or leaves it queued (`delivered: \"pending\"`) for atomic single-recipient claim via `POST /api/clips/{clip_id}/claim`. `Cache-Control: no-store`.",
+        "security": [{ "clipKeyHeader": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["url", "html"],
+                "properties": {
+                  "url": { "type": "string", "maxLength": 8192, "description": "Valid http(s) URL of the captured page" },
+                  "title": { "type": "string", "maxLength": 240, "description": "Optional page title (truncated to 240 characters)" },
+                  "html": { "type": "string", "description": "Captured HTML markup (non-empty, at most 50 MiB)" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Accepted", "content": { "application/json": { "schema": { "type": "object", "required": ["id", "delivered"], "properties": { "id": { "type": "string" }, "delivered": { "type": "string", "enum": ["live", "pending"] } } } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "422": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/clips/events": {
+      "get": {
+        "tags": ["clips"],
+        "operationId": "streamClipEvents",
+        "summary": "Server-sent events stream notifying admin workbenches of new bookmarklet captures",
+        "description": "Admin only (`Cache-Control: no-store`). Emits `event: clip` with `{ \"id\": \"<clip_id>\" }` (lightweight identifier only, never raw HTML); connected workbenches atomically claim the stored payload via `POST /api/clips/{clip_id}/claim`.",
+        "responses": {
+          "200": { "description": "Event stream", "content": { "text/event-stream": { "schema": { "type": "string" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/clips/{clip_id}/claim": {
+      "post": {
+        "tags": ["clips"],
+        "operationId": "claimClip",
+        "summary": "Atomically claim and remove a stored bookmarklet capture",
+        "description": "Admin only (`Cache-Control: no-store`). First caller receives the stored `ClipPayload` and removes it from memory so only one tab owns the capture; subsequent or expired claims receive 404 `clip_not_found`.",
+        "parameters": [
+          { "name": "clip_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Claimed capture", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClipPayload" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/api/settings/llm/detected": {
       "get": {
         "tags": ["providers"],
@@ -1098,7 +1176,8 @@
     "securitySchemes": {
       "bearerAuth": { "type": "http", "scheme": "bearer", "description": "The startup token (printed at start, or MARKITAI_SERVE_TOKEN). Required for API clients, including loopback, unless authentication is explicitly disabled. Designated downloads can instead use a single-use ticket." },
       "tokenQuery": { "type": "apiKey", "in": "query", "name": "token", "description": "The startup token as a query parameter; accepted for compatibility, but it can end up in logs and history, so prefer the header." },
-      "ticketQuery": { "type": "apiKey", "in": "query", "name": "ticket", "description": "A single-use download ticket from POST /api/download-tickets, valid for one GET of the path it was issued for within 60 seconds." }
+      "ticketQuery": { "type": "apiKey", "in": "query", "name": "ticket", "description": "A single-use download ticket from POST /api/download-tickets, valid for one GET of the path it was issued for within 60 seconds." },
+      "clipKeyHeader": { "type": "apiKey", "in": "header", "name": "X-Markitai-Clip-Key", "description": "Scoped persistent loopback bookmarklet clip key (MARKITAI_HOME/serve/clip-key) returned by GET /api/clips/key; admits only POST /api/clips." }
     },
     "parameters": {
       "JobId": { "name": "job_id", "in": "path", "required": true, "schema": { "type": "string" } },
@@ -1129,7 +1208,7 @@
           "reason": {
             "type": "string",
             "description": "Stable machine code of the specific cause. The list is the set the service writes; new codes may be added.",
-            "examples": ["ambiguous_legacy_model_name", "archive_too_large", "batch_pending", "browser_install_failed", "browser_install_in_progress", "client_not_trusted", "config_changed", "config_missing", "config_too_large", "discovery_timeout", "empty_job", "empty_url_list", "enhancement_failed", "file_not_found", "file_too_large", "form_field_too_large", "history_empty", "host_not_allowed", "internal_error", "invalid_allowed_host", "invalid_config", "invalid_convert_defaults", "invalid_delete_request", "invalid_json", "invalid_label", "invalid_max_bytes", "invalid_multipart", "invalid_options", "invalid_provider_request", "invalid_retry_body", "invalid_settings_request", "invalid_ticket_path", "invalid_weight", "invalid_output_name", "invalid_page_request", "invalid_url", "invalid_url_list", "invalid_urls", "item_busy", "item_not_found", "job_id_collision", "job_not_found", "job_not_running", "job_running", "json_required", "key_or_address_required", "llm_unavailable", "method_not_allowed", "model_limit", "no_output", "no_source", "not_retryable", "nothing_to_stop", "origin_not_allowed", "original_unavailable", "output_conflict", "output_identity_conflict", "page_not_found", "persistence_failed", "provider_busy", "provider_unavailable", "remote_url_forbidden", "remote_processing_forbidden", "remote_processing_confirmation_required", "remote_processing_disabled", "render_busy", "render_failed", "cloudflare_unavailable", "request_too_large", "result_too_large", "result_unavailable", "route_not_found", "server_address", "server_credentials", "settings_durability_unknown", "settings_entry_missing", "settings_forbidden", "settings_io_failed", "settings_read_only", "shutting_down", "stale_revision", "ticket_invalid", "token_disabled", "token_limit", "token_not_found", "token_required", "too_many_items", "too_many_tickets", "unknown_preset", "unsupported_format", "unsupported_platform", "unsupported_url_scheme", "upload_missing", "url_list_too_large", "user_token_required", "control_forbidden", "not_cancellable", "update_forbidden", "update_running", "update_unavailable", "updating", "version_changed"]
+            "examples": ["ambiguous_legacy_model_name", "archive_too_large", "auth_rate_limited", "batch_pending", "browser_install_failed", "browser_install_in_progress", "client_not_trusted", "clip_key_invalid", "clip_not_found", "config_changed", "config_missing", "config_too_large", "discovery_timeout", "empty_job", "empty_url_list", "enhancement_failed", "file_not_found", "file_too_large", "form_field_too_large", "history_empty", "host_not_allowed", "internal_error", "invalid_allowed_host", "invalid_clip", "invalid_config", "invalid_convert_defaults", "invalid_delete_request", "invalid_json", "invalid_label", "invalid_max_bytes", "invalid_multipart", "invalid_options", "invalid_provider_request", "invalid_retry_body", "invalid_settings_request", "invalid_ticket_path", "invalid_weight", "invalid_output_name", "invalid_page_request", "invalid_url", "invalid_url_list", "invalid_urls", "item_busy", "item_not_found", "job_id_collision", "job_not_found", "job_not_running", "job_running", "json_required", "key_or_address_required", "llm_unavailable", "method_not_allowed", "model_limit", "no_output", "no_source", "not_retryable", "nothing_to_stop", "origin_not_allowed", "original_unavailable", "output_conflict", "output_identity_conflict", "page_not_found", "persistence_failed", "provider_busy", "provider_unavailable", "remote_url_forbidden", "remote_processing_forbidden", "remote_processing_confirmation_required", "remote_processing_disabled", "render_busy", "render_failed", "cloudflare_unavailable", "request_too_large", "result_too_large", "result_unavailable", "route_not_found", "server_address", "server_credentials", "settings_durability_unknown", "settings_entry_missing", "settings_forbidden", "settings_io_failed", "settings_read_only", "shutting_down", "stale_revision", "ticket_invalid", "token_disabled", "token_limit", "token_not_found", "token_persistence_failed", "token_required", "too_many_items", "too_many_tickets", "unknown_preset", "unsupported_format", "unsupported_platform", "unsupported_url_scheme", "upload_missing", "url_list_too_large", "user_token_required", "control_forbidden", "not_cancellable", "update_forbidden", "update_running", "update_unavailable", "updating", "version_changed"]
           }
         }
       },
@@ -1198,7 +1277,7 @@
       "Features": {
         "type": "object",
         "description": "What this service implements beyond the base job API, for a client shared with other backends",
-        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "job_rename", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers", "browser_settings"],
+        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "job_rename", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers", "browser_settings", "clip_inbox"],
         "properties": {
           "cancel": { "type": "boolean", "description": "POST /api/jobs/{job_id}/cancel" },
           "download_tickets": { "type": "boolean", "description": "POST /api/download-tickets" },
@@ -1224,7 +1303,18 @@
           "ocr_lang": { "type": "boolean", "description": "v1.20: `ocr_lang` in job options and convert defaults; `ocr_languages` and `ocr_lang` in the capabilities" },
           "ocr_all_pages": { "type": "boolean", "description": "v1.20: `ocr_all_pages` in job options and convert defaults" },
           "page_markers": { "type": "boolean", "description": "v1.20: `page_markers` in job options and convert defaults" },
-          "browser_settings": { "type": "boolean", "description": "v1.32: GET /api/settings/browser, POST /api/settings/browser/install and POST /api/settings/browser/open-app-management" }
+          "browser_settings": { "type": "boolean", "description": "v1.32: GET /api/settings/browser, POST /api/settings/browser/install and POST /api/settings/browser/open-app-management" },
+          "clip_inbox": { "type": "boolean", "description": "v1.34: GET /api/clips/key, POST /api/clips, GET /api/clips/events and POST /api/clips/{clip_id}/claim (scoped bookmarklet clip inbox)" }
+        }
+      },
+      "ClipPayload": {
+        "type": "object",
+        "required": ["id", "url", "title", "html"],
+        "properties": {
+          "id": { "type": "string" },
+          "url": { "type": "string" },
+          "title": { "type": "string" },
+          "html": { "type": "string" }
         }
       },
       "DetectedBrowserApp": {
@@ -1259,6 +1349,8 @@
           "managed_path": { "type": ["string", "null"] },
           "is_app_bundle": { "type": "boolean" },
           "app_management_required": { "type": "boolean" },
+          "app_management_status": { "type": "string", "enum": ["granted", "denied", "unknown", "not_applicable"] },
+          "app_management_host": { "type": ["string", "null"] },
           "can_install_managed": { "type": "boolean" },
           "can_open_app_management": { "type": "boolean" },
           "installing": { "type": "boolean" },
@@ -1419,9 +1511,9 @@
         "type": "object",
         "required": ["token", "network_url", "persistent", "startup_variable"],
         "properties": {
-          "token": { "type": "string", "description": "The new access token (64 hexadecimal characters)" },
+          "token": { "type": "string", "description": "The new access token (8-character short access code, XXXX-XXXX)" },
           "network_url": { "type": ["string", "null"], "description": "`http://<this computer's network address>:<port>/#token=<new>` when the server listens on every interface and a network address is found; else null" },
-          "persistent": { "type": "boolean", "const": false, "description": "Always false: the token is kept in memory only, and a restart replaces it" },
+          "persistent": { "type": "boolean", "description": "True when the new token was persisted to `<MARKITAI_HOME>/serve/admin-token` and survives restarts; false when `MARKITAI_SERVE_TOKEN` overrides startup" },
           "startup_variable": { "type": ["string", "null"], "enum": ["MARKITAI_SERVE_TOKEN", null], "description": "`MARKITAI_SERVE_TOKEN` when the startup token came from that variable (a restart takes it again); else null" }
         }
       },
@@ -1609,11 +1701,11 @@
           "media_type": { "type": ["string", "null"], "description": "Of the stored original bytes" },
           "size": { "type": ["integer", "null"], "description": "Bytes of the stored original" },
           "download": { "type": ["string", "null"], "description": "API path of the stored original bytes (also a download ticket path); null when none was kept at upload or conversion time (including on-demand Compare preview caches)" },
-          "view": { "type": ["string", "null"], "description": "API path of the page for a sandboxed frame (`…/original/view`, also a download ticket path) when `kind` is `html`; else null" },
+          "view": { "type": ["string", "null"], "description": "API path of the page for a sandboxed frame (`…/original/view`, also a download ticket path) when `kind` is `html` and at most 10 MiB; else null" },
           "pages": { "type": "array", "description": "Page boxes, in order, at most 2000: points of the visible page box after rotation for a PDF, pixels for an image or screenshot; for a URL item's `html` page, its page screenshots when the conversion saved any, else the compare screenshots a browser that loaded the page took (a fallback view; not result files, never sent to a model); else empty for html, text and none", "items": { "type": "object", "required": ["width", "height"], "properties": { "width": { "type": "number" }, "height": { "type": "number" } } } },
           "page_count": { "type": "integer", "description": "PDF pages, 1 for an image, the number of screenshots (also for a URL item's `html` page that has them), else 0" },
           "text_layer": { "type": "boolean", "description": "`…/pages/{n}/text` answers (PDF only)" },
-          "reason": { "type": ["string", "null"], "enum": [null, "not_kept", "unsupported_format", "too_large", "render_unavailable"], "description": "Why `kind` is `none`: no original kept (a CLI-recorded job, a URL page not converted from HTML here, or a removed upload), a format without a browser view and no screenshots, or a PDF or image this build cannot open" },
+          "reason": { "type": ["string", "null"], "enum": [null, "not_kept", "unsupported_format", "too_large", "render_unavailable"], "description": "Why `kind` is `none` (or why `view` is `null` for an oversized `html` original): no original kept (a CLI-recorded job, a URL page not converted from HTML here, or a removed upload), a format without a browser view and no screenshots, an original above the inline preview limit (`too_large`), or a PDF or image this build cannot open" },
           "capture": {
             "oneOf": [
               {

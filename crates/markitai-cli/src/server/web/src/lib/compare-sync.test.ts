@@ -126,9 +126,96 @@ test("syncBidirectionalScrollTop uses one canonical chain so reversing direction
     { id: "a", top: 1200 + f },
     { id: "b", top: 400 + f },
   ];
-  const mappedMd = syncBidirectionalScrollTop("original", { ...orig, top: 400 }, md, origA, mdA);
-  const backOrig = syncBidirectionalScrollTop("markdown", orig, { ...md, top: mappedMd }, origA, mdA);
+  const mappedMd = syncBidirectionalScrollTop("original", { ...orig, top: 400 }, md, origA, mdA)!;
+  const backOrig = syncBidirectionalScrollTop("markdown", orig, { ...md, top: mappedMd }, origA, mdA)!;
   assert.ok(Math.abs(backOrig - 400) <= 1, `expected roundtrip near 400, got ${backOrig} (mappedMd=${mappedMd})`);
+});
+
+test("does not overshoot into stripped trailing chrome such as Gemini Sources or comment drawers", () => {
+  const height = 600;
+  const f = focusOffset(height); // 72
+  // Original report ends around y=33000, followed by ~7500px of stripped Sources pills & thinking UI.
+  const orig = { top: 0, max: 40380, height };
+  const md = { top: 0, max: 26890, height };
+  const origA = [
+    { id: "h1", top: 100 + f },
+    { id: "mid", top: 16500 + f },
+    { id: "last_section", top: 32500 + f },
+  ];
+  const mdA = [
+    { id: "h1", top: 100 + f },
+    { id: "mid", top: 13500 + f },
+    { id: "last_section", top: 26400 + f },
+  ];
+  // Scrolling Markdown all the way to its bottom (last section) must stay aligned
+  // near ~33100 on the original rather than warping +7000px into the Sources drawer.
+  const atBottom = syncBidirectionalScrollTop("markdown", orig, { ...md, top: 26890 }, origA, mdA)!;
+  assert.ok(atBottom >= 32500 && atBottom <= 33800, `expected original near 33100, got ${atBottom}`);
+
+  // Manually scrolling the Original down into the stripped Sources drawer keeps Markdown calmly at its bottom.
+  const mdAtSources = syncBidirectionalScrollTop("original", { ...orig, top: 39000 }, md, origA, mdA);
+  assert.equal(mdAtSources, 26890);
+});
+
+test("partitioned multi-scroller sync tracks chat and report panels independently without cross-pane jumps", () => {
+  const height = 800;
+  const f = focusOffset(height); // 72
+  const md = { top: 0, max: 22000, height };
+  const mdA = [
+    { id: "c1", top: 200 + f },
+    { id: "c2", top: 5600 + f },
+    { id: "r1", top: 6200 + f },
+    { id: "r2", top: 14000 + f },
+    { id: "r3", top: 21200 + f },
+  ];
+  const chat = { top: 0, max: 13000, height };
+  const chatA = [
+    { id: "c1", top: 100 + f },
+    { id: "c2", top: 12400 + f },
+  ];
+  // Report pane has ~6500px of stripped Sources below r3.
+  const report = { top: 0, max: 27000, height };
+  const reportA = [
+    { id: "r1", top: 20 + f },
+    { id: "r2", top: 10000 + f },
+    { id: "r3", top: 20200 + f },
+  ];
+
+  // Scrolling Markdown inside Conversation (y=2900): chat tracks midway, report stays parked at top (0).
+  const chatMid = syncBidirectionalScrollTop("markdown", chat, { ...md, top: 2900 }, chatA, mdA, { partition: true })!;
+  const repWhileChat = syncBidirectionalScrollTop("markdown", report, { ...md, top: 2900 }, reportA, mdA, { partition: true })!;
+  assert.ok(chatMid > 5500 && chatMid < 7000, `expected chatMid near 6250, got ${chatMid}`);
+  assert.ok(repWhileChat <= 40, `expected report parked near top while reading chat, got ${repWhileChat}`);
+
+  // Scrolling Markdown into Research Report (y=14000): chat stays parked at its bottom, report tracks r2 (10000)!
+  const chatWhileRep = syncBidirectionalScrollTop("markdown", chat, { ...md, top: 14000 }, chatA, mdA, { partition: true })!;
+  const repAtR2 = syncBidirectionalScrollTop("markdown", report, { ...md, top: 14000 }, reportA, mdA, { partition: true })!;
+  assert.ok(chatWhileRep >= 12400, `expected chat parked near bottom, got ${chatWhileRep}`);
+  assert.ok(Math.abs(repAtR2 - 10000) <= 5, `expected report at 10000, got ${repAtR2}`);
+
+  // Scrolling Markdown to bottom (22000): report stops near content end (~21200), NOT 27000 Sources!
+  const repAtBottom = syncBidirectionalScrollTop("markdown", report, { ...md, top: 22000 }, reportA, mdA, { partition: true })!;
+  assert.ok(repAtBottom >= 20200 && repAtBottom <= 21600, `expected report near 21200, got ${repAtBottom}`);
+
+  // Scrolling the report panel directly from top -> 10000 maps directly to r2 (14000) without jumping to chat (0)!
+  const mdFromRepStart = syncBidirectionalScrollTop("original", { ...report, top: 20 }, md, reportA, mdA, { partition: true })!;
+  const mdFromRepMid = syncBidirectionalScrollTop("original", { ...report, top: 10000 }, md, reportA, mdA, { partition: true })!;
+  assert.ok(Math.abs(mdFromRepStart - 6200) <= 5, `expected md at report start 6200, got ${mdFromRepStart}`);
+  assert.ok(Math.abs(mdFromRepMid - 14000) <= 5, `expected md at r2 14000, got ${mdFromRepMid}`);
+
+  // Unmatched partition (e.g. Source tab with empty mdA or disjoint IDs) MUST return null, never reset to 0!
+  assert.equal(
+    syncBidirectionalScrollTop("original", { ...report, top: 5000 }, { ...md, top: 9000 }, reportA, [], { partition: true }),
+    null,
+  );
+  assert.equal(
+    syncBidirectionalScrollTop("markdown", { ...report, top: 5000 }, { ...md, top: 9000 }, reportA, [], { partition: true }),
+    null,
+  );
+  assert.equal(
+    syncBidirectionalScrollTop("original", { ...report, top: 5000 }, { ...md, top: 9000 }, reportA, [{ id: "unrelated", top: 100 }], { partition: true }),
+    null,
+  );
 });
 
 test("normalizeJobLabel counts Unicode code points and never splits surrogate pairs", () => {

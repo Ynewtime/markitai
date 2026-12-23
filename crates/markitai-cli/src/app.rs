@@ -448,7 +448,7 @@ enum Command {
     )]
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
-        /// Interface to bind. All API clients need the access token printed at startup (or MARKITAI_SERVE_TOKEN).
+        /// Interface to bind. API clients require the admin access token (saved in serve/admin-token or MARKITAI_SERVE_TOKEN) or a user token.
         host: String,
         #[arg(long, default_value_t = 3600)]
         /// Port to listen on.

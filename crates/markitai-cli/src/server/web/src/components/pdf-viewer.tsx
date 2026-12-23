@@ -71,6 +71,9 @@ function ensurePdfStyles(): void {
 /** The block linked across the two sides. */
 export interface Linked {
   id: string;
+  /** When one original DOM element (e.g. a multi-paragraph pre-wrap tweet) maps to
+   * several Markdown blocks, all of them highlight together when the original is hovered. */
+  ids?: readonly string[];
   kind: Target["kind"];
   /** 1-based ordinal among targets of its kind, for the label ("Table 2"). */
   ordinal: number;

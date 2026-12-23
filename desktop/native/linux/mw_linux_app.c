@@ -1479,6 +1479,10 @@ static void handle_preload_message(mw_linux_app_t *app, const char *json) {
         } else if (strcmp(name, "quit") == 0) {
             request_quit(app);
         }
+    } else if (strcmp(method, "FocusWindow") == 0) {
+        if (app->window) {
+            g_gtk.gtk_window_present(app->window);
+        }
     } else if (strcmp(method, "Wheel") == 0) {
         double delta = 0;
         if (!parse_json_num_elem(args, &delta)) return;

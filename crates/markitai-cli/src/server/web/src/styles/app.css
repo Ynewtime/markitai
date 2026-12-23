@@ -430,6 +430,7 @@ textarea {
 }
 /* Desktop shell HIG refinements (activated only inside native desktop WebViews via data-shell). */
 :root[data-shell] button,
+:root[data-shell] .btn,
 :root[data-shell] [role="button"],
 :root[data-shell] .nav-link:not(.is-external),
 :root[data-shell] .brand,
@@ -3774,13 +3775,52 @@ kbd {
 /* ------------------------------------------------------------ compare */
 
 .compare {
+  --compare-split: 50%;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, var(--compare-split)) 1px minmax(0, 1fr);
   min-height: 0;
 }
 .compare.is-stacked {
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 45%) minmax(0, 1fr);
+}
+.compare.is-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+.compare.is-resizing iframe {
+  pointer-events: none;
+}
+.compare-splitter {
+  position: relative;
+  z-index: 4;
+  width: 1px;
+  background: var(--hairline);
+  cursor: col-resize;
+  touch-action: none;
+}
+.compare-splitter::before {
+  content: "";
+  position: absolute;
+  inset: 0 -5px;
+}
+.compare-splitter::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -1px;
+  width: 3px;
+  background: transparent;
+  transition: background-color var(--dur-fast) ease;
+}
+.compare-splitter:hover::after,
+.compare-splitter:focus-visible::after,
+.compare.is-resizing .compare-splitter::after {
+  background: var(--accent);
+}
+.compare-splitter:focus-visible {
+  outline: none;
 }
 .orig {
   display: flex;
@@ -3789,6 +3829,9 @@ kbd {
   border-right: 1px solid var(--hairline);
   background: var(--strip);
   container: original / inline-size;
+}
+.compare:not(.is-stacked) > .orig {
+  border-right: 0;
 }
 .compare.is-stacked .orig {
   border-right: 0;
@@ -3802,6 +3845,7 @@ kbd {
   min-height: 44px;
   padding: 0 8px 0 16px;
   border-bottom: 1px solid var(--hairline);
+  background: var(--surface-bar);
   font-size: var(--text-sm);
   color: var(--text-2);
   white-space: nowrap;
@@ -4068,7 +4112,7 @@ kbd {
   margin-inline: auto;
 }
 .settings-head {
-  margin-bottom: 12px;
+  margin-bottom: 16px;
 }
 .settings-page:has(.is-sections) > .settings-head {
   margin-bottom: 24px;
@@ -4080,7 +4124,7 @@ kbd {
 }
 .settings-head .crumbs h1 {
   font-size: var(--text-xl);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-1);
   outline: none;
@@ -4229,44 +4273,56 @@ kbd {
   line-height: 1.5;
   color: var(--text-2);
 }
-/* Access token: the settings pages' own centred column; the status line, then
-   the field with Save attached and one hint. */
+/* Access token: unified card sections matching Config settings. */
 .settings-body.access {
-  gap: 32px;
+  gap: 24px;
+}
+.access-status-row .access-state {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.access-card-body {
+  display: grid;
+  gap: 12px;
+  padding: 16px 20px;
+}
+.access-card-divider {
+  border-top: 1px solid var(--hairline);
 }
 .access-state {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 8px;
+  gap: 6px 8px;
+  font-size: var(--text-base);
   font-weight: 600;
 }
 .access-state > svg {
   flex: none;
+  color: var(--success);
 }
-.access-state .text-link {
-  margin-left: auto;
-  font-weight: 500;
-}
-.access-state.is-error {
+.access-state.is-error,
+.access-state.is-error > svg {
   color: var(--err);
 }
 .access-form {
   display: grid;
   gap: 6px;
 }
-/* making a new token: a section of its own between the status and the field */
-.access-section {
-  display: grid;
-  gap: 12px;
-  padding-top: 28px;
+.user-tokens .token-empty {
+  padding: 14px 20px;
+  border-top: 1px solid var(--hairline);
+  font-size: var(--text-sm);
+  color: var(--text-3);
+}
+.user-tokens .token-list {
   border-top: 1px solid var(--hairline);
 }
-.access-section .group-title {
-  margin: 0;
+.user-tokens .token-list > li {
+  padding: 12px 20px;
 }
-.access-section .line-error {
-  font-size: var(--text-sm);
+.user-tokens .token-list > li:first-child {
+  border-top: 0;
 }
 /* the new token, shown once */
 .new-token {
@@ -5583,6 +5639,7 @@ kbd {
   font-weight: 500;
   color: var(--text-1);
   white-space: nowrap;
+  cursor: pointer;
   transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, transform var(--dur-base) var(--ease-out);
 }
 .btn:not(:disabled):not([aria-disabled="true"]):active {
@@ -6234,8 +6291,35 @@ kbd {
   text-underline-offset: 3px;
   overflow-wrap: anywhere;
 }
+.models-card > .settings-summary {
+  padding: 14px 20px;
+}
+.models-card > .settings-summary + .model-rows,
+.models-card > .settings-summary + .batch-panel {
+  border-top: 1px solid var(--hairline);
+}
+.models-card > .batch-panel {
+  border: 0;
+  border-bottom: 1px solid var(--hairline);
+  border-radius: 0;
+  background: var(--bg);
+  padding: 14px 20px;
+}
+.models-card .model-row {
+  padding: 12px 20px;
+}
+.models-card .model-row:first-child {
+  padding-top: 12px;
+}
+.models-card .model-row:last-child {
+  border-bottom: 0;
+}
+.models-card .model-row.is-batch {
+  padding: 12px 20px;
+  border-radius: 0;
+}
 .detected {
-  padding-top: 6px;
+  padding-top: 0;
 }
 /* v1.15: an admin's saved model is Private or Shared (the one segmented toggle,
    at row height), right before the row's actions. */
@@ -6315,7 +6399,7 @@ button.weight-pill:not(:disabled):hover {
 /* v1.15: what the admin shares, as a user sees it: the same rows, nothing to
    change, the provider named where the actions would be. */
 .shared-models {
-  padding-top: 12px;
+  padding-top: 0;
 }
 .shared-tag {
   flex: none;
@@ -7200,6 +7284,12 @@ input[type="password"],
   content-visibility: auto;
   contain-intrinsic-size: auto 600px;
 }
+/* In Compare mode, lay out chunks eagerly for ordinary documents (<400 KB) so
+   bidirectional scroll sync reads exact monotonic anchor coordinates and
+   scrollHeight never jumps mid-scroll. */
+.compare-doc .doc-body:not(.is-huge) .doc-chunk {
+  content-visibility: visible;
+}
 /* A chunk clips what it paints to its own box, so the box reaches 8 px past
    its blocks on every side: Compare's outline (2 px, 4 px out) paints inside
    it, and hovering never changes a chunk's containment (lifting it while a
@@ -7675,6 +7765,15 @@ input[type="password"],
   background: none;
   font-size: var(--text-sm);
   line-height: 1.8;
+}
+.doc-body pre:has(> code.language-text),
+.doc-body pre:has(> code.language-markdown) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.doc-body pre:has(> code.language-text) code,
+.doc-body pre:has(> code.language-markdown) code {
+  white-space: inherit;
 }
 .doc-body img {
   margin: 16px 0;
@@ -9323,38 +9422,52 @@ input[type="password"],
   margin-top: 2px;
   color: var(--success);
 }
+.settings-sections,
 .config-sections {
   gap: 24px;
 }
+.settings-section,
 .config-section {
   display: grid;
   gap: 8px;
 }
+.settings-section > .group-title,
+.settings-section > .group-head-row > .group-title,
 .config-section > .group-title {
   margin: 0;
   padding-left: 2px;
+  font-family: var(--font-sans);
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--text-3);
 }
+.settings-section > .group-head-row {
+  margin: 0;
+  padding-left: 2px;
+}
+.settings-card,
 .config-card {
   border: 1px solid var(--hairline);
   border-radius: var(--r-md);
   background: var(--surface);
   box-shadow: inset 0 1px 0 var(--overlay-highlight);
 }
+.settings-card > .setting,
 .config-card > .setting {
   padding: 16px 20px;
   gap: 12px 20px;
   border-top: 0;
 }
+.settings-card > .setting > .setting-copy,
 .config-card > .setting > .setting-copy {
   flex: 1 1 280px;
   min-width: 0;
 }
+.settings-card .choice,
 .config-card .choice {
   flex: none;
 }
+.settings-card > .setting + .setting,
 .config-card > .setting + .setting {
   border-top: 1px solid var(--hairline);
 }
@@ -9380,11 +9493,6 @@ input[type="password"],
   align-items: center;
   font-size: var(--text-xs);
   color: var(--text-3);
-}
-.config-cost-wrap {
-  display: grid;
-  justify-items: end;
-  gap: 4px;
 }
 .config-cost-control {
   display: flex;
@@ -9416,15 +9524,18 @@ input[type="password"],
   color: var(--text-3);
 }
 .settings-page input.config-cost-input {
-  width: 78px;
+  width: 92px;
   height: 100%;
-  padding: 0 8px 0 4px;
+  padding: 0 6px 0 4px;
   border: 0;
   border-radius: 0;
   background: transparent;
   font-family: var(--font-mono);
   font-size: var(--text-ui);
   text-align: right;
+}
+.settings-page input.config-cost-input::-webkit-inner-spin-button {
+  margin-left: 8px;
 }
 .settings-page input.config-cost-input:focus,
 .settings-page input.config-cost-input:focus-visible {
@@ -9435,15 +9546,10 @@ input[type="password"],
   padding: 0 10px;
   font-size: var(--text-ui);
 }
-.config-cost-hint {
-  font-size: var(--text-xs);
-  color: var(--text-3);
-}
-.config-cost-hint.is-error {
-  color: var(--err);
-}
 .config-browser {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-content: stretch;
   gap: 14px;
 }
 .config-browser-head {
@@ -9473,7 +9579,7 @@ input[type="password"],
   background: var(--bg);
 }
 .config-browser-status {
-  display: inline-flex;
+  display: flex;
   align-items: flex-start;
   gap: 8px;
   flex: 1 1 240px;
@@ -9481,6 +9587,10 @@ input[type="password"],
   font-size: var(--text-sm);
   color: var(--text-2);
   line-height: 1.5;
+}
+.config-browser-status > span:first-of-type {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .config-browser-status > svg {
   flex: none;
@@ -9533,42 +9643,72 @@ input[type="password"],
   flex-wrap: wrap;
   gap: 8px;
 }
-.config-bookmarklet-link {
-  cursor: grab;
+a.btn.config-bookmarklet-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   text-decoration: none;
+  -webkit-user-drag: element;
+  user-select: none;
+}
+a.btn.config-bookmarklet-link .logo {
+  flex: none;
+  border-radius: var(--r-xs);
+}
+a.btn.config-bookmarklet-link:not(:disabled):not([aria-disabled="true"]):active {
+  transform: none;
 }
 .config-browser-local {
   display: grid;
   gap: 10px;
 }
-.config-browser-apps {
-  display: grid;
-  gap: 6px;
-}
-.config-browser-apps-label {
-  font-size: var(--text-xs);
-  color: var(--text-3);
-}
-.config-browser-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.config-browser-chip.is-on {
-  border-color: var(--accent);
-  color: var(--text-1);
-}
-.config-browser-input-row {
+.config-browser-local-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
-.config-browser-input {
-  flex: 1 1 260px;
+.config-browser-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 100%;
+}
+.config-browser-chip.is-on {
+  border-color: var(--accent);
+  color: var(--text-1);
+}
+.settings-page select.config-browser-select {
+  flex: none;
+  width: auto;
+  height: 28px;
+  padding: 0 26px 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  color: var(--text-1);
+  font-size: var(--text-ui);
+}
+.config-browser-input-row {
+  display: flex;
+  flex: 1 1 280px;
   min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+.settings-page input.config-browser-input {
+  flex: 1 1 180px;
+  width: auto;
+  min-width: 0;
+  height: 28px;
+  border-radius: var(--r-xs);
   font-family: var(--font-mono);
   font-size: var(--text-sm);
+}
+.config-browser-apply {
+  flex: none;
 }
 .config-browser-problem {
   display: inline-flex;
@@ -9591,6 +9731,9 @@ input[type="password"],
   padding: 12px 14px;
   border: 1px solid var(--hairline);
   border-radius: var(--r-sm);
+  background: var(--bg);
+}
+.config-browser-auth.is-warn {
   background: color-mix(in srgb, var(--warning) 6%, var(--surface));
 }
 .config-browser-auth-copy {
@@ -9598,6 +9741,27 @@ input[type="password"],
   gap: 4px;
   flex: 1 1 280px;
   min-width: 0;
+}
+.config-browser-auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.config-browser-status-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.config-browser-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--success);
 }
 .config-browser-auth-title {
   display: inline-flex;
@@ -9610,6 +9774,9 @@ input[type="password"],
 }
 .config-browser-auth-title > svg {
   flex: none;
+  color: var(--text-3);
+}
+.config-browser-auth.is-warn .config-browser-auth-title > svg {
   color: var(--warning);
 }
 .config-browser-auth-desc {
@@ -9919,24 +10086,37 @@ input[type="password"],
   margin-right: auto;
 }
 @media (max-width: 760px) {
+  .settings-card > .setting,
   .config-card > .setting {
     padding: 14px;
     gap: 10px;
   }
+  .settings-card > .setting > .setting-copy,
   .config-card > .setting > .setting-copy,
   .config-browser-head > .setting-copy,
   .config-browser-attach-head > .setting-copy {
     flex: 1 0 100%;
   }
+  .settings-card .choice,
   .config-card .choice {
     display: flex;
     width: 100%;
   }
+  .settings-card .choice button,
   .config-card .choice button {
     flex: 1 1 auto;
     justify-content: center;
     padding: 0 8px;
     white-space: nowrap;
+  }
+  .access-card-body,
+  .models-card > .settings-summary,
+  .models-card > .batch-panel,
+  .models-card .model-row,
+  .models-card .model-row.is-batch,
+  .user-tokens .token-empty,
+  .user-tokens .token-list > li {
+    padding-inline: 14px;
   }
   .config-update-controls {
     width: 100%;
@@ -9949,10 +10129,6 @@ input[type="password"],
     height: 36px;
   }
   .config-retention-control {
-    width: 100%;
-  }
-  .config-cost-wrap {
-    justify-items: start;
     width: 100%;
   }
   .config-cost-control {
@@ -9971,6 +10147,14 @@ input[type="password"],
   .config-browser-managed-row,
   .config-browser-attach-status {
     padding: 10px 12px;
+  }
+  .config-browser-input-row {
+    flex-basis: 100%;
+  }
+  .settings-page input.config-browser-input,
+  .config-browser-chip,
+  .config-browser-apply {
+    height: 36px;
   }
   .config-browser-managed-row > .btn,
   .config-browser-auth > .btn {

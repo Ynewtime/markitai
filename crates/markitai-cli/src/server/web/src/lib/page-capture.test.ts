@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildBookmarkletHref, captureFilename, packageCapturedHtml, parseCapturePayload, READONLY_SERIALIZE_EXPR, sanitizeCaptureUrl } from "./page-capture.ts";
+import { buildBookmarkletHref, buildBookmarkletHtml, captureFilename, MARKITAI_BOOKMARK_ICON_DATA_URL, packageCapturedHtml, parseCapturePayload, READONLY_SERIALIZE_EXPR, sanitizeCaptureUrl } from "./page-capture.ts";
 
 test("sanitizeCaptureUrl allows http(s), strips credentials, secret query params (including SPA hash routes), and anchor fragments", () => {
   assert.equal(sanitizeCaptureUrl("https://user:secret@medium.com/@a/b?x=1&access_token=abc&session=xyz#top"), "https://medium.com/@a/b?x=1");
+  // Preserves benign `zip_code`/`country-code` while stripping `sid`/`jwt`/`code`.
+  assert.equal(
+    sanitizeCaptureUrl("https://shop.example/search?zip_code=94107&country-code=US&sid=s1&jwt=j1&code=c1"),
+    "https://shop.example/search?zip_code=94107&country-code=US",
+  );
   assert.equal(sanitizeCaptureUrl("https://app.example/#/private?token=123"), "https://app.example/#/private");
   assert.equal(sanitizeCaptureUrl("https://app.example/#/nav?token=dummy&page=2&api_key=secret#sec"), "https://app.example/#/nav?page=2");
   assert.equal(sanitizeCaptureUrl("https://app.example/#!/item?access_token=abc&id=5"), "https://app.example/#!/item?id=5");
@@ -185,6 +190,184 @@ test("buildBookmarkletHref produces a valid encoded javascript URL with nonce ha
   assert.ok(!downloadedHtml.includes("user:pw"), downloadedHtml);
 });
 
+test("buildBookmarkletHref with clipKey opens /clip synchronously before DOM serialization and alerts on non-http pages", () => {
+  const clipKey = "a".repeat(64);
+  const href = buildBookmarkletHref("http://127.0.0.1:23600/settings/config", clipKey);
+  assert.ok(href.startsWith("javascript:"));
+  // Minimally encoded for bookmark readability (no %3D / %7B noise).
+  assert.equal(href.includes("%3D"), false);
+  assert.equal(href.includes("%7B"), false);
+  const decoded = decodeURIComponent(href.slice("javascript:".length));
+  assert.ok(decoded.includes("/clip?nonce="));
+  assert.ok(decoded.includes("markitai:clip-ready"));
+  assert.ok(decoded.includes("markitai:clip"));
+
+  // 1. Non-http(s) page (e.g. chrome://newtab) alerts instead of failing silently.
+  const alerts: string[] = [];
+  const makeRunner = () =>
+    new Function(
+      "window",
+      "location",
+      "navigator",
+      "document",
+      "URL",
+      "Blob",
+      "TextEncoder",
+      "XMLSerializer",
+      "addEventListener",
+      "removeEventListener",
+      "setTimeout",
+      "alert",
+      decoded,
+    );
+  makeRunner()(
+    { open: () => { throw new Error("should not open"); } },
+    { href: "chrome://newtab/", hostname: "newtab" },
+    { language: "zh-CN" },
+    {},
+    URL,
+    Blob,
+    TextEncoder,
+    class { serializeToString() { return ""; } },
+    () => {},
+    () => {},
+    () => 0,
+    (msg: string) => alerts.push(msg),
+  );
+  assert.equal(alerts.length, 1);
+  assert.ok(alerts[0]!.includes("剪藏"), alerts[0]);
+
+  // 2. On an http(s) page, window.open runs BEFORE DOM cloning and sends markitai:clip on markitai:clip-ready.
+  const order: string[] = [];
+  const posted: Array<{ msg: unknown; origin: string }> = [];
+  const listeners: Array<(ev: unknown) => void> = [];
+  let openedUrl = "";
+  const popupWin = {
+    postMessage(msg: unknown, origin: string) {
+      posted.push({ msg, origin });
+    },
+    focus() {},
+  };
+  const mockRoot = {
+    nodeType: 1,
+    tagName: "HTML",
+    childNodes: [],
+    shadowRoot: null,
+    sheet: null,
+    cloneNode() {
+      order.push("serialize");
+      return {
+        nodeType: 1,
+        tagName: "HTML",
+        querySelector: () => null,
+        outerHTML: "<html><head><title>Gemini</title></head><body><p>Content</p></body></html>",
+      };
+    },
+  };
+  makeRunner()(
+    {
+      open(url: string) {
+        order.push("open");
+        openedUrl = url;
+        return popupWin;
+      },
+    },
+    { href: "https://gemini.google.com/app/test", hostname: "gemini.google.com" },
+    { language: "en-US" },
+    {
+      title: "Gemini",
+      doctype: null,
+      documentElement: mockRoot,
+      adoptedStyleSheets: [],
+      createTreeWalker: () => ({ nextNode: () => null }),
+    },
+    URL,
+    Blob,
+    TextEncoder,
+    class { serializeToString() { return ""; } },
+    (_name: string, fn: (ev: unknown) => void) => {
+      listeners.push(fn);
+    },
+    () => {},
+    () => 0,
+    (msg: string) => {
+      throw new Error(`Unexpected alert: ${msg}`);
+    },
+  );
+  assert.deepEqual(order, ["open", "serialize"]);
+  const nonce = new URL(openedUrl).searchParams.get("nonce");
+  assert.ok(nonce);
+  assert.equal(listeners.length, 1);
+  listeners[0]!({ source: popupWin, origin: "http://127.0.0.1:23600", data: { type: "markitai:clip-ready", nonce } });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0]!.origin, "http://127.0.0.1:23600");
+  const sent = posted[0]!.msg as Record<string, unknown>;
+  assert.equal(sent.type, "markitai:clip");
+  assert.equal(sent.key, clipKey);
+  assert.equal(sent.url, "https://gemini.google.com/app/test");
+
+  // 3. On a page with DOM body/createElement, bookmarklet shows a floating toast AFTER serializing
+  // and updates it when `/clip` replies with `markitai:clip-done`.
+  const toastNodes: Array<{ id: string; textContent: string; style: Record<string, string>; remove: () => void }> = [];
+  const toastListeners: Array<(ev: unknown) => void> = [];
+  let toastRemoved = false;
+  let toastOpened = "";
+  const toastOrder: string[] = [];
+  const toastDoc = {
+    title: "Gemini",
+    doctype: null,
+    documentElement: {
+      nodeType: 1,
+      tagName: "HTML",
+      childNodes: [],
+      shadowRoot: null,
+      sheet: null,
+      cloneNode() {
+        toastOrder.push("serialize");
+        return {
+          nodeType: 1,
+          tagName: "HTML",
+          querySelector: () => null,
+          outerHTML: "<html><body><p>Clean</p></body></html>",
+        };
+      },
+    },
+    adoptedStyleSheets: [],
+    body: {
+      appendChild(el: { id: string; textContent: string; style: Record<string, string>; remove: () => void }) {
+        toastOrder.push("toast");
+        toastNodes.push(el);
+      },
+    },
+    getElementById: (id: string) => toastNodes.find((n) => n.id === id) ?? null,
+    createTreeWalker: () => ({ nextNode: () => null }),
+    createElement: () => ({ id: "", textContent: "", style: {} as Record<string, string>, remove() { toastRemoved = true; } }),
+  };
+  const toastPopup = { postMessage() {}, focus() {} };
+  makeRunner()(
+    { open(u: string) { toastOpened = u; return toastPopup; } },
+    { href: "https://gemini.google.com/app/deep", hostname: "gemini.google.com" },
+    { language: "zh-CN" },
+    toastDoc,
+    URL,
+    Blob,
+    TextEncoder,
+    class { serializeToString() { return ""; } },
+    (_name: string, fn: (ev: unknown) => void) => { toastListeners.push(fn); },
+    () => { toastRemoved = true; },
+    () => 0,
+    (msg: string) => { throw new Error(`Unexpected alert: ${msg}`); },
+  );
+  assert.deepEqual(toastOrder, ["serialize", "toast"]);
+  assert.equal(toastNodes.length, 1);
+  assert.ok(toastNodes[0]!.textContent.includes("正在发送"), toastNodes[0]!.textContent);
+  const toastNonce = new URL(toastOpened).searchParams.get("nonce");
+  toastListeners[0]!({ source: toastPopup, origin: "http://127.0.0.1:23600", data: { type: "markitai:clip-ready", nonce: toastNonce } });
+  toastListeners[0]!({ source: toastPopup, origin: "http://127.0.0.1:23600", data: { type: "markitai:clip-done", nonce: toastNonce, ok: true } });
+  assert.ok(toastNodes[0]!.textContent.includes("已发送到 Markitai"), toastNodes[0]!.textContent);
+  assert.equal(toastRemoved, true);
+});
+
 test("READONLY_SERIALIZE_EXPR preserves adoptedStyleSheets and nested Shadow DOM without index drift", () => {
   type MockNode = {
     nodeType: number;
@@ -314,4 +497,12 @@ test("READONLY_SERIALIZE_EXPR preserves adoptedStyleSheets and nested Shadow DOM
   // Original live DOM must remain unmutated
   assert.equal(head.childNodes.length, 1);
   assert.equal(outerHost.childNodes.length, 0);
+});
+
+test("buildBookmarkletHtml embeds the Markitai PNG icon in Netscape Bookmark HTML format", () => {
+  const html = buildBookmarkletHtml("http://127.0.0.1:3600", "deadbeef", "剪藏到 Markitai");
+  assert.ok(html.startsWith("<!DOCTYPE NETSCAPE-Bookmark-file-1>"), html);
+  assert.ok(html.includes(`ICON="${MARKITAI_BOOKMARK_ICON_DATA_URL}"`), html);
+  assert.ok(html.includes('HREF="javascript:'), html);
+  assert.ok(html.includes(">剪藏到 Markitai</A>"), html);
 });

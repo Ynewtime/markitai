@@ -153,6 +153,7 @@ char *mw_build_preload_script(const char *open_print) {
         "  } catch {}\n"
         "};\n"
         "if (window.top !== window) return;\n"
+        "try { window.__mwPost = post; } catch {}\n"
         "window.print = () => { window.open(");
     mw_buf_append_json_escaped(&b, open_print ? open_print : "");
     mw_buf_append_str(&b,
@@ -210,6 +211,7 @@ char *mw_build_preload_script_linux(const char *open_print) {
         "  addEventListener(\"wheel\", (e) => { if (e.ctrlKey) e.preventDefault(); }, { capture: true, passive: false });\n"
         "  return;\n"
         "}\n"
+        "try { window.__mwPost = post; } catch {}\n"
         "window.print = () => { window.open(");
     mw_buf_append_json_escaped(&b, open_print ? open_print : "");
     mw_buf_append_str(&b,
@@ -321,6 +323,7 @@ char *mw_build_preload_script_windows(const char *open_print) {
         "  addEventListener(\"wheel\", (e) => { if (e.ctrlKey) e.preventDefault(); }, { capture: true, passive: false });\n"
         "  return;\n"
         "}\n"
+        "try { window.__mwPost = post; } catch {}\n"
         "window.print = () => { window.open(");
     mw_buf_append_json_escaped(&b, open_print ? open_print : "");
     mw_buf_append_str(&b,

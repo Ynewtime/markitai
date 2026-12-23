@@ -15,6 +15,7 @@ import { setUnsaved } from "../lib/unsaved.ts";
 import {
   ApiError,
   fetchBrowserSettings,
+  fetchClipKey,
   fetchConfigDocument,
   installManagedBrowser,
   openAppManagementSettings,
@@ -24,13 +25,13 @@ import {
 import type { BrowserAttachMode, BrowserSettingsStatus, ConfigDocument } from "../api/types.ts";
 import type { Dict } from "../i18n/index.ts";
 import { copyText } from "../lib/clipboard.ts";
-import { buildBookmarkletHref } from "../lib/page-capture.ts";
+import { buildBookmarkletHref, buildBookmarkletHtml } from "../lib/page-capture.ts";
 import { compareLines, foldRows } from "../lib/diff.ts";
 import { jsonProblem } from "../lib/config-text.ts";
 import { shortenPath } from "../lib/format.ts";
 import { editorText, fileText, textLayout } from "../lib/line-endings.ts";
 import { toast } from "../lib/toast.ts";
-import { Icon } from "./icons.tsx";
+import { Icon, Logo } from "./icons.tsx";
 import { JsonHighlight } from "./json-highlight.tsx";
 import { DiffRows } from "./markdown-view.tsx";
 import { StateBlock } from "./state-block.tsx";
@@ -207,11 +208,36 @@ function withSectionField(text: string, section: string, key: string, value: unk
     const root = parsed as Record<string, unknown>;
     const existing = root[section];
     const group = existing && typeof existing === "object" && !Array.isArray(existing) ? { ...(existing as Record<string, unknown>) } : {};
-    group[key] = value;
-    root[section] = group;
+    if (value === undefined) {
+      delete group[key];
+      if (Object.keys(group).length === 0) delete root[section];
+      else root[section] = group;
+    } else {
+      group[key] = value;
+      root[section] = group;
+    }
     return `${JSON.stringify(root, null, 2)}\n`;
   } catch {
     return null;
+  }
+}
+
+const MAC_AUTH_ACK_KEY = "markitai.macAppMgmtAck";
+
+function readMacAuthAck(): string {
+  try {
+    return localStorage.getItem(MAC_AUTH_ACK_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeMacAuthAck(path: string): void {
+  try {
+    if (path) localStorage.setItem(MAC_AUTH_ACK_KEY, path);
+    else localStorage.removeItem(MAC_AUTH_ACK_KEY);
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -269,6 +295,19 @@ function readLlmOnFailure(text: string): LlmFailureMode | "invalid" {
   }
 }
 
+export function parseCostLimitDraft(raw: string): number | null {
+  const trimmed = raw.trim();
+  // Reject blank inputs instead of silently converting empty text to 0 (unlimited).
+  if (!trimmed) return null;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value < 0) return null;
+  if (value === 0) return 0;
+  // Preserve up to micro-dollar (6 decimal) precision matching core's accounting
+  // engine, and reject tiny positive inputs that would round down to 0 (unlimited).
+  const rounded = Math.round(value * 1_000_000) / 1_000_000;
+  return rounded > 0 ? rounded : null;
+}
+
 function readLlmMaxCost(text: string): number | "invalid" {
   const trimmed = text.trim();
   if (!trimmed) return 0;
@@ -315,6 +354,7 @@ export function ConfigSettings({
   scope = "admin",
   retentionEditable = false,
   browserEditable = false,
+  clipInbox = false,
   updateCheck: updateCheckAction = null,
   describe,
   onSaved,
@@ -326,6 +366,8 @@ export function ConfigSettings({
   retentionEditable?: boolean;
   /** Whether the backend exposes `/api/settings/browser*` (`features.browser_settings`). */
   browserEditable?: boolean;
+  /** Whether the backend exposes `/api/clips/*` (`features.clip_inbox`). */
+  clipInbox?: boolean;
   /** Manual update check action for standalone serve or native desktop host. */
   updateCheck?: { checking: boolean; disabled: boolean; title?: string; run: () => void } | null;
   describe: (error: unknown) => { text: string; detail: string };
@@ -346,6 +388,9 @@ export function ConfigSettings({
   const [browserPathDraft, setBrowserPathDraft] = useState("");
   const [installingBrowser, setInstallingBrowser] = useState(false);
   const [openingAuth, setOpeningAuth] = useState(false);
+  const [macAuthAck, setMacAuthAck] = useState<string>(readMacAuthAck);
+  const [clipKey, setClipKey] = useState<string | null>(null);
+  const [clipKeyState, setClipKeyState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const fileBodyId = useId();
   const browserPathId = useId();
   const costInputId = useId();
@@ -371,6 +416,25 @@ export function ConfigSettings({
     );
   };
 
+  const loadClipKey = () => {
+    if (!clipInbox || user) {
+      setClipKey(null);
+      setClipKeyState("idle");
+      return;
+    }
+    setClipKeyState("loading");
+    fetchClipKey().then(
+      (value) => {
+        setClipKey(value.key);
+        setClipKeyState("ready");
+      },
+      () => {
+        setClipKey(null);
+        setClipKeyState("error");
+      },
+    );
+  };
+
   const load = () => {
     setLoadError(null);
     fetchConfigDocument(scope).then(
@@ -388,8 +452,9 @@ export function ConfigSettings({
       (error: unknown) => setLoadError(error),
     );
     loadBrowser();
+    loadClipKey();
   };
-  useLayoutEffect(load, [browserEditable, scope]);
+  useLayoutEffect(load, [browserEditable, clipInbox, scope]);
 
   // The file's text as the server sent it; the editor's text has LF breaks only.
   const raw = doc?.text ?? "";
@@ -478,13 +543,7 @@ export function ConfigSettings({
   const llmMaxCost = useMemo(() => (retentionEditable && !user ? readLlmMaxCost(text) : "invalid"), [retentionEditable, user, text]);
   const pdfSanitize = useMemo(() => (retentionEditable && !user ? readPdfSanitize(text) : "invalid"), [retentionEditable, user, text]);
 
-  const parsedCostDraft = useMemo(() => {
-    const trimmed = costDraft.trim();
-    if (!trimmed) return 0;
-    const value = Number(trimmed);
-    if (!Number.isFinite(value) || value < 0) return null;
-    return Math.round(value * 10000) / 10000;
-  }, [costDraft]);
+  const parsedCostDraft = useMemo(() => parseCostLimitDraft(costDraft), [costDraft]);
 
   const saveGeneralField = async (section: string, key: string, value: unknown) => {
     if (!doc || doc.read_only || saving) return;
@@ -512,7 +571,12 @@ export function ConfigSettings({
       }
       setStage("edit");
       setOpened(new Set());
-      toast({ id: "config-saved", tone: next.restart_required === true ? "warning" : "success", text: next.restart_required === true ? t.configSavedRestart : t.configSaved });
+      const unlimitedCost = section === "llm" && key === "max_cost_per_document_usd" && value === 0;
+      toast({
+        id: "config-saved",
+        tone: next.restart_required === true ? "warning" : "success",
+        text: next.restart_required === true ? t.configSavedRestart : unlimitedCost ? t.configLlmCostUnlimited : t.configSaved,
+      });
       onSaved();
     } catch (error) {
       const stale = error instanceof ApiError && error.status === 409 && (error.reason === "stale_revision" || error.reason === "config_changed");
@@ -527,6 +591,14 @@ export function ConfigSettings({
   const configuredAttach = useMemo(() => (browserEditable && !user ? readBrowserAttach(text) : "invalid"), [browserEditable, user, text]);
   const browserEnvOverride = browser?.configured_source === "env";
   const browserMode: "managed" | "local" = browserModeDraft ?? (typeof configuredBrowser === "string" ? "local" : "managed");
+
+  useEffect(() => {
+    if (!browserEditable || user || browser?.platform !== "macos" || browserMode !== "local") return;
+    // Refresh on focus even after a prior grant so revocations in System Settings are also reflected.
+    const onFocus = () => loadBrowser();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [browserEditable, user, browser?.platform, browserMode]);
 
   const saveBrowserAttach = async (value: BrowserAttachMode) => {
     if (!doc || doc.read_only || saving || configuredAttach === value) return;
@@ -568,14 +640,76 @@ export function ConfigSettings({
     if (ok) toast({ id: "browser-inspect-copied", tone: "success", text: t.configBrowserAttachCopied });
   };
 
+  const clipBookmarkletPending = clipInbox && !user && clipKeyState !== "ready";
   const bookmarkletHref = useMemo(
-    () => (typeof window !== "undefined" ? buildBookmarkletHref(window.location.origin) : "javascript:void(0)"),
-    [],
+    () =>
+      typeof window !== "undefined" && !clipBookmarkletPending
+        ? buildBookmarkletHref(window.location.origin, clipInbox ? clipKey : null)
+        : "javascript:void(0)",
+    [clipInbox, clipKey, clipBookmarkletPending],
   );
 
+  const applyCostLimit = () => {
+    if (parsedCostDraft === null) {
+      toast({ id: "config-cost-invalid", tone: "error", text: t.configLlmCostInvalid });
+      return;
+    }
+    if (parsedCostDraft !== llmMaxCost) {
+      void saveGeneralField("llm", "max_cost_per_document_usd", parsedCostDraft);
+    }
+  };
+
   const copyBookmarklet = async () => {
+    if (clipBookmarkletPending) {
+      if (clipKeyState === "error") loadClipKey();
+      return;
+    }
     const ok = await copyText(bookmarkletHref);
     if (ok) toast({ id: "browser-bookmarklet-copied", tone: "success", text: t.configBookmarkletCopied });
+  };
+
+  const exportBookmarkletHtml = () => {
+    if (typeof window === "undefined") return;
+    if (clipBookmarkletPending) {
+      if (clipKeyState === "error") loadClipKey();
+      return;
+    }
+    const html = buildBookmarkletHtml(window.location.origin, clipInbox ? clipKey : null, t.configBookmarkletLink);
+    const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "markitai-bookmarklet.html";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    toast({ id: "browser-bookmarklet-exported", tone: "success", text: t.configBookmarkletExported });
+  };
+
+  const hintBookmarkletDrag = () => {
+    toast({ id: "browser-bookmarklet-drag", tone: "success", text: t.configBookmarkletDragHint });
+  };
+
+  const ackMacAuth = (targetPath: string) => {
+    setMacAuthAck(targetPath);
+    writeMacAuthAck(targetPath);
+  };
+
+  const recheckMacAuth = async () => {
+    if (!browserEditable || user) return;
+    try {
+      const next = await fetchBrowserSettings();
+      setBrowser(next);
+      setInstallingBrowser(next.installing);
+      if (next.app_management_status === "granted") {
+        toast({ id: "browser-mac-auth-recheck", tone: "success", text: t.configBrowserMacAuthRecheckGranted });
+      } else if (next.app_management_status === "denied") {
+        toast({ id: "browser-mac-auth-recheck", tone: "warning", text: t.configBrowserMacAuthRecheckDenied(next.app_management_host) });
+      }
+    } catch {
+      // Ignore transient network errors; existing state stays visible.
+    }
   };
 
   const saveBrowserPath = async (value: string | null) => {
@@ -605,7 +739,17 @@ export function ConfigSettings({
       }
       setStage("edit");
       setOpened(new Set());
-      toast({ id: "config-saved", tone: next.restart_required === true ? "warning" : "success", text: next.restart_required === true ? t.configSavedRestart : t.configSaved });
+      const matchedApp =
+        normalized !== null
+          ? browser?.detected_apps.find((app) => app.app_path === normalized || app.executable_path === normalized)
+          : undefined;
+      const savedMessage =
+        next.restart_required === true
+          ? t.configSavedRestart
+          : normalized !== null
+            ? t.configBrowserLocalSavedToast(matchedApp?.name ?? shortenPath(normalized))
+            : t.configSaved;
+      toast({ id: "config-saved", tone: next.restart_required === true ? "warning" : "success", text: savedMessage });
       onSaved();
       loadBrowser();
     } catch (error) {
@@ -923,6 +1067,7 @@ export function ConfigSettings({
                   <div class="choice" role="radiogroup" aria-labelledby="config-remote-consent-label">
                     {(
                       [
+                        ["unset", t.configRemoteConsentDefault],
                         ["always", t.configRemoteConsentAlways],
                         ["ask", t.configRemoteConsentAsk],
                         ["never", t.configRemoteConsentNever],
@@ -935,7 +1080,7 @@ export function ConfigSettings({
                         aria-checked={remoteConsent === mode}
                         class={remoteConsent === mode ? "is-on" : undefined}
                         disabled={saving || stage !== "edit" || remoteConsent === "invalid"}
-                        onClick={() => remoteConsent !== mode && void saveGeneralField("fetch", "remote_consent", mode)}
+                        onClick={() => remoteConsent !== mode && void saveGeneralField("fetch", "remote_consent", mode === "unset" ? undefined : mode)}
                       >
                         {label}
                       </button>
@@ -973,51 +1118,44 @@ export function ConfigSettings({
                     <h3 id="config-llm-cost-label">{t.configLlmCostTitle}</h3>
                     <p>{t.configLlmCostDesc}</p>
                   </div>
-                  <div class="config-cost-wrap">
-                    <div class="config-cost-control">
-                      <label class="sr-only" for={costInputId}>
-                        {t.configLlmCostLabel}
-                      </label>
-                      <div class={parsedCostDraft === null ? "config-cost-field is-invalid" : "config-cost-field"}>
-                        <span class="config-cost-prefix" aria-hidden="true">
-                          $
-                        </span>
-                        <input
-                          id={costInputId}
-                          type="number"
-                          min="0"
-                          step="0.1"
-                          inputMode="decimal"
-                          class="config-cost-input"
-                          value={costDraft}
-                          aria-invalid={parsedCostDraft === null || undefined}
-                          disabled={saving || stage !== "edit" || llmMaxCost === "invalid"}
-                          onInput={(event) => {
-                            setCostDraft(event.currentTarget.value);
-                            setFailure(null);
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" && parsedCostDraft !== null && parsedCostDraft !== llmMaxCost) {
-                              event.preventDefault();
-                              void saveGeneralField("llm", "max_cost_per_document_usd", parsedCostDraft);
-                            }
-                          }}
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        class="btn btn-primary config-cost-apply"
-                        disabled={saving || stage !== "edit" || llmMaxCost === "invalid" || parsedCostDraft === null || parsedCostDraft === llmMaxCost}
-                        onClick={() => parsedCostDraft !== null && void saveGeneralField("llm", "max_cost_per_document_usd", parsedCostDraft)}
-                      >
-                        {t.configLlmCostApply}
-                      </button>
+                  <div class="config-cost-control">
+                    <label class="sr-only" for={costInputId}>
+                      {t.configLlmCostLabel}
+                    </label>
+                    <div class={parsedCostDraft === null ? "config-cost-field is-invalid" : "config-cost-field"}>
+                      <span class="config-cost-prefix" aria-hidden="true">
+                        $
+                      </span>
+                      <input
+                        id={costInputId}
+                        type="number"
+                        min="0"
+                        step="1"
+                        inputMode="decimal"
+                        class="config-cost-input"
+                        value={costDraft}
+                        aria-invalid={parsedCostDraft === null || undefined}
+                        disabled={saving || stage !== "edit" || llmMaxCost === "invalid"}
+                        onInput={(event) => {
+                          setCostDraft(event.currentTarget.value);
+                          setFailure(null);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            applyCostLimit();
+                          }
+                        }}
+                      />
                     </div>
-                    {parsedCostDraft === null ? (
-                      <span class="config-cost-hint is-error">{t.configLlmCostInvalid}</span>
-                    ) : llmMaxCost === 0 ? (
-                      <span class="config-cost-hint">{t.configLlmCostUnlimited}</span>
-                    ) : null}
+                    <button
+                      type="button"
+                      class="btn btn-primary config-cost-apply"
+                      disabled={saving || stage !== "edit" || llmMaxCost === "invalid" || parsedCostDraft === llmMaxCost}
+                      onClick={applyCostLimit}
+                    >
+                      {t.configLlmCostApply}
+                    </button>
                   </div>
                 </div>
                 <div class="setting">
@@ -1100,29 +1238,31 @@ export function ConfigSettings({
                           </span>
                         </div>
                       ) : browserMode === "managed" ? (
-                        browser.managed_installed ? (
-                          <div class="config-browser-status is-ready">
-                            <Icon name="Check" size={15} />
-                            <span>
-                              {t.configBrowserReadyManaged}
-                              {browser.managed_path && (
-                                <>
-                                  {" "}
-                                  <code title={browser.managed_path}>{shortenPath(browser.managed_path)}</code>
-                                </>
-                              )}
-                            </span>
+                        browser.managed_installed || (browser.available && browser.source === "system") ? (
+                          <div class="config-browser-managed-row">
+                            <div class="config-browser-status is-ready">
+                              <Icon name="Check" size={15} />
+                              <span>
+                                {browser.managed_installed ? t.configBrowserReadyManaged : t.configBrowserReadySystem}
+                                {(browser.managed_path || browser.executable) && (
+                                  <>
+                                    {" "}
+                                    <code title={browser.managed_path ?? browser.executable ?? undefined}>
+                                      {shortenPath(browser.managed_path ?? browser.executable ?? "")}
+                                    </code>
+                                  </>
+                                )}
+                              </span>
+                            </div>
                           </div>
                         ) : (
                           <div class="config-browser-managed-row">
-                            <div class={browser.available && browser.source === "system" ? "config-browser-status is-ready" : "config-browser-status"}>
-                              <Icon name={browser.available && browser.source === "system" ? "Check" : "Info"} size={15} />
+                            <div class="config-browser-status">
+                              <Icon name="Info" size={15} />
                               <span>
-                                {browser.available && browser.source === "system"
-                                  ? t.configBrowserReadySystem
-                                  : browser.platform === "macos"
-                                    ? t.configBrowserNotInstalledMac
-                                    : t.configBrowserNotInstalled}
+                                {browser.platform === "macos"
+                                  ? t.configBrowserNotInstalledMac
+                                  : t.configBrowserNotInstalled}
                               </span>
                             </div>
                             {browser.can_install_managed && (
@@ -1141,79 +1281,80 @@ export function ConfigSettings({
                         )
                       ) : (
                         <div class="config-browser-local">
-                          {browser.detected_apps.length > 0 && (
-                            <div class="config-browser-apps">
-                              <span class="config-browser-apps-label">{t.configBrowserDetectedApps}</span>
-                              <div class="config-browser-chips">
-                                {browser.detected_apps.map((app) => {
-                                  const active = configuredBrowser === app.app_path || configuredBrowser === app.executable_path;
-                                  return (
-                                    <button
-                                      key={app.app_path}
-                                      type="button"
-                                      class={active ? "btn btn-sm config-browser-chip is-on" : "btn btn-sm config-browser-chip"}
-                                      disabled={saving || stage !== "edit"}
-                                      onClick={() => void saveBrowserPath(app.app_path)}
-                                    >
-                                      {active && <Icon name="Check" size={13} />}
-                                      {app.name}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          )}
-                          <div class="config-browser-input-row">
-                            <label class="sr-only" for={browserPathId}>
-                              {t.configBrowserPathLabel}
-                            </label>
-                            <input
-                              id={browserPathId}
-                              type="text"
-                              class="field config-browser-input"
-                              value={browserPathDraft}
-                              placeholder={browser.platform === "macos" ? t.configBrowserPathPlaceholderMac : t.configBrowserPathPlaceholder}
-                              disabled={saving || stage !== "edit" || configuredBrowser === "invalid"}
-                              onInput={(event) => {
-                                setBrowserPathDraft(event.currentTarget.value);
-                                setFailure(null);
-                              }}
-                              onKeyDown={(event) => {
-                                if (event.key === "Enter") {
-                                  event.preventDefault();
-                                  void saveBrowserPath(browserPathDraft);
+                          <div class="config-browser-local-row">
+                            {browser.detected_apps.length > 1 ? (
+                              <select
+                                class="config-browser-select"
+                                aria-label={t.configBrowserDetectedApps}
+                                value={
+                                  browser.detected_apps.find(
+                                    (app) => browserPathDraft.trim() === app.app_path || browserPathDraft.trim() === app.executable_path,
+                                  )?.app_path ?? "__custom__"
                                 }
-                              }}
-                            />
-                            <button
-                              type="button"
-                              class="btn btn-primary btn-sm"
-                              disabled={
-                                saving ||
-                                stage !== "edit" ||
-                                configuredBrowser === "invalid" ||
-                                !browserPathDraft.trim() ||
-                                browserPathDraft.trim() === configuredBrowser
-                              }
-                              onClick={() => void saveBrowserPath(browserPathDraft)}
-                            >
-                              {t.configBrowserPathApply}
-                            </button>
-                          </div>
-                          {browser.available && browser.configured_source === "config" && !browser.problem && (
-                            <div class="config-browser-status is-ready">
-                              <Icon name="Check" size={15} />
-                              <span>
-                                {t.configBrowserReadyLocal}
-                                {browser.executable && (
-                                  <>
-                                    {" "}
-                                    <code title={browser.executable}>{shortenPath(browser.executable)}</code>
-                                  </>
-                                )}
-                              </span>
+                                disabled={saving || stage !== "edit" || configuredBrowser === "invalid"}
+                                onChange={(event) => {
+                                  const picked = event.currentTarget.value;
+                                  if (picked !== "__custom__") void saveBrowserPath(picked);
+                                }}
+                              >
+                                {browser.detected_apps.map((app) => (
+                                  <option key={app.app_path} value={app.app_path}>
+                                    {app.name}
+                                  </option>
+                                ))}
+                                <option value="__custom__">{t.configBrowserCustomOption}</option>
+                              </select>
+                            ) : browser.detected_apps.length === 1 &&
+                              browserPathDraft.trim() !== browser.detected_apps[0]!.app_path &&
+                              browserPathDraft.trim() !== browser.detected_apps[0]!.executable_path ? (
+                              <button
+                                type="button"
+                                class="btn config-browser-chip"
+                                title={browser.detected_apps[0]!.app_path}
+                                disabled={saving || stage !== "edit"}
+                                onClick={() => void saveBrowserPath(browser.detected_apps[0]!.app_path)}
+                              >
+                                {t.configBrowserUseDetected(browser.detected_apps[0]!.name)}
+                              </button>
+                            ) : null}
+                            <div class="config-browser-input-row">
+                              <label class="sr-only" for={browserPathId}>
+                                {t.configBrowserPathLabel}
+                              </label>
+                              <input
+                                id={browserPathId}
+                                type="text"
+                                class="config-browser-input"
+                                value={browserPathDraft}
+                                placeholder={browser.platform === "macos" ? t.configBrowserPathPlaceholderMac : t.configBrowserPathPlaceholder}
+                                disabled={saving || stage !== "edit" || configuredBrowser === "invalid"}
+                                onInput={(event) => {
+                                  setBrowserPathDraft(event.currentTarget.value);
+                                  setFailure(null);
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter") {
+                                    event.preventDefault();
+                                    void saveBrowserPath(browserPathDraft);
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                class="btn btn-primary config-browser-apply"
+                                disabled={
+                                  saving ||
+                                  stage !== "edit" ||
+                                  configuredBrowser === "invalid" ||
+                                  !browserPathDraft.trim() ||
+                                  browserPathDraft.trim() === configuredBrowser
+                                }
+                                onClick={() => void saveBrowserPath(browserPathDraft)}
+                              >
+                                {t.configBrowserPathApply}
+                              </button>
                             </div>
-                          )}
+                          </div>
                         </div>
                       )}
                       {browser.problem && (
@@ -1224,29 +1365,56 @@ export function ConfigSettings({
                           </span>
                         </p>
                       )}
-                      {browser.platform === "macos" &&
-                        (browser.app_management_required ||
-                          (browserMode === "local" && (looksLikeMacAppBundle(browserPathDraft) || looksLikeMacAppBundle(typeof configuredBrowser === "string" ? configuredBrowser : null)))) && (
-                          <div class="config-browser-auth">
+                      {(() => {
+                        const macTarget = (browserPathDraft.trim() || (typeof configuredBrowser === "string" ? configuredBrowser : "")).trim();
+                        const targetsMacApp =
+                          browser.platform === "macos" &&
+                          (browser.is_app_bundle ||
+                            (browserMode === "local" && (looksLikeMacAppBundle(browserPathDraft) || looksLikeMacAppBundle(typeof configuredBrowser === "string" ? configuredBrowser : null))));
+                        if (!targetsMacApp) return null;
+                        const macStatus = browser.app_management_status;
+                        if (macStatus === "granted" && !browser.problem) return null;
+                        const knownDenied = macStatus === "denied";
+                        const acked = !knownDenied && !browser.problem && Boolean(macTarget) && macAuthAck === macTarget;
+                        if (acked) return null;
+                        return (
+                          <div class={browser.problem ? "config-browser-auth is-warn" : "config-browser-auth"}>
                             <div class="config-browser-auth-copy">
                               <p class="config-browser-auth-title">
-                                <Icon name="Warning" size={14} />
-                                {t.configBrowserMacAuthTitle}
+                                <Icon name={browser.problem ? "Warning" : "Info"} size={14} />
+                                {knownDenied ? t.configBrowserMacAuthDeniedTitle : t.configBrowserMacAuthTitle}
                               </p>
-                              <p class="config-browser-auth-desc">{t.configBrowserMacAuthDesc}</p>
+                              <p class="config-browser-auth-desc">
+                                {knownDenied ? t.configBrowserMacAuthDeniedDesc(browser.app_management_host) : t.configBrowserMacAuthDesc}
+                              </p>
                             </div>
-                            {browser.can_open_app_management && (
-                              <button
-                                type="button"
-                                class="btn btn-sm"
-                                disabled={openingAuth}
-                                onClick={() => void handleOpenAppManagement()}
-                              >
-                                {t.configBrowserMacAuthBtn}
-                              </button>
-                            )}
-                        </div>
-                      )}
+                            <div class="config-browser-auth-actions">
+                              {knownDenied ? (
+                                <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckMacAuth()}>
+                                  {t.configBrowserAttachRefresh}
+                                </button>
+                              ) : (
+                                !browser.problem &&
+                                macTarget && (
+                                  <button type="button" class="btn btn-sm" onClick={() => ackMacAuth(macTarget)}>
+                                    {t.configBrowserMacAuthAck}
+                                  </button>
+                                )
+                              )}
+                              {browser.can_open_app_management && (
+                                <button
+                                  type="button"
+                                  class="btn btn-sm"
+                                  disabled={openingAuth}
+                                  onClick={() => void handleOpenAppManagement()}
+                                >
+                                  {t.configBrowserMacAuthBtn}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                   </div>
@@ -1298,16 +1466,16 @@ export function ConfigSettings({
                               <span>{t.configBrowserAttachNotFound}</span>
                             </div>
                           )}
-                          <div class="config-browser-attach-actions">
-                            {(!browser.live_browsers || browser.live_browsers.length === 0) && (
+                          {(!browser.live_browsers || browser.live_browsers.length === 0) && (
+                            <div class="config-browser-attach-actions">
                               <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
                                 {t.configBrowserAttachCopyUrl}
                               </button>
-                            )}
-                            <button type="button" class="btn btn-sm" disabled={saving} onClick={() => loadBrowser()}>
-                              {t.configBrowserAttachRefresh}
-                            </button>
-                          </div>
+                              <button type="button" class="btn btn-sm" disabled={saving} onClick={() => loadBrowser()}>
+                                {t.configBrowserAttachRefresh}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </>
@@ -1323,15 +1491,29 @@ export function ConfigSettings({
                 <a
                   class="btn btn-sm config-bookmarklet-link"
                   href={bookmarkletHref}
-                  draggable
+                  draggable={!clipBookmarkletPending}
+                  aria-disabled={clipBookmarkletPending || undefined}
+                  title={t.configBookmarkletDragHint}
                   onClick={(event) => {
                     event.preventDefault();
-                    void copyBookmarklet();
+                    if (clipKeyState === "error") loadClipKey();
+                    else if (!clipBookmarkletPending) hintBookmarkletDrag();
                   }}
                 >
-                  {t.configBookmarkletLink}
+                  <Logo size={14} />
+                  <span>{t.configBookmarkletLink}</span>
                 </a>
-                <button type="button" class="btn btn-sm" onClick={() => void copyBookmarklet()}>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={clipKeyState === "loading"}
+                  onClick={exportBookmarkletHtml}
+                  title={t.configBookmarkletExportHint}
+                >
+                  <Icon name="DownloadSimple" size={14} />
+                  {t.configBookmarkletExport}
+                </button>
+                <button type="button" class="btn btn-sm" disabled={clipKeyState === "loading"} onClick={() => void copyBookmarklet()}>
                   {t.configBookmarkletCopy}
                 </button>
               </div>

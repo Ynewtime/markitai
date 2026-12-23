@@ -14,6 +14,7 @@ macro_rules! api_routes {
 }
 
 mod access;
+mod clips;
 mod convert_defaults;
 mod documents;
 mod drain;
@@ -83,13 +84,19 @@ struct State {
     persistence_failed: AtomicBool,
     shutdown: watch::Sender<bool>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// The access token; `None` with `--no-auth`, which never changes. The
-    /// web workbench may replace it (`POST /api/access-token/regenerate`).
-    token: RwLock<Option<String>>,
+    /// The access token and its provenance; `None` with `--no-auth`, which
+    /// never changes. The web workbench may replace it (`POST /api/access-token/regenerate`).
+    token: RwLock<Option<security::AdminToken>>,
+    /// Serializes `POST /api/access-token/regenerate` so disk persistence and
+    /// in-memory publication never diverge.
+    token_rotation: tokio::sync::Mutex<()>,
     /// Counts token replacements; open event streams end when it changes.
     token_generation: watch::Sender<u64>,
     /// Whether the startup token came from `MARKITAI_SERVE_TOKEN`.
     token_from_environment: bool,
+    /// Persistent admin token path (`<serve>/admin-token`, mode 0600) when the
+    /// server manages its own interactive access code across restarts.
+    admin_token_path: Option<PathBuf>,
     /// Started by an app that holds the token and updates the program
     /// (`--supervised`).
     supervised: bool,
@@ -104,6 +111,10 @@ struct State {
     users: settings::Users,
     /// Updating from the workbench and restarting (`update.rs`).
     update: update::Update,
+    /// Scoped bookmarklet clip inbox (`clips.rs`).
+    clips: clips::ClipInbox,
+    /// Per-IP failed authentication rate limiter (`security.rs`).
+    auth_failures: security::AuthRateLimiter,
 }
 
 api_routes! {
@@ -142,8 +153,16 @@ api_routes! {
 }
 
 impl State {
-    /// The current access token; `None` with `--no-auth`.
+    /// The current access token string; `None` with `--no-auth`.
     fn token(&self) -> Option<String> {
+        self.token
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|token| token.value.clone())
+    }
+    /// The current admin token with its provenance (`short_code` flag).
+    fn admin_token(&self) -> Option<security::AdminToken> {
         self.token
             .read()
             .unwrap_or_else(|error| error.into_inner())
@@ -190,6 +209,7 @@ fn api_table() -> Vec<(&'static str, &'static str)> {
         convert_defaults::ROUTES,
         update::ROUTES,
         update::control_routes::ROUTES,
+        clips::ROUTES,
     ]
     .concat()
 }
@@ -577,17 +597,36 @@ async fn serve(
     let token_from_environment = !options.no_auth
         && configured.is_some()
         && (handover.token.is_none() || handover.token == configured);
-    // A restarted server keeps the token the one before it had.
+    let admin_token_path = (!options.no_auth && !options.supervised && configured.is_none())
+        .then(|| serve_home.join("admin-token"));
+    // A restarted server keeps its token: first an in-place handover token,
+    // then `MARKITAI_SERVE_TOKEN`, otherwise the owner-only persisted short
+    // access code under `<serve>/admin-token` so local dev & LAN tabs never
+    // have to re-copy a new URL after every restart.
     let token = if options.no_auth {
         None
+    } else if let Some(handed) = handover.token.clone() {
+        let short_code =
+            !token_from_environment && !options.supervised && security::is_short_token(&handed);
+        Some(security::AdminToken {
+            value: handed,
+            short_code,
+        })
+    } else if let Some(env_token) = configured {
+        Some(security::AdminToken {
+            value: env_token,
+            short_code: false,
+        })
+    } else if options.supervised {
+        Some(security::AdminToken {
+            value: security::new_token(),
+            short_code: false,
+        })
     } else {
-        Some(
-            handover
-                .token
-                .clone()
-                .or(configured)
-                .unwrap_or_else(security::new_token),
-        )
+        Some(security::AdminToken {
+            value: security::load_or_create_admin_token(&serve_home),
+            short_code: true,
+        })
     };
     let allowed_hosts = options
         .allowed_host
@@ -657,8 +696,10 @@ async fn serve(
         shutdown,
         tasks: Mutex::new(Vec::new()),
         token: RwLock::new(token),
+        token_rotation: tokio::sync::Mutex::new(()),
         token_generation: watch::channel(0).0,
         token_from_environment,
+        admin_token_path,
         supervised: options.supervised,
         address: OnceLock::new(),
         allowed_hosts,
@@ -667,6 +708,8 @@ async fn serve(
         access,
         users: settings::Users::new(serve_home.join("user-models")),
         update,
+        clips: clips::ClipInbox::load(&serve_home),
+        auth_failures: security::AuthRateLimiter::default(),
     });
     state.users.check_formats()?;
     // The models of tokens revoked while the server was not running; with
@@ -714,6 +757,7 @@ async fn serve(
         None
     };
     retention::start(&state);
+    clips::start_purge(&state);
     let router = router_with_gate(&state, rehydrate_gate);
     let _ = state.address.set(address);
     // Ready: the new version of an update stays, the old files go (unless
@@ -857,6 +901,7 @@ fn router_with_gate(state: &Arc<State>, rehydrate_gate: Option<watch::Receiver<b
         .merge(providers::routes())
         .merge(convert_defaults::routes())
         .merge(api_routes())
+        .merge(clips::api_routes())
         .merge(update::control_routes::api_routes());
     if state.update.web {
         router = router.merge(update::api_routes());

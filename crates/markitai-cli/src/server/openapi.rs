@@ -193,6 +193,7 @@ mod tests {
             .collect();
         let sources = [
             include_str!("access.rs"),
+            include_str!("clips.rs"),
             include_str!("http.rs"),
             include_str!("files.rs"),
             include_str!("jobs.rs"),

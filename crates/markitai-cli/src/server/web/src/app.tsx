@@ -3,8 +3,9 @@
 // keeps the selected item and the open preview in its address, so reloads and
 // Back return to them. Notices sit in the page, never over its buttons.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiError, clearPrimed, documentPath, fetchBlob, fetchCapabilities, fetchOriginal, filePath, itemArchivePath, NetworkError, NoAnswerError, primeBoot, setItemAssets, setTicketDownloads } from "./api/client.ts";
-import { setToken } from "./api/token.ts";
+import { ApiError, claimClip, clearPrimed, documentPath, fetchBlob, fetchCapabilities, fetchOriginal, filePath, itemArchivePath, NetworkError, NoAnswerError, openClipStream, primeBoot, setItemAssets, setTicketDownloads } from "./api/client.ts";
+import { EventStream, ReconnectBackoff } from "./api/events.ts";
+import { confirmTokenPersistence, onTokenRotated, setToken } from "./api/token.ts";
 import type { Capabilities, ConvertDefaultsView, JobOptions } from "./api/types.ts";
 import { CloudflareDialog } from "./components/cloudflare-dialog.tsx";
 import { ConvertPage } from "./components/convert-page.tsx";
@@ -42,7 +43,7 @@ import { canRetry, waitingJobs, type SessionItem } from "./lib/session.ts";
 import { hasUnsaved } from "./lib/unsaved.ts";
 import { checkText, checkTitle, notesFor } from "./lib/update.ts";
 import { hasDesktopUpdateBridge, resolveDesktopUpdateEvent, triggerDesktopCheck, triggerDesktopInstall, triggerDesktopRestart } from "./lib/desktop-update.ts";
-import { isDesktopRelayAvailable, openDesktopRelay, packageCapturedHtml, parseCapturePayload } from "./lib/page-capture.ts";
+import { focusDesktopWindow, isDesktopRelayAvailable, openDesktopRelay, packageCapturedHtml, parseCapturePayload } from "./lib/page-capture.ts";
 import { parseUrls } from "./lib/urls.ts";
 
 const DEFAULT_DOCS = "https://markitai.dev";
@@ -199,24 +200,59 @@ export function App() {
   const [caps, setCaps] = useState<Capabilities | null>(null);
   const versionInfo = useMemo(() => versionLine(caps), [caps]);
   const [unauthorized, setUnauthorized] = useState(false);
-  const refreshCaps = useCallback(() => {
-    fetchCapabilities().then(
+  const [authThrottled, setAuthThrottled] = useState<number | null>(null);
+  const refreshCaps = useCallback((): Promise<"ok" | "unauthorized" | "throttled" | "error"> => {
+    return fetchCapabilities().then(
       (value) => {
+        confirmTokenPersistence();
         setItemAssets(value.features?.item_assets === true);
         setTicketDownloads(value.features?.download_tickets === true);
         setCaps(value);
         setUnauthorized(false);
+        setAuthThrottled(null);
+        return "ok" as const;
       },
       (error: unknown) => {
-        if (error instanceof ApiError && error.status === 401) setUnauthorized(true);
+        if (error instanceof ApiError && error.status === 401) {
+          setUnauthorized(true);
+          setAuthThrottled(null);
+          return "unauthorized" as const;
+        }
+        if (error instanceof ApiError && error.status === 429 && error.reason === "auth_rate_limited") {
+          setUnauthorized(true);
+          setAuthThrottled(error.retryAfter ?? 60);
+          return "throttled" as const;
+        }
+        return "error" as const;
       },
     );
   }, []);
   useLayoutEffect(() => {
-    const onUnauthorized = () => setUnauthorized(true);
+    const onUnauthorized = () => {
+      setUnauthorized(true);
+      setAuthThrottled(null);
+    };
+    const onRateLimited = (event: Event) => {
+      const detail = (event as CustomEvent<{ retryAfter?: number | null }>).detail;
+      setUnauthorized(true);
+      setAuthThrottled(detail?.retryAfter ?? 60);
+    };
     window.addEventListener("markitai:unauthorized", onUnauthorized);
-    return () => window.removeEventListener("markitai:unauthorized", onUnauthorized);
-  }, []);
+    window.addEventListener("markitai:rate-limited", onRateLimited);
+    const stopRotated = onTokenRotated(() => {
+      invalidateOriginalStore();
+      setUnauthorized(false);
+      setAuthThrottled(null);
+      void refreshCaps();
+      void conversionsRef.current.refresh();
+      void conversionsRef.current.retryRestore();
+    });
+    return () => {
+      window.removeEventListener("markitai:unauthorized", onUnauthorized);
+      window.removeEventListener("markitai:rate-limited", onRateLimited);
+      stopRotated();
+    };
+  }, [refreshCaps]);
   const llmReady = caps?.llm.routable === true;
   const maxItems = caps?.limits.max_job_items ?? 1000;
   const presets = caps?.preset_options;
@@ -303,7 +339,9 @@ export function App() {
   });
   // Run after `useConnectivity` and `onUnauthorized` attach their synchronous
   // layout-phase listeners so an immediate boot-time failure cannot be missed.
-  useLayoutEffect(refreshCaps, [refreshCaps]);
+  useLayoutEffect(() => {
+    void refreshCaps();
+  }, [refreshCaps]);
   // An unreachable server is a lasting condition, not a notice: the list's panel
   // says it when nothing could be loaded, and a failed action says it in its
   // conversion's inspector. The connectivity hook asks again every few seconds.
@@ -491,7 +529,7 @@ export function App() {
   const stagedRef = useRef(staged);
   stagedRef.current = staged;
   const submitFiles = useCallback(
-    (files: File[], folder?: { hidden: number; unreadable: number; truncated: boolean; folder?: boolean; name?: string }): number => {
+    (files: File[], folder?: { hidden: number; unreadable: number; truncated: boolean; folder?: boolean; name?: string }, stayOnPage = false): number => {
       dismiss("input");
       conversionsRef.current.clearSubmitError();
       const notes: string[] = [];
@@ -516,8 +554,9 @@ export function App() {
       setStaged(next);
       if (added > 0) {
         setPickedAt(Date.now());
-        // The staged list and its Convert button live on the Convert page.
-        if (routeRef.current.view !== "convert") navigate({ view: "convert" });
+        // The staged list and its Convert button live on the Convert page,
+        // unless the caller preserves unsaved edits on the current route.
+        if (!stayOnPage && routeRef.current.view !== "convert") navigate({ view: "convert" });
       }
       return added;
     },
@@ -528,33 +567,128 @@ export function App() {
   const submitFolder = useCallback((files: File[], hidden: number) => submitFiles(files, { hidden, unreadable: 0, truncated: false, folder: true }), [submitFiles]);
   const submitWalked = useCallback((walked: Walked) => submitFiles(walked.files, walked), [submitFiles]);
 
+  // Shared staging helper for all page captures (Desktop relay, SSE clip inbox,
+  // pending `?clip=<id>` claim, and legacy `/?relay=1` bookmarklet): never auto-submits,
+  // only stages into Convert and preserves unsaved Settings/Config edits by offering a
+  // toast button instead of navigating away and discarding the draft.
+  const stageCapturedPage = useCallback((raw: unknown, requireType: boolean, focusWindow = false): boolean => {
+    const captured = parseCapturePayload(raw, requireType);
+    if (!captured) {
+      toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
+      return false;
+    }
+    const packed = packageCapturedHtml(captured.html, captured.url, captured.title);
+    if (!packed) {
+      toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
+      return false;
+    }
+    const preserveUnsaved = routeRef.current.view !== "convert" && hasUnsaved();
+    if (submitFilesRef.current([packed.file], undefined, preserveUnsaved) > 0) {
+      const words = dicts[localeRef.current];
+      toast({
+        id: "relay-staged",
+        tone: "success",
+        text: words.relayStagedToast,
+        action: preserveUnsaved ? { label: words.navConvert, run: () => navigate({ view: "convert" }) } : undefined,
+      });
+      if (focusWindow) focusDesktopWindow();
+      return true;
+    }
+    return false;
+  }, [navigate]);
+
   // Desktop native relay window: stage the captured HTML into the Convert queue
   // instead of auto-submitting, so private logged-in content is never sent to a
   // cloud LLM without explicit user confirmation.
   useEffect(() => {
     if (!isDesktopRelayAvailable()) return;
     const onDesktopCapture = (event: Event) => {
-      const detail = (event as CustomEvent<unknown>).detail;
-      const captured = parseCapturePayload(detail, false);
-      if (!captured) {
-        toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
-        return;
-      }
-      const packed = packageCapturedHtml(captured.html, captured.url, captured.title);
-      if (!packed) {
-        toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
-        return;
-      }
-      if (submitFilesRef.current([packed.file]) > 0) {
-        toast({ id: "relay-staged", tone: "success", text: dicts[localeRef.current].relayStagedToast });
-      }
+      stageCapturedPage((event as CustomEvent<unknown>).detail, false, true);
     };
     window.addEventListener("markitai:desktop-capture", onDesktopCapture);
     return () => window.removeEventListener("markitai:desktop-capture", onDesktopCapture);
-  }, []);
+  }, [stageCapturedPage]);
 
-  // Zero-install Bookmarklet relay (`/?relay=1&nonce=...`): verify opener + nonce +
-  // origin binding and stage the captured HTML into the Convert dropzone.
+  // Scoped Clip Inbox (v1.34): subscribe to lightweight `{ id }` notifications over SSE,
+  // atomically claim the single stored capture (so multiple open admin tabs never stage
+  // duplicates), and reconnect with backoff if the stream is temporarily refused.
+  const clipInboxEnabled = caps !== null && role === "admin" && caps.features?.clip_inbox === true;
+  useEffect(() => {
+    if (!clipInboxEnabled) return;
+    let active = true;
+    let stream: EventStream | null = null;
+    const backoff = new ReconnectBackoff();
+    const connect = () => {
+      if (!active) return;
+      stream?.close();
+      const next = openClipStream();
+      stream = next;
+      next.addEventListener("open", () => {
+        backoff.reset("clips");
+      });
+      next.addEventListener("clip", (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as { id?: unknown; html?: unknown };
+          if (typeof parsed.id === "string" && parsed.id && typeof parsed.html !== "string") {
+            void claimClip(parsed.id).then(
+              (clip) => {
+                if (active) stageCapturedPage(clip, false, true);
+              },
+              (error: unknown) => {
+                // A sibling admin tab already claimed this capture first.
+                if (error instanceof ApiError && (error.status === 404 || error.reason === "clip_not_found")) return;
+                toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
+              },
+            );
+            return;
+          }
+          stageCapturedPage(parsed, false, true);
+        } catch {
+          toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
+        }
+      });
+      next.addEventListener("error", () => {
+        if (!active || next !== stream) return;
+        if (next.readyState === EventStream.CLOSED) {
+          backoff.schedule("clips", connect);
+        }
+      });
+    };
+    connect();
+    return () => {
+      active = false;
+      backoff.clear();
+      stream?.close();
+      stream = null;
+    };
+  }, [clipInboxEnabled, stageCapturedPage]);
+
+  // Pending bookmarklet clip claim (`/?clip=<id>`): once authenticated on a backend with `clip_inbox`,
+  // claim the queued capture and stage it into Convert.
+  useEffect(() => {
+    if (!clipInboxEnabled || typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const clipId = (params.get("clip") ?? "").trim();
+    if (!clipId) return;
+    try {
+      params.delete("clip");
+      const query = params.toString();
+      window.history.replaceState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
+    } catch {
+      // ignore history errors
+    }
+    claimClip(clipId).then(
+      (clip) => {
+        stageCapturedPage(clip, false, true);
+      },
+      () => {
+        toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
+      },
+    );
+  }, [clipInboxEnabled, stageCapturedPage]);
+
+  // Legacy Bookmarklet relay (`/?relay=1&nonce=...`, used on backends without `clip_inbox`):
+  // verify opener + nonce + origin binding and stage the captured HTML into the Convert dropzone.
   useEffect(() => {
     if (typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
@@ -586,14 +720,7 @@ export function App() {
         return;
       }
       window.removeEventListener("message", onMessage);
-      const packed = packageCapturedHtml(captured.html, captured.url, captured.title);
-      if (!packed) {
-        toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
-        return;
-      }
-      if (submitFilesRef.current([packed.file]) > 0) {
-        toast({ id: "relay-staged", tone: "success", text: dicts[localeRef.current].relayStagedToast });
-      }
+      stageCapturedPage(captured, false, false);
     };
     window.addEventListener("message", onMessage);
     try {
@@ -606,7 +733,7 @@ export function App() {
       window.clearTimeout(timer);
       window.removeEventListener("message", onMessage);
     };
-  }, []);
+  }, [stageCapturedPage]);
 
   const submitUrls = useCallback(
     async (text: string) => {
@@ -1266,10 +1393,21 @@ export function App() {
     ? { icon: "LinkBreak", title: t.goneTitle, text: retentionDays ? t.goneTextDays(retentionDays) : t.goneText, secondary: { label: t.showAllConversions, run: () => setGone(false) } }
     : null;
   // The saved conversions cannot be listed: why, and the way on.
+  const rateLimitMessage =
+    authThrottled !== null
+      ? `${apiErrorText(locale, { reason: "auth_rate_limited" })?.text ?? t.accessRefused}${authThrottled > 0 ? ` (${authThrottled}s)` : ""}`
+      : null;
   const blocked: PanelState | null = unauthorized
-    ? { icon: "Key", title: t.tokenNeededTitle, text: t.listNeedsToken, primary: { label: t.enterToken, run: () => setTokenOpen(true) } }
+    ? rateLimitMessage !== null
+      ? {
+          icon: "Key",
+          title: t.tokenNeededTitle,
+          text: rateLimitMessage,
+          primary: { label: t.tryNow, run: () => void refreshCaps() },
+        }
+      : { icon: "Key", title: t.tokenNeededTitle, text: t.listNeedsToken, primary: { label: t.enterToken, run: () => setTokenOpen(true) } }
     : offline
-      ? { icon: "Plugs", title: t.serverDownTitle, text: t.serverDownText, secondary: { label: t.tryNow, run: refreshCaps } }
+      ? { icon: "Plugs", title: t.serverDownTitle, text: t.serverDownText, secondary: { label: t.tryNow, run: () => void refreshCaps() } }
       : conversions.loadError
         ? { icon: "WarningCircle", title: t.listBlockedTitle, text: t.listLoadFailed, secondary: { label: t.retryLoad, run: () => void conversions.refresh() }, tone: "error" }
         : null;
@@ -1442,6 +1580,7 @@ export function App() {
               scope={role === "user" ? "user" : "admin"}
               retentionEditable={caps?.implementation === "rust"}
               browserEditable={role === "admin" && features?.browser_settings === true}
+              clipInbox={role === "admin" && features?.clip_inbox === true}
               updateCheck={
                 role !== "admin"
                   ? null
@@ -1515,15 +1654,19 @@ export function App() {
               t={t}
               locale={locale}
               unauthorized={unauthorized}
+              authThrottled={authThrottled}
               canRegenerate={features?.token_regenerate === true}
               userTokens={features?.user_tokens === true && role === "admin" && !unauthorized}
               describe={describe}
-              onToken={() => {
-                setUnauthorized(false);
+              onToken={async () => {
+                invalidateOriginalStore();
                 conversions.clearSubmitError();
-                refreshCaps();
-                void conversions.refresh();
-                void conversions.retryRestore();
+                const status = await refreshCaps();
+                if (status === "ok") {
+                  void conversions.refresh();
+                  void conversions.retryRestore();
+                }
+                return status;
               }}
             />
           </div>
@@ -1588,10 +1731,14 @@ export function App() {
             invalidateOriginalStore();
             setTokenOpen(false);
             setUnauthorized(false);
+            setAuthThrottled(null);
             conversions.clearSubmitError();
-            refreshCaps();
-            void conversions.refresh();
-            void conversions.retryRestore();
+            void refreshCaps().then((status) => {
+              if (status === "ok") {
+                void conversions.refresh();
+                void conversions.retryRestore();
+              }
+            });
           }}
         />
       )}

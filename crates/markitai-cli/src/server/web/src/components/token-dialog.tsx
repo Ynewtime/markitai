@@ -1,5 +1,6 @@
-// The access token, for a remote visitor whose link lost it. It is kept for
-// this tab only and sent as a Bearer header.
+// The access token dialog for signing in to a protected service. Credentials
+// are kept in per-tab sessionStorage and persisted in same-origin localStorage
+// only after server confirmation, sent via the Authorization: Bearer header.
 import { useRef, useState } from "preact/hooks";
 import { useModal } from "../hooks/use-modal.ts";
 import type { Dict } from "../i18n/index.ts";

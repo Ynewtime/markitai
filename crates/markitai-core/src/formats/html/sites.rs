@@ -190,7 +190,7 @@ fn web_address(value: &str) -> Option<Url> {
 
 /// The address in a `saved from url=(0043)https://...` comment, as Chrome,
 /// Firefox's "Save Page As" and SingleFile write it.
-fn saved_from(comment: &str) -> Option<Url> {
+pub(super) fn saved_from(comment: &str) -> Option<Url> {
     let lower = comment.to_ascii_lowercase();
     let at = lower.find("saved from url=")? + "saved from url=".len();
     let rest = comment[at..].trim_start();
@@ -312,6 +312,7 @@ impl SiteSignals {
                     "ytd-watch-flexy" => s.youtube_watch = true,
                     "shreddit-post" => s.shreddit = true,
                     "user-query" if in_gemini_container => s.gemini = true,
+                    "deep-research-immersive-panel" | "extended-response-panel" => s.gemini = true,
                     _ => {}
                 }
             }
@@ -712,6 +713,31 @@ impl SiteSignals {
     }
 }
 
+/// Recover a page's authoritative source URL from a `saved from url=` comment
+/// or `<base href="...">` when an `.html` file is converted locally without an
+/// explicit `base_url`.
+pub(super) fn head_source_url(document: &Html) -> Option<Url> {
+    let mut base_href: Option<Url> = None;
+    for node in document.tree.nodes() {
+        match node.value() {
+            Node::Comment(comment) => {
+                if let Some(url) = saved_from(comment) {
+                    return Some(url);
+                }
+            }
+            Node::Element(element) => match element.name() {
+                "body" => break,
+                "base" if base_href.is_none() => {
+                    base_href = element.attribute("href").and_then(web_address);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    base_href
+}
+
 /// Collect the addresses declared in the head (and comments before `<body>`).
 fn head_addresses(document: &Html) -> Vec<Url> {
     let mut addresses = Vec::new();
@@ -1006,6 +1032,7 @@ enum Dialect {
     Cnblogs,
     Bilibili,
     ChatGpt,
+    Gemini,
     Grok,
     Discourse,
     Medium,
@@ -1397,10 +1424,76 @@ impl Cleaner {
             }
             Dialect::ChatGpt => {
                 (matches!(name, "h4" | "h5" | "h6") && has_class(element, "sr-only"))
+                    || has_class(element, "sr-only")
+                    || has_class(element, "visually-hidden")
                     || (name == "span" && element.value().attribute("data-state") == Some("closed"))
+                    || matches!(
+                        element.value().attribute("role"),
+                        Some("toolbar" | "menubar" | "menu")
+                    )
+                    || element
+                        .value()
+                        .attribute("data-testid")
+                        .is_some_and(|id| id.contains("action-button") || id == "thinking-block")
+            }
+            Dialect::Gemini => {
+                has_class(element, "cdk-visually-hidden")
+                    || has_class(element, "sr-only")
+                    || has_class(element, "visually-hidden")
+                    || matches!(
+                        name,
+                        "mat-toolbar"
+                            | "deep-research-header"
+                            | "immersive-panel-header"
+                            | "source-footnote"
+                            | "source-inline-chip"
+                            | "sources-carousel-inline"
+                            | "sources-carousel"
+                            | "deep-research-confirmation-widget"
+                            | "research-plan"
+                            | "deep-research-plan"
+                            | "research-steps"
+                            | "confirmation-card"
+                            | "immersive-entry-chip"
+                            | "deep-research-entry-chip"
+                            | "extended-response-entry-chip"
+                            | "gem-processing-card"
+                            | "deep-research-source-lists"
+                            | "thinking-panel"
+                            | "thinking-panel-skeleton-loader"
+                            | "toc-menu"
+                            | "canvas-create-button"
+                            | "immersive-content-actions"
+                            | "tts-control"
+                            | "feedback-buttons"
+                            | "message-actions"
+                            | "model-thoughts"
+                    )
+                    || matches!(
+                        element.value().attribute("role"),
+                        Some("toolbar" | "menubar" | "menu")
+                    )
+                    || has_class(element, "immersive-panel-toolbar")
+                    || has_class(element, "panel-header")
+                    || has_class(element, "toolbar-container")
+                    || has_class(element, "toc-container")
+                    || has_class(element, "table-of-contents")
+                    || has_class(element, "source-chip-container")
+                    || has_class(element, "citation-chip")
+                    || has_class(element, "action-buttons")
             }
             Dialect::Grok => {
-                has_class(element, "bg-surface-base") && has_class(element, "border-border-l1")
+                (has_class(element, "bg-surface-base") && has_class(element, "border-border-l1"))
+                    || has_class(element, "sr-only")
+                    || has_class(element, "visually-hidden")
+                    || matches!(
+                        element.value().attribute("role"),
+                        Some("toolbar" | "menubar" | "menu")
+                    )
+                    || element
+                        .value()
+                        .attribute("data-testid")
+                        .is_some_and(|id| id.contains("deepsearch") || id.contains("thinking"))
             }
             Dialect::Discourse => {
                 has_class(element, "cooked-selection-barrier")
@@ -1523,6 +1616,7 @@ impl Cleaner {
             }
             return;
         }
+        let tag_start = self.out.len();
         self.out.push('<');
         self.out.push_str(name);
         let kept_attrs: &[&str] = if self.in_math {
@@ -1572,7 +1666,18 @@ impl Cleaner {
             }
             return;
         }
+        let inner_start = self.out.len();
         self.children(element);
+        if !self.in_math
+            && matches!(name, "sup" | "sub")
+            && self.out[inner_start..].trim().is_empty()
+        {
+            self.out.truncate(tag_start);
+            if entered_math {
+                self.in_math = false;
+            }
+            return;
+        }
         self.out.push_str("</");
         self.out.push_str(name);
         self.out.push('>');

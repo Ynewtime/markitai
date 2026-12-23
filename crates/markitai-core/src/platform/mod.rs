@@ -182,6 +182,116 @@ pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
     imp::restrict_to_owner(path)
 }
 
+/// Atomically write `bytes` to `path` with owner-only permissions (0600 on
+/// Unix; owner-only protected DACL on Windows). When `sync` is true, flushes
+/// both the file and its directory entry for durability.
+pub fn write_private(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    crate::output::create_private_dir(dir)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    // Apply owner-only restrictions before writing any secret bytes.
+    restrict_to_owner(temporary.path())?;
+    io::Write::write_all(&mut temporary, bytes)?;
+    if sync {
+        temporary.as_file().sync_all()?;
+    }
+    let file = persist(temporary, path).map_err(|error| error.error)?;
+    if sync {
+        sync_renamed(&file)?;
+        sync_directory(dir)?;
+    }
+    Ok(())
+}
+
+/// Read an owner-restricted regular secret file at `path` (refusing symlinks,
+/// junctions, FIFOs and oversized files). Returns `Ok(None)` when absent or
+/// exceeding `max_bytes`, and `Err(PermissionDenied)` when ownership or
+/// privacy checks fail.
+pub fn read_private_text(path: &Path, max_bytes: u64) -> io::Result<Option<String>> {
+    let file = match open_read(path, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let st = file_status(&file)?;
+    if !st.metadata().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "secret path is not a regular file",
+        ));
+    }
+    if !st.owned_by_current_user() || !st.private() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "secret file is not restricted to its owner",
+        ));
+    }
+    let Some(bytes) = read_limited(file, max_bytes)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Load a validated owner-restricted secret from `path`, or atomically create
+/// and persist one via no-clobber publication so concurrent initializers agree
+/// on the winning file. Invalid or overly permissive existing files are
+/// replaced atomically with an owner-only file.
+pub fn load_or_create_private_secret<F, V>(
+    path: &Path,
+    max_bytes: u64,
+    validate: V,
+    generate: F,
+) -> io::Result<String>
+where
+    V: Fn(&str) -> bool,
+    F: FnOnce() -> String,
+{
+    if let Ok(Some(text)) = read_private_text(path, max_bytes) {
+        let trimmed = text.trim();
+        if validate(trimmed) {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let secret = generate();
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    crate::output::create_private_dir(dir)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    restrict_to_owner(temporary.path())?;
+    let payload = format!("{secret}\n");
+    io::Write::write_all(&mut temporary, payload.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    match persist_noclobber(temporary, path) {
+        Ok(file) => {
+            sync_renamed(&file)?;
+            sync_directory(dir)?;
+            Ok(secret)
+        }
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            // Another process created the file concurrently: adopt its valid
+            // secret so both processes share the exact same value.
+            if let Ok(Some(text)) = read_private_text(path, max_bytes) {
+                let trimmed = text.trim();
+                if validate(trimmed) {
+                    return Ok(trimmed.to_owned());
+                }
+            }
+            // Existing entry is corrupt, a symlink, or overly permissive:
+            // atomically replace it with an owner-only file.
+            write_private(path, payload.as_bytes(), true)?;
+            Ok(secret)
+        }
+        Err(error) => Err(error.error),
+    }
+}
+
 /// A builder whose directories are restricted to their owner: mode `0700` on
 /// Unix. Windows directories inherit their parent's ACL.
 pub fn private_directory() -> DirBuilder {
@@ -460,6 +570,9 @@ mod imp {
     }
     pub(super) fn private_file(options: &mut OpenOptions) -> &mut OpenOptions {
         options
+    }
+    pub(super) fn restrict_to_owner(_: &Path) -> io::Result<()> {
+        Err(unsupported())
     }
     pub(super) fn private_directory() -> DirBuilder {
         DirBuilder::new()

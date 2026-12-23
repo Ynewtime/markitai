@@ -808,15 +808,14 @@ fn resolved_url(value: &str, base: Option<&Url>) -> Option<String> {
 
 /// A saved page's own address for its relative links: an absolute
 /// `<base href>` (which also names the directory), else a canonical link
-/// (whose directory is known unless it is only the home page).
+/// (whose directory is known unless it is only the home page), else a leading
+/// `<!-- saved from url=... -->` comment before `<body>`.
 fn saved_page_base(document: ElementRef<'_>) -> Option<(Url, bool)> {
     let web = |value: &str| {
         Url::parse(value.trim())
             .ok()
             .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
     };
-    // The first `<base href>` and the first canonical `<link href>`, in one
-    // walk over the page.
     let (mut base, mut canonical) = (None, None);
     for element in inside(document) {
         let value = element.value();
@@ -834,10 +833,116 @@ fn saved_page_base(document: ElementRef<'_>) -> Option<(Url, bool)> {
     if let Some(base) = base.and_then(web) {
         return Some((base, true));
     }
-    canonical.and_then(web).map(|canonical| {
+    if let Some(canonical) = canonical.and_then(web) {
         let directory = !canonical.path().trim_matches('/').is_empty();
-        (canonical, directory)
+        return Some((canonical, directory));
+    }
+    // Check leading comments before `<html>` (Chrome/Bookmarklet Mark of the Web)
+    // and comments inside `<head>` before `<body>`.
+    let saved = document
+        .prev_siblings()
+        .find_map(|sib| match sib.value() {
+            scraper::Node::Comment(comment) => sites::saved_from(comment),
+            _ => None,
+        })
+        .or_else(|| {
+            for node in document.descendants() {
+                match node.value() {
+                    scraper::Node::Comment(comment) => {
+                        if let Some(url) = sites::saved_from(comment) {
+                            return Some(url);
+                        }
+                    }
+                    scraper::Node::Element(el) if el.name() == "body" => break,
+                    _ => {}
+                }
+            }
+            None
+        });
+    saved.map(|url| {
+        let directory = !url.path().trim_matches('/').is_empty();
+        (url, directory)
     })
+}
+
+/// Extract an `http(s)` address from a leading `<!-- saved from url=... -->`
+/// HTML comment before `<body>`, using the same parser as HTML conversion.
+pub fn extract_saved_from_url(html: &str) -> Option<String> {
+    let doc = parse::document(html);
+    for node in doc.tree.nodes() {
+        match node.value() {
+            scraper::Node::Comment(comment) => {
+                if let Some(url) = sites::saved_from(comment) {
+                    return Some(url.into());
+                }
+            }
+            scraper::Node::Element(el) if el.name() == "body" => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `html` declares an explicit `<base href="...">` before `<body>`.
+pub fn has_base_href(html: &str) -> bool {
+    let doc = parse::document(html);
+    for node in doc.tree.nodes() {
+        if let scraper::Node::Element(el) = node.value() {
+            if el.name() == "body" {
+                break;
+            }
+            if el.name() == "base"
+                && el
+                    .attribute("href")
+                    .is_some_and(|href| !href.trim().is_empty())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the parsed HTML `<body>` outside `<noscript>`, `<script>`, `<style>`,
+/// `<svg>`, and `<template>` contains substantial rendered text (true for
+/// browser-captured SPAs and normal webpages; false for bare static
+/// crawler-noscript shells even if they include a logo `<img>`).
+pub fn has_rendered_body_outside_noscript(html: &str) -> bool {
+    const MIN_VISIBLE_CHARS: usize = 40;
+    let doc = parse::document(html);
+    let Some(body) = doc.select(&selector("body")).next() else {
+        return false;
+    };
+    let mut visible = 0usize;
+    let mut stack = vec![body];
+    while let Some(el) = stack.pop() {
+        for child in el.children() {
+            match child.value() {
+                scraper::Node::Text(text) => {
+                    for ch in text.chars() {
+                        if !ch.is_whitespace() {
+                            visible += 1;
+                            if visible >= MIN_VISIBLE_CHARS {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                scraper::Node::Element(v)
+                    if !matches!(
+                        v.name(),
+                        "noscript" | "script" | "style" | "svg" | "template"
+                    ) =>
+                {
+                    if let Some(child_el) = ElementRef::wrap(child) {
+                        stack.push(child_el);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// A link of a page read without its URL: relative links resolve against the
@@ -7364,6 +7469,62 @@ fn standalone_image_stem(block: &str) -> Option<(String, bool)> {
     Some((key, is_thumb))
 }
 
+/// CommonMark-aware opening fence detection: 3+ consecutive `` ` `` or `~`
+/// (with no `` ` `` in a backtick info string).
+fn opening_fence(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    if first == b'`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+/// CommonMark-aware closing fence detection: at least `open_len` copies of
+/// `open_char` followed by optional whitespace only.
+fn is_closing_fence(trimmed: &str, open_char: u8, open_len: usize) -> bool {
+    let len = trimmed.bytes().take_while(|&b| b == open_char).count();
+    len >= open_len && trimmed[len..].trim().is_empty()
+}
+
+/// Split Markdown into top-level blocks separated by blank lines while keeping
+/// fenced code blocks (including 4+-backtick fences wrapping nested ```` ``` ````
+/// blocks) atomic.
+fn split_markdown_blocks(markdown: &str) -> Vec<&str> {
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut start = 0usize;
+    let mut offset = 0usize;
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim();
+        match fence {
+            Some((ch, len)) if is_closing_fence(trimmed, ch, len) => fence = None,
+            Some(_) => {}
+            None => {
+                if let Some(opened) = opening_fence(trimmed) {
+                    fence = Some(opened);
+                } else if trimmed.is_empty() {
+                    if offset > start {
+                        blocks.push(&markdown[start..offset]);
+                    }
+                    start = offset + line.len();
+                }
+            }
+        }
+        offset += line.len();
+    }
+    if offset > start {
+        blocks.push(&markdown[start..offset]);
+    }
+    blocks
+}
+
 fn without_repeated_blocks(markdown: String) -> String {
     const MIN_REPEATED: usize = 30;
     let copy = |block: &str| {
@@ -7383,31 +7544,7 @@ fn without_repeated_blocks(markdown: String) -> String {
             }));
         picture || (plain && block.chars().count() >= MIN_REPEATED)
     };
-    let mut blocks: Vec<&str> = Vec::new();
-    let mut fence: Option<&str> = None;
-    let mut start = 0;
-    let mut offset = 0;
-    for line in markdown.split_inclusive('\n') {
-        let trimmed = line.trim();
-        match fence {
-            Some(marker) if trimmed.starts_with(marker) => fence = None,
-            Some(_) => {}
-            None if trimmed.starts_with("```") || trimmed.starts_with("~~~") => {
-                fence = Some(&trimmed[..3]);
-            }
-            None if trimmed.is_empty() => {
-                if offset > start {
-                    blocks.push(&markdown[start..offset]);
-                }
-                start = offset + line.len();
-            }
-            None => {}
-        }
-        offset += line.len();
-    }
-    if offset > start {
-        blocks.push(&markdown[start..offset]);
-    }
+    let blocks = split_markdown_blocks(&markdown);
     let mut kept: Vec<&str> = Vec::with_capacity(blocks.len());
     let mut repeated = false;
     for block in blocks {
@@ -7456,31 +7593,7 @@ fn without_repeated_blocks(markdown: String) -> String {
 /// after its cards were stripped) without touching fenced code blocks or
 /// single-heading documents.
 fn clean_markdown_edges(markdown: String) -> String {
-    let mut blocks: Vec<&str> = Vec::new();
-    let mut fence: Option<&str> = None;
-    let mut start = 0usize;
-    let mut offset = 0usize;
-    for line in markdown.split_inclusive('\n') {
-        let trimmed = line.trim();
-        match fence {
-            Some(marker) if trimmed.starts_with(marker) => fence = None,
-            Some(_) => {}
-            None if trimmed.starts_with("```") || trimmed.starts_with("~~~") => {
-                fence = Some(&trimmed[..3]);
-            }
-            None if trimmed.is_empty() => {
-                if offset > start {
-                    blocks.push(&markdown[start..offset]);
-                }
-                start = offset + line.len();
-            }
-            None => {}
-        }
-        offset += line.len();
-    }
-    if offset > start {
-        blocks.push(&markdown[start..offset]);
-    }
+    let blocks = split_markdown_blocks(&markdown);
     if blocks.len() <= 1 {
         return markdown;
     }
@@ -7826,7 +7939,7 @@ pub fn extract_html(source: &str, base_url: Option<&str>) -> Result<Document> {
     if let Some(base) = base_url.and_then(|value| Url::parse(value).ok()) {
         if let Some(reading) = sites::youtube::try_extract_raw(source, &base)
             && let Some(page) = reading.page
-            && let Ok(mut converted) = from_site_page(&page, base_url)
+            && let Ok(mut converted) = from_site_page(&page, Some(&base), Some(&base))
             && !converted.markdown.trim().is_empty()
         {
             converted.metadata.extend(reading.metadata);
@@ -7883,20 +7996,31 @@ fn fragment_with_text(root: ElementRef<'_>) -> Option<ElementRef<'_>> {
 }
 
 fn from_tree(document: Html, base_url: Option<&str>, bare: bool) -> Result<Document> {
-    from_tree_inner(document, base_url, bare, false)
+    from_tree_inner(document, base_url, None, bare, false)
 }
 
 /// Fast path for an already-structured HTML page built by a site reader
 /// (`<!DOCTYPE html><html><head>...</head><body><article>...</article></body></html>`):
 /// skips redundant shadow-DOM flattening, streaming recovery, recursive
 /// site-reader detection, and generic article selection.
-fn from_site_page(page: &str, base_url: Option<&str>) -> Result<Document> {
-    from_tree_inner(parse::document(page), base_url, false, true)
+fn from_site_page(
+    page: &str,
+    asset_base: Option<&Url>,
+    source_url: Option<&Url>,
+) -> Result<Document> {
+    from_tree_inner(
+        parse::document(page),
+        asset_base.map(Url::as_str),
+        source_url.cloned(),
+        false,
+        true,
+    )
 }
 
 fn from_tree_inner(
     mut document: Html,
     base_url: Option<&str>,
+    inherited_source: Option<Url>,
     bare: bool,
     from_site_reader: bool,
 ) -> Result<Document> {
@@ -7905,21 +8029,31 @@ fn from_tree_inner(
         stream::restore(&mut document)?;
         fallbacks::recover(&mut document);
     }
-    let base = base_url.and_then(|value| Url::parse(value).ok());
+    // Keep asset resolution (`asset_base`) separate from page identity (`source_url`):
+    // local saved HTML files (e.g. Chrome "Complete" saves with `page_files/a.png`)
+    // have `asset_base = None` so local image paths stay intact, while `source_url`
+    // drives site readers, social readers, metadata (`source`/`domain`), and fallback
+    // link resolution via `saved_page_base`.
+    let asset_base = base_url.and_then(|value| Url::parse(value).ok());
+    let source_url = asset_base.clone().or(inherited_source).or_else(|| {
+        (!from_site_reader)
+            .then(|| sites::head_source_url(&document))
+            .flatten()
+    });
     // A reading site's article, read from what the page serves (see `sites`).
     let mut site_metadata = Map::new();
-    if !from_site_reader && let Some(reading) = sites::read(&document, base.as_ref()) {
+    if !from_site_reader && let Some(reading) = sites::read(&document, source_url.as_ref()) {
         // The reader flattens nesting past MAX_DEPTH too; converting the page
         // it built starts the flag afresh, so its warning is carried over.
         let flattened = FLATTENED.with(|flattened| flattened.replace(false));
         match (reading.markdown, reading.in_tree, reading.page) {
             (Some(markdown), _, _) if !markdown.trim().is_empty() => {
                 let mut metadata = reading.metadata;
-                if let Some(base) = &base {
+                if let Some(source) = &source_url {
                     metadata
                         .entry("source")
-                        .or_insert_with(|| base.as_str().into());
-                    if let Some(host) = base.host_str() {
+                        .or_insert_with(|| source.as_str().into());
+                    if let Some(host) = source.host_str() {
                         metadata.entry("domain").or_insert_with(|| host.into());
                     }
                 }
@@ -7941,7 +8075,7 @@ fn from_tree_inner(
                 if let Ok(raw_body) = render_with_footnotes_ext(
                     root_el,
                     document.root_element(),
-                    base.as_ref(),
+                    asset_base.as_ref(),
                     true,
                     &facts,
                     None,
@@ -7964,11 +8098,11 @@ fn from_tree_inner(
                         }
                         markdown.push_str(&body);
                         let mut metadata = reading.metadata;
-                        if let Some(base) = &base {
+                        if let Some(source) = &source_url {
                             metadata
                                 .entry("source")
-                                .or_insert_with(|| base.as_str().into());
-                            if let Some(host) = base.host_str() {
+                                .or_insert_with(|| source.as_str().into());
+                            if let Some(host) = source.host_str() {
                                 metadata.entry("domain").or_insert_with(|| host.into());
                             }
                         }
@@ -7987,7 +8121,35 @@ fn from_tree_inner(
                 }
             }
             (_, _, Some(page)) => {
-                if let Ok(mut converted) = from_site_page(&page, base_url)
+                // Inject the original document's effective link base into the
+                // synthesized site page when converting a local file without an
+                // explicit `asset_base`, so relative links resolve accurately
+                // without rewriting local `page_files/...` images.
+                let page_with_base = if asset_base.is_none()
+                    && let Some((link_base, _)) = saved_page_base(document.root_element())
+                    && let Some(head_pos) = page.find("<head>")
+                {
+                    let mut enriched =
+                        String::with_capacity(page.len() + link_base.as_str().len() + 24);
+                    enriched.push_str(&page[..head_pos + "<head>".len()]);
+                    enriched.push_str("<base href=\"");
+                    for ch in link_base.as_str().chars() {
+                        match ch {
+                            '&' => enriched.push_str("&amp;"),
+                            '"' => enriched.push_str("&quot;"),
+                            '<' => enriched.push_str("&lt;"),
+                            '>' => enriched.push_str("&gt;"),
+                            other => enriched.push(other),
+                        }
+                    }
+                    enriched.push_str("\">");
+                    enriched.push_str(&page[head_pos + "<head>".len()..]);
+                    std::borrow::Cow::Owned(enriched)
+                } else {
+                    std::borrow::Cow::Borrowed(page.as_str())
+                };
+                if let Ok(mut converted) =
+                    from_site_page(&page_with_base, asset_base.as_ref(), source_url.as_ref())
                     && !converted.markdown.trim().is_empty()
                 {
                     converted.metadata.extend(reading.metadata);
@@ -8016,7 +8178,7 @@ fn from_tree_inner(
     // Substack reader has it.
     let site = site
         .or_else(|| jsonld_publisher(&jsonld))
-        .or_else(|| substack_page(&landmarks, base.as_ref()).then(|| "Substack".into()));
+        .or_else(|| substack_page(&landmarks, source_url.as_ref()).then(|| "Substack".into()));
     let published = meta(&landmarks.metas, &["article:published_time"])
         .or_else(|| jsonld_text(&jsonld, "datePublished"))
         .or_else(|| {
@@ -8049,9 +8211,9 @@ fn from_tree_inner(
     if let Some(canonical) = landmarks
         .canonical
         .and_then(|node| node.value().attribute("href"))
-        .and_then(|value| safe_url(value, base.as_ref()))
+        .and_then(|value| safe_url(value, source_url.as_ref()))
         .filter(|value| {
-            !base.as_ref().is_some_and(|source| {
+            !source_url.as_ref().is_some_and(|source| {
                 !source.path().trim_matches('/').is_empty()
                     && Url::parse(value)
                         .is_ok_and(|canonical| canonical.path().trim_matches('/').is_empty())
@@ -8060,34 +8222,34 @@ fn from_tree_inner(
     {
         metadata.insert("canonical_url".into(), canonical.into());
     }
-    if let Some(base) = &base {
-        metadata.insert("source".into(), base.as_str().into());
-        if let Some(host) = base.host_str() {
+    if let Some(source) = &source_url {
+        metadata.insert("source".into(), source.as_str().into());
+        if let Some(host) = source.host_str() {
             metadata.insert("domain".into(), host.into());
         }
     }
     let (markdown, widened_fragment) = if !from_site_reader
-        && let Some(announcement) = structured_announcement(&landmarks, base.as_ref())?
+        && let Some(announcement) = structured_announcement(&landmarks, source_url.as_ref())?
     {
         metadata.extend(announcement.metadata);
         (announcement.markdown, false)
     } else if !from_site_reader
-        && let Some(note) = substack_note(&document, &landmarks, base.as_ref())?
+        && let Some(note) = substack_note(&document, &landmarks, source_url.as_ref())?
     {
         metadata.extend(note.metadata);
         (note.markdown, false)
     } else if !from_site_reader
-        && let Some(post) = social::post(&document, &landmarks, base.as_ref())?
+        && let Some(post) = social::post(&document, &landmarks, source_url.as_ref())?
     {
         metadata.extend(post.metadata);
         (post.markdown, false)
     } else if !from_site_reader
-        && let Some(page) = hacker_news::page(&document, &landmarks, base.as_ref())?
+        && let Some(page) = hacker_news::page(&document, &landmarks, source_url.as_ref())?
     {
         metadata.extend(page.metadata);
         (page.markdown, false)
     } else if !from_site_reader
-        && let Some(gh) = github::page(&document, &landmarks, base.as_ref())?
+        && let Some(gh) = github::page(&document, &landmarks, source_url.as_ref())?
     {
         metadata.extend(gh.metadata);
         (gh.markdown, false)
@@ -8119,7 +8281,7 @@ fn from_tree_inner(
         let mut body = clean_markdown_edges(without_repeated_blocks(render_with_footnotes(
             root,
             document.root_element(),
-            base.as_ref(),
+            asset_base.as_ref(),
             true,
             &facts,
             Some(&landmarks),
@@ -8127,13 +8289,13 @@ fn from_tree_inner(
         // On full web pages, if aggressive chrome pruning yielded very little
         // text, retry once without chrome pruning and keep it only when it
         // recovers substantially more real prose.
-        if base.is_some() {
+        if source_url.is_some() {
             let mut current_words = count_words(&body);
             if current_words < 200
                 && let Ok(relaxed) = render_with_footnotes(
                     root,
                     document.root_element(),
-                    base.as_ref(),
+                    asset_base.as_ref(),
                     false,
                     &facts,
                     Some(&landmarks),
@@ -8163,7 +8325,7 @@ fn from_tree_inner(
                             render_with_footnotes(
                                 el,
                                 document.root_element(),
-                                base.as_ref(),
+                                asset_base.as_ref(),
                                 true,
                                 &facts,
                                 Some(&landmarks),
@@ -8202,7 +8364,7 @@ fn from_tree_inner(
             && let Ok(heading) = render_with_footnotes(
                 h1,
                 document.root_element(),
-                base.as_ref(),
+                asset_base.as_ref(),
                 true,
                 &facts,
                 Some(&landmarks),
@@ -9645,6 +9807,67 @@ map(callbackFn, thisArg)
         assert!(
             base.contains("[Next](https://docs.example.org/guide/next.html)"),
             "{base}"
+        );
+        // Chrome "Complete" saved page: `saved from url=` resolves links and sets
+        // source metadata, while keeping local `page_files/a.png` images relative
+        // and letting an explicit `<base href>` take precedence for links.
+        let complete = extract_html(
+            &format!(
+                "<!-- saved from url=(0032)https://example.org/posts/story/ -->\n<html><head></head><body>{body}</body></html>"
+            ),
+            None,
+        )
+        .unwrap();
+        assert!(
+            complete.markdown.contains("![A](page_files/a.png)"),
+            "Chrome Complete local image must stay relative:\n{}",
+            complete.markdown
+        );
+        assert!(
+            complete
+                .markdown
+                .contains("[About](https://example.org/about)"),
+            "{}",
+            complete.markdown
+        );
+        assert!(
+            complete
+                .markdown
+                .contains("[Next](https://example.org/posts/story/next.html)"),
+            "{}",
+            complete.markdown
+        );
+        assert_eq!(
+            complete.metadata["source"],
+            "https://example.org/posts/story/"
+        );
+
+        let explicit_base = extract_html(
+            &format!(
+                "<!-- saved from url=(0032)https://example.org/posts/story/ -->\n<html><head><base href=\"https://example.org/assets/\"></head><body>{body}</body></html>"
+            ),
+            None,
+        )
+        .unwrap();
+        assert!(
+            explicit_base
+                .markdown
+                .contains("[Next](https://example.org/assets/next.html)"),
+            "explicit <base href> must take precedence over saved-from-url:\n{}",
+            explicit_base.markdown
+        );
+        assert!(
+            explicit_base.markdown.contains("![A](page_files/a.png)"),
+            "{}",
+            explicit_base.markdown
+        );
+
+        // 4-backtick outer fence containing nested ``` and repeated >=30-char paragraphs
+        // must survive `without_repeated_blocks` completely untouched.
+        let nested_fence = "````markdown\nHere is a nested example:\n\n```text\nalpha\n```\n\nThis deliberately repeated paragraph exceeds thirty characters.\n\nThis deliberately repeated paragraph exceeds thirty characters.\n````\n";
+        assert_eq!(
+            without_repeated_blocks(nested_fence.to_owned()),
+            nested_fence
         );
         // Without a saved address, and in fragments, links stay as written.
         assert!(page("").contains("[Next](next.html)"));

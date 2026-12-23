@@ -356,6 +356,8 @@ export interface Features {
   original_capture?: boolean;
   /** v1.32: GET /api/settings/browser, POST /api/settings/browser/install, POST /api/settings/browser/open-app-management. */
   browser_settings?: boolean;
+  /** v1.34: GET /api/clips/key, POST /api/clips, GET /api/clips/events, POST /api/clips/{clip_id}/claim. */
+  clip_inbox?: boolean;
 }
 
 export interface DetectedBrowserApp {
@@ -372,6 +374,14 @@ export interface DetectedLiveBrowser {
 
 export type BrowserAttachMode = "off" | "fallback" | "always";
 
+/** v1.34: Bookmarklet clip payload delivered via `/api/clips/events` or `/api/clips/{id}/claim`. */
+export interface ClipPayload {
+  id: string;
+  url: string;
+  title: string;
+  html: string;
+}
+
 /** v1.32: `GET /api/settings/browser` and `POST /api/settings/browser/install`. */
 export interface BrowserSettingsStatus {
   platform: string;
@@ -384,6 +394,8 @@ export interface BrowserSettingsStatus {
   managed_path: string | null;
   is_app_bundle: boolean;
   app_management_required: boolean;
+  app_management_status?: "granted" | "denied" | "unknown" | "not_applicable";
+  app_management_host?: string | null;
   can_install_managed: boolean;
   can_open_app_management: boolean;
   installing: boolean;

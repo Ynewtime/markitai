@@ -562,9 +562,11 @@ impl Serve {
         let (port, token) = loop {
             let text = log.lock().unwrap().clone();
             let port = after(&text, "http://127.0.0.1:", |c| c.is_ascii_digit());
-            let token = token
-                .map(str::to_owned)
-                .or_else(|| after(&text, "Access token: ", |c| c.is_ascii_alphanumeric()));
+            let token = token.map(str::to_owned).or_else(|| {
+                after(&text, "Access token: ", |c| {
+                    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+                })
+            });
             if let (Some(port), Some(token)) = (port, token) {
                 break (port.parse().unwrap(), token);
             }

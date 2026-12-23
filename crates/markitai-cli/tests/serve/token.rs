@@ -104,8 +104,16 @@ fn a_regenerated_token_replaces_the_old_one_its_tickets_and_its_event_streams() 
     assert_eq!(reply.headers["cache-control"], "no-store");
     let answer = reply.json();
     let token = answer["token"].as_str().unwrap().to_owned();
-    assert_eq!(token.len(), 64);
-    assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()) && token != TOKEN);
+    assert_eq!(token.len(), 9, "{token}");
+    assert_eq!(token.as_bytes()[4], b'-', "{token}");
+    assert!(
+        token
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 4 || b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&b))
+            && token != TOKEN,
+        "{token}"
+    );
     assert_eq!(
         answer,
         json!({"token":token,"network_url":null,"persistent":false,"startup_variable":"MARKITAI_SERVE_TOKEN"})

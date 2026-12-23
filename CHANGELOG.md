@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases 1.x were the Python implementation; see the
 [1.2.0 changelog](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.md).
 
+## [2.9.0] - 2026-12-23
+
+Persistent short admin access code with rate limiting, scoped Bookmarklet Clip Inbox, silent macOS App Management checks, structured AI conversation + report extraction, and full-fidelity HTML Compare & sync.
+
+### Added
+
+- **Persistent short admin access code & rate-limited auth:** Generated 8-character codes (`XXXX-XXXX`) persist in `~/.markitai/serve/admin-token` (`0600`) across restarts (overridable via `MARKITAI_SERVE_TOKEN`), with per-peer/aggregate throttling (`429 auth_rate_limited`), atomic disk-first rotation, confirmed browser persistence, per-tab sign-out isolation, and cross-tab rotation sync.
+- **Scoped Bookmarklet Clip Inbox (`/api/clips/*`, `/clip`):** Dedicated loopback-only `X-Markitai-Clip-Key` (`~/.markitai/serve/clip-key`) stages up to 50 MiB captured HTML drafts into connected Desktop or browser workbenches via ID-only SSE and atomic single-recipient claiming without disrupting unsaved edits.
+- **Silent macOS App Management status & host detection:** `GET /api/settings/browser` reports `app_management_status` (`granted`/`denied`/`unknown`/`not_applicable`) and responsible `.app` host without triggering prompts, auto-rechecking on window focus.
+
+### Changed
+
+- **AI conversation & research-report extraction:** ChatGPT, Claude, Gemini, and Grok readers separate fenced user prompts from main replies and side-panel Deep Research reports / Canvas / Artifacts (`report_count` frontmatter) with normalized heading hierarchy, filtered UI/workflow chrome, and preserved ZWJ/citation formatting.
+- **Workbench Config & Compare UX:** Streamlined local browser path selection, kept `$1` LLM cost-cap stepping with toast feedback, added draggable Compare pane resizing, and enabled sandboxed HTML framing for uploaded pages (stripping `<meta refresh>` and scriptless `<noscript>` blockers).
+
+### Fixed
+
+- **Compare sync, HTML URLs & CJK emphasis:** Added cached nearest-scroller multi-pane Compare sync (no scroll resets on unmatched tabs), safe pre-wrap paragraph splitting, local HTML relative image preservation alongside saved-page URL resolution (`<base href>` / canonical / `saved from url`), status-ID matching on X timelines, and link/tag/math-safe CJK bold emphasis.
+- **Auth, Clip Inbox & desktop bridge hardening:** Eliminated cross-account sign-out escalation and CLI/Desktop secret-file init races, bounded Clip Inbox memory (`128 MiB` / 8 clips) with active TTL purging, unified `window.__mwPost` desktop window-focus bridges (macOS/Linux/Windows with `FlashWindowEx`), and hardened Windows sidecar shutdown synchronization.
+
 ## [2.8.0] - 2026-12-22
 
 Live signed-in browser attach, desktop interactive capture window & Bookmarklet, batch naming/renaming, consistent visible-text `word_count`, and major HTML/PDF/security hardening.

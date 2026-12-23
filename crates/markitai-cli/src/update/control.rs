@@ -53,18 +53,7 @@ pub(crate) fn path(home: &Path) -> PathBuf {
 }
 
 fn write_private(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    markitai_core::output::create_private_dir(dir)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
-    // Before the secret is written: 0600 on Unix, the user's own ACL on Windows.
-    markitai_core::platform::restrict_to_owner(temporary.path())?;
-    io::Write::write_all(&mut temporary, bytes)?;
-    if sync {
-        temporary.as_file().sync_all()?;
-    }
-    markitai_core::platform::persist(temporary, path)
-        .map(drop)
-        .map_err(|error| error.error)
+    markitai_core::platform::write_private(path, bytes, sync)
 }
 
 fn read_json<T: for<'a> Deserialize<'a>>(path: &Path) -> Option<T> {

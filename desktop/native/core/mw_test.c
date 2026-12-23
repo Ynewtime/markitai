@@ -284,6 +284,7 @@ TEST(look_reports_and_zoom) {
     assert(strstr(preload, "markitai-web:print?tok") != NULL);
     assert(strstr(preload, "markitai.service-token") != NULL);
     assert(strstr(preload, "dataset.shell = \"macos\"") != NULL);
+    assert(strstr(preload, "window.__mwPost") != NULL);
     free(preload);
 
     char *preload_lin = mw_build_preload_script_linux("markitai-web:print?tok2");
@@ -292,6 +293,7 @@ TEST(look_reports_and_zoom) {
     assert(strstr(preload_lin, "markitai:drag") != NULL);
     assert(strstr(preload_lin, "full-screen") != NULL);
     assert(strstr(preload_lin, "dataset.shell = \"linux\"") != NULL);
+    assert(strstr(preload_lin, "window.__mwPost") != NULL);
     assert(strstr(preload_lin, "data-zoom-owner") != NULL);
     free(preload_lin);
 
@@ -301,6 +303,7 @@ TEST(look_reports_and_zoom) {
     assert(strstr(preload_win, "window.chrome.webview.postMessage") != NULL);
     assert(strstr(preload_win, "full-screen") != NULL);
     assert(strstr(preload_win, "dataset.shell = \"windows\"") != NULL);
+    assert(strstr(preload_win, "window.__mwPost") != NULL);
     assert(strstr(preload_win, "data-zoom-owner") != NULL);
     assert(strstr(preload_win, "\"q\"") == NULL);
     free(preload_win);

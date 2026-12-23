@@ -1252,9 +1252,14 @@ pub(super) mod tests {
             persistence_failed: AtomicBool::new(false),
             shutdown: watch::channel(false).0,
             tasks: Mutex::new(Vec::new()),
-            token: std::sync::RwLock::new(token.map(str::to_owned)),
+            token: std::sync::RwLock::new(token.map(|value| super::super::security::AdminToken {
+                value: value.to_owned(),
+                short_code: super::super::security::is_short_token(value),
+            })),
+            token_rotation: tokio::sync::Mutex::new(()),
             token_generation: watch::channel(0).0,
             token_from_environment: false,
+            admin_token_path: None,
             supervised: false,
             address: Default::default(),
             allowed_hosts: HashSet::new(),
@@ -1263,6 +1268,8 @@ pub(super) mod tests {
             access: super::super::access::Access::load(root.join("access.json")).unwrap(),
             users: super::super::settings::Users::new(root.join("user-models")),
             update,
+            clips: super::super::clips::ClipInbox::ephemeral(),
+            auth_failures: Default::default(),
         })
     }
 

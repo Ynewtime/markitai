@@ -2,7 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { download } from "../lib/download.ts";
 import { ApiError, downloadTicket, eventsPath, filePath, isRevisionConflict, NetworkError, NoAnswerError, throttle, upload } from "./client.ts";
-import { bearer, hasToken, initToken, serviceURL, setToken, takeToken } from "./token.ts";
+import {
+  applyRotatedToken,
+  bearer,
+  confirmTokenPersistence,
+  createTokenStore,
+  hasToken,
+  initToken,
+  serviceURL,
+  setToken,
+  SIGNED_OUT_KEY,
+  takeToken,
+  TOKEN_KEY,
+} from "./token.ts";
 
 const ORIGIN = "http://127.0.0.1:3600";
 
@@ -11,9 +23,66 @@ function memoryStore(initial: Record<string, string> = {}) {
   return {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => void values.set(key, value),
+    removeItem: (key: string) => void values.delete(key),
     values,
   };
 }
+
+test("multi-tab sign-out never escalates into another tab's account and waits for server confirmation", () => {
+  const sharedLocal = memoryStore();
+  const tabASession = memoryStore();
+  const tabBSession = memoryStore();
+  const storeA = createTokenStore(tabASession, sharedLocal, () => true)!;
+  const storeB = createTokenStore(tabBSession, sharedLocal, () => true)!;
+
+  // Unverified credentials stay in sessionStorage until server confirmation.
+  setToken("user-a", storeA);
+  assert.equal(tabASession.values.get(TOKEN_KEY), "user-a");
+  assert.equal(sharedLocal.values.get(TOKEN_KEY), undefined);
+  confirmTokenPersistence(storeA);
+  assert.equal(sharedLocal.values.get(TOKEN_KEY), "user-a");
+
+  // Tab B signs in as Admin B and confirms persistence.
+  setToken("admin-b", storeB);
+  confirmTokenPersistence(storeB);
+  assert.equal(sharedLocal.values.get(TOKEN_KEY), "admin-b");
+
+  // Tab A reloads: stays pinned to user-a.
+  initToken(`${ORIGIN}/`, () => undefined, storeA);
+  assert.deepEqual(bearer(), { Authorization: "Bearer user-a" });
+
+  // Tab A signs out: clears only Tab A's session and writes signed-out sentinel.
+  setToken("", storeA);
+  assert.equal(tabASession.values.get(TOKEN_KEY), undefined);
+  assert.equal(tabASession.values.get(SIGNED_OUT_KEY), "1");
+  assert.equal(sharedLocal.values.get(TOKEN_KEY), "admin-b");
+
+  // Tab A reloads after sign-out: MUST remain signed out, never inherit admin-b!
+  initToken(`${ORIGIN}/`, () => undefined, storeA);
+  assert.equal(hasToken(), false);
+  assert.deepEqual(bearer(), {});
+
+  // Tab B reloads: remains admin-b.
+  initToken(`${ORIGIN}/`, () => undefined, storeB);
+  assert.deepEqual(bearer(), { Authorization: "Bearer admin-b" });
+
+  // Supervised shell never writes tokens to localStorage even after confirmation.
+  const desktopLocal = memoryStore();
+  const desktopSession = memoryStore();
+  const desktopStore = createTokenStore(desktopSession, desktopLocal, () => false)!;
+  setToken("supervised-secret", desktopStore);
+  confirmTokenPersistence(desktopStore);
+  assert.equal(desktopSession.values.get(TOKEN_KEY), "supervised-secret");
+  assert.equal(desktopLocal.values.get(TOKEN_KEY), undefined);
+
+  // Rotation adoption ONLY applies to sibling tabs holding the exact previous token.
+  setToken("old-admin", storeA);
+  assert.equal(applyRotatedToken("different-token", "new-admin", storeA), false);
+  assert.deepEqual(bearer(), { Authorization: "Bearer old-admin" });
+  assert.equal(applyRotatedToken("old-admin", "new-admin", storeA), true);
+  assert.deepEqual(bearer(), { Authorization: "Bearer new-admin" });
+  setToken("", null);
+});
 
 test("the fragment token wins, both copies leave the address and the rest survives", () => {
   assert.deepEqual(takeToken(`${ORIGIN}/jobs?token=q&x=1#token=f&tab=2`), { token: "f", cleaned: "/jobs?x=1#tab=2" });

@@ -2580,6 +2580,13 @@ static void persist_apple_language(const char *locale_tag) {
             self.relayController = [[MWRelayController alloc] initWithOwner:self texts:texts];
         }
         [self.relayController openURL:targetUrl texts:texts];
+    } else if ([method isEqualToString:@"FocusWindow"]) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        [self focusWindow];
     }
 }
 

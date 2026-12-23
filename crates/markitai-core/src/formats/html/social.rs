@@ -1351,17 +1351,28 @@ pub(super) fn post(
                     .any(|parent| parent.value().name() == "article")
         })
         .collect();
-    // The main post is the one the address names, else the first that is not
-    // a reply (replies sit in a `section` or in a clickable box of their own).
-    let Some(position) = status
-        .as_deref()
-        .and_then(|id| {
-            timeline
-                .iter()
-                .position(|article| own_id(*article).as_deref() == Some(id))
-        })
-        .or_else(|| timeline.iter().position(|article| !reply_slot(article)))
-    else {
+    // The main post is the one the address names. When an explicit status ID is
+    // present and timeline articles carry permalinks, require an exact ID match
+    // rather than attributing an unrelated post. Only fall back to the first
+    // non-reply article (or tweet testid) when no explicit status ID is known
+    // or the captured articles carry no status permalinks at all.
+    let has_any_id = timeline.iter().any(|article| own_id(*article).is_some());
+    let Some(position) = (match status.as_deref() {
+        Some(id) => timeline
+            .iter()
+            .position(|article| own_id(*article).as_deref() == Some(id))
+            .or_else(|| {
+                (!has_any_id).then(|| timeline.iter().position(|article| !reply_slot(article)))?
+            }),
+        None => timeline
+            .iter()
+            .position(|article| !reply_slot(article))
+            .or_else(|| {
+                timeline
+                    .iter()
+                    .position(|article| article.value().attribute("data-testid") == Some("tweet"))
+            }),
+    }) else {
         return Ok(None);
     };
     let main = Post::read(timeline[position]);
@@ -2551,5 +2562,51 @@ vault/
             doc.markdown,
             "Lazy clip\n\n[![Video](https://pbs.twimg.com/amplify_video_thumb/4/img/fx?format=webp&name=medium)](https://video.twimg.com/amplify_video/4/vid/hd.mp4)"
         );
+    }
+
+    #[test]
+    fn saved_logged_in_x_html_without_base_url_uses_social_reader_without_chrome_or_avatar() {
+        let html = r#"<!-- saved from url=(0052)https://x.com/Rakel076/status/2135520020054638896 -->
+        <!doctype html><html><head><base href="https://x.com/Rakel076/status/2135520020054638896"><title>X 上的 越川：“开源圈抵制 Anthropic”</title></head>
+        <body><main><div data-testid="primaryColumn">
+          <h2>帖子</h2>
+          <section aria-labelledby="accessible-list-1">
+            <h1>对话</h1>
+            <article data-testid="tweet">
+              <div data-testid="Tweet-User-Avatar"><img src="https://pbs.twimg.com/profile_images/1/avatar_normal.jpg" alt=""></div>
+              <div data-testid="User-Name">
+                <a href="/Rakel076"><span>越川</span></a>
+                <a href="/Rakel076"><span>@Rakel076</span></a>
+              </div>
+              <div data-testid="tweetText"><span>开源圈抵制 Anthropic 已经不满足于发新协议了，有人直接翻出老牌传染协议 GPL。</span></div>
+              <div data-testid="tweetPhoto"><img src="https://pbs.twimg.com/media/sample_photo.jpg?format=jpg&amp;name=medium" alt="图像"></div>
+              <a href="/Rakel076/status/2135520020054638896"><time datetime="2026-12-22T08:00:00.000Z">下午4:00</time></a>
+            </article>
+          </section>
+        </div></main></body></html>"#;
+        let doc = extract_html(html, None).unwrap();
+        assert_eq!(doc.metadata["site"], "X (Twitter)");
+        assert_eq!(doc.metadata["author"], "@Rakel076");
+        assert_eq!(
+            doc.metadata["source"],
+            "https://x.com/Rakel076/status/2135520020054638896"
+        );
+        assert!(
+            doc.markdown.contains("开源圈抵制 Anthropic"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("sample_photo.jpg"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            !doc.markdown.contains("avatar_normal.jpg"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("帖子"), "{}", doc.markdown);
+        assert!(!doc.markdown.contains("对话"), "{}", doc.markdown);
     }
 }

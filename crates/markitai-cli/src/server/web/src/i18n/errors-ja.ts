@@ -7,6 +7,8 @@ export const ja: Record<MessageKey, string> = {
   errNotFound: "要求されたものがサービスで見つかりませんでした。",
   errConflict: "このリクエストは現在の状態と競合しています。ページを更新してから、もう一度お試しください。",
   errBusy: "サービスが混み合っています。しばらくしてから、もう一度お試しください。",
+  errAuthRateLimited: "認証の失敗が多すぎます。1 分ほど待ってからもう一度お試しください。",
+  errTokenPersistenceFailed: "再生成したアクセストークンをディスクに保存できませんでした。以前のトークンが引き続き有効です。",
   errUnavailable: "サービスは一時的に利用できません。しばらくしてから、もう一度お試しください。",
   errInternal: "サービスで内部エラーが発生しました。もう一度お試しください。繰り返し発生する場合は、サーバーのログを確認してください。",
   errTryAgain: "今回はタスクを作成できませんでした。もう一度送信してください。",
@@ -102,6 +104,9 @@ export const ja: Record<MessageKey, string> = {
   errBrowserInstallFailed: "Chrome Headless Shell をインストールできませんでした。ネットワークやプロキシを確認して再試行してください。",
   errUnsupportedPlatform: "この操作は macOS でのみ利用できます。",
   errClientNotTrusted: "この操作はローカルのループバック接続からのみ許可されています。",
+  errClipKeyInvalid: "ブックマークレットのキーが無効または期限切れです。「設定 → 構成」から再取得してください。",
+  errClipNotFound: "取り込んだページはすでに受け取り済みか期限切れです。もう一度ブックマークレットをクリックしてください。",
+  errInvalidClip: "取り込んだページが空、URL が無効、または 50 MiB の上限を超えています。",
   errOcrUnavailable: "このシステムでは、ローカル OCR を利用できません。",
   errOcrVisionSelection:
     "この設定では macOS Vision が選択されていますが、macOS 11 以降が必要です。MARKITAI_OCR_BACKEND の設定を解除するか paddle を選んでから、サービスを再起動してください。",

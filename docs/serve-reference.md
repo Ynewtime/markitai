@@ -13,8 +13,8 @@ Details behind the [web workspace guide](./serve.md): access rules, user tokens 
 | Other device, `--no-auth` | Files only (no URLs) | All conversions | None |
 
 - **Loopback needs the token too:** Direct local requests without proxy headers get full access only under `--no-auth`; other devices never reach settings/token routes.
-- **Tab sessions & downloads:** Tabs prompt when needed (**Settings → Access token** stores per tab; **Sign out** clears that tab only). Browser downloads use single-use 60 s `?ticket=` links so tokens never enter URLs or history.
-- **Regenerate token…** invalidates all other tabs/devices and unused tickets immediately; use `MARKITAI_SERVE_TOKEN` to keep a token across restarts. Cross-origin mutations are refused.
+- **Persistent admin code & browser sign-in:** The generated 8-character admin code (`XXXX-XXXX`) is saved with owner-only permissions in `~/.markitai/serve/admin-token` and reused across restarts unless overridden by `MARKITAI_SERVE_TOKEN`. When the generated short code is active, authentication applies per-peer and aggregate rate limiting against distinct wrong guesses (`429 auth_rate_limited` with `Retry-After`). The browser workbench confirms the token with `/api/capabilities` before saving it per origin for reloads and new tabs; **Sign out** clears that tab and pins it signed-out on reload without affecting another account's tab. Browser downloads use single-use 60 s `?ticket=` links so tokens never enter URLs or history.
+- **Regenerate token…** durably writes `~/.markitai/serve/admin-token` before activating the new admin code (unless `MARKITAI_SERVE_TOKEN` overrides startup; disk failure keeps the previous token and returns `500 token_persistence_failed`), syncs other same-origin tabs holding the rotated token, and invalidates other devices and unused tickets immediately. Cross-origin mutations are refused.
 
 ## User Tokens
 
@@ -106,7 +106,7 @@ Errors return `{"detail", "code", "reason"}`. Full schema: `GET /api/openapi.jso
 | Code | When |
 |------|------|
 | 400 `host_not_allowed` | Unrecognized `Host` (add `--allowed-host`) |
-| 401 `token_required` / `ticket_invalid` | Missing/revoked token or invalid/expired/reused download ticket |
+| 401 `token_required` / `ticket_invalid` / `clip_key_invalid` | Missing/revoked token, invalid/expired/reused download ticket, or missing/invalid `X-Markitai-Clip-Key` on `POST /api/clips` |
 | 403 `remote_processing_forbidden` / `remote_url_forbidden` | User token requesting remote fetch/Cloudflare, or remote `--no-auth` URL |
 | 403 `settings_forbidden` / `origin_not_allowed` / `user_token_required` | Unauthorized settings/token route, cross-origin mutation, or non-user on `/api/me/*` |
 | 404 `job_not_found` | Unknown/expired job or another user's job |
@@ -114,7 +114,7 @@ Errors return `{"detail", "code", "reason"}`. Full schema: `GET /api/openapi.jso
 | 413 `file_too_large` | File over 100 MB (refused uploads drain up to 100 MiB / 120 s so reverse proxies forward the real error) |
 | 422 `invalid_options` / `invalid_url` / `invalid_label` / `unsupported_url_scheme` / `unsupported_format` / `llm_unavailable` | Invalid options, URL or label (`> 120` chars), non-previewable Compare URL capture, or LLM requested without usable model (409 on enhance) |
 | 422 `server_credentials` / `server_address` / `invalid_convert_defaults` | User model requesting server/cloud credentials or non-public/private host, or saving disallowed convert default (Cloudflare; user tokens also reject `defuddle`/`jina`) |
-| 429 `too_many_tickets` / 503 `updating` | Over 64 active download tickets, or server is draining for an in-place update |
+| 429 `auth_rate_limited` / `too_many_tickets` / 500 `token_persistence_failed` / 503 `updating` | Too many distinct wrong auth guesses against the generated short code (`Retry-After`), over 64 active download tickets, failure to persist `admin-token` during regeneration (previous token stays active), or server draining for an in-place update |
 
 | Endpoint | Description |
 |----------|-------------|
@@ -125,7 +125,8 @@ Errors return `{"detail", "code", "reason"}`. Full schema: `GET /api/openapi.jso
 | `GET …/items/{item_id}/original` (`/file`, `/view`, `/pages/{n}`, `/outline`, `/blocks`), `POST …/original/capture` | Compare original metadata, PDF pages/text/bookmarks, web capture & blocks; on-demand Compare preview cache (`download: null`, excluded from Files and `.zip`) for URL items without a conversion-kept original |
 | `GET /api/jobs/{job_id}/archive`, `/files/{path}`, `POST /api/download-tickets` | Job `.zip`, sibling files, single-use 60 s `?ticket=` (max 64 active) |
 | `GET/DELETE /api/history`, `/archive`, `POST /api/history/delete` | List (`?include=items`), download all `.zip`, single or batch delete (`<=1000`) |
-| `/api/settings/llm*`, `/api/settings/browser*`, `GET/PUT /api/convert-defaults`, `GET/PUT /api/settings/config` | Admin models/providers, browser engine status/install/macOS App Management opener (`GET /api/settings/browser`, `POST /api/settings/browser/install`, `POST /api/settings/browser/open-app-management`), composer defaults (`GET` returns `{server, own, defaults, scope, can_save, revision}`; `PUT` with `expected_revision`, `defaults: null` clears), masked Config |
+| `/api/settings/llm*`, `/api/settings/browser*`, `GET/PUT /api/convert-defaults`, `GET/PUT /api/settings/config` | Admin models/providers, browser engine status (incl. silent macOS `app_management_status` & `app_management_host`)/install/App Management opener (`GET /api/settings/browser`, `POST /api/settings/browser/install`, `POST /api/settings/browser/open-app-management`), composer defaults (`GET` returns `{server, own, defaults, scope, can_save, revision}`; `PUT` with `expected_revision`, `defaults: null` clears), masked Config |
+| `GET /api/clips/key`, `POST /api/clips`, `GET /api/clips/events`, `POST /api/clips/{clip_id}/claim` | Direct-loopback Bookmarklet Clip Inbox: admin reads persistent `~/.markitai/serve/clip-key`, `/clip` stages HTML (up to 50 MiB HTML / 64 MiB body) with `X-Markitai-Clip-Key` (no admin token), SSE emits ID-only notifications, and the first workbench to call `claim` atomically takes ownership (max 8 clips / 128 MiB aggregate, 120 s TTL) |
 | `GET/POST/DELETE /api/update`, `POST /api/update/check`, `POST /api/update/restart` | Direct-loopback admin self-update and manual check (disabled on exposed hosts, under `--allowed-host`, or in the desktop app's supervised server; user tokens are refused); `markitai update` restarts a running server via `/api/update/restart` using the owner-only secret in `MARKITAI_HOME/serve/control` (direct loopback only) |
 | `POST /api/access-token/regenerate`, `/api/access-tokens[/{id}]` | Regenerate admin token; list/create/revoke user tokens (admin only) |
 | `/api/me/models*`, `GET/PUT /api/me/config` | User token's own models, shared weights (`PATCH …/shared/{id}`), shared test (`POST …/test`), masked Config |
