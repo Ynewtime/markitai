@@ -1468,6 +1468,20 @@ impl Cleaner {
                             | "feedback-buttons"
                             | "message-actions"
                             | "model-thoughts"
+                            | "suggested-prompts"
+                            | "suggested-follow-up"
+                            | "suggested-follow-ups"
+                            | "follow-up-prompts"
+                            | "follow-up-suggestions"
+                            | "prompt-suggestions"
+                            | "related-prompts"
+                            | "response-suggestions"
+                            | "suggestion-chips"
+                            | "suggestion-chip"
+                            | "next-step-prompts"
+                            | "freemium-upsell"
+                            | "mat-chip-listbox"
+                            | "mat-chip-set"
                     )
                     || matches!(
                         element.value().attribute("role"),
@@ -1481,6 +1495,19 @@ impl Cleaner {
                     || has_class(element, "source-chip-container")
                     || has_class(element, "citation-chip")
                     || has_class(element, "action-buttons")
+                    || has_class(element, "suggested-prompts")
+                    || has_class(element, "follow-up-prompts")
+                    || has_class(element, "follow-up-suggestions")
+                    || has_class(element, "prompt-suggestions")
+                    || has_class(element, "related-prompts")
+                    || has_class(element, "response-suggestions")
+                    || has_class(element, "suggestion-chips")
+                    || has_class(element, "suggestion-chip")
+                    || has_class(element, "suggested-prompt")
+                    || has_class(element, "suggested-prompt-chip")
+                    || has_class(element, "follow-up-chip")
+                    || has_class(element, "follow-up-button")
+                    || has_class(element, "next-step-prompt")
             }
             Dialect::Grok => {
                 (has_class(element, "bg-surface-base") && has_class(element, "border-border-l1"))

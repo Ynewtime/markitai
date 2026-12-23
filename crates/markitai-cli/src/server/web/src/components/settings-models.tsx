@@ -5,14 +5,13 @@
 // the draft and reloads the lists, and the person decides to use the new revision.
 import type { TargetedInputEvent } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { isRevisionConflict, modelsApi, openConfig, type ModelsScope } from "../api/client.ts";
+import { isRevisionConflict, modelsApi, type ModelsScope } from "../api/client.ts";
 import type { Deployment, DiscoveryResult, ModelCandidate, ModelShare, NewDeployment, ProviderCard, ReasoningEffort, SettingsView, SharedModel, UserModelsView } from "../api/types.ts";
 import { NARROW, useMedia } from "../hooks/use-media.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { serviceNote } from "../i18n/errors.ts";
 import { addingIsBlocked, listFailure, providerWords, regionBlocked, runtimeFailure, testFailure, type TestFailure } from "../lib/model-test.ts";
 import { endpointFor, modelName, pickerRows, refusedHosts, removals, WEIGHT_MAX } from "../lib/models.ts";
-import { shortenPath } from "../lib/format.ts";
 import {
   batchProviderGroups,
   batchReasoningEffortOptions,
@@ -1109,24 +1108,6 @@ export function ModelsSettings({
     }
   };
 
-  const source = settings && !user && (
-    <p class="dialog-source">
-      {t.setSourceLbl} {t.originLabel((settings as SettingsView).config_origin)} ·{" "}
-      <button
-        type="button"
-        class="dotted-link"
-        title={`${t.openConfigFile} (${(settings as SettingsView).config_path})`}
-        onClick={() =>
-          void openConfig().catch((error: unknown) => {
-            setListError(describe(error));
-          })
-        }
-      >
-        {shortenPath((settings as SettingsView).config_path)}
-      </button>
-    </p>
-  );
-
   const modelRow = (deployment: Deployment, detected = false) => {
     const test = tests[deployment.deployment_id];
     const inBatch = batchMode && !detected && deployment.persisted;
@@ -1952,7 +1933,6 @@ export function ModelsSettings({
                   )
                 );
               })()}
-              {source}
             </>
           )}
           {!footer && status}

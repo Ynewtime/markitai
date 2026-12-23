@@ -818,6 +818,9 @@ TEST(update_sums_and_version_validation) {
     mw_lang_t langs[3] = { MW_LANG_EN, MW_LANG_ZH, MW_LANG_JA };
     for (int i = 0; i < 3; i++) {
         const mw_texts_t *t = mw_texts_for(langs[i]);
+        assert(t->menu_find && t->menu_find[0]);
+        assert(t->menu_find_next && t->menu_find_next[0]);
+        assert(t->menu_find_prev && t->menu_find_prev[0]);
         assert(t->update_now && t->update_now[0]);
         assert(t->update_download && t->update_download[0]);
         assert(t->update_ready_fmt && t->update_ready_fmt[0]);

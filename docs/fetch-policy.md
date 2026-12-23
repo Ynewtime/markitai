@@ -156,7 +156,7 @@ Built-in profiles cover `github.com`, `x.com` and `twitter.com` (with their `www
 |--------|---------|-------------|
 | `session_mode` | `"isolated"` | `isolated`: a new browser context per page; `domain_persistent`: reuse cookies and storage per domain within one run (one CLI run, one serve job, one MCP connection) |
 | `session_ttl_seconds` | `600` | Persistent session lifetime (60–7200) |
-| `attach` | `"off"` | `"off"`, `"fallback"`, or `"always"`: attach to a running local Chrome/Edge/Brave/Arc browser via `DevToolsActivePort` (`chrome://inspect/#remote-debugging`) to reuse its signed-in session and open tabs without exporting cookies or triggering macOS App Management prompts |
+| `attach` | `"off"` | `"off"`, `"fallback"`, or `"always"`: attach to a running local Chrome/Edge/Brave/Arc browser via `DevToolsActivePort` (`chrome://inspect/#remote-debugging`) to reuse its signed-in session and open tabs without exporting cookies or triggering macOS App Management prompts (in macOS `Markitai.app`, reading Chrome/Edge's `DevToolsActivePort` requires macOS **Full Disk Access**; after updating an ad-hoc build, toggle macOS privacy switches off and back on if they still appear enabled) |
 
 Headless browser sessions keep nothing between runs; by contrast, `fetch.playwright.attach` reuses your running browser's own profile, and the macOS Desktop interactive browser window keeps an isolated persistent WebKit session across runs. Sign-in cookies for headless runs go in `fetch.playwright.cookies` ([Configuration](./configuration.md#browser-settings)); network proxies are documented under [Proxies](./configuration.md#proxies).
 

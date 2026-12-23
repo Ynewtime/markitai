@@ -215,7 +215,7 @@ export function Peek(props: PeekProps) {
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || typing(event.target)) return;
       if (document.querySelector(".confirm-card, .menu, .pdf-card, .toc-sheet")) return;
       const target = event.target as Element | null;
-      if (target?.closest?.(".conv-list")) return;
+      if (target?.closest?.(".conv-list, .find-bar")) return;
       if ((event.key === "f" || event.key === "F") && !phone && !summary) {
         event.preventDefault();
         toggleFull();

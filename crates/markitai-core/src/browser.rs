@@ -125,6 +125,8 @@ pub struct BrowserStatus {
     pub can_install_managed: bool,
     pub detected_apps: Vec<DetectedBrowserApp>,
     pub live_browsers: Vec<DetectedLiveBrowser>,
+    pub attach_permission_blocked: Vec<String>,
+    pub attach_port_open: bool,
     pub attach_mode: &'static str,
     pub problem: Option<String>,
 }
@@ -496,7 +498,18 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
     let managed_installed = managed_path.is_some();
     let can_install_managed = crate::browser_install::supported_platform();
     let detected_apps = detected_macos_app_browsers();
-    let live_browsers = attach::detected_live_browsers();
+    let attach_inventory = attach::inspect_live_browsers();
+    let live_browsers: Vec<DetectedLiveBrowser> = attach_inventory
+        .live_browsers
+        .into_iter()
+        .map(|ep| DetectedLiveBrowser {
+            name: ep.name,
+            port: ep.port,
+            user_data_dir: ep.user_data_dir,
+        })
+        .collect();
+    let attach_permission_blocked = attach_inventory.permission_blocked;
+    let attach_port_open = attach_inventory.debugging_port_open;
     let attach_mode = attach::attach_mode(cfg).as_str();
     let app_management_status = macos_app_management_status();
     let app_management_host = macos_app_management_host();
@@ -519,6 +532,8 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
                 can_install_managed,
                 detected_apps,
                 live_browsers,
+                attach_permission_blocked,
+                attach_port_open,
                 attach_mode,
                 problem: None,
             };
@@ -538,6 +553,8 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
             can_install_managed,
             detected_apps,
             live_browsers,
+            attach_permission_blocked,
+            attach_port_open,
             attach_mode,
             problem: Some(missing_browser(Some((&resolved, source)))),
         };
@@ -559,6 +576,8 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
             can_install_managed,
             detected_apps,
             live_browsers,
+            attach_permission_blocked,
+            attach_port_open,
             attach_mode,
             problem: None,
         };
@@ -582,6 +601,8 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
             can_install_managed,
             detected_apps,
             live_browsers,
+            attach_permission_blocked,
+            attach_port_open,
             attach_mode,
             problem: None,
         };
@@ -602,6 +623,8 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
         can_install_managed,
         detected_apps,
         live_browsers,
+        attach_permission_blocked,
+        attach_port_open,
         attach_mode,
         problem: None,
     }

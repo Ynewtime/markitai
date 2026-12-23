@@ -27,6 +27,7 @@ api_routes! {
     get "/api/settings/browser" => browser_view;
     post "/api/settings/browser/install" => browser_install;
     post "/api/settings/browser/open-app-management" => browser_open_app_management;
+    post "/api/settings/browser/open-full-disk-access" => browser_open_full_disk_access;
 }
 
 pub(in crate::server) fn routes() -> Router<Arc<State>> {
@@ -272,6 +273,10 @@ fn browser_status_json(state: &State, local_loopback: bool) -> Value {
             "can_open_app_management".into(),
             json!(cfg!(target_os = "macos") && local_loopback),
         );
+        map.insert(
+            "can_open_full_disk_access".into(),
+            json!(cfg!(target_os = "macos") && local_loopback),
+        );
     }
     value
 }
@@ -349,6 +354,36 @@ async fn browser_open_app_management(request: axum::extract::Request) -> ApiResu
                 500,
                 "settings_io_failed",
                 "Could not open macOS App Management settings",
+            )
+        })?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(|_| super::failure())?
+}
+
+/// `POST /api/settings/browser/open-full-disk-access`: open macOS Privacy & Security → Full Disk Access.
+async fn browser_open_full_disk_access(request: axum::extract::Request) -> ApiResult<StatusCode> {
+    if !is_local_browser_client(&request) {
+        return Err(super::ApiError::new(
+            403,
+            "client_not_trusted",
+            "Opening system settings requires a local loopback connection",
+        ));
+    }
+    if !cfg!(target_os = "macos") {
+        return Err(super::ApiError::new(
+            400,
+            "unsupported_platform",
+            "macOS Full Disk Access settings are only available on macOS",
+        ));
+    }
+    crate::task::blocking(move || {
+        crate::server::open_full_disk_access_settings().map_err(|_| {
+            super::ApiError::new(
+                500,
+                "settings_io_failed",
+                "Could not open macOS Full Disk Access settings",
             )
         })?;
         Ok(StatusCode::NO_CONTENT)

@@ -1139,14 +1139,14 @@ export const en = {
   configBrowserMacAuthDeniedTitle: "macOS App Management permission not granted",
   configBrowserMacAuthDeniedDesc: (host?: string | null) =>
     host && host !== "Markitai"
-      ? `This server was launched by ${host}. Enable ${host} in Privacy & Security → App Management; this page re-checks automatically when you return.`
-      : "Enable Markitai in Privacy & Security → App Management; this page re-checks automatically when you return.",
+      ? `This server was launched by ${host}. Enable ${host} in Privacy & Security → App Management (if it is already on after an update, toggle it off and back on, or remove with “-” and re-add); this page re-checks automatically when you return.`
+      : "Enable Markitai in Privacy & Security → App Management (if it is already on after an update, toggle it off and back on, or remove with “-” and re-add); this page re-checks automatically when you return.",
   configBrowserMacAuthDesc: "If launch is blocked, enable permission in Privacy & Security → App Management.",
   configBrowserMacAuthRecheckGranted: "App Management permission verified.",
   configBrowserMacAuthRecheckDenied: (host?: string | null) =>
     host && host !== "Markitai"
-      ? `Still not granted for ${host} (the app running this server).`
-      : "App Management permission is still not granted.",
+      ? `Still not granted for ${host}. If the toggle is already on after an update, turn it off and back on (or remove with “-” and re-add).`
+      : "App Management permission is still not granted. If the toggle is already on after an update, turn it off and back on (or remove with “-” and re-add).",
   configBrowserMacAuthBtn: "Open App Management Settings",
   configBrowserMacAuthAck: "Already granted",
   configBrowserMacAuthOpened: "Opened macOS Privacy & Security → App Management.",
@@ -1158,11 +1158,29 @@ export const en = {
   configBrowserAttachAlways: "Always",
   configBrowserAttachDetected: (summary: string) => `Detected debugging port: ${summary}. Click Allow in the browser prompt on first connect.`,
   configBrowserAttachNotFound: "No running browser with remote debugging found. Open chrome://inspect/#remote-debugging in Chrome (144+) or Edge and enable remote debugging once.",
+  configBrowserAttachPermPortTitle: "Remote debugging port (:9222) detected, but macOS blocked access to browser data",
+  configBrowserAttachPermPortDesc: (browsers: string, host?: string | null) => {
+    const app = host && host !== "Markitai" ? host : "Markitai";
+    return `macOS blocked reading DevToolsActivePort for ${browsers}. Enable ${app} in Privacy & Security → Full Disk Access (after an update, toggle it off and back on if already enabled), then return here.`;
+  },
+  configBrowserAttachPermTitle: "macOS blocked inspecting browser remote debugging",
+  configBrowserAttachPermDesc: (browsers: string, host?: string | null) => {
+    const app = host && host !== "Markitai" ? host : "Markitai";
+    return `macOS blocked reading ${browsers}'s profile directory. Enable chrome://inspect/#remote-debugging in Chrome/Edge and grant ${app} Privacy & Security → Full Disk Access (after an update, toggle off and back on if already enabled).`;
+  },
+  configBrowserAttachPermBtn: "Open Full Disk Access",
+  configBrowserAttachPermOpened: "Opened macOS Privacy & Security → Full Disk Access.",
+  configBrowserAttachRecheckFound: (summary: string) => `Detected live browser: ${summary}.`,
+  configBrowserAttachRecheckBlocked: (host?: string | null) => {
+    const app = host && host !== "Markitai" ? host : "Markitai";
+    return `Still blocked by macOS. Enable ${app} in Privacy & Security → Full Disk Access (toggle off and back on after updates) and reopen Markitai if macOS prompts.`;
+  },
+  configBrowserAttachRecheckNone: "No browser with remote debugging enabled was found yet.",
   configBrowserAttachCopyUrl: "Copy URL",
   configBrowserAttachCopied: "Copied chrome://inspect/#remote-debugging. Paste it into Chrome or Edge.",
   configBrowserAttachRefresh: "Re-check",
   configBookmarkletTitle: "Zero-install Bookmarklet (Safari / Firefox)",
-  configBookmarkletDesc: "Drag the button to your browser's bookmarks bar. Click it on any signed-in webpage to send the rendered page to Markitai (or save a ready-to-drop HTML file).",
+  configBookmarkletDesc: "Drag the button to your browser's bookmarks bar. Click it on any open http/https webpage (browsers block bookmarklets on New Tab or chrome:// pages) to send the rendered page to Markitai (or save a ready-to-drop HTML file).",
   configBookmarkletLink: "Clip to Markitai",
   configBookmarkletExport: "Icon bookmark",
   configBookmarkletExportHint: "Download a Netscape bookmark HTML file with the Markitai logo to import via Chrome / Edge / Firefox Bookmark Manager.",
@@ -1319,6 +1337,16 @@ export const en = {
     version
       ? `Downloaded ${version} installer. Drag Markitai from the opened disk image to replace the app.`
       : "Downloaded the installer. Drag Markitai from the opened disk image to replace the app.",
+  // In-page document search (Cmd/Ctrl+F)
+  findOpen: "Find in document (⌘F / Ctrl+F)",
+  findInputLabel: "Find in document",
+  findPlaceholder: "Find…",
+  findCaseSensitive: "Match case",
+  findPrev: "Previous match (⇧Enter)",
+  findNext: "Next match (Enter)",
+  findClose: "Close find (Esc)",
+  findNoMatch: "0 / 0",
+  findCount: (active: number, total: number, truncated: boolean) => `${active} / ${truncated ? `${total}+` : total}`,
   // Models batch edit mode
   batchEdit: "Batch edit",
   batchEditAria: "Batch edit saved models",

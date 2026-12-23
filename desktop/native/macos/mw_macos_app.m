@@ -1344,6 +1344,20 @@ static void persist_apple_language(const char *locale_tag) {
     pasteMatch.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagShift;
     [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->ctx_delete] action:@selector(delete:) keyEquivalent:@""];
     [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->ctx_select_all] action:@selector(selectAll:) keyEquivalent:@"a"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *findItem = [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_find]
+                                               action:@selector(menuFind:)
+                                        keyEquivalent:@"f"];
+    findItem.target = self;
+    NSMenuItem *findNext = [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_find_next]
+                                               action:@selector(menuFindNext:)
+                                        keyEquivalent:@"g"];
+    findNext.target = self;
+    NSMenuItem *findPrev = [editMenu addItemWithTitle:[NSString stringWithUTF8String:t->menu_find_prev]
+                                               action:@selector(menuFindPrevious:)
+                                        keyEquivalent:@"G"];
+    findPrev.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    findPrev.target = self;
 
     /* View menu */
     NSMenuItem *viewItem = [[NSMenuItem alloc] init];
@@ -1381,6 +1395,29 @@ static void persist_apple_language(const char *locale_tag) {
     NSApp.windowsMenu = winMenu;
 
     NSApp.mainMenu = bar;
+}
+
+- (void)dispatchFindAction:(NSString *)action {
+    if (!self.webView) return;
+    NSString *script = [NSString stringWithFormat:
+        @"window.dispatchEvent(new CustomEvent('markitai:find',{detail:{action:'%@'}}))",
+        action];
+    [self.webView evaluateJavaScript:script completionHandler:nil];
+}
+
+- (void)menuFind:(id)sender {
+    (void)sender;
+    [self dispatchFindAction:@"open"];
+}
+
+- (void)menuFindNext:(id)sender {
+    (void)sender;
+    [self dispatchFindAction:@"next"];
+}
+
+- (void)menuFindPrevious:(id)sender {
+    (void)sender;
+    [self dispatchFindAction:@"prev"];
 }
 
 - (void)dispatchZoomKey:(NSString *)key fallback:(void (^)(void))fallback {

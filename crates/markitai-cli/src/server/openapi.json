@@ -913,6 +913,21 @@
         }
       }
     },
+    "/api/settings/browser/open-full-disk-access": {
+      "post": {
+        "tags": ["settings"],
+        "operationId": "openMacOsFullDiskAccess",
+        "summary": "Open macOS Privacy & Security → Full Disk Access settings",
+        "description": "On macOS loopback admin sessions, opens System Settings directly to Full Disk Access so the user can authorize Markitai to inspect Chrome/Edge `DevToolsActivePort` files for live browser attach.",
+        "responses": {
+          "204": { "description": "Opened" },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/api/clips/key": {
       "get": {
         "tags": ["clips"],
@@ -1353,9 +1368,12 @@
           "app_management_host": { "type": ["string", "null"] },
           "can_install_managed": { "type": "boolean" },
           "can_open_app_management": { "type": "boolean" },
+          "can_open_full_disk_access": { "type": "boolean" },
           "installing": { "type": "boolean" },
           "detected_apps": { "type": "array", "items": { "$ref": "#/components/schemas/DetectedBrowserApp" } },
           "live_browsers": { "type": "array", "items": { "$ref": "#/components/schemas/DetectedLiveBrowser" } },
+          "attach_permission_blocked": { "type": "array", "items": { "type": "string" } },
+          "attach_port_open": { "type": "boolean" },
           "attach_mode": { "type": "string", "enum": ["off", "fallback", "always"] },
           "problem": { "type": ["string", "null"] }
         }

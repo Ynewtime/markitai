@@ -1107,14 +1107,14 @@ export const ja: Dict = {
   configBrowserMacAuthDeniedTitle: "macOS の「アプリ管理」権限が未許可です",
   configBrowserMacAuthDeniedDesc: (host?: string | null) =>
     host && host !== "Markitai"
-      ? `このサーバーは「${host}」から起動されています。「プライバシーとセキュリティ → アプリ管理」で「${host}」を許可すると自動で反映されます。`
-      : "「プライバシーとセキュリティ → アプリ管理」で「Markitai」を許可すると、この画面に戻った際に自動で反映されます。",
+      ? `このサーバーは「${host}」から起動されています。「プライバシーとセキュリティ → アプリ管理」で「${host}」を許可してください（アップデート後にすでにオンの場合は一度オフにして再オン、または「-」で削除して再追加）。戻ると自動で反映されます。`
+      : "「プライバシーとセキュリティ → アプリ管理」で「Markitai」を許可してください（アップデート後にすでにオンの場合は一度オフにして再オン、または「-」で削除して再追加）。戻ると自動で反映されます。",
   configBrowserMacAuthDesc: "起動がブロックされる場合は「プライバシーとセキュリティ → アプリ管理」で許可してください。",
   configBrowserMacAuthRecheckGranted: "macOS の「アプリ管理」権限が確認されました。",
   configBrowserMacAuthRecheckDenied: (host?: string | null) =>
     host && host !== "Markitai"
-      ? `「${host}」（このサーバーを起動したアプリ）のアプリ管理権限がまだ許可されていません。`
-      : "macOS の「アプリ管理」権限がまだ許可されていません。",
+      ? `「${host}」の権限がまだ有効ではありません。アップデート後にすでにオンになっている場合は、一度オフにして再オン（または「-」で削除して再追加）してください。`
+      : "macOS の「アプリ管理」権限がまだ有効ではありません。アップデート後にすでにオンになっている場合は、一度オフにして再オン（または「-」で削除して再追加）してください。",
   configBrowserMacAuthBtn: "アプリ管理の設定を開く",
   configBrowserMacAuthAck: "許可済み",
   configBrowserMacAuthOpened: "macOS の「プライバシーとセキュリティ → アプリ管理」を開きました。",
@@ -1126,11 +1126,29 @@ export const ja: Dict = {
   configBrowserAttachAlways: "常に使用",
   configBrowserAttachDetected: (summary: string) => `リモートデバッグポートを検出しました：${summary}。初回接続時はブラウザーの確認ダイアログで「許可」をクリックしてください。`,
   configBrowserAttachNotFound: "リモートデバッグ有効なブラウザーが見つかりません。Chrome（144+）または Edge で chrome://inspect/#remote-debugging を開き、リモートデバッグを有効にしてください。",
+  configBrowserAttachPermPortTitle: "リモートデバッグポート（:9222）を検出しましたが、macOS がブラウザーデータの読み取りをブロックしました",
+  configBrowserAttachPermPortDesc: (browsers: string, host?: string | null) => {
+    const app = host && host !== "Markitai" ? host : "Markitai";
+    return `macOS が ${browsers} の DevToolsActivePort の読み取りをブロックしました。「プライバシーとセキュリティ → フルディスクアクセス」で「${app}」を許可し（アップデート後にオンの場合は一度オフにして再オン）、この画面に戻ってください。`;
+  },
+  configBrowserAttachPermTitle: "macOS がブラウザーのリモートデバッグ検出をブロックしました",
+  configBrowserAttachPermDesc: (browsers: string, host?: string | null) => {
+    const app = host && host !== "Markitai" ? host : "Markitai";
+    return `macOS が ${browsers} のプロファイルディレクトリへのアクセスをブロックしました。chrome://inspect/#remote-debugging を有効にし、「プライバシーとセキュリティ → フルディスクアクセス」で「${app}」を許可してください。`;
+  },
+  configBrowserAttachPermBtn: "フルディスクアクセスを開く",
+  configBrowserAttachPermOpened: "macOS の「プライバシーとセキュリティ → フルディスクアクセス」を開きました。",
+  configBrowserAttachRecheckFound: (summary: string) => `ローカルブラウザーを検出しました：${summary}。`,
+  configBrowserAttachRecheckBlocked: (host?: string | null) => {
+    const app = host && host !== "Markitai" ? host : "Markitai";
+    return `まだ macOS にブロックされています。「プライバシーとセキュリティ → フルディスクアクセス」で「${app}」を許可し（アップデート後は再オン）、必要に応じて Markitai を再起動してください。`;
+  },
+  configBrowserAttachRecheckNone: "リモートデバッグ有効なブラウザーはまだ見つかりません。",
   configBrowserAttachCopyUrl: "URL をコピー",
   configBrowserAttachCopied: "chrome://inspect/#remote-debugging をコピーしました。ブラウザーのアドレスバーに貼り付けて開いてください。",
   configBrowserAttachRefresh: "再検出",
   configBookmarkletTitle: "インストール不要のブックマークレット（Safari / Firefox）",
-  configBookmarkletDesc: "ボタンをブラウザーのブックマークバーにドラッグしてください。ログイン済みのページでクリックすると、描画済みページを Markitai に送ります（制限時は HTML として保存）。",
+  configBookmarkletDesc: "ボタンをブラウザーのブックマークバーにドラッグしてください。開いている http/https ページでクリックすると（新しいタブや chrome:// などの内部ページではブラウザーがスクリプトを制限します）、描画済みページを Markitai に送ります（制限時は HTML として保存）。",
   configBookmarkletLink: "Markitai に取り込む",
   configBookmarkletExport: "アイコン付き書出",
   configBookmarkletExportHint: "Markitai ロゴを埋め込んだ Netscape 形式のブックマーク HTML をダウンロードします。ブラウザーのブックマークマネージャーから読み込むとアイコンが表示されます。",
@@ -1277,6 +1295,16 @@ export const ja: Dict = {
     version
       ? `${version} のインストーラーをダウンロードしました。開いたディスクイメージからドラッグして上書きインストールしてください。`
       : "インストーラーをダウンロードしました。開いたディスクイメージからドラッグして上書きインストールしてください。",
+  // ドキュメント内検索（Cmd/Ctrl+F）
+  findOpen: "ドキュメント内を検索（⌘F / Ctrl+F）",
+  findInputLabel: "ドキュメント内を検索",
+  findPlaceholder: "検索…",
+  findCaseSensitive: "大文字と小文字を区別",
+  findPrev: "前の一致（⇧Enter）",
+  findNext: "次の一致（Enter）",
+  findClose: "検索を閉じる（Esc）",
+  findNoMatch: "0 / 0",
+  findCount: (active, total, truncated) => `${active} / ${truncated ? `${total}+` : total}`,
   // モデルの一括編集モード
   batchEdit: "一括編集",
   batchEditAria: "保存済みモデルの一括編集",

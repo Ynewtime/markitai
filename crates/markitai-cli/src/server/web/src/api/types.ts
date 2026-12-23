@@ -398,9 +398,12 @@ export interface BrowserSettingsStatus {
   app_management_host?: string | null;
   can_install_managed: boolean;
   can_open_app_management: boolean;
+  can_open_full_disk_access?: boolean;
   installing: boolean;
   detected_apps: DetectedBrowserApp[];
   live_browsers?: DetectedLiveBrowser[];
+  attach_permission_blocked?: string[];
+  attach_port_open?: boolean;
   attach_mode?: BrowserAttachMode;
   problem: string | null;
 }

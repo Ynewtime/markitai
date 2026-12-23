@@ -27,6 +27,7 @@ import { imagePages, norm, onShots, pageBlocks, pairBlocks, pairElements, placeP
 import { foldedIn, isHidden, sectionsAround } from "../lib/compare-details.ts";
 import { placeCollapsedGroup, syncBidirectionalScrollTop, type ScrollAnchor, type ScrollPeer, type ScrollRegion } from "../lib/compare-sync.ts";
 import { download } from "../lib/download.ts";
+import { dispatchFindEvent } from "../lib/find.ts";
 import { fmtBytes, readable } from "../lib/format.ts";
 import { scrollBehavior } from "../lib/motion.ts";
 import { loadLibraries, shownAs, shownFor } from "../lib/markdown.ts";
@@ -1491,6 +1492,17 @@ function PageFrame({
           if (owner) activeEl = owner;
           onUserInput();
         };
+        const onFrameFindKey = (event: KeyboardEvent) => {
+          if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+          const key = event.key.toLowerCase();
+          if (key === "f") {
+            event.preventDefault();
+            dispatchFindEvent("open");
+          } else if (key === "g") {
+            event.preventDefault();
+            dispatchFindEvent(event.shiftKey ? "prev" : "next");
+          }
+        };
         try {
           view.addEventListener("resize", invalidateIndex, { passive: true });
           view.addEventListener("scroll", onWindowScroll, { passive: true });
@@ -1499,6 +1511,7 @@ function PageFrame({
           page.addEventListener("pointerdown", onPointerOrWheel, { passive: true, capture: true });
           page.addEventListener("touchstart", onPointerOrWheel, { passive: true, capture: true });
           page.addEventListener("keydown", onUserInput, { passive: true });
+          page.addEventListener("keydown", onFrameFindKey, true);
         } catch {
           // Scriptless iframe listeners may be suppressed in WebKit; poll below covers it.
         }
@@ -1535,6 +1548,7 @@ function PageFrame({
             page.removeEventListener("pointerdown", onPointerOrWheel, { capture: true });
             page.removeEventListener("touchstart", onPointerOrWheel, { capture: true });
             page.removeEventListener("keydown", onUserInput);
+            page.removeEventListener("keydown", onFrameFindKey, true);
           } catch {
             // Frame may already be detached.
           }

@@ -86,8 +86,26 @@ pub(crate) struct LiveBrowserEndpoint {
     pub user_data_dir: PathBuf,
 }
 
-/// Parse and validate a `DevToolsActivePort` file without TOCTOU symlink races.
-pub(crate) fn parse_active_port_file(path: &Path) -> Option<(u16, String)> {
+/// Result of reading a browser's `DevToolsActivePort` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActivePortRead {
+    Ready(u16, String),
+    AbsentOrInvalid,
+    PermissionDenied,
+}
+
+/// Live browser attach discovery result, distinguishing OS permission blocks
+/// (such as macOS App Data / Full Disk Access TCC denial) from absent files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveBrowserInventory {
+    pub live_browsers: Vec<LiveBrowserEndpoint>,
+    pub permission_blocked: Vec<String>,
+    pub debugging_port_open: bool,
+}
+
+/// Read and validate a `DevToolsActivePort` file without TOCTOU symlink races,
+/// preserving `ErrorKind::PermissionDenied` so callers can explain macOS TCC blocks.
+pub(crate) fn read_active_port_file(path: &Path) -> ActivePortRead {
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
     #[cfg(unix)]
@@ -97,15 +115,31 @@ pub(crate) fn parse_active_port_file(path: &Path) -> Option<(u16, String)> {
     }
     #[cfg(windows)]
     {
-        let pre = std::fs::symlink_metadata(path).ok()?;
-        if !pre.file_type().is_file() {
-            return None;
+        match std::fs::symlink_metadata(path) {
+            Ok(pre) if pre.file_type().is_file() => {}
+            Ok(_) => return ActivePortRead::AbsentOrInvalid,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return ActivePortRead::PermissionDenied;
+            }
+            Err(_) => return ActivePortRead::AbsentOrInvalid,
         }
     }
-    let file = open.open(path).ok()?;
-    let meta = file.metadata().ok()?;
+    let file = match open.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return ActivePortRead::PermissionDenied;
+        }
+        Err(_) => return ActivePortRead::AbsentOrInvalid,
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return ActivePortRead::PermissionDenied;
+        }
+        Err(_) => return ActivePortRead::AbsentOrInvalid,
+    };
     if !meta.file_type().is_file() || meta.len() as usize >= MAX_ACTIVE_PORT_BYTES {
-        return None;
+        return ActivePortRead::AbsentOrInvalid;
     }
     #[cfg(unix)]
     {
@@ -113,32 +147,57 @@ pub(crate) fn parse_active_port_file(path: &Path) -> Option<(u16, String)> {
         // SAFETY: geteuid has no preconditions and cannot fail.
         let current_uid = unsafe { libc::geteuid() };
         if meta.uid() != current_uid {
-            return None;
+            return ActivePortRead::AbsentOrInvalid;
         }
     }
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_ACTIVE_PORT_BYTES));
-    file.take(MAX_ACTIVE_PORT_BYTES as u64)
+    if let Err(err) = file
+        .take(MAX_ACTIVE_PORT_BYTES as u64)
         .read_to_end(&mut bytes)
-        .ok()?;
+    {
+        return if err.kind() == std::io::ErrorKind::PermissionDenied {
+            ActivePortRead::PermissionDenied
+        } else {
+            ActivePortRead::AbsentOrInvalid
+        };
+    }
     if bytes.len() >= MAX_ACTIVE_PORT_BYTES {
-        return None;
+        return ActivePortRead::AbsentOrInvalid;
     }
-    let text = std::str::from_utf8(&bytes).ok()?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return ActivePortRead::AbsentOrInvalid;
+    };
     let mut lines = text.lines();
-    let port = lines.next()?.trim().parse::<u16>().ok()?;
+    let Some(port) = lines
+        .next()
+        .and_then(|line| line.trim().parse::<u16>().ok())
+    else {
+        return ActivePortRead::AbsentOrInvalid;
+    };
     if port == 0 {
-        return None;
+        return ActivePortRead::AbsentOrInvalid;
     }
-    let ws_path = lines.next()?.trim();
+    let Some(ws_path) = lines.next().map(str::trim) else {
+        return ActivePortRead::AbsentOrInvalid;
+    };
     if !ws_path.starts_with("/devtools/browser/")
         || ws_path.len() > 256
         || ws_path
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '?' | '#'))
     {
-        return None;
+        return ActivePortRead::AbsentOrInvalid;
     }
-    Some((port, ws_path.to_owned()))
+    ActivePortRead::Ready(port, ws_path.to_owned())
+}
+
+/// Parse and validate a `DevToolsActivePort` file without TOCTOU symlink races.
+#[cfg(test)]
+pub(crate) fn parse_active_port_file(path: &Path) -> Option<(u16, String)> {
+    match read_active_port_file(path) {
+        ActivePortRead::Ready(port, ws_path) => Some((port, ws_path)),
+        ActivePortRead::AbsentOrInvalid | ActivePortRead::PermissionDenied => None,
+    }
 }
 
 fn port_reachable(port: u16) -> bool {
@@ -209,41 +268,50 @@ fn candidate_user_data_dirs() -> Vec<(String, PathBuf)> {
     dirs
 }
 
-/// Discover all currently reachable local Chromium browsers with remote debugging enabled.
-pub(crate) fn discover_live_browsers() -> Vec<LiveBrowserEndpoint> {
-    let mut found = Vec::new();
+/// Discover reachable local Chromium browsers and record any browser profile
+/// directories that the OS denied permission to inspect (e.g. macOS TCC).
+pub(crate) fn inspect_live_browsers() -> LiveBrowserInventory {
+    let mut live_browsers = Vec::new();
+    let mut permission_blocked = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_blocked = HashSet::new();
     for (name, dir) in candidate_user_data_dirs() {
         let port_file = dir.join("DevToolsActivePort");
-        let Some((port, ws_path)) = parse_active_port_file(&port_file) else {
-            continue;
-        };
-        if !seen.insert((port, ws_path.clone())) {
-            continue;
+        match read_active_port_file(&port_file) {
+            ActivePortRead::Ready(port, ws_path) => {
+                if !seen.insert((port, ws_path.clone())) {
+                    continue;
+                }
+                if !port_reachable(port) {
+                    continue;
+                }
+                live_browsers.push(LiveBrowserEndpoint {
+                    name,
+                    port,
+                    ws_path,
+                    user_data_dir: dir,
+                });
+            }
+            ActivePortRead::PermissionDenied => {
+                if seen_blocked.insert(name.clone()) {
+                    permission_blocked.push(name);
+                }
+            }
+            ActivePortRead::AbsentOrInvalid => {}
         }
-        if !port_reachable(port) {
-            continue;
-        }
-        found.push(LiveBrowserEndpoint {
-            name,
-            port,
-            ws_path,
-            user_data_dir: dir,
-        });
     }
-    found
+    let debugging_port_open =
+        live_browsers.is_empty() && !permission_blocked.is_empty() && port_reachable(9222);
+    LiveBrowserInventory {
+        live_browsers,
+        permission_blocked,
+        debugging_port_open,
+    }
 }
 
-/// Safe public inventory of reachable live local browsers (omits WS token).
-pub(crate) fn detected_live_browsers() -> Vec<DetectedLiveBrowser> {
-    discover_live_browsers()
-        .into_iter()
-        .map(|ep| DetectedLiveBrowser {
-            name: ep.name,
-            port: ep.port,
-            user_data_dir: ep.user_data_dir,
-        })
-        .collect()
+/// Discover all currently reachable local Chromium browsers with remote debugging enabled.
+pub(crate) fn discover_live_browsers() -> Vec<LiveBrowserEndpoint> {
+    inspect_live_browsers().live_browsers
 }
 
 pub(crate) fn find_live_browser() -> Option<LiveBrowserEndpoint> {
@@ -376,6 +444,19 @@ pub(crate) fn no_live_browser_error() -> Error {
     )
 }
 
+pub(crate) fn live_browser_permission_error(browsers: &[String], port_open: bool) -> Error {
+    let names = browsers.join(", ");
+    if port_open {
+        Error::Fetch(format!(
+            "Local remote-debugging port :9222 is open, but the OS blocked Markitai from reading DevToolsActivePort for {names}; grant Full Disk Access to Markitai in System Settings → Privacy & Security, then retry"
+        ))
+    } else {
+        Error::Fetch(format!(
+            "The OS blocked Markitai from inspecting {names} for DevToolsActivePort; grant Full Disk Access to Markitai in System Settings → Privacy & Security and enable chrome://inspect/#remote-debugging, then retry"
+        ))
+    }
+}
+
 /// Fetch `source` through an already-running local browser discovered via `DevToolsActivePort`.
 pub(crate) fn fetch_attached(
     source: &str,
@@ -383,7 +464,17 @@ pub(crate) fn fetch_attached(
     screenshot: bool,
     compare_screenshots: bool,
 ) -> Result<BrowserResponse> {
-    let endpoint = find_live_browser().ok_or_else(no_live_browser_error)?;
+    let inventory = inspect_live_browsers();
+    let endpoint = inventory.live_browsers.into_iter().next().ok_or_else(|| {
+        if !inventory.permission_blocked.is_empty() {
+            live_browser_permission_error(
+                &inventory.permission_blocked,
+                inventory.debugging_port_open,
+            )
+        } else {
+            no_live_browser_error()
+        }
+    })?;
     let shots = if screenshot {
         Shots::Output
     } else if compare_screenshots {
@@ -1410,5 +1501,54 @@ mod tests {
             failed.load(Ordering::SeqCst),
             "must fail the paused attachment request before Chromium downloads it"
         );
+    }
+
+    #[test]
+    fn read_active_port_distinguishes_permission_denied_and_formats_errors() {
+        let port_open_err =
+            live_browser_permission_error(&["Google Chrome".into()], true).to_string();
+        assert!(port_open_err.contains(":9222"), "{port_open_err}");
+        assert!(port_open_err.contains("Google Chrome"), "{port_open_err}");
+        assert!(
+            port_open_err.contains("Full Disk Access"),
+            "{port_open_err}"
+        );
+
+        let port_closed_err = live_browser_permission_error(
+            &["Google Chrome".into(), "Microsoft Edge".into()],
+            false,
+        )
+        .to_string();
+        assert!(
+            port_closed_err.contains("Google Chrome"),
+            "{port_closed_err}"
+        );
+        assert!(
+            port_closed_err.contains("Microsoft Edge"),
+            "{port_closed_err}"
+        );
+        assert!(
+            port_closed_err.contains("chrome://inspect/#remote-debugging"),
+            "{port_closed_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Root ignores DAC permission bits, so skip the chmod-000 assertion as root.
+            if unsafe { libc::geteuid() } != 0 {
+                let dir = tempfile::tempdir().unwrap();
+                let protected = dir.path().join("locked");
+                std::fs::create_dir_all(&protected).unwrap();
+                let port_file = protected.join("DevToolsActivePort");
+                std::fs::write(&port_file, "9222\n/devtools/browser/abc\n").unwrap();
+                std::fs::set_permissions(&port_file, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let read = read_active_port_file(&port_file);
+                let _ =
+                    std::fs::set_permissions(&port_file, std::fs::Permissions::from_mode(0o600));
+                assert_eq!(read, ActivePortRead::PermissionDenied);
+            }
+        }
     }
 }

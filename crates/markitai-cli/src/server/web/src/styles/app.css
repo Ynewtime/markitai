@@ -186,6 +186,10 @@
   --mark: #7c3aed;
   --mark-contrast: #ffffff;
   --mark-wash: color-mix(in srgb, var(--mark) 8%, transparent);
+  --find-bg: #fde047;
+  --find-fg: #18181b;
+  --find-active-bg: #c2410c;
+  --find-active-fg: #ffffff;
   --code-key: #7e22ce;
   --code-string: #15803d;
   --code-number: #b45309;
@@ -259,6 +263,10 @@
     --diff-del-word: color-mix(in srgb, var(--t-red) 28%, var(--surface));
     --mark: #a78bfa;
     --mark-contrast: #18181b;
+    --find-bg: #eab308;
+    --find-fg: #18181b;
+    --find-active-bg: #fb923c;
+    --find-active-fg: #18181b;
     --code-key: #d8b4fe;
     --code-string: #86efac;
     --code-number: #fcd34d;
@@ -325,6 +333,10 @@
   --diff-del-word: color-mix(in srgb, var(--t-red) 28%, var(--surface));
   --mark: #a78bfa;
   --mark-contrast: #18181b;
+  --find-bg: #eab308;
+  --find-fg: #18181b;
+  --find-active-bg: #fb923c;
+  --find-active-fg: #18181b;
   --code-key: #d8b4fe;
   --code-string: #86efac;
   --code-number: #fcd34d;
@@ -7268,12 +7280,135 @@ input[type="password"],
 }
 /* The panes share one row with the contents column (Rendered, on a wide view). */
 .viewer-main {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
 }
 .viewer-main > .pane {
   min-width: 0;
+}
+.viewer-find-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-xs);
+}
+.viewer-find-btn.is-on {
+  background: var(--seg-on);
+  color: var(--text-1);
+}
+.find-bar {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 32px);
+  padding: 5px 6px 5px 10px;
+  border: 1px solid var(--overlay-border);
+  border-radius: var(--r-sm);
+  background: var(--surface-overlay);
+  color: var(--text-1);
+  box-shadow: var(--shadow-pop);
+}
+.find-bar-icon {
+  flex: none;
+  color: var(--text-3);
+}
+.find-input {
+  width: 196px;
+  min-width: 88px;
+  height: 26px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: var(--text-ui);
+  outline: none;
+}
+.find-input::placeholder {
+  color: var(--text-3);
+}
+.find-count {
+  flex: none;
+  padding: 0 4px;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.find-count.is-empty {
+  color: var(--err);
+}
+.find-case {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  min-width: 26px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: var(--r-box);
+  background: transparent;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+.find-case:hover {
+  background: var(--seg-on);
+  color: var(--text-1);
+}
+.find-case.is-on {
+  border-color: var(--hairline-strong);
+  background: var(--seg-on);
+  color: var(--text-1);
+}
+.find-sep {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--hairline);
+}
+.find-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r-box);
+}
+::highlight(markitai-find) {
+  background-color: var(--find-bg);
+  color: var(--find-fg);
+}
+::highlight(markitai-find-active) {
+  background-color: var(--find-active-bg);
+  color: var(--find-active-fg);
+}
+mark.find-hit {
+  padding: 0;
+  border-radius: var(--r-box);
+  background: var(--find-bg);
+  color: var(--find-fg);
+}
+mark.find-hit.is-active {
+  background: var(--find-active-bg);
+  color: var(--find-active-fg);
+}
+@container (max-width: 440px) {
+  .find-bar {
+    left: 10px;
+    right: 10px;
+    max-width: none;
+  }
+  .find-input {
+    flex: 1;
+    width: auto;
+  }
 }
 /* A chunk of a long document, a block of Source or of Diff: laid out and painted
    only near the viewport; until then its height is an estimate set on it. */

@@ -19,6 +19,7 @@ import {
   fetchConfigDocument,
   installManagedBrowser,
   openAppManagementSettings,
+  openFullDiskAccessSettings,
   saveConfigDocument,
   type ConfigScope,
 } from "../api/client.ts";
@@ -388,6 +389,7 @@ export function ConfigSettings({
   const [browserPathDraft, setBrowserPathDraft] = useState("");
   const [installingBrowser, setInstallingBrowser] = useState(false);
   const [openingAuth, setOpeningAuth] = useState(false);
+  const [openingDiskAuth, setOpeningDiskAuth] = useState(false);
   const [macAuthAck, setMacAuthAck] = useState<string>(readMacAuthAck);
   const [clipKey, setClipKey] = useState<string | null>(null);
   const [clipKeyState, setClipKeyState] = useState<"idle" | "loading" | "ready" | "error">("idle");
@@ -592,13 +594,18 @@ export function ConfigSettings({
   const browserEnvOverride = browser?.configured_source === "env";
   const browserMode: "managed" | "local" = browserModeDraft ?? (typeof configuredBrowser === "string" ? "local" : "managed");
 
+  const hasAttachPermissionBlock = (browser?.attach_permission_blocked?.length ?? 0) > 0;
+
   useEffect(() => {
-    if (!browserEditable || user || browser?.platform !== "macos" || browserMode !== "local") return;
-    // Refresh on focus even after a prior grant so revocations in System Settings are also reflected.
+    if (!browserEditable || user) return;
+    const watchMacFocus = browser?.platform === "macos" && (browserMode === "local" || hasAttachPermissionBlock);
+    const watchAttachFocus = configuredAttach !== "off" && !(browser?.live_browsers && browser.live_browsers.length > 0);
+    if (!watchMacFocus && !watchAttachFocus) return;
+    // Refresh on focus so grants/revocations in System Settings or enabling Chrome remote debugging apply automatically.
     const onFocus = () => loadBrowser();
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [browserEditable, user, browser?.platform, browserMode]);
+  }, [browserEditable, user, browser?.platform, browserMode, hasAttachPermissionBlock, configuredAttach, browser?.live_browsers?.length]);
 
   const saveBrowserAttach = async (value: BrowserAttachMode) => {
     if (!doc || doc.read_only || saving || configuredAttach === value) return;
@@ -807,6 +814,40 @@ export function ConfigSettings({
       setFailure({ ...described, stale: false, source: "browser" });
     } finally {
       setOpeningAuth(false);
+    }
+  };
+
+  const handleOpenFullDiskAccess = async () => {
+    if (openingDiskAuth) return;
+    setOpeningDiskAuth(true);
+    setFailure(null);
+    try {
+      await openFullDiskAccessSettings();
+      toast({ id: "browser-disk-auth-opened", tone: "success", text: t.configBrowserAttachPermOpened });
+    } catch (error) {
+      const described = describe(error);
+      setFailure({ ...described, stale: false, source: "browser" });
+    } finally {
+      setOpeningDiskAuth(false);
+    }
+  };
+
+  const recheckAttach = async () => {
+    if (!browserEditable || user) return;
+    try {
+      const next = await fetchBrowserSettings();
+      setBrowser(next);
+      setInstallingBrowser(next.installing);
+      if (next.live_browsers && next.live_browsers.length > 0) {
+        const summary = next.live_browsers.map((b) => `${b.name} (:${b.port})`).join(", ");
+        toast({ id: "browser-attach-recheck", tone: "success", text: t.configBrowserAttachRecheckFound(summary) });
+      } else if (next.attach_permission_blocked && next.attach_permission_blocked.length > 0) {
+        toast({ id: "browser-attach-recheck", tone: "warning", text: t.configBrowserAttachRecheckBlocked(next.app_management_host) });
+      } else {
+        toast({ id: "browser-attach-recheck", tone: "warning", text: t.configBrowserAttachRecheckNone });
+      }
+    } catch {
+      // Ignore transient network errors; existing state stays visible.
     }
   };
 
@@ -1450,8 +1491,8 @@ export function ConfigSettings({
                             </div>
                           )}
                         </div>
-                        <div class="config-browser-attach-status">
-                          {browser.live_browsers && browser.live_browsers.length > 0 ? (
+                        {browser.live_browsers && browser.live_browsers.length > 0 ? (
+                          <div class="config-browser-attach-status">
                             <div class="config-browser-status is-ready">
                               <Icon name="Check" size={15} />
                               <span>
@@ -1460,23 +1501,63 @@ export function ConfigSettings({
                                 )}
                               </span>
                             </div>
-                          ) : (
+                          </div>
+                        ) : browser.attach_permission_blocked && browser.attach_permission_blocked.length > 0 ? (
+                          <div class="config-browser-auth is-warn">
+                            <div class="config-browser-auth-copy">
+                              <p class="config-browser-auth-title">
+                                <Icon name="Warning" size={14} />
+                                {browser.attach_port_open ? t.configBrowserAttachPermPortTitle : t.configBrowserAttachPermTitle}
+                              </p>
+                              <p class="config-browser-auth-desc">
+                                {browser.attach_port_open
+                                  ? t.configBrowserAttachPermPortDesc(
+                                      browser.attach_permission_blocked.join(" / "),
+                                      browser.app_management_host,
+                                    )
+                                  : t.configBrowserAttachPermDesc(
+                                      browser.attach_permission_blocked.join(" / "),
+                                      browser.app_management_host,
+                                    )}
+                              </p>
+                            </div>
+                            <div class="config-browser-auth-actions">
+                              {!browser.attach_port_open && (
+                                <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
+                                  {t.configBrowserAttachCopyUrl}
+                                </button>
+                              )}
+                              <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
+                                {t.configBrowserAttachRefresh}
+                              </button>
+                              {browser.can_open_full_disk_access && (
+                                <button
+                                  type="button"
+                                  class="btn btn-sm"
+                                  disabled={openingDiskAuth}
+                                  onClick={() => void handleOpenFullDiskAccess()}
+                                >
+                                  {t.configBrowserAttachPermBtn}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <div class="config-browser-attach-status">
                             <div class="config-browser-status">
                               <Icon name="Info" size={15} />
                               <span>{t.configBrowserAttachNotFound}</span>
                             </div>
-                          )}
-                          {(!browser.live_browsers || browser.live_browsers.length === 0) && (
                             <div class="config-browser-attach-actions">
                               <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
                                 {t.configBrowserAttachCopyUrl}
                               </button>
-                              <button type="button" class="btn btn-sm" disabled={saving} onClick={() => loadBrowser()}>
+                              <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
                                 {t.configBrowserAttachRefresh}
                               </button>
                             </div>
-                          )}
-                        </div>
+                          </div>
+                        )}
                       </div>
                     </>
                   )}

@@ -564,6 +564,7 @@ export const openConfig = () => json<null>(`${MODELS_BASE.admin}/config/open`, {
 export const fetchBrowserSettings = () => json<BrowserSettingsStatus>("/api/settings/browser");
 export const installManagedBrowser = () => json<BrowserSettingsStatus>("/api/settings/browser/install", { method: "POST" });
 export const openAppManagementSettings = () => json<null>("/api/settings/browser/open-app-management", { method: "POST" });
+export const openFullDiskAccessSettings = () => json<null>("/api/settings/browser/open-full-disk-access", { method: "POST" });
 export const fetchClipKey = () => json<{ key: string }>("/api/clips/key");
 export const claimClip = (clipId: string) => json<ClipPayload>(`/api/clips/${enc(clipId)}/claim`, { method: "POST" });
 export const openClipStream = () => new EventStream("/api/clips/events");

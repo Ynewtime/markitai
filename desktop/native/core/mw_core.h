@@ -351,6 +351,9 @@ typedef struct {
     const char *menu_show_all;
     const char *menu_quit_fmt;       /* "Quit %s" */
     const char *menu_edit;
+    const char *menu_find;
+    const char *menu_find_next;
+    const char *menu_find_prev;
     const char *menu_view;
     const char *menu_actual_size;
     const char *menu_zoom_in;

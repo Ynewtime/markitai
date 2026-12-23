@@ -25,6 +25,7 @@ import { useFileOriginal } from "../hooks/use-original.ts";
 import type { ResultDocument } from "../hooks/use-result-document.ts";
 import { compareLines, foldRows, sideBySide, type Comparison, type DiffRow, type SideCell, type SideRow } from "../lib/diff.ts";
 import { download, interceptDownload } from "../lib/download.ts";
+import { FIND_EVENT, FindHighlighter, findTextMatches, type FindAction } from "../lib/find.ts";
 import { basename, fmtBytes, localeTag, readable } from "../lib/format.ts";
 import { scrollBehavior } from "../lib/motion.ts";
 import { cardFacts, parseFrontMatter } from "../lib/frontmatter.ts";
@@ -65,6 +66,7 @@ import {
   type CappedTable,
 } from "../lib/tables.ts";
 import { entryAt, tocEntries } from "../lib/toc.ts";
+import { FindBar } from "./find-bar.tsx";
 import { FrontCard } from "./front-matter.tsx";
 import { Icon, Logo } from "./icons.tsx";
 import { Skeleton } from "./skeleton.tsx";
@@ -232,6 +234,21 @@ export function MarkdownView({
   };
   const viewer = useRef<HTMLDivElement>(null);
   const pane = useRef<HTMLDivElement>(null);
+  const sourcePane = useRef<HTMLDivElement>(null);
+  const diffPane = useRef<HTMLDivElement>(null);
+  const findInput = useRef<HTMLInputElement>(null);
+  const findHighlighter = useRef<FindHighlighter | null>(null);
+  const findKeyRef = useRef("");
+  const findIndexRef = useRef(-1);
+  const findTotalRef = useRef(0);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findCase, setFindCase] = useState(false);
+  const [findIndex, setFindIndex] = useState(-1);
+  const [findTotal, setFindTotal] = useState(0);
+  const [findTruncated, setFindTruncated] = useState(false);
+  const [findEpoch, setFindEpoch] = useState(0);
+  const searchable = active === "rendered" || active === "source" || active === "diff";
   /** Draws every chunk up to the given one now (a contents jump past the drawn part). */
   const drawUpTo = useRef<(chunk: number) => void>(() => undefined);
   /** Incrementally draws remaining chunks across animation slices until `predicate()` succeeds. */
@@ -657,6 +674,183 @@ export function MarkdownView({
     if (active === "source") setSourceSeen(true);
   }, [active]);
 
+  // ---- In-page Find (Cmd/Ctrl+F, Cmd/Ctrl+G, macOS Edit → Find)
+  const activeScroller = (): HTMLDivElement | null =>
+    active === "rendered"
+      ? pane.current
+      : active === "source"
+        ? sourcePane.current
+        : active === "diff"
+          ? diffPane.current
+          : null;
+
+  const ensureHighlighter = () => {
+    findHighlighter.current ??= new FindHighlighter();
+    return findHighlighter.current;
+  };
+
+  useEffect(() => () => findHighlighter.current?.clear(), []);
+
+  useEffect(() => {
+    if (!findOpen || active !== "rendered" || !ready) return;
+    let cancelled = false;
+    void drawUntil.current(() => cancelled).then(() => {
+      if (!cancelled) setFindEpoch((n) => n + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [findOpen, active, ready, item.key, path]);
+
+  useEffect(() => {
+    const hl = ensureHighlighter();
+    if (!findOpen || !searchable || !findQuery) {
+      hl.clear();
+      findTotalRef.current = 0;
+      findIndexRef.current = -1;
+      setFindTotal(0);
+      setFindIndex(-1);
+      setFindTruncated(false);
+      return;
+    }
+    const scroller = activeScroller();
+    const searchRoot = active === "rendered" ? (printable.current ?? pane.current) : scroller;
+    if (!searchRoot || !scroller) {
+      hl.clear();
+      findTotalRef.current = 0;
+      findIndexRef.current = -1;
+      setFindTotal(0);
+      setFindIndex(-1);
+      setFindTruncated(false);
+      return;
+    }
+    const searchKey = `${item.key}|${path}|${active}|${findCase ? "1" : "0"}|${findQuery}`;
+    const sameQuery = findKeyRef.current === searchKey;
+    findKeyRef.current = searchKey;
+
+    const { matches, truncated } = findTextMatches(searchRoot, findQuery, findCase);
+    const total = matches.length;
+    const nextIdx =
+      total === 0
+        ? -1
+        : sameQuery && findIndexRef.current >= 0
+          ? Math.min(findIndexRef.current, total - 1)
+          : 0;
+    findTotalRef.current = total;
+    findIndexRef.current = nextIdx;
+    setFindTotal(total);
+    setFindIndex(nextIdx);
+    setFindTruncated(truncated);
+    hl.apply(matches, nextIdx);
+    if (nextIdx >= 0 && !sameQuery) {
+      hl.scrollActiveIntoView(scroller);
+    }
+  }, [findOpen, searchable, findQuery, findCase, active, ready, sourceSeen, diff, opened, item.key, path, markdown, findEpoch]);
+
+  const stepFind = (delta: 1 | -1) => {
+    const total = findTotalRef.current;
+    if (total === 0) return;
+    const current = findIndexRef.current;
+    const next = current < 0 ? 0 : (current + delta + total) % total;
+    findIndexRef.current = next;
+    setFindIndex(next);
+    const hl = ensureHighlighter();
+    hl.setActive(next);
+    hl.scrollActiveIntoView(activeScroller());
+  };
+
+  const openFind = () => {
+    if (!searchable) return;
+    if (typeof window !== "undefined") {
+      const sel = window.getSelection();
+      const rawSel = sel?.toString() ?? "";
+      const trimmed = rawSel.trim();
+      const anchorEl =
+        sel?.anchorNode?.nodeType === 1
+          ? (sel.anchorNode as Element)
+          : sel?.anchorNode?.parentElement ?? null;
+      if (
+        trimmed.length > 0 &&
+        trimmed.length <= 120 &&
+        !/[\r\n]/.test(trimmed) &&
+        anchorEl &&
+        viewer.current?.contains(anchorEl) &&
+        !anchorEl.closest(".find-bar")
+      ) {
+        setFindQuery(trimmed);
+      }
+    }
+    setFindOpen(true);
+    requestAnimationFrame(() => {
+      const input = findInput.current;
+      if (input) {
+        input.focus({ preventScroll: true });
+        input.select();
+      }
+    });
+  };
+
+  const closeFind = () => {
+    setFindOpen(false);
+    findHighlighter.current?.clear();
+    requestAnimationFrame(() => activeScroller()?.focus({ preventScroll: true }));
+  };
+
+  const findActionsRef = useRef({
+    searchable,
+    findOpen,
+    hasQuery: false,
+    openFind,
+    stepFind,
+  });
+  findActionsRef.current = {
+    searchable,
+    findOpen,
+    hasQuery: findQuery.length > 0,
+    openFind,
+    stepFind,
+  };
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const state = findActionsRef.current;
+      if (!state.searchable) return;
+      if (document.querySelector(".confirm-card, .pdf-card")) return;
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "f") {
+        event.preventDefault();
+        event.stopPropagation();
+        state.openFind();
+      } else if (key === "g" && state.findOpen && state.hasQuery) {
+        event.preventDefault();
+        event.stopPropagation();
+        state.stepFind(event.shiftKey ? -1 : 1);
+      }
+    };
+    const onFindEvent = (event: Event) => {
+      const state = findActionsRef.current;
+      if (!state.searchable) return;
+      if (document.querySelector(".confirm-card, .pdf-card")) return;
+      const action = (event as CustomEvent<{ action?: FindAction }>).detail?.action ?? "open";
+      if (action === "open") {
+        state.openFind();
+      } else if (action === "next") {
+        if (state.findOpen && state.hasQuery) state.stepFind(1);
+        else state.openFind();
+      } else if (action === "prev") {
+        if (state.findOpen && state.hasQuery) state.stepFind(-1);
+        else state.openFind();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener(FIND_EVENT, onFindEvent);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener(FIND_EVENT, onFindEvent);
+    };
+  }, []);
+
   /** Draw a capped table's remaining rows in steps, so the page keeps answering. */
   const showAll = async (index: number) => {
     const table = capped.current[index];
@@ -951,7 +1145,7 @@ export function MarkdownView({
           </button>
         )}
       </span>
-      {versioned || onCopy ? (
+      {versioned || onCopy || searchable ? (
         <span class="viewer-side">
           {versioned && (
             <span class="seg" role="group" aria-label={t.versionAria}>
@@ -970,6 +1164,19 @@ export function MarkdownView({
                 </button>
               ))}
             </span>
+          )}
+          {searchable && (
+            <button
+              type="button"
+              class={findOpen ? "icon-btn viewer-find-btn is-on" : "icon-btn viewer-find-btn"}
+              aria-label={t.findOpen}
+              title={t.findOpen}
+              aria-pressed={findOpen}
+              disabled={markdown === null}
+              onClick={() => (findOpen ? closeFind() : openFind())}
+            >
+              <Icon name="MagnifyingGlass" size={15} />
+            </button>
           )}
           {onCopy && (
             <button
@@ -996,6 +1203,22 @@ export function MarkdownView({
       {!filesOnly && <div class="viewer-bar">{bar}</div>}
 
       <div class="viewer-main">
+      {findOpen && searchable && (
+        <FindBar
+          t={t}
+          query={findQuery}
+          caseSensitive={findCase}
+          count={findTotal}
+          truncated={findTruncated}
+          activeIndex={findIndex}
+          inputRef={findInput}
+          onQuery={setFindQuery}
+          onToggleCase={() => setFindCase((value) => !value)}
+          onPrev={() => stepFind(-1)}
+          onNext={() => stepFind(1)}
+          onClose={closeFind}
+        />
+      )}
       {showAside && <TocAside t={t} entries={entries} active={readingEntry} onPick={goTo} />}
       <div ref={pane} id={`${prefix}-pane-rendered`} {...panel("rendered")} class="pane" tabIndex={0} hidden={active !== "rendered"}>
         {markdown === null || renderError ? (
@@ -1053,7 +1276,7 @@ export function MarkdownView({
         )}
       </div>
 
-      <div id={`${prefix}-pane-source`} {...panel("source")} class="pane is-source" tabIndex={0} hidden={active !== "source"}>
+      <div ref={sourcePane} id={`${prefix}-pane-source`} {...panel("source")} class="pane is-source" tabIndex={0} hidden={active !== "source"}>
         {markdown === null || split === null ? (
           note(failure, "source")
         ) : sourceSeen ? (
@@ -1062,7 +1285,7 @@ export function MarkdownView({
       </div>
 
       {!compact && pair && (
-        <div id={`${prefix}-pane-diff`} {...panel("diff")} class="pane" tabIndex={0} hidden={active !== "diff"}>
+        <div ref={diffPane} id={`${prefix}-pane-diff`} {...panel("diff")} class="pane" tabIndex={0} hidden={active !== "diff"}>
           {diff === null ? (
             <Skeleton label={t.loading} />
           ) : diff.kind === "error" ? (

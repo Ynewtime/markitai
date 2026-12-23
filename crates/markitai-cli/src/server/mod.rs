@@ -42,7 +42,9 @@ mod update;
 mod web;
 
 pub(crate) use launch::settings_source;
-pub(super) use launch::{open_app_management_settings, open_config};
+pub(super) use launch::{
+    open_app_management_settings, open_config, open_full_disk_access_settings,
+};
 pub(crate) use settings::SettingsSource;
 
 use axum::{Router, middleware};

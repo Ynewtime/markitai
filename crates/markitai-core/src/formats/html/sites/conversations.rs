@@ -1403,6 +1403,266 @@ fn is_gemini_workflow_boilerplate(
             .any(|title| title.chars().count() >= 4 && trimmed.contains(title.as_str()))
 }
 
+/// Detect whether a Gemini `model-response` (or its enclosing conversation
+/// container outside `<user-query>`) renders interactive follow-up suggestion
+/// prompt cards/chips after the answer body.
+fn gemini_turn_has_followup_suggestions(
+    container: ElementRef<'_>,
+    turn_node: ElementRef<'_>,
+    content_el: ElementRef<'_>,
+) -> bool {
+    let widget_sel = super::super::selector(
+        "suggested-prompts, suggested-follow-up, suggested-follow-ups, follow-up-prompts, \
+         follow-up-suggestions, prompt-suggestions, related-prompts, response-suggestions, \
+         suggestion-chips, suggestion-chip, next-step-prompts, mat-chip-listbox, mat-chip-set, \
+         .suggested-prompts, .follow-up-prompts, .follow-up-suggestions, .prompt-suggestions, \
+         .related-prompts, .response-suggestions, .suggestion-chips, .suggestion-chip, \
+         .suggested-prompt, .suggested-prompt-chip, .follow-up-chip, .follow-up-button, \
+         .next-step-prompt, [data-test-id*=\"suggestion\"], [data-test-id*=\"follow-up\"], \
+         [data-test-id*=\"suggested-prompt\"]",
+    );
+    let in_user_query = |el: ElementRef<'_>| {
+        el.ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|anc| anc.value().name() == "user-query")
+    };
+    if turn_node.select(&widget_sel).next().is_some()
+        || container.select(&widget_sel).any(|el| !in_user_query(el))
+    {
+        return true;
+    }
+
+    // Structural fallback resilient to Angular tag/class obfuscation: count
+    // prompt-like clickable buttons outside `.markdown` and outside standard
+    // response toolbars/thinking/entry-chip widgets.
+    let btn_sel = super::super::selector("button, [role=\"button\"]");
+    let content_id = content_el.id();
+    let mut prompt_buttons: HashSet<String> = HashSet::new();
+    for btn in container.select(&btn_sel) {
+        if btn.id() == content_id
+            || btn.ancestors().any(|anc| anc.id() == content_id)
+            || in_user_query(btn)
+        {
+            continue;
+        }
+        let in_chrome = btn.ancestors().filter_map(ElementRef::wrap).any(|anc| {
+            matches!(
+                anc.value().name(),
+                "message-actions"
+                    | "feedback-buttons"
+                    | "tts-control"
+                    | "model-thoughts"
+                    | "thinking-panel"
+                    | "sources-carousel"
+                    | "sources-carousel-inline"
+                    | "deep-research-confirmation-widget"
+                    | "research-plan"
+                    | "deep-research-plan"
+                    | "immersive-entry-chip"
+                    | "deep-research-entry-chip"
+                    | "extended-response-entry-chip"
+                    | "canvas-create-button"
+                    | "immersive-content-actions"
+                    | "deep-research-source-lists"
+                    | "mat-toolbar"
+                    | "toc-menu"
+            ) || matches!(
+                anc.value().attribute("role"),
+                Some("toolbar" | "menu" | "menubar")
+            )
+        });
+        if in_chrome {
+            continue;
+        }
+        let label = strip_invisible(&text_of(btn));
+        let trimmed = label.trim();
+        let char_len = trimmed.chars().count();
+        if !(8..=200).contains(&char_len) {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_ui_action = matches!(
+            lower.as_str(),
+            "show thinking"
+                | "hide thinking"
+                | "modify response"
+                | "export to docs"
+                | "draft in gmail"
+                | "share & export"
+                | "share and export"
+                | "open in canvas"
+                | "start research"
+                | "edit plan"
+                | "copy code"
+                | "show drafts"
+                | "more options"
+        ) || matches!(
+            trimmed,
+            "显示思路"
+                | "隐藏思路"
+                | "分享和导出"
+                | "开始研究"
+                | "修改方案"
+                | "在画布中打开"
+                | "复制代码"
+        );
+        if !is_ui_action {
+            prompt_buttons.insert(trimmed.to_owned());
+            if prompt_buttons.len() >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_gemini_followup_leadin(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    const ZH_PATTERNS: &[&str] = &[
+        "我们可以任选",
+        "你可以任选",
+        "可以任选",
+        "你可以选择",
+        "我们可以从以下",
+        "接下来我们可以",
+        "接下来你想",
+        "如果你想继续",
+        "如果你愿意",
+        "如果你需要",
+        "需要我帮你",
+        "需要我为你",
+        "要不要我",
+        "还可以继续",
+        "以下几个方向",
+        "以下方向",
+        "几个切口",
+        "一个切口",
+        "任选一个",
+        "进一步展开",
+        "深入拆解",
+    ];
+    if ZH_PATTERNS.iter().any(|p| trimmed.contains(p)) {
+        return true;
+    }
+    const EN_PATTERNS: &[&str] = &[
+        "would you like",
+        "want me to",
+        "we can explore",
+        "you can choose",
+        "pick one",
+        "choose one",
+        "follow-up",
+        "next step",
+        "dive deeper",
+        "which direction",
+        "explore next",
+        "let me know which",
+        "here are a few ways we can",
+        "where should we go next",
+    ];
+    if EN_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    const JA_PATTERNS: &[&str] = &[
+        "次のステップ",
+        "どれから",
+        "選んで",
+        "さらに深掘り",
+        "進めますか",
+        "続けましょうか",
+    ];
+    JA_PATTERNS.iter().any(|p| trimmed.contains(p))
+}
+
+/// Remove Gemini's trailing follow-up prompt lead-in paragraph (and any
+/// immediately preceding `<hr>` divider) when it introduces clickable
+/// suggestion chips rendered outside `.markdown`.
+fn strip_trailing_gemini_followup_leadin(content_html: &str, has_followup_widgets: bool) -> String {
+    let fragment = super::super::parse::fragment(content_html);
+    let children: Vec<_> = fragment.root_element().children().collect();
+    let is_blank = |idx: usize| -> bool {
+        let node = children[idx];
+        match node.value() {
+            scraper::Node::Text(t) => t.trim().is_empty(),
+            scraper::Node::Element(_) => ElementRef::wrap(node).is_some_and(|el| {
+                el.value().name() != "hr"
+                    && el.value().name() != "img"
+                    && !el.html().contains("<img")
+                    && strip_invisible(&text_of(el)).trim().is_empty()
+            }),
+            _ => true,
+        }
+    };
+    let Some(last_idx) = (0..children.len()).rev().find(|&idx| !is_blank(idx)) else {
+        return content_html.to_owned();
+    };
+    let Some(last_el) = ElementRef::wrap(children[last_idx]) else {
+        return content_html.to_owned();
+    };
+    if last_el.value().name() != "p" {
+        return content_html.to_owned();
+    }
+    let rich_sel = super::super::selector(
+        "a, pre, code, img, table, ul, ol, blockquote, h1, h2, h3, h4, h5, h6",
+    );
+    if last_el.select(&rich_sel).next().is_some() {
+        return content_html.to_owned();
+    }
+    let text = strip_invisible(&text_of(last_el));
+    let trimmed = text.trim();
+    let char_len = trimmed.chars().count();
+    if char_len == 0 || char_len > 200 {
+        return content_html.to_owned();
+    }
+
+    let hr_idx = (0..last_idx)
+        .rev()
+        .find(|&idx| !is_blank(idx))
+        .filter(|&idx| ElementRef::wrap(children[idx]).is_some_and(|el| el.value().name() == "hr"));
+
+    let ends_colon = trimmed.ends_with(':') || trimmed.ends_with('：');
+    let ends_question = trimmed.ends_with('?') || trimmed.ends_with('？');
+    let offer_phrase = looks_like_gemini_followup_leadin(trimmed);
+    let should_strip = if has_followup_widgets {
+        ends_colon || (ends_question && (hr_idx.is_some() || offer_phrase))
+    } else if ends_colon {
+        let lower = trimmed.to_ascii_lowercase();
+        offer_phrase
+            || (hr_idx.is_some()
+                && (trimmed.contains("我们可以")
+                    || trimmed.contains("你可以")
+                    || trimmed.contains("我们还可以")
+                    || trimmed.contains("以下")
+                    || lower.contains("we can")
+                    || lower.contains("you can")
+                    || lower.contains("would you like")))
+    } else {
+        false
+    };
+    if !should_strip {
+        return content_html.to_owned();
+    }
+
+    let cutoff = hr_idx.unwrap_or(last_idx);
+    if !(0..cutoff).any(|idx| !is_blank(idx)) {
+        return content_html.to_owned();
+    }
+
+    let mut out = String::new();
+    for node in &children[..cutoff] {
+        match node.value() {
+            scraper::Node::Element(_) => {
+                if let Some(el) = ElementRef::wrap(*node) {
+                    out.push_str(&el.html());
+                }
+            }
+            scraper::Node::Text(t) => escaped(t, &mut out),
+            _ => {}
+        }
+    }
+    out.trim().to_owned()
+}
+
 pub(super) fn read_gemini(document: &Html) -> Option<Article> {
     let root = document.root_element();
     let container_sel = super::super::selector("div.conversation-container");
@@ -1486,8 +1746,12 @@ pub(super) fn read_gemini(document: &Html) -> Option<Article> {
                         .unwrap_or(turn_node);
                     extracted_ids.insert(content_el.id());
                     let entry_chip_label = extract_gemini_entry_chip_label(turn_node);
+                    let has_followup =
+                        gemini_turn_has_followup_suggestions(*container, turn_node, content_el);
                     let cleaned = strip_invisible(&clean_children(content_el, Dialect::Gemini));
-                    let content_html = wrap_paragraphs(&cleaned);
+                    let wrapped = wrap_paragraphs(&cleaned);
+                    let content_html =
+                        strip_trailing_gemini_followup_leadin(&wrapped, has_followup);
                     let plain = strip_invisible(&text_of(
                         super::super::parse::fragment(&content_html).root_element(),
                     ))
@@ -2618,6 +2882,108 @@ mod tests {
             gdoc.markdown.contains("The chart trends upward in Q4."),
             "{}",
             gdoc.markdown
+        );
+    }
+
+    #[test]
+    fn gemini_strips_followup_prompt_cards_and_trailing_leadin_without_false_positives() {
+        // 1. Live DOM with follow-up prompt chips outside `.markdown` + `<hr>` + colon lead-in.
+        let with_chips = r#"<!-- saved from url=(0045)https://gemini.google.com/app/a06324e5eaafe41e -->
+        <html><head><title>未来硬技能指南 - Google Gemini</title></head><body>
+          <div class="conversation-container">
+            <user-query>
+              <div class="query-text"><p>如何构建商业获客闭环？</p></div>
+            </user-query>
+            <model-response>
+              <div class="model-response-text"><div class="markdown">
+                <h3>四、商业获客闭环</h3>
+                <ol>
+                  <li>公开发布架构折中与排障复盘。</li>
+                  <li>卡位生态上下游转介绍节点。</li>
+                </ol>
+                <hr>
+                <p>补齐商业与交付闭环后，我们可以任选一个切口做实战推演或模板沉淀：</p>
+              </div></div>
+              <div class="response-footer">
+                <button>模拟实战：拆解一个模糊AI需求的诊断与三档报价</button>
+                <button>生成一份AI与云交付项目的防越界SOW核心条款模板</button>
+                <button>制定技术军火库与商业获客双线并行的12个月行动表</button>
+              </div>
+              <message-actions role="toolbar"><button>Copy</button></message-actions>
+            </model-response>
+          </div>
+        </body></html>"#;
+        let doc = extract_html(with_chips, None).unwrap();
+        let md = &doc.markdown;
+        assert!(md.contains("卡位生态上下游转介绍节点"), "{md}");
+        assert!(
+            !md.contains("补齐商业与交付闭环后"),
+            "trailing follow-up lead-in should be stripped:\n{md}"
+        );
+        assert!(
+            !md.contains("模拟实战：拆解一个模糊AI需求"),
+            "follow-up prompt buttons must not leak:\n{md}"
+        );
+        assert!(
+            !md.trim_end().ends_with("---"),
+            "preceding <hr> divider before follow-up lead-in should also be removed:\n{md}"
+        );
+
+        // 2. Snapshot where follow-up cards were outside the captured markdown,
+        // leaving only the dangling `<hr>` + explicit offer lead-in.
+        let stripped_snapshot = r#"<!-- saved from url=(0045)https://gemini.google.com/app/snapshot-only -->
+        <html><head><title>Snapshot - Google Gemini</title></head><body>
+          <div class="conversation-container">
+            <user-query><div class="query-text"><p>Summarize the rollout.</p></div></user-query>
+            <model-response>
+              <div class="model-response-text"><div class="markdown">
+                <p>The phased rollout completes in three weekly milestones.</p>
+                <hr>
+                <p>补齐商业与交付闭环后，我们可以任选一个切口做实战推演或模板沉淀：</p>
+              </div></div>
+            </model-response>
+          </div>
+        </body></html>"#;
+        let doc2 = extract_html(stripped_snapshot, None).unwrap();
+        assert!(
+            doc2.markdown
+                .contains("The phased rollout completes in three weekly milestones."),
+            "{}",
+            doc2.markdown
+        );
+        assert!(
+            !doc2.markdown.contains("我们可以任选一个切口"),
+            "orphaned follow-up lead-in must be cleaned:\n{}",
+            doc2.markdown
+        );
+
+        // 3. Negative preservation: a normal colon introducing a list, a normal
+        // concluding sentence, or a standalone technical colon without offer phrasing
+        // must NEVER be stripped.
+        let preserve = r#"<!-- saved from url=(0045)https://gemini.google.com/app/preserve-prose -->
+        <html><head><title>Preserve Prose - Google Gemini</title></head><body>
+          <div class="conversation-container">
+            <user-query><div class="query-text"><p>Give the checklist.</p></div></user-query>
+            <model-response>
+              <div class="model-response-text"><div class="markdown">
+                <p>Please check the following items:</p>
+                <ul><li>Verify TLS certificates.</li><li>Rotate API tokens.</li></ul>
+                <p>All production checks are complete.</p>
+              </div></div>
+            </model-response>
+          </div>
+        </body></html>"#;
+        let doc3 = extract_html(preserve, None).unwrap();
+        assert!(
+            doc3.markdown.contains("Please check the following items:"),
+            "{}",
+            doc3.markdown
+        );
+        assert!(
+            doc3.markdown
+                .contains("All production checks are complete."),
+            "{}",
+            doc3.markdown
         );
     }
 }

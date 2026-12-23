@@ -1086,14 +1086,14 @@ export const zh: Dict = {
   configBrowserMacAuthDeniedTitle: "尚未授予 macOS「App 管理」权限",
   configBrowserMacAuthDeniedDesc: (host?: string | null) =>
     host && host !== "Markitai"
-      ? `当前服务由「${host}」启动，请在「隐私与安全 → App 管理」中开启「${host}」（而非仅开启 Markitai），切回本页将自动生效。`
-      : "请在「隐私与安全 → App 管理」中开启「Markitai」，切回本页将自动生效。",
+      ? `当前服务由「${host}」启动，请在「隐私与安全 → App 管理」中开启「${host}」（若更新版本后开关已开启，请先关闭再重新开启，或点“-”移除后重新添加），切回本页将自动生效。`
+      : "请在「隐私与安全 → App 管理」中开启「Markitai」（若更新版本后开关已开启，请先关闭再重新开启，或点“-”移除后重新添加），切回本页将自动生效。",
   configBrowserMacAuthDesc: "若启动受阻，请在「隐私与安全 → App 管理」中开启授权。",
   configBrowserMacAuthRecheckGranted: "已检测到 macOS「App 管理」授权生效。",
   configBrowserMacAuthRecheckDenied: (host?: string | null) =>
     host && host !== "Markitai"
-      ? `仍未检测到「${host}」（启动当前服务的应用）的 App 管理授权。`
-      : "仍未检测到 macOS「App 管理」授权。",
+      ? `仍未检测到「${host}」的有效授权。若更新后开关已显示开启，请先关闭再重新开启（或点“-”移除后重新添加）。`
+      : "仍未检测到有效的「App 管理」授权。若更新版本后开关已显示开启，请先关闭再重新开启（或点“-”移除后重新添加）。",
   configBrowserMacAuthBtn: "前往系统设置授权",
   configBrowserMacAuthAck: "我已授权",
   configBrowserMacAuthOpened: "已打开 macOS「隐私与安全 → App 管理」。",
@@ -1105,11 +1105,29 @@ export const zh: Dict = {
   configBrowserAttachAlways: "始终使用",
   configBrowserAttachDetected: (summary: string) => `已检测到远程调试端口：${summary}。首次连接时请在浏览器弹窗中点击“允许”。`,
   configBrowserAttachNotFound: "未检测到开启远程调试的浏览器。请在 Chrome（144+）或 Edge 地址栏打开 chrome://inspect/#remote-debugging 并开启一次即可。",
+  configBrowserAttachPermPortTitle: "已检测到远程调试端口（:9222），但 macOS 拦截了读取浏览器数据",
+  configBrowserAttachPermPortDesc: (browsers: string, host?: string | null) => {
+    const app = host && host !== "Markitai" ? host : "Markitai";
+    return `macOS 阻止了读取 ${browsers} 的 DevToolsActivePort。请在「隐私与安全 → 完全磁盘访问权限」中开启「${app}」（若更新后开关已开启，请先关闭再重新开启），授权后切回本页即可识别。`;
+  },
+  configBrowserAttachPermTitle: "macOS 拦截了检测浏览器远程调试状态",
+  configBrowserAttachPermDesc: (browsers: string, host?: string | null) => {
+    const app = host && host !== "Markitai" ? host : "Markitai";
+    return `macOS 阻止了访问 ${browsers} 配置目录。请在浏览器开启 chrome://inspect/#remote-debugging，并在「隐私与安全 → 完全磁盘访问权限」中开启「${app}」（更新后若已开启请先关闭再重新开启）。`;
+  },
+  configBrowserAttachPermBtn: "前往完全磁盘访问设置",
+  configBrowserAttachPermOpened: "已打开 macOS「隐私与安全 → 完全磁盘访问权限」。",
+  configBrowserAttachRecheckFound: (summary: string) => `已检测到本机浏览器：${summary}。`,
+  configBrowserAttachRecheckBlocked: (host?: string | null) => {
+    const app = host && host !== "Markitai" ? host : "Markitai";
+    return `仍被 macOS 拦截。请在「隐私与安全 → 完全磁盘访问权限」中开启「${app}」（更新后若已开启请先关再开），若系统提示请重启 Markitai。`;
+  },
+  configBrowserAttachRecheckNone: "尚未检测到开启远程调试的浏览器。",
   configBrowserAttachCopyUrl: "复制地址",
   configBrowserAttachCopied: "已复制 chrome://inspect/#remote-debugging，请粘贴到 Chrome 或 Edge 地址栏打开。",
   configBrowserAttachRefresh: "重新检测",
   configBookmarkletTitle: "零安装书签小工具（Safari / Firefox 等任意浏览器）",
-  configBookmarkletDesc: "将右侧按钮拖到浏览器书签栏。在任意已登录网页点击该书签，即可将当前渲染页发送到 Markitai（站点限制跨窗口通信时会自动保存为可直接拖入的 HTML 文件）。",
+  configBookmarkletDesc: "将右侧按钮拖到浏览器书签栏。在任意已打开的 http/https 网页点击该书签（新标签页或 chrome:// 等内置页会被浏览器屏蔽脚本），即可将当前渲染页发送到 Markitai（站点限制跨窗口通信时会自动保存为可直接拖入的 HTML 文件）。",
   configBookmarkletLink: "剪藏到 Markitai",
   configBookmarkletExport: "带图标书签",
   configBookmarkletExportHint: "下载内嵌 Markitai 图标的书签 HTML 文件，通过 Chrome / Edge / Firefox 书签管理器导入后即可显示品牌图标。",
@@ -1256,6 +1274,16 @@ export const zh: Dict = {
     version
       ? `已下载 ${version} 安装包，请从已打开的镜像拖拽覆盖安装`
       : "已下载安装包，请从已打开的镜像拖拽覆盖安装",
+  // 页内搜索（Cmd/Ctrl+F）
+  findOpen: "在文档中查找（⌘F / Ctrl+F）",
+  findInputLabel: "在文档中查找",
+  findPlaceholder: "查找…",
+  findCaseSensitive: "区分大小写",
+  findPrev: "上一个匹配项（⇧Enter）",
+  findNext: "下一个匹配项（Enter）",
+  findClose: "关闭查找（Esc）",
+  findNoMatch: "0 / 0",
+  findCount: (active, total, truncated) => `${active} / ${truncated ? `${total}+` : total}`,
   // 模型批量编辑模式
   batchEdit: "批量编辑",
   batchEditAria: "批量编辑已保存的模型",
