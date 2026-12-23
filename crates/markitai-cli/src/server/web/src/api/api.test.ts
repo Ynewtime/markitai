@@ -126,6 +126,7 @@ test("requests stay on this service and the token never enters a URL", async () 
   assert.equal(eventsPath("a b"), "/api/jobs/a%20b/events");
   assert.equal(filePath("j1", "assets/a b#.png"), "/api/jobs/j1/files/assets/a%20b%23.png");
 
+  setGlobalLocation({ origin: ORIGIN, href: `${ORIGIN}/` });
   setToken("t0", memoryStore());
   const original = globalThis.fetch;
   const sent: { url: string; init: RequestInit }[] = [];
@@ -149,6 +150,7 @@ test("requests stay on this service and the token never enters a URL", async () 
   } finally {
     globalThis.fetch = original;
     setToken("", memoryStore());
+    restoreGlobalLocation();
   }
 });
 
@@ -226,67 +228,75 @@ function restoreGlobalLocation(desc: PropertyDescriptor | undefined = originalLo
   if (desc) Object.defineProperty(globalThis, "location", desc);
   else delete (globalThis as { location?: unknown }).location;
 }
-setGlobalLocation({ origin: ORIGIN, href: `${ORIGIN}/` });
 
 test("uploads report byte progress, send the token and resolve with the job", async () => {
+  setGlobalLocation({ origin: ORIGIN, href: `${ORIGIN}/` });
   setToken("up", memoryStore());
-  const seen: [number, number][] = [];
-  const pending = upload<{ job_id: string }>("/api/jobs", new FormData(), {
-    Request: FakeRequest as unknown as { new (): XMLHttpRequest },
-    onProgress: (loaded, total) => seen.push([loaded, total]),
-  });
-  const request = FakeRequest.last!;
-  assert.equal(request.method, "POST");
-  assert.equal(request.url, `${ORIGIN}/api/jobs`);
-  assert.equal(request.headers.Authorization, "Bearer up");
-  request.upload.onprogress?.({ loaded: 5, total: 10, lengthComputable: true });
-  request.upload.onload?.({ lengthComputable: true, total: 10 });
-  request.status = 201;
-  request.responseURL = `${ORIGIN}/api/jobs`;
-  request.responseText = '{"job_id":"abc"}';
-  request.onload?.();
-  assert.deepEqual(await pending, { job_id: "abc" });
-  assert.deepEqual(seen, [
-    [5, 10],
-    [10, 10],
-  ]);
-  setToken("", memoryStore());
+  try {
+    const seen: [number, number][] = [];
+    const pending = upload<{ job_id: string }>("/api/jobs", new FormData(), {
+      Request: FakeRequest as unknown as { new (): XMLHttpRequest },
+      onProgress: (loaded, total) => seen.push([loaded, total]),
+    });
+    const request = FakeRequest.last!;
+    assert.equal(request.method, "POST");
+    assert.equal(request.url, `${ORIGIN}/api/jobs`);
+    assert.equal(request.headers.Authorization, "Bearer up");
+    request.upload.onprogress?.({ loaded: 5, total: 10, lengthComputable: true });
+    request.upload.onload?.({ lengthComputable: true, total: 10 });
+    request.status = 201;
+    request.responseURL = `${ORIGIN}/api/jobs`;
+    request.responseText = '{"job_id":"abc"}';
+    request.onload?.();
+    assert.deepEqual(await pending, { job_id: "abc" });
+    assert.deepEqual(seen, [
+      [5, 10],
+      [10, 10],
+    ]);
+  } finally {
+    setToken("", memoryStore());
+    restoreGlobalLocation();
+  }
 });
 
 test("an upload can be cancelled; service, network and redirect failures keep their meaning", async () => {
-  const hooks = { Request: FakeRequest as unknown as { new (): XMLHttpRequest } };
-  const controller = new AbortController();
-  const aborted = upload("/api/jobs", new FormData(), { ...hooks, signal: controller.signal });
-  controller.abort();
-  await assert.rejects(aborted, (error: Error) => error.name === "AbortError");
+  setGlobalLocation({ origin: ORIGIN, href: `${ORIGIN}/` });
+  try {
+    const hooks = { Request: FakeRequest as unknown as { new (): XMLHttpRequest } };
+    const controller = new AbortController();
+    const aborted = upload("/api/jobs", new FormData(), { ...hooks, signal: controller.signal });
+    controller.abort();
+    await assert.rejects(aborted, (error: Error) => error.name === "AbortError");
 
-  const refused = upload("/api/jobs", new FormData(), hooks);
-  Object.assign(FakeRequest.last!, { status: 422, responseURL: `${ORIGIN}/api/jobs`, responseText: '{"reason":"llm_unavailable","detail":"no model"}' });
-  FakeRequest.last!.onload?.();
-  await assert.rejects(refused, (error: ApiError) => error instanceof ApiError && error.reason === "llm_unavailable");
+    const refused = upload("/api/jobs", new FormData(), hooks);
+    Object.assign(FakeRequest.last!, { status: 422, responseURL: `${ORIGIN}/api/jobs`, responseText: '{"reason":"llm_unavailable","detail":"no model"}' });
+    FakeRequest.last!.onload?.();
+    await assert.rejects(refused, (error: ApiError) => error instanceof ApiError && error.reason === "llm_unavailable");
 
-  const offline = upload("/api/jobs", new FormData(), hooks);
-  FakeRequest.last!.onerror?.();
-  await assert.rejects(offline, (error: Error) => error instanceof NetworkError);
+    const offline = upload("/api/jobs", new FormData(), hooks);
+    FakeRequest.last!.onerror?.();
+    await assert.rejects(offline, (error: Error) => error instanceof NetworkError);
 
-  const redirected = upload("/api/jobs", new FormData(), hooks);
-  Object.assign(FakeRequest.last!, { status: 200, responseURL: "http://elsewhere.example/", responseText: "{}" });
-  FakeRequest.last!.onload?.();
-  await assert.rejects(redirected, (error: Error) => error instanceof NetworkError);
+    const redirected = upload("/api/jobs", new FormData(), hooks);
+    Object.assign(FakeRequest.last!, { status: 200, responseURL: "http://elsewhere.example/", responseText: "{}" });
+    FakeRequest.last!.onload?.();
+    await assert.rejects(redirected, (error: Error) => error instanceof NetworkError);
 
-  // A sent body waits a bounded time for the answer; a prompt answer clears the wait.
-  let sent = 0;
-  const silent = upload("/api/jobs", new FormData(), { ...hooks, answerTimeout: 20, onSent: () => sent++ });
-  FakeRequest.last!.upload.onload?.({ lengthComputable: true, total: 10 });
-  assert.equal(sent, 1);
-  await assert.rejects(silent, (error: Error) => error instanceof NoAnswerError && error.seconds === 0);
-  const prompt = upload("/api/jobs", new FormData(), { ...hooks, answerTimeout: 20 });
-  FakeRequest.last!.upload.onload?.({ lengthComputable: true, total: 10 });
-  Object.assign(FakeRequest.last!, { status: 201, responseURL: `${ORIGIN}/api/jobs`, responseText: '{"job_id":"x"}' });
-  FakeRequest.last!.onload?.();
-  assert.deepEqual(await prompt, { job_id: "x" });
-  await new Promise((resolve) => setTimeout(resolve, 40));
-  restoreGlobalLocation();
+    // A sent body waits a bounded time for the answer; a prompt answer clears the wait.
+    let sent = 0;
+    const silent = upload("/api/jobs", new FormData(), { ...hooks, answerTimeout: 20, onSent: () => sent++ });
+    FakeRequest.last!.upload.onload?.({ lengthComputable: true, total: 10 });
+    assert.equal(sent, 1);
+    await assert.rejects(silent, (error: Error) => error instanceof NoAnswerError && error.seconds === 0);
+    const prompt = upload("/api/jobs", new FormData(), { ...hooks, answerTimeout: 20 });
+    FakeRequest.last!.upload.onload?.({ lengthComputable: true, total: 10 });
+    Object.assign(FakeRequest.last!, { status: 201, responseURL: `${ORIGIN}/api/jobs`, responseText: '{"job_id":"x"}' });
+    FakeRequest.last!.onload?.();
+    assert.deepEqual(await prompt, { job_id: "x" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  } finally {
+    restoreGlobalLocation();
+  }
 });
 
 test("requests stay same-origin, refuse redirects and turn unreachable into NetworkError", async () => {

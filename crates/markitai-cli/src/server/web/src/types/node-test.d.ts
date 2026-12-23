@@ -42,5 +42,5 @@ declare module "node:vm" {
 
 // The vendored parser, imported by path in tests (the page loads it as /ui/marked.js).
 declare module "*/vendor/web/marked.js" {
-  export { marked } from "/ui/marked.js";
+  export { marked, Marked } from "/ui/marked.js";
 }

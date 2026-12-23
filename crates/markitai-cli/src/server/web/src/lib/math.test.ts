@@ -2,11 +2,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 // The vendored parser the page loads as /ui/marked.js.
-import { marked } from "../../../../../../../vendor/web/marked.js";
+import { Marked } from "../../../../../../../vendor/web/marked.js";
 import { mathExtensions, splitMath } from "./math-syntax.ts";
 
-marked.use({ extensions: mathExtensions });
-const html = (markdown: string) => marked.parse(markdown, { async: false, gfm: true }).trim();
+const parser = new Marked({ gfm: true });
+parser.use({ extensions: mathExtensions });
+const html = (markdown: string) => parser.parse(markdown, { async: false, gfm: true }).trim();
 
 test("inline and display formulas become .math elements holding their source", () => {
   assert.equal(html("When $a \\neq 0$ and $x_1 + y_1$ hold"), '<p>When <span class="math">$a \\neq 0$</span> and <span class="math">$x_1 + y_1$</span> hold</p>');
@@ -36,7 +37,7 @@ test("markup in a formula is escaped, never passed on", () => {
 });
 
 test("a heading's label keeps its formulas for the contents", () => {
-  const heading = marked.lexer("## Getting $k$ heads in $n$ flips", { ...marked.defaults, gfm: true })[0] as { tokens: { type: string; raw: string; text?: string }[] };
+  const heading = parser.lexer("## Getting $k$ heads in $n$ flips", { ...parser.defaults, gfm: true })[0] as { tokens: { type: string; raw: string; text?: string }[] };
   assert.deepEqual(heading.tokens.map((token) => token.raw), ["Getting ", "$k$", " heads in ", "$n$", " flips"]);
   assert.deepEqual(splitMath("Getting $k$ heads in $n$ flips").filter((piece) => piece.math).map((piece) => piece.text), ["$k$", "$n$"]);
   assert.deepEqual(splitMath("plain"), [{ text: "plain", math: false }]);

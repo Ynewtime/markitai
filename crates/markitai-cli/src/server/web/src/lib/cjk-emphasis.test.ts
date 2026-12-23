@@ -1,11 +1,17 @@
 // CJK strong emphasis adjacent to Unicode punctuation against the vendored marked parser.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { marked } from "../../../../../../../vendor/web/marked.js";
+import { Marked } from "../../../../../../../vendor/web/marked.js";
 import { cjkEmphasisExtensions } from "./cjk-emphasis.ts";
+import { mathExtensions } from "./math-syntax.ts";
 
-marked.use({ extensions: cjkEmphasisExtensions });
-const html = (markdown: string) => marked.parse(markdown, { async: false, gfm: true }).trim();
+const parser = new Marked({ gfm: true });
+parser.use({ extensions: cjkEmphasisExtensions });
+const html = (markdown: string) => parser.parse(markdown, { async: false, gfm: true }).trim();
+
+const combinedParser = new Marked({ gfm: true });
+combinedParser.use({ extensions: [...mathExtensions, ...cjkEmphasisExtensions] });
+const combinedHtml = (markdown: string) => combinedParser.parse(markdown, { async: false, gfm: true }).trim();
 
 test("renders CJK strong spans wrapped around Chinese quotes and parentheses", () => {
   const md =
@@ -47,9 +53,14 @@ test("preserves valid strong links whose URLs contain asterisks (standalone and 
   );
   const tableHtml = html("| 列 |\n| --- |\n| **[链接](a**b)** |");
   assert.equal(tableHtml.includes('<strong><a href="a**b">链接</a></strong>'), true, tableHtml);
-  // Strong span wrapping CJK punctuation + inline math containing `**` skips the math `**` cleanly.
+  // Strong span wrapping CJK punctuation + inline math containing `**` skips the math `**` cleanly
+  // both standalone and when combined with mathExtensions (as in markdown.ts).
   assert.equal(
     html("公式**“$a**b$”**保持原样"),
     "<p>公式<strong>“$a**b$”</strong>保持原样</p>",
+  );
+  assert.equal(
+    combinedHtml("公式**“$a**b$”**保持原样"),
+    '<p>公式<strong>“<span class="math">$a**b$</span>”</strong>保持原样</p>',
   );
 });
