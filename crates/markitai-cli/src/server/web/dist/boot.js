@@ -29,6 +29,6 @@
     hint(path === '/jobs' ? 'viewers' : 'settings');
     hint('shared-lazy');
   }
-  if (lang === 'zh') document.title = '文档与网页转 Markdown · Markitai';
-  if (lang === 'ja') document.title = '文書とウェブページを Markdown に · Markitai';
+  if (lang === 'zh') document.title = '万物皆可 Markdown · Markitai';
+  if (lang === 'ja') document.title = 'すべてを、美しい Markdown に · Markitai';
 }());

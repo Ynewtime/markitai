@@ -251,81 +251,83 @@ export function ConversionsPage(props: ConversionsPageProps) {
 
   return (
     <div class="page conversions">
-      <header class="page-head conv-head">
-        <div class="conv-title">
-          <h1>{t.conversions}</h1>
-          {!unloaded && !empty && (
-            <div class="conv-summary">
-              <span aria-live="polite">{summaryText(t, items)}</span>
-              {(kinds > 0 || tally.failed > 0) && (
-                <button type="button" class="text-link" onClick={() => (props.onSelect(null), history.pushState({ wb: SUMMARY_ENTRY, only: props.only ?? undefined }, "", location.href), setOverview(true))}>
-                  {t.overviewLink}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-        {/* Beside New conversion; on a phone, a row of its own under the status. */}
-        {props.head.waiting && ctx.cancel && (
-          <button type="button" class="btn head-stop" title={t.stopTitle} disabled={props.head.stopping} aria-busy={props.head.stopping || undefined} onClick={props.head.onStop}>
-            <Icon name="Stop" size={14} />
-            {t.stopRemaining}
-          </button>
-        )}
-        <div class="head-actions">
-          <button type="button" class="btn" onClick={props.onNewConversion}>
-            <Icon name="Plus" size={14} />
-            {t.newConversion}
-          </button>
-          {items.length > 0 && (
-            <ActionMenu
-              label={t.moreActions}
-              actions={[
-                { key: "zip", label: t.downloadAllZip, icon: "DownloadSimple" as const, run: props.head.onZip, disabled: !props.head.canZip },
-                ...(props.head.retryable > 0
-                  ? [{ key: "retry", label: t.retryFailedN(props.head.retryable), icon: "ArrowCounterClockwise" as const, run: props.head.onRetry, disabled: props.head.retrying }]
-                  : []),
-              ]}
-            />
-          )}
-        </div>
-      </header>
-      {items.length > 0 && (
-        <div class={selecting ? "toolbar has-select-all" : "toolbar"}>
-          {/* Over the rows' boxes: everything the filters list. */}
-          {selecting && <SelectAll t={t} state={checkState(listed, checked)} onToggle={() => setChecked(toggleAll(list, checked))} />}
-          <label class="search">
-            <Icon name="MagnifyingGlass" size={14} />
-            <input type="search" value={query} placeholder={t.filterByName} aria-label={t.filterAria} onInput={(event) => props.onQuery(event.currentTarget.value)} />
-          </label>
-          <div class="chips" role="group" aria-label={t.filterStatusAria}>
-            {FILTERS.map((value) => (
-              <button key={value} type="button" class={filter === value ? "filter-chip is-on" : "filter-chip"} aria-pressed={filter === value} onClick={() => props.onFilter(value)}>
-                {filterLabels[value]}
-                <span class="chip-count">{counters[value]}</span>
-              </button>
-            ))}
+      <div class={items.length > 0 ? "conv-sticky has-items" : "conv-sticky"}>
+        <header class="page-head conv-head">
+          <div class="conv-title">
+            <h1>{t.conversions}</h1>
+            {!unloaded && !empty && (
+              <div class="conv-summary">
+                <span aria-live="polite">{summaryText(t, items)}</span>
+                {(kinds > 0 || tally.failed > 0) && (
+                  <button type="button" class="text-link" onClick={() => (props.onSelect(null), history.pushState({ wb: SUMMARY_ENTRY, only: props.only ?? undefined }, "", location.href), setOverview(true))}>
+                    {t.overviewLink}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
-          {groupIds.length > 0 && (
-            <button
-              type="button"
-              class="toolbar-toggle-groups"
-              title={allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}
-              aria-label={allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}
-              onClick={() => props.onToggleAllGroups(groupIds, !allGroupsExpanded)}
-            >
-              <Icon name={allGroupsExpanded ? "ArrowsInSimple" : "ArrowsOutSimple"} size={13} />
-              <span>{allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}</span>
+          {/* Beside New conversion; on a phone, a row of its own under the status. */}
+          {props.head.waiting && ctx.cancel && (
+            <button type="button" class="btn head-stop" title={t.stopTitle} disabled={props.head.stopping} aria-busy={props.head.stopping || undefined} onClick={props.head.onStop}>
+              <Icon name="Stop" size={14} />
+              {t.stopRemaining}
             </button>
           )}
-          {/* Phones check rows in Select mode; wide screens always show the boxes. */}
-          {phone && listed.length > 0 && (
-            <button type="button" class="btn select-mode-btn" aria-pressed={selectMode} onClick={() => (selectMode ? leaveSelect() : setSelectMode(true))}>
-              {selectMode ? t.done : t.selectMode}
+          <div class="head-actions">
+            <button type="button" class="btn" onClick={props.onNewConversion}>
+              <Icon name="Plus" size={14} />
+              {t.newConversion}
             </button>
-          )}
-        </div>
-      )}
+            {items.length > 0 && (
+              <ActionMenu
+                label={t.moreActions}
+                actions={[
+                  { key: "zip", label: t.downloadAllZip, icon: "DownloadSimple" as const, run: props.head.onZip, disabled: !props.head.canZip },
+                  ...(props.head.retryable > 0
+                    ? [{ key: "retry", label: t.retryFailedN(props.head.retryable), icon: "ArrowCounterClockwise" as const, run: props.head.onRetry, disabled: props.head.retrying }]
+                    : []),
+                ]}
+              />
+            )}
+          </div>
+        </header>
+        {items.length > 0 && (
+          <div class={selecting ? "toolbar has-select-all" : "toolbar"}>
+            {/* Over the rows' boxes: everything the filters list. */}
+            {selecting && <SelectAll t={t} state={checkState(listed, checked)} onToggle={() => setChecked(toggleAll(list, checked))} />}
+            <label class="search">
+              <Icon name="MagnifyingGlass" size={14} />
+              <input type="search" value={query} placeholder={t.filterByName} aria-label={t.filterAria} onInput={(event) => props.onQuery(event.currentTarget.value)} />
+            </label>
+            <div class="chips" role="group" aria-label={t.filterStatusAria}>
+              {FILTERS.map((value) => (
+                <button key={value} type="button" class={filter === value ? "filter-chip is-on" : "filter-chip"} aria-pressed={filter === value} onClick={() => props.onFilter(value)}>
+                  {filterLabels[value]}
+                  <span class="chip-count">{counters[value]}</span>
+                </button>
+              ))}
+            </div>
+            {groupIds.length > 0 && (
+              <button
+                type="button"
+                class="toolbar-toggle-groups"
+                title={allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}
+                aria-label={allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}
+                onClick={() => props.onToggleAllGroups(groupIds, !allGroupsExpanded)}
+              >
+                <Icon name={allGroupsExpanded ? "ArrowsInSimple" : "ArrowsOutSimple"} size={13} />
+                <span>{allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}</span>
+              </button>
+            )}
+            {/* Phones check rows in Select mode; wide screens always show the boxes. */}
+            {phone && listed.length > 0 && (
+              <button type="button" class="btn select-mode-btn" aria-pressed={selectMode} onClick={() => (selectMode ? leaveSelect() : setSelectMode(true))}>
+                {selectMode ? t.done : t.selectMode}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
       <div class="split is-single">
         <div class="list-col">
           {/* A notice's "Show items" narrows the list: a thin bar over it, the width of the list, says so and clears it. */}
@@ -392,7 +394,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
                 aria-label={t.reconvert}
                 onClick={() => props.onReconvert(chosen)}
               >
-                <Icon name="ArrowCounterClockwise" size={14} />
+                <Icon name="Sliders" size={14} />
                 <span class="select-reconvert-text">{t.reconvert}</span>
               </button>
               <button

@@ -126,7 +126,7 @@ static NSString *mwContextLabelForItem(NSMenuItem *item, const mw_texts_t *t, BO
               task:(NSURLSessionTask *)task
 willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
- completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+ completionHandler:(void (^)(NSURLRequest *))completionHandler {
     (void)session;
     (void)task;
     (void)response;
@@ -166,7 +166,7 @@ static BOOL mwIsLoopbackHost(NSString *host) {
               task:(NSURLSessionTask *)task
 willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
- completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+ completionHandler:(void (^)(NSURLRequest *))completionHandler {
     (void)session;
     (void)task;
     (void)response;
@@ -488,7 +488,7 @@ static void mwDetachDiskImage(NSString *mountPoint) {
     }
 }
 
-static BOOL mwVerifyAppBundle(NSString *appPath, NSString *expectedBundleID, NSString * _Nullable expectedVersion) {
+static BOOL mwVerifyAppBundle(NSString *appPath, NSString *expectedBundleID, NSString * expectedVersion) {
     if (!appPath || appPath.length == 0) return NO;
     struct stat st;
     if (lstat(appPath.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -723,6 +723,7 @@ typedef struct {
 
 /* ---- MWAppController ---- */
 @class MWRelayController;
+@class MWSilentRelayCapture;
 
 @interface MWAppController () {
     mw_macos_config_t _cfg;
@@ -777,10 +778,19 @@ typedef struct {
 @property (nonatomic, copy) NSString *stagedUpdateTargetPath;
 @property (nonatomic, copy) NSString *stagedUpdateBinarySha256;
 @property (nonatomic, strong) MWRelayController *relayController;
+@property (nonatomic, strong) NSSplitView *splitView;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, MWSilentRelayCapture *> *silentCaptures;
+@property (nonatomic, assign) BOOL relayPaneOpen;
+@property (nonatomic, assign) BOOL didExpandForRelay;
+@property (nonatomic, assign) NSRect preSplitWindowFrame;
 
 - (void)showPhase:(mw_phase_t)phase;
 - (int)unfinishedCount:(int *)outN;
 - (void)deliverRelayCapture:(NSDictionary *)payload;
+- (void)openRelayPaneWithURL:(NSURL *)url;
+- (void)closeRelayPane;
+- (void)openCookieImportForDomain:(NSString *)domain;
+- (void)dispatchWebEvent:(NSString *)eventName payload:(NSDictionary *)payload;
 
 @end
 
@@ -843,15 +853,65 @@ static NSString *const MWRelayExtractJS = @""
     "  return { url: location.href, title: document.title || '', html };"
     "})()";
 
-@interface MWRelayController : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
+static NSString *const MWRelayUserAgent =
+    @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+static NSString *const MWSilentProbeJS = @""
+    "(() => {"
+    "  const title = (document.title || '').trim();"
+    "  const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').trim();"
+    "  const lowerTitle = title.toLowerCase();"
+    "  const lowerBody = bodyText.slice(0, 2000).toLowerCase();"
+    "  const hasCaptchaDom = Boolean(document.querySelector('#risk-captcha-app, .geetest_holder, .geetest_panel, #challenge-running, #cf-challenge-running, .cf-turnstile, iframe[src*=\"turnstile\"], iframe[src*=\"hcaptcha\"], iframe[src*=\"recaptcha\"]'));"
+    "  const blocked = hasCaptchaDom"
+    "    || title.includes('\\u9a8c\\u8bc1\\u7801')"
+    "    || title.includes('\\u5b89\\u5168\\u9a8c\\u8bc1')"
+    "    || lowerTitle.includes('just a moment')"
+    "    || lowerTitle.includes('attention required')"
+    "    || lowerBody.includes('verify you are human')"
+    "    || lowerBody.includes('checking your browser');"
+    "  const hasRichContent = Boolean(document.querySelector('.opus-module-content, article, main, [data-testid=\"tweet\"]'));"
+    "  return { readyState: document.readyState || '', textLen: bodyText.length, title, blocked, hasRichContent };"
+    "})()";
+
+static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fallbackTitle, id target, SEL action) {
+    NSButton *btn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 28, 28)];
+    btn.bordered = NO;
+    btn.buttonType = NSButtonTypeMomentaryChange;
+    btn.target = target;
+    btn.action = action;
+    btn.imagePosition = NSImageOnly;
+    if (@available(macOS 11.0, *)) {
+        NSImage *img = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:fallbackTitle];
+        if (img) {
+            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:13.0 weight:NSFontWeightMedium];
+            btn.image = [img imageWithSymbolConfiguration:cfg] ?: img;
+            btn.contentTintColor = [NSColor secondaryLabelColor];
+            return btn;
+        }
+    }
+    btn.imagePosition = NSNoImage;
+    btn.title = fallbackTitle;
+    return btn;
+}
+
+@interface MWRelayPaneView : NSView
+@property (nonatomic, weak) MWRelayController *controller;
+@end
+
+@interface MWRelayController : NSObject <WKNavigationDelegate, WKUIDelegate>
 @property (nonatomic, weak) MWAppController *owner;
-@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) MWRelayPaneView *paneView;
+@property (nonatomic, strong) NSView *toolbarView;
+@property (nonatomic, strong) NSView *toolbarSep;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) NSTextField *urlField;
 @property (nonatomic, strong) NSButton *backButton;
 @property (nonatomic, strong) NSButton *forwardButton;
 @property (nonatomic, strong) NSButton *reloadButton;
+@property (nonatomic, strong) NSButton *cookieButton;
 @property (nonatomic, strong) NSButton *extractButton;
+@property (nonatomic, strong) NSButton *closeButton;
 @property (nonatomic, copy) NSString *extractLabel;
 @property (nonatomic, copy) NSString *extractingLabel;
 @property (nonatomic, assign) BOOL extracting;
@@ -859,7 +919,25 @@ static NSString *const MWRelayExtractJS = @""
 @property (nonatomic, assign) NSUInteger navGen;
 - (instancetype)initWithOwner:(MWAppController *)owner texts:(const mw_texts_t *)texts;
 - (void)openURL:(NSURL *)url texts:(const mw_texts_t *)texts;
-- (void)closeWindow;
+- (void)applyTexts:(const mw_texts_t *)texts;
+- (void)resetPage;
+- (void)layoutSubcontrols;
+- (void)updateAppearanceColors;
+- (void)reloadIfMatchingDomains:(NSArray<NSString *> *)domains;
+@end
+
+@implementation MWRelayPaneView
+
+- (void)layout {
+    [super layout];
+    [self.controller layoutSubcontrols];
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self.controller updateAppearanceColors];
+}
+
 @end
 
 @implementation MWRelayController
@@ -869,92 +947,118 @@ static NSString *const MWRelayExtractJS = @""
     if (!self) return nil;
     _owner = owner;
 
-    NSRect frame = NSMakeRect(0, 0, 1080, 760);
-    NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
-    NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
-                                                styleMask:mask
-                                                  backing:NSBackingStoreBuffered
-                                                    defer:NO];
-    win.minSize = NSMakeSize(640, 480);
-    win.releasedWhenClosed = NO;
-    win.delegate = self;
-    win.title = [NSString stringWithUTF8String:(texts && texts->relay_title) ? texts->relay_title : "Browser Capture"];
-    [win center];
-    _window = win;
+    NSRect initFrame = NSMakeRect(0, 0, 560, 760);
+    MWRelayPaneView *pane = [[MWRelayPaneView alloc] initWithFrame:initFrame];
+    pane.controller = self;
+    pane.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    pane.wantsLayer = YES;
+    _paneView = pane;
 
-    NSView *content = win.contentView;
     const CGFloat barH = 44.0;
-    NSRect contentBounds = content.bounds;
+    NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, initFrame.size.height - barH, initFrame.size.width, barH)];
+    bar.wantsLayer = YES;
+    [pane addSubview:bar];
+    _toolbarView = bar;
 
-    NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, contentBounds.size.height - barH, contentBounds.size.width, barH)];
-    bar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
-    [content addSubview:bar];
-
-    NSBox *sep = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, contentBounds.size.width, 1.0)];
-    sep.boxType = NSBoxSeparator;
-    sep.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
+    NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, initFrame.size.width, 1.0)];
+    sep.wantsLayer = YES;
     [bar addSubview:sep];
+    _toolbarSep = sep;
 
-    _backButton = [NSButton buttonWithTitle:@"\u2190" target:self action:@selector(goBack:)];
-    _backButton.bezelStyle = NSBezelStyleRounded;
-    _backButton.frame = NSMakeRect(10, 8, 32, 28);
-    _backButton.autoresizingMask = NSViewMaxXMargin;
+    _backButton = mw_make_toolbar_icon_button(@"chevron.left", @"\u2190", self, @selector(goBack:));
     [bar addSubview:_backButton];
 
-    _forwardButton = [NSButton buttonWithTitle:@"\u2192" target:self action:@selector(goForward:)];
-    _forwardButton.bezelStyle = NSBezelStyleRounded;
-    _forwardButton.frame = NSMakeRect(46, 8, 32, 28);
-    _forwardButton.autoresizingMask = NSViewMaxXMargin;
+    _forwardButton = mw_make_toolbar_icon_button(@"chevron.right", @"\u2192", self, @selector(goForward:));
     [bar addSubview:_forwardButton];
 
-    _reloadButton = [NSButton buttonWithTitle:@"\u21BB" target:self action:@selector(reloadPage:)];
-    _reloadButton.bezelStyle = NSBezelStyleRounded;
-    _reloadButton.frame = NSMakeRect(82, 8, 32, 28);
-    _reloadButton.autoresizingMask = NSViewMaxXMargin;
+    _reloadButton = mw_make_toolbar_icon_button(@"arrow.clockwise", @"\u21BB", self, @selector(reloadPage:));
     [bar addSubview:_reloadButton];
+
+    _cookieButton = mw_make_toolbar_icon_button(@"key.horizontal", @"Cookie", self, @selector(importCookies:));
+    [bar addSubview:_cookieButton];
 
     NSString *extractTitle = [NSString stringWithUTF8String:(texts && texts->relay_extract) ? texts->relay_extract : "Extract Current Page"];
     _extractButton = [NSButton buttonWithTitle:extractTitle target:self action:@selector(extractCurrentPage:)];
     _extractButton.bezelStyle = NSBezelStyleRounded;
-    _extractButton.bezelColor = [NSColor controlAccentColor];
-    [_extractButton sizeToFit];
-    CGFloat btnW = MAX(_extractButton.frame.size.width + 18.0, 124.0);
-    _extractButton.frame = NSMakeRect(contentBounds.size.width - btnW - 12.0, 8, btnW, 28);
-    _extractButton.autoresizingMask = NSViewMinXMargin;
+    _extractButton.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
     [bar addSubview:_extractButton];
 
-    CGFloat fieldX = 122.0;
-    CGFloat fieldW = MAX(180.0, _extractButton.frame.origin.x - fieldX - 10.0);
-    _urlField = [[NSTextField alloc] initWithFrame:NSMakeRect(fieldX, 10, fieldW, 24)];
-    _urlField.autoresizingMask = NSViewWidthSizable;
+    _closeButton = mw_make_toolbar_icon_button(@"xmark", @"\u00D7", self, @selector(closePane:));
+    [bar addSubview:_closeButton];
+
+    _urlField = [[NSTextField alloc] initWithFrame:NSMakeRect(100, 10, 200, 24)];
     _urlField.bezelStyle = NSTextFieldRoundedBezel;
-    _urlField.font = [NSFont systemFontOfSize:12.5];
+    _urlField.font = [NSFont systemFontOfSize:12.0];
     _urlField.lineBreakMode = NSLineBreakByTruncatingTail;
+    _urlField.placeholderString = @"https://";
     _urlField.target = self;
     _urlField.action = @selector(navigateFromField:);
     [bar addSubview:_urlField];
 
     WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
-    if (@available(macOS 14.0, *)) {
-        NSUUID *storeId = [[NSUUID alloc] initWithUUIDString:@"7C2D9F4A-5B6E-4D1F-9A83-3E4F12C6A901"];
-        wcfg.websiteDataStore = [WKWebsiteDataStore dataStoreForIdentifier:storeId];
-    } else {
-        wcfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
-    }
+    wcfg.websiteDataStore = mw_shared_relay_data_store();
     wcfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
 
-    NSRect webFrame = NSMakeRect(0, 0, contentBounds.size.width, contentBounds.size.height - barH);
-    WKWebView *wv = [[WKWebView alloc] initWithFrame:webFrame configuration:wcfg];
-    wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, initFrame.size.width, initFrame.size.height - barH)
+                                       configuration:wcfg];
     wv.navigationDelegate = self;
     wv.UIDelegate = self;
     wv.allowsBackForwardNavigationGestures = YES;
-    wv.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
-    [content addSubview:wv];
+    wv.customUserAgent = MWRelayUserAgent;
+    [pane addSubview:wv];
     _webView = wv;
 
+    [self applyTexts:texts];
+    [self updateAppearanceColors];
+    [self layoutSubcontrols];
     return self;
+}
+
+- (void)updateAppearanceColors {
+    NSAppearance *appearance = self.paneView.effectiveAppearance ?: NSApp.effectiveAppearance;
+    NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+    ]];
+    BOOL dark = [match isEqualToString:NSAppearanceNameDarkAqua];
+    NSColor *bg = dark
+        ? [NSColor colorWithSRGBRed:0x09 / 255.0 green:0x09 / 255.0 blue:0x0b / 255.0 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0xfa / 255.0 green:0xfa / 255.0 blue:0xfa / 255.0 alpha:1.0];
+    NSColor *sepColor = dark
+        ? [NSColor colorWithSRGBRed:0x27 / 255.0 green:0x27 / 255.0 blue:0x2a / 255.0 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0xe4 / 255.0 green:0xe4 / 255.0 blue:0xe7 / 255.0 alpha:1.0];
+    self.paneView.layer.backgroundColor = bg.CGColor;
+    self.toolbarView.layer.backgroundColor = bg.CGColor;
+    self.toolbarSep.layer.backgroundColor = sepColor.CGColor;
+}
+
+- (void)layoutSubcontrols {
+    NSRect bounds = self.paneView.bounds;
+    const CGFloat barH = 44.0;
+    CGFloat w = bounds.size.width;
+    CGFloat h = bounds.size.height;
+    self.toolbarView.frame = NSMakeRect(0, MAX(0, h - barH), w, barH);
+    self.toolbarSep.frame = NSMakeRect(0, 0, w, 1.0);
+    self.webView.frame = NSMakeRect(0, 0, w, MAX(0, h - barH));
+
+    self.backButton.frame = NSMakeRect(8, 8, 28, 28);
+    self.forwardButton.frame = NSMakeRect(36, 8, 28, 28);
+    self.reloadButton.frame = NSMakeRect(64, 8, 28, 28);
+
+    CGFloat rightEdge = w - 8.0;
+    self.closeButton.frame = NSMakeRect(rightEdge - 28.0, 8, 28, 28);
+    rightEdge -= 32.0;
+
+    [self.extractButton sizeToFit];
+    CGFloat extW = MAX(self.extractButton.frame.size.width + 14.0, 96.0);
+    self.extractButton.frame = NSMakeRect(rightEdge - extW, 8, extW, 28);
+    rightEdge -= (extW + 6.0);
+
+    self.cookieButton.frame = NSMakeRect(rightEdge - 28.0, 8, 28, 28);
+    rightEdge -= 34.0;
+
+    CGFloat fieldX = 98.0;
+    CGFloat fieldW = MAX(80.0, rightEdge - fieldX);
+    self.urlField.frame = NSMakeRect(fieldX, 10, fieldW, 24);
 }
 
 - (BOOL)isAllowedWebURL:(NSURL *)url {
@@ -969,41 +1073,30 @@ static NSString *const MWRelayExtractJS = @""
     if (!self.extracting && self.extractLabel.length > 0) {
         self.extractButton.title = self.extractLabel;
     }
-}
-
-- (void)layoutExtractButton {
-    NSView *bar = self.extractButton.superview;
-    if (!bar) return;
-    CGFloat barW = bar.bounds.size.width;
-    [self.extractButton sizeToFit];
-    CGFloat btnW = MAX(self.extractButton.frame.size.width + 18.0, 124.0);
-    self.extractButton.frame = NSMakeRect(barW - btnW - 12.0, 8, btnW, 28);
-    CGFloat fieldX = 122.0;
-    CGFloat fieldW = MAX(180.0, self.extractButton.frame.origin.x - fieldX - 10.0);
-    self.urlField.frame = NSMakeRect(fieldX, 10, fieldW, 24);
+    [self layoutSubcontrols];
 }
 
 - (void)applyTexts:(const mw_texts_t *)texts {
     if (!texts) return;
-    self.window.title = [NSString stringWithUTF8String:texts->relay_title ?: "Browser Capture"];
     self.extractLabel = [NSString stringWithUTF8String:texts->relay_extract ?: "Extract Current Page"];
     self.extractingLabel = [NSString stringWithUTF8String:texts->relay_extracting ?: "Extracting\xE2\x80\xA6"];
+    self.cookieButton.toolTip = [NSString stringWithUTF8String:texts->relay_import_cookies ?: "Import Cookies\xE2\x80\xA6"];
+    self.closeButton.toolTip = [NSString stringWithUTF8String:texts->relay_close ?: "Close Browser Pane"];
     [self updateExtractButtonState];
-    [self layoutExtractButton];
 }
 
 - (void)openURL:(NSURL *)url texts:(const mw_texts_t *)texts {
     [self applyTexts:texts];
     self.navGen += 1;
     self.extracting = NO;
-    self.loading = (url != nil);
-    [self updateExtractButtonState];
     if (url && [self isAllowedWebURL:url]) {
+        self.loading = YES;
         self.urlField.stringValue = url.absoluteString ?: @"";
         [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+    } else {
+        self.loading = NO;
     }
-    [self.window makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    [self updateExtractButtonState];
 }
 
 - (void)resetPage {
@@ -1012,17 +1105,20 @@ static NSString *const MWRelayExtractJS = @""
     self.loading = NO;
     [self.webView stopLoading];
     [self.webView loadHTMLString:@"" baseURL:nil];
+    self.urlField.stringValue = @"";
     [self updateExtractButtonState];
 }
 
-- (void)closeWindow {
-    [self resetPage];
-    [self.window orderOut:nil];
-}
-
-- (void)windowWillClose:(NSNotification *)notification {
-    (void)notification;
-    [self resetPage];
+- (void)reloadIfMatchingDomains:(NSArray<NSString *> *)domains {
+    if (!self.owner.relayPaneOpen || domains.count == 0) return;
+    NSURL *cur = self.webView.URL;
+    if (![self isAllowedWebURL:cur] || cur.host.length == 0) return;
+    for (NSString *dom in domains) {
+        if (mw_host_matches_domain(cur.host, dom)) {
+            [self.webView reload];
+            return;
+        }
+    }
 }
 
 - (void)syncNavButtons {
@@ -1037,11 +1133,22 @@ static NSString *const MWRelayExtractJS = @""
 - (void)goBack:(id)sender { (void)sender; [self.webView goBack]; }
 - (void)goForward:(id)sender { (void)sender; [self.webView goForward]; }
 - (void)reloadPage:(id)sender { (void)sender; [self.webView reload]; }
+- (void)closePane:(id)sender { (void)sender; [self.owner closeRelayPane]; }
+
+- (void)importCookies:(id)sender {
+    (void)sender;
+    NSString *host = [self isAllowedWebURL:self.webView.URL] ? self.webView.URL.host : nil;
+    NSString *base = host.length > 0 ? mw_cookie_base_domain(host) : nil;
+    [self.owner openCookieImportForDomain:base];
+}
 
 - (void)navigateFromField:(id)sender {
     (void)sender;
     NSString *raw = [self.urlField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (raw.length == 0) return;
+    if (![raw.lowercaseString hasPrefix:@"http://"] && ![raw.lowercaseString hasPrefix:@"https://"]) {
+        raw = [@"https://" stringByAppendingString:raw];
+    }
     NSURL *u = [NSURL URLWithString:raw];
     if (![self isAllowedWebURL:u]) {
         return;
@@ -1055,6 +1162,7 @@ static NSString *const MWRelayExtractJS = @""
     self.extracting = YES;
     self.extractButton.enabled = NO;
     self.extractButton.title = self.extractingLabel.length > 0 ? self.extractingLabel : @"Extracting\u2026";
+    [self layoutSubcontrols];
     NSUInteger gen = self.navGen;
     __weak typeof(self) weakSelf = self;
     void (^handleResult)(id, NSError *) = ^(id result, NSError *error) {
@@ -1081,7 +1189,7 @@ static NSString *const MWRelayExtractJS = @""
         }
         NSDictionary *sanitized = @{ @"url": url, @"title": title, @"html": html };
         [strongSelf.owner deliverRelayCapture:sanitized];
-        [strongSelf closeWindow];
+        [strongSelf.owner closeRelayPane];
     };
     if (@available(macOS 11.0, *)) {
         [self.webView evaluateJavaScript:MWRelayExtractJS
@@ -1148,6 +1256,223 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
         [webView loadRequest:navigationAction.request];
     }
     return nil;
+}
+
+@end
+
+/* ---- Background Persistent-Session Capture (shares mw_shared_relay_data_store) ---- */
+@interface MWSilentRelayCapture : NSObject <WKNavigationDelegate, WKUIDelegate>
+@property (nonatomic, copy) NSString *requestId;
+@property (nonatomic, strong) NSURL *targetURL;
+@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, copy) void (^completion)(NSDictionary *result);
+@property (nonatomic, assign) BOOL finished;
+@property (nonatomic, assign) NSInteger settleTries;
+@property (nonatomic, assign) NSInteger lastTextLen;
+- (instancetype)initWithRequestId:(NSString *)requestId
+                              url:(NSURL *)url
+                       completion:(void (^)(NSDictionary *result))completion;
+- (void)start;
+- (void)cancel;
+@end
+
+@implementation MWSilentRelayCapture
+
+- (instancetype)initWithRequestId:(NSString *)requestId
+                              url:(NSURL *)url
+                       completion:(void (^)(NSDictionary *result))completion {
+    self = [super init];
+    if (!self) return nil;
+    _requestId = [requestId copy];
+    _targetURL = url;
+    _completion = [completion copy];
+
+    WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
+    wcfg.websiteDataStore = mw_shared_relay_data_store();
+    wcfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 900) configuration:wcfg];
+    wv.navigationDelegate = self;
+    wv.UIDelegate = self;
+    wv.customUserAgent = MWRelayUserAgent;
+    _webView = wv;
+    return self;
+}
+
+- (void)finishWithPayload:(NSDictionary *)payload {
+    if (self.finished) return;
+    self.finished = YES;
+    [self.webView stopLoading];
+    self.webView.navigationDelegate = nil;
+    self.webView.UIDelegate = nil;
+    self.webView = nil;
+    void (^cb)(NSDictionary *) = self.completion;
+    self.completion = nil;
+    if (cb) cb(payload);
+}
+
+- (void)cancel {
+    [self finishWithPayload:@{
+        @"requestId": self.requestId ?: @"",
+        @"ok": @NO,
+        @"reason": @"cancelled",
+        @"url": self.targetURL.absoluteString ?: @"",
+    }];
+}
+
+- (void)start {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        MWSilentRelayCapture *s = weakSelf;
+        if (!s || s.finished) return;
+        [s finishWithPayload:@{
+            @"requestId": s.requestId ?: @"",
+            @"ok": @NO,
+            @"reason": @"timeout",
+            @"url": s.targetURL.absoluteString ?: @"",
+        }];
+    });
+    [self.webView loadRequest:[NSURLRequest requestWithURL:self.targetURL]];
+}
+
+- (void)extractNow {
+    if (self.finished || !self.webView) return;
+    __weak typeof(self) weakSelf = self;
+    void (^done)(id, NSError *) = ^(id result, NSError *error) {
+        MWSilentRelayCapture *s = weakSelf;
+        if (!s || s.finished) return;
+        if (error || ![result isKindOfClass:[NSDictionary class]]) {
+            [s finishWithPayload:@{
+                @"requestId": s.requestId ?: @"",
+                @"ok": @NO,
+                @"reason": @"extract_failed",
+                @"url": s.targetURL.absoluteString ?: @"",
+            }];
+            return;
+        }
+        NSDictionary *raw = (NSDictionary *)result;
+        NSString *html = [raw[@"html"] isKindOfClass:[NSString class]] ? raw[@"html"] : @"";
+        NSString *title = [raw[@"title"] isKindOfClass:[NSString class]] ? raw[@"title"] : @"";
+        NSURL *cur = s.webView.URL;
+        NSString *scheme = cur.scheme.lowercaseString;
+        NSString *finalUrl = (cur && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]))
+            ? cur.absoluteString
+            : (s.targetURL.absoluteString ?: @"");
+        NSUInteger utf8Bytes = [html lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (html.length == 0 || utf8Bytes == 0 || utf8Bytes > 50UL * 1024UL * 1024UL) {
+            [s finishWithPayload:@{
+                @"requestId": s.requestId ?: @"",
+                @"ok": @NO,
+                @"reason": @"empty",
+                @"url": finalUrl,
+            }];
+            return;
+        }
+        [s finishWithPayload:@{
+            @"requestId": s.requestId ?: @"",
+            @"ok": @YES,
+            @"url": finalUrl,
+            @"title": title,
+            @"html": html,
+        }];
+    };
+    if (@available(macOS 11.0, *)) {
+        [self.webView evaluateJavaScript:MWRelayExtractJS
+                                 inFrame:nil
+                          inContentWorld:[WKContentWorld defaultClientWorld]
+                       completionHandler:done];
+    } else {
+        [self.webView evaluateJavaScript:MWRelayExtractJS completionHandler:done];
+    }
+}
+
+- (void)pollSettle {
+    if (self.finished || !self.webView) return;
+    self.settleTries += 1;
+    __weak typeof(self) weakSelf = self;
+    void (^onProbe)(id, NSError *) = ^(id result, NSError *error) {
+        MWSilentRelayCapture *s = weakSelf;
+        if (!s || s.finished) return;
+        if (error || ![result isKindOfClass:[NSDictionary class]]) {
+            [s extractNow];
+            return;
+        }
+        NSDictionary *info = (NSDictionary *)result;
+        if ([info[@"blocked"] boolValue]) {
+            [s finishWithPayload:@{
+                @"requestId": s.requestId ?: @"",
+                @"ok": @NO,
+                @"reason": @"verification_required",
+                @"url": s.targetURL.absoluteString ?: @"",
+            }];
+            return;
+        }
+        NSString *ready = [info[@"readyState"] isKindOfClass:[NSString class]] ? info[@"readyState"] : @"";
+        NSInteger textLen = [info[@"textLen"] respondsToSelector:@selector(integerValue)] ? [info[@"textLen"] integerValue] : 0;
+        BOOL hasRich = [info[@"hasRichContent"] boolValue];
+        BOOL stable = (s.settleTries >= 2 && textLen >= 160 && textLen == s.lastTextLen);
+        s.lastTextLen = textLen;
+        if (([ready isEqualToString:@"complete"] && ((hasRich && textLen >= 120) || stable)) || s.settleTries >= 7) {
+            [s extractNow];
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            [weakSelf pollSettle];
+        });
+    };
+    if (@available(macOS 11.0, *)) {
+        [self.webView evaluateJavaScript:MWSilentProbeJS
+                                 inFrame:nil
+                          inContentWorld:[WKContentWorld defaultClientWorld]
+                       completionHandler:onProbe];
+    } else {
+        [self.webView evaluateJavaScript:MWSilentProbeJS completionHandler:onProbe];
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    NSURL *u = navigationAction.request.URL;
+    NSString *scheme = u.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] ||
+        [u.absoluteString isEqualToString:@"about:blank"]) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+    } else {
+        decisionHandler(WKNavigationActionPolicyCancel);
+    }
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    if (self.finished) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        [weakSelf pollSettle];
+    });
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView; (void)navigation;
+    if (error.code == NSURLErrorCancelled) return;
+    [self finishWithPayload:@{
+        @"requestId": self.requestId ?: @"",
+        @"ok": @NO,
+        @"reason": @"navigation_failed",
+        @"url": self.targetURL.absoluteString ?: @"",
+    }];
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView; (void)navigation;
+    if (error.code == NSURLErrorCancelled) return;
+    [self finishWithPayload:@{
+        @"requestId": self.requestId ?: @"",
+        @"ok": @NO,
+        @"reason": @"navigation_failed",
+        @"url": self.targetURL.absoluteString ?: @"",
+    }];
 }
 
 @end
@@ -1274,6 +1599,9 @@ static void persist_apple_language(const char *locale_tag) {
     }
     if (self.window) {
         self.window.backgroundColor = [self defaultBackgroundColor];
+    }
+    if (self.relayController) {
+        [self.relayController updateAppearanceColors];
     }
 }
 
@@ -1495,7 +1823,7 @@ static void persist_apple_language(const char *locale_tag) {
 }
 
 - (void)dispatchCheckUpdatesDetail:(NSDictionary *)detail
-                        completion:(void (^ _Nullable)(BOOL handled))completion {
+                        completion:(void (^)(BOOL handled))completion {
     if (!self.webView || !detail) {
         if (completion) completion(NO);
         return;
@@ -1685,7 +2013,7 @@ static void persist_apple_language(const char *locale_tag) {
     [self clearStagedUpdateAndDelete:NO];
 }
 
-- (void)showUpdateNoticeTitle:(NSString *)title detail:(NSString * _Nullable)detail isError:(BOOL)isError {
+- (void)showUpdateNoticeTitle:(NSString *)title detail:(NSString *)detail isError:(BOOL)isError {
 #ifdef MARKITAI_E2E
     if (_cfg.is_e2e) return;
 #endif
@@ -1705,8 +2033,8 @@ static void persist_apple_language(const char *locale_tag) {
 }
 
 - (void)emitUpdateProgressDetail:(NSDictionary *)detail
-                   fallbackTitle:(NSString * _Nullable)fallbackTitle
-                  fallbackDetail:(NSString * _Nullable)fallbackDetail
+                   fallbackTitle:(NSString *)fallbackTitle
+                  fallbackDetail:(NSString *)fallbackDetail
                          isError:(BOOL)isError {
     dispatch_async(dispatch_get_main_queue(), ^{
         mw_phase_t cur = self->_sidecar ? mw_sidecar_phase(self->_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
@@ -1727,7 +2055,7 @@ static void persist_apple_language(const char *locale_tag) {
 
 - (void)finishUpdateCheckDetail:(NSDictionary *)detail
                   fallbackTitle:(NSString *)fallbackTitle
-                  fallbackNotes:(NSString * _Nullable)fallbackNotes
+                  fallbackNotes:(NSString *)fallbackNotes
              fallbackCanInstall:(BOOL)canInstall {
     _checkingUpdates = NO;
     mw_phase_t cur = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
@@ -1749,7 +2077,7 @@ static void persist_apple_language(const char *locale_tag) {
 }
 
 - (void)showFallbackUpdateAlertTitle:(NSString *)title
-                            notesURL:(NSString * _Nullable)notesURL
+                            notesURL:(NSString *)notesURL
                           canInstall:(BOOL)canInstall {
 #ifdef MARKITAI_E2E
     if (_cfg.is_e2e) return;
@@ -1794,7 +2122,7 @@ static void persist_apple_language(const char *locale_tag) {
 - (void)completeUpdateCheckWithLatest:(NSString *)latest
                              notesURL:(NSString *)notesURL
                               baseURL:(NSString *)baseURL
-                             sumsBody:(NSString * _Nullable)sumsBody
+                             sumsBody:(NSString *)sumsBody
                                  host:(NSString *)host {
     (void)host;
     id rawVer = [NSBundle.mainBundle.infoDictionary objectForKey:@"CFBundleShortVersionString"];
@@ -2407,7 +2735,16 @@ static void persist_apple_language(const char *locale_tag) {
     [wv addObserver:self forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:NULL];
 
     self.webView = wv;
-    self.window.contentView = wv;
+    self.silentCaptures = [NSMutableDictionary dictionary];
+
+    NSSplitView *sv = [[NSSplitView alloc] initWithFrame:self.window.contentView.bounds];
+    sv.vertical = YES;
+    sv.dividerStyle = NSSplitViewDividerStyleThin;
+    sv.delegate = self;
+    sv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [sv addSubview:wv];
+    self.splitView = sv;
+    self.window.contentView = sv;
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     self.isReadyForAutomation = YES;
@@ -2610,6 +2947,9 @@ static void persist_apple_language(const char *locale_tag) {
             if (cur != l.lang) {
                 persist_apple_language(mw_texts_for(l.lang)->locale_tag);
                 [self buildMainMenu];
+                if (self.relayController) {
+                    [self.relayController applyTexts:[self currentTexts]];
+                }
             } else {
                 /* Still persist if not yet saved for next launch. */
                 persist_apple_language(mw_texts_for(l.lang)->locale_tag);
@@ -2622,23 +2962,146 @@ static void persist_apple_language(const char *locale_tag) {
         dispatch_async(_memoryQueue, ^{
             (void)mw_memory_save(&self->_memory);
         });
-    } else if ([method isEqualToString:@"OpenRelay"] && args.count >= 1) {
+    } else if ([method isEqualToString:@"OpenRelay"]) {
         mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
         NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
         if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
             return;
         }
-        NSString *rawUrl = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
-        NSURL *targetUrl = [NSURL URLWithString:rawUrl];
-        if (!targetUrl || (![targetUrl.scheme.lowercaseString isEqualToString:@"http"] &&
-                           ![targetUrl.scheme.lowercaseString isEqualToString:@"https"])) {
+        NSString *rawUrl = (args.count >= 1 && [args[0] isKindOfClass:[NSString class]]) ? args[0] : @"";
+        NSURL *targetUrl = rawUrl.length > 0 ? [NSURL URLWithString:rawUrl] : nil;
+        if (targetUrl && (![targetUrl.scheme.lowercaseString isEqualToString:@"http"] &&
+                          ![targetUrl.scheme.lowercaseString isEqualToString:@"https"])) {
             return;
         }
-        const mw_texts_t *texts = [self currentTexts];
-        if (!self.relayController) {
-            self.relayController = [[MWRelayController alloc] initWithOwner:self texts:texts];
+        [self openRelayPaneWithURL:targetUrl];
+    } else if ([method isEqualToString:@"CloseRelay"]) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
         }
-        [self.relayController openURL:targetUrl texts:texts];
+        [self closeRelayPane];
+    } else if ([method isEqualToString:@"SilentRelayCapture"] && args.count >= 2) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        NSString *reqId = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
+        NSString *rawUrl = [args[1] isKindOfClass:[NSString class]] ? args[1] : @"";
+        NSURL *targetUrl = [NSURL URLWithString:rawUrl];
+        if (reqId.length == 0 || !targetUrl ||
+            (![targetUrl.scheme.lowercaseString isEqualToString:@"http"] &&
+             ![targetUrl.scheme.lowercaseString isEqualToString:@"https"])) {
+            [self dispatchWebEvent:@"markitai:silent-capture-result" payload:@{
+                @"requestId": reqId,
+                @"ok": @NO,
+                @"reason": @"invalid_url",
+                @"url": rawUrl,
+            }];
+            return;
+        }
+        __weak typeof(self) weakSelf = self;
+        MWSilentRelayCapture *cap = [[MWSilentRelayCapture alloc] initWithRequestId:reqId
+                                                                                url:targetUrl
+                                                                         completion:^(NSDictionary *res) {
+            MWAppController *s = weakSelf;
+            if (!s) return;
+            [s.silentCaptures removeObjectForKey:reqId];
+            [s dispatchWebEvent:@"markitai:silent-capture-result" payload:res];
+        }];
+        self.silentCaptures[reqId] = cap;
+        [cap start];
+    } else if ([method isEqualToString:@"ListChromeProfiles"] && args.count >= 1) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        NSString *reqId = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
+        NSString *appSupport = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *res = mw_chrome_list_profiles_in(appSupport);
+            NSMutableDictionary *out = [res mutableCopy];
+            out[@"requestId"] = reqId;
+            out[@"op"] = @"profiles";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf dispatchWebEvent:@"markitai:cookie-import-result" payload:out];
+            });
+        });
+    } else if ([method isEqualToString:@"ListChromeProfileSites"] && args.count >= 2) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        NSString *reqId = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
+        NSString *profileId = [args[1] isKindOfClass:[NSString class]] ? args[1] : @"";
+        NSString *appSupport = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *res = mw_chrome_list_sites_in(appSupport, profileId);
+            NSMutableDictionary *out = [res mutableCopy];
+            out[@"requestId"] = reqId;
+            out[@"op"] = @"sites";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf dispatchWebEvent:@"markitai:cookie-import-result" payload:out];
+            });
+        });
+    } else if ([method isEqualToString:@"ImportChromeCookies"] && args.count >= 3) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        NSString *reqId = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
+        NSString *profileId = [args[1] isKindOfClass:[NSString class]] ? args[1] : @"";
+        NSArray<NSString *> *domains = [args[2] isKindOfClass:[NSArray class]] ? args[2] : @[];
+        NSString *appSupport = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+        __weak typeof(self) weakSelf = self;
+        mw_chrome_import_cookies_in(appSupport, profileId, domains, mw_shared_relay_data_store(), nil, ^(NSDictionary *res) {
+            MWAppController *s = weakSelf;
+            if (!s) return;
+            if ([res[@"ok"] boolValue] && [res[@"importedCount"] integerValue] > 0) {
+                NSArray<NSString *> *impDomains = [res[@"domains"] isKindOfClass:[NSArray class]] ? res[@"domains"] : @[];
+                [s.relayController reloadIfMatchingDomains:impDomains];
+            }
+            NSMutableDictionary *out = [res mutableCopy];
+            out[@"requestId"] = reqId;
+            out[@"op"] = @"import";
+            [s dispatchWebEvent:@"markitai:cookie-import-result" payload:out];
+        });
+    } else if ([method isEqualToString:@"ListRelayCookies"] && args.count >= 1) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        NSString *reqId = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
+        __weak typeof(self) weakSelf = self;
+        mw_relay_list_cookie_domains(mw_shared_relay_data_store(), ^(NSDictionary *res) {
+            NSMutableDictionary *out = [res mutableCopy];
+            out[@"requestId"] = reqId;
+            out[@"op"] = @"relay-cookies";
+            [weakSelf dispatchWebEvent:@"markitai:cookie-import-result" payload:out];
+        });
+    } else if ([method isEqualToString:@"ClearRelayCookies"] && args.count >= 2) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        NSString *reqId = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
+        NSString *domain = [args[1] isKindOfClass:[NSString class]] ? args[1] : @"";
+        __weak typeof(self) weakSelf = self;
+        mw_relay_clear_cookies_for_domain(mw_shared_relay_data_store(), domain, ^(NSDictionary *res) {
+            NSMutableDictionary *out = [res mutableCopy];
+            out[@"requestId"] = reqId;
+            out[@"op"] = @"clear-relay-cookies";
+            [weakSelf dispatchWebEvent:@"markitai:cookie-import-result" payload:out];
+        });
     } else if ([method isEqualToString:@"FocusWindow"]) {
         mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
         NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
@@ -2929,7 +3392,7 @@ static void persist_apple_language(const char *locale_tag) {
 - (void)download:(WKDownload *)download
     decideDestinationUsingResponse:(NSURLResponse *)response
                  suggestedFilename:(NSString *)suggestedFilename
-                 completionHandler:(void (^)(NSURL * _Nullable))completionHandler {
+                 completionHandler:(void (^)(NSURL *))completionHandler {
     NSString *name = suggestedFilename.length > 0 ? suggestedFilename : (response.suggestedFilename ?: @"download");
     NSString *suggested = [[NSString stringWithUTF8String:_cfg.downloads_dir] stringByAppendingPathComponent:name];
     NSString *dest = [self saveAsSuggestedPath:suggested];
@@ -3189,16 +3652,107 @@ typedef enum {
     return YES;
 }
 
-- (void)deliverRelayCapture:(NSDictionary *)payload {
-    if (!self.webView || !payload || ![NSJSONSerialization isValidJSONObject:payload]) return;
+- (void)dispatchWebEvent:(NSString *)eventName payload:(NSDictionary *)payload {
+    if (!self.webView || !eventName.length || !payload || ![NSJSONSerialization isValidJSONObject:payload]) return;
     NSError *err = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&err];
     if (err || !data) return;
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if (!json) return;
     NSString *js = [NSString stringWithFormat:
-        @"window.dispatchEvent(new CustomEvent('markitai:desktop-capture', { detail: %@ }));", json];
+        @"window.dispatchEvent(new CustomEvent('%@', { detail: %@ }));", eventName, json];
     [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)openRelayPaneWithURL:(NSURL *)url {
+    const mw_texts_t *texts = [self currentTexts];
+    if (!self.relayController) {
+        self.relayController = [[MWRelayController alloc] initWithOwner:self texts:texts];
+    }
+    if (!self.relayPaneOpen && self.splitView) {
+        self.preSplitWindowFrame = self.window.frame;
+        self.didExpandForRelay = NO;
+        BOOL isFull = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        if (!isFull) {
+            NSScreen *screen = self.window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+            NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+            NSRect cur = self.window.frame;
+            CGFloat targetW = MIN(vis.size.width, MAX(cur.size.width, 1440.0));
+            if (targetW > cur.size.width + 20.0) {
+                NSRect next = cur;
+                next.size.width = targetW;
+                if (NSMaxX(next) > NSMaxX(vis)) {
+                    next.origin.x = MAX(vis.origin.x, NSMaxX(vis) - next.size.width);
+                }
+                [self.window setFrame:next display:YES animate:YES];
+                self.didExpandForRelay = YES;
+            }
+        }
+        [self.splitView addSubview:self.relayController.paneView];
+        [self.splitView adjustSubviews];
+        CGFloat totalW = self.splitView.bounds.size.width;
+        CGFloat rightW = MIN(680.0, MAX(440.0, round(totalW * 0.44)));
+        CGFloat leftPos = MAX(460.0, totalW - rightW);
+        if (leftPos < totalW - 360.0) {
+            [self.splitView setPosition:leftPos ofDividerAtIndex:0];
+        }
+        self.relayPaneOpen = YES;
+        [self dispatchWebEvent:@"markitai:relay-pane" payload:@{ @"open": @YES }];
+    }
+    [self.relayController openURL:url texts:texts];
+    [self focusWindow];
+}
+
+- (void)closeRelayPane {
+    if (!self.relayPaneOpen) return;
+    [self.relayController resetPage];
+    [self.relayController.paneView removeFromSuperview];
+    [self.splitView adjustSubviews];
+    self.relayPaneOpen = NO;
+    BOOL isFull = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    if (self.didExpandForRelay && !isFull) {
+        NSScreen *screen = self.window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+        NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+        NSRect cur = self.window.frame;
+        CGFloat restoreW = MIN(vis.size.width, MAX((CGFloat)MW_MIN_WIDTH, self.preSplitWindowFrame.size.width));
+        cur.size.width = restoreW;
+        if (NSMaxX(cur) > NSMaxX(vis)) {
+            cur.origin.x = MAX(vis.origin.x, NSMaxX(vis) - cur.size.width);
+        }
+        [self.window setFrame:cur display:YES animate:YES];
+    }
+    self.didExpandForRelay = NO;
+    [self dispatchWebEvent:@"markitai:relay-pane" payload:@{ @"open": @NO }];
+}
+
+- (void)openCookieImportForDomain:(NSString *)domain {
+    NSDictionary *payload = domain.length > 0 ? @{ @"domain": domain } : @{};
+    [self dispatchWebEvent:@"markitai:open-cookie-import" payload:payload];
+    [self focusWindow];
+}
+
+- (CGFloat)splitView:(NSSplitView *)splitView
+constrainMinCoordinate:(CGFloat)proposedMinimumPosition
+         ofSubviewAt:(NSInteger)dividerIndex {
+    (void)splitView; (void)dividerIndex;
+    return MAX(proposedMinimumPosition, 460.0);
+}
+
+- (CGFloat)splitView:(NSSplitView *)splitView
+constrainMaxCoordinate:(CGFloat)proposedMaximumPosition
+         ofSubviewAt:(NSInteger)dividerIndex {
+    (void)dividerIndex;
+    CGFloat maxPos = splitView.bounds.size.width - 360.0;
+    return MIN(proposedMaximumPosition, MAX(460.0, maxPos));
+}
+
+- (BOOL)splitView:(NSSplitView *)splitView shouldAdjustSizeOfSubview:(NSView *)view {
+    (void)splitView;
+    return view == self.webView;
+}
+
+- (void)deliverRelayCapture:(NSDictionary *)payload {
+    [self dispatchWebEvent:@"markitai:desktop-capture" payload:payload];
     [self focusWindow];
 }
 
@@ -3208,8 +3762,12 @@ typedef enum {
     [_automation stop];
     _automation = nil;
 #endif
+    for (MWSilentRelayCapture *cap in [self.silentCaptures allValues]) {
+        [cap cancel];
+    }
+    [self.silentCaptures removeAllObjects];
     if (self.relayController) {
-        [self.relayController closeWindow];
+        [self closeRelayPane];
         self.relayController = nil;
     }
     if (self.webView) {

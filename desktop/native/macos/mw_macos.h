@@ -20,6 +20,7 @@ typedef struct {
 @interface MWAppController : NSObject <
     NSApplicationDelegate,
     NSWindowDelegate,
+    NSSplitViewDelegate,
     WKNavigationDelegate,
     WKUIDelegate,
     WKDownloadDelegate,
@@ -36,6 +37,29 @@ typedef struct {
 - (const mw_texts_t *)currentTexts;
 
 @end
+
+/* ---- Persistent Relay WKWebsiteDataStore & Chrome Profile Cookie Importer ---- */
+WKWebsiteDataStore *mw_shared_relay_data_store(void);
+NSString *mw_cookie_base_domain(NSString *host);
+BOOL mw_host_matches_domain(NSString *host, NSString *domain);
+NSData *mw_chrome_derive_aes_key(NSData *keychainPassword);
+NSData *mw_chrome_decrypt_cookie_value(NSData *encryptedValue,
+                                       NSString *hostKey,
+                                       NSData *derivedAesKey,
+                                       int dbVersion);
+NSDictionary *mw_chrome_list_profiles_in(NSString *appSupportDir);
+NSDictionary *mw_chrome_list_sites_in(NSString *appSupportDir, NSString *profileId);
+void mw_chrome_import_cookies_in(NSString *appSupportDir,
+                                 NSString *profileId,
+                                 NSArray<NSString *> *domains,
+                                 WKWebsiteDataStore *store,
+                                 NSData *overrideKeychainPassword,
+                                 void (^completion)(NSDictionary *result));
+void mw_relay_list_cookie_domains(WKWebsiteDataStore *store,
+                                  void (^completion)(NSDictionary *result));
+void mw_relay_clear_cookies_for_domain(WKWebsiteDataStore *store,
+                                       NSString *domain,
+                                       void (^completion)(NSDictionary *result));
 
 #ifdef MARKITAI_E2E
 @interface MWAutomationServer : NSObject

@@ -60,7 +60,8 @@ export function ConvertPage({
                       {group || !first ? <span class="nm">{submissionLabel(submission.job, submission.items, labelWords)}</span> : <NameText name={first.name} kind={first.kind} />}
                     </span>
                     <span class="recent-side">
-                      {group && tally.failed > 0 ? t.failedCount(tally.failed) : fmtClock(submission.job.finishedAt ?? submission.job.createdAt, locale)}
+                      {group && tally.failed > 0 && <span class="recent-failed">{t.failedCount(tally.failed)}</span>}
+                      <span class="recent-time">{fmtClock(submission.job.finishedAt ?? submission.job.createdAt, locale)}</span>
                     </span>
                     <Icon name="CaretRight" size={13} />
                   </button>

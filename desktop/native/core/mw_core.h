@@ -386,10 +386,12 @@ typedef struct {
     const char *update_err_verify;
     const char *update_err_install;
 
-    /* Interactive browser relay window */
+    /* Interactive browser relay pane */
     const char *relay_title;
     const char *relay_extract;
     const char *relay_extracting;
+    const char *relay_import_cookies;
+    const char *relay_close;
 } mw_texts_t;
 
 const mw_texts_t *mw_texts_for(mw_lang_t lang);

@@ -95,12 +95,14 @@ NATIVE_CORE_SOURCES = (
 )
 NATIVE_MACOS_SOURCES = (
     "macos/mw_macos_app.m",
+    "macos/mw_macos_cookies.m",
     "macos/main_macos.m",
 )
 NATIVE_MACOS_E2E_SOURCES = (
     "macos/mw_macos_e2e.m",
 )
-NATIVE_MACOS_FRAMEWORKS = ("Cocoa", "WebKit", "CoreFoundation", "UniformTypeIdentifiers")
+NATIVE_MACOS_FRAMEWORKS = ("Cocoa", "WebKit", "CoreFoundation", "UniformTypeIdentifiers", "Security")
+NATIVE_MACOS_LIBS = ("sqlite3",)
 NATIVE_LINUX_SOURCES = (
     "linux/mw_gtk_dyn.c",
     "linux/mw_linux_app.c",
@@ -496,6 +498,8 @@ def macos_clang_command(root, platform, output, e2e=False, min_version="14.0"):
     cmd += [str(s) for s in sources]
     for fw in NATIVE_MACOS_FRAMEWORKS:
         cmd += ["-framework", fw]
+    for lib in NATIVE_MACOS_LIBS:
+        cmd += [f"-l{lib}"]
     cmd += ["-o", str(output)]
     return cmd
 
@@ -1717,6 +1721,17 @@ def vet_native(root=ROOT):
             if native_host.startswith("darwin/"):
                 run_cmd(macos_clang_command(root, native_host, work / "mw-release", e2e=False), cwd=root)
                 run_cmd(macos_clang_command(root, native_host, work / "mw-e2e", e2e=True), cwd=root)
+                if (native / "macos/mw_macos_cookies_test.m").is_file():
+                    ck_test = work / "mw_macos_cookies_test"
+                    run_cmd([
+                        "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-O2",
+                        f"-I{native / 'core'}", f"-I{native / 'macos'}",
+                        str(native / "macos/mw_macos_cookies.m"),
+                        str(native / "macos/mw_macos_cookies_test.m"),
+                        "-framework", "Cocoa", "-framework", "WebKit", "-framework", "Security",
+                        "-lsqlite3", "-o", str(ck_test),
+                    ], cwd=root)
+                    run_cmd([str(ck_test)], cwd=root)
             else:
                 run_cmd(linux_cc_command(root, work / "mw-release", e2e=False, cc=cc), cwd=root)
                 run_cmd(linux_cc_command(root, work / "mw-e2e", e2e=True, cc=cc), cwd=root)

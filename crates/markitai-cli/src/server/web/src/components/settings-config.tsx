@@ -26,7 +26,8 @@ import {
 import type { BrowserAttachMode, BrowserSettingsStatus, ConfigDocument } from "../api/types.ts";
 import type { Dict } from "../i18n/index.ts";
 import { copyText } from "../lib/clipboard.ts";
-import { buildBookmarkletHref, buildBookmarkletHtml } from "../lib/page-capture.ts";
+import { buildBookmarkletHref, buildBookmarkletHtml, isDesktopRelayAvailable, openDesktopRelay } from "../lib/page-capture.ts";
+import { clearRelaySessionCookies, listRelaySessionCookies, removeRelayDomain, type RelayCookieDomain } from "../lib/relay-session.ts";
 import { compareLines, foldRows } from "../lib/diff.ts";
 import { jsonProblem } from "../lib/config-text.ts";
 import { shortenPath } from "../lib/format.ts";
@@ -357,6 +358,9 @@ export function ConfigSettings({
   browserEditable = false,
   clipInbox = false,
   updateCheck: updateCheckAction = null,
+  relayDomains = [],
+  onRelayDomainsChange,
+  onOpenCookieImport,
   describe,
   onSaved,
 }: {
@@ -371,6 +375,10 @@ export function ConfigSettings({
   clipInbox?: boolean;
   /** Manual update check action for standalone serve or native desktop host. */
   updateCheck?: { checking: boolean; disabled: boolean; title?: string; run: () => void } | null;
+  /** Domains configured to reuse the macOS desktop built-in browser persistent session. */
+  relayDomains?: readonly string[];
+  onRelayDomainsChange?: (domains: string[]) => void;
+  onOpenCookieImport?: (domain?: string) => void;
   describe: (error: unknown) => { text: string; detail: string };
   onSaved: () => void;
 }) {
@@ -393,6 +401,42 @@ export function ConfigSettings({
   const [macAuthAck, setMacAuthAck] = useState<string>(readMacAuthAck);
   const [clipKey, setClipKey] = useState<string | null>(null);
   const [clipKeyState, setClipKeyState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [relayCookies, setRelayCookies] = useState<RelayCookieDomain[]>([]);
+  const [clearingDomain, setClearingDomain] = useState<string | null>(null);
+  const desktopRelay = isDesktopRelayAvailable();
+  const refreshRelayCookies = () => {
+    if (!desktopRelay) return;
+    void listRelaySessionCookies().then((res) => {
+      if (res.ok) setRelayCookies(res.domains);
+    });
+  };
+  useEffect(() => {
+    refreshRelayCookies();
+  }, [desktopRelay, relayDomains.join(",")]);
+  const relayDomainRows = useMemo(() => {
+    const map = new Map<string, { domain: string; cookieCount: number; autoReuse: boolean }>();
+    for (const d of relayDomains) {
+      map.set(d, { domain: d, cookieCount: 0, autoReuse: true });
+    }
+    for (const c of relayCookies) {
+      const existing = map.get(c.domain);
+      if (existing) existing.cookieCount = c.cookieCount;
+      else map.set(c.domain, { domain: c.domain, cookieCount: c.cookieCount, autoReuse: false });
+    }
+    return [...map.values()].sort((a, b) => Number(b.autoReuse) - Number(a.autoReuse) || a.domain.localeCompare(b.domain));
+  }, [relayDomains, relayCookies]);
+  const handleClearRelayDomain = async (domain: string) => {
+    setClearingDomain(domain);
+    try {
+      await clearRelaySessionCookies(domain);
+      const next = removeRelayDomain(domain);
+      onRelayDomainsChange?.(next);
+      refreshRelayCookies();
+      toast({ id: "relay-session-clear", tone: "success", text: t.configRelaySessionClearedToast(domain) });
+    } finally {
+      setClearingDomain(null);
+    }
+  };
   const fileBodyId = useId();
   const browserPathId = useId();
   const costInputId = useId();
@@ -1589,6 +1633,51 @@ export function ConfigSettings({
                     </>
                   )}
               </>
+            )}
+            {desktopRelay && (
+              <div class="setting config-relay-session">
+                <div class="config-browser-attach-head">
+                  <div class="setting-copy">
+                    <h3>{t.configRelaySessionTitle}</h3>
+                    <p>{t.configRelaySessionDesc}</p>
+                  </div>
+                  <div class="config-browser-attach-actions">
+                    {onOpenCookieImport && (
+                      <button type="button" class="btn btn-sm" onClick={() => onOpenCookieImport(undefined)}>
+                        <Icon name="Key" size={14} />
+                        {t.configRelaySessionImportBtn}
+                      </button>
+                    )}
+                    <button type="button" class="btn btn-sm" onClick={() => openDesktopRelay()}>
+                      <Icon name="Globe" size={14} />
+                      {t.configRelaySessionOpenBtn}
+                    </button>
+                  </div>
+                </div>
+                {relayDomainRows.length === 0 ? (
+                  <p class="config-relay-empty">{t.configRelaySessionEmpty}</p>
+                ) : (
+                  <ul class="config-relay-domains">
+                    {relayDomainRows.map((entry) => (
+                      <li key={entry.domain} class="config-relay-domain-row">
+                        <span class="config-relay-domain-name">{entry.domain}</span>
+                        <span class="config-relay-domain-meta">
+                          {entry.autoReuse && <span class="config-relay-tag">{t.configRelaySessionAutoTag}</span>}
+                          {entry.cookieCount > 0 && <span class="config-relay-count">{t.cookieImportCookieCount(entry.cookieCount)}</span>}
+                        </span>
+                        <button
+                          type="button"
+                          class="text-link config-relay-clear"
+                          disabled={clearingDomain === entry.domain}
+                          onClick={() => void handleClearRelayDomain(entry.domain)}
+                        >
+                          {t.configRelaySessionClearBtn}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             )}
             <div class="setting">
               <div class="setting-copy">

@@ -12,6 +12,7 @@ import type { ItemResult, JobOptions, JobSettings } from "../api/types.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { isBrowserMissing, isSiteRefusal, itemErrorText, persistenceText } from "../i18n/errors.ts";
 import { isDesktopRelayAvailable } from "../lib/page-capture.ts";
+import { extractBaseDomain } from "../lib/relay-session.ts";
 import { counts, isFailed, isStopped, presetOf, submissionLabel, type ConvJob, type LabelWords } from "../lib/conversions.ts";
 import { costState, fmtUsd, itemCost, itemCostPhase, totalCost, totalCostPhase, type CostState } from "../lib/cost.ts";
 import { basename, displayName, fmtBytes, fmtDateTime, fmtDay, localeTag, readable, timestampMs } from "../lib/format.ts";
@@ -56,6 +57,7 @@ export interface ItemActionsApi {
   openModels(): void;
   openConfig?: () => void;
   openRelay?: (url: string) => void;
+  openCookieImport?: (domain?: string) => void;
 }
 
 export interface JobActionsApi {
@@ -546,28 +548,36 @@ export function itemActs(ctx: InspectorContext, item: SessionItem, actions: Item
   else if (retryable && !noModel && !noBrowser && !canRelay && !imageOnly)
     shown.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", primary: true, disabled: busy, busy, run: () => actions.retry(item) });
   if (canRelay && actions.openRelay) {
-    shown.push({ key: "relay", label: t.openRelayAction, primary: true, run: () => actions.openRelay?.(item.name) });
+    shown.push({ key: "relay", label: t.openRelayAction, icon: "Globe", primary: true, run: () => actions.openRelay?.(item.name) });
     if (retryable) {
       more.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", disabled: busy, busy, run: () => actions.retry(item) });
     }
+    if (actions.openCookieImport) {
+      more.push({
+        key: "cookie-import",
+        label: t.importCookiesAction,
+        icon: "Key",
+        run: () => actions.openCookieImport?.(extractBaseDomain(item.name) ?? undefined),
+      });
+    }
   }
   if (noBrowser && retryable && ctx.browserSettings && actions.openConfig) {
-    shown.push({ key: "browser", label: t.setupBrowserAction, primary: true, run: actions.openConfig });
+    shown.push({ key: "browser", label: t.setupBrowserAction, icon: "Globe", primary: true, run: actions.openConfig });
     more.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", disabled: busy, busy, run: () => actions.retry(item) });
   } else if (noBrowser && retryable) {
     shown.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", primary: true, disabled: busy, busy, run: () => actions.retry(item) });
   }
   if (siteRefusal && ctx.browserSettings && actions.openConfig) {
-    more.push({ key: "live-browser", label: t.useLiveBrowserAction, run: actions.openConfig });
+    more.push({ key: "live-browser", label: t.useLiveBrowserAction, icon: "PlugsConnected", run: actions.openConfig });
   }
   if (noModel && retryable && ctx.admin) {
-    shown.push({ key: "models", label: t.addModelAction, primary: true, run: actions.openModels });
+    shown.push({ key: "models", label: t.addModelAction, icon: "Cpu", primary: true, run: actions.openModels });
     more.push({ key: "plain", label: t.retryPlain, icon: "ArrowCounterClockwise", disabled: busy, run: () => actions.retryPlain(item) });
   } else if (noModel && retryable) shown.push({ key: "plain", label: t.retryPlain, icon: "ArrowCounterClockwise", primary: true, disabled: busy, run: () => actions.retryPlain(item) });
-  if (imageOnly && retryable) shown.push({ key: "ocr", label: t.enableOcr, primary: true, disabled: busy, run: () => actions.retryWithOcr(item) });
+  if (imageOnly && retryable) shown.push({ key: "ocr", label: t.enableOcr, icon: "Scan", primary: true, disabled: busy, run: () => actions.retryWithOcr(item) });
   // Enhance with LLM and Run again are Re-convert…, whose options start from this item's (LLM one switch there).
   if (item.status !== "running" && item.status !== "queued")
-    more.push({ key: "reconvert", label: t.reconvert, title: t.reconvertItemTitle, icon: "ArrowCounterClockwise", disabled: busy, run: () => actions.reconvert(item) });
+    more.push({ key: "reconvert", label: t.reconvert, title: t.reconvertItemTitle, icon: "Sliders", disabled: busy, run: () => actions.reconvert(item) });
   const danger: MenuDanger | null =
     item.status !== "running" && item.status !== "queued"
       ? {

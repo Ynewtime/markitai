@@ -908,10 +908,14 @@ main:focus {
 /* ------------------------------------------------------------- pages */
 
 .page {
+  --page-x: clamp(20px, 3vw, 40px);
   width: 100%;
   max-width: 1280px;
   margin: 0 auto;
-  padding: 28px clamp(20px, 3vw, 40px) 64px;
+  padding: 14px var(--page-x) 64px;
+}
+.page.conversions {
+  padding-top: 0;
 }
 .page-head {
   display: flex;
@@ -995,9 +999,22 @@ main:focus {
   overflow: hidden;
 }
 .recent-side {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
   color: var(--text-3);
+  white-space: nowrap;
+}
+.recent-failed {
+  color: var(--err);
+}
+.recent-time {
+  min-width: 92px;
+  text-align: right;
 }
 
 /* ------------------------------------------------------------ notes */
@@ -1330,13 +1347,28 @@ main:focus {
 
 /* ------------------------------------------------------ conversions */
 
+.conv-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  margin-inline: calc(var(--page-x) * -1);
+  padding: 14px var(--page-x) 12px;
+  background: var(--bg);
+}
+.conv-sticky.has-items {
+  border-bottom: 1px solid var(--hairline-strong);
+}
 .conv-head {
-  align-items: center;
+  align-items: flex-start;
   justify-content: flex-start;
   column-gap: 8px;
 }
 .conv-head .conv-title {
   margin-right: auto;
+}
+.conv-head .head-actions,
+.conv-head .head-stop {
+  margin-top: 2px;
 }
 .conv-summary {
   display: flex;
@@ -1352,7 +1384,7 @@ main:focus {
   flex-wrap: wrap;
   align-items: center;
   gap: 10px 12px;
-  margin-bottom: 12px;
+  margin-bottom: 0;
 }
 .toolbar-toggle-groups {
   display: inline-flex;
@@ -1374,10 +1406,14 @@ main:focus {
   background: var(--sel);
   color: var(--text-1);
 }
-/* the status sentence and the filters were one 16px step apart: the head gets
-   the room a page title has above its first section */
-.conv-head {
-  margin-bottom: 24px;
+.conv-sticky .conv-head {
+  margin-bottom: 18px;
+}
+.conv-sticky:not(.has-items) .conv-head {
+  margin-bottom: 0;
+}
+.conversions .conv-list {
+  border-top: none;
 }
 .search {
   display: flex;
@@ -8684,7 +8720,8 @@ mark.find-hit.is-active {
     grid-template-columns: minmax(0, 1fr);
   }
   .page {
-    padding-inline: clamp(16px, 4vw, 32px);
+    --page-x: clamp(16px, 4vw, 32px);
+    padding-inline: var(--page-x);
   }
 }
 
@@ -8771,6 +8808,20 @@ mark.find-hit.is-active {
   .page {
     padding-top: 20px;
     padding-bottom: 32px;
+  }
+  .page.conversions {
+    padding-top: 0;
+  }
+  .conv-sticky {
+    top: 52px;
+    padding-top: 14px;
+  }
+  .conv-head .head-actions,
+  .conv-head .head-stop {
+    margin-top: 0;
+  }
+  .recent-time {
+    min-width: auto;
   }
   main:has(.settings-index-page) {
     display: flex;
@@ -10688,4 +10739,248 @@ a.btn.config-bookmarklet-link:not(:disabled):not([aria-disabled="true"]):active 
   .upd-sheet .sheet-cli .cli-text {
     font-size: var(--text-xs);
   }
+}
+
+/* ------------------------------------------- cookie import & relay session */
+
+.cookie-dialog {
+  width: min(560px, 100%);
+}
+.cookie-dialog-head-copy {
+  min-width: 0;
+  flex: 1;
+}
+.cookie-dialog-sub {
+  margin-top: 3px;
+  font-size: var(--text-sm);
+  color: var(--text-3);
+  line-height: 1.45;
+}
+.cookie-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.cookie-step {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cookie-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cookie-step-head h3 {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-2);
+}
+.cookie-site-quick {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.cookie-muted {
+  font-size: var(--text-sm);
+  color: var(--text-3);
+}
+.cookie-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+}
+.cookie-profile-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 11px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+}
+.cookie-profile-card:hover:not(:disabled) {
+  background: var(--sel);
+}
+.cookie-profile-card.is-on {
+  border-color: var(--text-1);
+  background: var(--sel-strong);
+}
+.cookie-profile-main {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+.cookie-profile-browser {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-1);
+}
+.cookie-profile-name {
+  font-size: var(--text-xs);
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cookie-profile-account {
+  font-size: var(--text-xs);
+  color: var(--text-3);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cookie-site-search {
+  width: 100%;
+}
+.cookie-site-list {
+  max-height: 216px;
+  overflow-y: auto;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+.cookie-site-list > li + li {
+  border-top: 1px solid var(--hairline);
+}
+.cookie-site-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) ease;
+}
+.cookie-site-row:hover {
+  background: var(--sel);
+}
+.cookie-site-row.is-on {
+  background: var(--checked-wash);
+}
+.cookie-site-row input[type="checkbox"] {
+  accent-color: var(--accent);
+  flex: none;
+}
+.cookie-site-domain {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-ui);
+  color: var(--text-1);
+}
+.cookie-site-count {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+.cookie-reuse-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.cookie-reuse-toggle input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--accent);
+  flex: none;
+}
+.cookie-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--err) 35%, var(--hairline));
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--err) 8%, var(--surface));
+  font-size: var(--text-sm);
+  color: var(--err);
+}
+.cookie-error > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.cookie-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 4px;
+}
+.cookie-summary {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+.config-relay-session {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.config-relay-empty {
+  font-size: var(--text-sm);
+  color: var(--text-3);
+}
+.config-relay-domains {
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+}
+.config-relay-domain-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+}
+.config-relay-domain-row + .config-relay-domain-row {
+  border-top: 1px solid var(--hairline);
+}
+.config-relay-domain-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text-1);
+}
+.config-relay-domain-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.config-relay-tag {
+  padding: 1px 6px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-box);
+  font-size: var(--text-xs);
+  color: var(--text-2);
+}
+.config-relay-count {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+.config-relay-clear {
+  flex: none;
+  font-size: var(--text-xs);
 }

@@ -138,7 +138,7 @@ export function sanitizeCaptureUrl(raw: string): string | null {
 /** Send a structured message to the native Desktop shell across macOS, Linux and Windows.
  * Prefers the platform preload bridge (`window.__mwPost`), which handles each WebView's
  * wire format (object on macOS WKWebView, JSON string on WebKitGTK Linux and WebView2 Windows). */
-function postDesktopMessage(method: string, args: unknown[]): boolean {
+export function postDesktopMessage(method: string, args: unknown[]): boolean {
   try {
     const win = window as unknown as {
       __mwPost?: (method: string, args: unknown[]) => void;
@@ -165,12 +165,22 @@ function postDesktopMessage(method: string, args: unknown[]): boolean {
   return false;
 }
 
-/** Ask the native Desktop shell to open the interactive browser relay window at `url`. */
-export function openDesktopRelay(rawUrl: string): boolean {
-  if (!rawUrl || rawUrl.includes("REDACTED")) return false;
+/** Ask the native Desktop shell to open the embedded right-side browser pane (optionally at `rawUrl`). */
+export function openDesktopRelay(rawUrl?: string): boolean {
+  if (!isDesktopRelayAvailable()) return false;
+  if (!rawUrl || !rawUrl.trim()) {
+    return postDesktopMessage("OpenRelay", [""]);
+  }
+  if (rawUrl.includes("REDACTED")) return false;
   const url = sanitizeCaptureUrl(rawUrl);
-  if (!url || !isDesktopRelayAvailable()) return false;
+  if (!url) return false;
   return postDesktopMessage("OpenRelay", [url]);
+}
+
+/** Close the embedded right-side browser pane in the native Desktop shell. */
+export function closeDesktopRelay(): boolean {
+  if (!isDesktopRelayAvailable()) return false;
+  return postDesktopMessage("CloseRelay", []);
 }
 
 /** Bring the native Desktop shell window to the foreground (no-op in ordinary browsers). */

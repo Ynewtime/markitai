@@ -1,0 +1,236 @@
+#import "mw_macos.h"
+#import <CommonCrypto/CommonCryptor.h>
+#import <CommonCrypto/CommonDigest.h>
+#include <assert.h>
+#include <sqlite3.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Synthetic test helper: encrypts `plaintext` with Chromium macOS v10 AES-128-CBC
+ * (16-space IV), optionally prepending SHA-256(hostKey) for Chromium DB v24+. */
+static NSData *encrypt_v10(NSString *plaintext, NSString *hostKey, NSData *aesKey, BOOL includeV24Prefix) {
+    NSMutableData *payload = [NSMutableData data];
+    if (includeV24Prefix) {
+        const char *hk = hostKey.UTF8String;
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(hk, (CC_LONG)strlen(hk), digest);
+        [payload appendBytes:digest length:sizeof(digest)];
+    }
+    NSData *plainBytes = [plaintext dataUsingEncoding:NSUTF8StringEncoding];
+    [payload appendData:plainBytes];
+
+    uint8_t iv[kCCBlockSizeAES128];
+    memset(iv, ' ', sizeof(iv));
+
+    size_t outCap = payload.length + kCCBlockSizeAES128;
+    uint8_t *buf = (uint8_t *)calloc(1, outCap);
+    size_t outLen = 0;
+    CCCryptorStatus st = CCCrypt(
+        kCCEncrypt,
+        kCCAlgorithmAES128,
+        kCCOptionPKCS7Padding,
+        aesKey.bytes,
+        kCCKeySizeAES128,
+        iv,
+        payload.bytes,
+        payload.length,
+        buf,
+        outCap,
+        &outLen
+    );
+    assert(st == kCCSuccess);
+
+    NSMutableData *wrapped = [NSMutableData dataWithBytes:"v10" length:3];
+    [wrapped appendBytes:buf length:outLen];
+    free(buf);
+    return wrapped;
+}
+
+static void create_synthetic_cookie_db(NSString *dbPath, NSData *aesKey) {
+    sqlite3 *db = NULL;
+    assert(sqlite3_open(dbPath.UTF8String, &db) == SQLITE_OK);
+    const char *schema =
+        "PRAGMA journal_mode=WAL;"
+        "CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);"
+        "INSERT INTO meta(key, value) VALUES ('version', '24');"
+        "CREATE TABLE cookies("
+        "  host_key TEXT NOT NULL,"
+        "  name TEXT NOT NULL,"
+        "  value TEXT NOT NULL,"
+        "  encrypted_value BLOB NOT NULL,"
+        "  path TEXT NOT NULL,"
+        "  expires_utc INTEGER NOT NULL,"
+        "  is_secure INTEGER NOT NULL,"
+        "  is_httponly INTEGER NOT NULL,"
+        "  has_expires INTEGER NOT NULL,"
+        "  samesite INTEGER NOT NULL"
+        ");";
+    assert(sqlite3_exec(db, schema, NULL, NULL, NULL) == SQLITE_OK);
+
+    int64_t futureUs = ((int64_t)[[NSDate date] timeIntervalSince1970] + 86400LL + 11644473600LL) * 1000000LL;
+    int64_t expiredUs = ((int64_t)[[NSDate date] timeIntervalSince1970] - 86400LL + 11644473600LL) * 1000000LL;
+
+    NSData *encSess = encrypt_v10(@"sess_synthetic_value_123", @".bilibili.com", aesKey, YES);
+    NSData *encBuvid = encrypt_v10(@"buvid_synthetic_456", @"www.bilibili.com", aesKey, YES);
+    NSData *encBadHash = encrypt_v10(@"tampered_value", @"evil.example", aesKey, YES);
+    NSData *encOther = encrypt_v10(@"other_site_tok", @".example.org", aesKey, YES);
+
+    const char *ins =
+        "INSERT INTO cookies VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);";
+    sqlite3_stmt *stmt = NULL;
+
+    /* Row 1: valid encrypted v24 cookie on .bilibili.com */
+    assert(sqlite3_prepare_v2(db, ins, -1, &stmt, NULL) == SQLITE_OK);
+    sqlite3_bind_text(stmt, 1, ".bilibili.com", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, "SESSDATA", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 3, "", -1, SQLITE_STATIC);
+    sqlite3_bind_blob(stmt, 4, encSess.bytes, (int)encSess.length, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, "/", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 6, futureUs);
+    sqlite3_bind_int(stmt, 7, 1);
+    sqlite3_bind_int(stmt, 8, 1);
+    sqlite3_bind_int(stmt, 9, 1);
+    sqlite3_bind_int(stmt, 10, 1);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    /* Row 2: valid encrypted v24 cookie on www.bilibili.com */
+    assert(sqlite3_prepare_v2(db, ins, -1, &stmt, NULL) == SQLITE_OK);
+    sqlite3_bind_text(stmt, 1, "www.bilibili.com", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, "buvid3", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 3, "", -1, SQLITE_STATIC);
+    sqlite3_bind_blob(stmt, 4, encBuvid.bytes, (int)encBuvid.length, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, "/", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 6, futureUs);
+    sqlite3_bind_int(stmt, 7, 1);
+    sqlite3_bind_int(stmt, 8, 0);
+    sqlite3_bind_int(stmt, 9, 1);
+    sqlite3_bind_int(stmt, 10, 1);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    /* Row 3: expired cookie on .bilibili.com (must be skipped) */
+    assert(sqlite3_prepare_v2(db, ins, -1, &stmt, NULL) == SQLITE_OK);
+    sqlite3_bind_text(stmt, 1, ".bilibili.com", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, "old_cookie", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 3, "expired_val", -1, SQLITE_STATIC);
+    sqlite3_bind_blob(stmt, 4, "", 0, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 5, "/", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 6, expiredUs);
+    sqlite3_bind_int(stmt, 7, 1);
+    sqlite3_bind_int(stmt, 8, 0);
+    sqlite3_bind_int(stmt, 9, 1);
+    sqlite3_bind_int(stmt, 10, 1);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    /* Row 4: tampered host_key SHA-256 prefix on .bilibili.com (must be rejected) */
+    assert(sqlite3_prepare_v2(db, ins, -1, &stmt, NULL) == SQLITE_OK);
+    sqlite3_bind_text(stmt, 1, ".bilibili.com", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, "tampered", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 3, "", -1, SQLITE_STATIC);
+    sqlite3_bind_blob(stmt, 4, encBadHash.bytes, (int)encBadHash.length, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, "/", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 6, futureUs);
+    sqlite3_bind_int(stmt, 7, 1);
+    sqlite3_bind_int(stmt, 8, 0);
+    sqlite3_bind_int(stmt, 9, 1);
+    sqlite3_bind_int(stmt, 10, 1);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    /* Row 5: unrelated site .example.org (must not be imported when only bilibili.com selected) */
+    assert(sqlite3_prepare_v2(db, ins, -1, &stmt, NULL) == SQLITE_OK);
+    sqlite3_bind_text(stmt, 1, ".example.org", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, "other", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 3, "", -1, SQLITE_STATIC);
+    sqlite3_bind_blob(stmt, 4, encOther.bytes, (int)encOther.length, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, "/", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 6, futureUs);
+    sqlite3_bind_int(stmt, 7, 1);
+    sqlite3_bind_int(stmt, 8, 0);
+    sqlite3_bind_int(stmt, 9, 1);
+    sqlite3_bind_int(stmt, 10, 1);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    sqlite3_close(db);
+}
+
+int main(void) {
+    @autoreleasepool {
+        /* 1. Domain grouping & matching */
+        assert([mw_cookie_base_domain(@".bilibili.com") isEqualToString:@"bilibili.com"]);
+        assert([mw_cookie_base_domain(@"passport.bilibili.com") isEqualToString:@"bilibili.com"]);
+        assert([mw_cookie_base_domain(@"mp.weixin.qq.com") isEqualToString:@"qq.com"]);
+        assert([mw_cookie_base_domain(@"news.sina.com.cn") isEqualToString:@"sina.com.cn"]);
+        assert([mw_cookie_base_domain(@"www.bbc.co.uk") isEqualToString:@"bbc.co.uk"]);
+        assert([mw_cookie_base_domain(@"127.0.0.1") isEqualToString:@"127.0.0.1"]);
+        assert(mw_host_matches_domain(@".bilibili.com", @"bilibili.com"));
+        assert(mw_host_matches_domain(@"api.bilibili.com", @"bilibili.com"));
+        assert(!mw_host_matches_domain(@"notbilibili.com", @"bilibili.com"));
+
+        /* 2. PBKDF2-SHA1 key derivation + AES-128-CBC v10 + v24 host-hash decryption */
+        NSData *pw = [@"synthetic-safe-storage-passphrase" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *key = mw_chrome_derive_aes_key(pw);
+        assert(key != nil && key.length == 16);
+
+        NSData *encV24 = encrypt_v10(@"hello-v24-cookie", @".bilibili.com", key, YES);
+        NSData *decV24 = mw_chrome_decrypt_cookie_value(encV24, @".bilibili.com", key, 24);
+        assert(decV24 != nil);
+        assert([[[NSString alloc] initWithData:decV24 encoding:NSUTF8StringEncoding] isEqualToString:@"hello-v24-cookie"]);
+
+        /* Mismatched host_key on v24 must fail strictly */
+        NSData *badV24 = mw_chrome_decrypt_cookie_value(encV24, @".other.com", key, 24);
+        assert(badV24 == nil);
+
+        /* Legacy v23 (no SHA-256 prefix) still decrypts cleanly */
+        NSData *encV23 = encrypt_v10(@"hello-v23-cookie", @".bilibili.com", key, NO);
+        NSData *decV23 = mw_chrome_decrypt_cookie_value(encV23, @".bilibili.com", key, 23);
+        assert(decV23 != nil);
+        assert([[[NSString alloc] initWithData:decV23 encoding:NSUTF8StringEncoding] isEqualToString:@"hello-v23-cookie"]);
+
+        /* 3. Synthetic Application Support profile & site discovery + traversal defense */
+        NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                          [NSString stringWithFormat:@"mw-cookies-test-%@", [[NSUUID UUID] UUIDString]]];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *chromeDir = [root stringByAppendingPathComponent:@"Google/Chrome"];
+        NSString *profDir = [chromeDir stringByAppendingPathComponent:@"Profile 1"];
+        assert([fm createDirectoryAtPath:profDir withIntermediateDirectories:YES attributes:nil error:nil]);
+
+        NSString *localState = @"{\"profile\":{\"info_cache\":{\"Profile 1\":{\"name\":\"Work\",\"user_name\":\"work@example.test\"}}}}";
+        assert([[localState dataUsingEncoding:NSUTF8StringEncoding]
+                writeToFile:[chromeDir stringByAppendingPathComponent:@"Local State"]
+                atomically:YES]);
+
+        create_synthetic_cookie_db([profDir stringByAppendingPathComponent:@"Cookies"], key);
+
+        NSDictionary *profRes = mw_chrome_list_profiles_in(root);
+        assert([profRes[@"ok"] boolValue]);
+        NSArray *profiles = profRes[@"profiles"];
+        assert(profiles.count == 1);
+        assert([profiles[0][@"id"] isEqualToString:@"chrome::Profile 1"]);
+        assert([profiles[0][@"profileName"] isEqualToString:@"Work"]);
+        assert([profiles[0][@"browserName"] isEqualToString:@"Google Chrome"]);
+
+        /* Path traversal profile IDs must be rejected */
+        NSDictionary *travRes = mw_chrome_list_sites_in(root, @"chrome::../Profile 1");
+        assert(![travRes[@"ok"] boolValue]);
+        NSDictionary *unknownBrowser = mw_chrome_list_sites_in(root, @"safari::Default");
+        assert(![unknownBrowser[@"ok"] boolValue]);
+
+        /* Site listing groups subdomains, excludes expired rows, requires no Keychain */
+        NSDictionary *sitesRes = mw_chrome_list_sites_in(root, @"chrome::Profile 1");
+        assert([sitesRes[@"ok"] boolValue]);
+        NSArray *sites = sitesRes[@"sites"];
+        assert(sites.count == 2);
+        assert([sites[0][@"domain"] isEqualToString:@"bilibili.com"]);
+        assert([sites[0][@"cookieCount"] integerValue] == 3); /* SESSDATA + buvid3 + tampered (all non-expired) */
+        assert([sites[1][@"domain"] isEqualToString:@"example.org"]);
+        assert([sites[1][@"cookieCount"] integerValue] == 1);
+
+        [fm removeItemAtPath:root error:nil];
+        printf("mw_macos_cookies_test: all assertions passed\n");
+    }
+    return 0;
+}

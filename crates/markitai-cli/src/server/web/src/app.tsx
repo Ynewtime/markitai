@@ -8,6 +8,7 @@ import { EventStream, ReconnectBackoff } from "./api/events.ts";
 import { confirmTokenPersistence, onTokenRotated, setToken } from "./api/token.ts";
 import type { Capabilities, ConvertDefaultsView, JobOptions } from "./api/types.ts";
 import { CloudflareDialog } from "./components/cloudflare-dialog.tsx";
+import { CookieImportDialog } from "./components/cookie-import-dialog.tsx";
 import { ConvertPage } from "./components/convert-page.tsx";
 import { DropOverlay } from "./components/drop-overlay.tsx";
 import { MAX_NOTES, NoticeStack, type Note } from "./components/notes.tsx";
@@ -44,6 +45,7 @@ import { hasUnsaved } from "./lib/unsaved.ts";
 import { checkText, checkTitle, notesFor } from "./lib/update.ts";
 import { hasDesktopUpdateBridge, resolveDesktopUpdateEvent, triggerDesktopCheck, triggerDesktopInstall, triggerDesktopRestart } from "./lib/desktop-update.ts";
 import { focusDesktopWindow, isDesktopRelayAvailable, openDesktopRelay, packageCapturedHtml, parseCapturePayload } from "./lib/page-capture.ts";
+import { addRelayDomains, extractBaseDomain, matchesRelayDomain, readRelayDomains, silentRelayCapture } from "./lib/relay-session.ts";
 import { parseUrls } from "./lib/urls.ts";
 
 const DEFAULT_DOCS = "https://markitai.dev";
@@ -458,25 +460,74 @@ export function App() {
   }, [announce, t.submitCancelled]);
   useEffect(() => () => controllers.current.forEach((controller) => controller.abort()), []);
 
+  const [relayDomains, setRelayDomains] = useState<string[]>(readRelayDomains);
+  const relayDomainsRef = useRef(relayDomains);
+  relayDomainsRef.current = relayDomains;
+  const [cookieImport, setCookieImport] = useState<{ domain?: string } | null>(null);
+
   const sending = useRef(false);
   const send = useCallback(
     async (files: File[], list: string[], label: string | null = null) => {
       if (sending.current) return false;
       sending.current = true;
       try {
+        let submitFilesList = files;
+        let submitUrlsList = list;
+
+        // Desktop persistent built-in browser session: silently capture URLs whose domain
+        // was verified in the right-side browser pane or imported from Chrome cookies,
+        // avoiding repeat verification prompts on subsequent conversions.
+        if (isDesktopRelayAvailable() && list.length > 0 && relayDomainsRef.current.length > 0) {
+          const capturedFiles: File[] = [];
+          const remainingUrls: string[] = [];
+          let openedVerifyPane = false;
+          const words = dicts[localeRef.current];
+          for (const rawUrl of list) {
+            if (!matchesRelayDomain(rawUrl, relayDomainsRef.current)) {
+              remainingUrls.push(rawUrl);
+              continue;
+            }
+            const domain = extractBaseDomain(rawUrl) ?? rawUrl;
+            note({ id: "relay-capture", tone: "success", busy: true, line: true, text: words.relaySessionCapturingToast(domain) });
+            const res = await silentRelayCapture(rawUrl);
+            if (res.ok && res.html) {
+              const packed = packageCapturedHtml(res.html, res.url, res.title);
+              if (packed) {
+                capturedFiles.push(packed.file);
+                continue;
+              }
+            }
+            if (!res.ok && res.reason === "verification_required") {
+              if (!openedVerifyPane) {
+                openedVerifyPane = true;
+                openDesktopRelay(rawUrl);
+              }
+              note({ id: "relay-verify", tone: "warning", text: words.relaySessionVerifyToast(domain) });
+              continue;
+            }
+            remainingUrls.push(rawUrl);
+          }
+          dismiss("relay-capture");
+          submitFilesList = [...files, ...capturedFiles];
+          submitUrlsList = remainingUrls;
+          if (submitFilesList.length === 0 && submitUrlsList.length === 0) {
+            return false;
+          }
+        }
+
         const authorized = await authorize(sendOptionsRef.current, [
-          ...files.map((file) => ({ name: file.name, kind: "file" as const })),
-          ...list.map((name) => ({ name, kind: "url" as const })),
+          ...submitFilesList.map((file) => ({ name: file.name, kind: "file" as const })),
+          ...submitUrlsList.map((name) => ({ name, kind: "url" as const })),
         ]);
         if (authorized === null) return false;
         const controller = new AbortController();
         controllers.current.add(controller);
         setSubmitting(true);
-        setUpload(files.length ? { loaded: 0, total: 0 } : null);
+        setUpload(submitFilesList.length ? { loaded: 0, total: 0 } : null);
         let last = 0;
         const submitted = await conversionsRef.current.submit(
-          files,
-          list,
+          submitFilesList,
+          submitUrlsList,
           authorized,
           {
             signal: controller.signal,
@@ -516,7 +567,7 @@ export function App() {
         sending.current = false;
       }
     },
-    [authorize, updateList],
+    [authorize, updateList, note, dismiss],
   );
 
   // The model went away since the page last asked: show the real state.
@@ -597,16 +648,40 @@ export function App() {
     return false;
   }, [navigate]);
 
-  // Desktop native relay window: stage the captured HTML into the Convert queue
+  // Desktop native relay pane: stage the captured HTML into the Convert queue
   // instead of auto-submitting, so private logged-in content is never sent to a
-  // cloud LLM without explicit user confirmation.
+  // cloud LLM without explicit user confirmation. Also remember the verified site
+  // domain so subsequent conversions can reuse the persistent built-in session.
   useEffect(() => {
     if (!isDesktopRelayAvailable()) return;
     const onDesktopCapture = (event: Event) => {
-      stageCapturedPage((event as CustomEvent<unknown>).detail, false, true);
+      const detail = (event as CustomEvent<unknown>).detail;
+      const ok = stageCapturedPage(detail, false, true);
+      if (ok) {
+        const parsed = parseCapturePayload(detail, false);
+        const domain = parsed ? extractBaseDomain(parsed.url) : null;
+        if (domain) setRelayDomains(addRelayDomains([domain]));
+      }
+    };
+    const onOpenCookieImport = (event: Event) => {
+      const detail = (event as CustomEvent<{ domain?: unknown } | null>).detail;
+      const domain = typeof detail?.domain === "string" && detail.domain.trim() ? detail.domain.trim() : undefined;
+      setCookieImport({ domain });
+    };
+    const onRelayPane = (event: Event) => {
+      const detail = (event as CustomEvent<{ open?: unknown } | null>).detail;
+      const open = detail?.open === true;
+      document.documentElement.toggleAttribute("data-relay-open", open);
     };
     window.addEventListener("markitai:desktop-capture", onDesktopCapture);
-    return () => window.removeEventListener("markitai:desktop-capture", onDesktopCapture);
+    window.addEventListener("markitai:open-cookie-import", onOpenCookieImport);
+    window.addEventListener("markitai:relay-pane", onRelayPane);
+    return () => {
+      window.removeEventListener("markitai:desktop-capture", onDesktopCapture);
+      window.removeEventListener("markitai:open-cookie-import", onOpenCookieImport);
+      window.removeEventListener("markitai:relay-pane", onRelayPane);
+      document.documentElement.removeAttribute("data-relay-open");
+    };
   }, [stageCapturedPage]);
 
   // Scoped Clip Inbox (v1.34): subscribe to lightweight `{ id }` notifications over SSE,
@@ -800,13 +875,37 @@ export function App() {
   const savedOptions = (item: SessionItem): JobOptions => publicOptions(item.options ?? conversionsRef.current.jobs[item.jobId]?.options ?? optionsRef.current);
   const retry = useCallback(
     async (item: SessionItem, override?: JobOptions) => {
+      if (
+        !override &&
+        item.kind === "url" &&
+        isDesktopRelayAvailable() &&
+        matchesRelayDomain(item.name, relayDomainsRef.current)
+      ) {
+        const domain = extractBaseDomain(item.name) ?? item.name;
+        const words = dicts[localeRef.current];
+        note({ id: "relay-capture", tone: "success", busy: true, line: true, text: words.relaySessionCapturingToast(domain) });
+        const res = await silentRelayCapture(item.name);
+        dismiss("relay-capture");
+        if (res.ok && res.html) {
+          const packed = packageCapturedHtml(res.html, res.url, res.title);
+          if (packed) {
+            await send([packed.file], []);
+            return;
+          }
+        }
+        if (!res.ok && res.reason === "verification_required") {
+          openDesktopRelay(item.name);
+          note({ id: "relay-verify", tone: "warning", text: words.relaySessionVerifyToast(domain) });
+          return;
+        }
+      }
       const next = retryOptions(item, override ?? savedOptions(item));
       const authorized = await authorize(next, [{ name: item.name, kind: item.kind }], true);
       if (authorized === null) return;
       const error = await requestItem(item, () => conversionsRef.current.retry(item, authorized), dicts[localeRef.current].retryFailed);
       if (error === null) announce(dicts[localeRef.current].retryAria(item.name));
     },
-    [authorize, requestItem, announce],
+    [authorize, requestItem, announce, send, note, dismiss],
   );
   const itemArchive = (item: SessionItem): (() => void) | null => {
     const name = `${basename(item.output ?? item.name).replace(/\.llm\.md$/i, "").replace(/\.md$/i, "") || "markitai"}.zip`;
@@ -854,6 +953,9 @@ export function App() {
     openConfig: () => navigate({ view: "settings", section: "config" }),
     openRelay: (url: string) => {
       openDesktopRelay(url);
+    },
+    openCookieImport: (domain?: string) => {
+      setCookieImport({ domain });
     },
   };
 
@@ -1581,6 +1683,9 @@ export function App() {
               retentionEditable={caps?.implementation === "rust"}
               browserEditable={role === "admin" && features?.browser_settings === true}
               clipInbox={role === "admin" && features?.clip_inbox === true}
+              relayDomains={relayDomains}
+              onRelayDomainsChange={setRelayDomains}
+              onOpenCookieImport={(domain) => setCookieImport({ domain })}
               updateCheck={
                 role !== "admin"
                   ? null
@@ -1742,10 +1847,33 @@ export function App() {
           }}
         />
       )}
+      {cookieImport !== null && (
+        <CookieImportDialog
+          t={t}
+          initialDomain={cookieImport.domain}
+          canOpenFullDiskAccess={role === "admin" && features?.browser_settings === true}
+          onClose={() => setCookieImport(null)}
+          onImported={({ domains, importedCount, autoReuseEnabled }) => {
+            if (autoReuseEnabled && domains.length > 0) {
+              setRelayDomains(readRelayDomains());
+            }
+            const words = dicts[localeRef.current];
+            if (importedCount > 0) {
+              note({
+                id: "cookie-import-done",
+                tone: "success",
+                text: words.cookieImportSuccessToast(domains.join(", "), importedCount),
+              });
+            } else {
+              note({ id: "cookie-import-done", tone: "warning", text: words.cookieImportEmptyToast });
+            }
+          }}
+        />
+      )}
       <NoticeStack label={t.notificationsLabel} closeLabel={t.dismiss} detailsLabel={t.toastDetails} lead={t.toastLead} notes={stack} onDismiss={dismiss} />
       <DropOverlay
         label={t.dropToConvert}
-        suspended={tokenOpen || cloudflare.pending !== null || route.view === "settings" || (route.view === "jobs" && listState.selected !== null)}
+        suspended={tokenOpen || cookieImport !== null || cloudflare.pending !== null || route.view === "settings" || (route.view === "jobs" && listState.selected !== null)}
         limit={maxItems}
         onFiles={(files) => submitFiles(files)}
         onFolder={submitWalked}

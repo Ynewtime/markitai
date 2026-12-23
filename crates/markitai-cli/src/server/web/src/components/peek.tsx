@@ -393,7 +393,7 @@ export function Peek(props: PeekProps) {
           <button
             key={act.key}
             type="button"
-            class={act.primary ? "btn btn-primary" : "btn"}
+            class="btn"
             title={act.title}
             disabled={act.disabled}
             aria-busy={act.busy || undefined}

@@ -105,7 +105,7 @@ markitai config set fetch.remote_consent always   # 1.x 默认就有的远程回
 |------|-------------|----------|
 | 掘金、CSDN、简书、博客园、SegmentFault、少数派、36氪、虎嗅、InfoQ、V2EX、dev.to、GitHub、HN、微博文章 | 静态抓取可用 | 内置[站点提取器](../html.md#reading-sites)自动清理正文 |
 | 微信公众号（`mp.weixin.qq.com`）、开源中国、语雀、公开 Notion | 本机浏览器可用 | 安装 Chrome 后由 `auto` 自动切换 |
-| 知乎、豆瓣、B站专栏/图文、今日头条、Reddit、Quora、Stack Overflow、Hashnode、Medium | 被拒（反爬/验证码/登录墙） | 在 CLI 使用 `--attach fallback`，或在「设置 → 配置」开启「复用本机已登录浏览器」（`fetch.playwright.attach: "fallback"`，配合 Chrome 144+/Edge 的 `chrome://inspect/#remote-debugging`）、在 macOS 桌面端点击「在内置窗口打开并提取」、使用「设置 → 配置」里的零安装书签小工具（支持 Safari/Firefox/任意浏览器），或在浏览器中保存 HTML（非 MHTML）后本地转换，或在 `fetch.playwright.cookies` 中配置自己的登录 cookie 并配合 `-s playwright`（cookie 绝不会发给静态 HTTP 或远程服务） |
+| 知乎、豆瓣、B站专栏/图文、今日头条、Reddit、Quora、Stack Overflow、Hashnode、Medium | 被拒（反爬/验证码/登录墙） | 在 CLI 使用 `--attach fallback`，或在「设置 → 配置」开启「复用本机已登录浏览器」（`fetch.playwright.attach: "fallback"`，配合 Chrome 144+/Edge 的 `chrome://inspect/#remote-debugging`）、在 macOS 桌面端点击「在右侧窗口打开并提取」或从本机 Chrome/Edge/Brave/Arc Profile 按站点导入 Cookie（后续转换自动复用内置持久会话）、使用「设置 → 配置」里的零安装书签小工具（支持 Safari/Firefox/任意浏览器），或在浏览器中保存 HTML（非 MHTML）后本地转换，或在 `fetch.playwright.cookies` 中配置自己的登录 cookie 并配合 `-s playwright`（cookie 绝不会发给静态 HTTP 或远程服务） |
 
 ## 配置 {#configuration}
 
@@ -158,7 +158,7 @@ markitai config set fetch.remote_consent always   # 1.x 默认就有的远程回
 | `session_ttl_seconds` | `600` | 持久会话保留时长（60–7200） |
 | `attach` | `"off"` | `"off"`、`"fallback"` 或 `"always"`：通过 `DevToolsActivePort`（`chrome://inspect/#remote-debugging`）直连正在运行的本机 Chrome/Edge/Brave/Arc，直接复用已登录会话与已打开标签页（无需导出 Cookie，也不会触发 macOS「App 管理」弹窗；在 macOS `Markitai.app` 中读取浏览器 `DevToolsActivePort` 需授予「完全磁盘访问权限」，版本更新后若系统设置中的开关仍显示开启，需先关闭再重新开启） |
 
-无头浏览器会话在两次运行之间不保留任何状态；相对地，`fetch.playwright.attach` 会复用你正在运行的浏览器配置，macOS 桌面端内置提取窗口则使用独立持久化的 WebKit 会话。无头浏览器使用的登录 cookie 写在 `fetch.playwright.cookies` 里（[配置](./configuration.md#browser-settings)）；网络代理规则见[代理](./configuration.md#proxies)。
+无头浏览器会话在两次运行之间不保留任何状态；相对地，`fetch.playwright.attach` 会复用你正在运行的浏览器配置，macOS 桌面端右侧嵌入式内置浏览器则使用独立持久化的 WebKit 会话（`WKWebsiteDataStore`），支持一次人工验证或按「选 Profile → 选站点 → 导入」从本机 Chrome/Chromium 导入 Cookie，并在后续转换同站点网页时自动复用会话。无头浏览器使用的登录 cookie 写在 `fetch.playwright.cookies` 里（[配置](./configuration.md#browser-settings)）；网络代理规则见[代理](./configuration.md#proxies)。
 
 ## 静态抓取
 
