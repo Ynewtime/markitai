@@ -165,22 +165,27 @@ export function postDesktopMessage(method: string, args: unknown[]): boolean {
   return false;
 }
 
-/** Ask the native Desktop shell to open the embedded right-side browser pane (optionally at `rawUrl`). */
-export function openDesktopRelay(rawUrl?: string): boolean {
+/** Ask the native Desktop shell to open the embedded right-side browser pane (optionally at `rawUrl`
+ * bound to an explicit `operationId` and `intent`). */
+export function openDesktopRelay(
+  rawUrl?: string,
+  operationId = "",
+  intent: "browse" | "retry" | "stage" = "browse",
+): boolean {
   if (!isDesktopRelayAvailable()) return false;
   if (!rawUrl || !rawUrl.trim()) {
-    return postDesktopMessage("OpenRelay", [""]);
+    return postDesktopMessage("OpenRelay", ["", operationId, intent]);
   }
   if (rawUrl.includes("REDACTED")) return false;
   const url = sanitizeCaptureUrl(rawUrl);
   if (!url) return false;
-  return postDesktopMessage("OpenRelay", [url]);
+  return postDesktopMessage("OpenRelay", [url, operationId, intent]);
 }
 
 /** Close the embedded right-side browser pane in the native Desktop shell. */
-export function closeDesktopRelay(): boolean {
+export function closeDesktopRelay(operationId = ""): boolean {
   if (!isDesktopRelayAvailable()) return false;
-  return postDesktopMessage("CloseRelay", []);
+  return postDesktopMessage("CloseRelay", operationId ? [operationId] : []);
 }
 
 /** Bring the native Desktop shell window to the foreground (no-op in ordinary browsers). */

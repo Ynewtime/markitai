@@ -318,18 +318,38 @@ export async function clearRelaySessionCookies(domain: string): Promise<boolean>
   return raw.ok === true;
 }
 
-export async function silentRelayCapture(rawUrl: string): Promise<SilentCaptureResult> {
+export async function silentRelayCapture(rawUrl: string, signal?: AbortSignal): Promise<SilentCaptureResult> {
   const clean = sanitizeCaptureUrl(rawUrl);
   if (!clean) return { ok: false, url: rawUrl, reason: "invalid_url" };
+  if (signal?.aborted) return { ok: false, url: clean, reason: "cancelled" };
+  if (!isDesktopRelayAvailable() || typeof window === "undefined") {
+    return { ok: false, url: clean, reason: "unavailable" };
+  }
   const id = nextRequestId("cap");
-  const raw = await invokeNativeEvent<Partial<SilentCaptureResult>>(
-    "markitai:silent-capture-result",
-    "SilentRelayCapture",
-    [clean],
-    id,
-    22_000,
-    { ok: false, url: clean, reason: "timeout" },
-  );
+  const raw = await new Promise<Partial<SilentCaptureResult>>((resolve) => {
+    let settled = false;
+    const finish = (value: Partial<SilentCaptureResult>, cancelNative: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("markitai:silent-capture-result", onEvent);
+      signal?.removeEventListener("abort", onAbort);
+      if (cancelNative) postDesktopMessage("CancelSilentRelayCapture", [id]);
+      resolve(value);
+    };
+    const onEvent = (event: Event) => {
+      const detail = (event as CustomEvent<Record<string, unknown> | null>).detail;
+      if (!detail || detail.requestId !== id) return;
+      finish(detail as Partial<SilentCaptureResult>, false);
+    };
+    const onAbort = () => finish({ ok: false, url: clean, reason: "cancelled" }, true);
+    const timer = window.setTimeout(() => finish({ ok: false, url: clean, reason: "timeout" }, true), 24_000);
+    window.addEventListener("markitai:silent-capture-result", onEvent);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (!postDesktopMessage("SilentRelayCapture", [id, clean])) {
+      finish({ ok: false, url: clean, reason: "unavailable" }, false);
+    }
+  });
   return {
     ok: raw.ok === true && typeof raw.html === "string" && raw.html.trim().length > 0,
     url: typeof raw.url === "string" ? raw.url : clean,

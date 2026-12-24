@@ -694,6 +694,8 @@ export const en = {
   relayInPlaceUpdatedToast: (domain: string): string => `Extracted ${domain} via built-in browser, converting in place…`,
   relayInPlaceDoneToast: (domain: string): string => `Converted ${domain} via built-in browser.`,
   relayInPlaceFailedToast: (domain: string, reason: string): string => `Failed to convert ${domain}: ${reason}`,
+  relayTargetChangedToast: "The original task was removed or updated while browsing; the captured page was added to Convert instead.",
+  relayFallbackNewJobToast: (domain: string): string => `This backend cannot update ${domain} in place; converted as a new task using the original options.`,
   cookieImportTitle: "Import cookies from local browser",
   cookieImportDesc: "Imported locally into the built-in browser only.",
   cookieImportStepProfile: "1. Choose browser profile",

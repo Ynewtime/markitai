@@ -243,4 +243,3 @@ test("shouldUseBrowserRetry routes site-refusal or known-domain URLs while respe
   const relayIdx = conversionsPage.indexOf('key: "relay",\n              label: t.openRelayAction');
   assert.ok(retryIdx > 0 && reconvertIdx > retryIdx && relayIdx > reconvertIdx);
 });
-

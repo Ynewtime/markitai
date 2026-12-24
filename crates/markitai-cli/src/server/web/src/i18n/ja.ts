@@ -674,6 +674,8 @@ export const ja: Dict = {
   relayInPlaceUpdatedToast: (domain) => `内蔵ブラウザーで ${domain} を抽出しました。元の項目を再変換しています…`,
   relayInPlaceDoneToast: (domain) => `内蔵ブラウザーで ${domain} の再変換が完了しました`,
   relayInPlaceFailedToast: (domain, reason) => `${domain} の再変換に失敗しました：${reason}`,
+  relayTargetChangedToast: "元の項目が削除または更新されたため、上書きを防いでページを変換画面に追加しました。",
+  relayFallbackNewJobToast: (domain) => `現在のバックエンドは元の項目の更新に対応していないため、元のオプションで ${domain} を新規変換しました。`,
   cookieImportTitle: "ローカルブラウザーから Cookie をインポート",
   cookieImportDesc: "ローカル内蔵ブラウザーにのみ保存され、送信されません。",
   cookieImportStepProfile: "1. ブラウザーのプロファイルを選択",

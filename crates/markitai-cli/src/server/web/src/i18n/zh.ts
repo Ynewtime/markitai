@@ -661,6 +661,8 @@ export const zh: Dict = {
   relayInPlaceUpdatedToast: (domain) => `已通过内置浏览器提取 ${domain}，正在原地重新解析…`,
   relayInPlaceDoneToast: (domain) => `${domain} 已通过内置浏览器重新解析完成`,
   relayInPlaceFailedToast: (domain, reason) => `${domain} 重新解析失败：${reason}`,
+  relayTargetChangedToast: "原任务在提取期间已删除或更新，已将该页面暂存到转换页以防覆盖错误任务。",
+  relayFallbackNewJobToast: (domain) => `当前服务端不支持原地更新，已按原任务选项为 ${domain} 创建新转换任务。`,
   cookieImportTitle: "从本机浏览器导入 Cookie",
   cookieImportDesc: "仅导入到本地内置浏览器，不上传服务端。",
   cookieImportStepProfile: "1. 选择浏览器 Profile",
