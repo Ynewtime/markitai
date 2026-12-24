@@ -402,6 +402,9 @@ fn resolve_locked(job: &Job, item_id: &str) -> ApiResult<Original> {
         None if url && url_unsupported_format(&item.name) => {
             (Kind::None, Some("unsupported_format"))
         }
+        None if url && snapshots::capture_html_too_large(&job.folder, item_id) => {
+            (Kind::None, Some("too_large"))
+        }
         None => (Kind::None, Some("not_kept")),
     };
     Ok(Original {
@@ -687,6 +690,7 @@ fn plan_capture(job: &Job, item_id: &str) -> ApiResult<CapturePlan> {
     if original.stored.is_some()
         || !original.screenshots.is_empty()
         || original.reason == Some("unsupported_format")
+        || original.reason == Some("too_large")
     {
         return Ok(CapturePlan::Existing(Box::new(original)));
     }
@@ -1129,14 +1133,17 @@ fn strip_scriptless_blockers(html: &str) -> std::borrow::Cow<'_, str> {
 fn framed(html: &str, url: Option<&str>) -> String {
     let cleaned = strip_scriptless_blockers(html);
     let html = cleaned.as_ref();
-    let keep_existing_base = url.is_none() && markitai_core::formats::has_base_href(html);
-    let saved = (url.is_none() && !keep_existing_base)
+    // Preserve an explicit `<base href>` carried by the captured or uploaded document
+    // (for example after a redirect), and prefer an authoritative HTTP(S) `saved from url=`
+    // over the original submitted URL when no explicit `<base href>` exists.
+    let keep_existing_base = markitai_core::formats::has_base_href(html);
+    let saved = (!keep_existing_base)
         .then(|| markitai_core::formats::extract_saved_from_url(html))
         .flatten();
     let effective = if keep_existing_base {
         None
     } else {
-        url.or(saved.as_deref())
+        saved.as_deref().or(url)
     };
     let base = match effective {
         Some(url) => format!("<base href=\"{}\" target=\"_blank\">", attribute(url)),
@@ -1653,6 +1660,26 @@ mod tests {
             framed_hyphen
                 .contains(r#"<base href="https://example.test/posts/hello-" target="_blank">"#),
             "trailing hyphen in saved-from URL must not be stripped: {framed_hyphen}"
+        );
+
+        // Redirected browser capture: explicit `<base href>` and `saved from url=` take
+        // precedence over the pre-redirect submitted URL.
+        let redirected_with_base = r#"<!-- saved from url=(0039)https://canonical.example/posts/article --><html><head><base href="https://canonical.example/posts/article"></head><body><p>Hi</p></body></html>"#;
+        let framed_redirected = framed(redirected_with_base, Some("https://short.example/r/1"));
+        assert!(
+            framed_redirected.contains(
+                r#"<base target="_blank"><base href="https://canonical.example/posts/article">"#
+            ),
+            "redirected captured <base href> must not be overridden by pre-redirect URL: {framed_redirected}"
+        );
+        let redirected_saved_only = r#"<!-- saved from url=(0039)https://canonical.example/posts/article --><html><head><title>T</title></head><body><p>Hi</p></body></html>"#;
+        let framed_saved_redirect =
+            framed(redirected_saved_only, Some("https://short.example/r/1"));
+        assert!(
+            framed_saved_redirect.contains(
+                r#"<base href="https://canonical.example/posts/article" target="_blank">"#
+            ),
+            "redirected saved-from URL must win over pre-redirect item URL: {framed_saved_redirect}"
         );
     }
 

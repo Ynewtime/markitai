@@ -77,14 +77,45 @@ fn write(path: &Path, bytes: &[u8]) -> bool {
 /// only beside screenshots: the conversion's own (`screenshots`) or the
 /// compare screenshots kept here.
 pub(super) fn keep(folder: &Path, item_id: &str, capture: &PageCapture, screenshots: bool) {
-    keep_with(folder, item_id, capture, screenshots, false);
+    keep_with(folder, item_id, capture, screenshots, false, false);
+}
+
+/// Keep what a browser-captured HTML retry produced, recording `html_too_large`
+/// when the raw HTML exceeded the Compare snapshot cap so Compare reports
+/// `too_large` instead of triggering an unauthenticated live re-fetch.
+pub(super) fn keep_captured(
+    folder: &Path,
+    item_id: &str,
+    capture: &PageCapture,
+    screenshots: bool,
+    html_too_large: bool,
+) {
+    keep_with(folder, item_id, capture, screenshots, false, html_too_large);
 }
 
 /// Keep an on-demand Compare preview capture (`POST .../original/capture`) in
 /// `folder`. Stored under `.compare.{html,pdf}` so it caches Compare rendering
 /// without entering the item's downloadable Files list or `.zip` archive.
 pub(super) fn keep_compare(folder: &Path, item_id: &str, capture: &PageCapture) {
-    keep_with(folder, item_id, capture, false, true);
+    keep_with(folder, item_id, capture, false, true, false);
+}
+
+/// Whether the item's recorded `capture.json` marks the source HTML as too
+/// large to retain as a Compare snapshot.
+pub(super) fn capture_html_too_large(job: &Path, item_id: &str) -> bool {
+    let Some(path) = kept(job, item_id, |names| &names.capture) else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if bytes.len() as u64 > MAX_CAPTURE {
+        return false;
+    }
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|value| value.get("html_too_large").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 fn keep_with(
@@ -93,6 +124,7 @@ fn keep_with(
     capture: &PageCapture,
     screenshots: bool,
     compare_only: bool,
+    html_too_large: bool,
 ) {
     let Some(names) = names(item_id) else {
         return;
@@ -133,12 +165,15 @@ fn keep_with(
     {
         write(&folder.join(&names.blocks), blocks);
     }
-    if capture.page.is_some() || capture.screenshot.is_some() {
-        let record = json!({
+    if capture.page.is_some() || capture.screenshot.is_some() || html_too_large {
+        let mut record = json!({
             "version": 1,
             "page": capture.page,
             "screenshot": capture.screenshot.as_ref().filter(|_| shown),
         });
+        if html_too_large && let Some(map) = record.as_object_mut() {
+            map.insert("html_too_large".into(), Value::Bool(true));
+        }
         write(
             &folder.join(&names.capture),
             &serde_json::to_vec(&record).unwrap_or_default(),

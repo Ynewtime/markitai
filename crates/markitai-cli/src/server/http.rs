@@ -1371,6 +1371,10 @@ mod error_code_tests {
                 "/api/jobs/{job_id}/items/{item_id}/original",
                 get(super::super::original::descriptor),
             )
+            .route(
+                "/api/jobs/{job_id}/items/{item_id}/original/capture",
+                post(super::super::original::capture_url),
+            )
             .fallback(missing)
             .with_state(state.clone());
         (state, router)
@@ -1613,7 +1617,7 @@ mod error_code_tests {
             ),
         ] {
             let captured = format!(
-                "<!-- saved from url=({:04}){url} -->\n<!doctype html><html><head><base href=\"{url}\"><title>{heading}</title></head><body><article><h1>{heading}</h1><p>{body_text}</p></article></body></html>",
+                "<!-- saved from url=({:04}){url} -->\n<!doctype html><html><head><base href=\"{url}\"><title>{heading}</title><script>window.__AUTH='secret-token-xyz';</script></head><body><form><input type=\"hidden\" name=\"csrf\" value=\"csrf-secret-123\"><textarea name=\"note\">private-draft</textarea></form><article><h1>{heading}</h1><p>{body_text}</p></article></body></html>",
                 url.len()
             );
             let retry_payload = serde_json::to_string(&json!({
@@ -1655,7 +1659,106 @@ mod error_code_tests {
             .await;
             assert_eq!(orig_status, 200, "{orig}");
             assert_eq!(orig["kind"], "html", "{orig}");
+            // P1-06: Saved Compare snapshot must strip scripts and sensitive form values.
+            let snap_path = temp
+                .path()
+                .join(&url_job)
+                .join("snapshots")
+                .join(format!("{item_id}.html"));
+            let snap_html = std::fs::read_to_string(&snap_path).unwrap();
+            assert!(!snap_html.contains("secret-token-xyz"), "{snap_html}");
+            assert!(!snap_html.contains("csrf-secret-123"), "{snap_html}");
+            assert!(!snap_html.contains("private-draft"), "{snap_html}");
+            assert!(snap_html.contains(heading), "{snap_html}");
         }
+
+        // P1-02: screenshot_only cannot be combined with captured_html (422).
+        let (bad_shot, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{url_job}/items/i1/retry"),
+            Some("application/json"),
+            serde_json::to_string(&json!({
+                "operation": "retry",
+                "options": { "preset": "minimal", "screenshot_only": true },
+                "captured_html": "<html><body><p>Hello</p></body></html>"
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(bad_shot, 422);
+
+        // P1-05 (R15): Retrying an item with fewer assets atomically removes stale exclusive assets.
+        let stale_rel = ".markitai/assets/stale-old-image.png";
+        let stale_path = temp.path().join(&url_job).join("out").join(stale_rel);
+        std::fs::create_dir_all(stale_path.parent().unwrap()).unwrap();
+        std::fs::write(&stale_path, b"stale-bytes").unwrap();
+        {
+            let job = _state.jobs.lock().unwrap().get(&url_job).unwrap().clone();
+            let mut data = job.data.lock().unwrap();
+            data.assets
+                .entry("i1".into())
+                .or_default()
+                .push(stale_rel.into());
+        }
+        let (clean_status, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{url_job}/items/i1/retry"),
+            Some("application/json"),
+            serde_json::to_string(&json!({
+                "operation": "retry",
+                "options": { "preset": "minimal", "no_cache": true },
+                "captured_html": "<html><body><article><h1>Updated Without Images</h1><p>Fresh text.</p></article></body></html>"
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(clean_status, 202);
+        let _ = settled(&router, &url_job).await;
+        assert!(
+            !stale_path.exists(),
+            "stale exclusive asset must be removed from out/ on retry"
+        );
+
+        // P1-03 (R14): >10 MiB captured_html converts successfully and marks Compare original
+        // `too_large` so on-demand `/original/capture` never performs an unauthenticated live fetch.
+        let padding = "x".repeat(10 * 1024 * 1024 + 4096);
+        let huge_html = format!(
+            "<!doctype html><html><body><article><h1>Large Captured Page</h1><p>Readable summary.</p><div hidden>{padding}</div></article></body></html>"
+        );
+        let (huge_status, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{url_job}/items/i2/retry"),
+            Some("application/json"),
+            serde_json::to_string(&json!({
+                "operation": "retry",
+                "options": { "preset": "minimal", "no_cache": true },
+                "captured_html": huge_html
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(huge_status, 202);
+        let huge_done = settled(&router, &url_job).await;
+        assert_eq!(huge_done["items"][1]["status"], "done", "{huge_done}");
+        let (orig2_status, orig2) = call(
+            &router,
+            "GET",
+            &format!("/api/jobs/{url_job}/items/i2/original"),
+            &[],
+        )
+        .await;
+        assert_eq!(orig2_status, 200, "{orig2}");
+        assert_eq!(orig2["kind"], "none", "{orig2}");
+        assert_eq!(orig2["reason"], "too_large", "{orig2}");
+        let (cap_status, cap_desc) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{url_job}/items/i2/original/capture"),
+            None,
+            String::new(),
+        )
+        .await;
+        assert_eq!(cap_status, 200, "{cap_desc}");
+        assert_eq!(cap_desc["reason"], "too_large", "{cap_desc}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

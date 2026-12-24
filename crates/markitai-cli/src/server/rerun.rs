@@ -20,14 +20,198 @@ use std::{
     fs,
     io::{self, Read},
     path::Path as FsPath,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
 /// Largest browser-captured HTML accepted on a URL item's in-place retry (50 MiB).
 const MAX_CAPTURED_HTML_BYTES: usize = 50 * 1024 * 1024;
+/// Maximum JSON wire payload accepted for trusted retries so a heavily JSON-escaped
+/// 50 MiB HTML string never spuriously fails with 413 before decoding.
+const MAX_CAPTURED_JSON_BODY_BYTES: usize = MAX_CAPTURED_HTML_BYTES * 2;
+/// Process-wide cumulative RAM budget for queued browser-captured HTML retries (256 MiB).
+const MAX_QUEUED_CAPTURED_HTML_BYTES: usize = 256 * 1024 * 1024;
 /// Largest captured HTML kept as a Compare snapshot (matches `PageCapture::html` limit).
 const MAX_SNAPSHOT_HTML_BYTES: usize = 10 * 1024 * 1024;
+
+static QUEUED_CAPTURED_HTML_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII reservation against `QUEUED_CAPTURED_HTML_BYTES`; always releases on drop
+/// whether the queued retry completes, fails, is cancelled, or shuts down.
+struct CapturedHtmlBudget {
+    bytes: usize,
+}
+
+impl CapturedHtmlBudget {
+    fn reserve(bytes: usize) -> Result<Self, ApiError> {
+        let mut current = QUEUED_CAPTURED_HTML_BYTES.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_add(bytes);
+            if next > MAX_QUEUED_CAPTURED_HTML_BYTES {
+                return Err(ApiError::new(
+                    503,
+                    "render_busy",
+                    "too many captured HTML retries are queued; retry shortly",
+                ));
+            }
+            match QUEUED_CAPTURED_HTML_BYTES.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Self { bytes }),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for CapturedHtmlBudget {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            QUEUED_CAPTURED_HTML_BYTES.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Strip executable `<script>...</script>` blocks and form field values (`<input value=...>`
+/// / `<textarea>...</textarea>`) from the persisted Compare snapshot copy so embedded auth
+/// tokens, CSRF nonces, or inline JS state are not written to disk or exported in `.zip`
+/// archives (Compare iframes already run with scripts disabled via CSP sandbox).
+fn sanitize_snapshot_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'<' {
+            let rest = &html[i..];
+            if starts_with_tag_ci(rest, "<script") {
+                if let Some(end) = find_closing_tag_ci(rest, "</script") {
+                    i += end;
+                    continue;
+                }
+            } else if starts_with_tag_ci(rest, "<textarea") {
+                if let Some(open_end) = find_tag_end(rest) {
+                    out.push_str(&rest[..open_end]);
+                    if let Some(close_rel) = find_closing_tag_ci(&rest[open_end..], "</textarea") {
+                        out.push_str("</textarea>");
+                        i += open_end + close_rel;
+                        continue;
+                    }
+                    i += open_end;
+                    continue;
+                }
+            } else if starts_with_tag_ci(rest, "<input")
+                && let Some(tag_end) = find_tag_end(rest)
+            {
+                let stripped = strip_value_attribute(&rest[..tag_end]);
+                out.push_str(&stripped);
+                i += tag_end;
+                continue;
+            }
+        }
+        let next = html[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&html[i..i + next]);
+        i += next;
+    }
+    out
+}
+
+fn starts_with_tag_ci(s: &str, prefix: &str) -> bool {
+    if s.len() < prefix.len()
+        || !s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    {
+        return false;
+    }
+    matches!(
+        s.as_bytes().get(prefix.len()).copied(),
+        None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+    )
+}
+
+fn find_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_closing_tag_ci(s: &str, close_prefix: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let plen = close_prefix.len();
+    let mut pos = 0usize;
+    while pos + plen <= bytes.len() {
+        if bytes[pos] == b'<' && starts_with_tag_ci(&s[pos..], close_prefix) {
+            if let Some(rel_end) = s[pos..].find('>') {
+                return Some(pos + rel_end + 1);
+            }
+            return Some(bytes.len());
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn strip_value_attribute(tag: &str) -> String {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if i > 0
+            && bytes[i - 1].is_ascii_whitespace()
+            && i + 5 <= len
+            && bytes[i..i + 5].eq_ignore_ascii_case(b"value")
+        {
+            let mut j = i + 5;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'=' {
+                j += 1;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    while j < len && bytes[j] != q {
+                        j += 1;
+                    }
+                    if j < len {
+                        j += 1;
+                    }
+                } else {
+                    while j < len
+                        && !bytes[j].is_ascii_whitespace()
+                        && bytes[j] != b'>'
+                        && bytes[j] != b'/'
+                    {
+                        j += 1;
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        let next = tag[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&tag[i..i + next]);
+        i += next;
+    }
+    out
+}
 
 #[derive(Default)]
 struct RetryBody {
@@ -124,6 +308,7 @@ pub(super) struct Work {
     runtime: Arc<markitai_core::LlmRuntime>,
     explicit: Option<String>,
     captured_html: Option<String>,
+    _captured_budget: Option<CapturedHtmlBudget>,
 }
 
 pub(super) async fn retry(
@@ -145,7 +330,7 @@ pub(super) async fn retry(
         == Some(&super::security::Principal::Admin);
     let mut shutdown = state.shutdown.subscribe();
     let max_body = if trusted {
-        MAX_CAPTURED_HTML_BYTES + 2 * 1024 * 1024
+        MAX_CAPTURED_JSON_BODY_BYTES
     } else {
         1024 * 1024
     };
@@ -165,6 +350,10 @@ pub(super) async fn retry(
             "captured HTML retry requires loopback or token authentication",
         ));
     }
+    let captured_budget = match &body.captured_html {
+        Some(html) => Some(CapturedHtmlBudget::reserve(html.len())?),
+        None => None,
+    };
     let job = http::registered(&state, &id).await?;
     // Run retry admission and drainer execution atomically inside a tracked
     // server task so dropping the HTTP request future can never leave
@@ -319,6 +508,11 @@ pub(super) async fn retry(
                 }
                 opts.llm = Some(true);
             }
+            if body.captured_html.is_some() && opts.screenshot_only == Some(true) {
+                return Err(invalid_body(
+                    "captured_html cannot be combined with screenshot_only",
+                ));
+            }
             let configuration = state.conversion_config(job.owner.as_deref());
             // Checked by the job's owner: an admin's retry of a user's job keeps its rules.
             let mut cfg =
@@ -423,6 +617,7 @@ pub(super) async fn retry(
                 runtime,
                 explicit: opts.strategy,
                 captured_html: body.captured_html,
+                _captured_budget: captured_budget,
             });
             let drain = !job.retry_draining.swap(true, Ordering::SeqCst);
             Ok((created, drain))
@@ -586,11 +781,17 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                     options,
                     context,
                 );
+                // Remove raw captured HTML immediately so it never lingers in transaction stage.
+                let _ = fs::remove_file(&captured_path);
                 if kept && attempt.is_ok() {
                     create_private_dir(&staged).map_err(ApiError::internal)?;
                     let mut capture = markitai_core::page_capture::PageCapture::default();
-                    if captured_html.len() <= MAX_SNAPSHOT_HTML_BYTES {
-                        capture.html = Some(captured_html.clone());
+                    let html_too_large = captured_html.len() > MAX_SNAPSHOT_HTML_BYTES;
+                    if !html_too_large {
+                        let sanitized = sanitize_snapshot_html(captured_html);
+                        if sanitized.len() <= MAX_SNAPSHOT_HTML_BYTES {
+                            capture.html = Some(sanitized);
+                        }
                     }
                     capture.page = Some(markitai_core::page_capture::page_quality(
                         work.prior.source_address(),
@@ -599,7 +800,13 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                     let screenshots = attempt
                         .as_ref()
                         .is_ok_and(|result| !result.screenshots.is_empty());
-                    super::snapshots::keep(&staged, &work.prior.item_id, &capture, screenshots);
+                    super::snapshots::keep_captured(
+                        &staged,
+                        &work.prior.item_id,
+                        &capture,
+                        screenshots,
+                        html_too_large,
+                    );
                 }
                 attempt
             } else if kept {
@@ -733,22 +940,56 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                     retained.push((name, path));
                 }
             }
+            let mut removal_set = HashSet::new();
+            let mut removals = Vec::new();
+            let mut push_removal = |rel_from_job: String| {
+                if removal_set.insert(rel_from_job.clone()) {
+                    removals.push(rel_from_job);
+                }
+            };
             let stale = format!("{}.llm.md", work.base);
-            let mut removals = if converted.llm_output_path.is_none()
+            if converted.llm_output_path.is_none()
                 && !shared.contains(&stale)
                 && store::safe_file(&worker.folder.join("out"), &stale).is_ok()
             {
-                vec![format!("out/{stale}")]
-            } else {
-                Vec::new()
-            };
+                push_removal(format!("out/{stale}"));
+            }
             // A result published without its document JSON drops the old one.
             let stale = super::documents::beside_name(&work.base);
             if beside.is_none()
                 && !shared.contains(&stale)
                 && store::safe_file(&worker.folder.join("out"), &stale).is_ok()
             {
-                removals.push(format!("out/{stale}"));
+                push_removal(format!("out/{stale}"));
+            }
+            // Remove any prior item-exclusive outputs/assets/screenshots no longer produced
+            // by the new attempt so stale files cannot linger in `out/` or leak into `.zip`.
+            let prior_owned = files::owned_files(&worker.folder, &snapshot, &work.prior)?;
+            let mut new_owned: HashSet<String> = retained
+                .iter()
+                .filter_map(|(name, _)| name.strip_prefix("out/").map(str::to_owned))
+                .collect();
+            for p in converted
+                .output_path
+                .iter()
+                .chain(converted.llm_output_path.iter())
+                .chain(converted.assets.iter())
+                .chain(converted.screenshots.iter())
+            {
+                if let Some(rel) = relative(p) {
+                    new_owned.insert(rel);
+                }
+            }
+            if let Some(b) = &beside {
+                new_owned.insert(b.clone());
+            }
+            for old in prior_owned {
+                if !new_owned.contains(&old)
+                    && !shared.contains(&old)
+                    && store::safe_file(&worker.folder.join("out"), &old).is_ok()
+                {
+                    push_removal(format!("out/{old}"));
+                }
             }
             if kept {
                 // What the new attempt kept replaces the old files; an old
@@ -760,7 +1001,7 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                 if !fresh.is_empty() {
                     for name in super::snapshots::files(&worker.folder, &work.prior.item_id) {
                         if !fresh.contains(&name) {
-                            removals.push(name);
+                            push_removal(name);
                         }
                     }
                 }
