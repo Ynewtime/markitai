@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "description": "Tier 1 in-repo HTML conformance, performance stress, and synthetic structural CI gate fixtures. Zero third-party copyrighted web snapshots; zero browser analytics or personal paths.",
+  "upstream_mit_fixtures": [
+    {
+      "file": "turndown_7_2_5.html",
+      "source_repo": "https://github.com/mixmark-io/turndown",
+      "version": "7.2.5",
+      "commit": "207d76e2f837489d587e051f6e0cb6dba10f8302",
+      "source_path": "test/index.html",
+      "license": "MIT",
+      "license_file": "LICENSE-turndown",
+      "case_count": 147,
+      "bytes": 35476,
+      "sha256": "89e1896e8d601d53eea0f4492ec342f096fff714fc82044c46fc4f946bed3cb5"
+    },
+    {
+      "file": "turndown_plugin_gfm_1_0_2.html",
+      "source_repo": "https://github.com/mixmark-io/turndown-plugin-gfm",
+      "version": "1.0.2",
+      "commit": "61a981b8c6aaec73bbb8a844d9f8686d0d5f066e",
+      "source_path": "test/index.html",
+      "license": "MIT",
+      "license_file": "LICENSE-turndown-plugin-gfm",
+      "case_count": 18,
+      "bytes": 7908,
+      "sha256": "c9b76a506d038edea3e0ff5f3b173fe9f746440c7520c5ef6ce958e6c308d68d"
+    }
+  ],
+  "license_files": {
+    "LICENSE-turndown": {
+      "bytes": 1069,
+      "sha256": "a055e3a15db4b4cbb5af381230eba085603126d7d5d8c4dae45ee85b877a9729"
+    },
+    "LICENSE-turndown-plugin-gfm": {
+      "bytes": 1069,
+      "sha256": "a055e3a15db4b4cbb5af381230eba085603126d7d5d8c4dae45ee85b877a9729"
+    }
+  },
+  "synthetic_corpus": {
+    "file": "corpus.jsonl",
+    "license": "MITNC-1.0",
+    "origin": "Authored synthetic HTML cases for Markitai Tier 1 structural CI gate.",
+    "case_count": 65,
+    "bytes": 58588,
+    "sha256": "de7f4ecff43162296d77d60c083c8379a0badbbba985efbd9d728ba76283e5a2"
+  }
+}

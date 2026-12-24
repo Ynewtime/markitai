@@ -219,6 +219,15 @@ isolated copy the suite passes with the same 117 tests as before the move.
   start index parsing clamps negative and overflowing values to a safe unsigned
   start instead of panicking on `usize::MAX`, and table rendering checks column
   span bounds when building alignment rows and cell pipes.
+- `src/element_handler/img.rs`, `src/element_handler/anchor.rs`, and
+  `tests/html/turndown_test_index.html`: fixed unclosed `data-options` quotes on
+  the `"multiple divs"` and `"comment"` cases in `turndown_test_index.html` and
+  synced the 9 missing Turndown 7.2.5 cases (8 URL/alt/title escaping cases and
+  `"ol with content"`). `img.rs` now escapes Markdown inline syntax characters
+  (`\`, `*`, `_`, `` ` ``, `[`, `]`) in image alt text instead of only `"` so
+  brackets and emphasis markers cannot corrupt CommonMark image parsing, and
+  `anchor.rs` wraps referenced link destinations containing spaces in `<...>` to
+  match inline links and CommonMark link reference definitions.
 
 ## Its own workspace
 

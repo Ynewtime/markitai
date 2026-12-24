@@ -9,6 +9,8 @@ mod furniture;
 mod github;
 mod hacker_news;
 mod mail;
+mod math;
+mod metadata;
 pub(crate) mod parse;
 mod raw_math;
 mod semantic;
@@ -26,6 +28,7 @@ pub(crate) use social::{
 
 use crate::{Document, Error, Result};
 use facts::{Fact, Facts};
+use metadata::{clean_title, comparable, meta};
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -214,7 +217,13 @@ impl<'a> Landmarks<'a> {
         for element in elements.filter(|element| element.parent().is_some()) {
             let value = element.value();
             let tag = value.name();
-            if tag == "title" && found.title.is_none() {
+            if tag == "title"
+                && found.title.is_none()
+                && !element
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|anc| matches!(anc.value().name(), "svg" | "math"))
+            {
                 found.title = Some(element);
             } else if tag == "h1" && found.heading.is_none() {
                 found.heading = Some(element);
@@ -340,295 +349,7 @@ impl<'a> Landmarks<'a> {
     }
 }
 
-/// The first non-empty `content` of a `meta` element whose `property` or `name`
-/// is one of `keys`, tried in order (a page that writes both attributes, or
-/// an Open Graph value under `name`, is read either way).
-fn meta(metas: &[ElementRef<'_>], keys: &[&str]) -> Option<String> {
-    for key in keys {
-        for element in metas {
-            let names = |attribute: &str| {
-                element
-                    .value()
-                    .attribute(attribute)
-                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(key))
-            };
-            if (names("property") || names("name"))
-                && let Some(value) = element
-                    .value()
-                    .attribute("content")
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-            {
-                return Some(value.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn jsonld_documents(scripts: &[ElementRef<'_>]) -> Vec<Value> {
-    fn collect(value: Value, documents: &mut Vec<Value>, depth: usize) {
-        if depth > 64 {
-            return;
-        }
-        match value {
-            Value::Object(mut object) => {
-                let graph = object.remove("@graph");
-                documents.push(Value::Object(object));
-                if let Some(graph) = graph {
-                    collect(graph, documents, depth + 1);
-                }
-            }
-            Value::Array(values) => {
-                for value in values {
-                    collect(value, documents, depth + 1);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut documents = Vec::new();
-    for script in scripts {
-        if script
-            .value()
-            .attribute("type")
-            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/ld+json"))
-            && let Ok(value) = serde_json::from_str(&script.text().collect::<String>())
-        {
-            collect(value, &mut documents, 0);
-        }
-    }
-    documents
-}
-
-fn jsonld_text(documents: &[Value], key: &str) -> Option<String> {
-    documents.iter().find_map(|document| {
-        document
-            .get(key)?
-            .as_str()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    })
-}
-
-/// Whether a metadata value is a web address, which names a page, not a
-/// person (`article:author` often links the author's profile).
-fn web_address(value: &str) -> bool {
-    let value = value.trim();
-    value.starts_with("//") || (value.contains("://") && !value.contains(char::is_whitespace))
-}
-
-/// The names in a JSON-LD `author` value: a string, a `Person` or other
-/// object with a `name`, an object that points (`@id`) at another object of
-/// the page, or an array of them. An array that has persons keeps them only
-/// (an organization beside them is the publisher). Web addresses are no names.
-fn jsonld_author_names(
-    value: &Value,
-    documents: &[Value],
-    follow: bool,
-    depth: usize,
-) -> Vec<String> {
-    if depth > 4 {
-        return Vec::new();
-    }
-    let usable = |name: &str| {
-        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!name.is_empty() && !web_address(&name)).then_some(name)
-    };
-    let person = |value: &Value| {
-        let kind = value.get("@type");
-        kind.and_then(Value::as_str) == Some("Person")
-            || kind
-                .and_then(Value::as_array)
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("Person")))
-    };
-    match value {
-        Value::String(name) => usable(name).into_iter().collect(),
-        Value::Object(object) => {
-            if let Some(name) = object.get("name").and_then(Value::as_str) {
-                return usable(name).into_iter().collect();
-            }
-            // A reference to an object elsewhere in the page's graph.
-            let target = object
-                .get("@id")
-                .and_then(Value::as_str)
-                .filter(|_| follow)
-                .and_then(|id| {
-                    documents
-                        .iter()
-                        .find(|document| document.get("@id").and_then(Value::as_str) == Some(id))
-                });
-            target.map_or_else(Vec::new, |target| {
-                jsonld_author_names(target, documents, false, depth + 1)
-            })
-        }
-        Value::Array(values) => {
-            let persons = values.iter().any(person);
-            let mut names = Vec::new();
-            for value in values.iter().filter(|value| !persons || person(value)) {
-                for name in jsonld_author_names(value, documents, follow, depth + 1) {
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-            }
-            names
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// The JSON-LD `publisher`'s name (a string or an object's `name`): a site's
-/// own name, when its meta tags name none.
-fn jsonld_publisher(documents: &[Value]) -> Option<String> {
-    documents.iter().find_map(|document| {
-        let publisher = document.get("publisher")?;
-        let name = publisher
-            .as_str()
-            .or_else(|| publisher.get("name")?.as_str())?
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        (!name.is_empty() && !web_address(&name)).then_some(name)
-    })
-}
-
-/// The page's author: a `author` meta tag, else a JSON-LD author, else an
-/// `article:author` meta tag, whichever is a name: a web address (a profile
-/// link) is never written as the author.
-fn page_author(metas: &[ElementRef<'_>], jsonld: &[Value]) -> Option<String> {
-    let name = |value: String| (!web_address(&value)).then_some(value);
-    meta(metas, &["author"])
-        .and_then(name)
-        .or_else(|| {
-            jsonld.iter().find_map(|document| {
-                let names = jsonld_author_names(document.get("author")?, jsonld, true, 0);
-                (!names.is_empty()).then(|| names.join(", "))
-            })
-        })
-        .or_else(|| meta(metas, &["article:author"]).and_then(name))
-}
-
-fn clean_title(value: &str, site: Option<&str>) -> Option<String> {
-    let mut title = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some(site) = site {
-        let site = site.split_whitespace().collect::<Vec<_>>().join(" ");
-        loop {
-            let mut changed = false;
-            for separator in [" | ", " - ", " -- ", " · ", " — ", " – "] {
-                if let Some(trimmed) = title.strip_suffix(&format!("{separator}{site}")) {
-                    title = trimmed.to_owned();
-                    changed = true;
-                    break;
-                }
-                if let Some(trimmed) = title.strip_prefix(&format!("{site}{separator}")) {
-                    title = trimmed.to_owned();
-                    changed = true;
-                    break;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-    }
-    if let Some((end, _)) = title.char_indices().nth(300) {
-        title.truncate(end);
-        if let Some(boundary) = title.rfind(' ').filter(|index| *index > 0) {
-            title.truncate(boundary);
-        }
-        title.push('…');
-    }
-    (!title.is_empty()).then_some(title)
-}
-
-/// A title's letters and digits in lower case: what two spellings of one title
-/// share (`Rust (programming language) - Wikipedia`, `Rust (programming
-/// language)`).
-fn comparable(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| ch.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-/// Whether a JSON-LD `headline` is no title of this page: it names nothing the
-/// first heading, the document title and the Open Graph title say, while the
-/// heading and one of the titles agree with each other. Wikipedia's `headline`
-/// is the article's short description (`memory-safe programming language
-/// without garbage collection`).
-fn headline_describes_instead(
-    headline: &str,
-    heading: Option<&str>,
-    titles: [Option<&str>; 2],
-) -> bool {
-    let headline = comparable(headline);
-    let heading = heading.map(comparable).unwrap_or_default();
-    let titles: Vec<String> = titles
-        .into_iter()
-        .flatten()
-        .map(comparable)
-        .filter(|title| !title.is_empty())
-        .collect();
-    let related = |a: &str, b: &str| a.contains(b) || b.contains(a);
-    !headline.is_empty()
-        && !heading.is_empty()
-        && titles.iter().any(|title| related(&heading, title))
-        && !related(&headline, &heading)
-        && titles.iter().all(|title| !related(&headline, title))
-}
-
-fn page_title(page: &Landmarks<'_>, jsonld: &[Value], site: Option<&str>) -> Option<String> {
-    let document_title = page.title.map(plain);
-    let social = meta(&page.metas, &["og:title", "twitter:title"]);
-    let headline = jsonld_text(jsonld, "headline").filter(|headline| {
-        !headline_describes_instead(
-            headline,
-            page.heading.map(plain).as_deref(),
-            [document_title.as_deref(), social.as_deref()],
-        )
-    });
-    let mut title = [
-        headline.clone(),
-        jsonld_text(jsonld, "name"),
-        document_title.clone(),
-        social.clone(),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|value| clean_title(&value, site))?;
-    if let Some(prefix) = title
-        .strip_suffix('…')
-        .or_else(|| title.strip_suffix("..."))
-    {
-        let prefix = prefix.trim_end();
-        if let Some(candidate) = [document_title, social]
-            .into_iter()
-            .flatten()
-            .filter_map(|value| clean_title(&value, site))
-            .find(|value| {
-                !value.ends_with('…')
-                    && !value.ends_with("...")
-                    && value.len() > title.len()
-                    && value.starts_with(prefix)
-            })
-        {
-            title = candidate;
-        }
-    }
-    if title.contains(" | ") {
-        let heading = page.heading.map(plain);
-        for candidate in [headline, heading].into_iter().flatten() {
-            let candidate = candidate.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !candidate.is_empty() && title.starts_with(&format!("{candidate} | ")) {
-                return Some(candidate);
-            }
-        }
-    }
-    Some(title)
-}
+// Metadata extraction helpers live in `formats/html/metadata.rs`.
 
 fn escaped(value: &str, output: &mut String) {
     for ch in value.chars() {
@@ -1293,315 +1014,10 @@ fn has_any_class(element: ElementRef<'_>, classes: &[&str]) -> bool {
         .is_some_and(|names| names.split_whitespace().any(|name| classes.contains(&name)))
 }
 
-fn tex_script(element: ElementRef<'_>) -> Option<bool> {
-    if element.value().name() != "script" {
-        return None;
-    }
-    let mut parts = element.value().attribute("type")?.split(';');
-    if !parts.next()?.trim().eq_ignore_ascii_case("math/tex") {
-        return None;
-    }
-    Some(parts.any(|part| {
-        part.split_once('=').is_some_and(|(key, value)| {
-            key.trim().eq_ignore_ascii_case("mode") && value.trim().eq_ignore_ascii_case("display")
-        })
-    }))
-}
-
-fn math_symbol(value: &str) -> String {
-    let symbol = match value {
-        "α" => r"\alpha",
-        "β" => r"\beta",
-        "γ" => r"\gamma",
-        "δ" => r"\delta",
-        "ε" => r"\epsilon",
-        "ζ" => r"\zeta",
-        "η" => r"\eta",
-        "θ" => r"\theta",
-        "ι" => r"\iota",
-        "κ" => r"\kappa",
-        "λ" => r"\lambda",
-        "μ" => r"\mu",
-        "ν" => r"\nu",
-        "ξ" => r"\xi",
-        "π" => r"\pi",
-        "ρ" => r"\rho",
-        "σ" => r"\sigma",
-        "τ" => r"\tau",
-        "υ" => r"\upsilon",
-        "ϕ" => r"\phi",
-        "φ" => r"\varphi",
-        "χ" => r"\chi",
-        "ψ" => r"\psi",
-        "ω" => r"\omega",
-        "Γ" => r"\Gamma",
-        "Δ" => r"\Delta",
-        "Θ" => r"\Theta",
-        "Λ" => r"\Lambda",
-        "Ξ" => r"\Xi",
-        "Π" => r"\Pi",
-        "Σ" => r"\Sigma",
-        "Φ" => r"\Phi",
-        "Ψ" => r"\Psi",
-        "Ω" => r"\Omega",
-        "≠" => r"\neq",
-        "≤" => r"\leq",
-        "≥" => r"\geq",
-        "±" => r"\pm",
-        "∓" => r"\mp",
-        "×" => r"\times",
-        "÷" => r"\div",
-        "∞" => r"\infty",
-        "∑" => r"\sum",
-        "∏" => r"\prod",
-        "∫" => r"\int",
-        "∮" => r"\oint",
-        "∂" => r"\partial",
-        "∇" => r"\nabla",
-        "→" => r"\rightarrow",
-        "←" => r"\leftarrow",
-        "⇒" => r"\Rightarrow",
-        "⇐" => r"\Leftarrow",
-        "↦" => r"\mapsto",
-        "∈" => r"\in",
-        "∉" => r"\notin",
-        "⊂" => r"\subset",
-        "⊃" => r"\supset",
-        "⊆" => r"\subseteq",
-        "⊇" => r"\supseteq",
-        "∪" => r"\cup",
-        "∩" => r"\cap",
-        "∧" => r"\wedge",
-        "∨" => r"\vee",
-        "¬" => r"\neg",
-        "∅" => r"\emptyset",
-        "∀" => r"\forall",
-        "∃" => r"\exists",
-        "⟹" => r"\implies",
-        "⟸" => r"\impliedby",
-        "⟺" => r"\iff",
-        "⟨" => r"\langle",
-        "⟩" => r"\rangle",
-        "⌊" => r"\lfloor",
-        "⌋" => r"\rfloor",
-        "⌈" => r"\lceil",
-        "⌉" => r"\rceil",
-        "⋯" => r"\cdots",
-        "…" => r"\ldots",
-        "⋅" | "·" => r"\cdot",
-        "−" => "-",
-        "⁡" | "⁢" | "⁣" => "",
-        _ => value,
-    };
-    symbol.to_owned()
-}
-
-fn inert_math_node(name: &str) -> bool {
-    matches!(
-        name,
-        "script" | "style" | "annotation-xml" | "iframe" | "object" | "embed" | "template"
-    )
-}
-
-/// MathML nesting read at most; a deeper formula is kept as plain text.
-const MAX_MATH_DEPTH: usize = 64;
-
-fn math_text(element: ElementRef<'_>, depth: usize) -> Result<String> {
-    if inert_math_node(element.value().name()) {
-        return Ok(String::new());
-    }
-    if depth > MAX_MATH_DEPTH {
-        return Err(Error::Conversion(format!(
-            "MathML nesting exceeds {MAX_MATH_DEPTH} elements"
-        )));
-    }
-    let mut result = String::new();
-    for child in element.children() {
-        if let Some(child) = ElementRef::wrap(child) {
-            result.push_str(&math_text(child, depth + 1)?);
-        } else if let scraper::Node::Text(text) = child.value() {
-            result.push_str(text);
-        }
-    }
-    Ok(result)
-}
-
-fn mathml(element: ElementRef<'_>, depth: usize) -> Result<String> {
-    if inert_math_node(element.value().name()) {
-        return Ok(String::new());
-    }
-    if depth > MAX_MATH_DEPTH {
-        return Err(Error::Conversion(format!(
-            "MathML nesting exceeds {MAX_MATH_DEPTH} elements"
-        )));
-    }
-    let name = element.value().name();
-    let children = element.child_elements().collect::<Vec<_>>();
-    let mut parts = Vec::new();
-    for child in element.children() {
-        if let Some(child) = ElementRef::wrap(child) {
-            if !matches!(child.value().name(), "annotation" | "annotation-xml") {
-                parts.push(mathml(child, depth + 1)?);
-            }
-        } else if let scraper::Node::Text(text) = child.value()
-            && !text.trim().is_empty()
-        {
-            parts.push(text.trim().to_owned());
-        }
-    }
-    let joined = parts
-        .iter()
-        .filter(|part| !part.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let text = if matches!(name, "mi" | "mn" | "mo" | "mtext" | "ms") {
-        math_text(element, depth)?
-    } else {
-        String::new()
-    };
-    let text = text.trim();
-    let at = |index: usize| parts.get(index).map(String::as_str).unwrap_or("");
-    Ok(match name {
-        "semantics" => parts.into_iter().next().unwrap_or_default(),
-        "annotation" | "annotation-xml" | "none" | "mprescripts" => String::new(),
-        "mi" if text.chars().count() > 1 && text.chars().all(char::is_alphabetic) => {
-            format!(r"\mathrm{{{text}}}")
-        }
-        "mi" | "mn" | "mo" => math_symbol(text),
-        "mtext" | "ms" => {
-            let mut escaped = String::new();
-            for character in text.chars() {
-                match character {
-                    '\\' => escaped.push_str(r"\textbackslash{}"),
-                    '{' | '}' | '$' | '&' | '%' | '#' | '_' => {
-                        escaped.push('\\');
-                        escaped.push(character);
-                    }
-                    '^' => escaped.push_str(r"\textasciicircum{}"),
-                    '~' => escaped.push_str(r"\textasciitilde{}"),
-                    _ => escaped.push(character),
-                }
-            }
-            format!(r"\text{{{escaped}}}")
-        }
-        "mspace" => r"\;".into(),
-        "msup" if parts.len() >= 2 => format!("{}^{{{}}}", at(0), at(1)),
-        "msub" if parts.len() >= 2 => format!("{}_{{{}}}", at(0), at(1)),
-        "msubsup" if parts.len() >= 3 => format!("{}_{{{}}}^{{{}}}", at(0), at(1), at(2)),
-        "mfrac" if parts.len() >= 2 => format!(r"\frac{{{}}}{{{}}}", at(0), at(1)),
-        "msqrt" => format!(r"\sqrt{{{joined}}}"),
-        "mroot" if parts.len() >= 2 => format!(r"\sqrt[{}]{{{}}}", at(1), at(0)),
-        "mover" if parts.len() >= 2 => {
-            let raw = children
-                .get(1)
-                .map(|element| math_text(*element, depth + 1))
-                .transpose()?
-                .unwrap_or_default();
-            let accent = match raw.trim() {
-                "˙" | "̇" => Some("dot"),
-                "¨" | "̈" => Some("ddot"),
-                "¯" | "‾" => Some("overline"),
-                "^" | "̂" => Some("hat"),
-                "~" | "̃" | "˜" => Some("tilde"),
-                "→" | "⃗" => Some("vec"),
-                "⏞" => Some("overbrace"),
-                _ => None,
-            };
-            accent.map_or_else(
-                || format!(r"\overset{{{}}}{{{}}}", at(1), at(0)),
-                |accent| format!("\\{accent}{{{}}}", at(0)),
-            )
-        }
-        "munder" if parts.len() >= 2 => format!(r"\underset{{{}}}{{{}}}", at(1), at(0)),
-        "munderover" if parts.len() >= 3 => format!("{}_{{{}}}^{{{}}}", at(0), at(1), at(2)),
-        "mtable" => format!(r"\begin{{aligned}}{}\end{{aligned}}", parts.join(r" \\ ")),
-        "mtr" | "mlabeledtr" => parts.join(" & "),
-        "mfenced" => {
-            let open = element.value().attribute("open").unwrap_or("(");
-            let close = element.value().attribute("close").unwrap_or(")");
-            let separators = element
-                .value()
-                .attribute("separators")
-                .unwrap_or(",")
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect::<Vec<_>>();
-            let mut content = String::new();
-            for (index, part) in parts.iter().enumerate() {
-                if index > 0 && !separators.is_empty() {
-                    content.push(separators[(index - 1).min(separators.len() - 1)]);
-                    content.push(' ');
-                }
-                content.push_str(part);
-            }
-            let delimiter = |value: &str| match value {
-                "" => ".".into(),
-                "{" => r"\{".into(),
-                "}" => r"\}".into(),
-                value => math_symbol(value),
-            };
-            format!(
-                r"\left{}{content}\right{}",
-                delimiter(open),
-                delimiter(close)
-            )
-        }
-        "menclose" if element.value().attribute("notation") == Some("top") => {
-            format!(r"\overline{{{joined}}}")
-        }
-        "mphantom" => format!(r"\phantom{{{joined}}}"),
-        _ => joined,
-    })
-}
-
-fn math_container(element: ElementRef<'_>) -> bool {
-    element.value().name() == "math"
-        || element.value().name() == "mjx-container"
-        || has_any_class(
-            element,
-            &[
-                "katex",
-                "katex-display",
-                "math-inline",
-                "math-block",
-                "hurmet-tex",
-                "mwe-math-element",
-            ],
-        )
-}
-
-/// Whether decoded text carries a TeX command (a backslash and two letters),
-/// the reference's test for LaTeX in image URLs and alt text.
-fn looks_like_latex(text: &str) -> bool {
-    text.as_bytes().windows(3).any(|window| {
-        window[0] == b'\\' && window[1].is_ascii_alphabetic() && window[2].is_ascii_alphabetic()
-    })
-}
-
-/// `+` as space, then percent escapes as UTF-8, as the reference decodes.
-fn url_component(raw: &str) -> String {
-    let raw = raw.replace('+', " ");
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let hex = |byte: u8| (byte as char).to_digit(16);
-        if bytes[index] == b'%'
-            && let (Some(high), Some(low)) = (
-                bytes.get(index + 1).and_then(|b| hex(*b)),
-                bytes.get(index + 2).and_then(|b| hex(*b)),
-            )
-        {
-            decoded.push((high * 16 + low) as u8);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8_lossy(&decoded).into_owned()
-}
+use math::{
+    MAX_MATH_DEPTH, duplicate_math_preview, emit_math, latex_image, looks_like_latex,
+    math_container, math_expression, tex_script,
+};
 
 /// The smallest size, in pixels, of an image that can be content: below it
 /// on either axis an image is a spacer, a tracking pixel or an icon (the
@@ -1705,160 +1121,6 @@ fn small_image(element: ElementRef<'_>) -> Option<String> {
         && alt.chars().count() <= 8
         && !alt.chars().any(|c| c.is_alphanumeric());
     Some(if emoji { alt.to_owned() } else { String::new() })
-}
-
-/// LaTeX an image rendered by a TeX image service carries, as the reference
-/// finds it: a named query parameter, the whole query, an escaped path
-/// segment, then TeX-looking alt text. Other images stay images.
-fn latex_image(element: ElementRef<'_>) -> Option<(String, bool)> {
-    if element.value().name() != "img" {
-        return None;
-    }
-    let src = element.value().attribute("src")?;
-    let decoded = |raw: &str| Some(url_component(raw)).filter(|text| looks_like_latex(text));
-    let (path, query) = match src.split_once('?') {
-        Some((path, rest)) => (path, Some(rest.split('#').next().unwrap_or(""))),
-        None => (src, None),
-    };
-    let named = query.and_then(|query| {
-        ["latex", "chl", "tex", "eq", "math"]
-            .into_iter()
-            .find_map(|name| {
-                query.split('&').find_map(|pair| {
-                    let (key, value) = pair.split_once('=')?;
-                    (key.eq_ignore_ascii_case(name) && !value.is_empty())
-                        .then(|| decoded(value))
-                        .flatten()
-                })
-            })
-    });
-    let latex = named
-        .or_else(|| query.filter(|query| !query.is_empty()).and_then(decoded))
-        .or_else(|| {
-            path.split('/')
-                .rev()
-                .filter(|segment| segment.contains("%5C") || segment.contains("%5c"))
-                .find_map(decoded)
-        })
-        .or_else(|| {
-            element
-                .value()
-                .attribute("alt")
-                .filter(|alt| looks_like_latex(alt))
-                .map(str::to_owned)
-        })?;
-    let alone = element
-        .parent()
-        .and_then(ElementRef::wrap)
-        .is_some_and(|parent| parent.value().name() == "p" && parent.children().count() == 1);
-    let latex = latex.trim().to_owned();
-    (!latex.is_empty()).then(|| {
-        let block = latex.contains("\\begin{") || alone;
-        (latex, block)
-    })
-}
-
-fn math_expression(element: ElementRef<'_>) -> Result<Option<(String, bool)>> {
-    if let Some(math) = latex_image(element) {
-        return Ok(Some(math));
-    }
-    if let Some(block) = tex_script(element) {
-        let text = element.text().collect::<String>();
-        return Ok((!text.trim().is_empty()).then(|| (text.trim().to_owned(), block)));
-    }
-    if !math_container(element) {
-        return Ok(None);
-    }
-    let inner = if element.value().name() == "math" {
-        Some(element)
-    } else {
-        element.select(&selector("math")).next()
-    };
-    let block = has_class(element, "katex-display")
-        || has_class(element, "math-block")
-        || matches!(element.value().attribute("display"), Some("block" | "true"))
-        || inner.is_some_and(|math| math.value().attribute("display") == Some("block"));
-    let attribute = |element: ElementRef<'_>| {
-        ["data-latex", "data-math", "data-entry", "alttext"]
-            .into_iter()
-            .find_map(|key| {
-                element
-                    .value()
-                    .attribute(key)
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned)
-            })
-    };
-    let mut latex = attribute(element).or_else(|| inner.and_then(attribute));
-    if latex.is_none() {
-        latex = element
-            .select(&selector("annotation"))
-            .find(|node| {
-                node.value().attribute("encoding").is_some_and(|encoding| {
-                    matches!(
-                        encoding.to_ascii_lowercase().as_str(),
-                        "application/x-tex" | "application/x-latex" | "text/tex"
-                    )
-                })
-            })
-            .map(|node| math_text(node, 0))
-            .transpose()?
-            .filter(|text| !text.trim().is_empty());
-    }
-    if latex.is_none()
-        && let Some(math) = inner
-    {
-        latex = Some(mathml(math, 0)?);
-    }
-    if latex.is_none() && has_class(element, "mwe-math-element") {
-        latex = element.select(&selector("img[alt]")).find_map(|image| {
-            image
-                .value()
-                .attribute("alt")
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(str::to_owned)
-        });
-    }
-    Ok(latex
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| (text.trim().to_owned(), block)))
-}
-
-fn duplicate_math_preview(element: ElementRef<'_>) -> bool {
-    let value = element.value();
-    if value.attrs.is_empty() {
-        return false;
-    }
-    let Some(class_attr) = value.attribute("class") else {
-        return false;
-    };
-    if !class_attr.contains("MathJax") {
-        return false;
-    }
-    class_attr.split_ascii_whitespace().any(|class| {
-        matches!(
-            class,
-            "MathJax_Preview" | "MathJax" | "MathJax_Display" | "MathJax_SVG" | "MathJax_MathML"
-        )
-    }) && element
-        .parent()
-        .and_then(ElementRef::wrap)
-        .is_some_and(|parent| {
-            parent.child_elements().any(|sibling| {
-                tex_script(sibling).is_some() && sibling.text().any(|text| !text.trim().is_empty())
-            })
-        })
-}
-
-fn emit_math(latex: &str, block: bool, output: &mut Out) {
-    output.start("markitai-math");
-    output.attribute("data-latex", latex);
-    if block {
-        output.attribute("data-display", "block");
-    }
-    output.end("markitai-math");
 }
 
 // DOM element addresses serve only as stable identity keys while this immutable
@@ -3523,7 +2785,7 @@ fn serialize_clean(
     {
         return Ok(());
     }
-    if has_attrs && callouts::replaced_title(element) {
+    if (has_attrs || name == "summary") && callouts::replaced_title(element) {
         return Ok(());
     }
     // A spacer, tracking pixel or icon carries no content on a page; an
@@ -3642,7 +2904,7 @@ fn serialize_clean(
     if has_attrs && duplicate_math_preview(element) {
         return Ok(());
     }
-    if !in_code && (name == "math" || has_attrs) {
+    if !in_code && (matches!(name, "math" | "mjx-container" | "mjx-math") || has_attrs) {
         match math_expression(element) {
             Ok(Some((latex, block))) => {
                 emit_math(&latex, block, output);
@@ -6226,7 +5488,9 @@ fn render_cleaned(write: &dyn Fn(&mut Out) -> Result<()>) -> Result<String> {
         }
     };
     hoist_edge_breaks(&mut document);
-    Ok(without_controls(converter().tree_to_markdown(document.tree.root()).trim()).into_owned())
+    let rendered = converter().tree_to_markdown(document.tree.root());
+    let cleaned = without_controls(rendered.trim());
+    Ok(math::separate_bang_before_image(&cleaned).into_owned())
 }
 
 /// Text with the control characters a page's text may carry cleaned outside
@@ -6439,17 +5703,8 @@ fn sanitized_converter() -> htmd::HtmlToMarkdown {
             vec!["markitai-math"],
             |_: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
                 let latex = element.attr("data-latex")?;
-                // Emit TeX syntax as data, never HTML supplied in an annotation.
-                let latex = latex.replace('<', r"\lt ").replace('>', r"\gt ");
                 let block = element.attr("data-display") == Some("block");
-                Some(
-                    if block {
-                        format!("\n\n$${latex}$$\n\n")
-                    } else {
-                        format!("${latex}$")
-                    }
-                    .into(),
-                )
+                Some(math::format_math_markdown(latex, block).into())
             },
         )
         .add_handler(
@@ -8098,6 +7353,9 @@ fn from_tree_inner(
                         }
                         markdown.push_str(&body);
                         let mut metadata = reading.metadata;
+                        if let Some(lang) = metadata::document_language(&document, &[]) {
+                            metadata.entry("language").or_insert_with(|| lang.into());
+                        }
                         if let Some(source) = &source_url {
                             metadata
                                 .entry("source")
@@ -8165,46 +7423,19 @@ fn from_tree_inner(
     }
     let landmarks = Landmarks::read(&document);
     let mut metadata = Map::new();
-    let jsonld = jsonld_documents(&landmarks.scripts);
-    let site = meta(&landmarks.metas, &["og:site_name", "application-name"]);
-    let title = page_title(&landmarks, &jsonld, site.as_deref());
-    if let Some(title) = title.filter(|value| !value.is_empty()) {
-        metadata.insert("title".into(), title.into());
-    }
-    let author = page_author(&landmarks.metas, &jsonld);
-    // The title was cleaned with the site the page's meta tags name. Without
-    // one, the JSON-LD publisher names the site, as defuddle reads it, and a
-    // Substack page that has neither is `Substack`, as the reference's
-    // Substack reader has it.
-    let site = site
-        .or_else(|| jsonld_publisher(&jsonld))
-        .or_else(|| substack_page(&landmarks, source_url.as_ref()).then(|| "Substack".into()));
-    let published = meta(&landmarks.metas, &["article:published_time"])
-        .or_else(|| jsonld_text(&jsonld, "datePublished"))
-        .or_else(|| {
-            landmarks.times.iter().find_map(|time| {
-                let value = time.value().attribute("datetime")?.trim();
-                let bytes = value.as_bytes();
-                (bytes.len() >= 7
-                    && bytes[..4].iter().all(u8::is_ascii_digit)
-                    && bytes[4] == b'-'
-                    && bytes[5..7].iter().all(u8::is_ascii_digit))
-                .then(|| value.to_owned())
-            })
-        });
+    let is_substack = substack_page(&landmarks, source_url.as_ref());
+    let extracted = metadata::extract(&document, &landmarks, source_url.as_ref(), is_substack);
+    let jsonld = extracted.jsonld_documents;
     for (key, value) in [
-        ("author", author),
-        ("site", site),
-        ("published", published),
-        (
-            "description",
-            meta(
-                &landmarks.metas,
-                &["description", "og:description", "twitter:description"],
-            ),
-        ),
+        ("title", extracted.title),
+        ("author", extracted.author),
+        ("site", extracted.site),
+        ("published", extracted.published),
+        ("modified", extracted.modified),
+        ("description", extracted.description),
+        ("language", extracted.language),
     ] {
-        if let Some(value) = value {
+        if let Some(value) = value.filter(|v| !v.is_empty()) {
             metadata.insert(key.into(), value.into());
         }
     }

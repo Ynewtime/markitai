@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "corpus_file": "corpus.jsonl",
+  "corpus_sha256": "de7f4ecff43162296d77d60c083c8379a0badbbba985efbd9d728ba76283e5a2",
+  "corpus_case_count": 65,
+  "strict_upgrades": true,
+  "category_floors": {
+    "callouts": {
+      "baseline_min": 6,
+      "target_min": 6
+    },
+    "code": {
+      "baseline_min": 11,
+      "target_min": 11
+    },
+    "genre": {
+      "baseline_min": 10,
+      "target_min": 10
+    },
+    "math": {
+      "baseline_min": 7,
+      "target_min": 7
+    },
+    "metadata": {
+      "baseline_min": 15,
+      "target_min": 15
+    },
+    "preservation": {
+      "baseline_min": 6,
+      "target_min": 6
+    },
+    "safety": {
+      "baseline_min": 3,
+      "target_min": 3
+    },
+    "tables_media": {
+      "baseline_min": 7,
+      "target_min": 7
+    }
+  },
+  "pending_upgrade_ids": []
+}

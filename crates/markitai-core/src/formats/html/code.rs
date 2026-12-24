@@ -125,6 +125,9 @@ fn gutter(element: ElementRef<'_>) -> bool {
             "line-numbers-wrapper",
             // GitHub's file excerpt draws its numbers from an attribute.
             "blob-num",
+            // Highlight.js line-number plugin (`highlightjs-line-numbers.js`).
+            "hljs-ln-numbers",
+            "hljs-ln-n",
         ],
     ) || (any_class(
         element,
@@ -219,25 +222,74 @@ fn styled_block(element: ElementRef<'_>) -> bool {
         && (style_is(element, "white-space", &["pre", "pre-wrap", "break-spaces"])
             || (has_class(element, "block") && any_class(element, &["lean", "hl"])))
 }
-/// GitHub's embedded file excerpt (a permalink to lines of a file in an issue
-/// or a comment): a table with a row per line, the line's code in
-/// `td.blob-code` beside its `td.blob-num`.
-fn blob_table(element: ElementRef<'_>) -> bool {
+fn code_line_table(element: ElementRef<'_>, cell_class: &str) -> bool {
     if element.value().name() != "table" {
         return false;
     }
-    let row_has_blob_code = |row: ElementRef<'_>| {
+    let row_has_cell = |row: ElementRef<'_>| {
         row.value().name() == "tr"
             && row
                 .child_elements()
-                .any(|cell| cell.value().name() == "td" && has_class(cell, "blob-code"))
+                .any(|cell| cell.value().name() == "td" && has_class(cell, cell_class))
     };
     element
         .child_elements()
         .any(|child| match child.value().name() {
-            "tr" => row_has_blob_code(child),
-            "tbody" | "thead" | "tfoot" => child.child_elements().any(row_has_blob_code),
+            "tr" => row_has_cell(child),
+            "tbody" | "thead" | "tfoot" => child.child_elements().any(row_has_cell),
             _ => false,
+        })
+}
+/// GitHub's embedded file excerpt (a permalink to lines of a file in an issue
+/// or a comment): a table with a row per line, the line's code in
+/// `td.blob-code` beside its `td.blob-num`.
+fn blob_table(element: ElementRef<'_>) -> bool {
+    code_line_table(element, "blob-code")
+}
+/// Highlight.js line-number table (`td.hljs-ln-code` beside `td.hljs-ln-numbers`).
+fn hljs_ln_table(element: ElementRef<'_>) -> bool {
+    code_line_table(element, "hljs-ln-code")
+}
+/// JetBrains Writerside bare `<div class="code-block" data-lang="...">` without
+/// an inner `<pre>` or block prose elements.
+fn writerside_block(element: ElementRef<'_>) -> bool {
+    if element.value().name() != "div"
+        || !has_class(element, "code-block")
+        || element
+            .value()
+            .attribute("data-lang")
+            .and_then(safe_language)
+            .is_none()
+    {
+        return false;
+    }
+    !element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|node| {
+            matches!(
+                node.value().name(),
+                "pre"
+                    | "p"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "ul"
+                    | "ol"
+                    | "table"
+                    | "blockquote"
+                    | "article"
+                    | "section"
+                    | "main"
+                    | "nav"
+                    | "header"
+                    | "footer"
+                    | "figure"
+            ) || code_mirror(node)
         })
 }
 fn target(element: ElementRef<'_>) -> bool {
@@ -245,6 +297,8 @@ fn target(element: ElementRef<'_>) -> bool {
         || code_mirror(element)
         || styled_block(element)
         || blob_table(element)
+        || hljs_ln_table(element)
+        || writerside_block(element)
 }
 fn has_language_class(element: ElementRef<'_>) -> bool {
     element.value().classes().any(|class| {
@@ -252,6 +306,18 @@ fn has_language_class(element: ElementRef<'_>) -> bool {
             .strip_prefix("language-")
             .and_then(safe_language)
             .is_some()
+            || class
+                .strip_prefix("highlight-source-")
+                .and_then(|rest| github_scope_language("source", rest))
+                .is_some()
+            || class
+                .strip_prefix("highlight-text-")
+                .and_then(|rest| github_scope_language("text", rest))
+                .is_some()
+            || class
+                .strip_prefix("highlight-")
+                .and_then(sphinx_highlight_language)
+                .is_some()
     })
 }
 pub(super) fn explicit_wrapper(element: ElementRef<'_>) -> bool {
@@ -274,9 +340,17 @@ pub(super) fn explicit_wrapper(element: ElementRef<'_>) -> bool {
                 "mw-highlight",
                 // VitePress adaptive Shiki theme wrapper.
                 "vp-adaptive-theme",
+                // WordPress SyntaxHighlighter / Gutenberg code wrappers.
+                "syntaxhighlighter",
+                "wp-block-syntaxhighlighter-code",
+                "wp-block-code",
             ],
-        ) || (matches!(element.value().name(), "div" | "figure")
-            && has_language_class(element))
+        ) || (element.value().name() == "div"
+            && element
+                .value()
+                .classes()
+                .any(|class| class.to_ascii_lowercase().contains("prismjs")))
+            || (matches!(element.value().name(), "div" | "figure") && has_language_class(element))
             || element
                 .value()
                 .attribute("data-rehype-pretty-code-figure")
@@ -292,6 +366,7 @@ fn language_label(raw: &str) -> Option<String> {
     let name = match raw.as_str() {
         "c++" => "cpp",
         "c#" => "csharp",
+        "python3" | "python2" | "py3" => "python",
         "node.js" | "nodejs" => "javascript",
         "shell" | "shell script" => "bash",
         "plain text" | "plaintext" => "text",
@@ -304,22 +379,30 @@ fn language_label(raw: &str) -> Option<String> {
             | "zsh"
             | "fish"
             | "python"
+            | "py"
             | "javascript"
+            | "js"
             | "typescript"
+            | "ts"
             | "java"
             | "kotlin"
+            | "kt"
             | "rust"
+            | "rs"
             | "go"
             | "cpp"
             | "csharp"
+            | "cs"
             | "c"
             | "ruby"
+            | "rb"
             | "php"
             | "swift"
             | "scala"
             | "sql"
             | "json"
             | "yaml"
+            | "yml"
             | "toml"
             | "xml"
             | "html"
@@ -330,6 +413,7 @@ fn language_label(raw: &str) -> Option<String> {
             | "lean"
             | "nasm"
             | "markdown"
+            | "md"
             | "diff"
             | "dockerfile"
             | "powershell"
@@ -339,6 +423,9 @@ fn language_label(raw: &str) -> Option<String> {
             | "haskell"
             | "elixir"
             | "dart"
+            | "http"
+            | "ini"
+            | "rst"
     )
     .then(|| name.to_owned())
 }
@@ -426,6 +513,74 @@ pub(super) fn safe_language(raw: &str) -> Option<String> {
     }
     Some(language_label(raw).unwrap_or_else(|| raw.to_ascii_lowercase()))
 }
+/// Normalize GitHub Linguist TextMate scope suffixes after `highlight-source-`
+/// or `highlight-text-` (e.g. `highlight-text-html-basic` -> `html`,
+/// `highlight-source-js-jsx` -> `jsx`, `highlight-source-shell` -> `bash`).
+fn github_scope_language(kind: &str, raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let mapped = match (kind, lower.as_str()) {
+        ("text", "html-basic" | "html-handlebars" | "html-twig") => Some("html"),
+        ("text", "html-php") => Some("php"),
+        ("text", "html-erb") => Some("erb"),
+        ("text", "html-vue") => Some("vue"),
+        ("text", "html-markdown" | "md") => Some("markdown"),
+        ("text", "tex-latex" | "tex") => Some("latex"),
+        ("text", "plain") => Some("text"),
+        ("source", "js-jsx") => Some("jsx"),
+        ("source", "ts-tsx") => Some("tsx"),
+        ("source", "gfm") => Some("markdown"),
+        ("source", "shell-session" | "shell") => Some("bash"),
+        ("source", "dosbatch" | "batchfile") => Some("batch"),
+        _ => None,
+    };
+    if let Some(lang) = mapped {
+        return Some(lang.to_owned());
+    }
+    if let Some(lang) = language_label(&lower) {
+        return Some(lang);
+    }
+    if is_known_code_language(&lower) {
+        return Some(lower);
+    }
+    // For compound TextMate scopes like `html-php` or `xml-xsl`, check the more
+    // specific trailing segment first, then the leading segment.
+    if let Some((head, tail)) = lower.split_once('-') {
+        if let Some(lang) = language_label(tail) {
+            return Some(lang);
+        }
+        if is_known_code_language(tail) {
+            return Some(tail.to_owned());
+        }
+        if let Some(lang) = language_label(head) {
+            return Some(lang);
+        }
+        if is_known_code_language(head) {
+            return Some(head.to_owned());
+        }
+    }
+    safe_language(&lower)
+}
+
+/// Extract a known Sphinx/Pygments language from `highlight-<lang>` while
+/// ignoring non-language classes like `highlight-default`, `highlight-none`,
+/// `highlight-line`, or `highlight-wrapper`.
+fn sphinx_highlight_language(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "pycon" | "python3" | "python2" | "py3" => Some("python".to_owned()),
+        "shell-session" | "sh-session" => Some("bash".to_owned()),
+        "restructuredtext" => Some("rst".to_owned()),
+        "c++" => Some("cpp".to_owned()),
+        "c#" => Some("csharp".to_owned()),
+        "postgresql" | "mysql" | "sqlite3" | "plpgsql" => Some("sql".to_owned()),
+        "doscon" => Some("batch".to_owned()),
+        _ => language_label(&lower).or_else(|| is_known_code_language(&lower).then_some(lower)),
+    }
+}
+
 fn language_attribute(element: ElementRef<'_>) -> Option<String> {
     for key in [
         "data-code-block-lang",
@@ -444,9 +599,25 @@ fn language_attribute(element: ElementRef<'_>) -> Option<String> {
             .strip_prefix("language-")
             .or_else(|| class.strip_prefix("lang-"))
             .or_else(|| class.strip_prefix("mw-highlight-lang-"))
-            .or_else(|| class.strip_prefix("highlight-source-"))
-            .or_else(|| class.strip_prefix("highlight-text-"))
             .and_then(safe_language)
+        {
+            return Some(value);
+        }
+        if let Some(value) = class
+            .strip_prefix("highlight-source-")
+            .and_then(|rest| github_scope_language("source", rest))
+        {
+            return Some(value);
+        }
+        if let Some(value) = class
+            .strip_prefix("highlight-text-")
+            .and_then(|rest| github_scope_language("text", rest))
+        {
+            return Some(value);
+        }
+        if let Some(value) = class
+            .strip_prefix("highlight-")
+            .and_then(sphinx_highlight_language)
         {
             return Some(value);
         }
@@ -460,8 +631,17 @@ fn language_attribute(element: ElementRef<'_>) -> Option<String> {
     {
         return Some(value);
     }
-    if any_class(element, &["highlight", "hl"]) {
-        return element.value().classes().find_map(language_label);
+    if any_class(element, &["highlight", "hl", "hljs", "syntaxhighlighter"]) {
+        return element.value().classes().find_map(|class| {
+            if matches!(
+                class,
+                "highlight" | "hl" | "hljs" | "syntaxhighlighter" | "nogutter"
+            ) {
+                return None;
+            }
+            language_label(class)
+                .or_else(|| is_known_code_language(class).then(|| class.to_ascii_lowercase()))
+        });
     }
     None
 }
@@ -805,9 +985,6 @@ fn code_language(root: ElementRef<'_>, scope: &LanguageScope<'_>) -> Option<Stri
             if let Some(language) = scope.attribute() {
                 return Some(language.to_owned());
             }
-            if node != root {
-                break;
-            }
             passed_scope = true;
             continue;
         }
@@ -877,7 +1054,7 @@ fn row(element: ElementRef<'_>) -> bool {
         || (element.value().name() == "tr"
             && element
                 .child_elements()
-                .any(|cell| has_class(cell, "blob-code")))
+                .any(|cell| any_class(cell, &["blob-code", "hljs-ln-code"])))
         || element.value().attribute("data-line").is_some()
         || paired_gutter(element).is_some()
         || (element.value().name() == "div"
@@ -991,8 +1168,8 @@ fn render_target(
     };
     let mut text = String::new();
     text_content(content, &mut text, depth + skipped_depth)?;
-    if blob_table(root) {
-        text = excerpt_lines(&text);
+    if blob_table(root) || writerside_block(root) {
+        text = excerpt_lines(text.trim_matches(|c| c == '\n' || c == '\r'));
     }
     Ok((text, code_language(root, scope)))
 }
@@ -1541,5 +1718,176 @@ mod tests {
             code(source, "pre"),
             "<pre><code class=\"language-ts\">const answer: number = 42;</code></pre>"
         );
+    }
+
+    #[test]
+    fn sphinx_highlight_lang_recovers_python_c_bash_sql_rust_and_ignores_default() {
+        let py = r#"<div class="highlight-python3 notranslate"><div class="highlight"><pre><span></span><span class="gp">&gt;&gt;&gt; </span><span class="mi">2</span> <span class="o">+</span> <span class="mi">2</span>
+<span class="go">4</span></pre></div></div>"#;
+        assert_eq!(
+            code(py, ".highlight-python3"),
+            "<pre><code class=\"language-python\">&gt;&gt;&gt; 2 + 2\n4</code></pre>"
+        );
+        // Also works when targeting the inner `.highlight` or `<pre>` directly.
+        assert_eq!(
+            code(py, ".highlight"),
+            "<pre><code class=\"language-python\">&gt;&gt;&gt; 2 + 2\n4</code></pre>"
+        );
+
+        for (cls, expected_lang) in [
+            ("highlight-c", "c"),
+            ("highlight-bash", "bash"),
+            ("highlight-sql", "sql"),
+            ("highlight-rust", "rust"),
+            ("highlight-pycon", "python"),
+        ] {
+            let src = format!(
+                r#"<div class="{cls} notranslate"><div class="highlight"><pre>sample()</pre></div></div>"#
+            );
+            assert_eq!(
+                code(&src, &format!(".{cls}")),
+                format!("<pre><code class=\"language-{expected_lang}\">sample()</code></pre>"),
+                "{cls}"
+            );
+        }
+
+        // Non-language Sphinx classes like `highlight-default` / `highlight-none` must not emit a bogus language.
+        for non_lang in ["highlight-default", "highlight-none", "highlight-wrapper"] {
+            let src = format!(
+                r#"<div class="{non_lang}"><div class="highlight"><pre>plain text</pre></div></div>"#
+            );
+            assert_eq!(
+                code(&src, ".highlight"),
+                "<pre><code>plain text</code></pre>",
+                "{non_lang}"
+            );
+        }
+    }
+
+    #[test]
+    fn highlightjs_bare_classes_and_line_number_tables_are_supported() {
+        assert_eq!(
+            code(
+                r#"<pre><code class="hljs python">def f(): pass</code></pre>"#,
+                "pre"
+            ),
+            "<pre><code class=\"language-python\">def f(): pass</code></pre>"
+        );
+        assert_eq!(
+            code(
+                r#"<pre class="hljs rust"><code>fn main() {}</code></pre>"#,
+                "pre"
+            ),
+            "<pre><code class=\"language-rust\">fn main() {}</code></pre>"
+        );
+        assert_eq!(
+            code(
+                r#"<pre><code class="hljs js">const x = 1;</code></pre>"#,
+                "pre"
+            ),
+            "<pre><code class=\"language-js\">const x = 1;</code></pre>"
+        );
+        assert_eq!(
+            code(
+                r#"<pre><code class="hljs python3">print(1)</code></pre>"#,
+                "pre"
+            ),
+            "<pre><code class=\"language-python\">print(1)</code></pre>"
+        );
+        assert_eq!(
+            code(
+                r#"<pre><code class="hljs nohighlight">plain</code></pre>"#,
+                "pre"
+            ),
+            "<pre><code>plain</code></pre>"
+        );
+
+        // Highlight.js line-number table inside `<pre><code>`.
+        let ln_table = r#"<pre><code class="hljs python"><table class="hljs-ln"><tbody>
+            <tr>
+                <td class="hljs-ln-line hljs-ln-numbers" data-line-number="1"><div class="hljs-ln-n" data-line-number="1">1</div></td>
+                <td class="hljs-ln-line hljs-ln-code" data-line-number="1">def hello():</td>
+            </tr>
+            <tr>
+                <td class="hljs-ln-line hljs-ln-numbers" data-line-number="2"><div class="hljs-ln-n" data-line-number="2">2</div></td>
+                <td class="hljs-ln-line hljs-ln-code" data-line-number="2">    return 42</td>
+            </tr>
+        </tbody></table></code></pre>"#;
+        assert_eq!(
+            code(ln_table, "pre"),
+            "<pre><code class=\"language-python\">def hello():\n    return 42</code></pre>"
+        );
+        // Standalone Highlight.js line-number table (without outer `<pre>`) and empty CSS-only number cells.
+        let standalone_ln = r#"<table class="hljs-ln language-rust"><tbody>
+            <tr>
+                <td class="hljs-ln-line hljs-ln-numbers" data-line-number="1"><div class="hljs-ln-n" data-line-number="1"></div></td>
+                <td class="hljs-ln-line hljs-ln-code" data-line-number="1">fn main() {</td>
+            </tr>
+            <tr>
+                <td class="hljs-ln-line hljs-ln-numbers" data-line-number="2"><div class="hljs-ln-n" data-line-number="2"></div></td>
+                <td class="hljs-ln-line hljs-ln-code" data-line-number="2">    println!("hi");</td>
+            </tr>
+            <tr>
+                <td class="hljs-ln-line hljs-ln-numbers" data-line-number="3"><div class="hljs-ln-n" data-line-number="3"></div></td>
+                <td class="hljs-ln-line hljs-ln-code" data-line-number="3">}</td>
+            </tr>
+        </tbody></table>"#;
+        assert_eq!(
+            code(standalone_ln, "table"),
+            "<pre><code class=\"language-rust\">fn main() {\n    println!(&quot;hi&quot;);\n}</code></pre>"
+        );
+    }
+
+    #[test]
+    fn writerside_bare_code_block_and_prismjs_wrappers_are_captured() {
+        let writerside = "<div class=\"code-block\" data-lang=\"http\">GET https://api.example.com/items\n\n> {%\n    console.log(response.status)\n%}</div>";
+        assert_eq!(
+            code(writerside, ".code-block"),
+            "<pre><code class=\"language-http\">GET https://api.example.com/items\n\n&gt; {%\n    console.log(response.status)\n%}</code></pre>"
+        );
+        // End-to-end extraction on a full page preserves the fenced Writerside block.
+        let full_doc = super::super::extract_html(
+            &format!("<main><article><h1>API</h1><p>Example:</p>{writerside}</article></main>"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            full_doc
+                .markdown
+                .contains("```http\nGET https://api.example.com/items"),
+            "{}",
+            full_doc.markdown
+        );
+        // Bare `div.code-block` without `data-lang` stays ordinary content.
+        assert_eq!(
+            normalized("<div class=\"code-block\">This is prose.</div>", "div"),
+            (false, String::new())
+        );
+
+        let prism = r#"<div class="wp-prismjs-container"><div class="code-toolbar"><button>Copy</button></div><pre class="language-rust"><code>let x = 1;</code></pre></div>"#;
+        assert_eq!(
+            code(prism, ".wp-prismjs-container"),
+            "<pre><code class=\"language-rust\">let x = 1;</code></pre>"
+        );
+    }
+
+    #[test]
+    fn github_compound_highlight_scope_classes_normalize_cleanly() {
+        for (cls, expected_lang) in [
+            ("highlight highlight-text-html-basic", "html"),
+            ("highlight highlight-source-shell", "bash"),
+            ("highlight highlight-source-js", "js"),
+            ("highlight highlight-source-js-jsx", "jsx"),
+            ("highlight highlight-text-html-php", "php"),
+            ("highlight highlight-text-plain", "text"),
+            ("highlight highlight-source-c++", "cpp"),
+        ] {
+            let src = format!(r#"<div class="{cls}"><pre>snippet</pre></div>"#);
+            assert_eq!(
+                code(&src, ".highlight"),
+                format!("<pre><code class=\"language-{expected_lang}\">snippet</code></pre>"),
+                "{cls}"
+            );
+        }
     }
 }

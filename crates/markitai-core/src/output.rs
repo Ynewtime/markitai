@@ -394,7 +394,7 @@ pub(crate) const DOCUMENT_FIELDS: [&str; 5] =
 
 /// Front matter keys in the order they are written, the reference's order;
 /// other keys follow in name order.
-pub(crate) const FIELD_ORDER: [&str; 14] = [
+pub(crate) const FIELD_ORDER: [&str; 15] = [
     "title",
     "source",
     "author",
@@ -404,6 +404,7 @@ pub(crate) const FIELD_ORDER: [&str; 14] = [
     "date",
     "site",
     "published",
+    "modified",
     "canonical_url",
     "description",
     "tags",

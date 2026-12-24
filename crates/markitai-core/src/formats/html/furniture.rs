@@ -10,8 +10,9 @@
 
 use super::Attribute;
 use super::article::{
-    discarded, featured_comment, feed_link, first_heading, furniture, has_non_widget_furniture,
-    heading, name_word, note, structured_page, teaser,
+    chrome_id, discarded, featured_comment, feed_link, first_heading, furniture,
+    has_non_widget_furniture, heading, id_matches_substring, is_hash_link, name_word,
+    non_link_words_capped, note, structured_page, teaser,
 };
 use super::facts::Facts;
 use scraper::{ElementRef, Node};
@@ -55,21 +56,35 @@ const MIN_INTRO: usize = 5;
 /// Whether a heading's text labels the article's own supporting matter: notes,
 /// sources, an appendix. Such a section is content wherever it stands.
 pub(super) fn scholarly_label(text: &str) -> bool {
-    let label = text.trim().trim_end_matches(':').to_lowercase();
-    [
-        "references",
-        "notes",
-        "footnotes",
-        "endnotes",
-        "bibliography",
-        "sources",
-        "citations",
-        "works cited",
-        "acknowledgements",
-        "acknowledgments",
-        "appendix",
-    ]
-    .contains(&label.as_str())
+    let trimmed = text.trim().trim_end_matches(':');
+    if trimmed.is_empty() || trimmed.len() > 20 || !trimmed.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; 20];
+    for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let label = std::str::from_utf8(&buf[..trimmed.len()]).unwrap_or_default();
+    matches!(
+        label,
+        "references"
+            | "notes"
+            | "footnotes"
+            | "endnotes"
+            | "bibliography"
+            | "sources"
+            | "citations"
+            | "works cited"
+            | "acknowledgements"
+            | "acknowledgments"
+            | "appendix"
+    )
+}
+
+/// Zero-allocation check whether an element's heading text is a scholarly label.
+fn element_has_scholarly_label(element: ElementRef<'_>) -> bool {
+    let mut buf = [0u8; 48];
+    short_ascii_label(element, &mut buf).is_some_and(scholarly_label)
 }
 
 /// One element of the region with what lies beneath it.
@@ -171,17 +186,20 @@ fn element_has_footer_name(element: ElementRef<'_>) -> bool {
     if value.attrs.is_empty() {
         return false;
     }
-    value
+    const PATTERNS: [&[u8]; 5] = [
+        b"page-meta",
+        b"post-meta",
+        b"article-footer",
+        b"doc-footer",
+        b"pre-footer",
+    ];
+    if value
         .attribute("class")
-        .into_iter()
-        .chain(value.attribute("id"))
-        .any(|v| {
-            contains_ascii_ci(v, b"page-meta")
-                || contains_ascii_ci(v, b"post-meta")
-                || contains_ascii_ci(v, b"article-footer")
-                || contains_ascii_ci(v, b"doc-footer")
-                || contains_ascii_ci(v, b"pre-footer")
-        })
+        .is_some_and(|v| PATTERNS.iter().any(|p| contains_ascii_ci(v, p)))
+    {
+        return true;
+    }
+    chrome_id(element).is_some_and(|id| PATTERNS.iter().any(|p| id_matches_substring(id, p)))
 }
 
 fn element_has_cta_name(element: ElementRef<'_>) -> bool {
@@ -189,11 +207,14 @@ fn element_has_cta_name(element: ElementRef<'_>) -> bool {
     if value.attrs.is_empty() {
         return false;
     }
-    value
+    const PATTERNS: [&[u8]; 2] = [b"call-to-action", b"recipe-cta"];
+    if value
         .attribute("class")
-        .into_iter()
-        .chain(value.attribute("id"))
-        .any(|v| contains_ascii_ci(v, b"call-to-action") || contains_ascii_ci(v, b"recipe-cta"))
+        .is_some_and(|v| PATTERNS.iter().any(|p| contains_ascii_ci(v, p)))
+    {
+        return true;
+    }
+    chrome_id(element).is_some_and(|id| PATTERNS.iter().any(|p| id_matches_substring(id, p)))
 }
 
 fn is_docs_footer_heading(label: &str) -> bool {
@@ -373,9 +394,12 @@ fn sentence_or_cell(element: ElementRef<'_>) -> bool {
 impl<'a> Region<'a> {
     /// Measure every element of `root` that is not itself left out of a page.
     fn scan(facts: &Facts, root: ElementRef<'a>) -> Self {
-        let mut region = Self { nodes: Vec::new() };
-        let mut stack = vec![(root, None, true, false)];
-        while let Some((element, parent, plain, inline)) = stack.pop() {
+        let mut region = Self {
+            nodes: Vec::with_capacity(256),
+        };
+        // (element, parent, plain_weight [10=prose, 7=#hash anchor, 0=link/heading], inline)
+        let mut stack = vec![(root, None, 10usize, false)];
+        while let Some((element, parent, plain_weight, inline)) = stack.pop() {
             if discarded(facts, element) && parent.is_some() {
                 continue;
             }
@@ -384,27 +408,71 @@ impl<'a> Region<'a> {
             let name = value.name();
             let is_heading = heading(element);
             let has_href = name == "a" && value.attribute("href").is_some();
-            let title = is_heading && plain;
-            let plain = plain && !is_heading && !has_href;
-            let (mut text, mut total, mut paragraphs) = (0, 0, 0);
+            let title = is_heading && plain_weight == 10;
+            let next_weight = if is_heading {
+                0
+            } else if has_href {
+                if plain_weight == 10 && is_hash_link(element) {
+                    // Discount in-page `#hash` anchors at 0.3× link density (0.7× prose credit)
+                    // so cross-reference blocks in technical docs are not dropped as nav chrome.
+                    7
+                } else {
+                    0
+                }
+            } else {
+                plain_weight
+            };
+            let next_inline = inline || sentence_or_cell(element);
+            let (mut text, mut total, mut paragraphs, mut own) = (0, 0, 0, 0);
             if name == "pre" {
                 let words: usize = element.text().map(super::count_words).sum();
                 total = words;
-                if plain {
+                if next_weight == 10 {
                     text = words;
+                    own = words;
                 }
             } else {
                 for child in element.children() {
-                    if let Node::Text(run) = child.value() {
-                        let words = super::count_words(run);
-                        total += words;
-                        if plain {
-                            text += words;
-                            paragraphs += usize::from(words >= MIN_PARAGRAPH);
+                    match child.value() {
+                        Node::Text(run) => {
+                            let words = super::count_words(run);
+                            total += words;
+                            if next_weight == 10 {
+                                text += words;
+                                own += words;
+                                paragraphs += usize::from(words >= MIN_PARAGRAPH);
+                            } else if next_weight == 7 {
+                                text += words.saturating_mul(7) / 10;
+                            }
                         }
+                        Node::Element(_) if next_inline => {
+                            if let Some(child_el) = ElementRef::wrap(child)
+                                && let Some(leaf_text) =
+                                    super::article::folded_inline_leaf_text(child_el)
+                                && !leaf_text.is_empty()
+                            {
+                                let words = super::count_words(leaf_text);
+                                total += words;
+                                if next_weight == 10 {
+                                    text += words;
+                                    own = own.max(words);
+                                    paragraphs += usize::from(words >= MIN_PARAGRAPH);
+                                } else if next_weight == 7 {
+                                    text += words.saturating_mul(7) / 10;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
+            let author = !value.attrs.is_empty()
+                && (value.attribute("itemprop") == Some("author")
+                    || (name == "a"
+                        && value.attribute("rel").is_some_and(|rel| {
+                            rel.split_ascii_whitespace()
+                                .any(|token| token.eq_ignore_ascii_case("author"))
+                        })));
             region.nodes.push(Mass {
                 element,
                 parent,
@@ -420,7 +488,7 @@ impl<'a> Region<'a> {
                             .filter_map(ElementRef::wrap)
                             .any(|n| n.value().name() == "code"))
                     || note(facts, element)
-                    || (is_heading && scholarly_label(&super::plain(element))),
+                    || (is_heading && element_has_scholarly_label(element)),
                 grid: name == "table" && {
                     let (_, rows) = super::table_rows(element);
                     super::table_grid(element, &rows, true)
@@ -430,30 +498,26 @@ impl<'a> Region<'a> {
                     name,
                     "time" | "img" | "picture" | "figure" | "video" | "audio" | "canvas"
                 ),
-                own: text,
+                own,
                 end: index + 1,
                 dated: name == "time",
                 picture: matches!(name, "img" | "picture"),
-                author: value.attribute("itemprop") == Some("author")
-                    || (name == "a"
-                        && value.attribute("rel").is_some_and(|rel| {
-                            rel.split_ascii_whitespace()
-                                .any(|token| token.eq_ignore_ascii_case("author"))
-                        })),
+                author,
                 inline,
             });
-            let inline = inline || sentence_or_cell(element);
             // MathML and `<pre>` subtrees can hold tens of thousands of token
             // nodes and are always kept atomically (`keep: true`); never scan
-            // them for page furniture.
+            // them for page furniture. Inside `sentence_or_cell`, attribute-less
+            // inline formatting leaves were already folded into `Mass` above.
             if !matches!(name, "math" | "pre") {
-                stack.extend(
-                    element
-                        .children()
-                        .rev()
-                        .filter_map(ElementRef::wrap)
-                        .map(|child| (child, Some(index), plain, inline)),
-                );
+                for child in element.children().rev() {
+                    if let Some(child_el) = ElementRef::wrap(child)
+                        && !(next_inline
+                            && super::article::folded_inline_leaf_text(child_el).is_some())
+                    {
+                        stack.push((child_el, Some(index), next_weight, next_inline));
+                    }
+                }
             }
         }
         // Children follow their parent, so each subtree is complete on its turn.
@@ -1388,7 +1452,8 @@ impl<'a> Region<'a> {
         let mut blocks: Vec<usize> = Vec::new();
         let mut index = body + 1;
         while index < end {
-            if featured_comment(self.nodes[index].element) {
+            let el = self.nodes[index].element;
+            if !el.value().attrs.is_empty() && featured_comment(el) {
                 blocks.push(index);
                 index = self.nodes[index].end;
             } else {
@@ -1499,27 +1564,37 @@ impl<'a> Region<'a> {
                 index += 1;
                 continue;
             }
+            // Cheap pre-checks before allocating `super::plain(node.element)`.
+            if node.total == 0
+                || node.links > 0
+                || node.paragraphs > 0
+                || node.keep
+                || node.title
+                || node.picture
+                || !node
+                    .element
+                    .text()
+                    .any(|t| memchr::memchr(b':', t.as_bytes()).is_some())
+            {
+                index = node.end;
+                continue;
+            }
+            let has_media = node
+                .element
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .any(|inner| {
+                    matches!(
+                        inner.value().name(),
+                        "video" | "audio" | "canvas" | "figure"
+                    )
+                });
+            if has_media {
+                index = node.end;
+                continue;
+            }
             let times = times_of_day(&super::plain(node.element));
-            // Times among content (a link, a sentence, a picture, a heading)
-            // belong to it, down to the smallest block.
-            let content = || {
-                node.links > 0
-                    || node.paragraphs > 0
-                    || node.keep
-                    || node.title
-                    || node.picture
-                    || node
-                        .element
-                        .descendants()
-                        .filter_map(ElementRef::wrap)
-                        .any(|inner| {
-                            matches!(
-                                inner.value().name(),
-                                "video" | "audio" | "canvas" | "figure"
-                            )
-                        })
-            };
-            if times < MIN_CLOCKS || content() {
+            if times < MIN_CLOCKS {
                 index = node.end;
             } else if node.total <= times * MAX_CLOCK_WORDS + MAX_EYEBROW {
                 found.push(node.element);
@@ -1935,18 +2010,43 @@ pub(super) fn beside_body<'a>(
 /// Whether a heading label names a trailing non-content section (related links,
 /// comments, subscribe CTA, author bio) rather than real article prose.
 pub(super) fn trailing_chrome_heading(label: &str) -> bool {
-    let norm: String = label
+    let trimmed = label
         .trim()
         .trim_end_matches([':', '!', '—', '–', '-'])
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    if norm.is_empty() || scholarly_label(&norm) {
+        .trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || !trimmed.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let mut len = 0usize;
+    let mut need_space = false;
+    for &b in trimmed.as_bytes() {
+        if b.is_ascii_whitespace() {
+            if len > 0 {
+                need_space = true;
+            }
+            continue;
+        }
+        if need_space {
+            if len >= buf.len() {
+                return false;
+            }
+            buf[len] = b' ';
+            len += 1;
+            need_space = false;
+        }
+        if len >= buf.len() {
+            return false;
+        }
+        buf[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    let norm = std::str::from_utf8(&buf[..len]).unwrap_or_default();
+    if norm.is_empty() || scholarly_label(norm) {
         return false;
     }
     matches!(
-        norm.as_str(),
+        norm,
         "related"
             | "related posts"
             | "related articles"
@@ -2197,7 +2297,7 @@ pub(super) fn trailing_chrome_sections<'a>(
                 }
             }
 
-            let wrapped_heading = (!matches!(tag, "h2" | "h3" | "h4" | "h5" | "h6"))
+            let wrapped_heading = matches!(tag, "div" | "section" | "aside")
                 .then(|| first_heading(child))
                 .flatten()
                 .filter(|h| matches!(h.value().name(), "h2" | "h3" | "h4" | "h5" | "h6"))
@@ -2262,18 +2362,40 @@ pub(super) fn trailing_chrome_sections<'a>(
                     break;
                 }
                 if t == "p" {
-                    let pt = super::plain(node);
-                    let lower = pt.trim().to_ascii_lowercase();
-                    if lower.starts_with("for more ") {
+                    // Check leading "for more " without allocating `plain(node)`.
+                    let starts_for_more = {
+                        let mut pbuf = [0u8; 9];
+                        let mut plen = 0usize;
+                        let mut need_sp = false;
+                        'scan: for chunk in node.text() {
+                            for &b in chunk.as_bytes() {
+                                if b.is_ascii_whitespace() {
+                                    if plen > 0 {
+                                        need_sp = true;
+                                    }
+                                    continue;
+                                }
+                                if need_sp {
+                                    if plen >= 9 {
+                                        break 'scan;
+                                    }
+                                    pbuf[plen] = b' ';
+                                    plen += 1;
+                                    need_sp = false;
+                                }
+                                if plen >= 9 {
+                                    break 'scan;
+                                }
+                                pbuf[plen] = b.to_ascii_lowercase();
+                                plen += 1;
+                            }
+                        }
+                        plen == 9 && &pbuf == b"for more "
+                    };
+                    if starts_for_more {
                         continue;
                     }
-                    let link_words: usize = node
-                        .descendants()
-                        .filter_map(ElementRef::wrap)
-                        .filter(|d| d.value().name() == "a")
-                        .map(super::count_element_words)
-                        .sum();
-                    let non_link = super::count_words(&pt).saturating_sub(link_words);
+                    let non_link = non_link_words_capped(node, 45);
                     child_prose_words += non_link;
                     if non_link > child_max_p_non_link {
                         child_max_p_non_link = non_link;
@@ -2420,17 +2542,17 @@ fn contains_date(text: &str) -> bool {
         "nov",
         "dec",
     ];
-    let tokens: Vec<String> = text
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
+    let is_month = |t: &str| MONTHS.iter().any(|m| t.eq_ignore_ascii_case(m));
     let is_day = |t: &str| {
         let stripped = t
-            .strip_suffix("st")
-            .or_else(|| t.strip_suffix("nd"))
-            .or_else(|| t.strip_suffix("rd"))
-            .or_else(|| t.strip_suffix("th"))
+            .get(..t.len().saturating_sub(2))
+            .filter(|_| {
+                let suf = &t[t.len().saturating_sub(2)..];
+                suf.eq_ignore_ascii_case("st")
+                    || suf.eq_ignore_ascii_case("nd")
+                    || suf.eq_ignore_ascii_case("rd")
+                    || suf.eq_ignore_ascii_case("th")
+            })
             .unwrap_or(t);
         stripped.parse::<u32>().is_ok_and(|d| (1..=31).contains(&d))
     };
@@ -2439,18 +2561,20 @@ fn contains_date(text: &str) -> bool {
             && t.bytes().all(|b| b.is_ascii_digit())
             && (t.starts_with("19") || t.starts_with("20"))
     };
-    for (i, tok) in tokens.iter().enumerate() {
-        if !MONTHS.contains(&tok.as_str()) {
-            continue;
-        }
-        // `Month DD YYYY` or `DD Month YYYY`
-        let month_day_year = tokens.get(i + 1).is_some_and(|d| is_day(d))
-            && tokens.get(i + 2).is_some_and(|y| is_year(y));
-        let day_month_year =
-            i > 0 && is_day(&tokens[i - 1]) && tokens.get(i + 1).is_some_and(|y| is_year(y));
-        if month_day_year || day_month_year {
+    let mut prev: Option<&str> = None;
+    let mut cur: Option<&str> = None;
+    for next in text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        if let (Some(p), Some(c)) = (prev, cur)
+            && ((is_month(p) && is_day(c) && is_year(next))
+                || (is_day(p) && is_month(c) && is_year(next)))
+        {
             return true;
         }
+        prev = cur;
+        cur = Some(next);
     }
     false
 }
@@ -3719,5 +3843,55 @@ mod tests {
             .markdown;
         assert!(md3.contains("# Kubeadm Generated"), "got:\n{md3}");
         assert!(!md3.contains("Was this page helpful"), "got:\n{md3}");
+    }
+
+    #[test]
+    fn hash_anchors_and_delimiterless_ids_preserve_docs_and_non_footer_blocks() {
+        let doc = Html::parse_document(
+            r##"<html><body><main>
+                <div id="feedbackloop">
+                    <h2>Feedback Loop</h2>
+                    <p>This section explains feedback loops in control theory.</p>
+                </div>
+                <h2 id="footer">Footer Architecture</h2>
+                <div id="hash-list">
+                    <a href="#a">Alpha overview</a>
+                    <a href="#b">Beta overview</a>
+                    <a href="#c">Gamma overview</a>
+                    <a href="#d">Delta overview</a>
+                    <a href="#e">Epsilon overview</a>
+                </div>
+            </main></body>"##,
+        );
+        let facts = Facts::new(doc.root_element());
+        let region = Region::scan(&facts, doc.root_element());
+        let hash_node = region
+            .nodes
+            .iter()
+            .find(|n| n.element.value().attribute("id") == Some("hash-list"))
+            .expect("hash-list node");
+        // 10 words inside `#hash` links receive 0.7× running-text credit (7 words).
+        assert_eq!(hash_node.total, 10);
+        assert_eq!(hash_node.text, 5); // 5 links × (2 * 7 / 10 = 1) = 5
+
+        let fb_el = region
+            .nodes
+            .iter()
+            .find(|n| n.element.value().attribute("id") == Some("feedbackloop"))
+            .expect("feedbackloop")
+            .element;
+        assert!(!element_has_footer_name(fb_el));
+        assert!(!element_has_cta_name(fb_el));
+
+        let heading_el = region
+            .nodes
+            .iter()
+            .find(|n| {
+                n.element.value().name() == "h2"
+                    && n.element.value().attribute("id") == Some("footer")
+            })
+            .expect("h2#footer")
+            .element;
+        assert!(!element_has_footer_name(heading_el));
     }
 }

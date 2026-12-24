@@ -80,10 +80,39 @@ fn starts_with_tag_ci(bytes: &[u8], tag: &[u8]) -> bool {
 /// stray quotes such as `<style type="text/css"">` never swallow the document.
 #[inline]
 fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    // Fast path: skip the tag name inline. Most HTML tags (`<p>`, `<b>`, `<li>`,
+    // `<div>`, `<td>`, `<tr>`, `<h2>`, `<br/>`) carry no attributes at all, so
+    // returning immediately avoids `memchr2` call setup across the whole tail.
     let mut i = start + 1;
     while i < bytes.len() {
-        let rel = memchr::memchr2(b'>', b'=', &bytes[i..])?;
-        let at = i + rel;
+        let b = bytes[i];
+        if b == b'>' {
+            return Some(i);
+        }
+        if b == b'/' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                return Some(i + 1);
+            }
+            break;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+    while i < bytes.len() {
+        // Inline fast scan for short attribute names (`href=`, `class=`, `id=`,
+        // `style=`) and closing `>` before invoking `memchr2` SIMD setup.
+        let inline_limit = (i + 24).min(bytes.len());
+        let mut at = i;
+        while at < inline_limit && bytes[at] != b'>' && bytes[at] != b'=' {
+            at += 1;
+        }
+        if at == inline_limit {
+            let rel = memchr::memchr2(b'>', b'=', &bytes[at..])?;
+            at += rel;
+        }
         if bytes[at] == b'>' {
             return Some(at);
         }
@@ -97,8 +126,18 @@ fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
         }
         let b = bytes[j];
         if b == b'"' || b == b'\'' {
-            let end_rel = memchr(b, &bytes[j + 1..])?;
-            i = j + 1 + end_rel + 1;
+            let val_start = j + 1;
+            let q_limit = (val_start + 24).min(bytes.len());
+            let mut q = val_start;
+            while q < q_limit && bytes[q] != b {
+                q += 1;
+            }
+            if q < q_limit {
+                i = q + 1;
+            } else {
+                let end_rel = memchr(b, &bytes[q..])?;
+                i = q + end_rel + 1;
+            }
         } else {
             // Unquoted attribute value: advance until ASCII whitespace or `>`
             // so `="` inside an unquoted value cannot start a quoted string.
@@ -270,10 +309,28 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Check if an opening `<math ...>` tag carries a non-empty `alttext` attribute.
-fn math_has_nonempty_alttext(open_tag: &[u8]) -> bool {
-    extract_attr_value(open_tag, b"alttext")
-        .is_some_and(|val| val.iter().any(|b| !b.is_ascii_whitespace()))
+/// Check if an opening `<math ...>` tag carries a trustworthy non-empty `alttext`
+/// attribute that can safely replace the MathML presentation tree without losing
+/// structure. Matches `super::math::is_trustworthy_latex_attribute`.
+fn math_has_trustworthy_alttext(open_tag: &[u8], inner: &[u8]) -> bool {
+    let Some(val) = extract_attr_value(open_tag, b"alttext") else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(val) else {
+        return false;
+    };
+    let has_complex = contains_ascii_ci(inner, b"<mfrac")
+        || contains_ascii_ci(inner, b"<msqrt")
+        || contains_ascii_ci(inner, b"<mroot")
+        || contains_ascii_ci(inner, b"<msub")
+        || contains_ascii_ci(inner, b"<msup")
+        || contains_ascii_ci(inner, b"<msubsup")
+        || contains_ascii_ci(inner, b"<munder")
+        || contains_ascii_ci(inner, b"<mover")
+        || contains_ascii_ci(inner, b"<munderover")
+        || contains_ascii_ci(inner, b"<mtable")
+        || contains_ascii_ci(inner, b"<mmultiscripts");
+    super::math::is_trustworthy_latex_attribute(text, has_complex)
 }
 
 /// Extract the `<annotation encoding="application/x-tex">...</annotation>` slice
@@ -610,14 +667,60 @@ fn has_prose_paragraph(inner: &[u8]) -> bool {
                     continue;
                 }
                 if !in_link {
-                    if b.is_ascii_whitespace() {
-                        in_word = false;
-                    } else if !in_word {
-                        in_word = true;
-                        words += 1;
-                        if words >= 10 {
-                            return true;
+                    if b < 0x80 {
+                        if b.is_ascii_alphanumeric() || b == b'_' {
+                            if !in_word {
+                                in_word = true;
+                                words += 1;
+                                if words >= 10 {
+                                    return true;
+                                }
+                            }
+                        } else {
+                            in_word = false;
                         }
+                    } else {
+                        let width = match b {
+                            0xc2..=0xdf => 2,
+                            0xe0..=0xef => 3,
+                            0xf0..=0xf4 => 4,
+                            _ => 0,
+                        };
+                        if width > 0
+                            && j + width <= body.len()
+                            && let Ok(s) = std::str::from_utf8(&body[j..j + width])
+                            && let Some(ch) = s.chars().next()
+                        {
+                            let is_cjk = matches!(
+                                ch as u32,
+                                0x3040..=0x30ff
+                                    | 0x3400..=0x4dbf
+                                    | 0x4e00..=0x9fff
+                                    | 0xac00..=0xd7af
+                                    | 0xf900..=0xfaff
+                                    | 0x20000..=0x2a6df
+                            );
+                            if is_cjk {
+                                words += 1;
+                                if words >= 10 {
+                                    return true;
+                                }
+                                in_word = false;
+                            } else if ch.is_alphanumeric() {
+                                if !in_word {
+                                    in_word = true;
+                                    words += 1;
+                                    if words >= 10 {
+                                        return true;
+                                    }
+                                }
+                            } else {
+                                in_word = false;
+                            }
+                            j += width;
+                            continue;
+                        }
+                        in_word = false;
                     }
                 }
                 j += 1;
@@ -735,19 +838,39 @@ fn inspect_svg_inner(inner: &[u8], aria_hidden: bool) -> (bool, bool) {
 
 /// Whether an inline `<script>` tag can be safely skipped before HTML parsing.
 /// Preserves ALL JSON/LD/math/hydration/streaming scripts and any script with
-/// `src`, `id`, or `data-*` attributes.
+/// `src`, `data-*`, or data-bearing `id` attributes.
 fn is_skippable_script(open_tag: &[u8], body: &[u8]) -> bool {
     if body.len() < 128 {
         return false;
     }
-    // Keep any script with `src=`, `id=`, `data-`, or non-JS `type=` (JSON, LD+JSON, math/tex).
+    // Keep any script with `src=`, `data-`, or non-JS `type=` (JSON, LD+JSON, math/tex).
     if contains_ascii_ci(open_tag, b"src=")
-        || contains_ascii_ci(open_tag, b"id=")
         || contains_ascii_ci(open_tag, b"data-")
         || contains_ascii_ci(open_tag, b"json")
         || contains_ascii_ci(open_tag, b"math/tex")
     {
         return false;
+    }
+    // Preserve scripts whose `id` looks like embedded state/data (e.g. `js-initialData`,
+    // `__NEXT_DATA__`, `initial-state`, `preloads-json`, `markitai-*`), while allowing
+    // ordinary JS/analytics bundles with arbitrary ids (e.g. `id="gu"`, `id="google_analytics"`)
+    // to be filtered by `KEEP_RE`.
+    if let Some(id) = extract_attr_value(open_tag, b"id") {
+        let is_data_id = contains_ascii_ci(id, b"data")
+            || contains_ascii_ci(id, b"state")
+            || contains_ascii_ci(id, b"initial")
+            || contains_ascii_ci(id, b"preload")
+            || contains_ascii_ci(id, b"markitai")
+            || contains_ascii_ci(id, b"next")
+            || contains_ascii_ci(id, b"nuxt")
+            || contains_ascii_ci(id, b"apollo")
+            || contains_ascii_ci(id, b"remix")
+            || contains_ascii_ci(id, b"props")
+            || contains_ascii_ci(id, b"json")
+            || contains_ascii_ci(id, b"hydrat");
+        if is_data_id {
+            return false;
+        }
     }
     // Keep if `type=` is present and not a standard JS MIME type.
     if contains_ascii_ci(open_tag, b"type=")
@@ -759,10 +882,12 @@ fn is_skippable_script(open_tag: &[u8], body: &[u8]) -> bool {
     }
     // Single-pass Aho-Corasick / Teddy SIMD scan for all hydration, embedded
     // article JSON, and React/Next/TanStack streaming SSR swap markers.
+    // Note: React Fizz slot IDs are quoted hex (`"B:0"`, `"S:1"`, `"P:2"`),
+    // never bare `P:`/`S:` (which falsely match every `http:`/`https:` URL in JS).
     static KEEP_RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
     let re = KEEP_RE.get_or_init(|| {
         regex::bytes::Regex::new(
-            r"_preloads|INITIAL|Initial|initial|videoDetails|captionTracks|video\.twimg\.com|video_info|NEXT_DATA|__next_f|\$R\[|\$RC|\$RS|\$RX|tsr|body_html|bodyHTML|articleBody|window\.__|getElementById|replaceChild|insertBefore|render_data|SSR_DATA|NUXT|APOLLO|partnereventstore|issueViewer|pullRequestsLayout|tweet_results|NoteTweet|opus|B:|S:|P:",
+            r#"_preloads|__INITIAL_STATE__|initialState|ytInitial|initialData|videoDetails|captionTracks|video\.twimg\.com|video_info|NEXT_DATA|__next_f|\$R\[|\$RC|\$RS|\$RX|tsr|body_html|bodyHTML|articleBody|window\.__|getElementById|replaceChild|insertBefore|render_data|SSR_DATA|NUXT|APOLLO|partnereventstore|issueViewer|pullRequestsLayout|tweet_results|NoteTweet|["'](?:B|S|P):[0-9a-fA-F]"#,
         )
         .expect("static keep-script regex")
     });
@@ -878,10 +1003,19 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
                     protected_depth -= 1;
                 }
             }
-            let Some(gt_rel) = memchr(b'>', &bytes[lt + 2..]) else {
-                break;
-            };
-            pos = lt + 2 + gt_rel + 1;
+            let mut j = lt + 2;
+            let limit = (j + 16).min(bytes.len());
+            while j < limit && bytes[j] != b'>' {
+                j += 1;
+            }
+            if j < limit {
+                pos = j + 1;
+            } else {
+                let Some(gt_rel) = memchr(b'>', &bytes[j..]) else {
+                    break;
+                };
+                pos = j + gt_rel + 1;
+            }
             continue;
         }
 
@@ -1409,20 +1543,20 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
                     let open_tag = &bytes[lt..=gt];
                     let inner = &bytes[gt + 1..close_start];
                     if inner.len() >= 32 && !contains_ascii_ci(inner, b"<math") {
-                        if math_has_nonempty_alttext(open_tag) {
-                            let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
-                            buf.push_slice(&source[copy_from..=gt]);
-                            buf.push_slice("</math>");
-                            copy_from = after;
-                            pos = after;
-                            continue;
-                        }
                         if let Some(ann) = extract_tex_annotation(inner) {
                             let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
                             buf.push_slice(&source[copy_from..=gt]);
                             // `ann` is a subslice of `inner`, which is a subslice of `source`.
                             let ann_offset = ann.as_ptr() as usize - bytes.as_ptr() as usize;
                             buf.push_slice(&source[ann_offset..ann_offset + ann.len()]);
+                            buf.push_slice("</math>");
+                            copy_from = after;
+                            pos = after;
+                            continue;
+                        }
+                        if math_has_trustworthy_alttext(open_tag, inner) {
+                            let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
+                            buf.push_slice(&source[copy_from..=gt]);
                             buf.push_slice("</math>");
                             copy_from = after;
                             pos = after;
@@ -1496,6 +1630,7 @@ impl<S> Bounded<S> {
             open: RefCell::new(Open {
                 elements: Vec::with_capacity(64),
                 dropped: HashMap::new(),
+                ..Open::default()
             }),
         }
     }
@@ -1530,11 +1665,21 @@ impl<S: TokenSink> TokenSink for Bounded<S> {
 }
 
 /// The elements counted open, and the start tags dropped whose end tags are
-/// still to come.
+/// still to come. Exact per-kind counts keep `close_implied` O(1) when none
+/// of the target elements is currently open (eliminating O(depth^2) scans on
+/// deeply nested `<div>` trees and redundant stack scans on wide documents).
 #[derive(Default)]
 struct Open {
     elements: Vec<Element>,
     dropped: HashMap<LocalName, usize>,
+    p_count: u16,
+    li_count: u16,
+    dd_dt_count: u16,
+    td_th_count: u16,
+    tr_count: u16,
+    table_sec_count: u16,
+    button_count: u16,
+    foreign_count: u16,
 }
 
 struct Element {
@@ -1544,16 +1689,57 @@ struct Element {
 }
 
 impl Open {
+    #[inline]
+    fn adjust_counts(&mut self, element: &Element, delta: i32) {
+        if element.foreign {
+            self.foreign_count = (self.foreign_count as i32 + delta) as u16;
+            return;
+        }
+        match &*element.name {
+            "p" => self.p_count = (self.p_count as i32 + delta) as u16,
+            "li" => self.li_count = (self.li_count as i32 + delta) as u16,
+            "dd" | "dt" => self.dd_dt_count = (self.dd_dt_count as i32 + delta) as u16,
+            "td" | "th" => self.td_th_count = (self.td_th_count as i32 + delta) as u16,
+            "tr" => self.tr_count = (self.tr_count as i32 + delta) as u16,
+            "thead" | "tbody" | "tfoot" => {
+                self.table_sec_count = (self.table_sec_count as i32 + delta) as u16;
+            }
+            "button" => self.button_count = (self.button_count as i32 + delta) as u16,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn push_el(&mut self, element: Element) {
+        self.adjust_counts(&element, 1);
+        self.elements.push(element);
+    }
+
+    #[inline]
+    fn pop_el(&mut self) {
+        if let Some(el) = self.elements.pop() {
+            self.adjust_counts(&el, -1);
+        }
+    }
+
+    #[inline]
+    fn truncate_el(&mut self, new_len: usize) {
+        while self.elements.len() > new_len {
+            self.pop_el();
+        }
+    }
+
     /// Counts a start tag; false when it is dropped.
     fn start(&mut self, tag: &Tag) -> bool {
         let name = &*tag.name;
         if matches!(name, "html" | "head" | "body" | "frameset") {
             return true;
         }
-        let in_foreign = self
-            .elements
-            .last()
-            .is_some_and(|top| top.foreign && !integration_point(&top.name));
+        let in_foreign = self.foreign_count > 0
+            && self
+                .elements
+                .last()
+                .is_some_and(|top| top.foreign && !integration_point(&top.name));
         let foreign = if in_foreign && breaks_out(tag) {
             // The parser leaves foreign content for these.
             while self
@@ -1561,7 +1747,7 @@ impl Open {
                 .last()
                 .is_some_and(|top| top.foreign && !integration_point(&top.name))
             {
-                self.elements.pop();
+                self.pop_el();
             }
             false
         } else {
@@ -1610,7 +1796,7 @@ impl Open {
             *self.dropped.entry(tag.name.clone()).or_default() += 1;
             return false;
         }
-        self.elements.push(Element {
+        self.push_el(Element {
             name: tag.name.clone(),
             foreign,
         });
@@ -1628,7 +1814,7 @@ impl Open {
         }
         // Fast path: well-formed closing tag matches the top of the open stack.
         if self.elements.last().is_some_and(|top| top.name == tag.name) {
-            self.elements.pop();
+            self.pop_el();
             return true;
         }
         let name = &*tag.name;
@@ -1646,7 +1832,7 @@ impl Open {
         if let Some(position) = position
             && self.elements[position].name == tag.name
         {
-            self.elements.truncate(position);
+            self.truncate_el(position);
         }
         true
     }
@@ -1654,31 +1840,31 @@ impl Open {
     /// The elements a start tag `name` closes before it opens, as the parser
     /// closes them.
     fn close_implied(&mut self, name: &str) {
-        if closes_p(name) {
+        if self.p_count > 0 && closes_p(name) {
             self.close_in_scope("p", |element| {
                 scope_boundary(element) || element == "button"
             });
         }
         match name {
-            "li" => self.close_in_scope("li", |element| {
+            "li" if self.li_count > 0 => self.close_in_scope("li", |element| {
                 special(element) && !matches!(element, "address" | "div" | "p")
             }),
-            "dd" | "dt" => {
+            "dd" | "dt" if self.dd_dt_count > 0 => {
                 self.close_either("dd", "dt", |element| {
                     special(element) && !matches!(element, "address" | "div" | "p")
                 });
             }
-            "td" | "th" => self.close_either("td", "th", table_boundary),
-            "tr" => self.close_in_scope("tr", table_boundary),
-            "thead" | "tbody" | "tfoot" => {
+            "td" | "th" if self.td_th_count > 0 => self.close_either("td", "th", table_boundary),
+            "tr" if self.tr_count > 0 => self.close_in_scope("tr", table_boundary),
+            "thead" | "tbody" | "tfoot" if self.table_sec_count > 0 => {
                 if let Some(position) = self.find(
                     |element| matches!(element, "thead" | "tbody" | "tfoot"),
                     table_boundary,
                 ) {
-                    self.elements.truncate(position);
+                    self.truncate_el(position);
                 }
             }
-            "button" => self.close_in_scope("button", scope_boundary),
+            "button" if self.button_count > 0 => self.close_in_scope("button", scope_boundary),
             "option" => self.close_top(&["option"]),
             "optgroup" => self.close_top(&["option", "optgroup"]),
             "rb" | "rp" | "rt" | "rtc" => self.close_top(&["rb", "rp", "rt", "rtc"]),
@@ -1691,14 +1877,14 @@ impl Open {
 
     fn close_in_scope(&mut self, name: &str, boundary: impl Fn(&str) -> bool) {
         if let Some(position) = self.find(|element| element == name, boundary) {
-            self.elements.truncate(position);
+            self.truncate_el(position);
         }
     }
 
     fn close_either(&mut self, first: &str, second: &str, boundary: impl Fn(&str) -> bool) {
         if let Some(position) = self.find(|element| element == first || element == second, boundary)
         {
-            self.elements.truncate(position);
+            self.truncate_el(position);
         }
     }
 
@@ -1708,7 +1894,7 @@ impl Open {
             .last()
             .is_some_and(|top| !top.foreign && names.contains(&&*top.name))
         {
-            self.elements.pop();
+            self.pop_el();
         }
     }
 
@@ -2228,5 +2414,78 @@ mod tests {
             fp2.contains("<mrow>"),
             "MathML with non-exact charset encoding must not be stripped"
         );
+    }
+
+    #[test]
+    fn prefilter_skips_url_js_and_non_data_ids_while_preserving_hydration_and_cjk_tabpanels() {
+        let pad =
+            "Real article prose sentence with enough words to fill out the document. ".repeat(12);
+        let url_js = format!(
+            "var cfg = {{ api: 'https://cdn.example.test/v1', fallback: 'http://cdn.example.test/v1' }}; {}",
+            "/* analytics */ ".repeat(12)
+        );
+        let fizz_js = format!(
+            "window.$RC = function(){{}}; var slot = \"B:0\"; {}",
+            "/* react fizz payload */ ".repeat(8)
+        );
+        let init_state_js = format!(
+            "window.__INITIAL_STATE__ = {{ title: 'Kept' }}; {}",
+            "/* state */ ".repeat(12)
+        );
+        let html = format!(
+            r#"<!doctype html><html><head>
+            <script id="google_analytics">{url_js}</script>
+            <script>{url_js}</script>
+            <script>{fizz_js}</script>
+            <script>{init_state_js}</script>
+            <script id="js-initialData">{url_js}</script>
+            <script id="__NEXT_DATA__" type="application/json">{{"props":{{}}}}</script>
+            </head><body>
+            <a role="tab" aria-selected="true" aria-controls="main-tab">Main</a>
+            <a role="tab" aria-selected="false" aria-controls="history">History</a>
+            <div id="main-tab" role="tabpanel"><p>{pad}</p></div>
+            <div id="history" role="tabpanel"><p>这段历史介绍包含超过十个中文汉字因此必须保留</p></div>
+            </body></html>"#
+        );
+        let filtered = prefilter_html(&html);
+        assert!(
+            !filtered.contains("id=\"google_analytics\""),
+            "ordinary non-data script with URLs should be skipped"
+        );
+        assert!(
+            filtered.contains("slot = \"B:0\""),
+            "React Fizz streaming slot script must be preserved"
+        );
+        assert!(
+            filtered.contains("__INITIAL_STATE__"),
+            "hydration initial state script must be preserved"
+        );
+        assert!(
+            filtered.contains("id=\"js-initialData\""),
+            "data-bearing script id must be preserved"
+        );
+        assert!(
+            filtered.contains("id=\"__NEXT_DATA__\""),
+            "__NEXT_DATA__ script must be preserved"
+        );
+        assert!(
+            filtered.contains("这段历史介绍"),
+            "CJK prose tabpanel must be preserved by CJK-aware has_prose_paragraph"
+        );
+
+        // Long non-ASCII punctuation-only `<p>` (< 10 words) and invalid trailing UTF-8
+        // must decode per codepoint in O(1) (linear overall time).
+        let long_non_ascii = format!("<p>{}</p>", "—·•…".repeat(8000));
+        let start = std::time::Instant::now();
+        assert!(!has_prose_paragraph(long_non_ascii.as_bytes()));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "has_prose_paragraph took {:?} on 96 KB non-ASCII punctuation",
+            start.elapsed()
+        );
+        let mut with_bad_tail = b"<p>\xe4\xb8\xad\xe6\x96\x87\xe6\xb5\x8b\xe8\xaf\x95\xe5\x86\x85\xe5\xae\xb9\xe8\xb6\x85\xe8\xbf\x87\xe5\x8d\x81\xe5\xad\x97".to_vec();
+        with_bad_tail.push(0xff);
+        with_bad_tail.extend_from_slice(b"</p>");
+        assert!(has_prose_paragraph(&with_bad_tail));
     }
 }

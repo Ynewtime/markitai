@@ -65,6 +65,11 @@ trimmed Project Gutenberg eBook (public domain in the USA) and markitdown's
 test.epub (MIT, Copyright (c) Microsoft Corporation), whose license is in
 LICENSE-markitdown there; provenance.json records their sources and hashes.
 
+HTML-to-Markdown conformance fixtures in crates/markitai-core/tests/fixtures/html_gate/
+include the synthetic test suites from Turndown 7.2.5 (MIT, Copyright (c) 2017 Dom Christie)
+and turndown-plugin-gfm 1.0.2 (MIT, Copyright (c) 2017 Dom Christie), with complete licenses
+in LICENSE-turndown and LICENSE-turndown-plugin-gfm and source/hash digests in provenance.json.
+
 The bounded offline token-pricing catalog derives selected rows from LiteLLM
 1.106.0.dev2's bundled model data. Its original BerriAI copyright/license notice,
 exact selected source objects and official tariff/alias provenance are retained

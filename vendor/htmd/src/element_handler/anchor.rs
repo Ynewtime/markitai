@@ -145,21 +145,29 @@ impl AnchorElementHandler {
             let title = title
                 .as_deref()
                 .map_or(String::new(), |t| format!(" \"{t}\""));
+            // markitai: wrap referenced destinations containing spaces in `<...>`
+            // per CommonMark link reference definitions (matching inlined links).
+            let has_spaces_in_link = link.contains(' ');
+            let destination = if has_spaces_in_link {
+                concat_strings!("<", link, ">")
+            } else {
+                link.to_string()
+            };
             let (current, append) = match style {
                 LinkReferenceStyle::Full => {
                     let index = (links.borrow().len() + 1).to_string();
                     (
                         concat_strings!("[", content, "][", index, "]"),
-                        concat_strings!("[", index, "]: ", link, title),
+                        concat_strings!("[", index, "]: ", destination, title),
                     )
                 }
                 LinkReferenceStyle::Collapsed => (
                     concat_strings!("[", content, "][]"),
-                    concat_strings!("[", content, "]: ", link, title),
+                    concat_strings!("[", content, "]: ", destination, title),
                 ),
                 LinkReferenceStyle::Shortcut => (
                     concat_strings!("[", content, "]"),
-                    concat_strings!("[", content, "]: ", link, title),
+                    concat_strings!("[", content, "]: ", destination, title),
                 ),
             };
             links.borrow_mut().push(append);

@@ -45,10 +45,10 @@ fn named(element: ElementRef<'_>, names: &[&str]) -> bool {
 }
 
 pub(super) fn note(facts: &Facts, element: ElementRef<'_>) -> bool {
+    if element.value().attrs.is_empty() {
+        return false;
+    }
     facts.remember(element, Fact::Note, || {
-        if element.value().attrs.is_empty() {
-            return false;
-        }
         if super::note_context(facts, element) {
             return true;
         }
@@ -249,17 +249,149 @@ fn related_cards(facts: &Facts, element: ElementRef<'_>) -> bool {
     count >= 2
 }
 
+/// Whether an element is empty per CSS `:empty` (ignoring comments and
+/// whitespace-only text nodes which produce no Markdown output).
+fn is_css_empty(element: ElementRef<'_>) -> bool {
+    element.children().all(|child| match child.value() {
+        Node::Text(text) => text.trim().is_empty(),
+        Node::Comment(_) => true,
+        _ => false,
+    })
+}
+
+/// Whether `class_attr` carries a `paywall` class token/substring (e.g.
+/// Future PLC's `<div class="paywall" aria-hidden="true">`).
+fn has_paywall_class(class_attr: Option<&str>) -> bool {
+    class_attr.is_some_and(|c| contains_ascii_ci(c, b"paywall"))
+}
+
+/// Whether `class_attr` marks a mixed article-and-ad wrapper (`with-ad`,
+/// `article-with-ad`, `story_with_ad`) that must never be dropped as pure ad chrome.
+fn has_with_ad_class(class_attr: Option<&str>) -> bool {
+    class_attr.is_some_and(|classes| {
+        contains_ascii_ci(classes, b"with-ad") || contains_ascii_ci(classes, b"with_ad")
+    }) && class_attr.is_some_and(|classes| {
+        classes.split_ascii_whitespace().any(|tok| {
+            let b = tok.as_bytes();
+            b.eq_ignore_ascii_case(b"with-ad")
+                || b.eq_ignore_ascii_case(b"with_ad")
+                || (b.len() > 8
+                    && (b[b.len() - 8..].eq_ignore_ascii_case(b"-with-ad")
+                        || b[b.len() - 8..].eq_ignore_ascii_case(b"_with_ad")))
+        })
+    })
+}
+
+/// Inline elements whose `id` inside a `<p>` is a prose term anchor
+/// (e.g. `<span id="related-claim">`), never page chrome.
+fn is_inline_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "span"
+            | "strong"
+            | "em"
+            | "i"
+            | "b"
+            | "u"
+            | "code"
+            | "small"
+            | "sub"
+            | "sup"
+            | "mark"
+            | "del"
+            | "ins"
+            | "q"
+            | "abbr"
+            | "cite"
+            | "time"
+            | "relative-time"
+            | "dfn"
+            | "var"
+            | "kbd"
+            | "samp"
+            | "font"
+    )
+}
+
+/// An element's `id` when it is eligible for chrome/furniture matching.
+/// Skips headings (`h1..h6`, which carry auto-generated slugs), inline elements
+/// inside `<p>` (term anchors), and Pandoc/Quarto `section.levelN` heading wrappers.
+pub(super) fn chrome_id(element: ElementRef<'_>) -> Option<&str> {
+    let value = element.value();
+    let id = value.attribute("id")?;
+    if id.is_empty() {
+        return None;
+    }
+    let tag = value.name();
+    if heading(element) {
+        return None;
+    }
+    if is_inline_tag(tag)
+        && element
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|anc| anc.value().name() == "p")
+    {
+        return None;
+    }
+    if tag == "section"
+        && value.class_names().any(|c| {
+            let b = c.as_bytes();
+            b.len() >= 6
+                && b[..5].eq_ignore_ascii_case(b"level")
+                && b[5..].iter().all(u8::is_ascii_digit)
+        })
+        && ((id.len() >= 4 && id.as_bytes()[..4].eq_ignore_ascii_case(b"sec-"))
+            || first_heading(element).is_some())
+    {
+        return None;
+    }
+    Some(id)
+}
+
+/// Whether an `id` contains a structural delimiter (`_`, `-`, `.`, `:`, whitespace).
+/// Delimiter-less IDs (e.g. `mercurial`, `theroleofthings`, `loopsandfeedback`)
+/// are usually concatenated content slugs and require whole-token matching.
+#[inline]
+pub(super) fn id_has_delimiter(id: &str) -> bool {
+    id.bytes()
+        .any(|b| b.is_ascii_whitespace() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+/// Substring match for delimited IDs; exact case-insensitive whole-string match
+/// for delimiter-less IDs.
+#[inline]
+pub(super) fn id_matches_substring(id: &str, needle: &[u8]) -> bool {
+    if id_has_delimiter(id) {
+        contains_ascii_ci(id, needle)
+    } else {
+        id.as_bytes().eq_ignore_ascii_case(needle)
+    }
+}
+
+/// Whether an element is an in-page fragment anchor (`<a href="#section">`,
+/// excluding bare `"#"` placeholder links).
+#[inline]
+pub(super) fn is_hash_link(element: ElementRef<'_>) -> bool {
+    element.value().name() == "a"
+        && element.value().attribute("href").is_some_and(|href| {
+            let href = href.trim();
+            href.len() > 1 && href.starts_with('#')
+        })
+}
+
 /// Whether a page's framework classes hide an element as defuddle reads them:
 /// `hidden` or `invisible`, also behind a variant (`md:hidden`, a site's own
 /// `not-machine:hidden`), Bulma's `is-hidden`, Bootstrap's `d-none` or a
 /// CSS-module `isHidden-…` name or a BEM `hidden` modifier
 /// (`feedback--response__hidden`, `menu--hidden`; not `visually--hidden` or
 /// `overflow--hidden`), unless a responsive class shows it again
-/// (`hidden md:block`, `d-none d-lg-flex`). Arbitrary variants
-/// (`[&_.x]:hidden`) target other elements. Fragments (books, email) come
-/// without the site's style sheet, so this is full-page chrome only.
-fn hidden_class(element: ElementRef<'_>) -> bool {
-    let Some(classes) = element.value().attribute("class") else {
+/// (`hidden md:block`, `d-none d-lg-flex`) or `empty:hidden` targets a
+/// non-empty element. Arbitrary variants (`[&_.x]:hidden`) target other
+/// elements. Fragments (books, email) come without the site's style sheet,
+/// so this is full-page chrome only.
+fn hidden_class(element: ElementRef<'_>, class_attr: Option<&str>) -> bool {
+    let Some(classes) = class_attr else {
         return false;
     };
     if classes.len() < 6
@@ -270,6 +402,7 @@ fn hidden_class(element: ElementRef<'_>) -> bool {
         return false;
     }
     let mut hidden = false;
+    let mut empty_checked: Option<bool> = None;
     for class in classes.split_ascii_whitespace() {
         // Bootstrap shows a `d-none` element again at a breakpoint (`d-md-block`).
         if let Some(utility) = class.strip_prefix("d-")
@@ -290,6 +423,14 @@ fn hidden_class(element: ElementRef<'_>) -> bool {
             return false;
         }
         if class.contains('[') {
+            continue;
+        }
+        // Tailwind `empty:hidden` / `sm:empty:hidden` / `empty:invisible` only
+        // hides elements that match CSS `:empty`.
+        if class.contains(':')
+            && class.split(':').any(|v| v == "empty")
+            && !*empty_checked.get_or_insert_with(|| is_css_empty(element))
+        {
             continue;
         }
         let bare = class.rsplit(':').next().unwrap_or(class);
@@ -393,7 +534,7 @@ fn poll(facts: &Facts, element: ElementRef<'_>) -> bool {
                 | "blockquote"
                 | "figure"
         ) && !facts.hidden(child)
-            && !hidden_class(child)
+            && !hidden_class(child, child.value().attribute("class"))
         {
             return false;
         }
@@ -430,7 +571,10 @@ fn poll(facts: &Facts, element: ElementRef<'_>) -> bool {
                 let Some(child) = ElementRef::wrap(node) else {
                     continue;
                 };
-                if button(child) || facts.hidden(child) || hidden_class(child) {
+                if button(child)
+                    || facts.hidden(child)
+                    || hidden_class(child, child.value().attribute("class"))
+                {
                     continue;
                 }
                 if matches!(
@@ -475,6 +619,10 @@ fn contains_math(element: ElementRef<'_>) -> bool {
 /// Full-page chrome only. Fragment conversion must leave this policy disabled:
 /// the same table of contents can be essential text in a book or email.
 pub(super) fn excluded(facts: &Facts, element: ElementRef<'_>) -> bool {
+    let value = element.value();
+    if value.attrs.is_empty() && is_plain_never_chrome_tag(value.name()) {
+        return false;
+    }
     facts.remember(element, Fact::Excluded, || chrome(facts, element))
 }
 
@@ -486,6 +634,7 @@ pub(super) fn excluded(facts: &Facts, element: ElementRef<'_>) -> bool {
 /// `Reactions are currently unavailable`). The state, labels, opener and date
 /// around them are content and stay.
 fn github_chrome(
+    facts: &Facts,
     element: ElementRef<'_>,
     class_attr: Option<&str>,
     href_attr: Option<&str>,
@@ -509,12 +658,13 @@ fn github_chrome(
         return true;
     }
     let in_viewer = || {
-        element
-            .ancestors()
-            .filter_map(ElementRef::wrap)
-            .any(|ancestor| {
-                ancestor.value().attribute("data-testid") == Some("issue-viewer-container")
-            })
+        facts.has_github_viewer(element)
+            && element
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|ancestor| {
+                    ancestor.value().attribute("data-testid") == Some("issue-viewer-container")
+                })
     };
     // A link that asks a signed-out reader to sign in (`New issue`, `Sign in
     // to comment`).
@@ -535,7 +685,8 @@ fn github_chrome(
         return false;
     };
     let trimmed = text.trim();
-    matches!(trimmed.as_bytes().first(), Some(b'C' | b'I' | b'R'))
+    (9..=35).contains(&trimmed.len())
+        && matches!(trimmed.as_bytes().first(), Some(b'C' | b'I' | b'R'))
         && LABELS.contains(&trimmed)
         && in_viewer()
 }
@@ -717,62 +868,110 @@ fn affiliate_disclosure(element: ElementRef<'_>) -> bool {
     if !matches!(tag, "p" | "div" | "aside") {
         return false;
     }
-    // Reject structural wrapper containers immediately before touching text.
-    if element.child_elements().any(|child| {
-        matches!(
-            child.value().name(),
-            "p" | "div"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "ul"
-                | "ol"
-                | "table"
-                | "pre"
-                | "code"
-                | "blockquote"
-                | "img"
-                | "picture"
-                | "video"
-                | "figure"
-                | "article"
-                | "section"
-                | "math"
-        )
-    }) {
-        return false;
-    }
-    // Single-pass zero-allocation prefilter: check length <= 420 bytes and
-    // look for leading bytes of "commission", "affiliate", or "qualifying".
-    let mut len = 0usize;
-    let mut candidate = false;
-    for chunk in element.text() {
-        len = len.saturating_add(chunk.len());
-        if len > 420 {
-            return false;
+    static KEYWORD_RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    let kw_re = || {
+        KEYWORD_RE.get_or_init(|| {
+            regex::bytes::Regex::new(r"(?i)commission|affiliate|qualifying")
+                .expect("static affiliate keyword regex")
+        })
+    };
+    // Fast path for the overwhelmingly common single-text-child `<p>` / `<div>`:
+    // zero stack Vec, zero `Descendants` iterator, single SIMD Teddy keyword scan.
+    let mut raw_buf = [0u8; 420];
+    let len = {
+        let mut children = element.children();
+        match (children.next(), children.next()) {
+            (Some(only), None) if matches!(only.value(), Node::Text(_)) => {
+                let Node::Text(t) = only.value() else {
+                    unreachable!()
+                };
+                let b = t.as_bytes();
+                if b.len() < 24 || b.len() > 420 || !kw_re().is_match(b) {
+                    return false;
+                }
+                raw_buf[..b.len()].copy_from_slice(b);
+                b.len()
+            }
+            (None, _) => return false,
+            _ => {
+                // Single-pass walk: reject structural descendants and accumulate
+                // up to 420 bytes directly on the stack with zero heap allocations.
+                let mut len = 0usize;
+                let mut stack: Vec<_> = element.children().rev().collect();
+                while let Some(node) = stack.pop() {
+                    match node.value() {
+                        Node::Text(t) => {
+                            let b = t.as_bytes();
+                            if len + b.len() > 420 {
+                                return false;
+                            }
+                            raw_buf[len..len + b.len()].copy_from_slice(b);
+                            len += b.len();
+                        }
+                        Node::Element(el) => {
+                            if matches!(
+                                el.name(),
+                                "p" | "div"
+                                    | "h1"
+                                    | "h2"
+                                    | "h3"
+                                    | "h4"
+                                    | "h5"
+                                    | "h6"
+                                    | "ul"
+                                    | "ol"
+                                    | "table"
+                                    | "pre"
+                                    | "code"
+                                    | "blockquote"
+                                    | "img"
+                                    | "picture"
+                                    | "video"
+                                    | "figure"
+                                    | "article"
+                                    | "section"
+                                    | "math"
+                            ) {
+                                return false;
+                            }
+                            stack.extend(node.children().rev());
+                        }
+                        _ => {}
+                    }
+                }
+                if len < 24 || !kw_re().is_match(&raw_buf[..len]) {
+                    return false;
+                }
+                len
+            }
         }
-        if !candidate {
-            candidate = contains_ascii_ci(chunk, b"commission")
-                || contains_ascii_ci(chunk, b"affiliate")
-                || contains_ascii_ci(chunk, b"qualifying");
-        }
-    }
-    if !candidate || len < 24 {
-        return false;
-    }
-    let mut buf = String::with_capacity(len);
-    for chunk in element.text() {
-        buf.push_str(chunk);
-    }
-    let word_count = super::count_words(&buf);
+    };
+    let text = std::str::from_utf8(&raw_buf[..len]).unwrap_or_default();
+    let word_count = super::count_words(text);
     if !(6..=48).contains(&word_count) {
         return false;
     }
-    let lower = buf.to_ascii_lowercase();
-    let matched = lower.contains("we may earn a small commission")
+    // Collapse ASCII whitespace runs and fold ASCII case in-place.
+    let mut out_len = 0usize;
+    let mut need_space = false;
+    for i in 0..len {
+        let b = raw_buf[i];
+        if b.is_ascii_whitespace() {
+            if out_len > 0 {
+                need_space = true;
+            }
+            continue;
+        }
+        if need_space {
+            raw_buf[out_len] = b' ';
+            out_len += 1;
+            need_space = false;
+        }
+        raw_buf[out_len] = b.to_ascii_lowercase();
+        out_len += 1;
+    }
+    let lower = std::str::from_utf8(&raw_buf[..out_len]).unwrap_or_default();
+    lower.contains("we may earn a small commission")
         || lower.contains("may earn a small commission")
         || lower.contains("we may earn a commission")
         || lower.contains("may earn a commission")
@@ -781,41 +980,10 @@ fn affiliate_disclosure(element: ElementRef<'_>) -> bool {
         || lower.contains("receive a small commission")
         || lower.contains("earn from qualifying purchases")
         || (lower.contains("affiliate link")
-            && (contains_word_ci(&lower, "commission")
+            && (contains_word_ci(lower, "commission")
                 || lower.contains("no extra cost")
                 || lower.contains("we earn")
-                || lower.contains("may earn")));
-    if !matched {
-        return false;
-    }
-    !element
-        .descendants()
-        .skip(1)
-        .filter_map(ElementRef::wrap)
-        .any(|node| {
-            matches!(
-                node.value().name(),
-                "p" | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "ul"
-                    | "ol"
-                    | "table"
-                    | "pre"
-                    | "code"
-                    | "blockquote"
-                    | "img"
-                    | "picture"
-                    | "video"
-                    | "figure"
-                    | "article"
-                    | "section"
-                    | "math"
-            )
-        })
+                || lower.contains("may earn")))
 }
 
 /// Standalone print/pin/share utility action link (e.g. "Print Recipe", "Pin Recipe").
@@ -918,12 +1086,20 @@ fn print_qr_widget(
     if !matches!(element.value().name(), "span" | "div" | "a") {
         return false;
     }
-    let has_qr_widget_name = class_attr.into_iter().chain(id_attr).any(|v| {
-        contains_ascii_ci(v, b"wprm-qr-code")
-            || ((contains_ascii_ci(v, b"qr-code") || contains_ascii_ci(v, b"qrcode"))
-                && (contains_ascii_ci(v, b"print") || contains_ascii_ci(v, b"recipe")))
+    let class_match = class_attr.is_some_and(|v| {
+        memchr::memchr2(b'q', b'Q', v.as_bytes()).is_some()
+            && (contains_ascii_ci(v, b"wprm-qr-code")
+                || ((contains_ascii_ci(v, b"qr-code") || contains_ascii_ci(v, b"qrcode"))
+                    && (contains_ascii_ci(v, b"print") || contains_ascii_ci(v, b"recipe"))))
     });
-    if !has_qr_widget_name || super::count_element_words_capped(element, 1) > 0 {
+    let id_match = id_attr.is_some_and(|v| {
+        memchr::memchr2(b'q', b'Q', v.as_bytes()).is_some()
+            && (id_matches_substring(v, b"wprm-qr-code")
+                || (id_has_delimiter(v)
+                    && (contains_ascii_ci(v, b"qr-code") || contains_ascii_ci(v, b"qrcode"))
+                    && (contains_ascii_ci(v, b"print") || contains_ascii_ci(v, b"recipe"))))
+    });
+    if !(class_match || id_match) || super::count_element_words_capped(element, 1) > 0 {
         return false;
     }
     let mut saw_data_qr_img = false;
@@ -1082,7 +1258,7 @@ fn has_body_block_except_heading(element: ElementRef<'_>) -> bool {
 fn breadcrumb_bar(element: ElementRef<'_>) -> bool {
     let tag = element.value().name();
     if tag == "ads-breadcrumbs" {
-        return !has_body_block(element) && words(element) <= 40;
+        return !has_body_block(element) && capped_words(element, 41) <= 40;
     }
     if !matches!(tag, "nav" | "div" | "ol" | "ul" | "section") {
         return false;
@@ -1094,19 +1270,19 @@ fn breadcrumb_bar(element: ElementRef<'_>) -> bool {
     let is_aria = element
         .value()
         .attribute("aria-label")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("breadcrumb"));
+        .is_some_and(|v| contains_ascii_ci(v, b"breadcrumb"));
     let is_named = element
         .value()
         .attribute("class")
         .into_iter()
         .flat_map(str::split_ascii_whitespace)
-        .chain(element.value().attribute("id"))
+        .chain(chrome_id(element))
         .any(|w| w.eq_ignore_ascii_case("breadcrumb") || w.eq_ignore_ascii_case("breadcrumbs"));
     if !(is_schema || is_aria || is_named) {
         return false;
     }
     !has_body_block(element)
-        && words(element) <= 40
+        && capped_words(element, 41) <= 40
         && element
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -1124,13 +1300,13 @@ fn pagination_bar(element: ElementRef<'_>) -> bool {
     let is_aria = element
         .value()
         .attribute("aria-label")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("pagination"));
+        .is_some_and(|v| contains_ascii_ci(v, b"pagination"));
     let is_named = element
         .value()
         .attribute("class")
         .into_iter()
         .flat_map(str::split_ascii_whitespace)
-        .chain(element.value().attribute("id"))
+        .chain(chrome_id(element))
         .any(|w| {
             [
                 "pagination",
@@ -1147,7 +1323,7 @@ fn pagination_bar(element: ElementRef<'_>) -> bool {
         return false;
     }
     !has_body_block(element)
-        && words(element) <= 40
+        && capped_words(element, 41) <= 40
         && element
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -1193,13 +1369,94 @@ fn boilerplate_ui_leaf(element: ElementRef<'_>) -> bool {
     {
         return false;
     }
+    // Fast reject for the common single-text-child `<p>` / `<div>` / `<span>`
+    // without allocating or stepping a `Traverse` iterator across the tree.
+    let mut single_text_chunk: Option<&str> = None;
+    {
+        let mut children = element.children();
+        match (children.next(), children.next()) {
+            (None, _) => return false,
+            (Some(only), None) => {
+                if let Node::Text(t) = only.value() {
+                    let trimmed = t.trim_ascii_start();
+                    let b = trimmed.as_bytes();
+                    if b.is_empty() {
+                        return false;
+                    }
+                    let b0 = b[0].to_ascii_lowercase();
+                    if !matches!(
+                        b0,
+                        b'0'..=b'9' | b',' | b'a' | b'c' | b'l' | b'o' | b'p' | b'r' | b's' | b't'
+                    ) && b[0] != 0xc2
+                    {
+                        return false;
+                    }
+                    if b.len() >= 2
+                        && b[0].is_ascii()
+                        && b[1].is_ascii()
+                        && !b[1].is_ascii_whitespace()
+                    {
+                        let b1 = b[1].to_ascii_lowercase();
+                        let ok2 = matches!(
+                            (b0, b1),
+                            (b'0'..=b'9' | b',', _)
+                                | (b'a', b'f' | b'u')
+                                | (b'c', b'o')
+                                | (b'l', b'e' | b'i' | b'o')
+                                | (b'o', b'r')
+                                | (b'p', b'i')
+                                | (b'r', b'e')
+                                | (b's', b'h' | b'i')
+                                | (b't', b'h')
+                        );
+                        if !ok2 {
+                            return false;
+                        }
+                        if b.len() >= 3 && b[2].is_ascii() && !b[2].is_ascii_whitespace() {
+                            let b2 = b[2].to_ascii_lowercase();
+                            let ok3 = matches!(
+                                (b0, b1, b2),
+                                (b'0'..=b'9' | b',', _, _)
+                                    | (b'a', b'f', b'f')
+                                    | (b'a', b'u', b'd')
+                                    | (b'c', b'o', b'p')
+                                    | (b'l', b'e', b'a')
+                                    | (b'l', b'i', b's')
+                                    | (b'l', b'o', b'a' | b'g')
+                                    | (b'o', b'r', b'i')
+                                    | (b'p', b'i', b'n')
+                                    | (b'r', b'e', b'a')
+                                    | (b's', b'h', b'a')
+                                    | (b's', b'i', b'g')
+                                    | (b't', b'h', b'a' | b'i')
+                            );
+                            if !ok3 {
+                                return false;
+                            }
+                        }
+                    }
+                    single_text_chunk = Some(trimmed);
+                }
+            }
+            _ => {}
+        }
+    }
     // Zero-allocation fast path: normalize trimmed text directly into a stack
-    // buffer with a pure ASCII byte loop, rejecting on the first 1-2 characters
+    // buffer with a pure ASCII byte loop, rejecting on the first 1-3 characters
     // if they cannot open any known UI boilerplate phrase or social counter.
     let mut buf = [0u8; 256];
     let mut len = 0usize;
     let mut need_space = false;
-    for chunk in element.text() {
+    let mut iter_single = single_text_chunk.into_iter();
+    let mut iter_multi = if iter_single.len() == 0 {
+        Some(element.text())
+    } else {
+        None
+    };
+    while let Some(chunk) = iter_single
+        .next()
+        .or_else(|| iter_multi.as_mut().and_then(Iterator::next))
+    {
         if chunk.is_ascii() {
             for &raw_b in chunk.as_bytes() {
                 if raw_b.is_ascii_whitespace() {
@@ -1242,13 +1499,27 @@ fn boilerplate_ui_leaf(element: ElementRef<'_>) -> bool {
                         if !ok2 {
                             return false;
                         }
-                    } else if len == 2
-                        && buf[0] == b't'
-                        && buf[1] == b'h'
-                        && !matches!(b, b'a' | b'i')
-                    {
-                        // Reject `"the ..."` immediately on byte 3.
-                        return false;
+                    } else if len == 2 {
+                        let ok3 = matches!(
+                            (buf[0], buf[1], b),
+                            (b'0'..=b'9' | b',', _, _)
+                                | (b'a', b' ', b'v')
+                                | (b'a', b'f', b'f')
+                                | (b'a', b'u', b'd')
+                                | (b'c', b'o', b'p')
+                                | (b'l', b'e', b'a')
+                                | (b'l', b'i', b's')
+                                | (b'l', b'o', b'a' | b'g')
+                                | (b'o', b'r', b'i')
+                                | (b'p', b'i', b'n')
+                                | (b'r', b'e', b'a')
+                                | (b's', b'h', b'a')
+                                | (b's', b'i', b'g')
+                                | (b't', b'h', b'a' | b'i')
+                        );
+                        if !ok3 {
+                            return false;
+                        }
                     }
                 }
                 if len + 1 > 220 {
@@ -1432,26 +1703,16 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     let value = element.value();
     let tag_name = value.name();
     let has_attrs = !value.attrs.is_empty();
-    if has_attrs {
-        if hidden_class(element) && !contains_math(element) {
-            return true;
-        }
-        let is_sr = super::screen_reader_label(element);
-        // Visually-hidden landmark subheadings (e.g. GitHub's `<h2 class="prc-src-InternalVisuallyHidden-...">Repository navigation</h2>`,
-        // `<h2 class="sr-only">Footer navigation</h2>`) are navigation landmarks, never article headings.
-        if is_sr && matches!(tag_name, "h2" | "h3" | "h4" | "h5" | "h6") && !contains_math(element)
-        {
-            return true;
-        }
-        if is_sr && (link_annotation(element, true) || decorative_sr_symbol(element, true)) {
-            return true;
-        }
-    }
-    if boilerplate_ui_leaf(element) || affiliate_disclosure(element) {
-        return true;
-    }
     if !has_attrs {
-        if github_chrome(element, None, None) {
+        // Fast path: plain inline/table/list-item/heading tags without attributes
+        // never match any chrome rule.
+        if is_plain_never_chrome_tag(tag_name) {
+            return false;
+        }
+        if boilerplate_ui_leaf(element) || affiliate_disclosure(element) {
+            return true;
+        }
+        if github_chrome(facts, element, None, None) {
             return true;
         }
         if tag_name == "header" {
@@ -1498,7 +1759,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             return true;
         }
         return poll(facts, element)
-            || language_switcher(element)
+            || language_switcher(facts, element)
             || share_bar(element)
             || promo_box(element)
             || subscription_dialog(element)
@@ -1545,13 +1806,34 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             }
         }
     }
+    if hidden_class(element, class_attr) && !contains_math(element) {
+        return true;
+    }
+    let is_sr = class_attr.is_some() && super::screen_reader_label(element);
+    // Visually-hidden landmark subheadings (e.g. GitHub's `<h2 class="prc-src-InternalVisuallyHidden-...">Repository navigation</h2>`,
+    // `<h2 class="sr-only">Footer navigation</h2>`) are navigation landmarks, never article headings.
+    if is_sr && matches!(tag_name, "h2" | "h3" | "h4" | "h5" | "h6") && !contains_math(element) {
+        return true;
+    }
+    if is_sr && (link_annotation(element, true) || decorative_sr_symbol(element, true)) {
+        return true;
+    }
+    if boilerplate_ui_leaf(element) || affiliate_disclosure(element) {
+        return true;
+    }
     // Elements that are both hidden from assistive tech (`aria-hidden="true"`) and
     // removed from keyboard navigation (`tabindex="-1"`), such as BBC's sticky
     // duplicate `PinnableTitle` or lightbox overlay links, are decorative UI chrome.
-    // Limit to links, empty elements, or short non-prose labels so inactive carousel
+    // Preserve paywall-classed elements (e.g. Future PLC `<div class="paywall" aria-hidden="true">`)
+    // and limit to links, empty elements, or short non-prose labels so inactive carousel
     // slides (e.g. Slick `.slick-slide`) carrying real paragraphs/steps are preserved.
     if aria_hidden
         && tabindex == Some("-1")
+        && !has_paywall_class(class_attr)
+        && !element
+            .parent()
+            .and_then(ElementRef::wrap)
+            .is_some_and(|p| has_paywall_class(p.value().attribute("class")))
         && !contains_math(element)
         && !element
             .descendants()
@@ -1609,7 +1891,10 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     {
         return true;
     }
-    if print_qr_widget(element, class_attr, id_attr) {
+    // Only use `id` for chrome/furniture matching when eligible (skip headings,
+    // inline elements inside `<p>`, and Pandoc level-section heading slugs).
+    let matchable_id = id_attr.and_then(|_| chrome_id(element));
+    if print_qr_widget(element, class_attr, matchable_id) {
         return true;
     }
     if matches!(
@@ -1625,10 +1910,12 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     }) {
         return true;
     }
-    // Print-hidden elements, ad wrappers, and voiceover/dismiss controls.
+    let with_ad = has_with_ad_class(class_attr);
+    // Print-hidden elements, ad wrappers (excluding mixed `with-ad` article
+    // wrappers), and voiceover/dismiss controls.
     if data_print_layout.is_some_and(|v| v.eq_ignore_ascii_case("hide"))
         || data_block.is_some_and(|v| v.eq_ignore_ascii_case("donotprint"))
-        || has_ad_wrapper
+        || (has_ad_wrapper && !with_ad)
         || aria_label.is_some_and(|label| {
             let trimmed = label.trim();
             trimmed.eq_ignore_ascii_case("voiceover player")
@@ -1658,17 +1945,17 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     }
     // A popover is hidden until a script opens it (the browser's own style
     // sheet hides it), and a page's tooltips are written so.
-    if has_popover || github_chrome(element, class_attr, href_attr) {
+    if has_popover || github_chrome(facts, element, class_attr, href_attr) {
         return true;
     }
     let any_name = |pred: fn(&str) -> bool| {
         class_attr
             .into_iter()
             .flat_map(str::split_ascii_whitespace)
-            .chain(id_attr)
+            .chain(matchable_id)
             .any(pred)
     };
-    if (class_attr.is_some() || id_attr.is_some()) && any_name(is_global_chrome_name) {
+    if (class_attr.is_some() || matchable_id.is_some()) && any_name(is_global_chrome_name) {
         return true;
     }
     // Print-hidden utility classes (`d-print-none`, `no-print`, `print-hidden`,
@@ -1743,7 +2030,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             part.eq_ignore_ascii_case("doc-toc")
                 || part.eq_ignore_ascii_case("navigation")
                 || (part.eq_ignore_ascii_case("complementary")
-                    && words(element) <= 120
+                    && capped_words(element, 121) <= 120
                     && !element
                         .descendants()
                         .skip(1)
@@ -1754,18 +2041,21 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     {
         return true;
     }
-    if language_switcher(element)
+    if language_switcher(facts, element)
         || share_bar(element)
-        || promo_box(element)
+        || (!with_ad && promo_box(element))
         || subscription_dialog(element)
         || pagination_bar(element)
     {
         return true;
     }
-    if (class_attr.is_some() || id_attr.is_some()) && any_name(is_block_chrome_name) {
+    if !with_ad
+        && (class_attr.is_some() || matchable_id.is_some())
+        && any_name(is_block_chrome_name)
+    {
         return true;
     }
-    if (class_attr.is_some() || id_attr.is_some())
+    if (class_attr.is_some() || matchable_id.is_some())
         && any_name(|w| {
             w.len() >= 3
                 && matches!(w.as_bytes()[0], b't' | b'T' | b'a' | b'A')
@@ -1804,50 +2094,53 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     matches!(tag_name, "div" | "section" | "aside") && related_cards(facts, element)
 }
 
-/// Count whitespace-separated words inside `element`, stopping once `cap` is reached.
+/// Count CJK-aware words inside `element`, stopping once `cap` is reached.
+#[inline]
 fn capped_words(element: ElementRef<'_>, cap: usize) -> usize {
-    let mut words = 0usize;
-    for text in element.text() {
-        for _ in text.split_whitespace() {
-            words += 1;
-            if words >= cap {
-                return words;
-            }
-        }
-    }
-    words
+    super::count_element_words_capped(element, cap)
 }
 
-/// Count words outside `<a>` links inside `element`, stopping once `cap` is reached.
-fn non_link_words_capped(element: ElementRef<'_>, cap: usize) -> usize {
-    let mut words = 0usize;
-    let mut stack: Vec<_> = element.children().collect();
-    stack.reverse();
-    while let Some(node) = stack.pop() {
+/// Count CJK-aware content words inside `element`, discounting in-page `#hash`
+/// anchors at `0.3×` link density (`0.7×` content weight) and excluding external
+/// `<a>` links, stopping once `cap` words are reached.
+pub(super) fn non_link_words_capped(element: ElementRef<'_>, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let cap_tenths = cap.saturating_mul(10);
+    let mut tenths = 0usize;
+    let mut stack: Vec<_> = element.children().rev().map(|n| (n, 10usize)).collect();
+    while let Some((node, weight)) = stack.pop() {
         match node.value() {
-            scraper::Node::Text(t) => {
-                for _ in t.split_whitespace() {
-                    words += 1;
-                    if words >= cap {
-                        return words;
-                    }
+            Node::Text(t) => {
+                let w = super::count_words(&t.text);
+                tenths = tenths.saturating_add(w.saturating_mul(weight));
+                if tenths >= cap_tenths {
+                    return cap;
                 }
             }
-            scraper::Node::Element(el) => {
-                if matches!(
-                    el.name(),
-                    "a" | "script" | "style" | "noscript" | "template"
-                ) {
-                    continue;
+            Node::Element(el) => match el.name() {
+                "script" | "style" | "noscript" | "template" => continue,
+                "a" => {
+                    let next_weight = if ElementRef::wrap(node).is_some_and(is_hash_link) {
+                        7
+                    } else {
+                        continue;
+                    };
+                    let start = stack.len();
+                    stack.extend(node.children().map(|c| (c, next_weight)));
+                    stack[start..].reverse();
                 }
-                let start = stack.len();
-                stack.extend(node.children());
-                stack[start..].reverse();
-            }
+                _ => {
+                    let start = stack.len();
+                    stack.extend(node.children().map(|c| (c, weight)));
+                    stack[start..].reverse();
+                }
+            },
             _ => {}
         }
     }
-    words
+    tenths / 10
 }
 
 /// Whether the container holding `element` (walking up to `<main>`/`<article>`/`<body>`)
@@ -1965,18 +2258,23 @@ fn is_block_chrome_name(word: &str) -> bool {
     }
 }
 
+#[inline]
 fn words(element: ElementRef<'_>) -> usize {
-    element.text().flat_map(str::split_whitespace).count()
+    super::count_element_words(element)
 }
 
-/// The words of a class or id name, split at `-`, `_` and spaces.
+/// The words of a class or eligible chrome id name, split at `-`, `_`, `.`, `:`
+/// and ASCII whitespace. Delimiter-less IDs yield themselves as one whole token,
+/// and headings / inline elements inside `<p>` omit their `id`.
 pub(super) fn name_words(element: ElementRef<'_>) -> impl Iterator<Item = &str> {
     let value = element.value();
     value
         .attribute("class")
         .into_iter()
-        .chain(value.attribute("id"))
-        .flat_map(|value| value.split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_')))
+        .chain(chrome_id(element))
+        .flat_map(|value| {
+            value.split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_' | '.' | ':'))
+        })
         .filter(|word| !word.is_empty())
 }
 
@@ -1991,37 +2289,36 @@ pub(super) fn name_word(element: ElementRef<'_>, words: &[&str]) -> bool {
 /// three words outside them. A page whose content is the list (a language
 /// portal, over half its words) keeps it, and so do prose naming a few
 /// translations and a reading list of foreign-language articles.
-fn language_list(element: ElementRef<'_>) -> bool {
-    if !matches!(element.value().name(), "ul" | "ol") {
+fn language_list(facts: &Facts, element: ElementRef<'_>) -> bool {
+    if !matches!(element.value().name(), "ul" | "ol") || !facts.has_hreflang(element) {
         return false;
     }
-    let links = element
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .filter(|node| node.value().name() == "a")
-        .collect::<Vec<_>>();
-    let marked = links
-        .iter()
-        .filter(|link| {
-            link.value()
-                .attribute("hreflang")
-                .is_some_and(|value| !value.trim().is_empty())
-        })
-        .count();
-    if marked < 3 || marked * 5 < links.len() * 4 {
+    let mut link_count = 0usize;
+    let mut marked = 0usize;
+    let mut sizes: Vec<usize> = Vec::new();
+    for node in element.descendants().filter_map(ElementRef::wrap) {
+        if node.value().name() != "a" {
+            continue;
+        }
+        link_count += 1;
+        if node
+            .value()
+            .attribute("hreflang")
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            marked += 1;
+        }
+        sizes.push(words(node));
+    }
+    if marked < 3 || marked * 5 < link_count * 4 {
         return false;
     }
-    let mut sizes = links.iter().map(|link| words(*link)).collect::<Vec<_>>();
     sizes.sort_unstable();
     let total = words(element);
     if sizes[(sizes.len() - 1) / 2] > 4 || total - sizes.iter().sum::<usize>().min(total) > 3 {
         return false;
     }
-    let page = element
-        .ancestors()
-        .filter_map(ElementRef::wrap)
-        .find(|ancestor| ancestor.value().name() == "body")
-        .map_or(total, words);
+    let page = facts.body_words(element, total);
     total * 2 <= page
 }
 
@@ -2031,21 +2328,24 @@ fn language_list(element: ElementRef<'_>) -> bool {
 /// and no heading, paragraph, picture, table, code or quotation). The walk
 /// stops at the first thing a switcher's controls would not hold, so asking a
 /// large block costs little.
-fn language_switcher(element: ElementRef<'_>) -> bool {
+fn language_switcher(facts: &Facts, element: ElementRef<'_>) -> bool {
+    if !facts.has_hreflang(element) {
+        return false;
+    }
     struct Controls {
         words: usize,
         links: usize,
         lists: usize,
         nodes: usize,
     }
-    fn walk(element: ElementRef<'_>, found: &mut Controls) -> bool {
+    fn walk(facts: &Facts, element: ElementRef<'_>, found: &mut Controls) -> bool {
         for child in element.children() {
             found.nodes += 1;
             if found.nodes > 2_000 {
                 return false;
             }
             if let Node::Text(text) = child.value() {
-                found.words += text.split_whitespace().count();
+                found.words += super::count_words(text);
                 if found.words > 8 {
                     return false;
                 }
@@ -2055,7 +2355,7 @@ fn language_switcher(element: ElementRef<'_>) -> bool {
                 continue;
             };
             match child.value().name() {
-                "ul" | "ol" if language_list(child) => found.lists += 1,
+                "ul" | "ol" if language_list(facts, child) => found.lists += 1,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "img" | "picture" | "video"
                 | "audio" | "iframe" | "table" | "pre" | "blockquote" | "figure" => return false,
                 "script" | "style" | "template" => {}
@@ -2066,7 +2366,7 @@ fn language_switcher(element: ElementRef<'_>) -> bool {
                             return false;
                         }
                     }
-                    if !walk(child, found) {
+                    if !walk(facts, child, found) {
                         return false;
                     }
                 }
@@ -2074,7 +2374,7 @@ fn language_switcher(element: ElementRef<'_>) -> bool {
         }
         true
     }
-    if language_list(element) {
+    if language_list(facts, element) {
         return true;
     }
     let mut found = Controls {
@@ -2083,7 +2383,7 @@ fn language_switcher(element: ElementRef<'_>) -> bool {
         lists: 0,
         nodes: 0,
     };
-    walk(element, &mut found) && found.lists > 0
+    walk(facts, element, &mut found) && found.lists > 0
 }
 
 /// A row of share buttons: a block named for sharing whose few words (eight
@@ -2098,7 +2398,7 @@ fn share_bar(element: ElementRef<'_>) -> bool {
     let mut labels = 0;
     for node in element.descendants() {
         if let Node::Text(text) = node.value() {
-            let count = text.split_whitespace().count();
+            let count = super::count_words(text);
             if count == 0 {
                 continue;
             }
@@ -2111,6 +2411,9 @@ fn share_bar(element: ElementRef<'_>) -> bool {
                 return false;
             }
             labels += count;
+            if labels > 8 {
+                return false;
+            }
         }
     }
     (1..=8).contains(&labels)
@@ -2133,7 +2436,7 @@ fn promo_box(element: ElementRef<'_>) -> bool {
             "sponsor",
             "sponsored",
         ],
-    ) && words(element) < 30
+    ) && capped_words(element, 30) < 30
         && !element
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -2144,7 +2447,7 @@ fn promo_box(element: ElementRef<'_>) -> bool {
 /// discard a short one with an explicit subscription action.
 fn subscription_dialog(element: ElementRef<'_>) -> bool {
     (element.value().name() == "dialog" || token(element, "role", "dialog"))
-        && words(element) < 30
+        && capped_words(element, 30) < 30
         && element.text().map(str::len).sum::<usize>() < 512
         && !element
             .descendants()
@@ -2172,47 +2475,182 @@ enum Kind {
     Discussion,
 }
 
+#[inline]
+fn is_plain_never_chrome_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "b" | "i"
+            | "em"
+            | "strong"
+            | "code"
+            | "br"
+            | "img"
+            | "hr"
+            | "tr"
+            | "td"
+            | "th"
+            | "li"
+            | "a"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "dt"
+            | "dd"
+            | "blockquote"
+            | "sub"
+            | "sup"
+            | "small"
+            | "tbody"
+            | "thead"
+            | "tfoot"
+            | "table"
+            | "figure"
+            | "figcaption"
+            | "cite"
+            | "time"
+            | "abbr"
+            | "u"
+            | "s"
+            | "mark"
+            | "del"
+            | "ins"
+            | "q"
+            | "var"
+            | "kbd"
+            | "samp"
+    )
+}
+
+#[inline]
+fn is_plain_inline_format_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "b" | "i"
+            | "em"
+            | "strong"
+            | "code"
+            | "br"
+            | "sub"
+            | "sup"
+            | "small"
+            | "mark"
+            | "del"
+            | "ins"
+            | "u"
+            | "s"
+            | "q"
+            | "abbr"
+            | "cite"
+            | "var"
+            | "kbd"
+            | "samp"
+    )
+}
+
+/// If `element` is an attribute-less inline formatting leaf (`<b>`, `<em>`,
+/// `<strong>`, `<code>`, `<br>`, etc.) with zero or one `Node::Text` child,
+/// returns `Some(text)` (empty for void/empty leaves). Such leaves can never
+/// be hidden, chrome, furniture, links, headings, or content roots, so `select`
+/// and `Region::scan` fold their text straight into their parent.
+#[inline]
+pub(super) fn folded_inline_leaf_text<'a>(element: ElementRef<'a>) -> Option<&'a str> {
+    let value = element.value();
+    if !value.attrs.is_empty() || !is_plain_inline_format_tag(value.name()) {
+        return None;
+    }
+    let mut children = element.children();
+    match (children.next(), children.next()) {
+        (None, _) => Some(""),
+        (Some(only), None) => match only.value() {
+            Node::Text(text) => Some(&text.text),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn kind(element: ElementRef<'_>) -> Kind {
-    let tag = element.value().name();
-    if element.value().attribute("data-testid") == Some("issue-viewer-container") {
+    let value = element.value();
+    let tag = value.name();
+    if value.attrs.is_empty() {
+        return match tag {
+            "main" => Kind::Main,
+            "article" => Kind::Content,
+            _ => Kind::Other,
+        };
+    }
+    let mut data_testid = None;
+    let mut role = None;
+    let mut itemprop = None;
+    let mut class = None;
+    let mut id = None;
+    let mut has_pagefind_body = false;
+    for (key, val) in &value.attrs {
+        if key.prefix.is_none() && key.ns.is_empty() {
+            match &*key.local {
+                "data-testid" if data_testid.is_none() => data_testid = Some(&**val),
+                "role" if role.is_none() => role = Some(&**val),
+                "itemprop" if itemprop.is_none() => itemprop = Some(&**val),
+                "class" if class.is_none() => class = Some(&**val),
+                "id" if id.is_none() => id = Some(&**val),
+                "data-pagefind-body" => has_pagefind_body = true,
+                _ => {}
+            }
+        }
+    }
+    if data_testid == Some("issue-viewer-container") {
         return Kind::Discussion;
     }
+    let has_tok = |attr: Option<&str>, expected: &str| {
+        attr.is_some_and(|v| {
+            v.split_ascii_whitespace()
+                .any(|part| part.eq_ignore_ascii_case(expected))
+        })
+    };
     if tag == "article"
-        && token(element, "class", "markdown-body")
-        && token(element, "class", "entry-content")
-        && token(element, "itemprop", "text")
+        && has_tok(class, "markdown-body")
+        && has_tok(class, "entry-content")
+        && has_tok(itemprop, "text")
     {
         return Kind::Readme;
     }
-    if tag == "main" || token(element, "role", "main") {
+    if tag == "main" || has_tok(role, "main") {
         return Kind::Main;
     }
     if tag == "article"
-        || token(element, "itemprop", "articleBody")
-        || token(element, "role", "article")
+        || has_tok(itemprop, "articleBody")
+        || has_tok(role, "article")
         || (matches!(tag, "div" | "section")
-            && (element.value().attribute("data-pagefind-body").is_some()
-                || named(
-                    element,
-                    &[
-                        "article",
-                        "article-body",
-                        "article-content",
-                        "article-text",
-                        "entry-content",
-                        "post-content",
-                        "post-body",
-                        "blog-post-content",
-                        "story-body",
-                        "story-content",
-                        // The rest of defuddle's specific entry points.
-                        "js-article-content",
-                        "article_post",
-                        "article-wrapper",
-                        "content-article",
-                        "instapaper_body",
-                    ],
-                )))
+            && (has_pagefind_body
+                || class
+                    .into_iter()
+                    .flat_map(str::split_ascii_whitespace)
+                    .chain(id)
+                    .any(|word| {
+                        [
+                            "article",
+                            "article-body",
+                            "article-content",
+                            "article-text",
+                            "entry-content",
+                            "post-content",
+                            "post-body",
+                            "blog-post-content",
+                            "story-body",
+                            "story-content",
+                            // The rest of defuddle's specific entry points.
+                            "js-article-content",
+                            "article_post",
+                            "article-wrapper",
+                            "content-article",
+                            "instapaper_body",
+                        ]
+                        .iter()
+                        .any(|name| word.eq_ignore_ascii_case(name))
+                    })))
     {
         return Kind::Content;
     }
@@ -2227,6 +2665,10 @@ pub(super) fn structured_page(root: ElementRef<'_>) -> bool {
 
 /// Hidden, page chrome, or never page text (see [`super::boxes::left_out`]).
 pub(super) fn discarded(facts: &Facts, element: ElementRef<'_>) -> bool {
+    let value = element.value();
+    if value.attrs.is_empty() && is_plain_never_chrome_tag(value.name()) {
+        return false;
+    }
     facts.hidden(element) || excluded(facts, element) || super::boxes::left_out(element)
 }
 
@@ -2302,50 +2744,85 @@ pub(super) fn has_non_widget_furniture(element: ElementRef<'_>) -> bool {
     name_words(element).any(|word| !word.eq_ignore_ascii_case("widget") && is_furniture_word(word))
 }
 
-/// Whether a class or id name, split into words at `-`, `_` and spaces,
-/// names page furniture.
+/// Whether a class or eligible chrome id name, split into words at `-`, `_`,
+/// `.`, `:` and spaces, names page furniture. Mixed `with-ad` wrappers,
+/// headings, and inline anchors inside `<p>` are protected.
 pub(super) fn furniture(element: ElementRef<'_>) -> bool {
     let value = element.value();
     if value.attrs.is_empty() {
         return false;
     }
+    let mut class_attr = None;
+    let mut has_id = false;
     for (key, val) in &value.attrs {
-        if key.prefix.is_none()
-            && key.ns.is_empty()
-            && matches!(&*key.local, "class" | "id")
-            && val
-                .split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_'))
-                .any(is_furniture_word)
-        {
-            return true;
+        if key.prefix.is_none() && key.ns.is_empty() {
+            match &*key.local {
+                "class" if class_attr.is_none() => class_attr = Some(&**val),
+                "id" => has_id = true,
+                _ => {}
+            }
         }
     }
-    false
+    let class_matched = class_attr.is_some_and(|val| {
+        val.split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_' | '.' | ':'))
+            .any(is_furniture_word)
+    });
+    let id_matched = !class_matched
+        && has_id
+        && chrome_id(element).is_some_and(|id| {
+            if id_has_delimiter(id) {
+                id.split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_' | '.' | ':'))
+                    .any(is_furniture_word)
+            } else {
+                is_furniture_word(id)
+            }
+        });
+    (class_matched || id_matched) && !has_with_ad_class(class_attr)
 }
 
-/// Whether a class or id names a featured comment set into an article: a top,
-/// featured, hot, best or pinned comment, in any spelling (`top-comment`,
-/// `hotComment`, `featured_comments`, the BEM block of `top-comment__body`).
+/// Whether a class or eligible chrome id names a featured comment set into an
+/// article: a top, featured, hot, best or pinned comment, in any spelling
+/// (`top-comment`, `hotComment`, `featured_comments`, the BEM block of
+/// `top-comment__body`).
 pub(super) fn featured_comment(element: ElementRef<'_>) -> bool {
-    ["class", "id"]
-        .iter()
-        .filter_map(|attribute| element.value().attribute(attribute))
-        .filter(|val| val.contains("omment"))
-        .flat_map(str::split_ascii_whitespace)
-        .any(|token| {
-            let block = token.split("__").next().unwrap_or(token);
-            if block.len() > 32 || !block.contains("omment") {
+    let matches_token = |token: &str, delimited: bool| {
+        let block = if delimited {
+            token.split("__").next().unwrap_or(token)
+        } else {
+            token
+        };
+        if block.len() > 32 || !contains_ascii_ci(block, b"comment") {
+            return false;
+        }
+        let mut buf = [0u8; 32];
+        let mut len = 0usize;
+        for b in block.bytes() {
+            if matches!(b, b'-' | b'_') {
+                if !delimited {
+                    return false;
+                }
+                continue;
+            }
+            if len >= buf.len() {
                 return false;
             }
-            let name: String = block
-                .chars()
-                .filter(|ch| !matches!(ch, '-' | '_'))
-                .map(|ch| ch.to_ascii_lowercase())
-                .collect();
-            name.strip_suffix("comments")
-                .or_else(|| name.strip_suffix("comment"))
-                .is_some_and(|kind| matches!(kind, "top" | "featured" | "hot" | "best" | "pinned"))
-        })
+            buf[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+        let name = std::str::from_utf8(&buf[..len]).unwrap_or_default();
+        name.strip_suffix("comments")
+            .or_else(|| name.strip_suffix("comment"))
+            .is_some_and(|kind| matches!(kind, "top" | "featured" | "hot" | "best" | "pinned"))
+    };
+    if let Some(classes) = element.value().attribute("class")
+        && contains_ascii_ci(classes, b"comment")
+        && classes
+            .split_ascii_whitespace()
+            .any(|tok| matches_token(tok, true))
+    {
+        return true;
+    }
+    chrome_id(element).is_some_and(|id| matches_token(id, id_has_delimiter(id)))
 }
 
 /// Whether an article is a teaser card: its title is a link to another page
@@ -2403,46 +2880,72 @@ pub(super) fn contents<'a>(root: ElementRef<'a>, document: ElementRef<'a>) -> Ve
     // table of contents (most pages have none).
     let mut targets = None;
     let mut lists = Vec::new();
-    for list in root.descendants().filter_map(ElementRef::wrap) {
-        if !matches!(list.value().name(), "ul" | "ol")
-            || list
-                .ancestors()
-                .filter_map(ElementRef::wrap)
-                .any(|parent| matches!(parent.value().name(), "ul" | "ol" | "li"))
+    // Explicit DFS that never descends into already-visited lists or atomic
+    // leaf blocks (`pre`, `p`, `table`, `math`, `svg`, `script`, `style`).
+    let mut outer_stack: Vec<ElementRef<'a>> = vec![root];
+    let mut inner_stack = Vec::new();
+    let mut fragments: Vec<&'a str> = Vec::new();
+    while let Some(el) = outer_stack.pop() {
+        let tag = el.value().name();
+        if matches!(tag, "ul" | "ol") {
+            if el == root
+                && el
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|p| matches!(p.value().name(), "ul" | "ol" | "li"))
+            {
+                continue;
+            }
+            fragments.clear();
+            inner_stack.clear();
+            inner_stack.extend(el.children().rev().map(|c| (c, false)));
+            let mut fragment_links = true;
+            while let Some((node, in_anchor)) = inner_stack.pop() {
+                match node.value() {
+                    Node::Element(element) => {
+                        let next_in_anchor = if element.name() == "a" {
+                            let Some(fragment) = element
+                                .attribute("href")
+                                .and_then(|href| href.trim().strip_prefix('#'))
+                            else {
+                                fragment_links = false;
+                                break;
+                            };
+                            fragments.push(fragment);
+                            true
+                        } else {
+                            in_anchor
+                        };
+                        inner_stack.extend(node.children().rev().map(|c| (c, next_in_anchor)));
+                    }
+                    Node::Text(text) if !in_anchor && text.chars().any(char::is_alphabetic) => {
+                        fragment_links = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !fragment_links || fragments.len() < MIN_LINKS {
+                continue;
+            }
+            let targets = targets.get_or_insert_with(|| heading_targets(document));
+            if fragments
+                .iter()
+                .all(|fragment| targets.contains(decoded(fragment).as_ref()))
+            {
+                lists.push(el);
+            }
+            continue;
+        }
+        if el != root
+            && matches!(
+                tag,
+                "pre" | "p" | "math" | "svg" | "script" | "style" | "code"
+            )
         {
             continue;
         }
-        // Every link names a fragment, and the other text is numbering.
-        let mut fragments = Vec::new();
-        let fragment_links = list.descendants().all(|node| match node.value() {
-            Node::Element(element) if element.name() == "a" => {
-                let fragment = element
-                    .attribute("href")
-                    .and_then(|href| href.trim().strip_prefix('#'));
-                fragments.extend(fragment);
-                fragment.is_some()
-            }
-            Node::Text(text) => {
-                !text.chars().any(char::is_alphabetic)
-                    || node
-                        .ancestors()
-                        .filter_map(ElementRef::wrap)
-                        .take_while(|parent| *parent != list)
-                        .any(|parent| parent.value().name() == "a")
-            }
-            _ => true,
-        });
-        if !fragment_links || fragments.len() < MIN_LINKS {
-            continue;
-        }
-        let targets = targets.get_or_insert_with(|| heading_targets(document));
-        if !fragments
-            .iter()
-            .all(|fragment| targets.contains(decoded(fragment).as_ref()))
-        {
-            continue;
-        }
-        lists.push(list);
+        outer_stack.extend(el.children().rev().filter_map(ElementRef::wrap));
     }
     let mut found: Vec<ElementRef<'a>> = Vec::new();
     for list in lists.iter().copied() {
@@ -2525,11 +3028,7 @@ fn heading_targets(document: ElementRef<'_>) -> std::collections::HashSet<&str> 
 /// images, lists or tables ("Contents", a hide toggle).
 fn contents_title(element: ElementRef<'_>) -> bool {
     const MAX_WORDS: usize = 6;
-    element
-        .text()
-        .flat_map(str::split_whitespace)
-        .nth(MAX_WORDS)
-        .is_none()
+    capped_words(element, MAX_WORDS + 1) <= MAX_WORDS
         && !element
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -2579,10 +3078,205 @@ struct Scored<'a> {
     kind: Kind,
 }
 
+/// Parse an integer pixel width from a `width` attribute (`"600"`, `"435px"`)
+/// or inline `style="...width: 600px..."`.
+fn layout_table_width_gt(table: ElementRef<'_>, threshold: usize) -> bool {
+    let parse_px = |raw: &str| -> Option<usize> {
+        let trimmed = raw.trim();
+        if trimmed.contains('%') {
+            return None;
+        }
+        let digits = trimmed
+            .strip_suffix("px")
+            .or_else(|| trimmed.strip_suffix("PX"))
+            .unwrap_or(trimmed)
+            .trim();
+        digits.parse::<usize>().ok()
+    };
+    if table
+        .value()
+        .attribute("width")
+        .and_then(parse_px)
+        .is_some_and(|w| w > threshold)
+    {
+        return true;
+    }
+    table.value().attribute("style").is_some_and(|style| {
+        contains_ascii_ci(style, b"width")
+            && style.split(';').any(|decl| {
+                decl.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("width")
+                        && contains_ascii_ci(v, b"px")
+                        && parse_px(v).is_some_and(|w| w > threshold)
+                })
+            })
+    })
+}
+
+/// Whether `table` is a classic non-data layout table (like Paul Graham essays
+/// or 1990s/2000s single/two-column table layouts) rather than a data table or
+/// Hacker News table.
+fn is_legacy_layout_table(table: ElementRef<'_>) -> bool {
+    let val = table.value();
+    if val.name() != "table" || val.attribute("id") == Some("hnmain") {
+        return false;
+    }
+    let (_, rows) = super::table_rows(table);
+    if rows.is_empty() || super::table_grid(table, &rows, true) {
+        return false;
+    }
+    if layout_table_width_gt(table, 400)
+        || val
+            .attribute("align")
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("center"))
+        || val
+            .attribute("class")
+            .into_iter()
+            .chain(val.attribute("id"))
+            .any(|v| contains_ascii_ci(v, b"content") || contains_ascii_ci(v, b"article"))
+    {
+        return true;
+    }
+    rows.iter().any(|(row, _)| {
+        let mut td_count = 0usize;
+        let mut has_width = false;
+        for cell in super::table_cells(*row) {
+            if cell.value().name() == "td" {
+                td_count += 1;
+                if cell.value().attribute("width").is_some() {
+                    has_width = true;
+                }
+            }
+        }
+        td_count >= 2 && has_width
+    })
+}
+
+/// Legacy table-layout prose recovery when a page has neither `<main>` nor any
+/// `<article>` / named content container: locates the dominant prose `<td>`
+/// inside a non-data layout `<table>`, strictly guarded by
+/// `best_cell_words * 2 >= body_words` so data tables, multi-column pages, and
+/// layouts with substantial outside prose keep the full `<body>`.
+fn find_table_based_content<'a>(nodes: &[Scored<'a>], root: usize) -> Option<ElementRef<'a>> {
+    let root_end = nodes[root].end;
+    let mut layout_tables: Vec<(usize, usize)> = Vec::new();
+    for (idx, node) in nodes[root..root_end].iter().enumerate() {
+        let abs = root + idx;
+        if node.element.value().name() == "table" && is_legacy_layout_table(node.element) {
+            layout_tables.push((abs, node.end));
+        }
+    }
+    if layout_tables.is_empty() {
+        return None;
+    }
+
+    // Collect candidate `<td>` elements whose nearest enclosing `<table>` is a
+    // confirmed layout table (never a cell of an inner data table).
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (rel, node) in nodes[root..root_end].iter().enumerate() {
+        if node.element.value().name() != "td" {
+            continue;
+        }
+        let abs = root + rel;
+        let prose = node.score.saturating_sub(node.furniture);
+        if prose < 200 {
+            continue;
+        }
+        // Walk parent links in `nodes` to find nearest enclosing `<table>`.
+        let mut p = node.parent;
+        let mut enclosing_table = None;
+        while let Some(pi) = p {
+            if nodes[pi].element.value().name() == "table" {
+                enclosing_table = Some(pi);
+                break;
+            }
+            p = nodes[pi].parent;
+        }
+        let Some(table_idx) = enclosing_table else {
+            continue;
+        };
+        if !layout_tables.iter().any(|&(t, _)| t == table_idx) {
+            continue;
+        }
+        // Prefer strictly higher prose score, OR an inner `<td>` inside the
+        // current best that retains >= 60% of the outer wrapper `<td>`'s prose
+        // (unwrapping nested centering tables around a sidebar + essay row).
+        match best {
+            None => best = Some((abs, table_idx, prose)),
+            Some((cur_idx, _, cur_prose)) => {
+                let inside_cur = abs > cur_idx && abs < nodes[cur_idx].end;
+                if inside_cur {
+                    if prose.saturating_mul(5) >= cur_prose.saturating_mul(3) {
+                        best = Some((abs, table_idx, prose));
+                    }
+                } else if prose > cur_prose {
+                    best = Some((abs, table_idx, prose));
+                }
+            }
+        }
+    }
+    let (best_idx, best_table_idx, best_prose) = best?;
+    // Never narrow to a table cell if it would drop a page `<h1>` outside the
+    // table, if there is nothing outside the cell to trim, or if another column
+    // / outside block carries substantial non-link prose (>20% of root prose).
+    let root_prose = nodes[root].score.saturating_sub(nodes[root].furniture);
+    if (nodes[root].has_h1 && !nodes[best_idx].has_h1)
+        || nodes[best_idx].score >= nodes[root].score
+        || best_prose.saturating_mul(5) < root_prose.saturating_mul(4)
+    {
+        return None;
+    }
+    // Single-pass CJK-aware word count across `nodes[root..root_end]`, tracking
+    // `best_cell_words` and `body_words` together (strictly excluding discarded
+    // scripts/styles/chrome, and including folded inline leaves).
+    let best_end = nodes[best_idx].end;
+    let mut best_cell_words = 0usize;
+    let mut body_words = 0usize;
+    for (rel, n) in nodes[root..root_end].iter().enumerate() {
+        let abs = root + rel;
+        let w = if matches!(n.element.value().name(), "math" | "pre") {
+            super::count_element_words(n.element)
+        } else {
+            let mut acc = 0usize;
+            for child in n.element.children() {
+                match child.value() {
+                    Node::Text(t) => acc += super::count_words(t),
+                    Node::Element(_) => {
+                        if let Some(el) = ElementRef::wrap(child)
+                            && let Some(leaf_text) = folded_inline_leaf_text(el)
+                            && !leaf_text.is_empty()
+                        {
+                            acc += super::count_words(leaf_text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            acc
+        };
+        body_words += w;
+        if abs >= best_idx && abs < best_end {
+            best_cell_words += w;
+        }
+    }
+    if best_cell_words < 40 || best_cell_words.saturating_mul(2) < body_words {
+        return None;
+    }
+    // When the enclosing layout `<table>` holds no other scored cells beside
+    // `best_idx`, return the `<table>` itself so `serialize_table` flattens it
+    // directly through `htmd::TreeWriter` without emitting a root `<td>`
+    // (which would fall back to markup re-parsing).
+    if nodes[best_table_idx].score == nodes[best_idx].score {
+        Some(nodes[best_table_idx].element)
+    } else {
+        Some(nodes[best_idx].element)
+    }
+}
+
 /// Choose one coherent content region. Scoring is accumulated once per DOM node;
 /// nested main/article candidates never rescan their complete text subtrees.
 pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
-    let mut nodes: Vec<Scored<'_>> = Vec::new();
+    let mut nodes: Vec<Scored<'_>> = Vec::with_capacity(256);
     let mut stack = vec![(document.root_element(), None, None, false)];
     let mut body = None;
     while let Some((element, parent, content_parent, ancillary_parent)) = stack.pop() {
@@ -2590,11 +3284,13 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
             continue;
         }
         let index = nodes.len();
+        let tag = element.value().name();
         let kind = kind(element);
         let ancillary = ancillary_parent || ancillary(facts, element);
-        let score = if ancillary {
+        let is_atomic = matches!(tag, "math" | "pre");
+        let mut score = if ancillary {
             0
-        } else if matches!(element.value().name(), "math" | "pre") {
+        } else if is_atomic {
             // Treat MathML equations and syntax-highlighted `<pre>` blocks as
             // atomic scored leaves without pushing tens of thousands of `<mrow>`
             // or token `<span>` nodes onto `nodes`.
@@ -2603,15 +3299,36 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
                 .map(|text| text.trim().len())
                 .fold(0usize, usize::saturating_add)
         } else {
-            element
-                .children()
-                .filter_map(|child| match child.value() {
-                    Node::Text(text) => Some(text.trim().len()),
-                    _ => None,
-                })
-                .fold(0usize, usize::saturating_add)
-                .saturating_add(if element.value().name() == "p" { 40 } else { 0 })
+            let mut acc = if tag == "p" { 40usize } else { 0usize };
+            for child in element.children() {
+                if let Node::Text(text) = child.value() {
+                    acc = acc.saturating_add(text.trim().len());
+                }
+            }
+            acc
         };
+        let content_parent_next = if matches!(kind, Kind::Content | Kind::Readme | Kind::Discussion)
+        {
+            Some(index)
+        } else {
+            content_parent
+        };
+        if !is_atomic {
+            // Push element children in reverse order, folding attribute-less
+            // inline formatting leaves (`<b>`, `<em>`, `<code>`, `<br>`, ...)
+            // directly into `score` without allocating `Scored` entries.
+            for child in element.children().rev() {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    if let Some(leaf_text) = folded_inline_leaf_text(child_el) {
+                        if !ancillary && !leaf_text.is_empty() {
+                            score = score.saturating_add(leaf_text.trim().len());
+                        }
+                    } else {
+                        stack.push((child_el, Some(index), content_parent_next, ancillary));
+                    }
+                }
+            }
+        }
         nodes.push(Scored {
             element,
             parent,
@@ -2619,34 +3336,26 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
             end: index + 1,
             score,
             furniture: 0,
-            has_h1: !ancillary
-                && element.value().name() == "h1"
-                && element.text().any(|t| !t.trim().is_empty()),
+            has_h1: !ancillary && tag == "h1" && element.text().any(|t| !t.trim().is_empty()),
             kind,
         });
-        if element.value().name() == "body" {
+        if tag == "body" {
             body = Some(index);
         }
-        if matches!(element.value().name(), "math" | "pre") {
-            continue;
-        }
-        let content_parent = if matches!(kind, Kind::Content | Kind::Readme | Kind::Discussion) {
-            Some(index)
-        } else {
-            content_parent
-        };
-        stack.extend(
-            element
-                .children()
-                .rev()
-                .filter_map(ElementRef::wrap)
-                .map(|child| (child, Some(index), content_parent, ancillary)),
-        );
     }
     for index in (0..nodes.len()).rev() {
         // Children come after their parent, so each subtree is complete here.
-        if furniture(nodes[index].element) || nodes[index].element.value().name() == "a" {
+        if furniture(nodes[index].element) {
             nodes[index].furniture = nodes[index].score;
+        } else if nodes[index].element.value().name() == "a" {
+            // Discount in-page `#hash` anchors at 0.3× link density (Readability
+            // heuristic) so anchor-heavy technical docs (MDN, Python, Postgres,
+            // RFCs) keep cross-referenced prose instead of penalizing it as nav.
+            nodes[index].furniture = if is_hash_link(nodes[index].element) {
+                nodes[index].score.saturating_mul(3) / 10
+            } else {
+                nodes[index].score
+            };
         }
         if let Some(parent) = nodes[index].parent {
             nodes[parent].score = nodes[parent].score.saturating_add(nodes[index].score);
@@ -2704,7 +3413,14 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
         .copied()
         .partition(|node| node.score < 1200 && teaser(node.element));
     let (candidate, teaser_score) = match (articles.as_slice(), candidates.len()) {
-        (_, 0) => return nodes[root].element,
+        (_, 0) => {
+            if nodes[root].kind != Kind::Main
+                && let Some(cell) = find_table_based_content(&nodes, root)
+            {
+                return cell;
+            }
+            return nodes[root].element;
+        }
         (_, 1) => (candidates[0], 0),
         ([article], _) => (*article, teasers.iter().map(|node| node.score).sum()),
         _ => return nodes[root].element,
@@ -3395,5 +4111,231 @@ mod tests {
         assert!(!excluded(element(&doc, "#desc")));
         assert!(excluded(element(&doc, "#history")));
         assert!(!excluded(element(&doc, "#linux-install")));
+    }
+
+    #[test]
+    fn cjk_word_counting_preserves_chinese_japanese_korean_prose_in_article_heuristics() {
+        let doc = Html::parse_document(
+            r##"<html><body>
+                <p id="zh">在高性能网络服务中减少内存拷贝与锁竞争是提升尾延迟稳定性的核心手段本文总结实践原则</p>
+                <p id="ja">日本語のドキュメントでは全角文字と半角文字の幅を正確に扱うことが欠かせません</p>
+                <p id="ko">한국어문서에서도공백없이이어진문장의단어수를정확히계산해야합니다</p>
+                <p id="mixed">Rust 异步运行时提供零拷贝调度器</p>
+                <p id="hash-zh"><a href="#sec1">调度队列</a>与<a href="https://ext.example/x">外部链接</a>核心原理说明</p>
+            </body></html>"##,
+        );
+        // CJK characters count individually rather than collapsing into 1 whitespace token.
+        assert_eq!(words(element(&doc, "#zh")), 41);
+        assert_eq!(words(element(&doc, "#ja")), 38);
+        assert_eq!(words(element(&doc, "#ko")), 32);
+        assert_eq!(words(element(&doc, "#mixed")), 14);
+        assert_eq!(capped_words(element(&doc, "#zh"), 20), 20);
+        // `#sec1` (4 chars * 0.7 = 2.8) + "与核心原理说明" (7 chars * 1.0 = 7) = 9.8 -> 9 words;
+        // external link "外部链接" is excluded.
+        assert_eq!(non_link_words_capped(element(&doc, "#hash-zh"), 50), 9);
+
+        // End-to-end: a long Chinese promo/complementary block (> 80 CJK chars) is NOT
+        // miscounted as 1 word and dropped as a short promo/complementary box.
+        let zh_long = "在高性能网络服务中，减少内存拷贝与锁竞争是提升尾延迟稳定性的核心手段。工作线程优先从本地双端队列弹出最新提交的任务，从而充分利用处理器缓存局部性，确保中文长文不会因字数统计偏差而被误删。";
+        let page = format!(
+            r#"<html><body><main><article>
+                <h1>系统架构指南</h1>
+                <div class="promo"><p>{zh_long}</p><a href="/details">了解更多</a></div>
+                <div role="complementary"><p>{zh_long}</p><a href="/more">阅读全文</a></div>
+            </article></main></body>"#
+        );
+        let md = super::super::extract_html(&page, Some("https://example.test/zh/guide"))
+            .unwrap()
+            .markdown;
+        assert!(md.contains("处理器缓存局部性"), "got:\n{md}");
+    }
+
+    #[test]
+    fn paywall_aria_hidden_and_tailwind_empty_hidden_guardrails() {
+        let page = r#"<html><body><main><article>
+            <h1>Longform Investigation</h1>
+            <p>Opening summary paragraph visible to all readers on initial load.</p>
+            <div id="pw-wrap" class="paywall" aria-hidden="true" tabindex="-1">
+                <p>Subscriber paragraph with essential technical details preserved.</p>
+            </div>
+            <div class="paywall">
+                <span id="pw-child" aria-hidden="true" tabindex="-1">Subscriber addendum kept.</span>
+            </div>
+            <h2 id="sticky-dup" aria-hidden="true" tabindex="-1">Longform Investigation</h2>
+            <div id="nonempty-eh" class="empty:hidden"><p>Important status summary visible because non-empty.</p></div>
+            <div id="resp-eh" class="md:empty:hidden"><p>Responsive non-empty note stays.</p></div>
+            <p id="nonempty-ei" class="empty:invisible">Non-empty invisible utility stays.</p>
+            <div id="truly-empty" class="empty:hidden">  <!-- placeholder -->  </div>
+            <p id="always-hidden" class="empty:hidden hidden">Unconditionally hidden note.</p>
+        </article></main></body>"#;
+
+        let doc = Html::parse_document(page);
+        assert!(!excluded(element(&doc, "#pw-wrap")));
+        assert!(!excluded(element(&doc, "#pw-child")));
+        assert!(excluded(element(&doc, "#sticky-dup")));
+        assert!(!excluded(element(&doc, "#nonempty-eh")));
+        assert!(!excluded(element(&doc, "#resp-eh")));
+        assert!(!excluded(element(&doc, "#nonempty-ei")));
+        assert!(excluded(element(&doc, "#truly-empty")));
+        assert!(excluded(element(&doc, "#always-hidden")));
+
+        let md = super::super::extract_html(page, Some("https://example.test/investigation"))
+            .unwrap()
+            .markdown;
+        assert!(md.contains("Subscriber paragraph"), "got:\n{md}");
+        assert!(md.contains("Subscriber addendum kept."), "got:\n{md}");
+        assert!(
+            md.contains("Important status summary visible because non-empty."),
+            "got:\n{md}"
+        );
+        assert!(
+            md.contains("Responsive non-empty note stays."),
+            "got:\n{md}"
+        );
+        assert!(
+            md.contains("Non-empty invisible utility stays."),
+            "got:\n{md}"
+        );
+        assert!(!md.contains("Unconditionally hidden note."), "got:\n{md}");
+    }
+
+    #[test]
+    fn with_ad_mixed_wrapper_and_delimiterless_or_heading_ids_are_preserved() {
+        let page = r#"<html><body><main>
+            <div id="mixed-wrap" class="article-with-ad" data-ad-wrapper>
+                <h1>Mixed Wrapper Essay</h1>
+                <h2 id="comments">Comments on Protocol Design</h2>
+                <p>Protocol comments explain wire framing choices and timeout budgets.</p>
+                <h2 id="banner">Section Banner Overview</h2>
+                <p>Detailed prose inside a mixed article-with-ad wrapper must survive chrome filtering intact.</p>
+                <p>See <span id="ambox">inline ambox term</span> and <a id="related-posts" href="/spec">related spec</a> inside prose.</p>
+                <div id="loopsandfeedback"><p>Delimiter-less slug loopsandfeedback carries real section text.</p></div>
+                <div id="mercurial"><p>Delimiter-less slug mercurial must not match substrings.</p></div>
+                <section id="comments" class="level2">
+                    <h2>Comments</h2>
+                    <p>Pandoc level2 section prose about source code comments survives cleanly.</p>
+                </section>
+                <div id="standalone-ad" data-ad-wrapper><p>Sponsored placement</p></div>
+            </div>
+            <div id="related-posts"><p>External related block</p></div>
+            <div id="ambox"><p>Wiki notice box</p></div>
+        </main></body>"#;
+
+        let doc = Html::parse_document(page);
+        assert!(!excluded(element(&doc, "#mixed-wrap")));
+        assert!(!furniture(element(&doc, "#mixed-wrap")));
+        assert!(excluded(element(&doc, "#standalone-ad")));
+        assert!(!excluded(element(&doc, "h2#comments")));
+        assert!(!furniture(element(&doc, "h2#comments")));
+        assert!(!excluded(element(&doc, "h2#banner")));
+        assert!(!excluded(element(&doc, "span#ambox")));
+        assert!(!excluded(element(&doc, "a#related-posts")));
+        assert!(!furniture(element(&doc, "#loopsandfeedback")));
+        assert!(!furniture(element(&doc, "#mercurial")));
+        assert!(!furniture(element(&doc, "section#comments")));
+        assert!(excluded(element(&doc, "div#related-posts")));
+        assert!(excluded(element(&doc, "div#ambox")));
+
+        let md = super::super::extract_html(page, Some("https://example.test/mixed"))
+            .unwrap()
+            .markdown;
+        assert!(md.contains("Comments on Protocol Design"), "got:\n{md}");
+        assert!(md.contains("Section Banner Overview"), "got:\n{md}");
+        assert!(md.contains("inline ambox term"), "got:\n{md}");
+        assert!(md.contains("loopsandfeedback carries real"), "got:\n{md}");
+        assert!(md.contains("Pandoc level2 section prose"), "got:\n{md}");
+        assert!(!md.contains("Sponsored placement"), "got:\n{md}");
+        assert!(!md.contains("Wiki notice box"), "got:\n{md}");
+    }
+
+    #[test]
+    fn hash_anchor_link_density_discount_preserves_technical_docs_cross_references() {
+        let doc = Html::parse_document(
+            r##"<html><body>
+                <div id="hash-block">
+                    <a href="#alpha">alpha beta gamma delta epsilon zeta eta theta iota kappa</a>
+                </div>
+                <div id="ext-block">
+                    <a href="https://other.example/nav">alpha beta gamma delta epsilon zeta eta theta iota kappa</a>
+                </div>
+            </body></html>"##,
+        );
+        // 10 words inside `#hash` link get 0.7× content credit (= 7 words),
+        // while external link words get 0 content credit.
+        assert_eq!(non_link_words_capped(element(&doc, "#hash-block"), 20), 7);
+        assert_eq!(non_link_words_capped(element(&doc, "#ext-block"), 20), 0);
+
+        // In `select()`, an anchor-heavy API reference `<article>` with internal
+        // `#hash` cross-references retains 70% prose weight and beats an external nav rail.
+        let mut refs = String::new();
+        for i in 0..20 {
+            refs.push_str(&format!(
+                r##"<li><a href="#method-{i}"><code>method_{i}()</code></a> — configures parameter {i}.</li>"##
+            ));
+        }
+        let api_doc = Html::parse_document(&format!(
+            r#"<html><body>
+                <aside class="sidebar"><nav><ul><li><a href="/a">A</a></li><li><a href="/b">B</a></li></ul></nav></aside>
+                <article id="api-ref">
+                    <h1>Runtime Reference</h1>
+                    <ul>{refs}</ul>
+                </article>
+            </body></html>"#
+        ));
+        assert_eq!(select(&api_doc).value().attribute("id"), Some("api-ref"));
+    }
+
+    #[test]
+    fn legacy_table_layout_recovers_essay_cell_without_breaking_data_or_two_column_tables() {
+        let essay = "Classic personal essays on the early web were frequently laid out with a two-column HTML table: a narrow navigation rail on the left and a wide prose column on the right. When no article or main landmark exists, content extraction should focus on the dominant prose cell rather than keeping every navigation link inline. Preserving the full essay ensures timeless technical writing remains legible without site-specific hacks.";
+
+        // 1. Classic Paul Graham / 2-column table layout -> selects essay cell, drops nav rail.
+        let pg_style = format!(
+            r#"<html><head><title>On Simple Markup</title></head><body>
+            <table border="0" cellspacing="0" cellpadding="0"><tr>
+                <td width="120" valign="top"><a href="/">Essays</a><br><a href="/faq">FAQ</a><br><a href="/rss">RSS</a></td>
+                <td width="40"></td>
+                <td id="essay-cell" width="500" valign="top">
+                    <font size="4"><b>On Simple Markup</b></font><br><br>
+                    <p>{essay}</p>
+                </td>
+            </tr></table></body></html>"#
+        );
+        let pg_doc = Html::parse_document(&pg_style);
+        assert_eq!(select(&pg_doc).value().attribute("id"), Some("essay-cell"));
+        let pg_md = super::super::extract_html(&pg_style, Some("https://example.test/essay"))
+            .unwrap()
+            .markdown;
+        assert!(pg_md.contains("Classic personal essays"), "got:\n{pg_md}");
+        assert!(!pg_md.contains("[Essays]("), "got:\n{pg_md}");
+
+        // 2. Data table with `<th>` is never narrowed to a single cell.
+        let data_table = format!(
+            r#"<html><body>
+            <p>Intro summary before data table.</p>
+            <table width="600"><thead><tr><th>Column</th><th>Notes</th></tr></thead>
+            <tbody><tr><td>Item</td><td>{essay}</td></tr></tbody></table>
+            </body></html>"#
+        );
+        let data_doc = Html::parse_document(&data_table);
+        assert_eq!(select(&data_doc).value().name(), "body");
+
+        // 3. Two-column peer content layout (with outer `<h1>` or balanced columns) keeps full body.
+        let two_col = r#"<html><body>
+            <h1>Shortcuts Cheatsheet</h1>
+            <table align="center"><tbody><tr>
+                <td><p>Left column explains file handling commands including open, save, insert, close, revert, and backup workflows across buffers in detail for daily editing tasks.</p></td>
+                <td><p>Right column explains cursor movement commands including line start, line end, page up, page down, word jump, and search navigation across buffers.</p></td>
+            </tr></tbody></table>
+        </body></html>"#;
+        let two_col_doc = Html::parse_document(two_col);
+        assert_eq!(select(&two_col_doc).value().name(), "body");
+
+        // 4. Hacker News `#hnmain` is explicitly untouched.
+        let hn = format!(
+            r#"<html><body><table id="hnmain" width="85%"><tr><td><a href="/top">Top</a></td><td>{essay}</td></tr></table></body></html>"#
+        );
+        let hn_doc = Html::parse_document(&hn);
+        assert_eq!(select(&hn_doc).value().name(), "body");
     }
 }

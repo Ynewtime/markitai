@@ -153,7 +153,7 @@ fn entry_form(form: ElementRef<'_>) -> bool {
         for child in element.children() {
             match child.value() {
                 Node::Text(text) => {
-                    words = words.saturating_add(text.split_whitespace().count());
+                    words = words.saturating_add(super::count_words(text));
                     if words > MAX_NAMED_BOX_WORDS {
                         return false;
                     }
@@ -343,5 +343,31 @@ mod tests {
         assert!(!quote_attribution(first(&document, "#a")));
         assert!(opens_with_dash("  — Name") && opens_with_dash("-- Name"));
         assert!(!opens_with_dash("Name"));
+    }
+
+    #[test]
+    fn entry_form_counts_cjk_words_without_dropping_cjk_prose_forms() {
+        let zh_prose = "在高性能网络服务中减少内存拷贝与锁竞争是提升尾延迟稳定性的核心手段本文详细分析了零拷贝任务调度队列的设计原理与缓存局部性优化实践并在生产环境完成了全面验证";
+        let document = Html::parse_document(&format!(
+            r#"<body>
+            <form id="zh-prose" class="comment-form">
+                <p>{zh_prose}</p>
+                <input type="text" name="q">
+            </form>
+            <form id="zh-short-search" class="search-form">
+                <label>站内搜索</label>
+                <input type="search" name="q">
+                <button>搜索</button>
+            </form>
+            </body>"#
+        ));
+        assert!(
+            !left_out(first(&document, "#zh-prose")),
+            "CJK prose form (>60 CJK chars) must not be miscounted as 1 word"
+        );
+        assert!(
+            left_out(first(&document, "#zh-short-search")),
+            "short CJK search box is still an entry box"
+        );
     }
 }

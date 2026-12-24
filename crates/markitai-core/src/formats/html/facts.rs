@@ -7,7 +7,7 @@
 //! and kept, in a table with a cell per node of the page's tree, for the rest
 //! of the conversion.
 
-use scraper::ElementRef;
+use scraper::{ElementRef, Node};
 use std::cell::{Cell, OnceCell};
 use std::hash::{Hash, Hasher};
 
@@ -52,6 +52,14 @@ pub(super) struct Facts {
     /// Lazily populated IDs of `role="tabpanel"` elements whose controlling
     /// `role="tab"` has `aria-selected="false"` in a tablist with an active tab.
     inactive_tabpanels: OnceCell<Vec<String>>,
+    /// Lazily computed document-wide presence of any `<a hreflang="...">` link.
+    /// Avoids walking every `<div>`/`<section>`/`<ul>` in `language_switcher` on
+    /// the vast majority of pages that have zero `hreflang` links.
+    has_hreflang: OnceCell<bool>,
+    /// Lazily computed word count of `<body>` (or root) for `language_list` portal checks.
+    body_words: OnceCell<usize>,
+    /// Lazily computed document-wide presence of GitHub's `[data-testid="issue-viewer-container"]`.
+    has_github_viewer: OnceCell<bool>,
     /// The tree's address, to check that every element asked about is one of
     /// its own.
     #[cfg(debug_assertions)]
@@ -69,9 +77,63 @@ impl Facts {
         Self {
             cells: vec![Cell::new(0); tree.values().len()],
             inactive_tabpanels: OnceCell::new(),
+            has_hreflang: OnceCell::new(),
+            body_words: OnceCell::new(),
+            has_github_viewer: OnceCell::new(),
             #[cfg(debug_assertions)]
             tree: std::ptr::from_ref(tree).addr(),
         }
+    }
+
+    /// Whether any `<a>` element in the parsed tree carries a non-empty `hreflang` attribute.
+    pub(super) fn has_hreflang(&self, element: ElementRef<'_>) -> bool {
+        *self.has_hreflang.get_or_init(|| {
+            element.tree().values().any(|node| {
+                let Node::Element(el) = node else {
+                    return false;
+                };
+                if el.name() != "a" || el.attrs.is_empty() {
+                    return false;
+                }
+                el.attrs.iter().any(|(key, val)| {
+                    key.prefix.is_none()
+                        && key.ns.is_empty()
+                        && &*key.local == "hreflang"
+                        && !val.trim().is_empty()
+                })
+            })
+        })
+    }
+
+    /// Cached CJK-aware word count of the page's `<body>` (or `fallback` if none).
+    pub(super) fn body_words(&self, element: ElementRef<'_>, fallback: usize) -> usize {
+        *self.body_words.get_or_init(|| {
+            element
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .find(|ancestor| ancestor.value().name() == "body")
+                .map_or(fallback, super::count_element_words)
+        })
+    }
+
+    /// Whether any element in the parsed tree has `data-testid="issue-viewer-container"`.
+    pub(super) fn has_github_viewer(&self, element: ElementRef<'_>) -> bool {
+        *self.has_github_viewer.get_or_init(|| {
+            element.tree().values().any(|node| {
+                let Node::Element(el) = node else {
+                    return false;
+                };
+                if el.attrs.is_empty() {
+                    return false;
+                }
+                el.attrs.iter().any(|(key, val)| {
+                    key.prefix.is_none()
+                        && key.ns.is_empty()
+                        && &*key.local == "data-testid"
+                        && &**val == "issue-viewer-container"
+                })
+            })
+        })
     }
 
     /// Whether `id` is referenced by an inactive `[role="tab"][aria-selected="false"][aria-controls]`

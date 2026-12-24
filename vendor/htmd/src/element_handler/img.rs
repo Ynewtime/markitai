@@ -32,21 +32,43 @@ pub(super) fn img_handler(handlers: &dyn Handlers, element: Element) -> Option<H
     // the source, so they join with a space (upstream kept the line breaks,
     // which end an image's text at its first line once the output is
     // repaired as prose), and an empty title is no title: `![](a.png "")`
-    // carries nothing.
-    let process_alt_title = |text: String| {
+    // carries nothing. Markdown inline syntax in alt text (`\`, `*`, `_`,
+    // `` ` ``, `[`, `]`) is escaped so brackets and emphasis markers cannot
+    // break CommonMark image parsing.
+    let process_alt = |text: String| {
+        let mut escaped = String::with_capacity(text.len());
+        let mut wrote_any = false;
+        for line in text.lines() {
+            let line = line.trim_document_whitespace();
+            if line.is_empty() {
+                continue;
+            }
+            if wrote_any {
+                escaped.push(' ');
+            }
+            for ch in line.chars() {
+                if matches!(ch, '\\' | '*' | '_' | '`' | '[' | ']') {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+            }
+            wrote_any = true;
+        }
+        escaped
+    };
+
+    let process_title = |text: String| {
         text.lines()
             .map(|line| line.trim_document_whitespace().replace('"', "\\\""))
             .filter(|line| !line.is_empty())
             .join(" ")
     };
 
-    // Handle new lines in alt
-    let alt = alt.map(process_alt_title);
+    // Handle new lines and Markdown escapes in alt
+    let alt = alt.map(process_alt);
 
     // Handle new lines in title
-    let title = title
-        .map(process_alt_title)
-        .filter(|title| !title.is_empty());
+    let title = title.map(process_title).filter(|title| !title.is_empty());
 
     // markitai: a backslash is escaped first, or `a\_b` would read as `a_b`.
     let link = link.map(|text| {

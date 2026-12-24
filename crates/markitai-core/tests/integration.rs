@@ -10,6 +10,9 @@
 include!("conversion.rs");
 
 mod fixture_io;
+mod html_perf_stress;
+mod html_structural_gate;
+mod html_turndown_conformance;
 mod least_busy;
 mod mail_attachments;
 mod metric_routing;
