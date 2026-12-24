@@ -1,9 +1,9 @@
 // Convert (`/`): one headline, one sentence and the composer with its options,
 // then the latest submissions, each one click from its details.
 import type { ComponentChildren } from "preact";
-import type { Dict, Locale } from "../i18n/index.ts";
+import type { Dict } from "../i18n/index.ts";
 import { counts, isGroup, jobKey, submissionLabel, type LabelWords, type Submission } from "../lib/conversions.ts";
-import { fmtClock } from "../lib/format.ts";
+import { fmtDateTime } from "../lib/format.ts";
 import { NameText } from "./file-name.tsx";
 import { glyphOf, StatusGlyph, statusWord } from "./item-bits.tsx";
 import { Icon } from "./icons.tsx";
@@ -12,7 +12,6 @@ import { StateBlock } from "./state-block.tsx";
 
 export function ConvertPage({
   t,
-  locale,
   composer,
   recent,
   blocked,
@@ -20,7 +19,6 @@ export function ConvertPage({
   onOpen,
 }: {
   t: Dict;
-  locale: Locale;
   composer: ComponentChildren;
   recent: Submission[];
   /** Why the recent conversions cannot be shown (no token, no server). */
@@ -61,7 +59,7 @@ export function ConvertPage({
                     </span>
                     <span class="recent-side">
                       {group && tally.failed > 0 && <span class="recent-failed">{t.failedCount(tally.failed)}</span>}
-                      <span class="recent-time">{fmtClock(submission.job.finishedAt ?? submission.job.createdAt, locale)}</span>
+                      <span class="recent-time">{fmtDateTime(submission.job.finishedAt ?? submission.job.createdAt)}</span>
                     </span>
                     <Icon name="CaretRight" size={13} />
                   </button>

@@ -17,9 +17,9 @@
 import { memo } from "preact/compat";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { normalizeJobLabel } from "../api/client.ts";
-import type { Dict, Locale } from "../i18n/index.ts";
-import { checkState, deletable, isGroup, jobKey, navigationOrder, presetOf, submissionLabel, type CheckState, type Submission } from "../lib/conversions.ts";
-import { fmtClock } from "../lib/format.ts";
+import type { Dict } from "../i18n/index.ts";
+import { checkState, counts, deletable, isGroup, jobKey, navigationOrder, presetOf, submissionLabel, type CheckState, type ConvJob, type Submission } from "../lib/conversions.ts";
+import { fmtDateTime, timestampMs } from "../lib/format.ts";
 import { groupNotices, rowWarnings, rowEntries } from "../lib/notices.ts";
 import type { SessionItem } from "../lib/session.ts";
 import { NameText } from "./file-name.tsx";
@@ -68,42 +68,80 @@ function warningLines(t: Dict, item: SessionItem): string[] {
   return groupNotices(entries).map((group) => t.noticeTitle(group.kind, group.count, group.models, group.sample, group.pages));
 }
 
+function groupDurationMs(job: ConvJob, items: SessionItem[]): number | null {
+  if (job.durationMs !== null) return job.durationMs;
+  const start = timestampMs(job.createdAt);
+  const end = timestampMs(job.finishedAt);
+  if (start !== null && end !== null && end >= start) return end - start;
+  let sum = 0;
+  let seen = false;
+  for (const item of items) {
+    if (item.durationMs !== null) {
+      sum += item.durationMs;
+      seen = true;
+    }
+  }
+  return seen ? sum : null;
+}
+
+function groupTimestamp(job: ConvJob, items: SessionItem[]): string | null {
+  if (job.finishedAt) return job.finishedAt;
+  let latest: string | null = null;
+  let latestMs: number | null = null;
+  for (const item of items) {
+    const ms = timestampMs(item.finishedAt);
+    if (ms !== null && (latestMs === null || ms > latestMs)) {
+      latestMs = ms;
+      latest = item.finishedAt;
+    }
+  }
+  return latest ?? job.createdAt;
+}
+
 const Row = memo(function Row({
   t,
-  locale,
   item,
+  fallbackAt,
   selected,
   focusable,
   level,
   position,
   size,
   check,
-  duplicateName,
 }: {
   t: Dict;
-  locale: Locale;
   item: SessionItem;
+  fallbackAt: string | null;
   selected: boolean;
   focusable: boolean;
   level: number;
   position: number;
   size: number;
   check: Check;
-  duplicateName: boolean;
 }) {
   const glyph = glyphOf(item);
   const shown = rowWarnings(item.warnings);
   const warnings = useMemo(() => warningLines(t, item), [t, item.warnings]);
   const elapsed = useElapsed(item.status === "running" ? item.startedAt : null);
-  const stamp = duplicateName && item.finishedAt ? fmtClock(item.finishedAt, locale) : null;
-  const right =
-    glyph === "running" ? (
-      elapsed === null ? null : <Duration t={t} ms={elapsed} />
-    ) : glyph === "done" || glyph === "retained" ? (
-      item.durationMs === null ? null : <Duration t={t} ms={item.durationMs} />
-    ) : (
-      statusWord(t, glyph)
-    );
+  const durText =
+    glyph === "running"
+      ? elapsed === null
+        ? "-"
+        : <Duration t={t} ms={elapsed} />
+      : glyph === "done" || glyph === "retained"
+        ? item.durationMs === null
+          ? "-"
+          : <Duration t={t} ms={item.durationMs} />
+        : glyph === "failed"
+          ? item.durationMs !== null
+            ? <Duration t={t} ms={item.durationMs} />
+            : statusWord(t, glyph)
+          : statusWord(t, glyph);
+  const durTitle =
+    glyph === "queued" || glyph === "stopped" || glyph === "skipped" || (glyph === "failed" && item.durationMs === null)
+      ? statusWord(t, glyph)
+      : undefined;
+  const timeText = item.status === "running" || item.status === "queued" ? "-" : fmtDateTime(item.finishedAt ?? fallbackAt);
   return (
     <li
       id={rowId(item.key)}
@@ -121,7 +159,6 @@ const Row = memo(function Row({
       <StatusGlyph glyph={glyph} label={statusWord(t, glyph)} />
       <span class="row-name">
         <NameText name={item.name} kind={item.kind} />
-        {stamp && <span class="row-stamp">{stamp}</span>}
         {shown.length > 0 && (
           // A press here shows the warnings instead of opening or toggling the row.
           <span
@@ -143,14 +180,14 @@ const Row = memo(function Row({
           </span>
         )}
       </span>
-      <span class="row-side">{right}</span>
+      <span class="row-dur" title={durTitle}>{durText}</span>
+      <span class="row-time">{timeText}</span>
     </li>
   );
 });
 
 export function ConversionList({
   t,
-  locale,
   list,
   collapsed,
   selected,
@@ -168,7 +205,6 @@ export function ConversionList({
   onRenameGroup,
 }: {
   t: Dict;
-  locale: Locale;
   list: Submission[];
   collapsed: ReadonlySet<string>;
   selected: string | null;
@@ -245,15 +281,6 @@ export function ConversionList({
     }
   };
   const order = navigationOrder(list, collapsed);
-  const duplicateNames = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const submission of list) {
-      for (const item of submission.shown) counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
-    }
-    const dups = new Set<string>();
-    for (const [name, count] of counts) if (count > 1) dups.add(name);
-    return dups;
-  }, [list]);
   const [cursor, setCursor] = useState<string | null>(null);
   const focusKey =
     cursor !== null && order.includes(cursor)
@@ -417,19 +444,19 @@ export function ConversionList({
       {list.map((submission, index) => {
         const position = index + 1;
         if (!isGroup(submission)) {
+          const fallbackAt = submission.job.finishedAt ?? submission.job.createdAt;
           return submission.shown.map((item) => (
             <Row
               key={item.key}
               t={t}
-              locale={locale}
               item={item}
+              fallbackAt={fallbackAt}
               selected={selected === item.key}
               focusable={focusKey === item.key}
               level={1}
               position={position}
               size={list.length}
               check={checkOf([item])}
-              duplicateName={duplicateNames.has(item.name)}
             />
           ));
         }
@@ -438,8 +465,12 @@ export function ConversionList({
         const open = !collapsed.has(job.jobId);
         const label = submissionLabel(job, submission.items, labelWords);
         const preset = presetOf(job.options);
-        const running = submission.items.filter((item) => item.status === "running" || item.status === "queued").length;
+        const tally = counts(submission.items);
+        const running = tally.running + tally.queued;
         const settled = submission.items.length - running;
+        const failed = tally.failed;
+        const durMs = running > 0 ? null : groupDurationMs(job, submission.items);
+        const groupAt = groupTimestamp(job, submission.items);
         const check = checkOf(submission.shown);
         return [
           <li
@@ -506,6 +537,7 @@ export function ConversionList({
                 <>
                   <b class="group-title-text">{label}</b>
                   {preset && <span class="group-meta"> · {t.presetName(preset)}</span>}
+                  {failed > 0 && <span class="group-failed"> · {t.failedCount(failed)}</span>}
                   {onRenameGroup && (
                     <button
                       type="button"
@@ -524,22 +556,22 @@ export function ConversionList({
               )}
               {running > 0 && <span class="sr-only"> · {t.groupProgress(settled, submission.items.length)}</span>}
             </span>
-            <span class="group-side">{running > 0 ? `${settled}/${submission.items.length}` : fmtClock(job.finishedAt ?? job.createdAt, locale)}</span>
+            <span class="group-dur">{running > 0 ? `${settled}/${submission.items.length}` : durMs !== null ? <Duration t={t} ms={durMs} /> : "-"}</span>
+            <span class="group-time">{running > 0 ? "-" : fmtDateTime(groupAt)}</span>
           </li>,
           ...(open
             ? submission.shown.map((item, child) => (
                 <Row
                   key={item.key}
                   t={t}
-                  locale={locale}
                   item={item}
+                  fallbackAt={groupAt}
                   selected={selected === item.key}
                   focusable={focusKey === item.key}
                   level={2}
                   position={child + 1}
                   size={submission.shown.length}
                   check={checkOf([item])}
-                  duplicateName={duplicateNames.has(item.name)}
                 />
               ))
             : []),

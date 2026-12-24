@@ -1781,7 +1781,6 @@ export function App() {
     page = (
       <ConvertPage
         t={t}
-        locale={locale}
         composer={composerPanel}
         recent={recent}
         blocked={conversions.loaded ? null : blocked}

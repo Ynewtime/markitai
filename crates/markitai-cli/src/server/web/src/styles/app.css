@@ -1013,7 +1013,7 @@ main:focus {
   color: var(--err);
 }
 .recent-time {
-  min-width: 92px;
+  min-width: 84px;
   text-align: right;
 }
 
@@ -1358,6 +1358,48 @@ main:focus {
 .conv-sticky.has-items {
   border-bottom: 1px solid var(--hairline-strong);
 }
+.conv-sticky.has-cols {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+.conv-sticky .subset-bar {
+  margin-top: 10px;
+}
+.conv-cols {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) 64px 92px;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  margin-top: 12px;
+  padding: 0 8px;
+  border-top: 1px solid var(--hairline);
+  border-bottom: 1px solid var(--hairline-strong);
+  background: color-mix(in srgb, var(--strip) 55%, var(--bg));
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-3);
+  user-select: none;
+}
+.conv-sticky .subset-bar + .conv-cols {
+  margin-top: 0;
+  border-top: none;
+}
+.conv-cols.has-check {
+  grid-template-columns: 16px 18px minmax(0, 1fr) 76px 96px;
+  gap: 10px;
+}
+.conv-col-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conv-col-dur,
+.conv-col-time {
+  text-align: right;
+  white-space: nowrap;
+}
 .conv-head {
   align-items: flex-start;
   justify-content: flex-start;
@@ -1571,7 +1613,7 @@ main:focus {
 }
 .row {
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) auto;
+  grid-template-columns: 22px minmax(0, 1fr) 64px 92px;
   align-items: center;
   gap: 8px;
   min-height: 36px;
@@ -1595,11 +1637,11 @@ main:focus {
    column for submissions and their members (members keep their 16px indent
    after it). */
 .row.has-check {
-  grid-template-columns: 16px 18px minmax(0, 1fr) auto;
+  grid-template-columns: 16px 18px minmax(0, 1fr) 76px 96px;
   gap: 10px;
 }
 .row.has-check.is-child {
-  grid-template-columns: 16px 34px minmax(0, 1fr) auto;
+  grid-template-columns: 16px 34px minmax(0, 1fr) 76px 96px;
   padding-left: 8px;
 }
 .row.has-check.is-child > .glyph {
@@ -1608,7 +1650,7 @@ main:focus {
 .group-head.has-check {
   /* the same columns as a single item's row: the box in the boxes' column, the chevron in the status marks' column,
      the label where names start (the members sit 16px in below it) */
-  grid-template-columns: 16px 18px minmax(0, 1fr) auto;
+  grid-template-columns: 16px 18px minmax(0, 1fr) 76px 96px;
   gap: 10px;
 }
 .row-check {
@@ -1726,31 +1768,42 @@ main:focus {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
-.row-stamp {
-  flex: none;
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--text-3);
-}
 .row-name {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
 }
-.row-side {
+.row-dur,
+.group-dur {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.row-time,
+.group-time {
+  text-align: right;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
   color: var(--text-3);
   white-space: nowrap;
 }
-.row.is-failed .row-side {
+.row.is-failed .row-dur {
   color: var(--err);
 }
-.row.is-skipped .row-side {
+.row.is-skipped .row-dur {
   color: var(--warning);
+}
+.row.is-stopped .row-dur,
+.row.is-queued .row-dur {
+  color: var(--text-3);
 }
 /* an item's name in a list: a submission's label ellipsizes; a file or address is a .mid-name */
 .nm {
@@ -1793,7 +1846,7 @@ main:focus {
 }
 .group-head {
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) auto;
+  grid-template-columns: 22px minmax(0, 1fr) 64px 92px;
   align-items: center;
   gap: 8px;
   padding: 10px 8px;
@@ -1840,6 +1893,11 @@ main:focus {
 }
 .group-meta {
   flex: none;
+}
+.group-failed {
+  flex: none;
+  font-weight: 500;
+  color: var(--err);
 }
 .group-rename-btn {
   display: inline-flex;
@@ -1908,16 +1966,13 @@ main:focus {
   outline: none;
   border-color: var(--text-2);
 }
-.group-side,
-.row-side {
+.group-dur,
+.group-time,
+.row-dur,
+.row-time {
   /* the monospace figures ride a pixel above the sans names' centre */
   position: relative;
   top: 1px;
-}
-.group-side {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
 }
 .group-head.is-selected {
   background: var(--sel);
@@ -8910,6 +8965,21 @@ mark.find-hit.is-active {
   .seg button,
   .choice button {
     height: 34px;
+  }
+  .conv-cols,
+  .row,
+  .group-head {
+    grid-template-columns: 22px minmax(0, 1fr) 60px 84px;
+    gap: 6px;
+  }
+  .conv-cols.has-check,
+  .row.has-check,
+  .group-head.has-check {
+    grid-template-columns: 16px 18px minmax(0, 1fr) 56px 84px;
+    gap: 6px;
+  }
+  .row.has-check.is-child {
+    grid-template-columns: 16px 30px minmax(0, 1fr) 56px 84px;
   }
   .row {
     min-height: 44px;

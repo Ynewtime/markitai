@@ -91,9 +91,31 @@ test("workbench UI fixes: slogan window titles, unified peek controls, distinct 
 
   const conversionsPage = readFileSync(new URL("../components/conversions-page.tsx", import.meta.url), "utf8");
   assert.ok(conversionsPage.includes("conv-sticky"));
+  assert.ok(conversionsPage.includes("conv-cols"));
+  assert.ok(conversionsPage.includes("t.colTask"));
+  assert.ok(conversionsPage.includes("t.colDuration"));
+  assert.ok(conversionsPage.includes("t.colCompleted"));
+
+  const conversionList = readFileSync(new URL("../components/conversion-list.tsx", import.meta.url), "utf8");
+  assert.ok(conversionList.includes("fmtDateTime"));
+  assert.ok(conversionList.includes("row-dur"));
+  assert.ok(conversionList.includes("row-time"));
+  assert.ok(conversionList.includes("group-dur"));
+  assert.ok(conversionList.includes("group-time"));
+  assert.ok(conversionList.includes("group-failed"));
+  assert.ok(!conversionList.includes("row-stamp"));
+
+  const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8");
+  const block = (selector: string) => new RegExp(`\\n${selector.replace(/[.]/g, "\\.")} \\{\\n([^}]*)\\}`).exec(css)?.[1] ?? "";
+  const columns = (selector: string) => /grid-template-columns: ([^;]+);/.exec(block(selector))?.[1];
+  assert.equal(columns(".conv-cols"), columns(".row"));
+  assert.equal(columns(".conv-cols.has-check"), columns(".row.has-check"));
+  assert.equal(columns(".group-head"), columns(".row"));
+  assert.equal(columns(".group-head.has-check"), columns(".row.has-check"));
 
   const convertPage = readFileSync(new URL("../components/convert-page.tsx", import.meta.url), "utf8");
   assert.ok(convertPage.includes("recent-failed"));
   assert.ok(convertPage.includes("recent-time"));
+  assert.ok(convertPage.includes("fmtDateTime"));
 });
 

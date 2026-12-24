@@ -249,9 +249,10 @@ export function ConversionsPage(props: ConversionsPageProps) {
   const noMatch = query.trim() ? t.filterNoMatchQuery(query.trim()) : filter === "failed" ? t.filterNoFailed : filter === "notices" ? t.filterNoNotices : t.filterNoMatch;
   const gone = props.gone && selected === null ? <StateBlock {...props.gone} /> : null;
 
+  const hasCols = items.length > 0 && list.length > 0;
   return (
     <div class="page conversions">
-      <div class={items.length > 0 ? "conv-sticky has-items" : "conv-sticky"}>
+      <div class={`conv-sticky${items.length > 0 ? " has-items" : ""}${hasCols ? " has-cols" : ""}`}>
         <header class="page-head conv-head">
           <div class="conv-title">
             <h1>{t.conversions}</h1>
@@ -327,19 +328,28 @@ export function ConversionsPage(props: ConversionsPageProps) {
             )}
           </div>
         )}
+        {/* A notice's "Show items" narrows the list: a thin bar over it, the width of the list, says so and clears it. */}
+        {props.only !== null && items.length > 0 && (
+          <div class="subset-bar">
+            <Icon name="FunnelSimple" size={14} />
+            <span class="subset-text">{t.showingItems(onlyLeft)}</span>
+            <button type="button" class="icon-btn subset-clear" title={t.showingItemsClear} aria-label={t.showingItemsClear} onClick={() => props.onOnly(null)}>
+              <Icon name="X" size={14} />
+            </button>
+          </div>
+        )}
+        {hasCols && (
+          <div class={selecting ? "conv-cols has-check" : "conv-cols"} aria-hidden="true">
+            {selecting && <span />}
+            <span />
+            <span class="conv-col-name">{t.colTask}</span>
+            <span class="conv-col-dur">{t.colDuration}</span>
+            <span class="conv-col-time">{t.colCompleted}</span>
+          </div>
+        )}
       </div>
       <div class="split is-single">
         <div class="list-col">
-          {/* A notice's "Show items" narrows the list: a thin bar over it, the width of the list, says so and clears it. */}
-          {props.only !== null && items.length > 0 && (
-            <div class="subset-bar">
-              <Icon name="FunnelSimple" size={14} />
-              <span class="subset-text">{t.showingItems(onlyLeft)}</span>
-              <button type="button" class="icon-btn subset-clear" title={t.showingItemsClear} aria-label={t.showingItemsClear} onClick={() => props.onOnly(null)}>
-                <Icon name="X" size={14} />
-              </button>
-            </div>
-          )}
           {gone}
           {empty ? (
             <StateBlock icon="Tray" title={t.emptyTitle} text={ctx.retentionDays ? t.emptyTextKept(ctx.retentionDays) : t.emptyText} primary={{ label: t.newConversion, run: props.onNewConversion }} />
@@ -352,7 +362,6 @@ export function ConversionsPage(props: ConversionsPageProps) {
           ) : (
             <ConversionList
               t={t}
-              locale={locale}
               list={list}
               collapsed={collapsed}
               selected={selected}
