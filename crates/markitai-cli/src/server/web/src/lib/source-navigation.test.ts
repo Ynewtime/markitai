@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { dispatchSourcePageOpen, isForceSystemModifier, isNavigableSourceUrl, resolveSourceOpenTarget } from "./source-navigation.ts";
+import { hasNonDefaultConfigPageSettings, RELAY_LIST_COLLAPSE_THRESHOLD, resetConfigPageDefaults } from "../components/settings-config.tsx";
 
 const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), "utf8");
 
@@ -146,4 +147,55 @@ test("R24: transient toasts auto-dismiss on action click, batch context menu off
   assert.match(inspector, /more\.push\(\{ key: "reconvert", label: t\.reconvert, icon: "Sliders", disabled: busy, run: \(\) => actions\.reconvert\?\.\(job\.jobId\) \}\)/);
   assert.match(macApp, /wcfg\.applicationNameForUserAgent = mw_system_safari_ua_suffix\(\);/);
   assert.match(macApp, /Version\/%@ Safari\/605\.1\.15/);
+});
+
+test("R25: Config reset restores all Config-page fields to defaults while preserving models and API keys, and >3 relay domains collapse by default", () => {
+  const sample = JSON.stringify(
+    {
+      update: { check: false },
+      history: { retention_days: 30 },
+      fetch: {
+        remote_consent: "never",
+        playwright: {
+          executable_path: "/Applications/Google Chrome.app",
+          attach: "fallback",
+          headless: true,
+        },
+      },
+      llm: {
+        enabled: true,
+        on_failure: "fail",
+        max_cost_per_document_usd: 2.5,
+        model_list: [{ model_name: "default", litellm_params: { model: "openai/gpt-4o", api_key: "sk-test" } }],
+      },
+      security: { pdf_sanitize: "remove" },
+      custom_key: "keep-me",
+    },
+    null,
+    2,
+  );
+  assert.equal(hasNonDefaultConfigPageSettings(sample), true);
+  const reset = resetConfigPageDefaults(sample);
+  assert.ok(reset !== null);
+  const parsed = JSON.parse(reset!);
+  assert.equal(parsed.update, undefined);
+  assert.equal(parsed.history, undefined);
+  assert.equal(parsed.fetch?.remote_consent, undefined);
+  assert.equal(parsed.fetch?.playwright?.executable_path, undefined);
+  assert.equal(parsed.fetch?.playwright?.attach, undefined);
+  assert.equal(parsed.fetch?.playwright?.headless, true);
+  assert.equal(parsed.llm?.on_failure, undefined);
+  assert.equal(parsed.llm?.max_cost_per_document_usd, undefined);
+  assert.equal(parsed.llm?.enabled, true);
+  assert.equal(parsed.llm?.model_list?.length, 1);
+  assert.equal(parsed.security, undefined);
+  assert.equal(parsed.custom_key, "keep-me");
+  assert.equal(hasNonDefaultConfigPageSettings(reset!), false);
+  assert.equal(hasNonDefaultConfigPageSettings(reset!, { desktopRelay: true, openWebPageMode: "system" }), true);
+  assert.equal(resetConfigPageDefaults("{invalid json"), null);
+
+  assert.equal(RELAY_LIST_COLLAPSE_THRESHOLD, 3);
+  const cfgSrc = read("../components/settings-config.tsx");
+  assert.match(cfgSrc, /relayDomainRows\.length > RELAY_LIST_COLLAPSE_THRESHOLD/);
+  assert.match(cfgSrc, /const \[relayListOpen, setRelayListOpen\] = useState\(false\);/);
 });

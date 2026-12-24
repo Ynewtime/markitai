@@ -33,6 +33,7 @@ import { jsonProblem } from "../lib/config-text.ts";
 import { shortenPath } from "../lib/format.ts";
 import { editorText, fileText, textLayout } from "../lib/line-endings.ts";
 import { toast } from "../lib/toast.ts";
+import { ConfirmPopover } from "./confirm-popover.tsx";
 import { Icon, Logo } from "./icons.tsx";
 import { JsonHighlight } from "./json-highlight.tsx";
 import { DiffRows } from "./markdown-view.tsx";
@@ -40,6 +41,7 @@ import { StateBlock } from "./state-block.tsx";
 
 type Stage = "edit" | "review";
 const RETENTION_CHOICES: readonly (number | null)[] = [7, 30, 90, null];
+export const RELAY_LIST_COLLAPSE_THRESHOLD = 3;
 
 function readRetentionDays(text: string): number | null | "invalid" {
   const trimmed = text.trim();
@@ -351,6 +353,76 @@ function formatCostDraft(value: number | "invalid"): string {
   return String(value);
 }
 
+/** Reset only the settings managed on the Config page back to their built-in defaults,
+ * leaving models, API keys, auth tokens, and any unrelated config keys untouched. */
+export function resetConfigPageDefaults(text: string): string | null {
+  const trimmed = text.trim();
+  try {
+    const parsed: unknown = trimmed ? JSON.parse(trimmed) : {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const root = { ...(parsed as Record<string, unknown>) };
+
+    const deleteNested = (section: string, key: string) => {
+      const existing = root[section];
+      if (!existing || typeof existing !== "object" || Array.isArray(existing)) return;
+      const group = { ...(existing as Record<string, unknown>) };
+      delete group[key];
+      if (Object.keys(group).length === 0) delete root[section];
+      else root[section] = group;
+    };
+
+    deleteNested("update", "check");
+    deleteNested("history", "retention_days");
+    deleteNested("fetch", "remote_consent");
+    deleteNested("llm", "on_failure");
+    deleteNested("llm", "max_cost_per_document_usd");
+    deleteNested("security", "pdf_sanitize");
+
+    const existingFetch = root.fetch;
+    if (existingFetch && typeof existingFetch === "object" && !Array.isArray(existingFetch)) {
+      const fetchGroup = { ...(existingFetch as Record<string, unknown>) };
+      const existingPw = fetchGroup.playwright;
+      if (existingPw && typeof existingPw === "object" && !Array.isArray(existingPw)) {
+        const pwGroup = { ...(existingPw as Record<string, unknown>) };
+        delete pwGroup.executable_path;
+        delete pwGroup.attach;
+        if (Object.keys(pwGroup).length === 0) delete fetchGroup.playwright;
+        else fetchGroup.playwright = pwGroup;
+      }
+      if (Object.keys(fetchGroup).length === 0) delete root.fetch;
+      else root.fetch = fetchGroup;
+    }
+
+    return `${JSON.stringify(root, null, 2)}\n`;
+  } catch {
+    return null;
+  }
+}
+
+export function hasNonDefaultConfigPageSettings(
+  text: string,
+  opts?: { openWebPageMode?: OpenWebPageMode; desktopRelay?: boolean },
+): boolean {
+  if (opts?.desktopRelay && opts.openWebPageMode === "system") return true;
+  const update = readUpdateCheck(text);
+  if (update !== true && update !== "invalid") return true;
+  const retention = readRetentionDays(text);
+  if (retention !== 7 && retention !== "invalid") return true;
+  const consent = readRemoteConsent(text);
+  if (consent !== "unset" && consent !== "invalid") return true;
+  const onFailure = readLlmOnFailure(text);
+  if (onFailure !== "fallback" && onFailure !== "invalid") return true;
+  const maxCost = readLlmMaxCost(text);
+  if (maxCost !== 0 && maxCost !== "invalid") return true;
+  const sanitize = readPdfSanitize(text);
+  if (sanitize !== "warn" && sanitize !== "invalid") return true;
+  const exec = readBrowserExecutable(text);
+  if (exec !== null && exec !== "invalid") return true;
+  const attach = readBrowserAttach(text);
+  if (attach !== "off" && attach !== "invalid") return true;
+  return false;
+}
+
 export function ConfigSettings({
   t,
   scope = "admin",
@@ -408,6 +480,9 @@ export function ConfigSettings({
   const [clipKeyState, setClipKeyState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [relayCookies, setRelayCookies] = useState<RelayCookieDomain[]>([]);
   const [clearingDomain, setClearingDomain] = useState<string | null>(null);
+  const [relayListOpen, setRelayListOpen] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const resetButtonRef = useRef<HTMLButtonElement>(null);
   const desktopRelay = isDesktopRelayAvailable();
   const refreshRelayCookies = () => {
     if (!desktopRelay) return;
@@ -447,6 +522,7 @@ export function ConfigSettings({
     }
   };
   const fileBodyId = useId();
+  const relayListId = useId();
   const browserPathId = useId();
   const costInputId = useId();
   const editor = useRef<HTMLTextAreaElement>(null);
@@ -960,6 +1036,68 @@ export function ConfigSettings({
       </section>
     );
   }
+
+  const canResetDefaults = useMemo(
+    () =>
+      !doc?.read_only &&
+      hasNonDefaultConfigPageSettings(changed ? original : text, {
+        openWebPageMode,
+        desktopRelay,
+      }),
+    [doc?.read_only, changed, original, text, openWebPageMode, desktopRelay],
+  );
+
+  const handleResetDefaults = async (): Promise<boolean> => {
+    if (!doc || doc.read_only || saving) return false;
+    const baseText = resetConfigPageDefaults(text) ?? resetConfigPageDefaults(original);
+    if (baseText === null) return false;
+    const serverNeedsWrite = baseText !== original;
+    setSaving(true);
+    setFailure(null);
+    const startEpoch = editEpoch.current;
+    try {
+      let restartRequired = false;
+      if (serverNeedsWrite) {
+        const next = await saveConfigDocument(doc.revision, fileText(raw, baseText), scope);
+        setDoc(next);
+        restartRequired = next.restart_required === true;
+        if (editEpoch.current === startEpoch) {
+          const savedText = editorText(next.text ?? "");
+          setText(savedText);
+          syncDraftsFromText(savedText);
+        }
+      } else if (changed && editEpoch.current === startEpoch) {
+        setText(original);
+        syncDraftsFromText(original);
+      }
+      if (desktopRelay && onOpenWebPageModeChange && openWebPageMode !== "in_app") {
+        onOpenWebPageModeChange("in_app");
+      }
+      if (macAuthAck) {
+        setMacAuthAck("");
+        writeMacAuthAck("");
+      }
+      setStage("edit");
+      setOpened(new Set());
+      toast({
+        id: "config-reset",
+        tone: restartRequired ? "warning" : "success",
+        text: restartRequired ? t.configSavedRestart : t.configResetDone,
+      });
+      if (serverNeedsWrite) {
+        onSaved();
+        loadBrowser();
+      }
+      return true;
+    } catch (error) {
+      const stale = error instanceof ApiError && error.status === 409 && (error.reason === "stale_revision" || error.reason === "config_changed");
+      const described = describe(error);
+      setFailure({ ...described, stale, source: "file" });
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const showGeneral = retentionEditable && !user && !doc.read_only;
   const fileOpen = user || (fileToggled ?? !showGeneral);
@@ -1694,25 +1832,50 @@ export function ConfigSettings({
                 {relayDomainRows.length === 0 ? (
                   <p class="config-relay-empty">{t.configRelaySessionEmpty}</p>
                 ) : (
-                  <ul class="config-relay-domains">
-                    {relayDomainRows.map((entry) => (
-                      <li key={entry.domain} class="config-relay-domain-row">
-                        <span class="config-relay-domain-name">{entry.domain}</span>
-                        <span class="config-relay-domain-meta">
-                          {entry.autoReuse && <span class="config-relay-tag">{t.configRelaySessionAutoTag}</span>}
-                          {entry.cookieCount > 0 && <span class="config-relay-count">{t.cookieImportCookieCount(entry.cookieCount)}</span>}
-                        </span>
-                        <button
-                          type="button"
-                          class="text-link config-relay-clear"
-                          disabled={clearingDomain === entry.domain}
-                          onClick={() => void handleClearRelayDomain(entry.domain)}
-                        >
-                          {t.configRelaySessionClearBtn}
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
+                  (() => {
+                    const collapsible = relayDomainRows.length > RELAY_LIST_COLLAPSE_THRESHOLD;
+                    const visible = !collapsible || relayListOpen;
+                    return (
+                      <div class={collapsible ? "config-relay-box is-collapsible" : "config-relay-box"}>
+                        {collapsible && (
+                          <button
+                            type="button"
+                            class={relayListOpen ? "config-relay-toggle is-open" : "config-relay-toggle"}
+                            aria-expanded={relayListOpen}
+                            aria-controls={relayListOpen ? relayListId : undefined}
+                            onClick={() => setRelayListOpen((open) => !open)}
+                          >
+                            <span class="config-relay-toggle-text">{t.configRelaySessionSummary(relayDomainRows.length)}</span>
+                            <span class="config-relay-toggle-action">
+                              <span>{relayListOpen ? t.configFileCollapse : t.configFileExpand}</span>
+                              <Icon name="CaretDown" size={13} />
+                            </span>
+                          </button>
+                        )}
+                        {visible && (
+                          <ul id={collapsible ? relayListId : undefined} class="config-relay-domains">
+                            {relayDomainRows.map((entry) => (
+                              <li key={entry.domain} class="config-relay-domain-row">
+                                <span class="config-relay-domain-name">{entry.domain}</span>
+                                <span class="config-relay-domain-meta">
+                                  {entry.autoReuse && <span class="config-relay-tag">{t.configRelaySessionAutoTag}</span>}
+                                  {entry.cookieCount > 0 && <span class="config-relay-count">{t.cookieImportCookieCount(entry.cookieCount)}</span>}
+                                </span>
+                                <button
+                                  type="button"
+                                  class="text-link config-relay-clear"
+                                  disabled={clearingDomain === entry.domain}
+                                  onClick={() => void handleClearRelayDomain(entry.domain)}
+                                >
+                                  {t.configRelaySessionClearBtn}
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    );
+                  })()
                 )}
                 </div>
               </>
@@ -1791,6 +1954,42 @@ export function ConfigSettings({
             )}
           </div>
         </section>
+        {showGeneral && (
+          <section class="config-section config-reset-section" aria-labelledby="config-reset-title">
+            <div class="config-reset-row">
+              <div class="setting-copy">
+                <h2 id="config-reset-title" class="config-reset-heading">
+                  {t.configResetTitle}
+                </h2>
+                <p>{t.configResetDesc}</p>
+              </div>
+              <button
+                ref={resetButtonRef}
+                type="button"
+                class="btn"
+                disabled={saving || stage !== "edit" || !canResetDefaults}
+                aria-haspopup="dialog"
+                aria-expanded={resetConfirmOpen}
+                onClick={() => setResetConfirmOpen((open) => !open)}
+              >
+                <Icon name="ArrowCounterClockwise" size={14} />
+                {t.configResetBtn}
+              </button>
+              <ConfirmPopover
+                triggerLabel={t.configResetBtn}
+                title={t.configResetConfirmTitle}
+                description={t.configResetConfirmDesc}
+                confirmLabel={t.configResetBtn}
+                cancelLabel={t.cancel}
+                busyLabel={t.configResetBusy}
+                anchor={() => resetButtonRef.current}
+                open={resetConfirmOpen}
+                onClose={() => setResetConfirmOpen(false)}
+                onConfirm={handleResetDefaults}
+              />
+            </div>
+          </section>
+        )}
       </div>
     </section>
   );

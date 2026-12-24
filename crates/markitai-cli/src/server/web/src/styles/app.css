@@ -11156,10 +11156,59 @@ a.btn.config-bookmarklet-link:not(:disabled):not([aria-disabled="true"]):active 
   font-size: var(--text-sm);
   color: var(--text-3);
 }
-.config-relay-domains {
+.config-relay-box {
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--hairline);
   border-radius: var(--r-sm);
   background: var(--bg);
+  overflow: hidden;
+}
+.config-relay-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  background: transparent;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+.config-relay-toggle:hover {
+  background: var(--sel);
+  color: var(--text-1);
+}
+.config-relay-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.config-relay-toggle-text {
+  font-weight: 500;
+  color: var(--text-1);
+}
+.config-relay-toggle-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+.config-relay-toggle-action svg {
+  transition: transform var(--dur-fast) ease;
+}
+.config-relay-toggle.is-open .config-relay-toggle-action svg {
+  transform: rotate(180deg);
+}
+.config-relay-domains {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.config-relay-toggle + .config-relay-domains {
+  border-top: 1px solid var(--hairline);
 }
 .config-relay-domain-row {
   display: flex;
@@ -11202,4 +11251,20 @@ a.btn.config-bookmarklet-link:not(:disabled):not([aria-disabled="true"]):active 
 .config-relay-clear {
   flex: none;
   font-size: var(--text-xs);
+}
+.config-reset-section {
+  padding-top: 16px;
+  border-top: 1px solid var(--hairline);
+}
+.config-reset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+}
+.config-reset-heading {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-1);
 }
