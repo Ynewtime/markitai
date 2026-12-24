@@ -707,12 +707,17 @@ fn domain_label(source_url: Option<&Url>) -> Option<String> {
 // Meta tag lookups (supporting space-separated property/name tokens)
 // ---------------------------------------------------------------------------
 
+#[inline]
 fn attr_matches_key(attr_value: &str, key: &str) -> bool {
     let trimmed = attr_value.trim();
-    trimmed.eq_ignore_ascii_case(key)
-        || trimmed
+    if trimmed.len() == key.len() {
+        return trimmed.eq_ignore_ascii_case(key);
+    }
+    trimmed.len() > key.len()
+        && trimmed.as_bytes().iter().any(u8::is_ascii_whitespace)
+        && trimmed
             .split_ascii_whitespace()
-            .any(|token| token.eq_ignore_ascii_case(key))
+            .any(|token| token.len() == key.len() && token.eq_ignore_ascii_case(key))
 }
 
 fn meta_key_index(element: ElementRef<'_>, keys: &[&str], limit: usize) -> Option<usize> {
@@ -729,13 +734,30 @@ fn meta_key_index(element: ElementRef<'_>, keys: &[&str], limit: usize) -> Optio
         if val.is_empty() {
             continue;
         }
-        for (idx, &key) in keys[..best].iter().enumerate() {
-            if attr_matches_key(val, key) {
-                best = idx;
-                if best == 0 {
-                    return Some(0);
+        let has_ws = val.as_bytes().iter().any(u8::is_ascii_whitespace);
+        if !has_ws {
+            let vlen = val.len();
+            for (idx, &key) in keys[..best].iter().enumerate() {
+                if vlen == key.len() && val.eq_ignore_ascii_case(key) {
+                    best = idx;
+                    if best == 0 {
+                        return Some(0);
+                    }
+                    break;
                 }
-                break;
+            }
+        } else {
+            for (idx, &key) in keys[..best].iter().enumerate() {
+                if val
+                    .split_ascii_whitespace()
+                    .any(|token| token.len() == key.len() && token.eq_ignore_ascii_case(key))
+                {
+                    best = idx;
+                    if best == 0 {
+                        return Some(0);
+                    }
+                    break;
+                }
             }
         }
     }
@@ -3103,148 +3125,211 @@ fn twitter_label_author(
     None
 }
 
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &[u8]) -> bool {
+    s.len() >= suffix.len() && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+#[inline]
 fn token_is_comment_zone(tok: &str) -> bool {
-    if matches!(
-        tok,
-        "comment"
-            | "comments"
-            | "comment-list"
-            | "comment-body"
-            | "comment-meta"
-            | "comment-metadata"
-            | "comment-author"
-            | "comment-author-info"
-            | "comment-form"
-            | "comment-form-author"
-            | "comment-respond"
-            | "comments-area"
-            | "comments-section"
-            | "comments-wrapper"
-            | "disqus_thread"
-            | "respond"
-    ) {
-        return true;
+    let bytes = tok.as_bytes();
+    let Some(&b0) = bytes.first() else {
+        return false;
+    };
+    match b0.to_ascii_lowercase() {
+        b'c' => {
+            if tok.len() < 7 {
+                return false;
+            }
+            if tok.eq_ignore_ascii_case("comment") || tok.eq_ignore_ascii_case("comments") {
+                return true;
+            }
+            if (bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"comment-"))
+                || (bytes.len() > 9 && bytes[..9].eq_ignore_ascii_case(b"comments-"))
+            {
+                return !(tok.eq_ignore_ascii_case("comments-open")
+                    || tok.eq_ignore_ascii_case("comments-closed")
+                    || tok.eq_ignore_ascii_case("comments-link")
+                    || tok.eq_ignore_ascii_case("comments-count")
+                    || tok.eq_ignore_ascii_case("comment-count"));
+            }
+            false
+        }
+        b'd' => tok.len() == 13 && tok.eq_ignore_ascii_case("disqus_thread"),
+        b'r' => tok.len() == 7 && tok.eq_ignore_ascii_case("respond"),
+        _ => false,
     }
-    if (tok.starts_with("comment-") || tok.starts_with("comments-"))
-        && !matches!(
-            tok,
-            "comments-open"
-                | "comments-closed"
-                | "comments-link"
-                | "comments-count"
-                | "comment-count"
-        )
-    {
-        return true;
-    }
-    false
 }
 
+#[inline]
 fn token_is_related_or_sidebar_zone(tok: &str, allow_elementor_widget: bool) -> bool {
-    if matches!(
-        tok,
-        "related"
-            | "recommended"
-            | "suggested"
-            | "teaser"
-            | "teasers"
-            | "promo"
-            | "newsletter"
-            | "testimonial"
-            | "testimonials"
-            | "sidebar"
-            | "side-bar"
-            | "left-sidebar"
-            | "right-sidebar"
-            | "sidebar-wrapper"
-            | "sidebar-content"
-            | "sidebar-inner"
-            | "sidebar-container"
-            | "sidebar-widget"
-            | "blog-sidebar"
-            | "post-sidebar"
-            | "page-sidebar"
-            | "main-sidebar"
-            | "primary-sidebar"
-            | "secondary-sidebar"
-            | "penci-sidebar-content"
-            | "widget"
-            | "widgets"
-            | "widget-area"
-            | "right-rail"
-            | "left-rail"
-            | "nav"
-            | "navbar"
-            | "navigation"
-            | "breadcrumb"
-            | "breadcrumbs"
-            | "p-breadcrumbs"
-            | "p-breadcrumbs--parent"
-            | "pagination"
-            | "pager"
-            | "bio"
-            | "author-bio"
-            | "authorbio"
-            | "author-box"
-            | "about-author"
-            | "about-the-author"
-            | "post-card"
-            | "article-card"
-            | "related-card"
-            | "promo-card"
-            | "teaser-card"
-    ) {
+    let bytes = tok.as_bytes();
+    let len = bytes.len();
+    if len < 3 {
+        return false;
+    }
+    let matched_prefix = match bytes[0].to_ascii_lowercase() {
+        b'a' => {
+            tok.eq_ignore_ascii_case("author-bio")
+                || tok.eq_ignore_ascii_case("authorbio")
+                || tok.eq_ignore_ascii_case("author-box")
+                || tok.eq_ignore_ascii_case("about-author")
+                || tok.eq_ignore_ascii_case("about-the-author")
+                || tok.eq_ignore_ascii_case("article-card")
+        }
+        b'b' => {
+            tok.eq_ignore_ascii_case("bio")
+                || tok.eq_ignore_ascii_case("blog-sidebar")
+                || tok.eq_ignore_ascii_case("breadcrumb")
+                || tok.eq_ignore_ascii_case("breadcrumbs")
+        }
+        b'l' => tok.eq_ignore_ascii_case("left-sidebar") || tok.eq_ignore_ascii_case("left-rail"),
+        b'm' => {
+            tok.eq_ignore_ascii_case("main-sidebar")
+                || (len >= 12 && bytes[..12].eq_ignore_ascii_case(b"more-stories"))
+        }
+        b'n' => {
+            tok.eq_ignore_ascii_case("nav")
+                || tok.eq_ignore_ascii_case("navbar")
+                || tok.eq_ignore_ascii_case("navigation")
+                || tok.eq_ignore_ascii_case("newsletter")
+        }
+        b'p' => {
+            tok.eq_ignore_ascii_case("promo")
+                || tok.eq_ignore_ascii_case("promo-card")
+                || tok.eq_ignore_ascii_case("pager")
+                || tok.eq_ignore_ascii_case("pagination")
+                || tok.eq_ignore_ascii_case("post-card")
+                || tok.eq_ignore_ascii_case("post-sidebar")
+                || tok.eq_ignore_ascii_case("page-sidebar")
+                || tok.eq_ignore_ascii_case("primary-sidebar")
+                || tok.eq_ignore_ascii_case("p-breadcrumbs")
+                || tok.eq_ignore_ascii_case("p-breadcrumbs--parent")
+                || tok.eq_ignore_ascii_case("penci-sidebar-content")
+        }
+        b'r' => {
+            tok.eq_ignore_ascii_case("related")
+                || tok.eq_ignore_ascii_case("recommended")
+                || tok.eq_ignore_ascii_case("right-sidebar")
+                || tok.eq_ignore_ascii_case("right-rail")
+                || tok.eq_ignore_ascii_case("related-card")
+                || (len >= 8
+                    && (bytes[..8].eq_ignore_ascii_case(b"related-")
+                        || bytes[..8].eq_ignore_ascii_case(b"related_")))
+                || (len >= 12
+                    && (bytes[..12].eq_ignore_ascii_case(b"recommended-")
+                        || bytes[..12].eq_ignore_ascii_case(b"recommended_")))
+                || (len >= 9 && bytes[..9].eq_ignore_ascii_case(b"read-next"))
+        }
+        b's' => {
+            tok.eq_ignore_ascii_case("sidebar")
+                || tok.eq_ignore_ascii_case("side-bar")
+                || tok.eq_ignore_ascii_case("sidebar-wrapper")
+                || tok.eq_ignore_ascii_case("sidebar-content")
+                || tok.eq_ignore_ascii_case("sidebar-inner")
+                || tok.eq_ignore_ascii_case("sidebar-container")
+                || tok.eq_ignore_ascii_case("sidebar-widget")
+                || tok.eq_ignore_ascii_case("secondary-sidebar")
+                || tok.eq_ignore_ascii_case("suggested")
+                || (len >= 10
+                    && (bytes[..10].eq_ignore_ascii_case(b"suggested-")
+                        || bytes[..10].eq_ignore_ascii_case(b"suggested_")))
+        }
+        b't' => {
+            tok.eq_ignore_ascii_case("teaser")
+                || tok.eq_ignore_ascii_case("teasers")
+                || tok.eq_ignore_ascii_case("teaser-card")
+                || tok.eq_ignore_ascii_case("testimonial")
+                || tok.eq_ignore_ascii_case("testimonials")
+        }
+        b'u' => len >= 7 && bytes[..7].eq_ignore_ascii_case(b"up-next"),
+        b'w' => {
+            tok.eq_ignore_ascii_case("widget")
+                || tok.eq_ignore_ascii_case("widgets")
+                || tok.eq_ignore_ascii_case("widget-area")
+                || (len >= 7
+                    && (bytes[..7].eq_ignore_ascii_case(b"widget-")
+                        || bytes[..7].eq_ignore_ascii_case(b"widget_")))
+        }
+        _ => false,
+    };
+    if matched_prefix {
         return true;
     }
-    tok.starts_with("related-")
-        || tok.starts_with("related_")
-        || tok.ends_with("-related")
-        || tok.ends_with("_related")
-        || tok.starts_with("recommended-")
-        || tok.starts_with("recommended_")
-        || tok.starts_with("suggested-")
-        || tok.starts_with("suggested_")
-        || tok.starts_with("more-stories")
-        || tok.starts_with("read-next")
-        || tok.starts_with("up-next")
-        || tok.starts_with("widget-")
-        || tok.starts_with("widget_")
-        || (tok.ends_with("-widget") && (!allow_elementor_widget || tok != "elementor-widget"))
-        || tok.ends_with("_widget")
+    if len >= 7 {
+        match bytes[len - 1].to_ascii_lowercase() {
+            b'd' => {
+                ends_with_ignore_ascii_case(tok, b"-related")
+                    || ends_with_ignore_ascii_case(tok, b"_related")
+            }
+            b't' => {
+                ends_with_ignore_ascii_case(tok, b"_widget")
+                    || (ends_with_ignore_ascii_case(tok, b"-widget")
+                        && (!allow_elementor_widget
+                            || !tok.eq_ignore_ascii_case("elementor-widget")))
+            }
+            _ => false,
+        }
+    } else {
+        false
+    }
 }
 
+#[inline]
 fn token_is_site_footer_zone(tok: &str) -> bool {
-    matches!(
-        tok,
-        "footer" | "site-footer" | "page-footer" | "global-footer" | "main-footer"
-    )
+    let bytes = tok.as_bytes();
+    let len = bytes.len();
+    if !(6..=13).contains(&len) {
+        return false;
+    }
+    match bytes[0].to_ascii_lowercase() {
+        b'f' => tok.eq_ignore_ascii_case("footer"),
+        b's' => tok.eq_ignore_ascii_case("site-footer"),
+        b'p' => tok.eq_ignore_ascii_case("page-footer"),
+        b'g' => tok.eq_ignore_ascii_case("global-footer"),
+        b'm' => tok.eq_ignore_ascii_case("main-footer"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_article_meta_class_token(tok: &str) -> bool {
+    let len = tok.len();
+    if !(4..=12).contains(&len) {
+        return false;
+    }
+    tok.eq_ignore_ascii_case("post-meta")
+        || tok.eq_ignore_ascii_case("entry-meta")
+        || tok.eq_ignore_ascii_case("article-meta")
+        || tok.eq_ignore_ascii_case("meta")
+        || tok.eq_ignore_ascii_case("byline")
 }
 
 fn has_article_meta_class(el: ElementRef<'_>) -> bool {
-    el.value().class_names().any(|c| {
-        let lower = c.to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "post-meta" | "entry-meta" | "article-meta" | "meta" | "byline"
-        )
-    })
+    el.value().class_names().any(is_article_meta_class_token)
 }
 
-fn has_hidden_class(el: ElementRef<'_>) -> bool {
-    el.value().class_names().any(|c| {
-        c.eq_ignore_ascii_case("hidden")
-            || c.eq_ignore_ascii_case("u-hidden")
-            || c.eq_ignore_ascii_case("d-none")
-            || c.eq_ignore_ascii_case("visually-hidden")
-            || c.eq_ignore_ascii_case("sr-only")
-            || c.eq_ignore_ascii_case("screen-reader-text")
-    })
-}
-
-fn is_non_article_itemscope(el: ElementRef<'_>) -> bool {
-    let Some(itemtype) = el.value().attribute("itemtype") else {
+#[inline]
+fn is_hidden_class_token(c: &str) -> bool {
+    let bytes = c.as_bytes();
+    let Some(&b0) = bytes.first() else {
         return false;
     };
+    match b0.to_ascii_lowercase() {
+        b'h' => c.len() == 6 && c.eq_ignore_ascii_case("hidden"),
+        b'u' => c.len() == 8 && c.eq_ignore_ascii_case("u-hidden"),
+        b'd' => c.len() == 6 && c.eq_ignore_ascii_case("d-none"),
+        b'v' => c.len() == 15 && c.eq_ignore_ascii_case("visually-hidden"),
+        b's' => {
+            (c.len() == 7 && c.eq_ignore_ascii_case("sr-only"))
+                || (c.len() == 18 && c.eq_ignore_ascii_case("screen-reader-text"))
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_non_article_itemtype_val(itemtype: &str) -> bool {
     for part in itemtype.split_ascii_whitespace() {
         let name = part.rsplit('/').next().unwrap_or(part);
         let name = name.rsplit(':').next().unwrap_or(name);
@@ -3268,23 +3353,56 @@ fn is_non_article_itemscope(el: ElementRef<'_>) -> bool {
     false
 }
 
-fn is_forum_post_container(el: ElementRef<'_>) -> bool {
-    el.value().class_names().any(|c| {
-        let lower = c.to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "itemdiscussion"
-                | "discussionheader"
-                | "messagelist"
-                | "wpforo-post"
-                | "message--post"
-                | "topic-post"
-                | "forum-post"
-                | "js-post"
-                | "qa-topic"
-                | "post-wrap"
-        )
-    })
+#[inline]
+fn is_forum_post_container_token(c: &str) -> bool {
+    let bytes = c.as_bytes();
+    let Some(&b0) = bytes.first() else {
+        return false;
+    };
+    match b0.to_ascii_lowercase() {
+        b'i' => c.len() == 14 && c.eq_ignore_ascii_case("itemdiscussion"),
+        b'd' => c.len() == 16 && c.eq_ignore_ascii_case("discussionheader"),
+        b'm' => {
+            (c.len() == 11 && c.eq_ignore_ascii_case("messagelist"))
+                || (c.len() == 13 && c.eq_ignore_ascii_case("message--post"))
+        }
+        b'w' => c.len() == 11 && c.eq_ignore_ascii_case("wpforo-post"),
+        b't' => c.len() == 10 && c.eq_ignore_ascii_case("topic-post"),
+        b'f' => c.len() == 10 && c.eq_ignore_ascii_case("forum-post"),
+        b'j' => c.len() == 7 && c.eq_ignore_ascii_case("js-post"),
+        b'q' => c.len() == 8 && c.eq_ignore_ascii_case("qa-topic"),
+        b'p' => c.len() == 9 && c.eq_ignore_ascii_case("post-wrap"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn author_class_group_idx(c: &str) -> Option<usize> {
+    let bytes = c.as_bytes();
+    let &b0 = bytes.first()?;
+    match b0.to_ascii_lowercase() {
+        b'p' => {
+            if c.len() == 8 && c.eq_ignore_ascii_case("p-author") {
+                Some(0)
+            } else if c.len() == 11 && c.eq_ignore_ascii_case("post-author") {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        b'a' => {
+            if c.len() == 11 && c.eq_ignore_ascii_case("author-name") {
+                Some(1)
+            } else if c.len() == 6 && c.eq_ignore_ascii_case("author") {
+                Some(3)
+            } else {
+                None
+            }
+        }
+        b'e' => (c.len() == 12 && c.eq_ignore_ascii_case("entry-author")).then_some(1),
+        b'b' => (c.len() == 6 && c.eq_ignore_ascii_case("byline")).then_some(2),
+        _ => None,
+    }
 }
 
 /// Whether `el` starts an excluded metadata subtree that should be pruned in O(1)
@@ -3341,11 +3459,10 @@ fn is_excluded_zone_element(
     }
     for attr in ["class", "id"] {
         if let Some(attr_val) = val.attribute(attr) {
-            for raw_tok in attr_val.split_ascii_whitespace() {
-                let tok = raw_tok.to_ascii_lowercase();
-                if token_is_comment_zone(&tok)
-                    || token_is_related_or_sidebar_zone(&tok, allow_elementor_widget)
-                    || (!in_article_or_main && token_is_site_footer_zone(&tok))
+            for tok in attr_val.split_ascii_whitespace() {
+                if token_is_comment_zone(tok)
+                    || token_is_related_or_sidebar_zone(tok, allow_elementor_widget)
+                    || (!in_article_or_main && token_is_site_footer_zone(tok))
                 {
                     return true;
                 }
@@ -3381,32 +3498,52 @@ fn in_excluded_date_zone(element: ElementRef<'_>) -> bool {
     in_excluded_metadata_zone_inner(element, true)
 }
 
-fn has_explicit_date_class(el: ElementRef<'_>) -> bool {
-    el.value().class_names().any(|c| {
-        let lower = c.to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "date"
-                | "post-date"
-                | "entry-date"
-                | "publish-date"
-                | "published-date"
-                | "article-date"
-                | "blog-date"
-                | "meta-date"
-                | "date-header"
-                | "submitted"
-                | "bbp-reply-post-date"
-                | "mntl-attribution__item-date"
-                | "detail-dates"
-                | "date-single-post"
-                | "contributors-date"
-                | "author__meta-date"
-                | "cc-date"
-        ) || lower
-            .split_once("_date__")
-            .is_some_and(|(pre, post)| !pre.is_empty() && !post.is_empty())
-    })
+#[inline]
+fn is_explicit_date_class_token(c: &str) -> bool {
+    let bytes = c.as_bytes();
+    let len = bytes.len();
+    if len < 4 {
+        return false;
+    }
+    let exact = match bytes[0].to_ascii_lowercase() {
+        b'a' => {
+            c.eq_ignore_ascii_case("article-date") || c.eq_ignore_ascii_case("author__meta-date")
+        }
+        b'b' => {
+            c.eq_ignore_ascii_case("blog-date") || c.eq_ignore_ascii_case("bbp-reply-post-date")
+        }
+        b'c' => c.eq_ignore_ascii_case("cc-date") || c.eq_ignore_ascii_case("contributors-date"),
+        b'd' => {
+            c.eq_ignore_ascii_case("date")
+                || c.eq_ignore_ascii_case("date-header")
+                || c.eq_ignore_ascii_case("detail-dates")
+                || c.eq_ignore_ascii_case("date-single-post")
+        }
+        b'e' => c.eq_ignore_ascii_case("entry-date"),
+        b'm' => {
+            c.eq_ignore_ascii_case("meta-date")
+                || c.eq_ignore_ascii_case("mntl-attribution__item-date")
+        }
+        b'p' => {
+            c.eq_ignore_ascii_case("post-date")
+                || c.eq_ignore_ascii_case("publish-date")
+                || c.eq_ignore_ascii_case("published-date")
+        }
+        b's' => c.eq_ignore_ascii_case("submitted"),
+        _ => false,
+    };
+    if exact {
+        return true;
+    }
+    // CSS-module pattern `<prefix>_date__<hash>` (case-insensitive).
+    if len >= 9 && memchr::memchr(b'_', bytes).is_some() {
+        for (i, w) in bytes.windows(7).enumerate() {
+            if w.eq_ignore_ascii_case(b"_date__") && i > 0 && i + 7 < len {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn element_has_updated_class(el: ElementRef<'_>) -> bool {
@@ -4349,42 +4486,201 @@ impl<'a> DomFallbackScan<'a> {
             },
         ));
 
+        let need_dates = need_pub || need_mod;
         let mut visited = 0usize;
         const MAX_DFS_ELEMENTS: usize = 25_000;
 
-        while let Some((el, mut flags)) = stack.pop() {
+        'dfs: while let Some((el, mut flags)) = stack.pop() {
             visited += 1;
             if visited > MAX_DFS_ELEMENTS {
                 break;
             }
-            if is_excluded_zone_element(el, flags.in_article_or_main, true) {
+            let val = el.value();
+            let tag = val.name();
+            if matches!(
+                tag,
+                "script"
+                    | "style"
+                    | "noscript"
+                    | "template"
+                    | "nav"
+                    | "form"
+                    | "pre"
+                    | "code"
+                    | "blockquote"
+                    | "svg"
+                    | "math"
+            ) || (tag == "footer" && !flags.in_article_or_main)
+            {
                 continue;
             }
-            if !flags.in_author_excluded_zone
-                && is_excluded_zone_element(el, flags.in_article_or_main, false)
-            {
-                flags.in_author_excluded_zone = true;
-                if !need_pub && !need_mod {
+
+            if val.attrs.is_empty() {
+                if tag == "dialog" || tag == "aside" {
+                    continue;
+                }
+                if matches!(tag, "article" | "main") {
+                    flags.in_article_or_main = true;
+                }
+                if need_dates
+                    && tag == "time"
+                    && !flags.linked_to_other_page
+                    && !flags.in_non_article_itemscope
+                    && ((need_pub && scan.text_time_published.is_none())
+                        || (need_mod && scan.text_time_modified.is_none()))
+                    && let Some(text) = visible_text_bounded(el, 64)
+                    && let Some(date) = parse_structured_date_for_locale(&text, dmy_default)
+                {
+                    if time_is_modified_marker(el) {
+                        if need_mod && scan.text_time_modified.is_none() {
+                            scan.text_time_modified = Some(date);
+                        }
+                    } else if need_pub && scan.text_time_published.is_none() {
+                        scan.text_time_published = Some(date);
+                    }
+                }
+                let children_start = stack.len();
+                for child in el.children() {
+                    if let Some(child_el) = ElementRef::wrap(child) {
+                        stack.push((child_el, flags));
+                    }
+                }
+                stack[children_start..].reverse();
+                continue;
+            }
+
+            // Single-pass attribute scan: avoids 10+ repeated `val.attribute(...)` lookups per element.
+            let mut class_val: Option<&str> = None;
+            let mut id_val: Option<&str> = None;
+            let mut role_val: Option<&str> = None;
+            let mut itemtype_val: Option<&str> = None;
+            let mut itemprop_val: Option<&str> = None;
+            let mut rel_val: Option<&str> = None;
+            let mut href_val: Option<&str> = None;
+            let mut has_datetime = false;
+            let mut has_style = false;
+            let mut has_open = false;
+            for (key, attr_v) in &val.attrs {
+                if key.prefix.is_some() || !key.ns.is_empty() {
+                    continue;
+                }
+                match &*key.local {
+                    "hidden" => continue 'dfs,
+                    "style" => has_style = true,
+                    "open" => has_open = true,
+                    "class" if class_val.is_none() => class_val = Some(&**attr_v),
+                    "id" if id_val.is_none() => id_val = Some(&**attr_v),
+                    "role" if role_val.is_none() => role_val = Some(&**attr_v),
+                    "itemtype" if itemtype_val.is_none() => itemtype_val = Some(&**attr_v),
+                    "itemprop" if itemprop_val.is_none() => itemprop_val = Some(&**attr_v),
+                    "rel" if rel_val.is_none() => rel_val = Some(&**attr_v),
+                    "href" if href_val.is_none() => href_val = Some(&**attr_v),
+                    "datetime" => has_datetime = true,
+                    _ => {}
+                }
+            }
+
+            if (tag == "dialog" && !has_open) || (has_style && is_hidden(el)) {
+                continue;
+            }
+            if let Some(role) = role_val {
+                let r = role.trim();
+                if r.eq_ignore_ascii_case("navigation")
+                    || r.eq_ignore_ascii_case("complementary")
+                    || r.eq_ignore_ascii_case("contentinfo")
+                    || (!flags.in_article_or_main && r.eq_ignore_ascii_case("banner"))
+                {
                     continue;
                 }
             }
-            let val = el.value();
-            let tag = val.name();
+            if tag == "aside"
+                && !(flags.in_article_or_main
+                    && class_val.is_some_and(|c| {
+                        c.split_ascii_whitespace().any(is_article_meta_class_token)
+                    }))
+            {
+                continue;
+            }
+
+            let check_zone_attrs = !matches!(tag, "html" | "body" | "main" | "article");
+            let mut author_excluded = false;
+            let mut matched_author_mask = 0u8;
+            let mut matched_date_class = false;
+            let is_date_tag =
+                need_dates && matches!(tag, "p" | "span" | "div" | "li" | "h2" | "h3" | "small");
+
+            if check_zone_attrs && let Some(id) = id_val {
+                for tok in id.split_ascii_whitespace() {
+                    if token_is_comment_zone(tok)
+                        || token_is_related_or_sidebar_zone(tok, true)
+                        || (!flags.in_article_or_main && token_is_site_footer_zone(tok))
+                    {
+                        continue 'dfs;
+                    }
+                    if need_author
+                        && !flags.in_author_excluded_zone
+                        && tok.eq_ignore_ascii_case("elementor-widget")
+                    {
+                        author_excluded = true;
+                    }
+                }
+            }
+
+            if let Some(cls) = class_val {
+                for tok in cls.split_ascii_whitespace() {
+                    if check_zone_attrs {
+                        if token_is_comment_zone(tok)
+                            || token_is_related_or_sidebar_zone(tok, true)
+                            || (!flags.in_article_or_main && token_is_site_footer_zone(tok))
+                        {
+                            continue 'dfs;
+                        }
+                        if need_author
+                            && !flags.in_author_excluded_zone
+                            && tok.eq_ignore_ascii_case("elementor-widget")
+                        {
+                            author_excluded = true;
+                        }
+                    }
+                    if !flags.in_hidden_class && is_hidden_class_token(tok) {
+                        flags.in_hidden_class = true;
+                    }
+                    if !flags.in_forum_container && is_forum_post_container_token(tok) {
+                        flags.in_forum_container = true;
+                    }
+                    if need_author && let Some(group_idx) = author_class_group_idx(tok) {
+                        matched_author_mask |= 1u8 << group_idx;
+                    }
+                    if is_date_tag && !matched_date_class && is_explicit_date_class_token(tok) {
+                        matched_date_class = true;
+                    }
+                }
+            }
+
+            if author_excluded {
+                flags.in_author_excluded_zone = true;
+                if !need_dates {
+                    continue;
+                }
+            }
+
             if matches!(tag, "article" | "main") {
                 flags.in_article_or_main = true;
             }
-            if !flags.in_non_article_itemscope && is_non_article_itemscope(el) {
+            if !flags.in_non_article_itemscope
+                && itemtype_val.is_some_and(is_non_article_itemtype_val)
+            {
                 flags.in_non_article_itemscope = true;
             }
-            if !flags.in_forum_container && is_forum_post_container(el) {
-                flags.in_forum_container = true;
-            }
-            if !flags.in_hidden_class && has_hidden_class(el) {
-                flags.in_hidden_class = true;
-            }
-            if tag == "a"
+            // Only parse `<a href>` when date extraction is active AND `<a>`
+            // itself carries `itemprop` or wraps child elements (98% of links
+            // are plain text leaves whose `linked_to_other_page` flag is dead).
+            if need_dates
+                && tag == "a"
                 && !flags.linked_to_other_page
-                && let Some(href) = val.attribute("href")
+                && let Some(href) = href_val
+                && (itemprop_val.is_some()
+                    || el.children().any(|c| matches!(c.value(), Node::Element(_))))
                 && is_linked_to_other_page_href(href, source_url)
             {
                 flags.linked_to_other_page = true;
@@ -4393,9 +4689,7 @@ impl<'a> DomFallbackScan<'a> {
             if need_author && !flags.in_author_excluded_zone {
                 if !scan.rel_overflow
                     && matches!(tag, "a" | "address")
-                    && val
-                        .attribute("rel")
-                        .is_some_and(|r| attr_matches_key(r, "author"))
+                    && rel_val.is_some_and(|r| attr_matches_key(r, "author"))
                 {
                     if scan.rel_authors.len() >= 3 {
                         scan.rel_overflow = true;
@@ -4407,9 +4701,7 @@ impl<'a> DomFallbackScan<'a> {
                     && tag != "meta"
                     && !flags.in_non_article_itemscope
                     && !flags.in_hidden_class
-                    && val
-                        .attribute("itemprop")
-                        .is_some_and(|ip| attr_matches_key(ip, "author"))
+                    && itemprop_val.is_some_and(|ip| attr_matches_key(ip, "author"))
                 {
                     if scan.itemprop_authors.len() >= 5 {
                         scan.itemprop_overflow = true;
@@ -4417,36 +4709,34 @@ impl<'a> DomFallbackScan<'a> {
                         scan.itemprop_authors.push(el);
                     }
                 }
-                if !flags.in_non_article_itemscope
+                if matched_author_mask != 0
+                    && !flags.in_non_article_itemscope
                     && !flags.in_forum_container
                     && !flags.in_hidden_class
-                    && val.attribute("class").is_some()
                 {
-                    for (group_idx, group) in AUTHOR_CLASS_GROUPS.iter().enumerate() {
+                    for group_idx in 0..AUTHOR_CLASS_GROUPS.len() {
                         let bit = 1u8 << group_idx;
-                        if scan.class_overflow[group_idx] || (flags.author_class_mask & bit) != 0 {
+                        if (matched_author_mask & bit) == 0
+                            || scan.class_overflow[group_idx]
+                            || (flags.author_class_mask & bit) != 0
+                        {
                             continue;
                         }
-                        if val
-                            .class_names()
-                            .any(|c| group.iter().any(|target| c.eq_ignore_ascii_case(target)))
-                        {
-                            flags.author_class_mask |= bit;
-                            if scan.class_authors[group_idx].len() >= 3 {
-                                scan.class_overflow[group_idx] = true;
-                            } else {
-                                scan.class_authors[group_idx].push(el);
-                            }
+                        flags.author_class_mask |= bit;
+                        if scan.class_authors[group_idx].len() >= 3 {
+                            scan.class_overflow[group_idx] = true;
+                        } else {
+                            scan.class_authors[group_idx].push(el);
                         }
                     }
                 }
             }
 
-            if (need_pub || need_mod)
+            if need_dates
                 && !flags.linked_to_other_page
                 && !flags.in_non_article_itemscope
                 && tag != "meta"
-                && let Some(ip) = val.attribute("itemprop")
+                && let Some(ip) = itemprop_val
             {
                 if need_pub
                     && scan.microdata_published.is_none()
@@ -4468,9 +4758,9 @@ impl<'a> DomFallbackScan<'a> {
             if ((need_pub && scan.text_time_published.is_none())
                 || (need_mod && scan.text_time_modified.is_none()))
                 && tag == "time"
+                && !has_datetime
                 && !flags.linked_to_other_page
                 && !flags.in_non_article_itemscope
-                && val.attribute("datetime").is_none()
                 && let Some(text) = visible_text_bounded(el, 64)
                 && let Some(date) = parse_structured_date_for_locale(&text, dmy_default)
             {
@@ -4483,14 +4773,12 @@ impl<'a> DomFallbackScan<'a> {
                 }
             }
 
-            if ((need_pub && scan.class_date_published.is_none())
-                || (need_mod && scan.class_date_modified.is_none()))
-                && matches!(tag, "p" | "span" | "div" | "li" | "h2" | "h3" | "small")
+            if matched_date_class
+                && ((need_pub && scan.class_date_published.is_none())
+                    || (need_mod && scan.class_date_modified.is_none()))
                 && !flags.linked_to_other_page
                 && !flags.in_non_article_itemscope
                 && !flags.in_hidden_class
-                && val.attribute("class").is_some()
-                && has_explicit_date_class(el)
                 && let Some(text) = visible_text_bounded(el, 160)
                 && text.chars().count() <= 120
                 && !has_deadline_or_event_cue(&text)
@@ -5837,10 +6125,14 @@ fn scan_h1_sibling_dates(el: ElementRef<'_>, children_only: bool, state: &mut H1
     {
         return;
     }
-    // O(1) bailout on large body containers right after `<h1>`.
+    // O(1) bailout on large body containers right after `<h1>`, or pure-ASCII
+    // siblings containing zero digits (cannot hold any date expression).
     let Some(full_text) = visible_text_bounded(el, 320) else {
         return;
     };
+    if full_text.is_ascii() && !full_text.bytes().any(|b| b.is_ascii_digit()) {
+        return;
+    }
     let mut visited = 0usize;
     for child in el.descendants().filter_map(ElementRef::wrap) {
         visited += 1;
@@ -6271,11 +6563,12 @@ pub(super) fn extract(
     }
 
     // 3. Single pruned pre-order DFS over `<body>` ONLY when `author`, `published`,
-    //    or `modified` still needs DOM fallback.
+    //    or `modified` (when the document actually contains a modified-date DOM hint)
+    //    still needs DOM fallback.
     let need_dom_author = author.is_none();
     let need_dom_pub = published.is_none() && time_pub.is_none();
     let need_dom_mod = modified.is_none() && time_mod.is_none();
-    if need_dom_author || need_dom_pub || need_dom_mod {
+    if need_dom_author || need_dom_pub || (need_dom_mod && landmarks.has_dom_date_modified_hint) {
         let scan = DomFallbackScan::run(
             document,
             need_dom_author,
@@ -7812,5 +8105,39 @@ with raw newline &amp; &quot;quotes&quot;",
         let d_auth = extract_html(author_never_site, Some("https://notes.example.test/1")).unwrap();
         assert_eq!(d_auth.metadata["author"], "Jane Smith");
         assert!(!d_auth.metadata.contains_key("site"));
+    }
+
+    #[test]
+    fn modified_date_dom_hint_preserves_microdata_and_text_time_when_author_and_published_exist() {
+        // Both `author` and `published` are resolved from `<meta>`, yet DOM
+        // `[itemprop="dateModified"]` MUST still be extracted via the hint gate.
+        let microdata_mod = r#"<!DOCTYPE html><html><head>
+            <title>Guide</title>
+            <meta name="author" content="Ada Lovelace">
+            <meta property="article:published_time" content="2025-01-10">
+        </head><body><main><article>
+            <h1>Guide</h1>
+            <span itemprop="dateModified" content="2025-07-04">July 4, 2025</span>
+            <p>Detailed technical content.</p>
+        </article></main></body></html>"#;
+        let d_micro = extract_html(microdata_mod, Some("https://docs.example.test/guide")).unwrap();
+        assert_eq!(d_micro.metadata["author"], "Ada Lovelace");
+        assert_eq!(d_micro.metadata["published"], "2025-01-10");
+        assert_eq!(d_micro.metadata["modified"], "2025-07-04");
+
+        // Text-only `<time class="updated">` without `datetime` MUST also be extracted.
+        let text_time_mod = r#"<!DOCTYPE html><html><head>
+            <title>Release Notes</title>
+            <meta name="author" content="Grace Hopper">
+            <meta property="article:published_time" content="2025-02-01">
+        </head><body><main><article>
+            <h1>Release Notes</h1>
+            <p>Updated <time class="updated">2025-08-15</time></p>
+            <p>Detailed release notes body.</p>
+        </article></main></body></html>"#;
+        let d_time = extract_html(text_time_mod, Some("https://docs.example.test/rel")).unwrap();
+        assert_eq!(d_time.metadata["author"], "Grace Hopper");
+        assert_eq!(d_time.metadata["published"], "2025-02-01");
+        assert_eq!(d_time.metadata["modified"], "2025-08-15");
     }
 }

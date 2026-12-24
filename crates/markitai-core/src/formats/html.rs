@@ -189,6 +189,9 @@ struct Landmarks<'a> {
     issue: Option<ElementRef<'a>>,
     /// Gmail: whether any element carries the `.a3s` message-body class.
     has_gmail_body: bool,
+    /// Whether any element carries an `itemprop` mentioning `dateModified` or
+    /// a `<time>` without `datetime` (gates modified-only DOM metadata scans).
+    has_dom_date_modified_hint: bool,
 }
 
 impl<'a> Landmarks<'a> {
@@ -210,6 +213,7 @@ impl<'a> Landmarks<'a> {
             hn_rows: false,
             issue: None,
             has_gmail_body: false,
+            has_dom_date_modified_hint: false,
         };
         // `Html::select` leaves out an element without a parent (taken out of
         // the tree), but not the elements inside it.
@@ -233,6 +237,8 @@ impl<'a> Landmarks<'a> {
             if value.attrs.is_empty() {
                 if tag == "script" {
                     found.scripts.push(element);
+                } else if tag == "time" {
+                    found.has_dom_date_modified_hint = true;
                 }
                 continue;
             }
@@ -261,6 +267,15 @@ impl<'a> Landmarks<'a> {
                     "data-testid" => data_testid = Some(&**val),
                     "data-partnereventstore" => has_eventstore = true,
                     "data-engagement-action" => has_engagement = true,
+                    "itemprop"
+                        if !found.has_dom_date_modified_hint
+                            && val
+                                .as_bytes()
+                                .windows(12)
+                                .any(|w| w.eq_ignore_ascii_case(b"datemodified")) =>
+                    {
+                        found.has_dom_date_modified_hint = true;
+                    }
                     _ => {}
                 }
             }
@@ -286,7 +301,13 @@ impl<'a> Landmarks<'a> {
                         found.canonical = Some(element);
                     }
                 }
-                "time" if has_datetime => found.times.push(element),
+                "time" => {
+                    if has_datetime {
+                        found.times.push(element);
+                    } else {
+                        found.has_dom_date_modified_hint = true;
+                    }
+                }
                 "img" if has_src => found.media.push(element),
                 "video" if has_poster => found.media.push(element),
                 "div"
@@ -4052,38 +4073,49 @@ fn aria_semantic_tag(element: ElementRef<'_>) -> Option<&'static str> {
 }
 
 pub(super) fn screen_reader_label(element: ElementRef<'_>) -> bool {
-    let Some(classes) = element.value().attribute("class") else {
-        return false;
-    };
+    element
+        .value()
+        .attribute("class")
+        .is_some_and(screen_reader_label_classes)
+}
+
+pub(super) fn screen_reader_label_classes(classes: &str) -> bool {
     if classes.len() < 6 {
         return false;
     }
     let bytes = classes.as_bytes();
-    let contains_ci = |needle: &[u8]| -> bool {
-        if bytes.len() < needle.len() {
-            return false;
-        }
-        let lo = needle[0].to_ascii_lowercase();
-        let hi = needle[0].to_ascii_uppercase();
-        let limit = bytes.len() - needle.len() + 1;
-        let mut i = 0;
-        while i < limit {
-            let Some(rel) = memchr::memchr2(lo, hi, &bytes[i..limit]) else {
-                return false;
-            };
-            let p = i + rel;
-            if bytes[p..p + needle.len()].eq_ignore_ascii_case(needle) {
-                return true;
+    let mut has_marker = false;
+    if let Some(first_s) = memchr::memchr2(b's', b'S', bytes) {
+        let mut i = first_s;
+        while i + 6 <= bytes.len() {
+            let tail = &bytes[i..];
+            if (tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b"sr-only"))
+                || tail[..6].eq_ignore_ascii_case(b"sronly")
+                || (tail.len() >= 13 && tail[..13].eq_ignore_ascii_case(b"screen-reader"))
+            {
+                has_marker = true;
+                break;
             }
-            i = p + 1;
+            let Some(rel) = memchr::memchr2(b's', b'S', &bytes[i + 1..]) else {
+                break;
+            };
+            i += 1 + rel;
         }
-        false
-    };
-    if !(contains_ci(b"sr-only")
-        || contains_ci(b"sronly")
-        || contains_ci(b"visually")
-        || contains_ci(b"screen-reader"))
-    {
+    }
+    if !has_marker && let Some(first_v) = memchr::memchr2(b'v', b'V', bytes) {
+        let mut i = first_v;
+        while i + 8 <= bytes.len() {
+            if bytes[i..i + 8].eq_ignore_ascii_case(b"visually") {
+                has_marker = true;
+                break;
+            }
+            let Some(rel) = memchr::memchr2(b'v', b'V', &bytes[i + 1..]) else {
+                break;
+            };
+            i += 1 + rel;
+        }
+    }
+    if !has_marker {
         return false;
     }
     classes.split_ascii_whitespace().any(|class| {

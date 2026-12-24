@@ -439,9 +439,48 @@ fn contains_content_landmark(element: ElementRef<'_>) -> bool {
         })
 }
 
+#[inline]
+fn is_responsive_breakpoint_seg(seg: &str) -> bool {
+    match seg.len() {
+        2 => {
+            seg.eq_ignore_ascii_case("sm")
+                || seg.eq_ignore_ascii_case("md")
+                || seg.eq_ignore_ascii_case("lg")
+                || seg.eq_ignore_ascii_case("xl")
+        }
+        3 => seg.eq_ignore_ascii_case("xxl"),
+        5 => seg.eq_ignore_ascii_case("small") || seg.eq_ignore_ascii_case("large"),
+        6 => {
+            seg.eq_ignore_ascii_case("medium")
+                || seg.eq_ignore_ascii_case("mobile")
+                || seg.eq_ignore_ascii_case("tablet")
+                || seg.eq_ignore_ascii_case("xlarge")
+        }
+        7 => seg.eq_ignore_ascii_case("desktop"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_responsive_display_seg(seg: &str) -> bool {
+    match seg.len() {
+        4 => {
+            seg.eq_ignore_ascii_case("show")
+                || seg.eq_ignore_ascii_case("flex")
+                || seg.eq_ignore_ascii_case("grid")
+        }
+        5 => seg.eq_ignore_ascii_case("block"),
+        6 => seg.eq_ignore_ascii_case("inline"),
+        7 => seg.eq_ignore_ascii_case("visible"),
+        8 => seg.eq_ignore_ascii_case("contents"),
+        _ => false,
+    }
+}
+
 /// Whether a class token is a responsive show utility that restores visibility
-/// on larger viewports (Bootstrap `d-md-block`, Tailwind `md:flex`, Foundation
-/// `show-for-medium`, Webflow/custom `medium-flex`/`medium-block`/`large-block`).
+/// on a viewport breakpoint (Bootstrap `d-md-block` / `visible-md`, Tailwind
+/// `md:flex`, Foundation `show-for-medium`, Shopify `medium-up--show`,
+/// Webflow/custom `medium-flex`, `mobile-show`, `tutorcard-medium-show`).
 fn is_responsive_show_class(class: &str) -> bool {
     // Bootstrap shows a `d-none` element again at a breakpoint (`d-md-block`).
     if let Some(utility) = class.strip_prefix("d-")
@@ -473,23 +512,41 @@ fn is_responsive_show_class(class: &str) -> bool {
     {
         return true;
     }
-    // Responsive breakpoint display classes such as `medium-flex`, `medium-block`,
-    // `large-block`, `large-flex`.
-    if let Some((bp, display)) = class.split_once('-')
-        && ["medium", "large", "xlarge", "tablet", "desktop"]
-            .iter()
-            .any(|b| bp.eq_ignore_ascii_case(b))
-        && [
-            "flex", "block", "grid", "inline", "table", "show", "visible",
-        ]
-        .iter()
-        .any(|d| {
-            display
-                .get(..d.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(d))
-        })
-    {
-        return true;
+    if memchr::memchr(b'-', class.as_bytes()).is_none() {
+        return false;
+    }
+    // Hyphen-segmented responsive display utilities (including component-prefixed
+    // forms like `tutorcard-medium-show`, `medium-up--show`, `mobile-show`,
+    // `medium-flex`, `large-block`, `visible-md`, `show-on-desktop`).
+    let mut prev2 = "";
+    let mut prev1 = "";
+    for seg in class.split('-').filter(|s| !s.is_empty()) {
+        if !prev1.is_empty() {
+            if is_responsive_breakpoint_seg(prev1) && is_responsive_display_seg(seg) {
+                return true;
+            }
+            if !prev2.is_empty()
+                && is_responsive_breakpoint_seg(prev2)
+                && prev1.eq_ignore_ascii_case("up")
+                && is_responsive_display_seg(seg)
+            {
+                return true;
+            }
+            if (prev1.eq_ignore_ascii_case("show") || prev1.eq_ignore_ascii_case("visible"))
+                && is_responsive_breakpoint_seg(seg)
+            {
+                return true;
+            }
+            if !prev2.is_empty()
+                && (prev2.eq_ignore_ascii_case("show") || prev2.eq_ignore_ascii_case("visible"))
+                && (prev1.eq_ignore_ascii_case("for") || prev1.eq_ignore_ascii_case("on"))
+                && is_responsive_breakpoint_seg(seg)
+            {
+                return true;
+            }
+        }
+        prev2 = prev1;
+        prev1 = seg;
     }
     false
 }
@@ -502,18 +559,18 @@ fn is_responsive_show_class(class: &str) -> bool {
 /// `overflow--hidden`), or whitespace-exact `hide` / `ipsHide` / `u-hidden`
 /// (guarded against primary landmarks), unless a responsive class shows it
 /// again (`hidden md:block`, `d-none d-lg-flex`, `hide medium-flex`,
-/// `show-for-large`) or `empty:hidden` targets a non-empty element. Arbitrary
-/// variants (`[&_.x]:hidden`) target other elements. Fragments (books, email)
-/// come without the site's style sheet, so this is full-page chrome only.
+/// `hide tutorcard-medium-show`, `show-for-large`) or `empty:hidden` targets a
+/// non-empty element. Arbitrary variants (`[&_.x]:hidden`) target other
+/// elements. Fragments (books, email) come without the site's style sheet, so
+/// this is full-page chrome only.
 fn hidden_class(element: ElementRef<'_>, class_attr: Option<&str>) -> bool {
     let Some(classes) = class_attr else {
         return false;
     };
     if classes.len() < 4
-        || (!contains_ascii_ci(classes, b"hidden")
+        || (!contains_ascii_ci(classes, b"hid")
             && !contains_ascii_ci(classes, b"invisible")
-            && !contains_ascii_ci(classes, b"d-none")
-            && !contains_ascii_ci(classes, b"hide"))
+            && !contains_ascii_ci(classes, b"d-none"))
     {
         return false;
     }
@@ -624,17 +681,19 @@ const MAX_PROMPT: usize = 12;
 /// without a link, a picture or kept content. Its buttons are not written,
 /// and the question alone asks for nothing.
 fn poll(facts: &Facts, element: ElementRef<'_>) -> bool {
-    let button =
-        |node: ElementRef<'_>| node.value().name() == "button" || token(node, "role", "button");
+    let button = |node: ElementRef<'_>| {
+        let v = node.value();
+        v.name() == "button" || (!v.attrs.is_empty() && token(node, "role", "button"))
+    };
     let mut buttons = 0usize;
     'outer: for child in element.child_elements() {
         if button(child) {
             buttons += 1;
             continue;
         }
-        let cn = child.value().name();
+        let child_val = child.value();
         if matches!(
-            cn,
+            child_val.name(),
             "a" | "img"
                 | "picture"
                 | "svg"
@@ -649,17 +708,10 @@ fn poll(facts: &Facts, element: ElementRef<'_>) -> bool {
                 | "ol"
                 | "blockquote"
                 | "figure"
-        ) && !facts.hidden(child)
-            && !hidden_class(child, child.value().attribute("class"))
+        ) && (child_val.attrs.is_empty()
+            || (!facts.hidden(child) && !hidden_class(child, child_val.attribute("class"))))
         {
             return false;
-        }
-        if button(child) {
-            buttons += 1;
-            if buttons >= 2 {
-                break;
-            }
-            continue;
         }
         for grand in child.child_elements() {
             if button(grand) {
@@ -763,6 +815,7 @@ fn github_chrome(
     // CSS-module class names end in a hash that changes with the build.
     if class_attr.is_some_and(|classes| {
         classes.len() >= 21
+            && memchr::memchr2(b'B', b'T', classes.as_bytes()).is_some()
             && memchr::memchr(b'-', classes.as_bytes()).is_some()
             && (classes.contains("SignedOutBanner-module__signedOutBanner")
                 || classes.contains("prc-TooltipV2-Tooltip"))
@@ -786,9 +839,10 @@ fn github_chrome(
     // to comment`).
     if element.value().name() == "a"
         && href_attr.is_some_and(|href| {
-            ["/login?return_to=", "/signup?return_to="]
-                .iter()
-                .any(|path| href.contains(path))
+            memchr::memchr(b'?', href.as_bytes()).is_some()
+                && ["/login?return_to=", "/signup?return_to="]
+                    .iter()
+                    .any(|path| href.contains(path))
         })
     {
         return in_viewer();
@@ -1010,6 +1064,35 @@ fn affiliate_disclosure(element: ElementRef<'_>) -> bool {
             }
             (None, _) => return false,
             _ => {
+                // Reject structural container `<div>` / `<aside>` / `<p>` immediately
+                // before allocating a DFS stack.
+                if element.child_elements().any(|child| {
+                    matches!(
+                        child.value().name(),
+                        "p" | "div"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "ul"
+                            | "ol"
+                            | "table"
+                            | "pre"
+                            | "code"
+                            | "blockquote"
+                            | "img"
+                            | "picture"
+                            | "video"
+                            | "figure"
+                            | "article"
+                            | "section"
+                            | "math"
+                    )
+                }) {
+                    return false;
+                }
                 // Single-pass walk: reject structural descendants and accumulate
                 // up to 420 bytes directly on the stack with zero heap allocations.
                 let mut len = 0usize;
@@ -1371,7 +1454,13 @@ fn has_body_block_except_heading(element: ElementRef<'_>) -> bool {
 
 /// Breadcrumb navigation bar (`<ads-breadcrumbs>`, Schema.org `BreadcrumbList`,
 /// `[aria-label*="breadcrumb"]`, or `.breadcrumb`/`.breadcrumbs` list without body blocks).
-fn breadcrumb_bar(element: ElementRef<'_>) -> bool {
+fn breadcrumb_bar(
+    element: ElementRef<'_>,
+    class_attr: Option<&str>,
+    matchable_id: Option<&str>,
+    aria_label: Option<&str>,
+    itemtype_attr: Option<&str>,
+) -> bool {
     let tag = element.value().name();
     if tag == "ads-breadcrumbs" {
         return !has_body_block(element) && chrome_words_capped(element, 41) <= 40;
@@ -1379,21 +1468,19 @@ fn breadcrumb_bar(element: ElementRef<'_>) -> bool {
     if !matches!(tag, "nav" | "div" | "ol" | "ul" | "section") {
         return false;
     }
-    let is_schema = element
-        .value()
-        .attribute("itemtype")
-        .is_some_and(|v| v.to_ascii_lowercase().ends_with("breadcrumblist"));
-    let is_aria = element
-        .value()
-        .attribute("aria-label")
-        .is_some_and(|v| contains_ascii_ci(v, b"breadcrumb"));
-    let is_named = element
-        .value()
-        .attribute("class")
+    let is_schema = itemtype_attr.is_some_and(|v| {
+        v.len() >= 14 && v.as_bytes()[v.len() - 14..].eq_ignore_ascii_case(b"breadcrumblist")
+    });
+    let is_aria = aria_label.is_some_and(|v| contains_ascii_ci(v, b"breadcrumb"));
+    let is_named = class_attr
         .into_iter()
         .flat_map(str::split_ascii_whitespace)
-        .chain(chrome_id(element))
-        .any(|w| w.eq_ignore_ascii_case("breadcrumb") || w.eq_ignore_ascii_case("breadcrumbs"));
+        .chain(matchable_id)
+        .any(|w| {
+            matches!(w.len(), 10 | 11)
+                && matches!(w.as_bytes()[0], b'b' | b'B')
+                && (w.eq_ignore_ascii_case("breadcrumb") || w.eq_ignore_ascii_case("breadcrumbs"))
+        });
     if !(is_schema || is_aria || is_named) {
         return false;
     }
@@ -1406,34 +1493,36 @@ fn breadcrumb_bar(element: ElementRef<'_>) -> bool {
 }
 
 /// Pagination strip (`.pagination`, `.pager`, `[aria-label*="pagination"]`) without body blocks.
-fn pagination_bar(element: ElementRef<'_>) -> bool {
+fn pagination_bar(
+    element: ElementRef<'_>,
+    class_attr: Option<&str>,
+    matchable_id: Option<&str>,
+    aria_label: Option<&str>,
+) -> bool {
     if !matches!(
         element.value().name(),
         "nav" | "div" | "section" | "ul" | "ol"
     ) {
         return false;
     }
-    let is_aria = element
-        .value()
-        .attribute("aria-label")
-        .is_some_and(|v| contains_ascii_ci(v, b"pagination"));
-    let is_named = element
-        .value()
-        .attribute("class")
+    let is_aria = aria_label.is_some_and(|v| contains_ascii_ci(v, b"pagination"));
+    let is_named = class_attr
         .into_iter()
         .flat_map(str::split_ascii_whitespace)
-        .chain(chrome_id(element))
+        .chain(matchable_id)
         .any(|w| {
-            [
-                "pagination",
-                "pager",
-                "page-navigation",
-                "post-navigation",
-                "posts-navigation",
-                "nav-links",
-            ]
-            .iter()
-            .any(|name| w.eq_ignore_ascii_case(name))
+            matches!(w.len(), 5 | 9 | 10 | 15 | 16)
+                && matches!(w.as_bytes()[0], b'p' | b'P' | b'n' | b'N')
+                && [
+                    "pagination",
+                    "pager",
+                    "page-navigation",
+                    "post-navigation",
+                    "posts-navigation",
+                    "nav-links",
+                ]
+                .iter()
+                .any(|name| w.eq_ignore_ascii_case(name))
         });
     if !(is_aria || is_named) {
         return false;
@@ -1871,14 +1960,11 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
         {
             return false;
         }
-        if tag_name == "ads-breadcrumbs" && breadcrumb_bar(element) {
+        if tag_name == "ads-breadcrumbs" && breadcrumb_bar(element, None, None, None, None) {
             return true;
         }
         return poll(facts, element)
             || language_switcher(facts, element)
-            || share_bar(element)
-            || promo_box(element)
-            || subscription_dialog(element)
             || (matches!(tag_name, "div" | "section" | "aside") && related_cards(facts, element));
     }
     let mut role_attr = None;
@@ -1887,6 +1973,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     let mut class_attr = None;
     let mut id_attr = None;
     let mut href_attr = None;
+    let mut itemtype_attr = None;
     let mut data_testid = None;
     let mut data_component = None;
     let mut data_print_layout = None;
@@ -1903,6 +1990,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
                 "class" if class_attr.is_none() => class_attr = Some(&**val),
                 "id" if id_attr.is_none() => id_attr = Some(&**val),
                 "href" if href_attr.is_none() => href_attr = Some(&**val),
+                "itemtype" if itemtype_attr.is_none() => itemtype_attr = Some(&**val),
                 "data-testid" | "data-test-id" | "data-test" | "data-qa" | "data-cy"
                     if data_testid.is_none() =>
                 {
@@ -1925,7 +2013,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     if hidden_class(element, class_attr) && !contains_math(element) {
         return true;
     }
-    let is_sr = class_attr.is_some() && super::screen_reader_label(element);
+    let is_sr = class_attr.is_some_and(super::screen_reader_label_classes);
     // Visually-hidden landmark subheadings (e.g. GitHub's `<h2 class="prc-src-InternalVisuallyHidden-...">Repository navigation</h2>`,
     // `<h2 class="sr-only">Footer navigation</h2>`) are navigation landmarks, never article headings.
     if is_sr && matches!(tag_name, "h2" | "h3" | "h4" | "h5" | "h6") && !contains_math(element) {
@@ -2012,7 +2100,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     if matches!(
         tag_name,
         "ads-breadcrumbs" | "nav" | "div" | "ol" | "ul" | "section"
-    ) && breadcrumb_bar(element)
+    ) && breadcrumb_bar(element, class_attr, matchable_id, aria_label, itemtype_attr)
     {
         return true;
     }
@@ -2052,7 +2140,11 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     }) {
         return true;
     }
-    if class_attr.is_some_and(|c| c.contains("digestPostEmbed")) {
+    if class_attr.is_some_and(|c| {
+        c.len() >= 15
+            && memchr::memchr(b'P', c.as_bytes()).is_some()
+            && c.contains("digestPostEmbed")
+    }) {
         return true;
     }
     // A popover is hidden until a script opens it (the browser's own style
@@ -2074,13 +2166,15 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     // `hide-print`, `u-hide-print`): only match exact class tokens and cap size
     // so an on-screen article wrapped in a print-hidden container is never lost.
     if class_attr.is_some_and(|cls| {
-        cls.split_ascii_whitespace().any(|w| {
-            w.eq_ignore_ascii_case("d-print-none")
-                || w.eq_ignore_ascii_case("no-print")
-                || w.eq_ignore_ascii_case("print-hidden")
-                || w.eq_ignore_ascii_case("hide-print")
-                || w.eq_ignore_ascii_case("u-hide-print")
-        })
+        cls.len() >= 8
+            && contains_ascii_ci(cls, b"print")
+            && cls.split_ascii_whitespace().any(|w| {
+                w.eq_ignore_ascii_case("d-print-none")
+                    || w.eq_ignore_ascii_case("no-print")
+                    || w.eq_ignore_ascii_case("print-hidden")
+                    || w.eq_ignore_ascii_case("hide-print")
+                    || w.eq_ignore_ascii_case("u-hide-print")
+            })
     }) && !matches!(tag_name, "main" | "article" | "body" | "html")
         && !element
             .descendants()
@@ -2100,8 +2194,8 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
             "div" | "section" | "aside" | "ul" | "ol" | "span" | "p" | "header" | "footer"
         )
         && (class_attr.is_some() || matchable_id.is_some())
-        && !note(facts, element)
         && short_print_or_tag_chrome(element, class_attr, matchable_id)
+        && !note(facts, element)
     {
         return true;
     }
@@ -2187,12 +2281,21 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
         return true;
     }
     if language_switcher(facts, element)
-        || share_bar(element)
-        || (!with_ad && promo_box(element))
-        || subscription_dialog(element)
-        || pagination_bar(element)
+        || (role_attr.is_some_and(|r| {
+            r.split_ascii_whitespace()
+                .any(|part| part.eq_ignore_ascii_case("dialog"))
+        }) && subscription_dialog(element))
+        || pagination_bar(element, class_attr, matchable_id, aria_label)
     {
         return true;
+    }
+    if class_attr.is_some() || matchable_id.is_some() {
+        let (is_share_name, is_promo_name) = classify_share_or_promo_name(class_attr, matchable_id);
+        if (is_share_name && share_bar_body(element))
+            || (!with_ad && is_promo_name && promo_box_body(element))
+        {
+            return true;
+        }
     }
     if !with_ad
         && (class_attr.is_some() || matchable_id.is_some())
@@ -2681,11 +2784,12 @@ fn is_nested_comment_container(
 ) -> bool {
     let matched = matchable_id.is_some_and(|id| id.eq_ignore_ascii_case("comments"))
         || class_attr.is_some_and(|cls| {
-            cls.split_ascii_whitespace().any(|tok| {
-                tok.eq_ignore_ascii_case("comments-area")
-                    || tok.eq_ignore_ascii_case("entry-comments")
-                    || tok.eq_ignore_ascii_case("comment-list")
-            })
+            contains_ascii_ci(cls, b"comment")
+                && cls.split_ascii_whitespace().any(|tok| {
+                    tok.eq_ignore_ascii_case("comments-area")
+                        || tok.eq_ignore_ascii_case("entry-comments")
+                        || tok.eq_ignore_ascii_case("comment-list")
+                })
         });
     if !matched {
         return false;
@@ -2786,7 +2890,6 @@ fn is_dedicated_sidebar_token(word: &str) -> bool {
                 || word.eq_ignore_ascii_case("sidebar-primary")
                 || word.eq_ignore_ascii_case("sidebar-secondary")
         }
-        b'w' => word.eq_ignore_ascii_case("widget-area"),
         _ => false,
     }
 }
@@ -2868,21 +2971,28 @@ fn short_print_or_tag_chrome(
         .flat_map(str::split_ascii_whitespace)
         .chain(matchable_id)
     {
-        if tok.eq_ignore_ascii_case("print-header") {
-            is_print_header = true;
-        } else if [
-            "post-tags",
-            "entry-tags",
-            "article-tags",
-            "tag-links",
-            "tags-links",
-            "tagcloud",
-            "cat-links",
-        ]
-        .iter()
-        .any(|name| tok.eq_ignore_ascii_case(name))
-        {
-            is_tag_list = true;
+        let len = tok.len();
+        if !(8..=12).contains(&len) {
+            continue;
+        }
+        match tok.as_bytes()[0].to_ascii_lowercase() {
+            b'p' => {
+                if len == 12 && tok.eq_ignore_ascii_case("print-header") {
+                    is_print_header = true;
+                } else if len == 9 && tok.eq_ignore_ascii_case("post-tags") {
+                    is_tag_list = true;
+                }
+            }
+            b'a' if len == 12 && tok.eq_ignore_ascii_case("article-tags") => is_tag_list = true,
+            b'c' if len == 9 && tok.eq_ignore_ascii_case("cat-links") => is_tag_list = true,
+            b'e' if len == 10 && tok.eq_ignore_ascii_case("entry-tags") => is_tag_list = true,
+            b't' if (len == 8 && tok.eq_ignore_ascii_case("tagcloud"))
+                || (len == 9 && tok.eq_ignore_ascii_case("tag-links"))
+                || (len == 10 && tok.eq_ignore_ascii_case("tags-links")) =>
+            {
+                is_tag_list = true;
+            }
+            _ => {}
         }
     }
     if !is_print_header && !is_tag_list {
@@ -2918,43 +3028,71 @@ fn guarded_block_chrome(
     class_attr: Option<&str>,
     matchable_id: Option<&str>,
 ) -> bool {
-    let any_tok = |pred: fn(&str) -> bool| {
-        class_attr
-            .into_iter()
-            .flat_map(str::split_ascii_whitespace)
-            .chain(matchable_id)
-            .any(pred)
-    };
-    let is_footer = (matches!(tag_name, "div" | "section" | "aside")
-        && (any_tok(is_footer_chrome_class)
-            || matchable_id.is_some_and(|id| id.eq_ignore_ascii_case("colophon"))))
-        || (tag_name == "div" && matchable_id.is_some_and(|id| id.eq_ignore_ascii_case("footer")));
-    let is_share = matches!(tag_name, "div" | "section" | "aside" | "ul" | "ol")
-        && any_tok(is_share_widget_chrome_name);
+    let allow_box = matches!(tag_name, "div" | "section" | "aside");
+    let allow_box_or_list = allow_box || matches!(tag_name, "ul" | "ol");
+
+    let mut is_footer = false;
+    let mut is_share = false;
     let mut has_dedicated_sidebar = false;
     let mut has_bare_sidebar = false;
-    if matches!(tag_name, "div" | "section" | "aside") {
-        if matchable_id.is_some_and(|id| {
-            id.eq_ignore_ascii_case("sidebar")
+    let mut is_nav = false;
+    let mut is_related = false;
+
+    if let Some(id) = matchable_id {
+        if (allow_box && (is_footer_chrome_class(id) || id.eq_ignore_ascii_case("colophon")))
+            || (tag_name == "div" && id.eq_ignore_ascii_case("footer"))
+        {
+            is_footer = true;
+        }
+        if allow_box_or_list && is_share_widget_chrome_name(id) {
+            is_share = true;
+        }
+        if allow_box {
+            if id.eq_ignore_ascii_case("sidebar")
                 || id.eq_ignore_ascii_case("secondary")
                 || is_dedicated_sidebar_token(id)
-        }) {
-            has_dedicated_sidebar = true;
+            {
+                has_dedicated_sidebar = true;
+            } else if id.eq_ignore_ascii_case("widget-area") {
+                has_bare_sidebar = true;
+            }
         }
-        if let Some(cls) = class_attr {
-            for tok in cls.split_ascii_whitespace() {
-                if is_dedicated_sidebar_token(tok) {
+        if allow_box_or_list && is_nav_chrome_name(id) {
+            is_nav = true;
+        }
+        if is_related_or_trending_chrome_name(id) {
+            is_related = true;
+        }
+    }
+
+    if let Some(cls) = class_attr {
+        for tok in cls.split_ascii_whitespace() {
+            if allow_box && !is_footer && is_footer_chrome_class(tok) {
+                is_footer = true;
+            }
+            if allow_box_or_list && !is_share && is_share_widget_chrome_name(tok) {
+                is_share = true;
+            }
+            if allow_box {
+                if !has_dedicated_sidebar && is_dedicated_sidebar_token(tok) {
                     has_dedicated_sidebar = true;
-                } else if tok.eq_ignore_ascii_case("sidebar") {
+                } else if !has_bare_sidebar
+                    && (tok.eq_ignore_ascii_case("sidebar")
+                        || tok.eq_ignore_ascii_case("widget-area"))
+                {
                     has_bare_sidebar = true;
                 }
             }
+            if allow_box_or_list && !is_nav && is_nav_chrome_name(tok) {
+                is_nav = true;
+            }
+            if !is_related && is_related_or_trending_chrome_name(tok) {
+                is_related = true;
+            }
         }
     }
+
     let is_sidebar = has_dedicated_sidebar || has_bare_sidebar;
-    let is_nav = matches!(tag_name, "div" | "section" | "aside" | "ul" | "ol")
-        && any_tok(is_nav_chrome_name);
-    let is_related = any_tok(is_related_or_trending_chrome_name);
 
     if !is_footer && !is_share && !is_sidebar && !is_nav && !is_related {
         return false;
@@ -3072,16 +3210,88 @@ fn is_share_intent_url(href: &str) -> bool {
     PATTERNS.iter().any(|pat| contains_ascii_ci(trimmed, pat))
 }
 
-/// A row of share buttons: a block named for sharing whose few words (eight
-/// at most, or up to twenty-four when every link is a share-intent URL) are all
-/// the labels of its links and buttons.
-fn share_bar(element: ElementRef<'_>) -> bool {
-    if !name_word(
-        element,
-        &["share", "shares", "sharing", "sharebar", "social"],
-    ) {
-        return false;
+/// Single-pass first-byte-dispatched name check for `share_bar` and `promo_box`
+/// across `class_attr` and `matchable_id` (split at `-`, `_`, `.`, `:`, whitespace).
+fn classify_share_or_promo_name(
+    class_attr: Option<&str>,
+    matchable_id: Option<&str>,
+) -> (bool, bool) {
+    let mut is_share = false;
+    let mut is_promo = false;
+    for attr in class_attr.into_iter().chain(matchable_id) {
+        for word in
+            attr.split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_' | '.' | ':'))
+        {
+            let bytes = word.as_bytes();
+            let len = bytes.len();
+            if !(5..=13).contains(&len) {
+                continue;
+            }
+            match bytes[0].to_ascii_lowercase() {
+                b'a' => {
+                    if !is_promo
+                        && ((len == 6 && word.eq_ignore_ascii_case("advert"))
+                            || (len == 13 && word.eq_ignore_ascii_case("advertisement")))
+                    {
+                        is_promo = true;
+                    }
+                }
+                b'n' => {
+                    if !is_promo && len == 10 && word.eq_ignore_ascii_case("newsletter") {
+                        is_promo = true;
+                    }
+                }
+                b'p' => {
+                    if !is_promo
+                        && ((len == 5 && word.eq_ignore_ascii_case("promo"))
+                            || (len == 9 && word.eq_ignore_ascii_case("promotion"))
+                            || (len == 11 && word.eq_ignore_ascii_case("promotional")))
+                    {
+                        is_promo = true;
+                    }
+                }
+                b's' => match len {
+                    5 if !is_share && word.eq_ignore_ascii_case("share") => is_share = true,
+                    6 => {
+                        if !is_share
+                            && (word.eq_ignore_ascii_case("shares")
+                                || word.eq_ignore_ascii_case("social"))
+                        {
+                            is_share = true;
+                        } else if !is_promo && word.eq_ignore_ascii_case("signup") {
+                            is_promo = true;
+                        }
+                    }
+                    7 => {
+                        if !is_share && word.eq_ignore_ascii_case("sharing") {
+                            is_share = true;
+                        } else if !is_promo && word.eq_ignore_ascii_case("sponsor") {
+                            is_promo = true;
+                        }
+                    }
+                    8 if !is_share && word.eq_ignore_ascii_case("sharebar") => is_share = true,
+                    9 if !is_promo
+                        && (word.eq_ignore_ascii_case("subscribe")
+                            || word.eq_ignore_ascii_case("sponsored")) =>
+                    {
+                        is_promo = true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            if is_share && is_promo {
+                return (true, true);
+            }
+        }
     }
+    (is_share, is_promo)
+}
+
+/// Body check for a row of share buttons (after name match): a block whose few
+/// words (eight at most, or up to twenty-four when every link is a share-intent
+/// URL) are all the labels of its links and buttons.
+fn share_bar_body(element: ElementRef<'_>) -> bool {
     let mut link_count = 0usize;
     let mut all_share_intent = true;
     for node in element.descendants().filter_map(ElementRef::wrap) {
@@ -3127,24 +3337,10 @@ fn share_bar(element: ElementRef<'_>) -> bool {
     (1..=word_cap).contains(&labels)
 }
 
-/// A short promotion box (under 30 words, no heading) named as one: a
-/// newsletter or subscription offer, an advertisement, a sponsor's note.
-fn promo_box(element: ElementRef<'_>) -> bool {
-    name_word(
-        element,
-        &[
-            "promo",
-            "promotion",
-            "promotional",
-            "newsletter",
-            "subscribe",
-            "signup",
-            "advert",
-            "advertisement",
-            "sponsor",
-            "sponsored",
-        ],
-    ) && chrome_words_capped(element, 30) < 30
+/// Body check for a short promotion box (after name match): under 30 words, no
+/// heading.
+fn promo_box_body(element: ElementRef<'_>) -> bool {
+    chrome_words_capped(element, 30) < 30
         && !element
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -4298,13 +4494,36 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
     // If an explicit `<main>` holds the document's only `<h1>` outside a
     // nested `<article>` (common editorial/GOV.UK layout), keep `<main>` so
     // the page title is not discarded, provided `<main>` is not mostly
-    // furniture outside the article.
-    if nodes[root].kind == Kind::Main
-        && !candidate.has_h1
-        && nodes[root].has_h1
-        && outside_furniture.saturating_mul(2) <= candidate.score
-    {
-        return nodes[root].element;
+    // furniture outside the article — OR when `<main>` is a discussion/forum
+    // thread (e.g. Lemmy) whose short headingless OP `<article>` is followed
+    // by a dominant stream of sibling comment `<article>`s.
+    if nodes[root].kind == Kind::Main && !candidate.has_h1 && nodes[root].has_h1 {
+        if outside_furniture.saturating_mul(2) <= candidate.score {
+            return nodes[root].element;
+        }
+        if candidate.score < 1200 {
+            let mut comment_count = 0usize;
+            let mut comment_score = 0usize;
+            let mut idx = root;
+            while idx < nodes[root].end {
+                if nodes[idx].element == candidate.element {
+                    idx = nodes[idx].end;
+                    continue;
+                }
+                if nodes[idx].element.value().name() == "article"
+                    && is_comment_article(nodes[idx].element)
+                {
+                    comment_count += 1;
+                    comment_score = comment_score.saturating_add(nodes[idx].score);
+                    idx = nodes[idx].end;
+                    continue;
+                }
+                idx += 1;
+            }
+            if comment_count >= 2 && comment_score > candidate.score.saturating_mul(2) {
+                return nodes[root].element;
+            }
+        }
     }
     if candidate.score.saturating_mul(5) >= weighed.saturating_mul(3) {
         candidate.element
@@ -5481,5 +5700,110 @@ mod tests {
         assert!(excluded(element(&doc, "#pw-overlay")));
         assert!(excluded(element(&doc, "#pw-bare")));
         assert!(!excluded(element(&doc, "#pw-prose")));
+    }
+
+    #[test]
+    fn surgical_r2_guards_preserve_in_article_widget_area_lemmy_threads_and_responsive_show_classes()
+     {
+        // 1. Low-link-density prose `.widget-area` inside `<article>` survives,
+        // while explicit `#sidebar.widget-area`, link-heavy `.widget-area`, and
+        // outside-article `<aside class="widget-area">` remain pruned.
+        let wp_tab_page = format!(
+            r#"<html><body><main>
+            <article id="post-1">
+              <h1>Workplace Engagement Guide</h1>
+              {}
+              <div id="sidebar" class="widget-area"><a href="/a">Side News 1</a> <a href="/b">Side News 2</a></div>
+              <div class="widget-area tab-latest"><a href="/l1">Latest Story 1</a> <a href="/l2">Latest Story 2</a></div>
+              <div class="widget-area tab-body">
+                <p>This embedded tabbed section carries substantial low-link-density prose paragraphs that describe detailed survey outcomes and practical lessons learned across teams.</p>
+                <p>Additional paragraphs explain how long-running workplace initiatives stay aligned with organizational goals and transparent communication practices over multiple quarters.</p>
+              </div>
+            </article>
+            <aside class="widget-area"><p>Outside sidebar prose with links <a href="/x">here</a>.</p></aside>
+            </main></body></html>"#,
+            prose(3)
+        );
+        let wp_md = super::super::extract_html(&wp_tab_page, Some("https://example.test/wp-tab"))
+            .unwrap()
+            .markdown;
+        assert!(
+            wp_md.contains("embedded tabbed section carries substantial"),
+            "in-article prose widget-area must survive:\n{wp_md}"
+        );
+        assert!(!wp_md.contains("Side News 1"), "got:\n{wp_md}");
+        assert!(!wp_md.contains("Latest Story 1"), "got:\n{wp_md}");
+        assert!(!wp_md.contains("Outside sidebar prose"), "got:\n{wp_md}");
+
+        // 2. Link-aggregator / Lemmy thread: `<main>` has `<h1>` inside a
+        // link-post header, a short headingless OP `<article id="postContent">`,
+        // and a dominant stream of sibling `<article id="comment-*">` replies.
+        let long_reply = "Community discussion reply analyzing technical tradeoffs and empirical evidence in considerable detail. ".repeat(5);
+        let lemmy_page = format!(
+            r#"<html><body><main>
+            <div class="post-listing">
+              <article class="row post-container">
+                <h1><a href="https://external.example.test/news">Link Post Headline</a></h1>
+              </article>
+              <article id="postContent">
+                <blockquote><p>Brief quoted excerpt from the linked report introducing the discussion topic.</p></blockquote>
+              </article>
+            </div>
+            <ul class="comments">
+              <li class="comment"><article id="comment-1" class="comment-node"><p>Reply one: {long_reply}</p></article></li>
+              <li class="comment"><article id="comment-2" class="comment-node"><p>Reply two: {long_reply}</p></article></li>
+              <li class="comment"><article id="comment-3" class="comment-node"><p>Reply three: {long_reply}</p></article></li>
+            </ul>
+            </main></body></html>"#
+        );
+        let lemmy_doc = Html::parse_document(&lemmy_page);
+        assert_eq!(select(&lemmy_doc).value().name(), "main");
+        let lemmy_md =
+            super::super::extract_html(&lemmy_page, Some("https://forum.example.test/post/1"))
+                .unwrap()
+                .markdown;
+        assert!(
+            lemmy_md.contains("Link Post Headline")
+                && lemmy_md.contains("Reply one:")
+                && lemmy_md.contains("Reply three:"),
+            "Lemmy thread headline and discussion replies must survive:\n{lemmy_md}"
+        );
+
+        // 3. Component-prefixed responsive show utilities (`hide tutorcard-medium-show`,
+        // `hide mobile-show`, `hide medium-up--show`, `hide visible-md`) stay visible,
+        // while plain `.hide`, `.hide.tutorcard-medium-hide`, `.hide.small-table`,
+        // and Shopify hidden JSON `<div aria-hidden="true" class="hide">` drop.
+        let listing_page = r#"<html><body><main>
+            <h1>College Math Tutors</h1>
+            <div class="hide mobile-show"><p>Mobile responsive summary card stays.</p></div>
+            <div class="tutor-fee hide tutorcard-medium-show"><span>65</span>/hour</div>
+            <p class="hide tutorcard-medium-show">Experienced university mathematics instructor helping students master calculus and linear algebra.</p>
+            <div class="hide medium-up--show"><p>Medium-up responsive section stays.</p></div>
+            <div class="hide visible-md"><p>Bootstrap 3 visible-md section stays.</p></div>
+            <div class="hide show-on-desktop"><p>Desktop responsive section stays.</p></div>
+            <div class="hide tutorcard-medium-hide"><p>Hidden on medium stays dropped.</p></div>
+            <div class="hide small-table"><p>Hidden small-table modal stays dropped.</p></div>
+            <div aria-hidden="true" class="hide" id="VariantsJson-1">[{"id":1,"sku":"ABC","price":3800}]</div>
+            </main></body></html>"#;
+        let listing_md =
+            super::super::extract_html(listing_page, Some("https://tutors.example.test/math"))
+                .unwrap()
+                .markdown;
+        assert!(
+            listing_md.contains("65/hour")
+                && listing_md.contains("Experienced university mathematics instructor")
+                && listing_md.contains("Mobile responsive summary card stays")
+                && listing_md.contains("Medium-up responsive section stays")
+                && listing_md.contains("Bootstrap 3 visible-md section stays")
+                && listing_md.contains("Desktop responsive section stays"),
+            "responsive-show elements must survive:\n{listing_md}"
+        );
+        assert!(
+            !listing_md.contains("Hidden on medium stays dropped")
+                && !listing_md.contains("Hidden small-table modal stays dropped")
+                && !listing_md.contains("VariantsJson")
+                && !listing_md.contains("3800"),
+            "truly hidden blocks and JSON blobs must drop:\n{listing_md}"
+        );
     }
 }
