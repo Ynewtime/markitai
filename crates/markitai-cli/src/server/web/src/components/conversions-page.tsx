@@ -403,6 +403,18 @@ export function ConversionsPage(props: ConversionsPageProps) {
             },
           ]
         : []),
+      ...(item.status !== "running" && item.status !== "queued"
+        ? [
+            {
+              key: "reconvert",
+              label: t.reconvert,
+              icon: "Sliders" as const,
+              group: "retry",
+              disabled: busy,
+              run: () => props.itemActions.reconvert(item),
+            },
+          ]
+        : []),
       ...(canRelay
         ? [
             {
@@ -422,18 +434,6 @@ export function ConversionsPage(props: ConversionsPageProps) {
               icon: "Key" as const,
               group: "retry",
               run: () => props.itemActions.openCookieImport?.(extractBaseDomain(httpUrl!) ?? undefined),
-            },
-          ]
-        : []),
-      ...(item.status !== "running" && item.status !== "queued"
-        ? [
-            {
-              key: "reconvert",
-              label: t.reconvert,
-              icon: "Sliders" as const,
-              group: "retry",
-              disabled: busy,
-              run: () => props.itemActions.reconvert(item),
             },
           ]
         : []),

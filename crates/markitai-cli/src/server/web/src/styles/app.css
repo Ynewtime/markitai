@@ -3525,11 +3525,12 @@ main:focus {
 .peek.is-phone .peek-tools {
   margin-left: auto;
 }
-.peek.is-phone .peek-title {
+.peek.is-phone .peek-title,
+.peek.is-phone .peek-title.is-editable {
   flex: 1 0 100%;
   max-width: none;
   order: 1;
-  padding: 2px 12px 6px 14px;
+  padding: 2px 14px 6px 14px;
   white-space: nowrap;
 }
 .peek.is-phone .peek-head .icon-btn,
@@ -3549,6 +3550,7 @@ main:focus {
   padding: 16px 16px calc(24px + env(safe-area-inset-bottom));
 }
 .peek.is-phone .peek-details > .insp {
+  max-width: none;
   padding-inline: 0;
 }
 .peek.is-phone .peek-body > .viewer,

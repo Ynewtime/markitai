@@ -28,7 +28,7 @@ import { useMedia } from "./hooks/use-media.ts";
 import { invalidateOriginalStore } from "./hooks/use-original.ts";
 import { takeUpdated, useUpdate } from "./hooks/use-update.ts";
 import { detectLocale, dicts, loadLocale, storeLocale, type Locale } from "./i18n/index.ts";
-import { apiErrorText, isSiteRefusal } from "./i18n/errors.ts";
+import { apiErrorText, isSiteRefusal, itemErrorText } from "./i18n/errors.ts";
 import { LANG_TAGS } from "./i18n/locale.ts";
 import { versionLine } from "./lib/build.ts";
 import { isFailed, isJobKey, jobKey, submissions, type Filter, type LabelWords } from "./lib/conversions.ts";
@@ -469,6 +469,7 @@ export function App() {
   const pendingRelayQueue = useRef<Array<{ key: string; url: string; domain: string; options: JobOptions }>>([]);
   const relayAutoAdvancingUntil = useRef(0);
   const capturedHtmlTriedKeys = useRef<Set<string>>(new Set());
+  const pendingInPlaceToasts = useRef<Map<string, { domain: string; prevFinishedAt: string | null; sawActive: boolean }>>(new Map());
   const seenAutoFallback = useRef<Set<string>>(new Set());
   const autoFallbackInitialized = useRef(false);
   const autoFallbackQueue = useRef<SessionItem[]>([]);
@@ -679,8 +680,6 @@ export function App() {
           const packed = packageCapturedHtml(parsed.html, parsed.url, parsed.title);
           if (liveItem && packed) {
             setRelayDomains(addRelayDomains([domain]));
-            const words = dicts[localeRef.current];
-            toast({ id: "relay-inplace", tone: "success", text: words.relayInPlaceUpdatedToast(domain) });
             const nextPending = pendingRelayQueue.current[0];
             if (nextPending) {
               relayAutoAdvancingUntil.current = Date.now() + 1200;
@@ -925,21 +924,89 @@ export function App() {
       if (capsRef.current?.features?.captured_html_retry === true) {
         const authorized = await authorize(effective, [{ name: item.name, kind: item.kind }], true);
         if (authorized === null) return false;
+        const domain = extractBaseDomain(item.name) ?? item.name;
+        const toastId = `relay-inplace:${item.key}`;
         capturedHtmlTriedKeys.current.add(item.key);
+        pendingInPlaceToasts.current.set(item.key, {
+          domain,
+          prevFinishedAt: item.finishedAt,
+          sawActive: false,
+        });
+        note({
+          id: toastId,
+          tone: "success",
+          busy: true,
+          line: true,
+          text: dicts[localeRef.current].relayInPlaceUpdatedToast(domain),
+        });
         const error = await requestItem(
           item,
           () => conversionsRef.current.retry(item, authorized, packed.content),
           dicts[localeRef.current].retryFailed,
         );
-        if (error === null) announce(dicts[localeRef.current].retryAria(item.name));
+        if (error !== null) {
+          pendingInPlaceToasts.current.delete(item.key);
+          dismiss(toastId);
+        } else {
+          announce(dicts[localeRef.current].retryAria(item.name));
+        }
         return error === null;
       }
       // Graceful fallback for older or Python backends without in-place captured_html retry.
       return send([packed.file], []);
     },
-    [authorize, requestItem, announce, send],
+    [authorize, requestItem, announce, send, note, dismiss],
   );
   retryWithCapturedHtmlRef.current = retryWithCapturedHtml;
+
+  // Report terminal success or failure for in-place built-in browser retries so the
+  // busy progress toast never vanishes silently when a conversion finishes or fails.
+  useEffect(() => {
+    if (pendingInPlaceToasts.current.size === 0) return;
+    const words = dicts[localeRef.current];
+    for (const [key, entry] of [...pendingInPlaceToasts.current.entries()]) {
+      const toastId = `relay-inplace:${key}`;
+      const live = conversions.items.find((candidate) => candidate.key === key);
+      if (!live) {
+        pendingInPlaceToasts.current.delete(key);
+        dismiss(toastId);
+        continue;
+      }
+      if (live.status === "queued" || live.status === "running") {
+        entry.sawActive = true;
+        continue;
+      }
+      if (!entry.sawActive && live.finishedAt === entry.prevFinishedAt) {
+        continue;
+      }
+      pendingInPlaceToasts.current.delete(key);
+      if (live.status === "done") {
+        note({
+          id: toastId,
+          tone: "success",
+          text: words.relayInPlaceDoneToast(entry.domain),
+          action:
+            live.output && !live.skipped
+              ? {
+                  label: words.preview,
+                  run: () => {
+                    setRoute({ view: "jobs" });
+                    updateList({ selected: live.key, mode: "preview" }, true);
+                  },
+                }
+              : undefined,
+        });
+      } else {
+        const why = itemErrorText(localeRef.current, { error: live.error, error_code: live.errorCode, kind: live.kind });
+        note({
+          id: toastId,
+          tone: "error",
+          text: words.relayInPlaceFailedToast(entry.domain, why.text),
+          ...(why.detail ? { detail: why.detail } : {}),
+        });
+      }
+    }
+  }, [conversions.items, dismiss, note, updateList]);
 
   const queuePendingRelay = useCallback((item: SessionItem, nextOptions: JobOptions, openNow: boolean) => {
     const domain = extractBaseDomain(item.name);

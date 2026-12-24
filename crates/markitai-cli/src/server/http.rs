@@ -1575,13 +1575,15 @@ mod error_code_tests {
         .await;
         assert_eq!(bad_enhance, 422);
 
-        // Submit an unreachable loopback URL that fails, then retry it in-place with captured_html.
+        // Submit a two-URL batch that fails, then retry BOTH items in-place with captured_html
+        // to ensure per-item staged filenames never collide inside a shared batch.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_port = listener.local_addr().unwrap().port();
         drop(listener);
-        let dead_url = format!("http://127.0.0.1:{dead_port}/article");
+        let dead_url_1 = format!("http://127.0.0.1:{dead_port}/article-one");
+        let dead_url_2 = format!("http://127.0.0.1:{dead_port}/article-two");
         let form = format!(
-            "--edge\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n[\"{dead_url}\"]\r\n--edge\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n{{\"preset\":\"minimal\",\"no_cache\":true}}\r\n--edge--\r\n"
+            "--edge\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n[\"{dead_url_1}\",\"{dead_url_2}\"]\r\n--edge\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n{{\"preset\":\"minimal\",\"no_cache\":true}}\r\n--edge--\r\n"
         );
         let (status, created_url) = send_trusted(
             "POST",
@@ -1594,52 +1596,66 @@ mod error_code_tests {
         let url_job = created_url["job_id"].as_str().unwrap().to_owned();
         let failed = settled(&router, &url_job).await;
         assert_eq!(failed["items"][0]["status"], "error", "{failed}");
+        assert_eq!(failed["items"][1]["status"], "error", "{failed}");
 
-        let captured = format!(
-            "<!-- saved from url=({:04}){dead_url} -->\n<!doctype html><html><head><base href=\"{dead_url}\"><title>Recovered Article</title></head><body><article><h1>Recovered Heading</h1><p>This article was recovered cleanly from the built-in browser without saving HTML manually.</p></article></body></html>",
-            dead_url.len()
-        );
-        let retry_payload = serde_json::to_string(&json!({
-            "operation": "retry",
-            "options": { "preset": "minimal", "no_cache": true },
-            "captured_html": captured
-        }))
-        .unwrap();
-        let (retry_status, _) = send_trusted(
-            "POST",
-            &format!("/api/jobs/{url_job}/items/i1/retry"),
-            Some("application/json"),
-            retry_payload,
-        )
-        .await;
-        assert_eq!(retry_status, 202);
-        let recovered = settled(&router, &url_job).await;
-        assert_eq!(recovered["items"][0]["status"], "done", "{recovered}");
-        assert_eq!(recovered["items"][0]["kind"], "url");
-        assert_eq!(recovered["items"][0]["name"], dead_url);
-        let (result_status, result) = call(
-            &router,
-            "GET",
-            &format!("/api/jobs/{url_job}/items/i1/result"),
-            &[],
-        )
-        .await;
-        assert_eq!(result_status, 200, "{result}");
-        let md = result["markdown"].as_str().unwrap_or("");
-        assert!(md.contains("Recovered Heading"), "{md}");
-        assert!(
-            md.contains("recovered cleanly from the built-in browser"),
-            "{md}"
-        );
-        let (orig_status, orig) = call(
-            &router,
-            "GET",
-            &format!("/api/jobs/{url_job}/items/i1/original"),
-            &[],
-        )
-        .await;
-        assert_eq!(orig_status, 200, "{orig}");
-        assert_eq!(orig["kind"], "html", "{orig}");
+        for (item_id, url, heading, body_text) in [
+            (
+                "i1",
+                &dead_url_1,
+                "Recovered Heading One",
+                "First article recovered cleanly from the built-in browser.",
+            ),
+            (
+                "i2",
+                &dead_url_2,
+                "Recovered Heading Two",
+                "Second article recovered cleanly without filename collision.",
+            ),
+        ] {
+            let captured = format!(
+                "<!-- saved from url=({:04}){url} -->\n<!doctype html><html><head><base href=\"{url}\"><title>{heading}</title></head><body><article><h1>{heading}</h1><p>{body_text}</p></article></body></html>",
+                url.len()
+            );
+            let retry_payload = serde_json::to_string(&json!({
+                "operation": "retry",
+                "options": { "preset": "minimal", "no_cache": true },
+                "captured_html": captured
+            }))
+            .unwrap();
+            let (retry_status, _) = send_trusted(
+                "POST",
+                &format!("/api/jobs/{url_job}/items/{item_id}/retry"),
+                Some("application/json"),
+                retry_payload,
+            )
+            .await;
+            assert_eq!(retry_status, 202);
+            let recovered = settled(&router, &url_job).await;
+            let idx = if item_id == "i1" { 0 } else { 1 };
+            assert_eq!(recovered["items"][idx]["status"], "done", "{recovered}");
+            assert_eq!(recovered["items"][idx]["kind"], "url");
+            assert_eq!(recovered["items"][idx]["name"], *url);
+            let (result_status, result) = call(
+                &router,
+                "GET",
+                &format!("/api/jobs/{url_job}/items/{item_id}/result"),
+                &[],
+            )
+            .await;
+            assert_eq!(result_status, 200, "{result}");
+            let md = result["markdown"].as_str().unwrap_or("");
+            assert!(md.contains(heading), "{md}");
+            assert!(md.contains(body_text), "{md}");
+            let (orig_status, orig) = call(
+                &router,
+                "GET",
+                &format!("/api/jobs/{url_job}/items/{item_id}/original"),
+                &[],
+            )
+            .await;
+            assert_eq!(orig_status, 200, "{orig}");
+            assert_eq!(orig["kind"], "html", "{orig}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

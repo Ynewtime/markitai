@@ -644,7 +644,7 @@ export function useConversions(
     restoredQuiet: restoredQuiet.current,
     activeCount,
     submit,
-    retry: (item, options) => rerun(item, options),
+    retry: (item, options, capturedHtml) => rerun(item, options, capturedHtml),
     removeItem,
     removeJob,
     renameJob,

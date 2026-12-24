@@ -51,7 +51,7 @@ test("one zip wording, ellipses only before a dialog, short labels in every lang
   assert.equal(ja.downloadAllZip, "すべてダウンロード .zip");
   assert.match(inspector, /label: t\.downloadAllZip, icon: "DownloadSimple", run: \(\) => actions\.zip/);
   for (const dict of [en, zh, ja]) {
-    assert.ok(dict.reconvert.endsWith("…"));
+    assert.ok(!dict.reconvert.endsWith("…"));
     assert.ok(dict.downloadPdf.endsWith("…"));
     assert.ok(!dict.viewFileList.endsWith("…"));
     assert.ok(dict.copyMarkdown.includes("Markdown"));

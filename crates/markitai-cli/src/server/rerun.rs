@@ -578,7 +578,7 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                 work.prior.kind == "url" && super::snapshots::names(&work.prior.item_id).is_some();
             let staged = stage.path().join("snapshots");
             let attempt = if let Some(captured_html) = &work.captured_html {
-                let captured_path = stage.path().join("captured.html");
+                let captured_path = stage.path().join(format!("{}.html", work.base));
                 fs::write(&captured_path, captured_html.as_bytes()).map_err(ApiError::internal)?;
                 let captured_source = captured_path.to_string_lossy().into_owned();
                 let attempt = markitai_core::convert_with_context_detailed(

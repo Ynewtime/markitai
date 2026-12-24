@@ -226,9 +226,21 @@ test("shouldUseBrowserRetry routes site-refusal or known-domain URLs while respe
 
   const client = readFileSync(new URL("../api/client.ts", import.meta.url), "utf8");
   assert.ok(client.includes("body.captured_html = capturedHtml"));
+  const hook = readFileSync(new URL("../hooks/use-conversions.ts", import.meta.url), "utf8");
+  assert.ok(hook.includes("retry: (item, options, capturedHtml) => rerun(item, options, capturedHtml)"));
   const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
   assert.ok(app.includes("captured_html_retry"));
   assert.ok(app.includes("captureAndRetryItem"));
   assert.ok(app.includes("drainAutoFallback"));
+  assert.ok(app.includes("pendingInPlaceToasts"));
+
+  // Round 3 real-user feedback: context menu copy/order & narrow peek alignment
+  assert.equal(zh.reconvert, "配置参数重新转换");
+  assert.equal(zh.importCookiesAction, "从 Chrome 导入 Cookie");
+  const conversionsPage = readFileSync(new URL("../components/conversions-page.tsx", import.meta.url), "utf8");
+  const retryIdx = conversionsPage.indexOf('key: "retry",\n              label: t.contextRetry');
+  const reconvertIdx = conversionsPage.indexOf('key: "reconvert",\n              label: t.reconvert');
+  const relayIdx = conversionsPage.indexOf('key: "relay",\n              label: t.openRelayAction');
+  assert.ok(retryIdx > 0 && reconvertIdx > retryIdx && relayIdx > reconvertIdx);
 });
 

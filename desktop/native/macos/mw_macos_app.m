@@ -724,6 +724,7 @@ typedef struct {
 /* ---- MWAppController ---- */
 @class MWRelayController;
 @class MWSilentRelayCapture;
+@class MWRootView;
 
 @interface MWAppController () {
     mw_macos_config_t _cfg;
@@ -778,6 +779,7 @@ typedef struct {
 @property (nonatomic, copy) NSString *stagedUpdateTargetPath;
 @property (nonatomic, copy) NSString *stagedUpdateBinarySha256;
 @property (nonatomic, strong) MWRelayController *relayController;
+@property (nonatomic, strong) MWRootView *rootView;
 @property (nonatomic, strong) NSSplitView *splitView;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, MWSilentRelayCapture *> *silentCaptures;
 @property (nonatomic, assign) BOOL relayPaneOpen;
@@ -857,8 +859,54 @@ static NSString *const MWRelayExtractJS = @""
     "  return { url: location.href, title: document.title || '', html };"
     "})()";
 
-static NSString *const MWRelayUserAgent =
-    @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+static NSString *mw_relay_safari_app_name(void) {
+    static NSString *appName = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *ver = @"18.3";
+        NSDictionary *info = [NSBundle bundleWithPath:@"/Applications/Safari.app"].infoDictionary;
+        NSString *raw = [info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]
+            ? info[@"CFBundleShortVersionString"]
+            : nil;
+        if (raw.length > 0 && raw.length <= 16) {
+            NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"0123456789."];
+            if ([raw rangeOfCharacterFromSet:allowed.invertedSet].location == NSNotFound) {
+                ver = raw;
+            }
+        }
+        appName = [NSString stringWithFormat:@"Version/%@ Safari/605.1.15", ver];
+    });
+    return appName;
+}
+
+static void mw_relay_configure_webview_config(WKWebViewConfiguration *wcfg) {
+    wcfg.websiteDataStore = mw_shared_relay_data_store();
+    wcfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+    wcfg.applicationNameForUserAgent = mw_relay_safari_app_name();
+    if (@available(macOS 11.0, *)) {
+        wcfg.defaultWebpagePreferences.preferredContentMode = WKContentModeDesktop;
+    }
+}
+
+static BOOL mw_allow_relay_navigation(WKNavigationAction *navigationAction) {
+    NSURL *u = navigationAction.request.URL;
+    if (!u) return NO;
+    NSString *scheme = u.scheme.lowercaseString ?: @"";
+    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
+        return YES;
+    }
+    NSString *abs = u.absoluteString.lowercaseString ?: @"";
+    BOOL isMain = (!navigationAction.targetFrame || navigationAction.targetFrame.isMainFrame);
+    if (isMain) {
+        return [abs isEqualToString:@"about:blank"];
+    }
+    /* Interactive verification widgets (e.g. Cloudflare Turnstile) legitimately load
+     * sandboxed about:srcdoc, blob:, and data: subframes; keep file: and external app schemes blocked. */
+    return [abs isEqualToString:@"about:blank"] ||
+           [abs isEqualToString:@"about:srcdoc"] ||
+           [scheme isEqualToString:@"blob"] ||
+           [scheme isEqualToString:@"data"];
+}
 
 static NSURLRequest *mw_make_relay_request(NSURL *url) {
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
@@ -910,6 +958,59 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
     btn.title = fallbackTitle;
     return btn;
 }
+
+@interface MWRootView : NSView
+@property (nonatomic, strong) NSView *topSep;
+@property (nonatomic, strong) NSSplitView *splitView;
+- (void)updateAppearanceColors;
+@end
+
+@implementation MWRootView
+
+- (instancetype)initWithFrame:(NSRect)frame splitView:(NSSplitView *)splitView {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.wantsLayer = YES;
+    _splitView = splitView;
+    [self addSubview:splitView];
+
+    NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(0, MAX(0, frame.size.height - 1.0), frame.size.width, 1.0)];
+    sep.wantsLayer = YES;
+    [self addSubview:sep];
+    _topSep = sep;
+
+    [self updateAppearanceColors];
+    [self layout];
+    return self;
+}
+
+- (void)updateAppearanceColors {
+    NSAppearance *appearance = self.effectiveAppearance ?: NSApp.effectiveAppearance;
+    NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+    ]];
+    BOOL dark = [match isEqualToString:NSAppearanceNameDarkAqua];
+    NSColor *sepColor = dark
+        ? [NSColor colorWithSRGBRed:0x27 / 255.0 green:0x27 / 255.0 blue:0x2a / 255.0 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0xe4 / 255.0 green:0xe4 / 255.0 blue:0xe7 / 255.0 alpha:1.0];
+    self.topSep.layer.backgroundColor = sepColor.CGColor;
+}
+
+- (void)layout {
+    [super layout];
+    NSRect b = self.bounds;
+    CGFloat sepH = 1.0;
+    self.topSep.frame = NSMakeRect(0, MAX(0, b.size.height - sepH), b.size.width, sepH);
+    self.splitView.frame = NSMakeRect(0, 0, b.size.width, MAX(0, b.size.height - sepH));
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self updateAppearanceColors];
+}
+
+@end
 
 @interface MWRelayPaneView : NSView
 @property (nonatomic, weak) MWRelayController *controller;
@@ -1023,10 +1124,7 @@ static NSString * const MWRelayFitProbeJS =
     _cookieButton = mw_make_toolbar_icon_button(@"key.horizontal", @"Cookie", self, @selector(importCookies:));
     [bar addSubview:_cookieButton];
 
-    NSString *extractTitle = [NSString stringWithUTF8String:(texts && texts->relay_extract) ? texts->relay_extract : "Extract Current Page"];
-    _extractButton = [NSButton buttonWithTitle:extractTitle target:self action:@selector(extractCurrentPage:)];
-    _extractButton.bezelStyle = NSBezelStyleRounded;
-    _extractButton.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+    _extractButton = mw_make_toolbar_icon_button(@"arrow.down.doc", @"\u21E3", self, @selector(extractCurrentPage:));
     [bar addSubview:_extractButton];
 
     _closeButton = mw_make_toolbar_icon_button(@"xmark", @"\u00D7", self, @selector(closePane:));
@@ -1042,15 +1140,13 @@ static NSString * const MWRelayFitProbeJS =
     [bar addSubview:_urlField];
 
     WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
-    wcfg.websiteDataStore = mw_shared_relay_data_store();
-    wcfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+    mw_relay_configure_webview_config(wcfg);
 
     WKWebView *wv = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, initFrame.size.width, initFrame.size.height - barH)
                                        configuration:wcfg];
     wv.navigationDelegate = self;
     wv.UIDelegate = self;
     wv.allowsBackForwardNavigationGestures = YES;
-    wv.customUserAgent = MWRelayUserAgent;
     [wv addObserver:self forKeyPath:@"URL" options:NSKeyValueObservingOptionNew context:NULL];
     [pane addSubview:wv];
     _webView = wv;
@@ -1171,12 +1267,10 @@ static NSString * const MWRelayFitProbeJS =
 
     CGFloat rightEdge = w - 8.0;
     self.closeButton.frame = NSMakeRect(rightEdge - 28.0, 8, 28, 28);
-    rightEdge -= 32.0;
+    rightEdge -= 28.0;
 
-    [self.extractButton sizeToFit];
-    CGFloat extW = MAX(self.extractButton.frame.size.width + 14.0, 96.0);
-    self.extractButton.frame = NSMakeRect(rightEdge - extW, 8, extW, 28);
-    rightEdge -= (extW + 6.0);
+    self.extractButton.frame = NSMakeRect(rightEdge - 28.0, 8, 28, 28);
+    rightEdge -= 28.0;
 
     self.cookieButton.frame = NSMakeRect(rightEdge - 28.0, 8, 28, 28);
     rightEdge -= 34.0;
@@ -1196,10 +1290,19 @@ static NSString * const MWRelayFitProbeJS =
 - (void)updateExtractButtonState {
     BOOL hasWebPage = [self isAllowedWebURL:self.webView.URL];
     self.extractButton.enabled = (!self.extracting && !self.loading && hasWebPage);
-    if (!self.extracting && self.extractLabel.length > 0) {
-        self.extractButton.title = self.extractLabel;
+    NSString *tip = self.extracting
+        ? (self.extractingLabel.length > 0 ? self.extractingLabel : @"Extracting\u2026")
+        : (self.extractLabel.length > 0 ? self.extractLabel : @"Extract Current Page");
+    self.extractButton.toolTip = tip;
+    if (@available(macOS 11.0, *)) {
+        NSString *sym = self.extracting ? @"ellipsis.circle" : @"arrow.down.doc";
+        NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:tip];
+        if (img) {
+            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:13.0 weight:NSFontWeightMedium];
+            self.extractButton.image = [img imageWithSymbolConfiguration:cfg] ?: img;
+            self.extractButton.contentTintColor = [NSColor secondaryLabelColor];
+        }
     }
-    [self layoutSubcontrols];
 }
 
 - (void)applyTexts:(const mw_texts_t *)texts {
@@ -1290,9 +1393,7 @@ static NSString * const MWRelayFitProbeJS =
     (void)sender;
     if (self.extracting || self.loading || ![self isAllowedWebURL:self.webView.URL]) return;
     self.extracting = YES;
-    self.extractButton.enabled = NO;
-    self.extractButton.title = self.extractingLabel.length > 0 ? self.extractingLabel : @"Extracting\u2026";
-    [self layoutSubcontrols];
+    [self updateExtractButtonState];
     NSUInteger gen = self.navGen;
     __weak typeof(self) weakSelf = self;
     void (^handleResult)(id, NSError *) = ^(id result, NSError *error) {
@@ -1335,14 +1436,9 @@ static NSString * const MWRelayFitProbeJS =
 decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
 decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     (void)webView;
-    NSURL *u = navigationAction.request.URL;
-    NSString *scheme = u.scheme.lowercaseString;
-    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] ||
-        [u.absoluteString isEqualToString:@"about:blank"]) {
-        decisionHandler(WKNavigationActionPolicyAllow);
-    } else {
-        decisionHandler(WKNavigationActionPolicyCancel);
-    }
+    decisionHandler(mw_allow_relay_navigation(navigationAction)
+                        ? WKNavigationActionPolicyAllow
+                        : WKNavigationActionPolicyCancel);
 }
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
@@ -1425,13 +1521,11 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     _completion = [completion copy];
 
     WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
-    wcfg.websiteDataStore = mw_shared_relay_data_store();
-    wcfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+    mw_relay_configure_webview_config(wcfg);
 
     WKWebView *wv = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 900) configuration:wcfg];
     wv.navigationDelegate = self;
     wv.UIDelegate = self;
-    wv.customUserAgent = MWRelayUserAgent;
     _webView = wv;
     return self;
 }
@@ -1578,14 +1672,9 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
 decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     (void)webView;
-    NSURL *u = navigationAction.request.URL;
-    NSString *scheme = u.scheme.lowercaseString;
-    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] ||
-        [u.absoluteString isEqualToString:@"about:blank"]) {
-        decisionHandler(WKNavigationActionPolicyAllow);
-    } else {
-        decisionHandler(WKNavigationActionPolicyCancel);
-    }
+    decisionHandler(mw_allow_relay_navigation(navigationAction)
+                        ? WKNavigationActionPolicyAllow
+                        : WKNavigationActionPolicyCancel);
 }
 
 - (void)webView:(WKWebView *)webView
@@ -1762,6 +1851,9 @@ static void persist_apple_language(const char *locale_tag) {
     }
     if (self.window) {
         self.window.backgroundColor = [self defaultBackgroundColor];
+    }
+    if (self.rootView) {
+        [self.rootView updateAppearanceColors];
     }
     if (self.relayController) {
         [self.relayController updateAppearanceColors];
@@ -2907,7 +2999,9 @@ static void persist_apple_language(const char *locale_tag) {
     sv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [sv addSubview:wv];
     self.splitView = sv;
-    self.window.contentView = sv;
+    MWRootView *root = [[MWRootView alloc] initWithFrame:self.window.contentView.bounds splitView:sv];
+    self.rootView = root;
+    self.window.contentView = root;
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     self.isReadyForAutomation = YES;
