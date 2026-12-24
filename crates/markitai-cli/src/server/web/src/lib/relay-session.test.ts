@@ -236,7 +236,7 @@ test("shouldUseBrowserRetry routes site-refusal or known-domain URLs while respe
 
   // Round 3 real-user feedback: context menu copy/order & narrow peek alignment
   assert.equal(zh.reconvert, "配置参数重新转换");
-  assert.equal(zh.importCookiesAction, "从 Chrome 导入 Cookie");
+  assert.equal(zh.importCookiesAction, "导入 Cookie");
   const conversionsPage = readFileSync(new URL("../components/conversions-page.tsx", import.meta.url), "utf8");
   const retryIdx = conversionsPage.indexOf('key: "retry",\n              label: t.contextRetry');
   const reconvertIdx = conversionsPage.indexOf('key: "reconvert",\n              label: t.reconvert');

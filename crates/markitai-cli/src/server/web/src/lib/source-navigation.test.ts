@@ -129,7 +129,7 @@ test("R23: Compare sync uses vertical scroll icon, ContextMenu details opens ins
   assert.match(page, /position=\{selectedItem && position >= 0 \? \{ index: position, total: order\.length \} : null\}/);
   assert.match(ctxMenu, /returnFocusTo\?:\s*\(\) => HTMLElement \| null;/);
   assert.match(list, /origin\?\.closest\?\.\("\.warn-wrap, \.group-rename-sizer, button, a, input, select, textarea"\)/);
-  assert.ok(!shell.includes("commitLabel"), "sidebar footer no longer displays raw commit hash beside GitHub");
+  assert.match(shell, /version\.parts\.commit && !version\.parts\.dirty \? version\.parts\.commit : "dev"/);
 });
 
 test("R24: transient toasts auto-dismiss on action click, batch context menu offers reconvert, and WKWebView emits real Safari UA suffix", () => {
@@ -218,6 +218,12 @@ test("R26: macOS WKWebView handles file/folder pickers, sidebar Docs/GitHub resp
 
   const cfgSrc = read("../components/settings-config.tsx");
   const css = read("../styles/app.css");
-  assert.match(cfgSrc, /class="config-section config-reset-section"[\s\S]*?<div class="config-card">[\s\S]*?<div class="setting">/);
+  const zhSrc = read("../i18n/zh.ts");
+  assert.match(cfgSrc, /class="config-section config-reset-section"[\s\S]*?<div class="config-card">[\s\S]*?<div class="setting">[\s\S]*?<\/button>\s*<\/div>\s*<ConfirmPopover/);
   assert.ok(!css.includes(".config-reset-row"), "reset section uses standard .config-card > .setting instead of custom .config-reset-row");
+  assert.match(css, /\.config-browser-status \{\n  display: flex;\n  align-items: center;/);
+  assert.match(css, /\.config-browser-status > svg \{\n  flex: none;\n  margin-top: 0;\n\}/);
+  assert.match(zhSrc, /configOpenWebPageInApp: "内置浏览器"/);
+  assert.match(zhSrc, /configRelaySessionImportBtn: "导入 Cookie"/);
+  assert.match(zhSrc, /configRelaySessionOpenBtn: "打开内置浏览器"/);
 });

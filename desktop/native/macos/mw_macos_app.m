@@ -1543,7 +1543,7 @@ static NSString * const MWRelayFitProbeJS =
     self.extractLabel = [NSString stringWithUTF8String:texts->relay_extract ?: "Extract Current Page"];
     self.extractShortLabel = [NSString stringWithUTF8String:texts->relay_extract_short ?: "Extract"];
     self.extractingLabel = [NSString stringWithUTF8String:texts->relay_extracting ?: "Extracting\xE2\x80\xA6"];
-    self.importCookiesLabel = [NSString stringWithUTF8String:texts->relay_import_cookies ?: "Import Chrome Cookies\xE2\x80\xA6"];
+    self.importCookiesLabel = [NSString stringWithUTF8String:texts->relay_import_cookies ?: "Import Cookies"];
     self.openExternalLabel = [NSString stringWithUTF8String:texts->relay_open_external ?: "Open in System Browser"];
     self.backButton.toolTip = [NSString stringWithUTF8String:texts->relay_back ?: "Back"];
     self.forwardButton.toolTip = [NSString stringWithUTF8String:texts->relay_forward ?: "Forward"];
@@ -1634,7 +1634,7 @@ static NSString * const MWRelayFitProbeJS =
     NSMenu *menu = [[NSMenu alloc] init];
     menu.autoenablesItems = NO;
 
-    NSString *cookieTitle = self.importCookiesLabel.length > 0 ? self.importCookiesLabel : @"Import Chrome Cookies\u2026";
+    NSString *cookieTitle = self.importCookiesLabel.length > 0 ? self.importCookiesLabel : @"Import Cookies";
     NSMenuItem *cookieItem = [[NSMenuItem alloc] initWithTitle:cookieTitle action:@selector(importCookies:) keyEquivalent:@""];
     cookieItem.target = self;
     cookieItem.enabled = YES;

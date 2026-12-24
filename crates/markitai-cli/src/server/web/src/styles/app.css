@@ -9918,7 +9918,7 @@ mark.find-hit.is-active {
 }
 .config-browser-status {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
   flex: 1 1 240px;
   min-width: 0;
@@ -9932,7 +9932,7 @@ mark.find-hit.is-active {
 }
 .config-browser-status > svg {
   flex: none;
-  margin-top: 2px;
+  margin-top: 0;
 }
 .config-browser-status.is-ready > svg {
   color: var(--success);

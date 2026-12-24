@@ -265,9 +265,17 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
           {sections.map((entry) => settingsLink(entry, SECTION_ICONS[entry], sectionLabels[entry]))}
         </nav>
         <div class="sidebar-foot">
-          {/* Keep the sidebar footer calm: version beside Docs (full commit & build info in its tooltip), plain GitHub link below. */}
+          {/* Show version beside Docs and commit hash (falling back to "dev" on dirty or commit-less local builds) beside GitHub. */}
           <External href={docsUrl} label={t.docsLabel} icon="BookOpen" note={t.opensNewTab} tag={version?.parts.version ?? null} tagTitle={version ? t.buildTitle(version.parts) : undefined} onOpen={onOpenLink} />
-          <External href={sourceUrl} label="GitHub" icon="GithubLogo" note={t.opensNewTab} onOpen={onOpenLink} />
+          <External
+            href={sourceUrl}
+            label="GitHub"
+            icon="GithubLogo"
+            note={t.opensNewTab}
+            tag={version ? (version.parts.commit && !version.parts.dirty ? version.parts.commit : "dev") : null}
+            tagTitle={version ? t.buildTitle(version.parts) : undefined}
+            onOpen={onOpenLink}
+          />
         </div>
       </aside>
       <div class="main-col">

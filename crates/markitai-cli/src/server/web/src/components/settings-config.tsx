@@ -1974,19 +1974,19 @@ export function ConfigSettings({
                   <Icon name="ArrowCounterClockwise" size={14} />
                   {t.configResetBtn}
                 </button>
-                <ConfirmPopover
-                  triggerLabel={t.configResetBtn}
-                  title={t.configResetConfirmTitle}
-                  description={t.configResetConfirmDesc}
-                  confirmLabel={t.configResetBtn}
-                  cancelLabel={t.cancel}
-                  busyLabel={t.configResetBusy}
-                  anchor={() => resetButtonRef.current}
-                  open={resetConfirmOpen}
-                  onClose={() => setResetConfirmOpen(false)}
-                  onConfirm={handleResetDefaults}
-                />
               </div>
+              <ConfirmPopover
+                triggerLabel={t.configResetBtn}
+                title={t.configResetConfirmTitle}
+                description={t.configResetConfirmDesc}
+                confirmLabel={t.configResetBtn}
+                cancelLabel={t.cancel}
+                busyLabel={t.configResetBusy}
+                anchor={() => resetButtonRef.current}
+                open={resetConfirmOpen}
+                onClose={() => setResetConfirmOpen(false)}
+                onConfirm={handleResetDefaults}
+              />
             </div>
           </section>
         )}
