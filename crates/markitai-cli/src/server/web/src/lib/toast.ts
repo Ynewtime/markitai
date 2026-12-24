@@ -10,7 +10,7 @@ export interface ToastInput {
   title?: string;
   /** The service's own wording or more detail, folded under "Details". */
   detail?: string;
-  action?: { label: string; run: () => void };
+  action?: { label: string; run: () => void; primary?: boolean };
 }
 
 /** A lead and the rest as one sentence pair, in the language's own

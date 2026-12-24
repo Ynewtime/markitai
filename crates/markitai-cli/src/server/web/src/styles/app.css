@@ -1172,12 +1172,12 @@ main:focus {
   flex: none;
   align-items: center;
   justify-content: center;
-  height: 28px;
-  padding: 0 11px;
-  border: 1px solid var(--hairline-strong);
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline);
   border-radius: var(--r-xs);
-  background: color-mix(in srgb, var(--text-1) 4%, var(--surface));
-  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--text-1) 5%, transparent);
+  background: var(--strip);
+  box-shadow: none;
   font-family: inherit;
   font-size: var(--text-sm);
   font-weight: 500;
@@ -1191,17 +1191,17 @@ main:focus {
   transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease, transform var(--dur-base) var(--ease-out);
 }
 .note-action:hover {
-  border-color: var(--text-3);
-  background: color-mix(in srgb, var(--text-1) 9%, var(--surface));
+  border-color: var(--hairline-strong);
+  background: var(--sel-strong);
 }
 .note-action.is-primary {
-  border-color: var(--accent);
+  border-color: transparent;
   background: var(--accent);
   box-shadow: none;
   color: var(--accent-contrast);
 }
 .note-action.is-primary:hover {
-  border-color: var(--accent-hover);
+  border-color: transparent;
   background: var(--accent-hover);
 }
 .note-action:active {

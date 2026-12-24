@@ -320,6 +320,18 @@ export function ConversionsPage(props: ConversionsPageProps) {
               },
             ]
           : []),
+        ...(!running && members.length > 0
+          ? [
+              {
+                key: "reconvert",
+                label: t.reconvert,
+                icon: "Sliders" as const,
+                group: "acts",
+                disabled: busy,
+                run: () => props.onReconvert(members),
+              },
+            ]
+          : []),
         ...(!running
           ? [
               {

@@ -863,9 +863,39 @@ static NSString *const MWRelayExtractJS = @""
     "  return { url: location.href, title: document.title || '', html };"
     "})()";
 
+static NSString *mw_system_safari_ua_suffix(void) {
+    static NSString *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *ver = nil;
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:@"/Applications/Safari.app/Contents/Info.plist"];
+        id raw = info[@"CFBundleShortVersionString"];
+        if ([raw isKindOfClass:[NSString class]]) {
+            NSString *candidate = [(NSString *)raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"0123456789."];
+            if (candidate.length >= 2 && candidate.length <= 16 &&
+                [candidate rangeOfCharacterFromSet:allowed.invertedSet].location == NSNotFound &&
+                ![candidate hasPrefix:@"."] && ![candidate hasSuffix:@"."]) {
+                ver = candidate;
+            }
+        }
+        if (ver.length == 0) {
+            NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+            NSInteger major = MAX(17, os.majorVersion + 3);
+            ver = [NSString stringWithFormat:@"%ld.0", (long)major];
+        }
+        cached = [NSString stringWithFormat:@"Version/%@ Safari/605.1.15", ver];
+    });
+    return cached;
+}
+
 static void mw_relay_configure_webview_config(WKWebViewConfiguration *wcfg) {
     wcfg.websiteDataStore = mw_shared_relay_data_store();
     wcfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+    /* WKWebView omits "Version/X Safari/605.1.15" by default, causing sites like Bilibili to
+     * redirect to "browser version too old" pages. Append the real system Safari version token
+     * via Apple's documented applicationNameForUserAgent API so WebKit emits a standard Safari UA. */
+    wcfg.applicationNameForUserAgent = mw_system_safari_ua_suffix();
     if (@available(macOS 11.0, *)) {
         wcfg.defaultWebpagePreferences.preferredContentMode = WKContentModeDesktop;
     }

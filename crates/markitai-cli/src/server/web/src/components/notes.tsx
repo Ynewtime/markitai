@@ -47,14 +47,18 @@ const MARK_ICON: Record<Note["tone"], { name: IconName; size: number }> = {
   success: { name: "Check", size: 13 },
 };
 
-function ToastAction({ action }: { action: NoteAction }) {
+function ToastAction({ action, onInvoked }: { action: NoteAction; onInvoked?: () => void }) {
   const cls = action.primary ? "note-action is-primary" : "note-action";
+  const handleClick = () => {
+    action.run?.();
+    onInvoked?.();
+  };
   return action.href ? (
-    <a class={cls} href={action.href} target="_blank" rel="noopener noreferrer" onClick={action.run}>
+    <a class={cls} href={action.href} target="_blank" rel="noopener noreferrer" onClick={handleClick}>
       {action.label}
     </a>
   ) : (
-    <button type="button" class={cls} onClick={action.run}>
+    <button type="button" class={cls} onClick={handleClick}>
       {action.label}
     </button>
   );
@@ -81,15 +85,16 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
     const timer = setTimeout(leave, STAY_MS);
     return () => clearTimeout(timer);
   }, [note, paused, leaving]);
+  const autoDismissAction = !note.busy && !note.sticky ? leave : undefined;
   const actionsNode = hasMultiAction ? (
     <div class="toast-actions">
-      {note.action && <ToastAction action={note.action} />}
-      {note.secondaryAction && <ToastAction action={note.secondaryAction} />}
+      {note.action && <ToastAction action={note.action} onInvoked={autoDismissAction} />}
+      {note.secondaryAction && <ToastAction action={note.secondaryAction} onInvoked={autoDismissAction} />}
     </div>
   ) : note.action ? (
-    <ToastAction action={note.action} />
+    <ToastAction action={note.action} onInvoked={autoDismissAction} />
   ) : note.secondaryAction ? (
-    <ToastAction action={note.secondaryAction} />
+    <ToastAction action={note.secondaryAction} onInvoked={autoDismissAction} />
   ) : null;
   return (
     <li

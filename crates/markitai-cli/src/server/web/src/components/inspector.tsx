@@ -64,6 +64,7 @@ export interface ItemActionsApi {
 export interface JobActionsApi {
   zip(jobId: string): void;
   retryFailed(jobId: string): void;
+  reconvert?: (jobId: string) => void;
   stop(jobId: string): void;
   remove(jobId: string): Promise<boolean>;
   select(key: string): void;
@@ -1096,6 +1097,8 @@ export function jobActs(ctx: InspectorContext, job: ConvJob, items: SessionItem[
   if (retryable > 0)
     shown.push({ key: "retry-failed", label: t.retryFailedN(retryable), icon: "ArrowCounterClockwise", primary: true, disabled: busy, busy, run: () => actions.retryFailed(job.jobId) });
   if (!running) shown.push({ key: "zip", label: t.downloadAllZip, icon: "DownloadSimple", run: () => actions.zip(job.jobId) });
+  if (!running && items.length > 0 && actions.reconvert)
+    more.push({ key: "reconvert", label: t.reconvert, icon: "Sliders", disabled: busy, run: () => actions.reconvert?.(job.jobId) });
   if (waiting && ctx.cancel) shown.push(stopAct(ctx, job.jobId, actions));
   const danger: MenuDanger | null = running
     ? null

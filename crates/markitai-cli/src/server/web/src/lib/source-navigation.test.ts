@@ -130,3 +130,20 @@ test("R23: Compare sync uses vertical scroll icon, ContextMenu details opens ins
   assert.match(list, /origin\?\.closest\?\.\("\.warn-wrap, \.group-rename-sizer, button, a, input, select, textarea"\)/);
   assert.ok(!shell.includes("commitLabel"), "sidebar footer no longer displays raw commit hash beside GitHub");
 });
+
+test("R24: transient toasts auto-dismiss on action click, batch context menu offers reconvert, and WKWebView emits real Safari UA suffix", () => {
+  const notes = read("../components/notes.tsx");
+  const app = read("../app.tsx");
+  const page = read("../components/conversions-page.tsx");
+  const inspector = read("../components/inspector.tsx");
+  const macApp = read("../../../../../../../desktop/native/macos/mw_macos_app.m");
+
+  assert.match(notes, /const autoDismissAction = !note\.busy && !note\.sticky \? leave : undefined;/);
+  assert.match(notes, /onInvoked=\{\s*autoDismissAction\s*\}/);
+  assert.match(app, /const preserveUnsaved = routeRef\.current\.view === "settings" && hasUnsaved\(\);/);
+  assert.match(app, /dismiss\("relay-staged"\);/);
+  assert.match(page, /run: \(\) => props\.onReconvert\(members\)/);
+  assert.match(inspector, /more\.push\(\{ key: "reconvert", label: t\.reconvert, icon: "Sliders", disabled: busy, run: \(\) => actions\.reconvert\?\.\(job\.jobId\) \}\)/);
+  assert.match(macApp, /wcfg\.applicationNameForUserAgent = mw_system_safari_ua_suffix\(\);/);
+  assert.match(macApp, /Version\/%@ Safari\/605\.1\.15/);
+});

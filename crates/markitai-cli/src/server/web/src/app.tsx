@@ -635,20 +635,29 @@ export function App() {
       toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
       return false;
     }
-    const preserveUnsaved = routeRef.current.view !== "convert" && hasUnsaved();
+    const preserveUnsaved = routeRef.current.view === "settings" && hasUnsaved();
     if (submitFilesRef.current([packed.file], undefined, preserveUnsaved) > 0) {
       const words = dicts[localeRef.current];
       toast({
         id: "relay-staged",
         tone: "success",
         text: words.relayStagedToast,
-        action: preserveUnsaved ? { label: words.navConvert, run: () => navigate({ view: "convert" }) } : undefined,
+        action: preserveUnsaved
+          ? {
+              label: words.navConvert,
+              primary: true,
+              run: () => {
+                dismiss("relay-staged");
+                navigate({ view: "convert" });
+              },
+            }
+          : undefined,
       });
       if (focusWindow) focusDesktopWindow();
       return true;
     }
     return false;
-  }, [navigate]);
+  }, [dismiss, navigate]);
 
   // Desktop native relay pane:
   // - Matches captured pages strictly by explicit `operationId` (never by domain) so
@@ -867,6 +876,7 @@ export function App() {
   const submitUrls = useCallback(
     async (text: string) => {
       dismiss("input");
+      dismiss("relay-staged");
       conversionsRef.current.clearSubmitError();
       const parsed = parseUrls(text);
       if (parsed.invalid) {
@@ -1382,6 +1392,7 @@ export function App() {
   const jobActions: JobActionsApi = {
     zip: (jobId) => downloadArchive(`/api/jobs/${encodeURIComponent(jobId)}/archive`, `markitai-${jobId}.zip`, `job:${jobId}`),
     retryFailed: (jobId) => void retryItems(conversionsRef.current.items.filter((item) => item.jobId === jobId), `job:${jobId}`),
+    reconvert: (jobId) => void reconvert(conversionsRef.current.items.filter((item) => item.jobId === jobId)),
     stop: (jobId) => void stopJobs([jobId], `job:${jobId}`),
     remove: async (jobId) => {
       clearFailure(`job:${jobId}`);
