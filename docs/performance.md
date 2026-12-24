@@ -3,7 +3,7 @@
 ## What keeps a run fast
 
 - **One native program**: no interpreter to start and no worker processes; readers, OCR and the browser driver run inside markitai (Chrome, when a page needs it, runs beside it).
-- **URLs run local-first**: most articles finish in the static strategy, without a browser; X posts read from X's static page in a second or two ([Fetch Policy](./fetch-policy.md)).
+- **URLs run local-first**: most articles finish in the static strategy, without a browser; X posts read from X's static page in a second or two ([Fetch Policy](./fetch-policy.md)). For single-thread HTML extraction throughput (`~1 ms` median, `60–149 MB/s`) and peak RSS compared across extractors, see [HTML Benchmarks](./html-benchmarks.md#latency-and-memory).
 - **Three separate limits**, so slow model calls never starve file conversion:
 
 | Limit | Default | Set with |

@@ -27,6 +27,8 @@ anydoc 也跑在 markitai 内部：它读取 Word、Excel、OpenDocument、RTF�
 | 最广的插件生态与靠近 Microsoft 的集成 | markitdown |
 | 从文件**和**实时 URL 得到干净的 Markdown，可选 LLM 清洗、OCR，以及本地工作台 | markitai |
 
+如需查看 markitai 原生网页抽取器与 Trafilatura、Readability、`dom_smoothie`、`rs-trafilatura`、Defuddle 及 Webxtract 的定量对比（涵盖正文召回、代码/表格/公式保真、元数据准确度与速度），请参阅 [HTML 抽取基准](./html-benchmarks.md)。
+
 ## 许可
 
 markitai 采用 [MITNC-1.0](https://github.com/Ynewtime/markitai/blob/main/LICENSE)（`LicenseRef-MITNC-1.0`，源码可用）许可。它的依赖都是宽松许可（MIT、Apache-2.0、BSD、ISC、Zlib、Unicode 等），其 CSS 解析器的四个 crate 采用文件级的 MPL-2.0；没有任何 AGPL 或 GPL 依赖。每个发布包和 wheel 都附带这些声明；完整的归属见 [NOTICE](https://github.com/Ynewtime/markitai/blob/main/NOTICE)。

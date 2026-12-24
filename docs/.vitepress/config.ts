@@ -202,6 +202,10 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
     'What keeps a markitai conversion fast: one native program, local-first fetching, separate concurrency limits, caches and OCR threads, and how to diagnose a slow run.',
   '/zh/guide/performance':
     'markitai 如何让转换更快：单一原生程序、本地优先的抓取、分开的并发上限、缓存与 OCR 线程，以及慢速转换的排查方法。',
+  '/guide/html-benchmarks':
+    'Cross-tool HTML-to-Markdown extraction benchmarks: body recall, code/table/math fidelity, metadata accuracy, latency, memory, and reproduction steps.',
+  '/zh/guide/html-benchmarks':
+    '跨工具 HTML 转 Markdown 抽取基准评测：正文召回、代码/表格/公式结构保真、元数据准确度、延迟、内存占用及复现步骤。',
   '/guide/fetch-policy':
     'How markitai fetches URLs: static and local-browser strategies first, Defuddle, Jina and Cloudflare only once you allow them, domain profiles and remote-fetch consent.',
   '/zh/guide/fetch-policy':
@@ -386,6 +390,7 @@ export default defineConfig({
                 { text: '价格与费用显示', link: '/zh/guide/pricing' },
                 { text: '抓取策略', link: '/zh/guide/fetch-policy' },
                 { text: '转换性能', link: '/zh/guide/performance' },
+                { text: 'HTML 抽取基准', link: '/zh/guide/html-benchmarks' },
                 { text: '输出 Profile', link: '/zh/guide/output-profiles' },
               ],
             },
@@ -514,6 +519,7 @@ export default defineConfig({
             { text: 'Prices and Cost', link: '/guide/pricing' },
             { text: 'Fetch Policy', link: '/guide/fetch-policy' },
             { text: 'Performance', link: '/guide/performance' },
+            { text: 'HTML Benchmarks', link: '/guide/html-benchmarks' },
             { text: 'Output Profiles', link: '/guide/output-profiles' },
           ],
         },

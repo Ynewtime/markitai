@@ -11,7 +11,7 @@ Markitai 2.0 converts documents, web pages, and images to Markdown from one nati
 ## Start here (published on markitai.dev)
 
 - [Getting Started](getting-started.md): install (setup scripts, archives, pip/uv, source), [platform notes & unsigned builds](getting-started.md#platform-notes), first conversions, supported formats.
-- [CLI Reference](cli.md) · [Configuration](configuration.md) · [Upgrading from 1.x](upgrading.md) · [Why Markitai](comparison.md) · [Performance](performance.md)
+- [CLI Reference](cli.md) · [Configuration](configuration.md) · [Upgrading from 1.x](upgrading.md) · [Why Markitai](comparison.md) · [Performance](performance.md) · [HTML Benchmarks](html-benchmarks.md)
 - [Web Workspace](serve.md) · [Workspace Reference](serve-reference.md) · [MCP Server](mcp.md) · [Output Profiles](output-profiles.md) · [Python API](python-api.md)
 - [Fetch Policy](fetch-policy.md) · [Subscriptions](subscriptions.md) · [Pricing](pricing.md) · [Code signing policy](code-signing-policy.md)
 - [Agent index](../llms.txt) · [Standalone Agent guide](../llms-full.txt)

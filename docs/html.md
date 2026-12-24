@@ -60,7 +60,7 @@ Confirmed code blocks emit sanitized `<pre><code>` pairs with safe language clas
 ## HTML regression gates
 
 - **In-repo Tier 1 gates (`crates/markitai-core/tests/`):** Runs all 147 Turndown 7.2.5 cases (133 strict AST matches, 5 lone-subheading input normalizations, 6 intentional improvements, 3 unsupported opt-in `preformattedCode` cases) and 18 `turndown-plugin-gfm` 1.0.2 cases (11 strict AST matches including column-alignment checks, 7 intentional divergences including headerless table rendering and `<th align>` normalization) through `extract_html` (`html_turndown_conformance.rs`), 19 Turndown bench shapes + 7 adversarial linear-time N-vs-2N scaling & output-budget gates (`html_perf_stress.rs`), and an 82-case SHA-256-locked synthetic structural & metadata CI gate with `<512 B` vs `>=512 B` prefilter parity checks (`html_structural_gate.rs`).
-- **External real-world benchmarks:** Multi-genre corpora containing third-party web snapshots (WebMainBench, WCXB, Defuddle fixtures, Readability test-pages, ScrapingHub AEB) stay strictly under gitignored `.local/` with pinned revisions and SHA-256 manifests.
+- **External real-world benchmarks:** Multi-genre corpora containing third-party web snapshots (WebMainBench, WCXB, Defuddle fixtures, Readability test-pages, ScrapingHub AEB) stay strictly under gitignored `.local/` with pinned revisions and SHA-256 manifests; published cross-tool results and methodology live in [HTML Benchmarks](html-benchmarks.md).
 
 ## Streamed HTML
 

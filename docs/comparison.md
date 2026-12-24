@@ -27,6 +27,8 @@ anydoc also runs inside markitai: it reads Word, Excel, OpenDocument, RTF, EPUB 
 | The widest plugin ecosystem and Microsoft-adjacent integration | markitdown |
 | Clean Markdown from files **and** live URLs, optional LLM cleanup, OCR, and a local workspace | markitai |
 
+For quantitative HTML-to-Markdown benchmarks comparing Markitai's native web extractor with Trafilatura, Readability, `dom_smoothie`, `rs-trafilatura`, Defuddle, and Webxtract (covering body recall, code/table/math fidelity, metadata, and speed), see [HTML Benchmarks](./html-benchmarks.md).
+
 ## License
 
 markitai is [MITNC-1.0](https://github.com/Ynewtime/markitai/blob/main/LICENSE) (`LicenseRef-MITNC-1.0`, source-available). Its dependencies are under permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar) and, for the four crates of its CSS parser, the file-level MPL-2.0; none is AGPL or GPL. Every release archive and wheel carries the notices; [NOTICE](https://github.com/Ynewtime/markitai/blob/main/NOTICE) has the full attribution.

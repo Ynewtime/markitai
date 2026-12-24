@@ -29,6 +29,7 @@ License: markitai is MITNC-1.0 (LicenseRef-MITNC-1.0, source-available). Its Rus
 - [Subscriptions](https://markitai.dev/guide/subscriptions): use Claude Code, GitHub Copilot, ChatGPT (Codex CLI), Cursor CLI, or Antigravity CLI subscriptions through their official CLIs
 - [Prices and Cost](https://markitai.dev/guide/pricing): how a conversion is priced, what an unknown price means, the spending limit
 - [Conversion Performance](https://markitai.dev/guide/performance): what keeps a run fast, diagnosing a slow run
+- [HTML Benchmarks](https://markitai.dev/guide/html-benchmarks): cross-tool HTML-to-Markdown extraction benchmarks, methodology, disclosures and reproducibility
 - [Code signing policy](https://markitai.dev/guide/code-signing-policy): signing status, build provenance attestations, maintainer roles and privacy policy
 - [Changelog](https://markitai.dev/changelog): Release history
 
@@ -48,6 +49,7 @@ License: markitai is MITNC-1.0 (LicenseRef-MITNC-1.0, source-available). Its Rus
 - [网页工作台](https://markitai.dev/zh/guide/serve): `markitai serve` 本地界面、访问令牌、历史记录、REST + SSE API
 - [工作台参考](https://markitai.dev/zh/guide/serve-reference): 访问令牌与用户令牌、模型规则、配置、REST API 与错误代码
 - [转换性能](https://markitai.dev/zh/guide/performance): 让转换更快的做法、慢速转换排查
+- [HTML 抽取基准](https://markitai.dev/zh/guide/html-benchmarks): 跨工具 HTML 转 Markdown 抽取评测、方法披露与复现步骤
 - [代码签名策略](https://markitai.dev/zh/guide/code-signing-policy): 签名状态、构建溯源证明、维护者角色与隐私策略
 - [更新日志](https://markitai.dev/zh/changelog): 发布历史
 
