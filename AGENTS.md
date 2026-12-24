@@ -61,6 +61,12 @@ python3.13 scripts/desktop_web_build.py vet
 sh docs/validation/drivers/windows-check-round38/check-windows.sh clippy -- -D warnings
 ```
 
+- Every authorized release must rebuild the HTML benchmark binary from the clean
+  release commit (never dirty trees), run the single-session interleaved suite under
+  `.local/benchmarks/html-bench/` (storing raw provenance and logs in `.local/`), and
+  refresh [html-benchmarks.md](docs/html-benchmarks.md) and
+  [zh/html-benchmarks.md](docs/zh/html-benchmarks.md) before tagging or publishing
+  ([validation](docs/validation/README.md#release-html-benchmark-refresh)).
 - For `vendor/pdf-inspector` changes, rsync it to a copy under `.local/`, touch each
   source file and run its own suite before and after: the failed test names must be
   the same set. Never accept stale Cargo results.

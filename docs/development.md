@@ -80,3 +80,37 @@ MARKITAI_BIN=target/debug/markitai uv run --no-project --with 'pytest==9.1.1' py
 - `docs/scripts/changelog.mjs` merges released `CHANGELOG*.md` + `docs/changelog/python-1.x*.md` gated by `vX.Y.Z` tags (`--check` fails on untagged/one-language sections). `docs/scripts/setup-scripts.mjs` copies `scripts/install/setup.{sh,ps1}` into `docs/public/`.
 - Mermaid blocks render to SVG at build time via `pele`; `docs/NOTICE` must name every `docs/package.json` dependency.
 - Workbench E2E helpers: `uv run scripts/website_shots.py`, `scripts/workbench_upload_e2e.py` (`--nginx`, `--ui DIR`), `scripts/workbench_address_e2e.py`. After building `markitai-cli`, run `uv run scripts/workbench_compare_e2e.py` to check toolbar positions and the Files count as the result, original and PDF styles load.
+
+## Release validation & benchmark refresh
+
+Every authorized release (`vX.Y.Z`, per [the release commit](ci.md#the-release-commit)) must refresh the published HTML extraction benchmarks from the clean release commit before tagging or publishing (never use `--allow-dirty` or uncommitted trees):
+
+```sh
+# 1. Build immutable, provenance-stamped before/after binaries from clean git worktrees
+python3.13 .local/benchmarks/html-bench/build_markitai.py \
+  --rev <prev-tag> \
+  --out .local/benchmarks/html-bench/bin/markitai-bench-before
+python3.13 .local/benchmarks/html-bench/build_markitai.py \
+  --rev <release-commit> \
+  --out .local/benchmarks/html-bench/bin/markitai-bench-after
+
+# 2. Run the single-session interleaved HTML benchmark (5 primary corpora + modern_diag)
+python3.13 .local/benchmarks/html-bench/run_bench.py \
+  --out-dir .local/benchmarks/html-bench/results/<release-id> \
+  --expected-after-rev <release-commit>
+
+# 3. Generate paired before/after deltas, bootstrap CIs, and scorer-reconciled regression audit
+python3.13 .local/benchmarks/html-bench/compare_before_after.py \
+  --summary .local/benchmarks/html-bench/results/<release-id>/summary.json
+```
+
+- Refresh [html-benchmarks.md](html-benchmarks.md) and [zh/html-benchmarks.md](zh/html-benchmarks.md) in lockstep with the verified tables, tool/toolchain versions, and provenance SHA-256 digests (`comparison.md`, `summary.json`), keeping all raw corpora, predictions, logs, and `.provenance.json` sidecars under ignored `.local/`.
+- Keep published `docs/` pages free of personal paths and foreign `--flags` (any flag unknown to `markitai` outside `docs/tests/test_contracts.py`'s `_FOREIGN_FLAGS` fails contract tests).
+- Before committing and tagging, verify the rebuilt site, contract tests, and privacy scan (see [Validation tools](validation/README.md#release-html-benchmark-refresh) for full details):
+
+```sh
+(cd docs && bun run docs:build)
+cargo build --locked -p markitai-cli
+MARKITAI_BIN=target/debug/markitai uv run --no-project --with 'pytest==9.1.1' pytest docs/tests
+python3.13 scripts/privacy_check.py
+```
