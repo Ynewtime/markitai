@@ -412,7 +412,7 @@ fn later_patch_releases_of_the_pinned_line_are_supported() {
         );
     }
     // A newer line is used, with a one-time warning.
-    for newer in ["2.2.0", "3.1.284", "2.10.0 (Claude Code)"] {
+    for newer in ["2.2.0", "3.1.284", "2.20.0 (Claude Code)"] {
         assert_eq!(
             super::supported_version(newer),
             Some(Release::Newer),

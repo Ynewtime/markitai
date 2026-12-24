@@ -614,7 +614,7 @@ pub(crate) mod tests {
     #[test]
     fn a_mirror_that_serves_the_file_and_failures_are_told_apart() {
         let sums = format!(
-            "{}  markitai-v2.1.0-x86_64-unknown-linux-gnu.tar.gz\n{}  markitai-cli-v2.10.0-aarch64-apple-darwin.tar.gz\n{}  markitai-2.10.0-cp310-abi3-win_amd64.whl\n",
+            "{}  markitai-v2.1.0-x86_64-unknown-linux-gnu.tar.gz\n{}  markitai-cli-v2.20.0-aarch64-apple-darwin.tar.gz\n{}  markitai-2.20.0-cp310-abi3-win_amd64.whl\n",
             "a".repeat(64),
             "b".repeat(64),
             "c".repeat(64)
@@ -637,7 +637,7 @@ pub(crate) mod tests {
             latest(&Base::parse(&base).unwrap(), NOTICE)
                 .unwrap()
                 .to_string(),
-            "2.10.0"
+            "2.20.0"
         );
         let broken = Base::parse(&base.replace("/releases", "/broken")).unwrap();
         assert!(matches!(

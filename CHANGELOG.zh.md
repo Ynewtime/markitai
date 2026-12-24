@@ -8,6 +8,22 @@
 1.x 版本是 Python 实现，见
 [1.2.0 更新日志](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.zh.md)。
 
+## [2.11.0] - 2026-12-24
+
+macOS 桌面端右侧嵌入式内置浏览器（`NSSplitView`）与持久会话/Chromium Cookie 导入、站点拒访自动回退原地重试（`captured_html`）、任务列表表头排序与右键菜单、原生文件/文件夹选择面板修复，以及配置页与工作台多项细节打磨。
+
+### 新增
+
+- **macOS 桌面端右侧嵌入式内置浏览器（`NSSplitView`）**：将原有独立弹出的捕获窗口升级为嵌入主窗口右侧、可拖拽调宽的内置分屏面板，打开与关闭时保持主工作区宽度并还原窗口几何尺寸，支持「减弱动态效果」与焦点路由缩放快捷键，对固定宽度桌面网页自动双向缩放适配（`pageZoom`），顶栏提供简洁的「提取此页」主按钮、失焦域名强调地址栏及 `⋯` 菜单（导入 Cookie / 在系统浏览器打开）。
+- **全局「打开网页的方式」桌面偏好**：在「系统设置 → 配置」新增基于 `NSUserDefaults` 的持久化选项，控制来源链接、对照页「打开网页」以及侧边栏「文档」「GitHub」默认在「内置浏览器」（独立浏览意图，不干扰提取任务）或「系统默认浏览器」打开，按住 `Command`/`Ctrl` 点击可临时在系统浏览器打开。
+- **内置浏览器持久会话复用、Chromium Cookie 原子导入与自动回退原地重试**：支持从本机 Chromium 系浏览器（Chrome、Edge、Brave、Arc、Chromium）按「选 Profile → 选站点 → 导入」选择性导入 Cookie（采用 SQLite Online Backup API 原子读库、多租户公共后缀隔离、官方钥匙串授权、v24+ 密文前缀校验、写回读回校验与完整 `WKWebsiteDataStore` 清除），已保存站点超过 3 项时默认折叠。服务端 `POST /api/jobs/{job_id}/items/{item_id}/retry` 新增可选 `captured_html` 能力（`features.captured_html_retry`，含 `413` 体积上限、队列总内存预算、对照快照净化、旧资产原子清理与前端 `operationId` 精确绑定），支持站点拒访自动回退与单条/批次原地重试，不丢弃混合批次输入也不跨任务覆盖。
+- **任务列表表头排序、右键菜单、配置页恢复默认与 macOS 稳定签名构建**：支持按「用时」「完成时间」升降序排序（运行中任务置顶）；支持单条与批次行右键快捷菜单（预览、详情、打开网页、重试、内置浏览器提取、导入 Cookie、配置参数重新转换、下载、重命名批次、删除，按 `Esc` 恢复焦点）；在「系统设置 → 配置」新增「恢复默认配置」卡片（保留已配置的模型与密钥）；`scripts/desktop_web_build.py` 新增 `--sign-identity` / `MARKITAI_MACOS_SIGN_IDENTITY` 支持本地或 Developer ID 稳定签名构建。
+
+### 修复
+
+- **macOS 桌面端文件/文件夹选择面板与内置浏览器 Safari UA**：在主工作区与右侧内置浏览器的 `WKUIDelegate` 实现 `runOpenPanelWithParameters:`，修复「上传」「文件夹」点击无反应的问题；通过 `WKWebViewConfiguration.applicationNameForUserAgent` 附加本机 Safari 版本标识，修复 Bilibili 提示内置浏览器版本过低的问题。
+- **工作台与 macOS 桌面端细节打磨与对齐**：实现 macOS 窗口标题真正几何居中；任务批次默认折叠，将选择图标移至「任务」表头左槽并固定列宽变量消除切换抖动；「展开/折叠全部」改为纯图标；失败耗时保持中性色；清理 Peek `⋯` 菜单中重复的「复制 Markdown」；更换对照页上下双向滚动同步图标；美化瞬时通知操作按钮并在点击后自动收起；统一配置页「恢复默认配置」卡片样式并修复按钮右对齐与提示条图标居中对齐，精简并统一「Chromium 系 / 内置浏览器 / 导入 Cookie」文案，恢复侧边栏 GitHub 旁 commit 号（本地未提交或无 commit 信息时显示 `dev`），统一 `MM-DD HH:mm` 时间格式。
+
 ## [2.10.0] - 2026-12-23
 
 工作台文档内搜索（`Cmd+F` / `Ctrl+F`）与 macOS 原生查找菜单集成、跨平台本机浏览器权限诊断，以及 Gemini 回答末尾追问清洗。
