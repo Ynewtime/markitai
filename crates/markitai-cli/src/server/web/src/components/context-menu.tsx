@@ -12,9 +12,11 @@ export interface ContextMenuProps {
   actions: MenuAction[];
   danger?: { label: string; run: () => void } | null;
   onClose: () => void;
+  /** Element to restore keyboard focus to when dismissed with Escape. */
+  returnFocusTo?: () => HTMLElement | null;
 }
 
-export function ContextMenu({ x, y, label, actions, danger, onClose }: ContextMenuProps) {
+export function ContextMenu({ x, y, label, actions, danger, onClose, returnFocusTo }: ContextMenuProps) {
   const layerId = useId();
   const root = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
@@ -62,7 +64,9 @@ export function ContextMenu({ x, y, label, actions, danger, onClose }: ContextMe
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
+      const back = returnFocusTo?.() ?? null;
       onClose();
+      if (back) requestAnimationFrame(() => back.focus({ preventScroll: true }));
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       if (list.length) list[(index + (event.key === "ArrowDown" ? 1 : list.length - 1)) % list.length]?.focus();
@@ -93,7 +97,18 @@ export function ContextMenu({ x, y, label, actions, danger, onClose }: ContextMe
   const renderEntry = (action: MenuAction) => {
     const mark = action.icon ? <Icon name={action.icon} size={15} /> : <span class="menu-gap" aria-hidden="true" />;
     return action.href !== undefined ? (
-      <a key={action.key} role="menuitem" tabIndex={-1} href={action.href} target="_blank" rel="noopener noreferrer" onClick={onClose}>
+      <a
+        key={action.key}
+        role="menuitem"
+        tabIndex={-1}
+        href={action.href}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(event) => {
+          action.onClick?.(event);
+          onClose();
+        }}
+      >
         {mark}
         {action.label}
         {action.hint && <span class="sr-only"> {action.hint}</span>}

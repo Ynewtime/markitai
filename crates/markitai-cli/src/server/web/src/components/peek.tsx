@@ -69,6 +69,8 @@ export interface PeekProps {
   acts: ActSet | null;
   /** The source page of a URL item, offered as "Open the page". */
   url: string | null;
+  /** Routes source-page clicks through the global open-web-page preference. */
+  onOpenSourcePage?: (url: string, event?: MouseEvent) => void;
   failure: ActionFailure | null;
   details: ComponentChildren;
   onTab: (tab: PeekTab) => void;
@@ -282,9 +284,22 @@ export function Peek(props: PeekProps) {
         ? formats(act, "menu").map((entry) => ({ key: entry.key, label: entry.label, ext: entry.ext, icon: entry.icon, run: entry.run, disabled: act.disabled || entry.disabled, group: "download" }))
         : [{ key: act.key, label: act.label, icon: act.icon, run: act.run, disabled: act.disabled, group: "acts" }],
     ),
-    ...(tools ? [{ key: "copy", label: t.copyMarkdown, icon: "Copy" as const, run: tools.copy, disabled: !tools.ready, group: "copy" }] : []),
-    // Compare's header opens the page itself; elsewhere "⋯" does.
-    ...(url && tab !== "compare" ? [{ key: "page", label: t.openPage, icon: "ArrowSquareOut" as const, run: () => undefined, href: url, hint: t.opensNewTab, group: "copy" }] : []),
+    // Keep "Open the page" at a stable slot across Details, Preview, Compare and Files;
+    // Copy Markdown lives solely on the Markdown toolbar so "⋯" never duplicates it.
+    ...(url
+      ? [
+          {
+            key: "page",
+            label: t.openPage,
+            icon: "ArrowSquareOut" as const,
+            run: () => undefined,
+            href: url,
+            onClick: (event: MouseEvent) => props.onOpenSourcePage?.(url, event),
+            hint: t.opensNewTab,
+            group: "copy",
+          },
+        ]
+      : []),
     ...(acts?.more ?? []).map((act) => ({ key: act.key, label: act.label, icon: act.icon, run: act.run, disabled: act.disabled, group: "again" })),
   ];
 
@@ -393,7 +408,7 @@ export function Peek(props: PeekProps) {
           <button
             key={act.key}
             type="button"
-            class="btn"
+            class={act.primary ? "btn is-primary-act" : "btn"}
             title={act.title}
             disabled={act.disabled}
             aria-busy={act.busy || undefined}
@@ -515,6 +530,7 @@ function PeekDocument({
   onTools,
   onCopied,
   onCopyFailed,
+  onOpenSourcePage,
   announce,
   describe,
   originals,
@@ -611,7 +627,7 @@ function PeekDocument({
   return (
     <>
       {mode === "compare" ? (
-        <CompareView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} phone={phone} originalCapture={originalCapture} onCopy={copyMarkdown} />
+        <CompareView t={t} locale={locale} item={item} doc={doc} createdAt={createdAt} describe={describe} phone={phone} originalCapture={originalCapture} onCopy={copyMarkdown} onOpenSourcePage={onOpenSourcePage} />
       ) : (
         <MarkdownView
           t={t}

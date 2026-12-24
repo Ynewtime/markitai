@@ -190,6 +190,7 @@ export function ConversionList({
   onCheck,
   onCheckAll,
   onClearChecks,
+  onExitSelect,
   onDeleteChecked,
   onRenameGroup,
 }: {
@@ -211,11 +212,12 @@ export function ConversionList({
   checked: ReadonlySet<string>;
   /** Rows show their boxes. */
   selecting: boolean;
-  /** A tap anywhere on a row checks it (a phone's Select mode) instead of opening it. */
+  /** A tap anywhere on a row checks it instead of opening it. */
   tapChecks: boolean;
   onCheck: (keys: string[], on: boolean) => void;
   onCheckAll: () => void;
   onClearChecks: () => void;
+  onExitSelect?: () => void;
   onDeleteChecked: () => void;
   /** Set or clear a batch submission's display label (`PATCH /api/jobs/{id}`). */
   onRenameGroup?: (jobId: string, label: string | null) => Promise<boolean>;
@@ -339,7 +341,7 @@ export function ConversionList({
 
   const onKeyDown = (event: KeyboardEvent) => {
     const origin = event.target as Element | null;
-    if (origin?.closest?.(".warn-wrap") || origin?.closest?.(".group-rename-sizer")) return;
+    if (origin?.closest?.(".warn-wrap, .group-rename-sizer, button, a, input, select, textarea")) return;
     const row = origin?.closest?.("[data-key]");
     const key = row?.getAttribute("data-key");
     if (!key || event.altKey) return;
@@ -391,8 +393,9 @@ export function ConversionList({
         } else return;
         break;
       case "Escape":
-        if (!checked.size) return;
-        onClearChecks();
+        if (checked.size > 0) onClearChecks();
+        else if (selecting && onExitSelect) onExitSelect();
+        else return;
         break;
       case "Delete":
       case "Backspace":
@@ -496,7 +499,7 @@ export function ConversionList({
             aria-checked={check === null || check === "locked" ? undefined : check === "mixed" ? "mixed" : check === "on"}
             tabIndex={focusKey === key ? 0 : -1}
             data-key={key}
-            class={`group-head${selected === key ? " is-selected" : ""}${contextKey === key ? " is-context" : ""}${check === "on" ? " is-checked" : ""}${check !== null ? " has-check" : ""}`}
+            class={`group-head${open ? " is-open" : ""}${selected === key ? " is-selected" : ""}${contextKey === key ? " is-context" : ""}${check === "on" ? " is-checked" : ""}${check !== null ? " has-check" : ""}`}
           >
             <CheckBox check={check} label={t.selectBusy} />
             <span class="group-caret" aria-hidden="true">

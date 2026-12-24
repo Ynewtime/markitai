@@ -389,9 +389,15 @@ typedef struct {
     /* Interactive browser relay pane */
     const char *relay_title;
     const char *relay_extract;
+    const char *relay_extract_short;
     const char *relay_extracting;
     const char *relay_import_cookies;
     const char *relay_close;
+    const char *relay_back;
+    const char *relay_forward;
+    const char *relay_reload;
+    const char *relay_more;
+    const char *relay_open_external;
 } mw_texts_t;
 
 const mw_texts_t *mw_texts_for(mw_lang_t lang);

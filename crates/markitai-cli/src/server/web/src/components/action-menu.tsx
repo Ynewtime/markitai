@@ -17,6 +17,8 @@ export interface MenuAction {
   disabled?: boolean;
   /** An external page: the entry is a link that opens it in a new tab. */
   href?: string;
+  /** Optional click handler for link entries (e.g. routing to the desktop side browser). */
+  onClick?: (event: MouseEvent) => void;
   /** Words read after the label by assistive technology (e.g. "opens in a new tab"). */
   hint?: string;
   /** The saved file's extension (".md"), shown at the entry's end. */
@@ -109,7 +111,18 @@ export function ActionMenu({
     const mark = action.icon ? <Icon name={action.icon} size={15} /> : <span class="menu-gap" aria-hidden="true" />;
     const ext = action.ext && <span class="menu-ext">{action.ext}</span>;
     return action.href !== undefined ? (
-      <a key={action.key} role="menuitem" tabIndex={-1} href={action.href} target="_blank" rel="noopener noreferrer" onClick={() => setOpen(false)}>
+      <a
+        key={action.key}
+        role="menuitem"
+        tabIndex={-1}
+        href={action.href}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(event) => {
+          action.onClick?.(event);
+          setOpen(false);
+        }}
+      >
         {mark}
         {action.label}
         {action.hint && <span class="sr-only"> {action.hint}</span>}

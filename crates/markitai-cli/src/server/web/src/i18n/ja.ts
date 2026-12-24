@@ -702,6 +702,10 @@ export const ja: Dict = {
   cookieImportErrKeychainMissing: "macOS キーチェーンにこのブラウザーの Safe Storage キーが見つかりません。",
   cookieImportErrPermission: "Cookie データベースの読み取り権限がありません。システム設定でフルディスクアクセスを許可してください。",
   cookieImportErrGeneric: "このプロファイルから Cookie をインポートできませんでした。",
+  configOpenWebPageTitle: "Web ページの開き方",
+  configOpenWebPageDesc: "ソースリンクや比較画面の「ページを開く」の既定の開き方です。Cmd または Ctrl を押しながらクリックすると一時的にシステムブラウザーで開きます。",
+  configOpenWebPageInApp: "Markitai サイドパネル",
+  configOpenWebPageSystem: "システムブラウザー",
   configRelaySessionTitle: "内蔵ブラウザーの持続セッションと Cookie",
   configRelaySessionDesc: "右側の内蔵ブラウザーで一度ログイン・認証するか、Chrome からサイトの Cookie をインポートすると、次回以降の変換で同じセッションを自動的に再利用します。",
   configRelaySessionImportBtn: "Chrome から Cookie をインポート…",
@@ -1000,6 +1004,8 @@ export const ja: Dict = {
 
   // 第 11 回：まとめて削除、アクセスレベル、設定の編集
   selectMode: "選択",
+  selectModeEnter: "項目を選択",
+  selectModeExit: "選択を終了",
   selectBusy: "変換中 · 完了後に削除できます",
   selectionAria: "選択した変換",
   selectedCount: (n: number) => `${n} 件を選択`,

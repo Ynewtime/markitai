@@ -689,6 +689,10 @@ export const zh: Dict = {
   cookieImportErrKeychainMissing: "在 macOS 钥匙串中未找到该浏览器的 Safe Storage 密钥。",
   cookieImportErrPermission: "无权限读取该浏览器的 Cookies 数据库。请在系统设置中授予完全磁盘访问权限后重试。",
   cookieImportErrGeneric: "无法从该浏览器 Profile 导入 Cookie。",
+  configOpenWebPageTitle: "打开网页的方式",
+  configOpenWebPageDesc: "点击来源链接或对照页“打开网页”时的默认打开位置。按住 Command 或 Ctrl 点击可临时使用系统浏览器。",
+  configOpenWebPageInApp: "Markitai 右侧窗口",
+  configOpenWebPageSystem: "系统默认浏览器",
   configRelaySessionTitle: "内置浏览器持久会话与 Cookie",
   configRelaySessionDesc: "在右侧内置浏览器完成一次登录或验证，或从本机 Chrome 导入指定站点 Cookie 后，后续转换同站点网页将自动复用该会话。",
   configRelaySessionImportBtn: "从 Chrome 导入 Cookie…",
@@ -979,6 +983,8 @@ export const zh: Dict = {
 
   // 第 11 轮：批量删除、访问级别、编辑配置
   selectMode: "选择",
+  selectModeEnter: "批量选择任务",
+  selectModeExit: "退出选择",
   selectBusy: "转换中 · 完成后才能删除",
   selectionAria: "已选的转换任务",
   selectedCount: (n) => `已选 ${n} 项`,

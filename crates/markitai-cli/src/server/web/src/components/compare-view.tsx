@@ -33,7 +33,7 @@ import { scrollBehavior } from "../lib/motion.ts";
 import { loadLibraries, shownAs, shownFor } from "../lib/markdown.ts";
 import type { SessionItem } from "../lib/session.ts";
 import { InfoTip } from "./help-tooltip.tsx";
-import { Icon } from "./icons.tsx";
+import { Icon, SyncScrollIcon } from "./icons.tsx";
 import { Skeleton } from "./skeleton.tsx";
 import { MarkdownView, type Tab } from "./markdown-view.tsx";
 import { NO_IDS, PageMarks, PdfViewer, usePaired, type Linked } from "./pdf-viewer.tsx";
@@ -479,6 +479,7 @@ export function CompareView({
   phone,
   originalCapture = false,
   onCopy,
+  onOpenSourcePage,
 }: {
   t: Dict;
   locale: Locale;
@@ -489,6 +490,7 @@ export function CompareView({
   phone: boolean;
   originalCapture?: boolean;
   onCopy?: () => Promise<boolean>;
+  onOpenSourcePage?: (url: string, event?: MouseEvent) => void;
 }) {
   const { descriptor, error, capturing, captureError, capture } = useOriginal(item, true, originalCapture);
   const [tab, setTab] = useState<Tab>("rendered");
@@ -942,6 +944,7 @@ export function CompareView({
       sync={{ value: syncScroll, onChange: setSyncScroll }}
       framed={webPage || htmlFrame}
       shot={snapView === "shot"}
+      onOpenSourcePage={onOpenSourcePage}
     >
       {tools}
     </OriginalHeader>
@@ -987,7 +990,7 @@ export function CompareView({
             followMarkdown={followMarkdown}
           />
         ) : (
-          <PageNotKept t={t} url={url} failed={web?.failed ?? null} />
+          <PageNotKept t={t} url={url} failed={web?.failed ?? null} onOpenSourcePage={onOpenSourcePage} />
         )
       ) : htmlFrame ? (
         <PageFrame
@@ -1007,11 +1010,11 @@ export function CompareView({
           followMarkdown={followMarkdown}
         />
       ) : urlUnsupported ? (
-        <UrlUnsupportedFormat t={t} url={url} />
+        <UrlUnsupportedFormat t={t} url={url} onOpenSourcePage={onOpenSourcePage} />
       ) : url && descriptor.kind === "none" && descriptor.reason === "not_kept" ? (
-        <UrlPreviewUnavailable t={t} url={url} detail={captureInfo?.text ?? null} busy={capturing} onRetry={originalCapture ? capture : null} />
+        <UrlPreviewUnavailable t={t} url={url} detail={captureInfo?.text ?? null} busy={capturing} onRetry={originalCapture ? capture : null} onOpenSourcePage={onOpenSourcePage} />
       ) : (
-        <OriginalBody t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onOriginalHover} onActivate={onOriginalActivate} onPaired={setPaired} onScrollPeer={setScrollPeer} />
+        <OriginalBody t={t} item={item} descriptor={descriptor} targets={targets} hover={hover} describe={describe} onHover={onOriginalHover} onActivate={onOriginalActivate} onPaired={setPaired} onScrollPeer={setScrollPeer} onOpenSourcePage={onOpenSourcePage} />
       )}
     </div>
   );
@@ -1050,12 +1053,12 @@ export function CompareView({
 
 /** A web page whose kept copy is not the page (a check page, a blank page, a JavaScript notice) and
  * that has no usable screenshot: say so, and open the page itself. */
-function PageNotKept({ t, url, failed }: { t: Dict; url: string; failed: CaptureQuality | null }) {
+function PageNotKept({ t, url, failed, onOpenSourcePage }: { t: Dict; url: string; failed: CaptureQuality | null; onOpenSourcePage?: (url: string, event?: MouseEvent) => void }) {
   return (
     <div class="orig-none">
       <Icon name="Globe" size={28} />
       <p>{t.pageNotKept(failed?.state ?? null, failed?.reason ?? null)}</p>
-      <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer">
+      <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer" onClick={(event) => onOpenSourcePage?.(url, event)}>
         <Icon name="ArrowSquareOut" size={14} />
         {t.openPage}
         <span class="sr-only"> {t.opensNewTab}</span>
@@ -1076,14 +1079,14 @@ function urlExtension(address: string): string {
 }
 
 /** A direct document/binary URL whose format cannot be previewed inline in Compare. */
-function UrlUnsupportedFormat({ t, url }: { t: Dict; url: string }) {
+function UrlUnsupportedFormat({ t, url, onOpenSourcePage }: { t: Dict; url: string; onOpenSourcePage?: (url: string, event?: MouseEvent) => void }) {
   const ext = urlExtension(url);
   return (
     <div class="orig-none">
       <Icon name="FileText" size={28} />
       <p>{t.urlUnsupportedFormat(ext)}</p>
       <div class="orig-none-actions">
-        <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer">
+        <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer" onClick={(event) => onOpenSourcePage?.(url, event)}>
           <Icon name="ArrowSquareOut" size={14} />
           {t.openPage}
           <span class="sr-only"> {t.opensNewTab}</span>
@@ -1094,7 +1097,7 @@ function UrlUnsupportedFormat({ t, url }: { t: Dict; url: string }) {
 }
 
 /** A web page whose preview snapshot couldn't be loaded here (site refused snapshot or server lacks capture). */
-function UrlPreviewUnavailable({ t, url, detail, busy = false, onRetry }: { t: Dict; url: string; detail: string | null; busy?: boolean; onRetry: (() => void) | null }) {
+function UrlPreviewUnavailable({ t, url, detail, busy = false, onRetry, onOpenSourcePage }: { t: Dict; url: string; detail: string | null; busy?: boolean; onRetry: (() => void) | null; onOpenSourcePage?: (url: string, event?: MouseEvent) => void }) {
   return (
     <div class="orig-none">
       <Icon name="Globe" size={28} />
@@ -1107,7 +1110,7 @@ function UrlPreviewUnavailable({ t, url, detail, busy = false, onRetry }: { t: D
             {t.retryPreview}
           </button>
         )}
-        <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer">
+        <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer" onClick={(event) => onOpenSourcePage?.(url, event)}>
           <Icon name="ArrowSquareOut" size={14} />
           {t.openPage}
           <span class="sr-only"> {t.opensNewTab}</span>
@@ -1127,6 +1130,7 @@ function OriginalHeader({
   sync,
   framed,
   shot,
+  onOpenSourcePage,
   children,
 }: {
   t: Dict;
@@ -1141,7 +1145,8 @@ function OriginalHeader({
   framed: boolean;
   /** Its screenshot is shown. */
   shot: boolean;
-  /** A viewer's tools (the PDF viewer's), between the label and the file's size. */
+  onOpenSourcePage?: (url: string, event?: MouseEvent) => void;
+  /** A viewer's tools (the PDF viewer's), between the label and the trailing actions. */
   children?: ComponentChildren;
 }) {
   const [failed, setFailed] = useState(false);
@@ -1151,10 +1156,18 @@ function OriginalHeader({
     if (descriptor?.kind === "pdf" && url && !raw.toLowerCase().endsWith(".pdf")) return `${raw}.pdf`;
     return raw;
   })();
+  const sizeLabel = descriptor?.size != null ? fmtBytes(descriptor.size) : null;
+  const infoText = framed
+    ? sizeLabel
+      ? `${shot ? t.originalShotNote : t.originalPageNote} (${sizeLabel})`
+      : shot
+        ? t.originalShotNote
+        : t.originalPageNote
+    : null;
   return (
     <div class={children ? "orig-head has-tools" : "orig-head"}>
       <span class="orig-label">{t.original}</span>
-      {framed && <InfoTip label={t.originalPageInfo} text={shot ? t.originalShotNote : t.originalPageNote} class="icon-btn info-tip" size={15} />}
+      {infoText && <InfoTip label={t.originalPageInfo} text={infoText} class="icon-btn info-tip" size={15} />}
       {views && (
         <span class="seg orig-views" role="group" aria-label={t.originalViews}>
           {(["shot", "page"] as const).map((value) => (
@@ -1165,16 +1178,14 @@ function OriginalHeader({
         </span>
       )}
       {children}
-      {/* Keep the controls known at first paint at the trailing edge. The descriptor
-          can add a size and download, or change from not_kept to a page or PDF. */}
+      {/* Keep the controls known at first paint at the trailing edge. */}
       <span class="orig-actions">
-        {descriptor?.size != null && <span class="orig-size">{fmtBytes(descriptor.size)}</span>}
         {fetchable && (
           <button
             type="button"
             class="icon-btn"
             aria-label={t.downloadOriginal}
-            title={failed ? t.downloadFailed : t.downloadOriginal}
+            title={failed ? t.downloadFailed : sizeLabel ? `${t.downloadOriginal} (${sizeLabel})` : t.downloadOriginal}
             onClick={() =>
               void download(fetchable, fallbackName).then(
                 () => setFailed(false),
@@ -1205,10 +1216,18 @@ function OriginalHeader({
           title={sync.value ? t.syncScrollOn : t.syncScrollOff}
           onClick={() => sync.onChange(!sync.value)}
         >
-          <Icon name={sync.value ? "PlugsConnected" : "LinkBreak"} size={15} />
+          <SyncScrollIcon size={15} synced={sync.value} />
         </button>
         {url && (
-          <a class="icon-btn" href={url} target="_blank" rel="noopener noreferrer" aria-label={`${t.openPage} ${t.opensNewTab}`} title={t.openPage}>
+          <a
+            class="icon-btn"
+            href={url}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`${t.openPage} ${t.opensNewTab}`}
+            title={t.openPage}
+            onClick={(event) => onOpenSourcePage?.(url, event)}
+          >
             <Icon name="ArrowSquareOut" size={15} />
           </a>
         )}
@@ -1775,6 +1794,7 @@ function OriginalBody({
   onActivate,
   onPaired,
   onScrollPeer,
+  onOpenSourcePage,
 }: {
   t: Dict;
   item: SessionItem;
@@ -1786,6 +1806,7 @@ function OriginalBody({
   onActivate: (id: string) => void;
   onPaired: (ids: ReadonlySet<string>) => void;
   onScrollPeer: (peer: ScrollPeer | null) => void;
+  onOpenSourcePage?: (url: string, event?: MouseEvent) => void;
 }) {
   switch (descriptor.kind) {
     case "image":
@@ -1802,7 +1823,7 @@ function OriginalBody({
           <Icon name="FileText" size={28} />
           <p>{t.originalUnavailable(descriptor.reason ?? "", readable(item.name))}</p>
           {url && (
-            <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer">
+            <a class="btn btn-sm" href={url} target="_blank" rel="noopener noreferrer" onClick={(event) => onOpenSourcePage?.(url, event)}>
               <Icon name="ArrowSquareOut" size={14} />
               {t.openPage}
               <span class="sr-only"> {t.opensNewTab}</span>

@@ -934,8 +934,14 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
 }
 
 @interface MWRootView : NSView
+@property (nonatomic, strong) NSView *titleBarView;
+@property (nonatomic, strong) NSTextField *titleLabel;
 @property (nonatomic, strong) NSView *topSep;
 @property (nonatomic, strong) NSSplitView *splitView;
+@property (nonatomic, assign) BOOL windowActive;
+- (instancetype)initWithFrame:(NSRect)frame splitView:(NSSplitView *)splitView;
+- (void)setWindowTitle:(NSString *)title;
+- (void)setWindowActive:(BOOL)active;
 - (void)updateAppearanceColors;
 @end
 
@@ -946,17 +952,60 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
     if (!self) return nil;
     self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.wantsLayer = YES;
+    _windowActive = YES;
     _splitView = splitView;
     [self addSubview:splitView];
 
-    NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(0, MAX(0, frame.size.height - 1.0), frame.size.width, 1.0)];
+    NSView *titleBar = [[NSView alloc] initWithFrame:NSMakeRect(0, MAX(0, frame.size.height - 28.0), frame.size.width, 28.0)];
+    titleBar.wantsLayer = YES;
+    [self addSubview:titleBar];
+    _titleBarView = titleBar;
+
+    NSTextField *label = [[NSTextField alloc] initWithFrame:NSMakeRect(78.0, 5.0, MAX(0, frame.size.width - 156.0), 18.0)];
+    label.editable = NO;
+    label.selectable = NO;
+    label.bordered = NO;
+    label.drawsBackground = NO;
+    label.alignment = NSTextAlignmentCenter;
+    label.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
+    label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    label.usesSingleLineMode = YES;
+    label.cell.truncatesLastVisibleLine = YES;
+    label.stringValue = @"Markitai";
+    [titleBar addSubview:label];
+    _titleLabel = label;
+
+    NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, 1.0)];
     sep.wantsLayer = YES;
-    [self addSubview:sep];
+    [titleBar addSubview:sep];
     _topSep = sep;
 
     [self updateAppearanceColors];
     [self layout];
     return self;
+}
+
+- (void)setWindowTitle:(NSString *)title {
+    self.titleLabel.stringValue = (title.length > 0) ? title : @"Markitai";
+    [self setNeedsLayout:YES];
+}
+
+- (void)setWindowActive:(BOOL)active {
+    _windowActive = active;
+    [self updateAppearanceColors];
+}
+
+- (CGFloat)effectiveTitleBarHeight {
+    if (self.window) {
+        if ((self.window.styleMask & NSWindowStyleMaskFullScreen) != 0) {
+            return 0.0;
+        }
+        CGFloat topInset = self.bounds.size.height - NSMaxY(self.window.contentLayoutRect);
+        if (topInset >= 22.0 && topInset <= 44.0) {
+            return topInset;
+        }
+    }
+    return 28.0;
 }
 
 - (void)updateAppearanceColors {
@@ -965,18 +1014,54 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
         NSAppearanceNameAqua, NSAppearanceNameDarkAqua
     ]];
     BOOL dark = [match isEqualToString:NSAppearanceNameDarkAqua];
+    NSColor *bg = dark
+        ? [NSColor colorWithSRGBRed:0x09 / 255.0 green:0x09 / 255.0 blue:0x0b / 255.0 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0xfa / 255.0 green:0xfa / 255.0 blue:0xfa / 255.0 alpha:1.0];
     NSColor *sepColor = dark
         ? [NSColor colorWithSRGBRed:0x27 / 255.0 green:0x27 / 255.0 blue:0x2a / 255.0 alpha:1.0]
         : [NSColor colorWithSRGBRed:0xe4 / 255.0 green:0xe4 / 255.0 blue:0xe7 / 255.0 alpha:1.0];
+    NSColor *titleColor = self.windowActive
+        ? (dark ? [NSColor colorWithSRGBRed:0xf4 / 255.0 green:0xf4 / 255.0 blue:0xf5 / 255.0 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0x18 / 255.0 green:0x18 / 255.0 blue:0x1b / 255.0 alpha:1.0])
+        : [NSColor secondaryLabelColor];
+    self.layer.backgroundColor = bg.CGColor;
+    self.titleBarView.layer.backgroundColor = bg.CGColor;
     self.topSep.layer.backgroundColor = sepColor.CGColor;
+    self.titleLabel.textColor = titleColor;
 }
 
 - (void)layout {
     [super layout];
     NSRect b = self.bounds;
-    CGFloat sepH = 1.0;
-    self.topSep.frame = NSMakeRect(0, MAX(0, b.size.height - sepH), b.size.width, sepH);
-    self.splitView.frame = NSMakeRect(0, 0, b.size.width, MAX(0, b.size.height - sepH));
+    CGFloat barH = [self effectiveTitleBarHeight];
+    if (barH <= 0.5) {
+        self.titleBarView.hidden = YES;
+        self.splitView.frame = b;
+        return;
+    }
+    self.titleBarView.hidden = NO;
+    self.titleBarView.frame = NSMakeRect(0, MAX(0, b.size.height - barH), b.size.width, barH);
+    self.topSep.frame = NSMakeRect(0, 0, b.size.width, 1.0);
+
+    const CGFloat safeMargin = 78.0;
+    CGFloat labelW = MAX(0.0, b.size.width - safeMargin * 2.0);
+    CGFloat labelH = MIN(barH - 2.0, ceil(self.titleLabel.fittingSize.height));
+    if (labelH < 16.0) labelH = 16.0;
+    CGFloat labelY = floor((barH - labelH) / 2.0);
+    self.titleLabel.frame = NSMakeRect(safeMargin, labelY, labelW, labelH);
+    self.titleLabel.hidden = (labelW < 40.0);
+
+    self.splitView.frame = NSMakeRect(0, 0, b.size.width, MAX(0, b.size.height - barH));
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+    NSPoint local = [self convertPoint:point fromView:self.superview];
+    CGFloat barH = [self effectiveTitleBarHeight];
+    if (barH > 0.5 && local.y >= self.bounds.size.height - barH) {
+        /* Let NSThemeFrame handle native titlebar window dragging, double-click zoom, and traffic lights. */
+        return nil;
+    }
+    return [super hitTest:point];
 }
 
 - (void)viewDidChangeEffectiveAppearance {
@@ -990,21 +1075,27 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
 @property (nonatomic, weak) MWRelayController *controller;
 @end
 
-@interface MWRelayController : NSObject <WKNavigationDelegate, WKUIDelegate>
+@interface MWRelayController : NSObject <WKNavigationDelegate, WKUIDelegate, NSTextFieldDelegate>
 @property (nonatomic, weak) MWAppController *owner;
 @property (nonatomic, strong) MWRelayPaneView *paneView;
 @property (nonatomic, strong) NSView *toolbarView;
 @property (nonatomic, strong) NSView *toolbarSep;
 @property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) NSView *urlBox;
 @property (nonatomic, strong) NSTextField *urlField;
+@property (nonatomic, copy) NSString *fullURLString;
+@property (nonatomic, assign) BOOL urlEditing;
 @property (nonatomic, strong) NSButton *backButton;
 @property (nonatomic, strong) NSButton *forwardButton;
 @property (nonatomic, strong) NSButton *reloadButton;
-@property (nonatomic, strong) NSButton *cookieButton;
 @property (nonatomic, strong) NSButton *extractButton;
+@property (nonatomic, strong) NSButton *moreButton;
 @property (nonatomic, strong) NSButton *closeButton;
 @property (nonatomic, copy) NSString *extractLabel;
+@property (nonatomic, copy) NSString *extractShortLabel;
 @property (nonatomic, copy) NSString *extractingLabel;
+@property (nonatomic, copy) NSString *importCookiesLabel;
+@property (nonatomic, copy) NSString *openExternalLabel;
 @property (nonatomic, assign) BOOL extracting;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, assign) NSUInteger navGen;
@@ -1099,23 +1190,46 @@ static NSString * const MWRelayFitProbeJS =
     _reloadButton = mw_make_toolbar_icon_button(@"arrow.clockwise", @"\u21BB", self, @selector(reloadPage:));
     [bar addSubview:_reloadButton];
 
-    _cookieButton = mw_make_toolbar_icon_button(@"key.horizontal", @"Cookie", self, @selector(importCookies:));
-    [bar addSubview:_cookieButton];
+    NSButton *extractBtn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 8, 80, 28)];
+    extractBtn.bordered = NO;
+    extractBtn.wantsLayer = YES;
+    extractBtn.layer.cornerRadius = 6.0;
+    extractBtn.layer.masksToBounds = YES;
+    extractBtn.buttonType = NSButtonTypeMomentaryChange;
+    extractBtn.imagePosition = NSImageLeading;
+    extractBtn.imageHugsTitle = YES;
+    extractBtn.target = self;
+    extractBtn.action = @selector(extractCurrentPage:);
+    [bar addSubview:extractBtn];
+    _extractButton = extractBtn;
 
-    _extractButton = mw_make_toolbar_icon_button(@"arrow.down.doc", @"\u21E3", self, @selector(extractCurrentPage:));
-    [bar addSubview:_extractButton];
+    _moreButton = mw_make_toolbar_icon_button(@"ellipsis", @"\u22EF", self, @selector(openMoreMenu:));
+    [bar addSubview:_moreButton];
 
     _closeButton = mw_make_toolbar_icon_button(@"xmark", @"\u00D7", self, @selector(closePane:));
     [bar addSubview:_closeButton];
 
-    _urlField = [[NSTextField alloc] initWithFrame:NSMakeRect(100, 10, 200, 24)];
-    _urlField.bezelStyle = NSTextFieldRoundedBezel;
+    NSView *urlBox = [[NSView alloc] initWithFrame:NSMakeRect(100, 8, 200, 28)];
+    urlBox.wantsLayer = YES;
+    urlBox.layer.cornerRadius = 7.0;
+    urlBox.layer.borderWidth = 1.0;
+    [bar addSubview:urlBox];
+    _urlBox = urlBox;
+
+    _urlField = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 5, 180, 18)];
+    _urlField.bordered = NO;
+    _urlField.drawsBackground = NO;
+    _urlField.focusRingType = NSFocusRingTypeNone;
     _urlField.font = [NSFont systemFontOfSize:12.0];
     _urlField.lineBreakMode = NSLineBreakByTruncatingTail;
+    _urlField.usesSingleLineMode = YES;
+    _urlField.cell.scrollable = YES;
+    _urlField.cell.wraps = NO;
     _urlField.placeholderString = @"https://";
+    _urlField.delegate = self;
     _urlField.target = self;
     _urlField.action = @selector(navigateFromField:);
-    [bar addSubview:_urlField];
+    [urlBox addSubview:_urlField];
 
     WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
     mw_relay_configure_webview_config(wcfg);
@@ -1220,12 +1334,77 @@ static NSString * const MWRelayFitProbeJS =
     }
 }
 
-- (void)updateAppearanceColors {
+- (BOOL)isDarkAppearance {
     NSAppearance *appearance = self.paneView.effectiveAppearance ?: NSApp.effectiveAppearance;
     NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[
         NSAppearanceNameAqua, NSAppearanceNameDarkAqua
     ]];
-    BOOL dark = [match isEqualToString:NSAppearanceNameDarkAqua];
+    return [match isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+- (void)updateURLBoxAppearance {
+    BOOL dark = [self isDarkAppearance];
+    NSColor *boxBg = dark
+        ? [NSColor colorWithSRGBRed:0x18 / 255.0 green:0x18 / 255.0 blue:0x1b / 255.0 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0xff / 255.0 green:0xff / 255.0 blue:0xff / 255.0 alpha:1.0];
+    NSColor *boxBorder = self.urlEditing
+        ? [NSColor colorWithSRGBRed:0x71 / 255.0 green:0x71 / 255.0 blue:0x7a / 255.0 alpha:1.0]
+        : (dark
+            ? [NSColor colorWithSRGBRed:0x27 / 255.0 green:0x27 / 255.0 blue:0x2a / 255.0 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0xd4 / 255.0 green:0xd4 / 255.0 blue:0xd8 / 255.0 alpha:1.0]);
+    self.urlBox.layer.backgroundColor = boxBg.CGColor;
+    self.urlBox.layer.borderColor = boxBorder.CGColor;
+}
+
+- (void)refreshURLDisplay {
+    self.urlField.toolTip = self.fullURLString ?: @"";
+    if (self.urlEditing) return;
+    NSString *full = self.fullURLString ?: @"";
+    if (full.length == 0) {
+        self.urlField.stringValue = @"";
+        return;
+    }
+    NSURL *u = [NSURL URLWithString:full];
+    NSString *host = u.host;
+    if (host.length == 0) {
+        self.urlField.stringValue = full;
+        return;
+    }
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:host attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor labelColor],
+    }];
+    NSMutableString *tail = [NSMutableString string];
+    if (u.path.length > 1) [tail appendString:u.path];
+    if (u.query.length > 0) [tail appendFormat:@"?%@", u.query];
+    if (tail.length > 0) {
+        NSAttributedString *tailAttr = [[NSAttributedString alloc] initWithString:tail attributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: [NSColor tertiaryLabelColor],
+        }];
+        [attr appendAttributedString:tailAttr];
+    }
+    self.urlField.attributedStringValue = attr;
+}
+
+- (void)controlTextDidBeginEditing:(NSNotification *)notification {
+    if (notification.object != self.urlField) return;
+    self.urlEditing = YES;
+    self.urlField.stringValue = self.fullURLString ?: @"";
+    NSText *editor = self.urlField.currentEditor;
+    if (editor) [editor selectAll:nil];
+    [self updateURLBoxAppearance];
+}
+
+- (void)controlTextDidEndEditing:(NSNotification *)notification {
+    if (notification.object != self.urlField) return;
+    self.urlEditing = NO;
+    [self updateURLBoxAppearance];
+    [self refreshURLDisplay];
+}
+
+- (void)updateAppearanceColors {
+    BOOL dark = [self isDarkAppearance];
     NSColor *bg = dark
         ? [NSColor colorWithSRGBRed:0x09 / 255.0 green:0x09 / 255.0 blue:0x0b / 255.0 alpha:1.0]
         : [NSColor colorWithSRGBRed:0xfa / 255.0 green:0xfa / 255.0 blue:0xfa / 255.0 alpha:1.0];
@@ -1235,6 +1414,19 @@ static NSString * const MWRelayFitProbeJS =
     self.paneView.layer.backgroundColor = bg.CGColor;
     self.toolbarView.layer.backgroundColor = bg.CGColor;
     self.toolbarSep.layer.backgroundColor = sepColor.CGColor;
+    [self updateURLBoxAppearance];
+    [self updateExtractButtonState];
+}
+
+- (CGFloat)extractButtonWidth {
+    NSString *title = self.extracting
+        ? (self.extractingLabel.length > 0 ? self.extractingLabel : @"Extracting\u2026")
+        : (self.extractShortLabel.length > 0 ? self.extractShortLabel : @"Extract");
+    NSSize sz = [title sizeWithAttributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium] }];
+    CGFloat w = ceil(sz.width) + 34.0; /* 10px left + 12px glyph + 4px gap + 8px right */
+    if (w < 68.0) w = 68.0;
+    if (w > 128.0) w = 128.0;
+    return w;
 }
 
 - (void)layoutSubcontrols {
@@ -1252,17 +1444,19 @@ static NSString * const MWRelayFitProbeJS =
 
     CGFloat rightEdge = w - 8.0;
     self.closeButton.frame = NSMakeRect(rightEdge - 28.0, 8, 28, 28);
-    rightEdge -= 28.0;
+    rightEdge -= 30.0;
 
-    self.extractButton.frame = NSMakeRect(rightEdge - 28.0, 8, 28, 28);
-    rightEdge -= 28.0;
-
-    self.cookieButton.frame = NSMakeRect(rightEdge - 28.0, 8, 28, 28);
+    self.moreButton.frame = NSMakeRect(rightEdge - 28.0, 8, 28, 28);
     rightEdge -= 34.0;
 
+    CGFloat extractW = [self extractButtonWidth];
+    self.extractButton.frame = NSMakeRect(rightEdge - extractW, 8, extractW, 28);
+    rightEdge -= (extractW + 8.0);
+
     CGFloat fieldX = 98.0;
-    CGFloat fieldW = MAX(80.0, rightEdge - fieldX);
-    self.urlField.frame = NSMakeRect(fieldX, 10, fieldW, 24);
+    CGFloat boxW = MAX(80.0, rightEdge - fieldX);
+    self.urlBox.frame = NSMakeRect(fieldX, 8, boxW, 28);
+    self.urlField.frame = NSMakeRect(10, 5, MAX(40.0, boxW - 20.0), 18);
     [self applyAutoFitZoom];
 }
 
@@ -1274,27 +1468,57 @@ static NSString * const MWRelayFitProbeJS =
 
 - (void)updateExtractButtonState {
     BOOL hasWebPage = [self isAllowedWebURL:self.webView.URL];
-    self.extractButton.enabled = (!self.extracting && !self.loading && hasWebPage);
-    NSString *tip = self.extracting
+    BOOL enabled = (!self.extracting && !self.loading && hasWebPage);
+    self.extractButton.enabled = enabled;
+    BOOL dark = [self isDarkAppearance];
+    NSColor *bgColor = dark
+        ? [NSColor colorWithSRGBRed:0xfa / 255.0 green:0xfa / 255.0 blue:0xfa / 255.0 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0x18 / 255.0 green:0x18 / 255.0 blue:0x1b / 255.0 alpha:1.0];
+    NSColor *fgColor = dark
+        ? [NSColor colorWithSRGBRed:0x18 / 255.0 green:0x18 / 255.0 blue:0x1b / 255.0 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0xff / 255.0 green:0xff / 255.0 blue:0xff / 255.0 alpha:1.0];
+    self.extractButton.layer.backgroundColor = bgColor.CGColor;
+    self.extractButton.alphaValue = enabled ? 1.0 : 0.38;
+
+    NSString *title = self.extracting
         ? (self.extractingLabel.length > 0 ? self.extractingLabel : @"Extracting\u2026")
+        : (self.extractShortLabel.length > 0 ? self.extractShortLabel : @"Extract");
+    NSString *tip = self.extracting
+        ? title
         : (self.extractLabel.length > 0 ? self.extractLabel : @"Extract Current Page");
     self.extractButton.toolTip = tip;
+
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.alignment = NSTextAlignmentCenter;
+    self.extractButton.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: fgColor,
+        NSParagraphStyleAttributeName: para,
+    }];
+
     if (@available(macOS 11.0, *)) {
         NSString *sym = self.extracting ? @"ellipsis.circle" : @"arrow.down.doc";
         NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:tip];
         if (img) {
-            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:13.0 weight:NSFontWeightMedium];
+            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightMedium];
             self.extractButton.image = [img imageWithSymbolConfiguration:cfg] ?: img;
-            self.extractButton.contentTintColor = [NSColor secondaryLabelColor];
+            self.extractButton.contentTintColor = fgColor;
         }
     }
+    [self layoutSubcontrols];
 }
 
 - (void)applyTexts:(const mw_texts_t *)texts {
     if (!texts) return;
     self.extractLabel = [NSString stringWithUTF8String:texts->relay_extract ?: "Extract Current Page"];
+    self.extractShortLabel = [NSString stringWithUTF8String:texts->relay_extract_short ?: "Extract"];
     self.extractingLabel = [NSString stringWithUTF8String:texts->relay_extracting ?: "Extracting\xE2\x80\xA6"];
-    self.cookieButton.toolTip = [NSString stringWithUTF8String:texts->relay_import_cookies ?: "Import Cookies\xE2\x80\xA6"];
+    self.importCookiesLabel = [NSString stringWithUTF8String:texts->relay_import_cookies ?: "Import Chrome Cookies\xE2\x80\xA6"];
+    self.openExternalLabel = [NSString stringWithUTF8String:texts->relay_open_external ?: "Open in System Browser"];
+    self.backButton.toolTip = [NSString stringWithUTF8String:texts->relay_back ?: "Back"];
+    self.forwardButton.toolTip = [NSString stringWithUTF8String:texts->relay_forward ?: "Forward"];
+    self.reloadButton.toolTip = [NSString stringWithUTF8String:texts->relay_reload ?: "Reload"];
+    self.moreButton.toolTip = [NSString stringWithUTF8String:texts->relay_more ?: "More Actions"];
     self.closeButton.toolTip = [NSString stringWithUTF8String:texts->relay_close ?: "Close Browser Pane"];
     [self updateExtractButtonState];
 }
@@ -1318,7 +1542,8 @@ static NSString * const MWRelayFitProbeJS =
     self.currentIntent = (intent.length > 0) ? [intent copy] : @"browse";
     if (url && [self isAllowedWebURL:url]) {
         self.loading = YES;
-        self.urlField.stringValue = url.absoluteString ?: @"";
+        self.fullURLString = url.absoluteString ?: @"";
+        [self refreshURLDisplay];
         self.activeNavigation = [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
         [self emitRelayState:@"navigating" url:url.absoluteString closeReason:nil error:nil];
     } else {
@@ -1336,12 +1561,14 @@ static NSString * const MWRelayFitProbeJS =
     self.currentOperationId = @"";
     self.currentIntent = @"browse";
     self.activeNavigation = nil;
+    self.urlEditing = NO;
+    self.fullURLString = @"";
     if (@available(macOS 11.0, *)) {
         self.webView.pageZoom = 1.0;
     }
     [self.webView stopLoading];
     [self.webView loadHTMLString:@"" baseURL:nil];
-    self.urlField.stringValue = @"";
+    [self refreshURLDisplay];
     [self updateExtractButtonState];
 }
 
@@ -1361,7 +1588,8 @@ static NSString * const MWRelayFitProbeJS =
     self.backButton.enabled = self.webView.canGoBack;
     self.forwardButton.enabled = self.webView.canGoForward;
     if ([self isAllowedWebURL:self.webView.URL]) {
-        self.urlField.stringValue = self.webView.URL.absoluteString ?: @"";
+        self.fullURLString = self.webView.URL.absoluteString ?: @"";
+        [self refreshURLDisplay];
     }
     [self updateExtractButtonState];
 }
@@ -1370,6 +1598,39 @@ static NSString * const MWRelayFitProbeJS =
 - (void)goForward:(id)sender { (void)sender; [self.webView goForward]; }
 - (void)reloadPage:(id)sender { (void)sender; [self.webView reload]; }
 - (void)closePane:(id)sender { (void)sender; [self.owner closeRelayPaneWithReason:@"user"]; }
+
+- (void)openMoreMenu:(id)sender {
+    (void)sender;
+    NSMenu *menu = [[NSMenu alloc] init];
+    menu.autoenablesItems = NO;
+
+    NSString *cookieTitle = self.importCookiesLabel.length > 0 ? self.importCookiesLabel : @"Import Chrome Cookies\u2026";
+    NSMenuItem *cookieItem = [[NSMenuItem alloc] initWithTitle:cookieTitle action:@selector(importCookies:) keyEquivalent:@""];
+    cookieItem.target = self;
+    cookieItem.enabled = YES;
+    if (@available(macOS 11.0, *)) {
+        cookieItem.image = [NSImage imageWithSystemSymbolName:@"key.horizontal" accessibilityDescription:cookieTitle];
+    }
+    [menu addItem:cookieItem];
+
+    NSString *extTitle = self.openExternalLabel.length > 0 ? self.openExternalLabel : @"Open in System Browser";
+    NSMenuItem *extItem = [[NSMenuItem alloc] initWithTitle:extTitle action:@selector(openInSystemBrowser:) keyEquivalent:@""];
+    extItem.target = self;
+    extItem.enabled = [self isAllowedWebURL:self.webView.URL];
+    if (@available(macOS 11.0, *)) {
+        extItem.image = [NSImage imageWithSystemSymbolName:@"arrow.up.right.square" accessibilityDescription:extTitle];
+    }
+    [menu addItem:extItem];
+
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:self.moreButton];
+}
+
+- (void)openInSystemBrowser:(id)sender {
+    (void)sender;
+    NSURL *u = self.webView.URL;
+    if (![self isAllowedWebURL:u]) return;
+    [[NSWorkspace sharedWorkspace] openURL:u];
+}
 
 - (void)importCookies:(id)sender {
     (void)sender;
@@ -1389,6 +1650,11 @@ static NSString * const MWRelayFitProbeJS =
     if (![self isAllowedWebURL:u]) {
         return;
     }
+    self.fullURLString = u.absoluteString ?: raw;
+    self.urlEditing = NO;
+    [self updateURLBoxAppearance];
+    [self refreshURLDisplay];
+    [self.owner.window makeFirstResponder:self.webView];
     [self.webView loadRequest:[NSURLRequest requestWithURL:u]];
 }
 
@@ -3018,12 +3284,14 @@ static void persist_apple_language(const char *locale_tag) {
 
     NSRect frame = NSMakeRect(0, 0, (CGFloat)w, (CGFloat)h);
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                              NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+                              NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
+                              NSWindowStyleMaskFullSizeContentView;
     self.window = [[NSWindow alloc] initWithContentRect:frame
                                               styleMask:style
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
     self.window.title = @"Markitai";
+    self.window.titleVisibility = NSWindowTitleHidden;
     self.window.minSize = NSMakeSize(MW_MIN_WIDTH, MW_MIN_HEIGHT);
     self.window.backgroundColor = [self defaultBackgroundColor];
     self.window.titlebarAppearsTransparent = YES;
@@ -3076,6 +3344,7 @@ static void persist_apple_language(const char *locale_tag) {
     [sv addSubview:wv];
     self.splitView = sv;
     MWRootView *root = [[MWRootView alloc] initWithFrame:self.window.contentView.bounds splitView:sv];
+    [root setWindowTitle:self.window.title];
     self.rootView = root;
     self.window.contentView = root;
     [self.window makeKeyAndOrderFront:nil];
@@ -3138,7 +3407,9 @@ static void persist_apple_language(const char *locale_tag) {
         NSString *raw = self.webView.title ?: @"";
         char title[512];
         mw_window_title(raw.UTF8String, title, sizeof(title));
-        self.window.title = [NSString stringWithUTF8String:title];
+        NSString *nextTitle = [NSString stringWithUTF8String:title];
+        self.window.title = nextTitle;
+        [self.rootView setWindowTitle:nextTitle];
     }
 }
 
@@ -4060,6 +4331,26 @@ typedef enum {
             return NSTerminateCancel;
     }
     return NSTerminateNow;
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    (void)notification;
+    [self.rootView setWindowActive:YES];
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    [self.rootView setWindowActive:NO];
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+    (void)notification;
+    [self.rootView setNeedsLayout:YES];
+}
+
+- (void)windowDidExitFullScreen:(NSNotification *)notification {
+    (void)notification;
+    [self.rootView setNeedsLayout:YES];
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {

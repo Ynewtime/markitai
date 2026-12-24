@@ -30,8 +30,10 @@ test("Download lists Markdown, PDF…, JSON, the zip and the file list, in that 
   assert.match(peek, /formats\(act, "menu"\)/);
 });
 
-test("\"⋯\" holds Copy Markdown, the page, Re-convert… and Delete, in groups; JSON, Enhance and Run again are gone", () => {
-  order(peek, ['group: "download"', 'key: "copy"', 'key: "page"', 'group: "again"']);
+test("\"⋯\" holds the page, Re-convert… and Delete in groups without duplicating Copy Markdown; JSON, Enhance and Run again are gone", () => {
+  order(peek, ['group: "download"', 'key: "page"', 'group: "again"']);
+  assert.ok(!peek.includes('key: "copy"'), "Peek ⋯ menu must not duplicate MarkdownView's Copy Markdown button");
+  assert.ok(!peek.includes('tab !== "compare"'), "Peek ⋯ menu keeps Open the page at a stable slot across all tabs");
   for (const gone of ['key: "json"', 'key: "enhance"', 'key: "again"', "t.runAgain", "t.enhance", "downloadAs"]) {
     assert.ok(!inspector.includes(gone) && !peek.includes(gone), gone);
   }

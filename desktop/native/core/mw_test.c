@@ -835,6 +835,16 @@ TEST(update_sums_and_version_validation) {
         assert(t->update_err_mount && t->update_err_mount[0]);
         assert(t->update_err_verify && t->update_err_verify[0]);
         assert(t->update_err_install && t->update_err_install[0]);
+        assert(t->relay_extract && t->relay_extract[0]);
+        assert(t->relay_extract_short && t->relay_extract_short[0]);
+        assert(t->relay_extracting && t->relay_extracting[0]);
+        assert(t->relay_import_cookies && t->relay_import_cookies[0]);
+        assert(t->relay_close && t->relay_close[0]);
+        assert(t->relay_back && t->relay_back[0]);
+        assert(t->relay_forward && t->relay_forward[0]);
+        assert(t->relay_reload && t->relay_reload[0]);
+        assert(t->relay_more && t->relay_more[0]);
+        assert(t->relay_open_external && t->relay_open_external[0]);
     }
 }
 

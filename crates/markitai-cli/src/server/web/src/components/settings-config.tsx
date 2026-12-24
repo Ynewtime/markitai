@@ -27,7 +27,7 @@ import type { BrowserAttachMode, BrowserSettingsStatus, ConfigDocument } from ".
 import type { Dict } from "../i18n/index.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { buildBookmarkletHref, buildBookmarkletHtml, isDesktopRelayAvailable, openDesktopRelay } from "../lib/page-capture.ts";
-import { clearRelaySessionCookies, listRelaySessionCookies, removeRelayDomain, type RelayCookieDomain } from "../lib/relay-session.ts";
+import { clearRelaySessionCookies, listRelaySessionCookies, removeRelayDomain, type OpenWebPageMode, type RelayCookieDomain } from "../lib/relay-session.ts";
 import { compareLines, foldRows } from "../lib/diff.ts";
 import { jsonProblem } from "../lib/config-text.ts";
 import { shortenPath } from "../lib/format.ts";
@@ -360,6 +360,8 @@ export function ConfigSettings({
   updateCheck: updateCheckAction = null,
   relayDomains = [],
   onRelayDomainsChange,
+  openWebPageMode = "in_app",
+  onOpenWebPageModeChange,
   onOpenCookieImport,
   describe,
   onSaved,
@@ -378,6 +380,9 @@ export function ConfigSettings({
   /** Domains configured to reuse the macOS desktop built-in browser persistent session. */
   relayDomains?: readonly string[];
   onRelayDomainsChange?: (domains: string[]) => void;
+  /** Where source links and Compare's "Open the page" open in macOS Desktop. */
+  openWebPageMode?: OpenWebPageMode;
+  onOpenWebPageModeChange?: (mode: OpenWebPageMode) => void;
   onOpenCookieImport?: (domain?: string) => void;
   describe: (error: unknown) => { text: string; detail: string };
   onSaved: () => void;
@@ -1639,7 +1644,35 @@ export function ConfigSettings({
               </>
             )}
             {desktopRelay && (
-              <div class="setting config-relay-session">
+              <>
+                {onOpenWebPageModeChange && (
+                  <div class="setting">
+                    <div class="setting-copy">
+                      <h3>{t.configOpenWebPageTitle}</h3>
+                      <p>{t.configOpenWebPageDesc}</p>
+                    </div>
+                    <div class="choice" role="radiogroup" aria-label={t.configOpenWebPageTitle}>
+                      {(
+                        [
+                          ["in_app", t.configOpenWebPageInApp],
+                          ["system", t.configOpenWebPageSystem],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          role="radio"
+                          aria-checked={openWebPageMode === mode}
+                          class={openWebPageMode === mode ? "is-on" : undefined}
+                          onClick={() => onOpenWebPageModeChange(mode)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div class="setting config-relay-session">
                 <div class="config-browser-attach-head">
                   <div class="setting-copy">
                     <h3>{t.configRelaySessionTitle}</h3>
@@ -1681,7 +1714,8 @@ export function ConfigSettings({
                     ))}
                   </ul>
                 )}
-              </div>
+                </div>
+              </>
             )}
             <div class="setting">
               <div class="setting-copy">

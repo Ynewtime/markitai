@@ -722,6 +722,10 @@ export const en = {
   cookieImportErrKeychainMissing: "Could not find this browser's Safe Storage key in macOS Keychain.",
   cookieImportErrPermission: "Permission denied reading this browser's Cookies database. Grant Full Disk Access in System Settings and retry.",
   cookieImportErrGeneric: "Could not import cookies from this browser profile.",
+  configOpenWebPageTitle: "Open web pages in",
+  configOpenWebPageDesc: "Default destination when opening source links or Compare's original page. Hold Cmd or Ctrl while clicking to use the system browser temporarily.",
+  configOpenWebPageInApp: "Markitai side pane",
+  configOpenWebPageSystem: "System browser",
   configRelaySessionTitle: "Built-in browser persistent session & cookies",
   configRelaySessionDesc: "Sign in or pass verification once in the right-side browser pane, or import site cookies from Chrome. Future conversions of those sites reuse the same persistent session automatically.",
   configRelaySessionImportBtn: "Import Chrome cookies…",
@@ -1032,6 +1036,8 @@ export const en = {
 
   // round 11: deleting several, access levels, Edit config
   selectMode: "Select",
+  selectModeEnter: "Select items",
+  selectModeExit: "Exit selection",
   selectBusy: "Converting · can be deleted when it finishes",
   selectionAria: "Selected conversions",
   selectedCount: (n: number) => `${n} selected`,

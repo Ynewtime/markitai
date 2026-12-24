@@ -81,7 +81,7 @@ test("submission headers agree with the box, folded or filtered, and converting 
   assert.equal(checkState(checkable(submissions(jobs, items, "all", "nothing matches")), new Set()), "locked");
 });
 
-test("the box is a labelled checkbox at the head of the filter row, over the rows' boxes", () => {
+test("the selection toggle and select-all checkbox align vertically in the task header gutter", () => {
   const list = readFileSync(new URL("../components/conversion-list.tsx", import.meta.url), "utf8");
   const page = readFileSync(new URL("../components/conversions-page.tsx", import.meta.url), "utf8");
   const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8");
@@ -89,13 +89,16 @@ test("the box is a labelled checkbox at the head of the filter row, over the row
   assert.match(list, /role="checkbox"/);
   assert.match(list, /aria-checked=\{state === "mixed" \? "mixed" : state === "on"\}/);
   assert.match(list, /aria-label=\{t\.selectAllListed\}/);
-  // first in the toolbar, before the name filter, and only while rows show boxes
-  const toolbar = page.slice(page.indexOf('"toolbar'));
-  assert.ok(toolbar.indexOf("<SelectAll") < toolbar.indexOf('class="search"'));
-  assert.match(page, /\{selecting && <SelectAll /);
-  // the same 8px inset as the rows' boxes
+  // Select toggle & SelectAll live inside the column header gutter right before the Task column label.
+  const cols = page.slice(page.indexOf('"conv-cols'));
+  assert.ok(cols.indexOf("<SelectAll") >= 0 && cols.indexOf("<SelectAll") < cols.indexOf("conv-col-name"));
+  assert.ok(cols.indexOf("col-select-toggle") >= 0 && cols.indexOf("col-select-toggle") < cols.indexOf("conv-col-name"));
+  assert.ok(!page.includes("select-mode-btn"), "toolbar no longer renders a separate phone-only Select button");
+  // Column header and rows share the same 8px inset and centered column tracks.
   assert.match(block(".row"), /padding: 0 8px;/);
-  assert.match(block(".toolbar .select-all"), /margin-left: 8px;/);
+  assert.match(block(".conv-cols"), /padding: 0 8px;/);
+  assert.match(block(".conv-cols .select-all"), /justify-self: center;/);
+  assert.match(block(".row-check"), /justify-self: center;/);
   for (const dict of [en, zh, ja]) assert.ok(dict.selectAllListed.length > 0);
   assert.equal(zh.selectAllListed, "全选列表中的任务");
 });

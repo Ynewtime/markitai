@@ -45,7 +45,8 @@ import { hasUnsaved } from "./lib/unsaved.ts";
 import { checkText, checkTitle, notesFor } from "./lib/update.ts";
 import { hasDesktopUpdateBridge, resolveDesktopUpdateEvent, triggerDesktopCheck, triggerDesktopInstall, triggerDesktopRestart } from "./lib/desktop-update.ts";
 import { focusDesktopWindow, isDesktopRelayAvailable, openDesktopRelay, packageCapturedHtml, parseCapturePayload } from "./lib/page-capture.ts";
-import { addRelayDomains, extractBaseDomain, loadDesktopPrefs, readRelayDomains, shouldUseBrowserRetry, silentRelayCapture } from "./lib/relay-session.ts";
+import { addRelayDomains, extractBaseDomain, loadDesktopPrefs, readOpenWebPageMode, readRelayDomains, shouldUseBrowserRetry, silentRelayCapture, writeOpenWebPageMode, type OpenWebPageMode } from "./lib/relay-session.ts";
+import { dispatchSourcePageOpen } from "./lib/source-navigation.ts";
 import {
   classifyInPlaceTerminal,
   createRelayOperationCoordinator,
@@ -421,7 +422,7 @@ export function App() {
   const [only, setOnly] = useState<string[] | null>(() => (location.pathname === "/jobs" ? entryOnly(listEntry()) : null));
   const onlyRef = useRef(only);
   onlyRef.current = only;
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState<Set<string>>(() => new Set());
   const mark = (key: string, on: boolean) =>
     setBusy((previous) => {
@@ -472,12 +473,20 @@ export function App() {
   const [relayDomains, setRelayDomains] = useState<string[]>(readRelayDomains);
   const relayDomainsRef = useRef(relayDomains);
   relayDomainsRef.current = relayDomains;
+  const [openWebPageMode, setOpenWebPageMode] = useState<OpenWebPageMode>(readOpenWebPageMode);
+  const openWebPageModeRef = useRef(openWebPageMode);
+  openWebPageModeRef.current = openWebPageMode;
+  const updateOpenWebPageMode = useCallback((mode: OpenWebPageMode) => {
+    setOpenWebPageMode(mode);
+    writeOpenWebPageMode(mode);
+  }, []);
   useEffect(() => {
     if (!isDesktopRelayAvailable()) return;
     let active = true;
     void loadDesktopPrefs().then((prefs) => {
       if (!active || !prefs.ok) return;
       setRelayDomains(prefs.relayDomains);
+      setOpenWebPageMode(prefs.openWebPageMode);
     });
     return () => {
       active = false;
@@ -1196,6 +1205,19 @@ export function App() {
       const browse = relayCoord.current.openBrowse(url);
       openDesktopRelay(browse.url, browse.operationId, "browse");
     },
+    openSourcePage: (url: string, event?: MouseEvent) => {
+      dispatchSourcePageOpen(
+        url,
+        openWebPageModeRef.current,
+        {
+          openInApp: (safeUrl) => {
+            const browse = relayCoord.current.openBrowse(safeUrl);
+            openDesktopRelay(browse.url, browse.operationId, "browse");
+          },
+        },
+        event,
+      );
+    },
     openCookieImport: (domain?: string) => {
       setCookieImport({ domain });
     },
@@ -1801,7 +1823,7 @@ export function App() {
         mode={listState.mode}
         filter={filter}
         query={query}
-        collapsed={collapsedGroups}
+        expanded={expandedGroups}
         ctx={ctx}
         itemActions={itemActions}
         jobActions={jobActions}
@@ -1819,27 +1841,27 @@ export function App() {
           onRetry: () => void retryItems(conversions.items, "all:retry"),
           onZip: () => downloadArchive("/api/history/archive", "markitai-all.zip"),
         }}
-        onSelect={(key) => updateList({ selected: key, mode: key === null ? OPEN_MODE : listState.mode })}
+        onSelect={(key, _from, nextMode) => updateList({ selected: key, mode: key === null ? OPEN_MODE : (nextMode ?? listState.mode) })}
         onMode={(mode) => updateList({ selected, mode })}
         onNewConversion={() => navigate({ view: "convert" })}
         onCopied={() => note({ tone: "success", text: dicts[localeRef.current].copied })}
         onFilter={setFilter}
         onQuery={setQuery}
         onToggleGroup={(jobId, open) =>
-          setCollapsedGroups((previous) => {
+          setExpandedGroups((previous) => {
             const next = new Set(previous);
-            const shouldOpen = open ?? next.has(jobId);
-            if (shouldOpen) next.delete(jobId);
-            else next.add(jobId);
+            const shouldOpen = open ?? !next.has(jobId);
+            if (shouldOpen) next.add(jobId);
+            else next.delete(jobId);
             return next;
           })
         }
         onToggleAllGroups={(jobIds, open) =>
-          setCollapsedGroups((previous) => {
+          setExpandedGroups((previous) => {
             const next = new Set(previous);
             for (const id of jobIds) {
-              if (open) next.delete(id);
-              else next.add(id);
+              if (open) next.add(id);
+              else next.delete(id);
             }
             return next;
           })
@@ -1953,6 +1975,8 @@ export function App() {
               clipInbox={role === "admin" && features?.clip_inbox === true}
               relayDomains={relayDomains}
               onRelayDomainsChange={setRelayDomains}
+              openWebPageMode={openWebPageMode}
+              onOpenWebPageModeChange={updateOpenWebPageMode}
               onOpenCookieImport={(domain) => setCookieImport({ domain })}
               updateCheck={
                 role !== "admin"

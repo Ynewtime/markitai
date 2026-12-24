@@ -57,6 +57,7 @@ export interface ItemActionsApi {
   openModels(): void;
   openConfig?: () => void;
   openRelay?: (url: string, item?: SessionItem) => void;
+  openSourcePage?: (url: string, event?: MouseEvent) => void;
   openCookieImport?: (domain?: string) => void;
 }
 
@@ -715,7 +716,13 @@ export function ItemInspector({
               <dt>{t.factSource}</dt>
               <dd>
                 {url ? (
-                  <a class="text-link fact-link" href={url} target="_blank" rel="noopener noreferrer">
+                  <a
+                    class="text-link fact-link"
+                    href={url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(event) => actions.openSourcePage?.(url, event)}
+                  >
                     {readable(url)}
                     <span class="sr-only"> {t.opensNewTab}</span>
                   </a>

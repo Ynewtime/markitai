@@ -6,7 +6,7 @@
 // gives way to a top bar and a bottom tab bar.
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { commitLabel, type VersionLine } from "../lib/build.ts";
+import type { VersionLine } from "../lib/build.ts";
 import type { Dict } from "../i18n/index.ts";
 import { browserPlatform, isMacPlatform, isSidebarShortcut, isTypingTarget, sidebarShortcut } from "../lib/keys.ts";
 import { ownClick, routePath, type Route, type Section } from "../lib/route.ts";
@@ -221,7 +221,7 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
               onNavigate({ view: "convert" });
             }}
           >
-            <Logo size={26} />
+            <Logo size={22} />
             <span class="brand-name">Markitai</span>
           </a>
           {updateEntry?.("sidebar")}
@@ -240,9 +240,9 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
           {sections.map((entry) => settingsLink(entry, SECTION_ICONS[entry], sectionLabels[entry]))}
         </nav>
         <div class="sidebar-foot">
-          {/* The version sits beside Docs, the commit beside GitHub. */}
+          {/* Keep the sidebar footer calm: version beside Docs (full commit & build info in its tooltip), plain GitHub link below. */}
           <External href={docsUrl} label={t.docsLabel} icon="BookOpen" note={t.opensNewTab} tag={version?.parts.version ?? null} tagTitle={version ? t.buildTitle(version.parts) : undefined} />
-          <External href={sourceUrl} label="GitHub" icon="GithubLogo" note={t.opensNewTab} tag={version ? commitLabel(version) : null} tagTitle={version ? t.buildTitle(version.parts) : undefined} />
+          <External href={sourceUrl} label="GitHub" icon="GithubLogo" note={t.opensNewTab} />
         </div>
       </aside>
       <div class="main-col">
@@ -258,7 +258,7 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
               onNavigate({ view: "convert" });
             }}
           >
-            <Logo size={26} />
+            <Logo size={22} />
             <span class="brand-name">Markitai</span>
           </a>
           {/* Docs and GitHub are links, not settings: two quiet icons at the bar's end */}

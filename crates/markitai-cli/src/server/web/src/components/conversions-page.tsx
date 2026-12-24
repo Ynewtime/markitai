@@ -20,7 +20,7 @@ import { ConfirmPopover } from "./confirm-popover.tsx";
 import { ContextMenu } from "./context-menu.tsx";
 import { ConfirmDialog } from "../ui/confirm-dialog.tsx";
 import { ConversionList, rowId, SelectAll } from "./conversion-list.tsx";
-import { Icon } from "./icons.tsx";
+import { Icon, SelectModeIcon } from "./icons.tsx";
 import { ItemInspector, itemActs, JobInspector, jobActs, Overview, stopAct, type ActSet, type InspectorContext, type ItemActionsApi, type JobActionsApi } from "./inspector.tsx";
 import type { IconName } from "./icon-paths.ts";
 import { Peek, type PeekTab } from "./peek.tsx";
@@ -52,7 +52,8 @@ export interface ConversionsPageProps {
   mode: PaneMode;
   filter: Filter;
   query: string;
-  collapsed: ReadonlySet<string>;
+  /** Batch jobIds currently expanded (all batches default to collapsed). */
+  expanded: ReadonlySet<string>;
   ctx: InspectorContext;
   itemActions: ItemActionsApi;
   jobActions: JobActionsApi;
@@ -61,7 +62,7 @@ export interface ConversionsPageProps {
   compareAvailable: boolean;
   originalCapture?: boolean;
   supervised: boolean;
-  onSelect: (key: string | null, from?: "pointer" | "keyboard") => void;
+  onSelect: (key: string | null, from?: "pointer" | "keyboard", mode?: PaneMode) => void;
   onMode: (mode: PaneMode) => void;
   onNewConversion: () => void;
   onFilter: (filter: Filter) => void;
@@ -96,7 +97,7 @@ function summaryText(t: Dict, items: SessionItem[]): string {
 const TAB_MODE: Record<PeekTab, PaneMode> = { details: "inspector", preview: "preview", compare: "compare", files: "files" };
 
 export function ConversionsPage(props: ConversionsPageProps) {
-  const { t, locale, phone, jobs, items, loaded, selected, mode, filter, query, collapsed, ctx } = props;
+  const { t, locale, phone, jobs, items, loaded, selected, mode, filter, query, expanded, ctx } = props;
   const onlySet = useMemo(() => (props.only === null ? null : new Set(props.only)), [props.only]);
   // The bar counts the narrowed items still there (a deleted one drops out).
   const onlyLeft = useMemo(() => (onlySet === null ? 0 : items.filter((item) => onlySet.has(item.key)).length), [onlySet, items]);
@@ -124,7 +125,8 @@ export function ConversionsPage(props: ConversionsPageProps) {
     setCtxMenu({ key, x: event.clientX, y: event.clientY });
   }, []);
   const groupIds = useMemo(() => list.filter(isGroup).map((submission) => submission.job.jobId), [list]);
-  const allGroupsExpanded = groupIds.length > 0 && groupIds.every((id) => !collapsed.has(id));
+  const collapsed = useMemo(() => new Set(groupIds.filter((id) => !expanded.has(id))), [groupIds, expanded]);
+  const allGroupsExpanded = groupIds.length > 0 && groupIds.every((id) => expanded.has(id));
   const order = useMemo(() => itemOrder(list), [list]);
   const tally = useMemo(() => counts(items), [items]);
   const kinds = useMemo(() => groupNotices(items.flatMap((item) => noticeEntries(item))).length, [items]);
@@ -167,7 +169,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
   const [selectMode, setSelectMode] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const deleteButton = useRef<HTMLButtonElement>(null);
-  const selecting = !phone || selectMode;
+  const selecting = selectMode;
   const listed = useMemo(() => checkable(list), [list]);
   const chosen = useMemo(() => listed.filter((item) => checked.has(item.key)), [listed, checked]);
   // Keys of items that are gone (deleted, or retried into running) drop out.
@@ -176,9 +178,6 @@ export function ConversionsPage(props: ConversionsPageProps) {
     const live = new Set(items.filter(deletable).map((item) => item.key));
     if ([...checked].some((key) => !live.has(key))) setChecked(new Set([...checked].filter((key) => live.has(key))));
   }, [items]);
-  useEffect(() => {
-    if (!phone) setSelectMode(false);
-  }, [phone]);
   const check = (keys: string[], on: boolean) =>
     setChecked((previous) => {
       const next = new Set(previous);
@@ -201,7 +200,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
     const { jobIds, singles } = planBatchDelete(items, snapshot);
     const result = await props.onDeleteMany(jobIds, singles);
     setChecked((previous) => remainingChecked(previous, result.deletedKeys));
-    if (phone && result.failed.length === 0) setSelectMode(false);
+    if (result.failed.length === 0) setSelectMode(false);
     return true;
   };
 
@@ -231,7 +230,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
       item={selectedItem}
       title={selectedItem ? selectedItem.name : selectedJob ? submissionLabel(selectedJob, jobItems, props.labelWords) : t.overviewTitle}
       createdAt={selectedItem ? (jobs[selectedItem.jobId]?.createdAt ?? null) : null}
-      position={selectedItem ? { index: Math.max(0, position), total: order.length } : null}
+      position={selectedItem && position >= 0 ? { index: position, total: order.length } : null}
       tab={tab}
       phone={phone}
       compareAvailable={props.compareAvailable}
@@ -242,6 +241,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
       onDownloadAll={selectedItem ? props.downloadAll(selectedItem) : null}
       acts={acts()}
       url={url}
+      onOpenSourcePage={props.itemActions.openSourcePage}
       failure={
         ctx.failure && [selectedItem?.key, `job:${selectedJob?.jobId ?? selectedItem?.jobId ?? ""}`].includes(ctx.failure.key) ? ctx.failure : null
       }
@@ -295,7 +295,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
           label: t.peekDetails,
           icon: "Info",
           group: "view",
-          run: () => props.onSelect(key, "pointer"),
+          run: () => props.onSelect(key, "pointer", "inspector"),
         },
         ...(props.onRenameGroup
           ? [
@@ -376,7 +376,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
         label: t.peekDetails,
         icon: "Info",
         group: "view",
-        run: () => props.onSelect(item.key, "pointer"),
+        run: () => props.onSelect(item.key, "pointer", "inspector"),
       },
       ...(httpUrl
         ? [
@@ -385,6 +385,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
               label: t.openPage,
               icon: "ArrowSquareOut" as const,
               href: httpUrl,
+              onClick: (event: MouseEvent) => props.itemActions.openSourcePage?.(httpUrl, event),
               hint: t.opensNewTab,
               group: "view",
               run: () => undefined,
@@ -490,7 +491,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
             </button>
           )}
           <div class="head-actions">
-            <button type="button" class="btn" onClick={props.onNewConversion}>
+            <button type="button" class="btn btn-primary" onClick={props.onNewConversion}>
               <Icon name="Plus" size={14} />
               {t.newConversion}
             </button>
@@ -508,9 +509,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
           </div>
         </header>
         {items.length > 0 && (
-          <div class={selecting ? "toolbar has-select-all" : "toolbar"}>
-            {/* Over the rows' boxes: everything the filters list. */}
-            {selecting && <SelectAll t={t} state={checkState(listed, checked)} onToggle={() => setChecked(toggleAll(list, checked))} />}
+          <div class="toolbar">
             <label class="search">
               <Icon name="MagnifyingGlass" size={14} />
               <input type="search" value={query} placeholder={t.filterByName} aria-label={t.filterAria} onInput={(event) => props.onQuery(event.currentTarget.value)} />
@@ -526,19 +525,12 @@ export function ConversionsPage(props: ConversionsPageProps) {
             {groupIds.length > 0 && (
               <button
                 type="button"
-                class="toolbar-toggle-groups"
+                class="icon-btn toolbar-toggle-groups"
                 title={allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}
                 aria-label={allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}
                 onClick={() => props.onToggleAllGroups(groupIds, !allGroupsExpanded)}
               >
-                <Icon name={allGroupsExpanded ? "ArrowsInSimple" : "ArrowsOutSimple"} size={13} />
-                <span>{allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}</span>
-              </button>
-            )}
-            {/* Phones check rows in Select mode; wide screens always show the boxes. */}
-            {phone && listed.length > 0 && (
-              <button type="button" class="btn select-mode-btn" aria-pressed={selectMode} onClick={() => (selectMode ? leaveSelect() : setSelectMode(true))}>
-                {selectMode ? t.done : t.selectMode}
+                <Icon name={allGroupsExpanded ? "ArrowsInSimple" : "ArrowsOutSimple"} size={15} />
               </button>
             )}
           </div>
@@ -555,8 +547,34 @@ export function ConversionsPage(props: ConversionsPageProps) {
         )}
         {hasCols && (
           <div class={selecting ? "conv-cols has-check" : "conv-cols"}>
-            {selecting && <span aria-hidden="true" />}
-            <span aria-hidden="true" />
+            {selecting ? (
+              <>
+                <SelectAll t={t} state={checkState(listed, checked)} onToggle={() => setChecked(toggleAll(list, checked))} />
+                <button
+                  type="button"
+                  class="col-select-toggle is-active"
+                  aria-label={t.selectModeExit}
+                  aria-pressed={true}
+                  title={t.selectModeExit}
+                  onClick={leaveSelect}
+                >
+                  <Icon name="X" size={13} />
+                </button>
+              </>
+            ) : listed.length > 0 ? (
+              <button
+                type="button"
+                class="col-select-toggle"
+                aria-label={t.selectModeEnter}
+                aria-pressed={false}
+                title={t.selectModeEnter}
+                onClick={() => setSelectMode(true)}
+              >
+                <SelectModeIcon size={14} />
+              </button>
+            ) : (
+              <span aria-hidden="true" />
+            )}
             <span class="conv-col-name">{t.colTask}</span>
             <button
               type="button"
@@ -614,10 +632,11 @@ export function ConversionsPage(props: ConversionsPageProps) {
               renameRequest={renameRequest}
               checked={checked}
               selecting={selecting}
-              tapChecks={phone && selectMode}
+              tapChecks={selectMode}
               onCheck={check}
               onCheckAll={checkAll}
               onClearChecks={clearChecks}
+              onExitSelect={leaveSelect}
               onDeleteChecked={() => chosen.length > 0 && setConfirming(true)}
               onRenameGroup={props.onRenameGroup}
             />
@@ -634,6 +653,9 @@ export function ConversionsPage(props: ConversionsPageProps) {
               )}
               <button type="button" class="select-link" disabled={chosen.length === 0} onClick={clearChecks}>
                 {t.clearSelection}
+              </button>
+              <button type="button" class="select-link" onClick={leaveSelect}>
+                {t.done}
               </button>
               <button
                 type="button"
@@ -706,6 +728,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
           actions={ctxMenuContent.actions}
           danger={ctxMenuContent.danger}
           onClose={closeCtxMenu}
+          returnFocusTo={() => document.getElementById(rowId(ctxMenu.key))}
         />
       )}
       {ctxDelete && (
