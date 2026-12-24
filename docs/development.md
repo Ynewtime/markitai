@@ -4,7 +4,7 @@ website: false
 
 # Development
 
-Read [AGENTS.md](../AGENTS.md) and check `git status --short --branch` before working. Between releases `Cargo.toml` carries a `-dev` suffix; releases are [one commit and a tag](ci.md#the-release-commit).
+Read [AGENTS.md](../AGENTS.md) and check `git status --short --branch` before working. Between releases `Cargo.toml` keeps the last released version; releases are [one commit and a tag](ci.md#the-release-commit).
 
 ## Toolchain floors
 
