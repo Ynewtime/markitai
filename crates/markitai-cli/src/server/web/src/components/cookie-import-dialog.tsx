@@ -138,10 +138,22 @@ export function CookieImportDialog({
     });
   };
 
-  const selectFiltered = () => {
+  const visibleDomains = useMemo(() => orderedSites.slice(0, 64).map((s) => s.domain), [orderedSites]);
+  const visibleSelectedCount = useMemo(
+    () => visibleDomains.filter((d) => selectedDomains.has(d)).length,
+    [visibleDomains, selectedDomains],
+  );
+  const allVisibleSelected = visibleDomains.length > 0 && visibleSelectedCount === visibleDomains.length;
+  const someVisibleSelected = visibleSelectedCount > 0 && !allVisibleSelected;
+
+  const toggleAllVisible = () => {
     setSelectedDomains((prev) => {
       const next = new Set(prev);
-      for (const s of orderedSites.slice(0, 64)) next.add(s.domain);
+      if (allVisibleSelected) {
+        for (const d of visibleDomains) next.delete(d);
+      } else {
+        for (const d of visibleDomains) next.add(d);
+      }
       return next;
     });
   };
@@ -252,31 +264,37 @@ export function CookieImportDialog({
             <section class="cookie-step" aria-labelledby="cookie-step-sites">
               <div class="cookie-step-head">
                 <h3 id="cookie-step-sites">{t.cookieImportStepSites}</h3>
-                {orderedSites.length > 0 && (
-                  <div class="cookie-site-quick">
-                    {siteQuery.trim() !== "" && (
-                      <button type="button" class="text-link" disabled={importing} onClick={selectFiltered}>
-                        {t.cookieImportSelectVisible}
-                      </button>
-                    )}
-                    {selectedDomains.size > 0 && (
-                      <button type="button" class="text-link" disabled={importing} onClick={clearSelected}>
-                        {t.cookieImportClearSelected}
-                      </button>
-                    )}
-                  </div>
+                {selectedDomains.size > 0 && (
+                  <button type="button" class="text-link" disabled={importing} onClick={clearSelected}>
+                    {t.cookieImportClearSelected}
+                  </button>
                 )}
               </div>
-              <label class="search cookie-site-search">
-                <Icon name="MagnifyingGlass" size={14} />
-                <input
-                  type="search"
-                  value={siteQuery}
-                  placeholder={t.cookieImportSearchPlaceholder}
-                  disabled={loadingSites || importing}
-                  onInput={(event) => setSiteQuery(event.currentTarget.value)}
-                />
-              </label>
+              <div class="cookie-site-toolbar">
+                <button
+                  type="button"
+                  role="checkbox"
+                  class={`row-check cookie-select-all is-${allVisibleSelected ? "on" : someVisibleSelected ? "mixed" : "off"}`}
+                  aria-checked={someVisibleSelected ? "mixed" : allVisibleSelected}
+                  aria-label={t.selectAll}
+                  title={t.selectAll}
+                  disabled={loadingSites || importing || visibleDomains.length === 0}
+                  onClick={toggleAllVisible}
+                >
+                  {allVisibleSelected && <Icon name="Check" size={11} />}
+                  {someVisibleSelected && <span class="check-dash" />}
+                </button>
+                <label class="search cookie-site-search">
+                  <input
+                    type="search"
+                    value={siteQuery}
+                    placeholder={t.cookieImportSearchPlaceholder}
+                    disabled={loadingSites || importing}
+                    onInput={(event) => setSiteQuery(event.currentTarget.value)}
+                  />
+                  <Icon name="MagnifyingGlass" size={14} />
+                </label>
+              </div>
               {loadingSites ? (
                 <p class="cookie-muted">{t.cookieImportLoadingSites}</p>
               ) : orderedSites.length === 0 ? (

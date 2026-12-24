@@ -4,18 +4,22 @@
 // Preview and Compare as tabs) over the list, or over the whole page at full
 // screen; on phones the window fills the screen. Dropping files
 // anywhere still converts; typing URLs is the Convert page's job.
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { RemoveManyResult } from "../hooks/use-conversions.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
-import { checkable, checkState, counts, deletable, FILTERS, isGroup, isJobKey, itemOrder, submissionLabel, submissions, toggleAll, type ConvJob, type Filter, type LabelWords } from "../lib/conversions.ts";
+import { checkable, checkState, counts, deletable, FILTERS, isFailed, isGroup, isJobKey, isStopped, itemOrder, sortSubmissions, submissionLabel, submissions, toggleAll, type ConvJob, type Filter, type LabelWords, type SortDir, type SortKey } from "../lib/conversions.ts";
 import { planBatchDelete, remainingChecked } from "../lib/delete-batch.ts";
+import { readable } from "../lib/format.ts";
 import { groupNotices, noticeEntries } from "../lib/notices.ts";
+import { isDesktopRelayAvailable } from "../lib/page-capture.ts";
+import { extractBaseDomain } from "../lib/relay-session.ts";
 import { listEntry, SUMMARY_ENTRY, type PaneMode } from "../lib/route.ts";
-import { waitingJobs, type SessionItem } from "../lib/session.ts";
-import { ActionMenu } from "./action-menu.tsx";
+import { canRetry, isPreviewable, waitingJobs, type SessionItem } from "../lib/session.ts";
+import { ActionMenu, type MenuAction } from "./action-menu.tsx";
 import { ConfirmPopover } from "./confirm-popover.tsx";
+import { ContextMenu } from "./context-menu.tsx";
 import { ConfirmDialog } from "../ui/confirm-dialog.tsx";
-import { ConversionList, SelectAll } from "./conversion-list.tsx";
+import { ConversionList, rowId, SelectAll } from "./conversion-list.tsx";
 import { Icon } from "./icons.tsx";
 import { ItemInspector, itemActs, JobInspector, jobActs, Overview, stopAct, type ActSet, type InspectorContext, type ItemActionsApi, type JobActionsApi } from "./inspector.tsx";
 import type { IconName } from "./icon-paths.ts";
@@ -96,7 +100,29 @@ export function ConversionsPage(props: ConversionsPageProps) {
   const onlySet = useMemo(() => (props.only === null ? null : new Set(props.only)), [props.only]);
   // The bar counts the narrowed items still there (a deleted one drops out).
   const onlyLeft = useMemo(() => (onlySet === null ? 0 : items.filter((item) => onlySet.has(item.key)).length), [onlySet, items]);
-  const list = useMemo(() => submissions(jobs, items, filter, query, onlySet), [jobs, items, filter, query, onlySet]);
+  const [sortKey, setSortKey] = useState<SortKey>("completed");
+  const [sortDir, setSortDir] = useState<SortDir>("desc");
+  const toggleSort = (next: SortKey) => {
+    if (sortKey === next) setSortDir((d) => (d === "desc" ? "asc" : "desc"));
+    else {
+      setSortKey(next);
+      setSortDir("desc");
+    }
+  };
+  const filteredList = useMemo(() => submissions(jobs, items, filter, query, onlySet), [jobs, items, filter, query, onlySet]);
+  const list = useMemo(() => sortSubmissions(filteredList, sortKey, sortDir), [filteredList, sortKey, sortDir]);
+
+  // ---- row right-click context menu + row-anchored delete confirmation
+  const [ctxMenu, setCtxMenu] = useState<{ key: string; x: number; y: number } | null>(null);
+  const [ctxDelete, setCtxDelete] = useState<
+    { kind: "item"; key: string; item: SessionItem } | { kind: "job"; key: string; job: ConvJob; items: SessionItem[] } | null
+  >(null);
+  const [renameRequest, setRenameRequest] = useState<{ jobId: string; seq: number } | null>(null);
+  const closeCtxMenu = useCallback(() => setCtxMenu(null), []);
+  const openRowContext = useCallback((key: string, event: MouseEvent) => {
+    setCtxDelete(null);
+    setCtxMenu({ key, x: event.clientX, y: event.clientY });
+  }, []);
   const groupIds = useMemo(() => list.filter(isGroup).map((submission) => submission.job.jobId), [list]);
   const allGroupsExpanded = groupIds.length > 0 && groupIds.every((id) => !collapsed.has(id));
   const order = useMemo(() => itemOrder(list), [list]);
@@ -243,6 +269,195 @@ export function ConversionsPage(props: ConversionsPageProps) {
     />
   );
 
+  const ctxMenuContent = useMemo(() => {
+    if (!ctxMenu) return null;
+    const key = ctxMenu.key;
+    if (isJobKey(key)) {
+      const jobId = key.slice(4);
+      const job = jobs[jobId];
+      if (!job) return null;
+      const members = items.filter((candidate) => candidate.jobId === jobId);
+      const open = !collapsed.has(jobId);
+      const running = job.status === "running";
+      const busy = ctx.busy.has(key);
+      const retryableN = members.filter((member) => (isFailed(member) || isStopped(member)) && canRetry(member)).length;
+      const waiting = members.some((member) => member.status === "queued" && member.operation === "convert");
+      const actions: MenuAction[] = [
+        {
+          key: "toggle",
+          label: open ? t.collapseGroup : t.expandGroup,
+          icon: open ? "ArrowsInSimple" : "ArrowsOutSimple",
+          group: "view",
+          run: () => props.onToggleGroup(jobId),
+        },
+        {
+          key: "details",
+          label: t.peekDetails,
+          icon: "Info",
+          group: "view",
+          run: () => props.onSelect(key, "pointer"),
+        },
+        ...(props.onRenameGroup
+          ? [
+              {
+                key: "rename",
+                label: t.renameBatch,
+                icon: "PencilSimple" as const,
+                group: "view",
+                run: () => setRenameRequest((prev) => ({ jobId, seq: (prev?.seq ?? 0) + 1 })),
+              },
+            ]
+          : []),
+        ...(retryableN > 0
+          ? [
+              {
+                key: "retry-failed",
+                label: t.retryFailedN(retryableN),
+                icon: "ArrowCounterClockwise" as const,
+                group: "acts",
+                disabled: busy,
+                run: () => props.jobActions.retryFailed(jobId),
+              },
+            ]
+          : []),
+        ...(!running
+          ? [
+              {
+                key: "zip",
+                label: t.downloadAllZip,
+                icon: "DownloadSimple" as const,
+                group: "acts",
+                run: () => props.jobActions.zip(jobId),
+              },
+            ]
+          : []),
+        ...(waiting && ctx.cancel
+          ? [
+              {
+                key: "stop",
+                label: t.stopRemaining,
+                icon: "Stop" as const,
+                group: "acts",
+                disabled: busy,
+                run: () => props.jobActions.stop(jobId),
+              },
+            ]
+          : []),
+      ];
+      const danger = !running
+        ? {
+            label: t.deleteAction,
+            run: () => setCtxDelete({ kind: "job", key, job, items: members }),
+          }
+        : null;
+      return { actions, danger };
+    }
+    const item = items.find((candidate) => candidate.key === key);
+    if (!item) return null;
+    const busy = ctx.busy.has(item.key);
+    const previewable = isPreviewable(item);
+    const retryable = canRetry(item);
+    const httpUrl = item.kind === "url" && /^https?:\/\//i.test(item.name) && !item.name.includes("REDACTED") ? item.name : null;
+    const canRelay = Boolean(httpUrl && isDesktopRelayAvailable() && props.itemActions.openRelay);
+    const actions: MenuAction[] = [
+      ...(previewable
+        ? [
+            {
+              key: "preview",
+              label: t.preview,
+              icon: "Eye" as const,
+              group: "view",
+              run: () => props.itemActions.preview(item),
+            },
+          ]
+        : []),
+      {
+        key: "details",
+        label: t.peekDetails,
+        icon: "Info",
+        group: "view",
+        run: () => props.onSelect(item.key, "pointer"),
+      },
+      ...(httpUrl
+        ? [
+            {
+              key: "open-page",
+              label: t.openPage,
+              icon: "ArrowSquareOut" as const,
+              href: httpUrl,
+              hint: t.opensNewTab,
+              group: "view",
+              run: () => undefined,
+            },
+          ]
+        : []),
+      ...(retryable
+        ? [
+            {
+              key: "retry",
+              label: t.contextRetry,
+              icon: "ArrowCounterClockwise" as const,
+              group: "retry",
+              disabled: busy,
+              run: () => props.itemActions.retry(item),
+            },
+          ]
+        : []),
+      ...(canRelay
+        ? [
+            {
+              key: "relay",
+              label: t.openRelayAction,
+              icon: "Globe" as const,
+              group: "retry",
+              run: () => props.itemActions.openRelay?.(httpUrl!),
+            },
+          ]
+        : []),
+      ...(canRelay && props.itemActions.openCookieImport
+        ? [
+            {
+              key: "cookie-import",
+              label: t.importCookiesAction,
+              icon: "Key" as const,
+              group: "retry",
+              run: () => props.itemActions.openCookieImport?.(extractBaseDomain(httpUrl!) ?? undefined),
+            },
+          ]
+        : []),
+      ...(item.status !== "running" && item.status !== "queued"
+        ? [
+            {
+              key: "reconvert",
+              label: t.reconvert,
+              icon: "Sliders" as const,
+              group: "retry",
+              disabled: busy,
+              run: () => props.itemActions.reconvert(item),
+            },
+          ]
+        : []),
+      ...(previewable && item.output
+        ? [
+            {
+              key: "download",
+              label: t.downloadMarkdown,
+              icon: "DownloadSimple" as const,
+              group: "export",
+              run: () => props.itemActions.download(item, item.output!),
+            },
+          ]
+        : []),
+    ];
+    const danger = deletable(item)
+      ? {
+          label: t.deleteAction,
+          run: () => setCtxDelete({ kind: "item", key: item.key, item }),
+        }
+      : null;
+    return { actions, danger };
+  }, [ctxMenu, jobs, items, collapsed, ctx.busy, ctx.cancel, t, props.onToggleGroup, props.onSelect, props.onRenameGroup, props.jobActions, props.itemActions]);
+
   const empty = loaded && items.length === 0;
   const unloaded = !loaded && items.length === 0;
   const clearFilter = { label: t.clearFilter, run: () => (props.onQuery(""), props.onFilter("all"), props.onOnly(null)) };
@@ -339,12 +554,34 @@ export function ConversionsPage(props: ConversionsPageProps) {
           </div>
         )}
         {hasCols && (
-          <div class={selecting ? "conv-cols has-check" : "conv-cols"} aria-hidden="true">
-            {selecting && <span />}
-            <span />
+          <div class={selecting ? "conv-cols has-check" : "conv-cols"}>
+            {selecting && <span aria-hidden="true" />}
+            <span aria-hidden="true" />
             <span class="conv-col-name">{t.colTask}</span>
-            <span class="conv-col-dur">{t.colDuration}</span>
-            <span class="conv-col-time">{t.colCompleted}</span>
+            <button
+              type="button"
+              class={`conv-col-sort conv-col-dur${sortKey === "duration" ? " is-on" : ""}`}
+              aria-label={t.sortByDuration(sortKey === "duration" ? sortDir : null)}
+              aria-pressed={sortKey === "duration"}
+              onClick={() => toggleSort("duration")}
+            >
+              <span>{t.colDuration}</span>
+              <span class="conv-sort-icon" aria-hidden="true">
+                <Icon name={sortKey === "duration" && sortDir === "asc" ? "CaretUp" : "CaretDown"} size={11} />
+              </span>
+            </button>
+            <button
+              type="button"
+              class={`conv-col-sort conv-col-time${sortKey === "completed" ? " is-on" : ""}`}
+              aria-label={t.sortByCompleted(sortKey === "completed" ? sortDir : null)}
+              aria-pressed={sortKey === "completed"}
+              onClick={() => toggleSort("completed")}
+            >
+              <span>{t.colCompleted}</span>
+              <span class="conv-sort-icon" aria-hidden="true">
+                <Icon name={sortKey === "completed" && sortDir === "asc" ? "CaretUp" : "CaretDown"} size={11} />
+              </span>
+            </button>
           </div>
         )}
       </div>
@@ -365,6 +602,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
               list={list}
               collapsed={collapsed}
               selected={selected}
+              contextKey={ctxMenu?.key ?? ctxDelete?.key ?? null}
               labelWords={props.labelWords}
               onSelect={(key, from) => props.onSelect(key, from)}
               onToggle={props.onToggleGroup}
@@ -372,6 +610,8 @@ export function ConversionsPage(props: ConversionsPageProps) {
                 const item = items.find((candidate) => candidate.key === key);
                 if (item) props.itemActions.preview(item);
               }}
+              onContextMenu={openRowContext}
+              renameRequest={renameRequest}
               checked={checked}
               selecting={selecting}
               tapChecks={phone && selectMode}
@@ -458,6 +698,36 @@ export function ConversionsPage(props: ConversionsPageProps) {
         </div>
       </div>
       {peek}
+      {ctxMenu && ctxMenuContent && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          label={t.rowActionsAria}
+          actions={ctxMenuContent.actions}
+          danger={ctxMenuContent.danger}
+          onClose={closeCtxMenu}
+        />
+      )}
+      {ctxDelete && (
+        <ConfirmPopover
+          triggerLabel={t.deleteAction}
+          title={
+            ctxDelete.kind === "item"
+              ? t.deleteItemTitle(readable(ctxDelete.item.name))
+              : t.deleteSubmissionTitle(ctxDelete.items.length)
+          }
+          description={t.deleteItemDescription}
+          confirmLabel={t.deletePermanently}
+          cancelLabel={t.cancel}
+          busyLabel={t.deleting}
+          anchor={() => document.getElementById(rowId(ctxDelete.key))}
+          open={true}
+          onClose={() => setCtxDelete(null)}
+          onConfirm={() =>
+            ctxDelete.kind === "item" ? props.itemActions.remove(ctxDelete.item) : props.jobActions.remove(ctxDelete.job.jobId)
+          }
+        />
+      )}
     </div>
   );
 }

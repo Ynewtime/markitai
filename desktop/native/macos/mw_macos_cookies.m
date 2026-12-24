@@ -28,17 +28,18 @@ typedef struct {
     const char *display_name;
     const char *rel_dir;
     const char *keychain_service;
+    const char *keychain_account;
     const char *keychain_fallback_service;
 } mw_chrome_browser_t;
 
 static const mw_chrome_browser_t MW_CHROME_BROWSERS[] = {
-    { "chrome",        "Google Chrome",        "Google/Chrome",                "Chrome Safe Storage",         NULL },
-    { "chrome-beta",   "Google Chrome Beta",   "Google/Chrome Beta",           "Chrome Beta Safe Storage",    "Chrome Safe Storage" },
-    { "chrome-canary", "Google Chrome Canary", "Google/Chrome Canary",         "Chrome Canary Safe Storage",  "Chrome Safe Storage" },
-    { "edge",          "Microsoft Edge",       "Microsoft Edge",               "Microsoft Edge Safe Storage", NULL },
-    { "brave",         "Brave Browser",        "BraveSoftware/Brave-Browser",  "Brave Safe Storage",          NULL },
-    { "arc",           "Arc",                  "Arc/User Data",                "Arc Safe Storage",            NULL },
-    { "chromium",      "Chromium",             "Chromium",                     "Chromium Safe Storage",       NULL },
+    { "chrome",        "Google Chrome",        "Google/Chrome",                "Chrome Safe Storage",         "Chrome",         NULL },
+    { "chrome-beta",   "Google Chrome Beta",   "Google/Chrome Beta",           "Chrome Beta Safe Storage",    "Chrome Beta",    "Chrome Safe Storage" },
+    { "chrome-canary", "Google Chrome Canary", "Google/Chrome Canary",         "Chrome Canary Safe Storage",  "Chrome Canary",  "Chrome Safe Storage" },
+    { "edge",          "Microsoft Edge",       "Microsoft Edge",               "Microsoft Edge Safe Storage", "Microsoft Edge", NULL },
+    { "brave",         "Brave Browser",        "BraveSoftware/Brave-Browser",  "Brave Safe Storage",          "Brave",          NULL },
+    { "arc",           "Arc",                  "Arc/User Data",                "Arc Safe Storage",            "Arc",            NULL },
+    { "chromium",      "Chromium",             "Chromium",                     "Chromium Safe Storage",       "Chromium",       NULL },
 };
 
 static const size_t MW_CHROME_BROWSER_COUNT =
@@ -56,6 +57,24 @@ WKWebsiteDataStore *mw_shared_relay_data_store(void) {
         }
     });
     return store;
+}
+
+static BOOL mw_sqlite_table_has_column(sqlite3 *db, const char *table, const char *column) {
+    if (!db || !table || !column) return NO;
+    NSString *sql = [NSString stringWithFormat:@"PRAGMA table_info(%s)", table];
+    sqlite3_stmt *stmt = NULL;
+    BOOL found = NO;
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const unsigned char *name = sqlite3_column_text(stmt, 1);
+            if (name && strcmp((const char *)name, column) == 0) {
+                found = YES;
+                break;
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    return found;
 }
 
 static BOOL mw_is_multipart_tld(NSString *secondLast, NSString *last) {
@@ -145,9 +164,10 @@ static BOOL mw_is_safe_profile_dir_name(NSString *name) {
 
 static NSString * mw_cookie_db_path_for_profile(NSString *profilePath, BOOL *outPermDenied) {
     NSFileManager *fm = [NSFileManager defaultManager];
+    /* Prefer Chromium 96+ `Network/Cookies` before legacy `Cookies` so upgraded profiles never read stale DBs. */
     NSArray<NSString *> *candidates = @[
-        [profilePath stringByAppendingPathComponent:@"Cookies"],
         [[profilePath stringByAppendingPathComponent:@"Network"] stringByAppendingPathComponent:@"Cookies"],
+        [profilePath stringByAppendingPathComponent:@"Cookies"],
     ];
     for (NSString *cand in candidates) {
         struct stat st;
@@ -357,10 +377,15 @@ NSDictionary *mw_chrome_list_sites_in(NSString *appSupportDir, NSString *profile
     BOOL dbOk = NO;
 
     if (sqlite3_open_v2(snapPath.UTF8String, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
-        const char *sql =
-            "SELECT host_key, COUNT(*) FROM cookies "
-            "WHERE has_expires = 0 OR expires_utc = 0 OR expires_utc > ?1 "
-            "GROUP BY host_key";
+        BOOL hasTopFrame = mw_sqlite_table_has_column(db, "cookies", "top_frame_site_key");
+        const char *sql = hasTopFrame
+            ? "SELECT host_key, COUNT(*) FROM cookies "
+              "WHERE (has_expires = 0 OR expires_utc = 0 OR expires_utc > ?1) "
+              "AND (top_frame_site_key = '' OR top_frame_site_key IS NULL) "
+              "GROUP BY host_key"
+            : "SELECT host_key, COUNT(*) FROM cookies "
+              "WHERE has_expires = 0 OR expires_utc = 0 OR expires_utc > ?1 "
+              "GROUP BY host_key";
         sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(stmt, 1, mw_now_webkit_us());
@@ -423,8 +448,28 @@ NSDictionary *mw_chrome_list_sites_in(NSString *appSupportDir, NSString *profile
     };
 }
 
-static NSData * mw_fetch_keychain_password(const char *serviceName, OSStatus *outStatus) {
+static NSData * mw_fetch_keychain_password(const char *serviceName, const char *accountName, OSStatus *outStatus) {
     if (!serviceName || !serviceName[0]) return nil;
+    if (accountName && accountName[0]) {
+        NSDictionary *exactQuery = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: [NSString stringWithUTF8String:serviceName],
+            (__bridge id)kSecAttrAccount: [NSString stringWithUTF8String:accountName],
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+        };
+        CFTypeRef exactResult = NULL;
+        OSStatus exactStatus = SecItemCopyMatching((__bridge CFDictionaryRef)exactQuery, &exactResult);
+        if (exactStatus == errSecSuccess && exactResult != NULL) {
+            if (outStatus) *outStatus = exactStatus;
+            return (__bridge_transfer NSData *)exactResult;
+        }
+        if (exactResult != NULL) CFRelease(exactResult);
+        if (exactStatus != errSecItemNotFound) {
+            if (outStatus) *outStatus = exactStatus;
+            return nil;
+        }
+    }
     NSDictionary *query = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService: [NSString stringWithUTF8String:serviceName],
@@ -625,16 +670,29 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
             }
         }
 
-        /* First collect matching rows so we only touch macOS Keychain if encrypted rows exist. */
+        /* First collect matching rows so we only touch macOS Keychain if encrypted rows exist.
+         * Filter out CHIPS third-party partitioned cookies and order oldest-to-newest so the latest
+         * primary cookie wins when duplicate keys exist. */
         NSMutableArray<NSDictionary *> *matchedRows = [NSMutableArray array];
         BOOL needsDecryption = NO;
-        const char *sql =
-            "SELECT host_key, name, value, encrypted_value, path, expires_utc, "
-            "is_secure, is_httponly, has_expires, samesite "
-            "FROM cookies "
-            "WHERE has_expires = 0 OR expires_utc = 0 OR expires_utc > ?1";
+        BOOL hasTopFrame = mw_sqlite_table_has_column(db, "cookies", "top_frame_site_key");
+        BOOL hasLastUpdate = mw_sqlite_table_has_column(db, "cookies", "last_update_utc");
+        BOOL hasCreation = mw_sqlite_table_has_column(db, "cookies", "creation_utc");
+        NSMutableString *sqlStr = [NSMutableString stringWithString:
+            @"SELECT host_key, name, value, encrypted_value, path, expires_utc, "
+             "is_secure, is_httponly, has_expires, samesite "
+             "FROM cookies "
+             "WHERE (has_expires = 0 OR expires_utc = 0 OR expires_utc > ?1)"];
+        if (hasTopFrame) {
+            [sqlStr appendString:@" AND (top_frame_site_key = '' OR top_frame_site_key IS NULL)"];
+        }
+        if (hasLastUpdate) {
+            [sqlStr appendString:@" ORDER BY last_update_utc ASC"];
+        } else if (hasCreation) {
+            [sqlStr appendString:@" ORDER BY creation_utc ASC"];
+        }
         sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(db, sqlStr.UTF8String, -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(stmt, 1, mw_now_webkit_us());
             while (sqlite3_step(stmt) == SQLITE_ROW) {
                 const unsigned char *rawHost = sqlite3_column_text(stmt, 0);
@@ -692,9 +750,9 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
             NSData *kcPass = overrideKeychainPassword;
             OSStatus kcStatus = errSecSuccess;
             if (!kcPass) {
-                kcPass = mw_fetch_keychain_password(browser->keychain_service, &kcStatus);
+                kcPass = mw_fetch_keychain_password(browser->keychain_service, browser->keychain_account, &kcStatus);
                 if (!kcPass && kcStatus == errSecItemNotFound && browser->keychain_fallback_service) {
-                    kcPass = mw_fetch_keychain_password(browser->keychain_fallback_service, &kcStatus);
+                    kcPass = mw_fetch_keychain_password(browser->keychain_fallback_service, NULL, &kcStatus);
                 }
             }
             if (!kcPass || kcPass.length == 0) {
@@ -797,12 +855,17 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
                 }];
             }
             dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
-                completion(@{
-                    @"ok": @YES,
-                    @"importedCount": @(cookiesToSet.count),
-                    @"skippedCount": @(skippedCount),
-                    @"domains": [importedDomains array],
-                });
+                /* Read-back barrier ensures the out-of-process WebKit NetworkProcess has committed
+                 * all injected cookies before callers reload or start a silent capture. */
+                [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *committed) {
+                    (void)committed;
+                    completion(@{
+                        @"ok": @YES,
+                        @"importedCount": @(cookiesToSet.count),
+                        @"skippedCount": @(skippedCount),
+                        @"domains": [importedDomains array],
+                    });
+                }];
             });
         });
     });

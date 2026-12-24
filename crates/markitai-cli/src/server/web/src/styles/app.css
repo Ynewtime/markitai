@@ -1386,7 +1386,7 @@ main:focus {
   border-top: none;
 }
 .conv-cols.has-check {
-  grid-template-columns: 16px 18px minmax(0, 1fr) 76px 96px;
+  grid-template-columns: 16px 18px minmax(0, 1fr) 80px 100px;
   gap: 10px;
 }
 .conv-col-name {
@@ -1399,6 +1399,46 @@ main:focus {
 .conv-col-time {
   text-align: right;
   white-space: nowrap;
+}
+.conv-col-sort {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: color var(--dur-fast) ease;
+}
+.conv-col-sort:hover {
+  color: var(--text-1);
+}
+.conv-col-sort:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.conv-col-sort.is-on {
+  font-weight: 600;
+  color: var(--text-1);
+}
+.conv-sort-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  opacity: 0.35;
+  transition: opacity var(--dur-fast) ease;
+}
+.conv-col-sort:hover .conv-sort-icon {
+  opacity: 0.85;
+}
+.conv-col-sort.is-on .conv-sort-icon {
+  opacity: 1;
 }
 .conv-head {
   align-items: flex-start;
@@ -1637,11 +1677,11 @@ main:focus {
    column for submissions and their members (members keep their 16px indent
    after it). */
 .row.has-check {
-  grid-template-columns: 16px 18px minmax(0, 1fr) 76px 96px;
+  grid-template-columns: 16px 18px minmax(0, 1fr) 80px 100px;
   gap: 10px;
 }
 .row.has-check.is-child {
-  grid-template-columns: 16px 34px minmax(0, 1fr) 76px 96px;
+  grid-template-columns: 16px 34px minmax(0, 1fr) 80px 100px;
   padding-left: 8px;
 }
 .row.has-check.is-child > .glyph {
@@ -1650,8 +1690,12 @@ main:focus {
 .group-head.has-check {
   /* the same columns as a single item's row: the box in the boxes' column, the chevron in the status marks' column,
      the label where names start (the members sit 16px in below it) */
-  grid-template-columns: 16px 18px minmax(0, 1fr) 76px 96px;
+  grid-template-columns: 16px 18px minmax(0, 1fr) 80px 100px;
   gap: 10px;
+}
+.row.is-context:not(.is-selected),
+.group-head.is-context:not(.is-selected) {
+  background: var(--sel);
 }
 .row-check {
   position: relative;
@@ -3278,6 +3322,11 @@ main:focus {
   width: 17px;
   height: 17px;
 }
+.peek:not(.is-phone) .peek-head .btn {
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--text-sm);
+}
 .peek-title > .mid-name {
   display: grid;
 }
@@ -3485,11 +3534,13 @@ main:focus {
 }
 .peek.is-phone .peek-head .icon-btn,
 .peek.is-phone .peek-head .btn-icon {
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
 }
 .peek.is-phone .peek-head .btn {
-  height: 36px;
+  height: 30px;
+  padding: 0 10px;
+  font-size: var(--text-sm);
 }
 .peek.is-phone .peek-tabs {
   padding: 0 16px;
@@ -3540,6 +3591,12 @@ kbd {
   border-radius: var(--r-sm);
   background: var(--surface-overlay);
   box-shadow: var(--shadow-pop);
+}
+.menu.context-menu {
+  position: fixed;
+  right: auto;
+  z-index: 70;
+  width: 224px;
 }
 .menu > button,
 .menu > a,
@@ -10864,9 +10921,9 @@ a.btn.config-bookmarklet-link:not(:disabled):not([aria-disabled="true"]):active 
 .cookie-profile-card {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: stretch;
   gap: 2px;
-  padding: 9px 11px;
+  padding: 8px 10px;
   border: 1px solid var(--hairline-strong);
   border-radius: var(--r-sm);
   background: var(--surface);
@@ -10884,17 +10941,24 @@ a.btn.config-bookmarklet-link:not(:disabled):not([aria-disabled="true"]):active 
 }
 .cookie-profile-main {
   display: flex;
-  align-items: baseline;
-  gap: 6px;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   width: 100%;
   min-width: 0;
 }
 .cookie-profile-browser {
+  flex: none;
+  white-space: nowrap;
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--text-1);
 }
 .cookie-profile-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: right;
   font-size: var(--text-xs);
   color: var(--text-2);
   overflow: hidden;
@@ -10909,8 +10973,50 @@ a.btn.config-bookmarklet-link:not(:disabled):not([aria-disabled="true"]):active 
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cookie-site-search {
-  width: 100%;
+.cookie-site-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.cookie-select-all {
+  flex: none;
+  margin-left: 10px;
+  padding: 0;
+}
+.cookie-select-all:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+.cookie-select-all:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.dialog .cookie-site-search {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+.dialog .cookie-site-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.dialog .cookie-site-search input[type="search"] {
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--text-sm);
+}
+.dialog .cookie-site-search input[type="search"]:focus {
+  border: 0;
+  box-shadow: none;
 }
 .cookie-site-list {
   max-height: 216px;

@@ -28,6 +28,9 @@ export interface ConvJob {
 export type Filter = "all" | "failed" | "notices";
 export const FILTERS: Filter[] = ["all", "failed", "notices"];
 
+export type SortKey = "completed" | "duration";
+export type SortDir = "asc" | "desc";
+
 export interface Submission {
   job: ConvJob;
   /** Every item of the job, in input order. */
@@ -171,6 +174,73 @@ export function submissionLabel(job: ConvJob, items: SessionItem[], words: Label
   const files = items.length - pages;
   if (pages && files) return words.filesAndPages(files, pages);
   return pages ? words.pages(pages) : words.files(files);
+}
+
+/** Effective duration in ms for a submission (single item or batch group); null when unknown. */
+export function submissionDurationMs(job: ConvJob, items: SessionItem[]): number | null {
+  if (items.length === 1) return items[0]?.durationMs ?? job.durationMs;
+  if (job.durationMs !== null) return job.durationMs;
+  const start = timestampMs(job.createdAt);
+  const end = timestampMs(job.finishedAt);
+  if (start !== null && end !== null && end >= start) return end - start;
+  let sum = 0;
+  let seen = false;
+  for (const item of items) {
+    if (item.durationMs !== null) {
+      sum += item.durationMs;
+      seen = true;
+    }
+  }
+  return seen ? sum : null;
+}
+
+function compareNullableNum(a: number | null, b: number | null, dir: SortDir): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return dir === "desc" ? b - a : a - b;
+}
+
+/** Sort submissions (and each batch's shown items) by duration or completed time.
+ * Running/queued submissions stay pinned at the top so active work never scrolls out of sight. */
+export function sortSubmissions(list: Submission[], key: SortKey, dir: SortDir): Submission[] {
+  const factor = dir === "desc" ? -1 : 1;
+  const mapped = list.map((submission) => {
+    const running = submission.job.status === "running" || submission.items.some(isActive);
+    const at = activity(submission.job, submission.items);
+    const created = timestampMs(submission.job.createdAt) ?? Number.POSITIVE_INFINITY;
+    const dur = running ? null : submissionDurationMs(submission.job, submission.items);
+    let shown = submission.shown;
+    if (isGroup(submission) && shown.length > 1) {
+      const fallback = timestampMs(submission.job.finishedAt) ?? timestampMs(submission.job.createdAt);
+      shown = [...shown].sort((left, right) => {
+        if (key === "duration") {
+          return compareNullableNum(left.durationMs, right.durationMs, dir);
+        }
+        const la = timestampMs(left.finishedAt) ?? fallback;
+        const ra = timestampMs(right.finishedAt) ?? fallback;
+        return compareNullableNum(la, ra, dir);
+      });
+    }
+    return { submission: shown === submission.shown ? submission : { ...submission, shown }, running, at, created, dur };
+  });
+
+  mapped.sort((left, right) => {
+    if (left.running !== right.running) return left.running ? -1 : 1;
+    if (left.running && right.running) {
+      return right.created - left.created || left.submission.job.jobId.localeCompare(right.submission.job.jobId);
+    }
+    if (key === "duration") {
+      const diff = compareNullableNum(left.dur, right.dur, dir);
+      if (diff !== 0) return diff;
+      return right.at - left.at || left.submission.job.jobId.localeCompare(right.submission.job.jobId);
+    }
+    if (left.at !== right.at) return (left.at - right.at) * factor;
+    if (left.created !== right.created) return (left.created - right.created) * factor;
+    return left.submission.job.jobId.localeCompare(right.submission.job.jobId);
+  });
+
+  return mapped.map((entry) => entry.submission);
 }
 
 /** The preset a submission ran with, for its header; null when it named none. */

@@ -4,6 +4,8 @@ import test from "node:test";
 import { en } from "../i18n/en.ts";
 import { ja } from "../i18n/ja.ts";
 import { zh } from "../i18n/zh.ts";
+import { sortSubmissions, type ConvJob, type Submission } from "./conversions.ts";
+import type { SessionItem } from "./session.ts";
 import {
   addRelayDomains,
   extractBaseDomain,
@@ -117,5 +119,97 @@ test("workbench UI fixes: slogan window titles, unified peek controls, distinct 
   assert.ok(convertPage.includes("recent-failed"));
   assert.ok(convertPage.includes("recent-time"));
   assert.ok(convertPage.includes("fmtDateTime"));
+
+  // Round 2 real-user feedback assertions: sorting, context menu, cookie dialog polish, copy & build format
+  assert.equal(zh.openRelayAction, "在内置浏览器提取");
+  assert.notEqual(zh.indexConfigDesc, "直接编辑原始 JSON 配置");
+  assert.ok(conversionsPage.includes("conv-col-sort"));
+  assert.ok(conversionsPage.includes("ContextMenu"));
+  const cookieDialog = readFileSync(new URL("../components/cookie-import-dialog.tsx", import.meta.url), "utf8");
+  assert.ok(cookieDialog.includes("cookie-site-toolbar"));
+  assert.ok(cookieDialog.includes("cookie-select-all"));
+  assert.ok(cookieDialog.indexOf('type="search"') < cookieDialog.indexOf('name="MagnifyingGlass"'));
+});
+
+test("sortSubmissions orders by duration and completed time while keeping running jobs pinned first", () => {
+  const mkJob = (jobId: string, status: ConvJob["status"], finishedAt: string | null, durationMs: number | null): ConvJob => ({
+    jobId,
+    status,
+    createdAt: finishedAt ?? "2026-12-24T00:00:00Z",
+    finishedAt,
+    options: null,
+    settings: null,
+    label: null,
+    origin: "web",
+    persistenceError: null,
+    durationMs,
+    costUsd: null,
+    pricing: null,
+  });
+  const mkItem = (jobId: string, id: string, status: SessionItem["status"], finishedAt: string | null, durationMs: number | null): SessionItem => ({
+    key: `${jobId}/${id}`,
+    jobId,
+    itemId: id,
+    name: `${id}.html`,
+    kind: "file",
+    status,
+    operation: "convert",
+    startedAt: null,
+    finishedAt,
+    durationMs,
+    output: null,
+    sizeBytes: null,
+    warnings: [],
+    diagnostics: null,
+    retryable: true,
+    error: null,
+    errorCode: null,
+    skipped: false,
+    skipReason: null,
+    llmEnhanced: false,
+    models: [],
+    costUsd: null,
+    pricing: null,
+    rerunFailure: null,
+    options: undefined,
+    settings: undefined,
+  });
+
+  const subFast: Submission = {
+    job: mkJob("j-fast", "done", "2026-12-24T01:00:00Z", 50),
+    items: [mkItem("j-fast", "i1", "done", "2026-12-24T01:00:00Z", 50)],
+    shown: [mkItem("j-fast", "i1", "done", "2026-12-24T01:00:00Z", 50)],
+  };
+  const subSlow: Submission = {
+    job: mkJob("j-slow", "done", "2026-12-23T12:00:00Z", 8500),
+    items: [
+      mkItem("j-slow", "i1", "done", "2026-12-23T12:00:00Z", 300),
+      mkItem("j-slow", "i2", "error", "2026-12-23T12:00:05Z", 8200),
+    ],
+    shown: [
+      mkItem("j-slow", "i1", "done", "2026-12-23T12:00:00Z", 300),
+      mkItem("j-slow", "i2", "error", "2026-12-23T12:00:05Z", 8200),
+    ],
+  };
+  const subRun: Submission = {
+    job: mkJob("j-run", "running", null, null),
+    items: [mkItem("j-run", "i1", "running", null, null)],
+    shown: [mkItem("j-run", "i1", "running", null, null)],
+  };
+  const input = [subFast, subSlow, subRun];
+
+  const byDurDesc = sortSubmissions(input, "duration", "desc");
+  assert.deepEqual(byDurDesc.map((s) => s.job.jobId), ["j-run", "j-slow", "j-fast"]);
+  assert.deepEqual(byDurDesc[1]!.shown.map((i) => i.itemId), ["i2", "i1"]);
+
+  const byDurAsc = sortSubmissions(input, "duration", "asc");
+  assert.deepEqual(byDurAsc.map((s) => s.job.jobId), ["j-run", "j-fast", "j-slow"]);
+  assert.deepEqual(byDurAsc[2]!.shown.map((i) => i.itemId), ["i1", "i2"]);
+
+  const byTimeAsc = sortSubmissions(input, "completed", "asc");
+  assert.deepEqual(byTimeAsc.map((s) => s.job.jobId), ["j-run", "j-slow", "j-fast"]);
+
+  const byTimeDesc = sortSubmissions(input, "completed", "desc");
+  assert.deepEqual(byTimeDesc.map((s) => s.job.jobId), ["j-run", "j-fast", "j-slow"]);
 });
 

@@ -278,9 +278,9 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
         <main id="main" tabIndex={-1}>
           {children}
         </main>
-        {version?.parts.date && (
+        {version?.parts.compactDate && (
           <p class="build-line" title={t.buildTitle(version.parts)}>
-            <span class="build-copy">Build: {version.parts.date}</span>
+            <span class="build-copy">Build {version.parts.compactDate}</span>
             {updateCheck}
           </p>
         )}

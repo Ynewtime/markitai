@@ -229,6 +229,54 @@ int main(void) {
         assert([sites[1][@"domain"] isEqualToString:@"example.org"]);
         assert([sites[1][@"cookieCount"] integerValue] == 1);
 
+        /* 4. Network/Cookies takes precedence over legacy Cookies, and partitioned rows are excluded */
+        NSString *netDir = [profDir stringByAppendingPathComponent:@"Network"];
+        assert([fm createDirectoryAtPath:netDir withIntermediateDirectories:YES attributes:nil error:nil]);
+        NSString *netDbPath = [netDir stringByAppendingPathComponent:@"Cookies"];
+        {
+            sqlite3 *ndb = NULL;
+            assert(sqlite3_open(netDbPath.UTF8String, &ndb) == SQLITE_OK);
+            int64_t futureUs = ((int64_t)[[NSDate date] timeIntervalSince1970] + 86400LL + 11644473600LL) * 1000000LL;
+            const char *nschema =
+                "CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);"
+                "INSERT INTO meta(key, value) VALUES ('version', '24');"
+                "CREATE TABLE cookies("
+                "  host_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, encrypted_value BLOB NOT NULL,"
+                "  path TEXT NOT NULL, expires_utc INTEGER NOT NULL, is_secure INTEGER NOT NULL,"
+                "  is_httponly INTEGER NOT NULL, has_expires INTEGER NOT NULL, samesite INTEGER NOT NULL,"
+                "  top_frame_site_key TEXT NOT NULL DEFAULT '', last_update_utc INTEGER NOT NULL DEFAULT 0"
+                ");";
+            assert(sqlite3_exec(ndb, nschema, NULL, NULL, NULL) == SQLITE_OK);
+            sqlite3_stmt *nst = NULL;
+            const char *nins = "INSERT INTO cookies VALUES (?1, ?2, ?3, X'', '/', ?4, 1, 1, 1, 1, ?5, ?6);";
+            /* Primary unpartitioned cookie on .fresh.example */
+            assert(sqlite3_prepare_v2(ndb, nins, -1, &nst, NULL) == SQLITE_OK);
+            sqlite3_bind_text(nst, 1, ".fresh.example", -1, SQLITE_STATIC);
+            sqlite3_bind_text(nst, 2, "sid", -1, SQLITE_STATIC);
+            sqlite3_bind_text(nst, 3, "primary", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(nst, 4, futureUs);
+            sqlite3_bind_text(nst, 5, "", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(nst, 6, 200);
+            assert(sqlite3_step(nst) == SQLITE_DONE);
+            sqlite3_finalize(nst);
+            /* Partitioned cookie (must be filtered out) */
+            assert(sqlite3_prepare_v2(ndb, nins, -1, &nst, NULL) == SQLITE_OK);
+            sqlite3_bind_text(nst, 1, ".partitioned.example", -1, SQLITE_STATIC);
+            sqlite3_bind_text(nst, 2, "chips", -1, SQLITE_STATIC);
+            sqlite3_bind_text(nst, 3, "part", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(nst, 4, futureUs);
+            sqlite3_bind_text(nst, 5, "https://embedder.example", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(nst, 6, 100);
+            assert(sqlite3_step(nst) == SQLITE_DONE);
+            sqlite3_finalize(nst);
+            sqlite3_close(ndb);
+        }
+        NSDictionary *netSitesRes = mw_chrome_list_sites_in(root, @"chrome::Profile 1");
+        assert([netSitesRes[@"ok"] boolValue]);
+        NSArray *netSites = netSitesRes[@"sites"];
+        assert(netSites.count == 1);
+        assert([netSites[0][@"domain"] isEqualToString:@"fresh.example"]);
+
         [fm removeItemAtPath:root error:nil];
         printf("mw_macos_cookies_test: all assertions passed\n");
     }

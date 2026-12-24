@@ -18,7 +18,7 @@ import { memo } from "preact/compat";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { normalizeJobLabel } from "../api/client.ts";
 import type { Dict } from "../i18n/index.ts";
-import { checkState, counts, deletable, isGroup, jobKey, navigationOrder, presetOf, submissionLabel, type CheckState, type ConvJob, type Submission } from "../lib/conversions.ts";
+import { checkState, counts, deletable, isGroup, jobKey, navigationOrder, presetOf, submissionDurationMs, submissionLabel, type CheckState, type ConvJob, type Submission } from "../lib/conversions.ts";
 import { fmtDateTime, timestampMs } from "../lib/format.ts";
 import { groupNotices, rowWarnings, rowEntries } from "../lib/notices.ts";
 import type { SessionItem } from "../lib/session.ts";
@@ -68,22 +68,6 @@ function warningLines(t: Dict, item: SessionItem): string[] {
   return groupNotices(entries).map((group) => t.noticeTitle(group.kind, group.count, group.models, group.sample, group.pages));
 }
 
-function groupDurationMs(job: ConvJob, items: SessionItem[]): number | null {
-  if (job.durationMs !== null) return job.durationMs;
-  const start = timestampMs(job.createdAt);
-  const end = timestampMs(job.finishedAt);
-  if (start !== null && end !== null && end >= start) return end - start;
-  let sum = 0;
-  let seen = false;
-  for (const item of items) {
-    if (item.durationMs !== null) {
-      sum += item.durationMs;
-      seen = true;
-    }
-  }
-  return seen ? sum : null;
-}
-
 function groupTimestamp(job: ConvJob, items: SessionItem[]): string | null {
   if (job.finishedAt) return job.finishedAt;
   let latest: string | null = null;
@@ -103,6 +87,7 @@ const Row = memo(function Row({
   item,
   fallbackAt,
   selected,
+  contextActive,
   focusable,
   level,
   position,
@@ -113,6 +98,7 @@ const Row = memo(function Row({
   item: SessionItem;
   fallbackAt: string | null;
   selected: boolean;
+  contextActive: boolean;
   focusable: boolean;
   level: number;
   position: number;
@@ -153,7 +139,7 @@ const Row = memo(function Row({
       aria-checked={check === null || check === "locked" ? undefined : check === "on"}
       tabIndex={focusable ? 0 : -1}
       data-key={item.key}
-      class={`row is-${glyph}${level > 1 ? " is-child" : ""}${selected ? " is-selected" : ""}${check === "on" ? " is-checked" : ""}${check !== null ? " has-check" : ""}`}
+      class={`row is-${glyph}${level > 1 ? " is-child" : ""}${selected ? " is-selected" : ""}${contextActive ? " is-context" : ""}${check === "on" ? " is-checked" : ""}${check !== null ? " has-check" : ""}`}
     >
       <CheckBox check={check} label={t.selectBusy} />
       <StatusGlyph glyph={glyph} label={statusWord(t, glyph)} />
@@ -191,10 +177,13 @@ export function ConversionList({
   list,
   collapsed,
   selected,
+  contextKey = null,
   labelWords,
   onSelect,
   onToggle,
   onOpen,
+  onContextMenu,
+  renameRequest = null,
   checked,
   selecting,
   tapChecks,
@@ -208,10 +197,16 @@ export function ConversionList({
   list: Submission[];
   collapsed: ReadonlySet<string>;
   selected: string | null;
+  /** Row currently targeted by the right-click context menu. */
+  contextKey?: string | null;
   labelWords: Parameters<typeof submissionLabel>[2];
   onSelect: (key: string, from: "pointer" | "keyboard") => void;
   onToggle: (jobId: string, open?: boolean) => void;
   onOpen: (key: string) => void;
+  /** Right-click on a conversion item or batch header row. */
+  onContextMenu?: (key: string, event: MouseEvent) => void;
+  /** External request (from context menu) to start inline rename for a batch. */
+  renameRequest?: { jobId: string; seq: number } | null;
   /** Item keys checked for deleting. */
   checked: ReadonlySet<string>;
   /** Rows show their boxes. */
@@ -280,6 +275,12 @@ export function ConversionList({
       setSavingRename(false);
     }
   };
+  useEffect(() => {
+    if (!renameRequest || !onRenameGroup) return;
+    const target = list.find((s) => isGroup(s) && s.job.jobId === renameRequest.jobId);
+    if (target) startRename(target.job.jobId, target.job.label);
+  }, [renameRequest?.seq]);
+
   const order = navigationOrder(list, collapsed);
   const [cursor, setCursor] = useState<string | null>(null);
   const focusKey =
@@ -440,6 +441,15 @@ export function ConversionList({
         const key = target?.closest?.("[data-key]")?.getAttribute("data-key");
         if (key && !key.startsWith("job:")) onOpen(key);
       }}
+      onContextMenu={(event) => {
+        if (!onContextMenu) return;
+        const target = event.target as Element | null;
+        if (target?.closest?.(".group-rename-sizer")) return;
+        const key = target?.closest?.("[data-key]")?.getAttribute("data-key");
+        if (!key) return;
+        event.preventDefault();
+        onContextMenu(key, event);
+      }}
     >
       {list.map((submission, index) => {
         const position = index + 1;
@@ -452,6 +462,7 @@ export function ConversionList({
               item={item}
               fallbackAt={fallbackAt}
               selected={selected === item.key}
+              contextActive={contextKey === item.key}
               focusable={focusKey === item.key}
               level={1}
               position={position}
@@ -469,7 +480,7 @@ export function ConversionList({
         const running = tally.running + tally.queued;
         const settled = submission.items.length - running;
         const failed = tally.failed;
-        const durMs = running > 0 ? null : groupDurationMs(job, submission.items);
+        const durMs = running > 0 ? null : submissionDurationMs(job, submission.items);
         const groupAt = groupTimestamp(job, submission.items);
         const check = checkOf(submission.shown);
         return [
@@ -485,7 +496,7 @@ export function ConversionList({
             aria-checked={check === null || check === "locked" ? undefined : check === "mixed" ? "mixed" : check === "on"}
             tabIndex={focusKey === key ? 0 : -1}
             data-key={key}
-            class={`group-head${selected === key ? " is-selected" : ""}${check === "on" ? " is-checked" : ""}${check !== null ? " has-check" : ""}`}
+            class={`group-head${selected === key ? " is-selected" : ""}${contextKey === key ? " is-context" : ""}${check === "on" ? " is-checked" : ""}${check !== null ? " has-check" : ""}`}
           >
             <CheckBox check={check} label={t.selectBusy} />
             <span class="group-caret" aria-hidden="true">
@@ -567,6 +578,7 @@ export function ConversionList({
                   item={item}
                   fallbackAt={groupAt}
                   selected={selected === item.key}
+                  contextActive={contextKey === item.key}
                   focusable={focusKey === item.key}
                   level={2}
                   position={child + 1}

@@ -782,6 +782,9 @@ typedef struct {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, MWSilentRelayCapture *> *silentCaptures;
 @property (nonatomic, assign) BOOL relayPaneOpen;
 @property (nonatomic, assign) BOOL didExpandForRelay;
+@property (nonatomic, assign) BOOL animatingRelaySplit;
+@property (nonatomic, assign) NSUInteger relayAnimGen;
+@property (nonatomic, assign) CGFloat preSplitLeftWidth;
 @property (nonatomic, assign) NSRect preSplitWindowFrame;
 
 - (void)showPhase:(mw_phase_t)phase;
@@ -789,6 +792,7 @@ typedef struct {
 - (void)deliverRelayCapture:(NSDictionary *)payload;
 - (void)openRelayPaneWithURL:(NSURL *)url;
 - (void)closeRelayPane;
+- (void)closeRelayPaneImmediate;
 - (void)openCookieImportForDomain:(NSString *)domain;
 - (void)dispatchWebEvent:(NSString *)eventName payload:(NSDictionary *)payload;
 
@@ -855,6 +859,17 @@ static NSString *const MWRelayExtractJS = @""
 
 static NSString *const MWRelayUserAgent =
     @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+static NSURLRequest *mw_make_relay_request(NSURL *url) {
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    /* Provide a same-origin root Referer for deep links so anti-bot gates do not treat
+     * a direct sub-path navigation as a cold headless request. */
+    if (url.scheme.length > 0 && url.host.length > 0 && url.path.length > 1) {
+        NSString *referer = [NSString stringWithFormat:@"%@://%@/", url.scheme, url.host];
+        [req setValue:referer forHTTPHeaderField:@"Referer"];
+    }
+    return req;
+}
 
 static NSString *const MWSilentProbeJS = @""
     "(() => {"
@@ -1092,7 +1107,7 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
     if (url && [self isAllowedWebURL:url]) {
         self.loading = YES;
         self.urlField.stringValue = url.absoluteString ?: @"";
-        [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+        [self.webView loadRequest:mw_make_relay_request(url)];
     } else {
         self.loading = NO;
     }
@@ -1332,7 +1347,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
             @"url": s.targetURL.absoluteString ?: @"",
         }];
     });
-    [self.webView loadRequest:[NSURLRequest requestWithURL:self.targetURL]];
+    [self.webView loadRequest:mw_make_relay_request(self.targetURL)];
 }
 
 - (void)extractNow {
@@ -3670,58 +3685,151 @@ typedef enum {
         self.relayController = [[MWRelayController alloc] initWithOwner:self texts:texts];
     }
     if (!self.relayPaneOpen && self.splitView) {
-        self.preSplitWindowFrame = self.window.frame;
+        NSRect cur = self.window.frame;
+        CGFloat leftW = self.webView.frame.size.width;
+        CGFloat dividerW = self.splitView.dividerThickness;
+        self.preSplitWindowFrame = cur;
+        self.preSplitLeftWidth = leftW;
         self.didExpandForRelay = NO;
+
         BOOL isFull = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        const CGFloat desiredRightW = 540.0;
+        NSRect targetFrame = cur;
+        CGFloat targetLeftW = leftW;
+
         if (!isFull) {
             NSScreen *screen = self.window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
             NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-            NSRect cur = self.window.frame;
-            CGFloat targetW = MIN(vis.size.width, MAX(cur.size.width, 1440.0));
-            if (targetW > cur.size.width + 20.0) {
-                NSRect next = cur;
-                next.size.width = targetW;
-                if (NSMaxX(next) > NSMaxX(vis)) {
-                    next.origin.x = MAX(vis.origin.x, NSMaxX(vis) - next.size.width);
+            CGFloat neededW = cur.size.width + dividerW + desiredRightW;
+            if (neededW <= vis.size.width) {
+                /* Plenty of room: expand window by the exact right-pane width so the left pane never resizes. */
+                targetFrame.size.width = neededW;
+                if (NSMaxX(targetFrame) > NSMaxX(vis)) {
+                    targetFrame.origin.x = MAX(vis.origin.x, NSMaxX(vis) - targetFrame.size.width);
                 }
-                [self.window setFrame:next display:YES animate:YES];
                 self.didExpandForRelay = YES;
+            } else {
+                /* Near screen width: fill visible width first, keeping left pane untouched if >= 400 px remains. */
+                targetFrame.size.width = vis.size.width;
+                targetFrame.origin.x = vis.origin.x;
+                self.didExpandForRelay = (vis.size.width > cur.size.width + 1.0);
+                CGFloat availRight = vis.size.width - leftW - dividerW;
+                if (availRight < 400.0) {
+                    CGFloat maxLeft = MAX(460.0, vis.size.width - 420.0 - dividerW);
+                    targetLeftW = MIN(leftW, maxLeft);
+                }
             }
+        } else {
+            CGFloat totalW = self.splitView.bounds.size.width;
+            CGFloat rightW = MIN(560.0, MAX(420.0, round(totalW * 0.38)));
+            targetLeftW = MAX(460.0, totalW - rightW - dividerW);
         }
-        [self.splitView addSubview:self.relayController.paneView];
-        [self.splitView adjustSubviews];
-        CGFloat totalW = self.splitView.bounds.size.width;
-        CGFloat rightW = MIN(680.0, MAX(440.0, round(totalW * 0.44)));
-        CGFloat leftPos = MAX(460.0, totalW - rightW);
-        if (leftPos < totalW - 360.0) {
-            [self.splitView setPosition:leftPos ofDividerAtIndex:0];
-        }
+
+        NSUInteger animGen = ++self.relayAnimGen;
+        self.animatingRelaySplit = YES;
         self.relayPaneOpen = YES;
+
+        NSView *paneView = self.relayController.paneView;
+        if (paneView.superview != self.splitView) {
+            NSRect bounds = self.splitView.bounds;
+            self.webView.frame = NSMakeRect(0, 0, leftW, bounds.size.height);
+            paneView.frame = NSMakeRect(leftW + dividerW, 0, 0, bounds.size.height);
+            paneView.alphaValue = 0.0;
+            [self.splitView addSubview:paneView];
+        } else {
+            paneView.alphaValue = 0.0;
+        }
+
+        BOOL expandWin = self.didExpandForRelay;
+        BOOL adjustDivider = (!expandWin || fabs(targetLeftW - leftW) > 1.0);
+        __weak typeof(self) weakSelf = self;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.24;
+            ctx.allowsImplicitAnimation = YES;
+            if (expandWin) {
+                [self.window.animator setFrame:targetFrame display:YES];
+            }
+            if (adjustDivider) {
+                [self.splitView.animator setPosition:targetLeftW ofDividerAtIndex:0];
+            }
+            paneView.animator.alphaValue = 1.0;
+        } completionHandler:^{
+            MWAppController *s = weakSelf;
+            if (!s || s.relayAnimGen != animGen || !s.relayPaneOpen) return;
+            s.animatingRelaySplit = NO;
+            s.relayController.paneView.alphaValue = 1.0;
+            [s.splitView setPosition:targetLeftW ofDividerAtIndex:0];
+            [s.relayController layoutSubcontrols];
+        }];
         [self dispatchWebEvent:@"markitai:relay-pane" payload:@{ @"open": @YES }];
     }
     [self.relayController openURL:url texts:texts];
     [self focusWindow];
 }
 
+- (void)closeRelayPaneImmediate {
+    self.relayAnimGen += 1;
+    self.animatingRelaySplit = NO;
+    self.relayPaneOpen = NO;
+    self.didExpandForRelay = NO;
+    if (self.relayController) {
+        [self.relayController resetPage];
+        [self.relayController.paneView removeFromSuperview];
+        self.relayController.paneView.alphaValue = 1.0;
+    }
+    [self.splitView adjustSubviews];
+}
+
 - (void)closeRelayPane {
     if (!self.relayPaneOpen) return;
-    [self.relayController resetPage];
-    [self.relayController.paneView removeFromSuperview];
-    [self.splitView adjustSubviews];
+    NSUInteger animGen = ++self.relayAnimGen;
     self.relayPaneOpen = NO;
     BOOL isFull = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
-    if (self.didExpandForRelay && !isFull) {
+    BOOL restoreWin = (self.didExpandForRelay && !isFull);
+    self.didExpandForRelay = NO;
+
+    NSRect cur = self.window.frame;
+    CGFloat currentLeftW = self.webView.frame.size.width;
+    NSRect restoreFrame = cur;
+    if (restoreWin) {
         NSScreen *screen = self.window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
         NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-        NSRect cur = self.window.frame;
-        CGFloat restoreW = MIN(vis.size.width, MAX((CGFloat)MW_MIN_WIDTH, self.preSplitWindowFrame.size.width));
-        cur.size.width = restoreW;
-        if (NSMaxX(cur) > NSMaxX(vis)) {
-            cur.origin.x = MAX(vis.origin.x, NSMaxX(vis) - cur.size.width);
+        if (fabs(currentLeftW - self.preSplitLeftWidth) < 4.0) {
+            restoreFrame = self.preSplitWindowFrame;
+            restoreFrame.size.height = cur.size.height;
+            restoreFrame.origin.y = cur.origin.y;
+        } else {
+            restoreFrame.size.width = MIN(vis.size.width, MAX((CGFloat)MW_MIN_WIDTH, currentLeftW));
         }
-        [self.window setFrame:cur display:YES animate:YES];
+        if (NSMaxX(restoreFrame) > NSMaxX(vis)) {
+            restoreFrame.origin.x = MAX(vis.origin.x, NSMaxX(vis) - restoreFrame.size.width);
+        }
+        if (restoreFrame.origin.x < vis.origin.x) {
+            restoreFrame.origin.x = vis.origin.x;
+        }
     }
-    self.didExpandForRelay = NO;
+
+    self.animatingRelaySplit = YES;
+    NSView *paneView = self.relayController.paneView;
+    __weak typeof(self) weakSelf = self;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.22;
+        ctx.allowsImplicitAnimation = YES;
+        if (restoreWin) {
+            [self.window.animator setFrame:restoreFrame display:YES];
+        } else {
+            [self.splitView.animator setPosition:self.splitView.bounds.size.width ofDividerAtIndex:0];
+        }
+        paneView.animator.alphaValue = 0.0;
+    } completionHandler:^{
+        MWAppController *s = weakSelf;
+        if (!s || s.relayAnimGen != animGen || s.relayPaneOpen) return;
+        [s.relayController resetPage];
+        [s.relayController.paneView removeFromSuperview];
+        s.relayController.paneView.alphaValue = 1.0;
+        s.animatingRelaySplit = NO;
+        [s.splitView adjustSubviews];
+    }];
     [self dispatchWebEvent:@"markitai:relay-pane" payload:@{ @"open": @NO }];
 }
 
@@ -3735,6 +3843,7 @@ typedef enum {
 constrainMinCoordinate:(CGFloat)proposedMinimumPosition
          ofSubviewAt:(NSInteger)dividerIndex {
     (void)splitView; (void)dividerIndex;
+    if (self.animatingRelaySplit) return 0.0;
     return MAX(proposedMinimumPosition, 460.0);
 }
 
@@ -3742,12 +3851,16 @@ constrainMinCoordinate:(CGFloat)proposedMinimumPosition
 constrainMaxCoordinate:(CGFloat)proposedMaximumPosition
          ofSubviewAt:(NSInteger)dividerIndex {
     (void)dividerIndex;
+    if (self.animatingRelaySplit) return splitView.bounds.size.width;
     CGFloat maxPos = splitView.bounds.size.width - 360.0;
     return MIN(proposedMaximumPosition, MAX(460.0, maxPos));
 }
 
 - (BOOL)splitView:(NSSplitView *)splitView shouldAdjustSizeOfSubview:(NSView *)view {
     (void)splitView;
+    if (self.animatingRelaySplit && self.relayController) {
+        return view == self.relayController.paneView;
+    }
     return view == self.webView;
 }
 
@@ -3767,7 +3880,7 @@ constrainMaxCoordinate:(CGFloat)proposedMaximumPosition
     }
     [self.silentCaptures removeAllObjects];
     if (self.relayController) {
-        [self closeRelayPane];
+        [self closeRelayPaneImmediate];
         self.relayController = nil;
     }
     if (self.webView) {
