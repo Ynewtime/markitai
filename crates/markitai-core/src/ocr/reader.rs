@@ -1095,15 +1095,17 @@ mod tests {
     fn the_longest_wait_of_a_request_covers_every_reader_it_is_tried_on() {
         let limits = Limits {
             idle: Duration::from_secs(60),
-            longest: Duration::from_secs(2),
+            longest: Duration::from_millis(2500),
             attempts: 3,
             poll: Duration::from_millis(25),
             compiling: || false,
         };
         let directory = tempfile::tempdir().unwrap();
-        // The first goes by itself near the end of the wait; the next never answers.
+        // The first goes by itself after more than half the wait; the next never answers.
+        // If each attempt got a fresh 2.5s budget, elapsed would exceed 3.9s; sharing one
+        // budget stops the second reader around 2.5s while leaving ample spawn margin on slow VMs.
         let script = format!(
-            "cd '{}'\necho x >> starts\n[ $(wc -l < starts) -eq 1 ] && sleep 1.8 && exit 0\n\
+            "cd '{}'\necho x >> starts\n[ $(wc -l < starts) -eq 1 ] && sleep 1.4 && exit 0\n\
              exec sleep 100",
             directory.path().display()
         );
