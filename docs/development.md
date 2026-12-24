@@ -62,6 +62,7 @@ python3.13 scripts/desktop_web_install.py convert --pid PID --origin http://127.
 ```
 
 - `vet` validates `desktop/native/app.json` and WiX XML, compiles and runs `desktop/native/core/mw_test.c`, and compile-checks release and `--e2e` native shells on the current host (macOS `clang`, Linux `cc`, or Windows MSVC `cl`).
+- On macOS, pass `--sign-identity "<NAME>"` or set `MARKITAI_MACOS_SIGN_IDENTITY="<NAME>"` (e.g. a local self-signed Code Signing certificate in Keychain Access or a `Developer ID Application:` certificate) to sign local or release `.app` bundles with a stable identity so macOS TCC permissions survive rebuilds; `Developer ID Application:` identities automatically add `--options runtime --timestamp` and sign the `.dmg` for notarization (`--e2e` always stays ad-hoc `-`).
 - `--e2e` builds an isolated `dev.markitai.app.e2e` automation binary driven by `desktop_web_e2e.py` (evidence in `.local/desktop-web-e2e/ROUND/`). `desktop_web_install.py run` installs, launches, converts via the bundled server, quits, and uninstalls on macOS/Linux.
 - `.github/workflows/desktop-web.yml` runs builds, install checks, and E2E on `macos-15`, `ubuntu-24.04` (Xvfb), and `windows-2025` (caching CLI archives by `desktop_web_build.py archive-key`).
 

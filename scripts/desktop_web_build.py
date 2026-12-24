@@ -678,13 +678,50 @@ def make_macos_dmg(app_bundle, dmg_path, volume_name):
                 break
 
 
-def build_macos_native(platform, version, e2e, root, out):
+def macos_sign_identity(sign_identity=None, *, e2e=False, env=None):
+    """Resolve the macOS codesign identity: CLI arg > MARKITAI_MACOS_SIGN_IDENTITY > ad-hoc ('-').
+
+    E2E builds always stay ad-hoc so automated runs never touch user keychains.
+    """
+    if e2e:
+        return "-"
+    source = sign_identity
+    if source is None:
+        source = (os.environ if env is None else env).get("MARKITAI_MACOS_SIGN_IDENTITY", "")
+    cleaned = str(source).strip()
+    return cleaned or "-"
+
+
+def macos_codesign_command(target, identity="-", *, is_bundle=False, is_dmg=False):
+    """Build the codesign command for a macOS Mach-O binary, .app bundle, or .dmg.
+
+    Developer ID Application identities automatically enable Hardened Runtime and
+    secure timestamps (required for Apple notarization) and avoid deprecated `--deep`
+    so nested executables keep their own signatures. Local self-signed dev identities
+    and ad-hoc (`-`) stay offline-friendly with no timestamp server roundtrip.
+    """
+    ident = (identity or "-").strip() or "-"
+    is_dev_id = ident.startswith("Developer ID Application:")
+    cmd = ["codesign", "--force"]
+    if is_dmg:
+        if is_dev_id:
+            cmd.append("--timestamp")
+    elif is_dev_id:
+        cmd.extend(["--options", "runtime", "--timestamp"])
+    elif is_bundle:
+        cmd.append("--deep")
+    cmd.extend(["--sign", ident, str(target)])
+    return cmd
+
+
+def build_macos_native(platform, version, e2e, root, out, *, sign_identity=None):
     """Compile and package the native macOS C/ObjC Markitai.app (and ULMO .dmg when not e2e)."""
     app_dir = root / APP_DIR
     config = json.loads((app_dir / APP_CONFIG).read_text(encoding="utf-8"))
     app_name = config["name"]
     min_ver = config.get("macos", {}).get("minimumSystemVersion", "14.0")
     goarch = platform.split("/")[1]
+    identity = macos_sign_identity(sign_identity, e2e=e2e)
 
     out.mkdir(parents=True, exist_ok=True)
     bundle = out / f"{app_name}.app"
@@ -717,17 +754,19 @@ def build_macos_native(platform, version, e2e, root, out):
     bundled_cli.chmod(0o755)
     # Sign the nested CLI with native 16 KiB arm64 page hashes before signing the outer bundle
     # (Apple `ld` emits 4 KiB ad-hoc hashes ~147 KiB larger, and `--deep` skips `Resources/bin/`).
-    run_cmd(["codesign", "--force", "--sign", "-", str(bundled_cli)])
+    run_cmd(macos_codesign_command(bundled_cli, identity))
 
     staged_licenses = staged_res / "licenses" / "markitai"
     if staged_licenses.is_dir():
         shutil.copytree(staged_licenses, res_dir / "licenses" / "markitai")
 
-    run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(bundle)])
+    run_cmd(macos_codesign_command(bundle, identity, is_bundle=True))
 
     if not e2e:
         dmg_path = out / f"{SLUG}-{version}-{goarch}.dmg"
         make_macos_dmg(bundle, dmg_path, app_name)
+        if identity.startswith("Developer ID Application:"):
+            run_cmd(macos_codesign_command(dmg_path, identity, is_dmg=True))
 
 
 def linux_cc_command(root, output, e2e=False, cc=None):
@@ -1649,7 +1688,7 @@ def build_windows_native(platform, version, e2e, root, out):
         embed_msi_transforms(final_msi, transforms, arch=msi_tpl_arch)
 
 
-def build(platform, e2e=False, *, root=ROOT):
+def build(platform, e2e=False, *, root=ROOT, sign_identity=None):
     if platform not in SHIPPED:
         raise SystemExit(f"This round builds {', '.join(sorted(SHIPPED))}, not {platform}")
     version = app_version(root)
@@ -1669,7 +1708,7 @@ def build(platform, e2e=False, *, root=ROOT):
     if out.exists():
         shutil.rmtree(out)
     if platform.startswith("darwin/"):
-        build_macos_native(platform, version, e2e, root, out)
+        build_macos_native(platform, version, e2e, root, out, sign_identity=sign_identity)
     elif platform.startswith("linux/"):
         build_linux_native(platform, version, e2e, root, out)
     else:
@@ -1772,13 +1811,15 @@ def main(argv=None):
     building = commands.add_parser("build", help="build the app from the staged resources")
     building.add_argument("--platform", required=True, choices=sorted(SHIPPED))
     building.add_argument("--e2e", action="store_true", help="the automation build scripts/desktop_web_e2e.py drives")
+    building.add_argument("--sign-identity",
+                          help="macOS codesign identity (overrides MARKITAI_MACOS_SIGN_IDENTITY; defaults to ad-hoc '-')")
     commands.add_parser("vet", help="validate metadata/WiX XML, run core C tests and compile-check host shells")
     commands.add_parser("archive-key", help="name what a CLI archive of HEAD is built from")
     args = parser.parse_args(argv)
     if args.command == "stage":
         stage(args.archive.resolve(), args.sums.resolve() if args.sums else None)
     elif args.command == "build":
-        build(args.platform, args.e2e)
+        build(args.platform, args.e2e, sign_identity=args.sign_identity)
     elif args.command == "archive-key":
         print(archive_key())
     else:

@@ -858,5 +858,58 @@ class LinuxPackageTests(unittest.TestCase):
                                  ["mimeinfo.cache", "other.desktop"] if other else ["other.desktop"])
 
 
+class MacosSigningTests(unittest.TestCase):
+    def test_macos_sign_identity_resolution_and_e2e_isolation(self):
+        self.assertEqual(desktop_web_build.macos_sign_identity(env={}), "-")
+        self.assertEqual(desktop_web_build.macos_sign_identity(env={"MARKITAI_MACOS_SIGN_IDENTITY": "  "}), "-")
+        self.assertEqual(
+            desktop_web_build.macos_sign_identity(env={"MARKITAI_MACOS_SIGN_IDENTITY": "Markitai Local Dev"}),
+            "Markitai Local Dev",
+        )
+        self.assertEqual(
+            desktop_web_build.macos_sign_identity(
+                "Developer ID Application: Example (TEAM123456)",
+                env={"MARKITAI_MACOS_SIGN_IDENTITY": "Markitai Local Dev"},
+            ),
+            "Developer ID Application: Example (TEAM123456)",
+        )
+        # E2E builds always stay ad-hoc regardless of caller env or CLI flags.
+        self.assertEqual(
+            desktop_web_build.macos_sign_identity(
+                "Markitai Local Dev",
+                e2e=True,
+                env={"MARKITAI_MACOS_SIGN_IDENTITY": "Developer ID Application: Example (TEAM123456)"},
+            ),
+            "-",
+        )
+
+    def test_macos_codesign_command_shapes(self):
+        self.assertEqual(
+            desktop_web_build.macos_codesign_command("/tmp/markitai", "-"),
+            ["codesign", "--force", "--sign", "-", "/tmp/markitai"],
+        )
+        self.assertEqual(
+            desktop_web_build.macos_codesign_command("/tmp/Markitai.app", "-", is_bundle=True),
+            ["codesign", "--force", "--deep", "--sign", "-", "/tmp/Markitai.app"],
+        )
+        self.assertEqual(
+            desktop_web_build.macos_codesign_command("/tmp/Markitai.app", "Markitai Local Dev", is_bundle=True),
+            ["codesign", "--force", "--deep", "--sign", "Markitai Local Dev", "/tmp/Markitai.app"],
+        )
+        dev_id = "Developer ID Application: Example (TEAM123456)"
+        self.assertEqual(
+            desktop_web_build.macos_codesign_command("/tmp/markitai", dev_id),
+            ["codesign", "--force", "--options", "runtime", "--timestamp", "--sign", dev_id, "/tmp/markitai"],
+        )
+        self.assertEqual(
+            desktop_web_build.macos_codesign_command("/tmp/Markitai.app", dev_id, is_bundle=True),
+            ["codesign", "--force", "--options", "runtime", "--timestamp", "--sign", dev_id, "/tmp/Markitai.app"],
+        )
+        self.assertEqual(
+            desktop_web_build.macos_codesign_command("/tmp/markitai.dmg", dev_id, is_dmg=True),
+            ["codesign", "--force", "--timestamp", "--sign", dev_id, "/tmp/markitai.dmg"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
