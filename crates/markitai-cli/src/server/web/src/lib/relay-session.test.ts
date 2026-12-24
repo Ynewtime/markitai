@@ -243,3 +243,14 @@ test("shouldUseBrowserRetry routes site-refusal or known-domain URLs while respe
   const relayIdx = conversionsPage.indexOf('key: "relay",\n              label: t.openRelayAction');
   assert.ok(retryIdx > 0 && reconvertIdx > retryIdx && relayIdx > reconvertIdx);
 });
+
+test("R13-PSL: multi-tenant hosting suffixes stay strictly isolated across subdomains", () => {
+  assert.equal(extractBaseDomain("a.github.io"), "a.github.io");
+  assert.equal(extractBaseDomain("b.github.io"), "b.github.io");
+  assert.equal(extractBaseDomain("sub.a.github.io"), "a.github.io");
+  assert.equal(extractBaseDomain("my-site.pages.dev"), "my-site.pages.dev");
+  assert.equal(extractBaseDomain("app.vercel.app"), "app.vercel.app");
+  assert.equal(hostMatchesDomain("b.github.io", "a.github.io"), false);
+  assert.equal(matchesRelayDomain("https://b.github.io/post", ["a.github.io"]), false);
+  assert.equal(matchesRelayDomain("https://sub.a.github.io/post", ["a.github.io"]), true);
+});

@@ -49,6 +49,12 @@ WKWebsiteDataStore *mw_shared_relay_data_store(void) {
     static WKWebsiteDataStore *store = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+#ifdef MARKITAI_E2E
+        if (getenv("MARKITAI_WEB_E2E_DIR") != NULL) {
+            store = [WKWebsiteDataStore nonPersistentDataStore];
+            return;
+        }
+#endif
         if (@available(macOS 14.0, *)) {
             NSUUID *storeId = [[NSUUID alloc] initWithUUIDString:@"7C2D9F4A-5B6E-4D1F-9A83-3E4F12C6A901"];
             store = [WKWebsiteDataStore dataStoreForIdentifier:storeId];
@@ -59,22 +65,38 @@ WKWebsiteDataStore *mw_shared_relay_data_store(void) {
     return store;
 }
 
-static BOOL mw_sqlite_table_has_column(sqlite3 *db, const char *table, const char *column) {
-    if (!db || !table || !column) return NO;
+typedef enum {
+    MW_COL_ERROR = -1,
+    MW_COL_ABSENT = 0,
+    MW_COL_PRESENT = 1
+} mw_col_state_t;
+
+static mw_col_state_t mw_sqlite_table_has_column(sqlite3 *db, const char *table, const char *column) {
+    if (!db || !table || !column) return MW_COL_ERROR;
     NSString *sql = [NSString stringWithFormat:@"PRAGMA table_info(%s)", table];
     sqlite3_stmt *stmt = NULL;
-    BOOL found = NO;
-    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) == SQLITE_OK) {
-        while (sqlite3_step(stmt) == SQLITE_ROW) {
-            const unsigned char *name = sqlite3_column_text(stmt, 1);
-            if (name && strcmp((const char *)name, column) == 0) {
-                found = YES;
-                break;
-            }
-        }
-        sqlite3_finalize(stmt);
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) != SQLITE_OK) {
+        return MW_COL_ERROR;
     }
-    return found;
+    mw_col_state_t found = MW_COL_ABSENT;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const unsigned char *name = sqlite3_column_text(stmt, 1);
+        if (name && strcmp((const char *)name, column) == 0) {
+            found = MW_COL_PRESENT;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return (rc == SQLITE_DONE) ? found : MW_COL_ERROR;
+}
+
+static NSString *mw_sqlite_column_nsstring(sqlite3_stmt *stmt, int col) {
+    if (sqlite3_column_type(stmt, col) == SQLITE_NULL) return nil;
+    const void *bytes = sqlite3_column_text(stmt, col);
+    int len = sqlite3_column_bytes(stmt, col);
+    if (!bytes || len < 0) return nil;
+    if (len == 0) return @"";
+    return [[NSString alloc] initWithBytes:bytes length:(NSUInteger)len encoding:NSUTF8StringEncoding];
 }
 
 static BOOL mw_is_multipart_tld(NSString *secondLast, NSString *last) {
@@ -87,6 +109,22 @@ static BOOL mw_is_multipart_tld(NSString *secondLast, NSString *last) {
         ]];
     });
     return [s_common containsObject:secondLast];
+}
+
+static BOOL mw_is_multitenant_public_suffix(NSString *twoLabelSuffix) {
+    static NSSet<NSString *> *s_hosts = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_hosts = [NSSet setWithArray:@[
+            @"github.io", @"gitlab.io", @"pages.dev", @"workers.dev",
+            @"vercel.app", @"netlify.app", @"web.app", @"firebaseapp.com",
+            @"herokuapp.com", @"fly.dev", @"onrender.com", @"appspot.com",
+            @"cloudfront.net", @"azurewebsites.net", @"blogspot.com",
+            @"wordpress.com", @"tumblr.com", @"substack.com",
+            @"notion.site", @"myshopify.com", @"githubusercontent.com"
+        ]];
+    });
+    return [s_hosts containsObject:twoLabelSuffix];
 }
 
 NSString *mw_cookie_base_domain(NSString *host) {
@@ -123,10 +161,11 @@ NSString *mw_cookie_base_domain(NSString *host) {
 
     NSString *last = parts[parts.count - 1];
     NSString *secondLast = parts[parts.count - 2];
-    if (parts.count >= 3 && mw_is_multipart_tld(secondLast, last)) {
-        return [NSString stringWithFormat:@"%@.%@.%@", parts[parts.count - 3], secondLast, last];
+    NSString *twoLabel = [NSString stringWithFormat:@"%@.%@", secondLast, last];
+    if (parts.count >= 3 && (mw_is_multipart_tld(secondLast, last) || mw_is_multitenant_public_suffix(twoLabel))) {
+        return [NSString stringWithFormat:@"%@.%@", parts[parts.count - 3], twoLabel];
     }
-    return [NSString stringWithFormat:@"%@.%@", secondLast, last];
+    return twoLabel;
 }
 
 BOOL mw_host_matches_domain(NSString *host, NSString *domain) {
@@ -210,43 +249,61 @@ static BOOL mw_resolve_profile_id(NSString *appSupportDir,
     return YES;
 }
 
-static NSString * mw_copy_sqlite_snapshot(NSString *cookiePath, NSString **outTempDir, BOOL *outPermDenied) {
-    NSString *tmpTemplate = [NSTemporaryDirectory() stringByAppendingPathComponent:@"markitai-ck-XXXXXX"];
-    char *tmpl = strdup(tmpTemplate.UTF8String);
-    if (!tmpl) return nil;
-    char *created = mkdtemp(tmpl);
-    if (!created) {
-        free(tmpl);
-        return nil;
-    }
-    chmod(created, 0700);
-    NSString *dir = [NSString stringWithUTF8String:created];
-    free(tmpl);
-
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *dstMain = [dir stringByAppendingPathComponent:@"Cookies"];
-    NSError *err = nil;
-    if (![fm copyItemAtPath:cookiePath toPath:dstMain error:&err]) {
-        if (err && (err.code == NSFileReadNoPermissionError || errno == EACCES || errno == EPERM) && outPermDenied) {
+/* Atomically copy a live Chromium SQLite cookie database (including active WAL frames) into
+ * an isolated in-memory database via SQLite's official Online Backup API so we never observe
+ * mismatched DB/WAL/SHM file copies and never write decrypted or raw copies to disk. */
+static sqlite3 *mw_open_consistent_cookie_db(NSString *cookiePath, BOOL *outPermDenied) {
+    if (!cookiePath || cookiePath.length == 0) return NULL;
+    if (access(cookiePath.UTF8String, R_OK) != 0) {
+        if ((errno == EACCES || errno == EPERM) && outPermDenied) {
             *outPermDenied = YES;
         }
-        [fm removeItemAtPath:dir error:nil];
-        return nil;
+        return NULL;
     }
-    chmod(dstMain.UTF8String, 0600);
 
-    /* Copy optional WAL/SHM sidecars so live Chrome writes are visible in the snapshot. */
-    for (NSString *suffix in @[ @"-wal", @"-shm" ]) {
-        NSString *srcSidecar = [cookiePath stringByAppendingString:suffix];
-        if ([fm fileExistsAtPath:srcSidecar]) {
-            NSString *dstSidecar = [dstMain stringByAppendingString:suffix];
-            if ([fm copyItemAtPath:srcSidecar toPath:dstSidecar error:nil]) {
-                chmod(dstSidecar.UTF8String, 0600);
-            }
+    sqlite3 *srcDb = NULL;
+    int openRc = sqlite3_open_v2(cookiePath.UTF8String, &srcDb, SQLITE_OPEN_READONLY, NULL);
+    if (openRc != SQLITE_OK) {
+        if (srcDb) sqlite3_close(srcDb);
+        if ((openRc == SQLITE_PERM || openRc == SQLITE_CANTOPEN) &&
+            (errno == EACCES || errno == EPERM) && outPermDenied) {
+            *outPermDenied = YES;
         }
+        return NULL;
     }
-    if (outTempDir) *outTempDir = dir;
-    return dstMain;
+    sqlite3_busy_timeout(srcDb, 2000);
+
+    sqlite3 *memDb = NULL;
+    if (sqlite3_open_v2(":memory:", &memDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK) {
+        if (memDb) sqlite3_close(memDb);
+        sqlite3_close(srcDb);
+        return NULL;
+    }
+
+    sqlite3_backup *backup = sqlite3_backup_init(memDb, "main", srcDb, "main");
+    if (!backup) {
+        sqlite3_close(memDb);
+        sqlite3_close(srcDb);
+        return NULL;
+    }
+    int stepRc = SQLITE_OK;
+    for (int tries = 0; tries < 20; tries++) {
+        stepRc = sqlite3_backup_step(backup, -1);
+        if (stepRc == SQLITE_DONE) break;
+        if (stepRc == SQLITE_BUSY || stepRc == SQLITE_LOCKED) {
+            sqlite3_sleep(50);
+            continue;
+        }
+        break;
+    }
+    int finishRc = sqlite3_backup_finish(backup);
+    sqlite3_close(srcDb);
+
+    if (stepRc != SQLITE_DONE || finishRc != SQLITE_OK) {
+        sqlite3_close(memDb);
+        return NULL;
+    }
+    return memDb;
 }
 
 static int64_t mw_now_webkit_us(void) {
@@ -361,9 +418,8 @@ NSDictionary *mw_chrome_list_sites_in(NSString *appSupportDir, NSString *profile
         };
     }
 
-    NSString *tempDir = nil;
-    NSString *snapPath = mw_copy_sqlite_snapshot(cookiePath, &tempDir, &permDenied);
-    if (!snapPath) {
+    sqlite3 *db = mw_open_consistent_cookie_db(cookiePath, &permDenied);
+    if (!db) {
         return @{
             @"ok": @NO,
             @"errorCode": permDenied ? @"permission_denied" : @"db_copy_failed",
@@ -371,14 +427,13 @@ NSDictionary *mw_chrome_list_sites_in(NSString *appSupportDir, NSString *profile
         };
     }
 
-    sqlite3 *db = NULL;
     NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSMutableOrderedSet<NSString *> *> *hostsByDomain = [NSMutableDictionary dictionary];
     BOOL dbOk = NO;
 
-    if (sqlite3_open_v2(snapPath.UTF8String, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
-        BOOL hasTopFrame = mw_sqlite_table_has_column(db, "cookies", "top_frame_site_key");
-        const char *sql = hasTopFrame
+    mw_col_state_t topFrameState = mw_sqlite_table_has_column(db, "cookies", "top_frame_site_key");
+    if (topFrameState != MW_COL_ERROR) {
+        const char *sql = (topFrameState == MW_COL_PRESENT)
             ? "SELECT host_key, COUNT(*) FROM cookies "
               "WHERE (has_expires = 0 OR expires_utc = 0 OR expires_utc > ?1) "
               "AND (top_frame_site_key = '' OR top_frame_site_key IS NULL) "
@@ -389,11 +444,11 @@ NSDictionary *mw_chrome_list_sites_in(NSString *appSupportDir, NSString *profile
         sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(stmt, 1, mw_now_webkit_us());
-            while (sqlite3_step(stmt) == SQLITE_ROW) {
-                const unsigned char *rawHost = sqlite3_column_text(stmt, 0);
+            int stepRc = SQLITE_OK;
+            while ((stepRc = sqlite3_step(stmt)) == SQLITE_ROW) {
+                NSString *host = mw_sqlite_column_nsstring(stmt, 0);
                 int count = sqlite3_column_int(stmt, 1);
-                if (!rawHost || count <= 0) continue;
-                NSString *host = [NSString stringWithUTF8String:(const char *)rawHost];
+                if (!host || host.length == 0 || count <= 0) continue;
                 NSString *base = mw_cookie_base_domain(host);
                 if (base.length == 0) continue;
                 NSInteger prev = [counts[base] integerValue];
@@ -408,14 +463,10 @@ NSDictionary *mw_chrome_list_sites_in(NSString *appSupportDir, NSString *profile
                 }
             }
             sqlite3_finalize(stmt);
-            dbOk = YES;
+            dbOk = (stepRc == SQLITE_DONE);
         }
-        sqlite3_close(db);
     }
-
-    if (tempDir) {
-        [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
-    }
+    sqlite3_close(db);
 
     if (!dbOk) {
         return @{
@@ -450,32 +501,15 @@ NSDictionary *mw_chrome_list_sites_in(NSString *appSupportDir, NSString *profile
 
 static NSData * mw_fetch_keychain_password(const char *serviceName, const char *accountName, OSStatus *outStatus) {
     if (!serviceName || !serviceName[0]) return nil;
-    if (accountName && accountName[0]) {
-        NSDictionary *exactQuery = @{
-            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-            (__bridge id)kSecAttrService: [NSString stringWithUTF8String:serviceName],
-            (__bridge id)kSecAttrAccount: [NSString stringWithUTF8String:accountName],
-            (__bridge id)kSecReturnData: @YES,
-            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
-        };
-        CFTypeRef exactResult = NULL;
-        OSStatus exactStatus = SecItemCopyMatching((__bridge CFDictionaryRef)exactQuery, &exactResult);
-        if (exactStatus == errSecSuccess && exactResult != NULL) {
-            if (outStatus) *outStatus = exactStatus;
-            return (__bridge_transfer NSData *)exactResult;
-        }
-        if (exactResult != NULL) CFRelease(exactResult);
-        if (exactStatus != errSecItemNotFound) {
-            if (outStatus) *outStatus = exactStatus;
-            return nil;
-        }
-    }
-    NSDictionary *query = @{
+    NSMutableDictionary *query = [NSMutableDictionary dictionaryWithDictionary:@{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService: [NSString stringWithUTF8String:serviceName],
         (__bridge id)kSecReturnData: @YES,
         (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
-    };
+    }];
+    if (accountName && accountName[0]) {
+        query[(__bridge id)kSecAttrAccount] = [NSString stringWithUTF8String:accountName];
+    }
     CFTypeRef result = NULL;
     OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
     if (outStatus) *outStatus = status;
@@ -557,19 +591,27 @@ NSData * mw_chrome_decrypt_cookie_value(NSData *encryptedValue,
 
     size_t startOffset = 0;
     /* Chromium SQLite cookie DB v24+ prepends SHA-256(host_key) (32 bytes) before encryption. */
-    if (outLen >= CC_SHA256_DIGEST_LENGTH && hostKey.length > 0) {
+    if (dbVersion >= 24) {
+        if (outLen < CC_SHA256_DIGEST_LENGTH || hostKey.length == 0 || !hostKey.UTF8String) {
+            memset_s(plain, outCap, 0, outCap);
+            free(plain);
+            return nil;
+        }
         const char *hkUtf8 = hostKey.UTF8String;
-        if (hkUtf8) {
-            uint8_t expectedHash[CC_SHA256_DIGEST_LENGTH];
-            CC_SHA256(hkUtf8, (CC_LONG)strlen(hkUtf8), expectedHash);
-            if (memcmp(plain, expectedHash, CC_SHA256_DIGEST_LENGTH) == 0) {
-                startOffset = CC_SHA256_DIGEST_LENGTH;
-            } else if (dbVersion >= 24) {
-                /* Strict domain-hash verification failed on a v24+ database: skip corrupt/mismatched entry. */
-                memset_s(plain, outCap, 0, outCap);
-                free(plain);
-                return nil;
-            }
+        uint8_t expectedHash[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(hkUtf8, (CC_LONG)strlen(hkUtf8), expectedHash);
+        if (memcmp(plain, expectedHash, CC_SHA256_DIGEST_LENGTH) != 0) {
+            memset_s(plain, outCap, 0, outCap);
+            free(plain);
+            return nil;
+        }
+        startOffset = CC_SHA256_DIGEST_LENGTH;
+    } else if (outLen >= CC_SHA256_DIGEST_LENGTH && hostKey.length > 0 && hostKey.UTF8String) {
+        const char *hkUtf8 = hostKey.UTF8String;
+        uint8_t expectedHash[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(hkUtf8, (CC_LONG)strlen(hkUtf8), expectedHash);
+        if (memcmp(plain, expectedHash, CC_SHA256_DIGEST_LENGTH) == 0) {
+            startOffset = CC_SHA256_DIGEST_LENGTH;
         }
     }
 
@@ -635,9 +677,8 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
             return;
         }
 
-        NSString *tempDir = nil;
-        NSString *snapPath = mw_copy_sqlite_snapshot(cookiePath, &tempDir, &permDenied);
-        if (!snapPath) {
+        sqlite3 *db = mw_open_consistent_cookie_db(cookiePath, &permDenied);
+        if (!db) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(@{
                     @"ok": @NO,
@@ -645,16 +686,6 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
                     @"importedCount": @0,
                     @"domains": @[],
                 });
-            });
-            return;
-        }
-
-        sqlite3 *db = NULL;
-        if (sqlite3_open_v2(snapPath.UTF8String, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-            if (db) sqlite3_close(db);
-            if (tempDir) [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(@{ @"ok": @NO, @"errorCode": @"db_read_failed", @"importedCount": @0, @"domains": @[] });
             });
             return;
         }
@@ -669,36 +700,52 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
                 sqlite3_finalize(mstmt);
             }
         }
+        if (dbVersion <= 0) {
+            sqlite3_close(db);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(@{ @"ok": @NO, @"errorCode": @"db_read_failed", @"importedCount": @0, @"domains": @[] });
+            });
+            return;
+        }
+
+        mw_col_state_t topFrameState = mw_sqlite_table_has_column(db, "cookies", "top_frame_site_key");
+        mw_col_state_t lastUpdateState = mw_sqlite_table_has_column(db, "cookies", "last_update_utc");
+        mw_col_state_t creationState = mw_sqlite_table_has_column(db, "cookies", "creation_utc");
+        if (topFrameState == MW_COL_ERROR || lastUpdateState == MW_COL_ERROR || creationState == MW_COL_ERROR) {
+            sqlite3_close(db);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(@{ @"ok": @NO, @"errorCode": @"db_read_failed", @"importedCount": @0, @"domains": @[] });
+            });
+            return;
+        }
 
         /* First collect matching rows so we only touch macOS Keychain if encrypted rows exist.
          * Filter out CHIPS third-party partitioned cookies and order oldest-to-newest so the latest
          * primary cookie wins when duplicate keys exist. */
         NSMutableArray<NSDictionary *> *matchedRows = [NSMutableArray array];
         BOOL needsDecryption = NO;
-        BOOL hasTopFrame = mw_sqlite_table_has_column(db, "cookies", "top_frame_site_key");
-        BOOL hasLastUpdate = mw_sqlite_table_has_column(db, "cookies", "last_update_utc");
-        BOOL hasCreation = mw_sqlite_table_has_column(db, "cookies", "creation_utc");
         NSMutableString *sqlStr = [NSMutableString stringWithString:
             @"SELECT host_key, name, value, encrypted_value, path, expires_utc, "
              "is_secure, is_httponly, has_expires, samesite "
              "FROM cookies "
              "WHERE (has_expires = 0 OR expires_utc = 0 OR expires_utc > ?1)"];
-        if (hasTopFrame) {
+        if (topFrameState == MW_COL_PRESENT) {
             [sqlStr appendString:@" AND (top_frame_site_key = '' OR top_frame_site_key IS NULL)"];
         }
-        if (hasLastUpdate) {
+        if (lastUpdateState == MW_COL_PRESENT) {
             [sqlStr appendString:@" ORDER BY last_update_utc ASC"];
-        } else if (hasCreation) {
+        } else if (creationState == MW_COL_PRESENT) {
             [sqlStr appendString:@" ORDER BY creation_utc ASC"];
         }
         sqlite3_stmt *stmt = NULL;
+        BOOL queryOk = NO;
         if (sqlite3_prepare_v2(db, sqlStr.UTF8String, -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(stmt, 1, mw_now_webkit_us());
-            while (sqlite3_step(stmt) == SQLITE_ROW) {
-                const unsigned char *rawHost = sqlite3_column_text(stmt, 0);
-                const unsigned char *rawName = sqlite3_column_text(stmt, 1);
-                if (!rawHost || !rawName) continue;
-                NSString *hostKey = [NSString stringWithUTF8String:(const char *)rawHost];
+            int stepRc = SQLITE_OK;
+            while ((stepRc = sqlite3_step(stmt)) == SQLITE_ROW) {
+                NSString *hostKey = mw_sqlite_column_nsstring(stmt, 0);
+                NSString *name = mw_sqlite_column_nsstring(stmt, 1);
+                if (!hostKey || hostKey.length == 0 || !name || name.length == 0) continue;
                 BOOL matched = NO;
                 for (NSString *dom in cleanDomains) {
                     if (mw_host_matches_domain(hostKey, dom)) {
@@ -708,17 +755,15 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
                 }
                 if (!matched) continue;
 
-                NSString *name = [NSString stringWithUTF8String:(const char *)rawName];
-                const unsigned char *rawVal = sqlite3_column_text(stmt, 2);
-                NSString *plainVal = rawVal ? [NSString stringWithUTF8String:(const char *)rawVal] : @"";
+                NSString *plainVal = mw_sqlite_column_nsstring(stmt, 2) ?: @"";
                 const void *encBytes = sqlite3_column_blob(stmt, 3);
                 int encLen = sqlite3_column_bytes(stmt, 3);
                 NSData *encData = (encBytes && encLen > 0) ? [NSData dataWithBytes:encBytes length:(NSUInteger)encLen] : [NSData data];
-                if (plainVal.length == 0 && encData.length > 3) {
+                if (plainVal.length == 0 && encData.length > 0) {
                     needsDecryption = YES;
                 }
-                const unsigned char *rawPath = sqlite3_column_text(stmt, 4);
-                NSString *cookiePathStr = (rawPath && rawPath[0]) ? [NSString stringWithUTF8String:(const char *)rawPath] : @"/";
+                NSString *rawPathStr = mw_sqlite_column_nsstring(stmt, 4);
+                NSString *cookiePathStr = (rawPathStr && rawPathStr.length > 0) ? rawPathStr : @"/";
                 int64_t expiresUtc = sqlite3_column_int64(stmt, 5);
                 int isSecure = sqlite3_column_int(stmt, 6);
                 int isHttpOnly = sqlite3_column_int(stmt, 7);
@@ -739,10 +784,14 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
                 }];
             }
             sqlite3_finalize(stmt);
+            queryOk = (stepRc == SQLITE_DONE);
         }
         sqlite3_close(db);
-        if (tempDir) {
-            [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+        if (!queryOk) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(@{ @"ok": @NO, @"errorCode": @"db_read_failed", @"importedCount": @0, @"domains": @[] });
+            });
+            return;
         }
 
         NSMutableData *derivedKey = nil;
@@ -752,7 +801,7 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
             if (!kcPass) {
                 kcPass = mw_fetch_keychain_password(browser->keychain_service, browser->keychain_account, &kcStatus);
                 if (!kcPass && kcStatus == errSecItemNotFound && browser->keychain_fallback_service) {
-                    kcPass = mw_fetch_keychain_password(browser->keychain_fallback_service, NULL, &kcStatus);
+                    kcPass = mw_fetch_keychain_password(browser->keychain_fallback_service, "Chrome", &kcStatus);
                 }
             }
             if (!kcPass || kcPass.length == 0) {
@@ -774,7 +823,6 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
         }
 
         NSMutableArray<NSHTTPCookie *> *cookiesToSet = [NSMutableArray arrayWithCapacity:matchedRows.count];
-        NSMutableOrderedSet<NSString *> *importedDomains = [NSMutableOrderedSet orderedSet];
         NSUInteger skippedCount = 0;
         NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
         NSTimeInterval maxFutureSec = nowSec + 10.0 * 365.0 * 86400.0;
@@ -784,8 +832,8 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
             NSString *name = row[@"name"];
             NSString *val = row[@"value"];
             NSData *enc = row[@"enc"];
-            if (val.length == 0 && enc.length > 3 && derivedKey) {
-                NSData *dec = mw_chrome_decrypt_cookie_value(enc, host, derivedKey, dbVersion);
+            if (val.length == 0 && enc.length > 0) {
+                NSData *dec = derivedKey ? mw_chrome_decrypt_cookie_value(enc, host, derivedKey, dbVersion) : nil;
                 val = dec ? mw_sanitize_cookie_value(dec) : nil;
             }
             if (!val) {
@@ -824,8 +872,6 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
             NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:props];
             if (cookie) {
                 [cookiesToSet addObject:cookie];
-                NSString *base = mw_cookie_base_domain(host);
-                if (base.length > 0) [importedDomains addObject:base];
             } else {
                 skippedCount += 1;
             }
@@ -855,15 +901,34 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
                 }];
             }
             dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
-                /* Read-back barrier ensures the out-of-process WebKit NetworkProcess has committed
-                 * all injected cookies before callers reload or start a silent capture. */
+                /* Read-back barrier + verification: confirm which cookies actually committed
+                 * inside the out-of-process WebKit NetworkProcess before reporting counts/domains. */
                 [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *committed) {
-                    (void)committed;
+                    NSMutableSet<NSString *> *committedKeys = [NSMutableSet setWithCapacity:committed.count];
+                    for (NSHTTPCookie *c in committed) {
+                        NSString *dom = (c.domain ?: @"").lowercaseString;
+                        while ([dom hasPrefix:@"."]) dom = [dom substringFromIndex:1];
+                        [committedKeys addObject:[NSString stringWithFormat:@"%@\t%@\t%@", c.name ?: @"", dom, c.path ?: @"/"]];
+                    }
+                    NSMutableSet<NSString *> *verifiedKeys = [NSMutableSet set];
+                    NSMutableOrderedSet<NSString *> *verifiedDomains = [NSMutableOrderedSet orderedSet];
+                    NSUInteger verifiedCount = 0;
+                    for (NSHTTPCookie *ck in cookiesToSet) {
+                        NSString *dom = (ck.domain ?: @"").lowercaseString;
+                        while ([dom hasPrefix:@"."]) dom = [dom substringFromIndex:1];
+                        NSString *k = [NSString stringWithFormat:@"%@\t%@\t%@", ck.name ?: @"", dom, ck.path ?: @"/"];
+                        if ([committedKeys containsObject:k] && ![verifiedKeys containsObject:k]) {
+                            [verifiedKeys addObject:k];
+                            verifiedCount += 1;
+                            NSString *base = mw_cookie_base_domain(ck.domain);
+                            if (base.length > 0) [verifiedDomains addObject:base];
+                        }
+                    }
                     completion(@{
                         @"ok": @YES,
-                        @"importedCount": @(cookiesToSet.count),
+                        @"importedCount": @(verifiedCount),
                         @"skippedCount": @(skippedCount),
-                        @"domains": [importedDomains array],
+                        @"domains": [verifiedDomains array],
                     });
                 }];
             });
@@ -904,10 +969,14 @@ void mw_relay_clear_cookies_for_domain(WKWebsiteDataStore *store,
     NSString *target = mw_cookie_base_domain(domain);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!store || target.length == 0) {
-            completion(@{ @"ok": @YES, @"deletedCount": @0, @"domain": target ?: @"" });
+            completion(@{ @"ok": @NO, @"deletedCount": @0, @"domain": target ?: @"" });
             return;
         }
         WKHTTPCookieStore *cookieStore = store.httpCookieStore;
+        dispatch_group_t allGrp = dispatch_group_create();
+        __block NSUInteger deletedCookies = 0;
+
+        dispatch_group_enter(allGrp);
         [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
             NSMutableArray<NSHTTPCookie *> *matches = [NSMutableArray array];
             for (NSHTTPCookie *ck in cookies) {
@@ -915,20 +984,44 @@ void mw_relay_clear_cookies_for_domain(WKWebsiteDataStore *store,
                     [matches addObject:ck];
                 }
             }
+            deletedCookies = matches.count;
             if (matches.count == 0) {
-                completion(@{ @"ok": @YES, @"deletedCount": @0, @"domain": target });
+                dispatch_group_leave(allGrp);
                 return;
             }
-            dispatch_group_t grp = dispatch_group_create();
+            dispatch_group_t delGrp = dispatch_group_create();
             for (NSHTTPCookie *ck in matches) {
-                dispatch_group_enter(grp);
+                dispatch_group_enter(delGrp);
                 [cookieStore deleteCookie:ck completionHandler:^{
-                    dispatch_group_leave(grp);
+                    dispatch_group_leave(delGrp);
                 }];
             }
-            dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
-                completion(@{ @"ok": @YES, @"deletedCount": @(matches.count), @"domain": target });
+            dispatch_group_notify(delGrp, dispatch_get_main_queue(), ^{
+                dispatch_group_leave(allGrp);
             });
         }];
+
+        /* Also clear matching WebKit website storage records (localStorage, IndexedDB, caches, etc.). */
+        dispatch_group_enter(allGrp);
+        NSSet<NSString *> *allTypes = [WKWebsiteDataStore allWebsiteDataTypes];
+        [store fetchDataRecordsOfTypes:allTypes completionHandler:^(NSArray<WKWebsiteDataRecord *> *records) {
+            NSMutableArray<WKWebsiteDataRecord *> *matchedRecords = [NSMutableArray array];
+            for (WKWebsiteDataRecord *rec in records) {
+                if (mw_host_matches_domain(rec.displayName, target)) {
+                    [matchedRecords addObject:rec];
+                }
+            }
+            if (matchedRecords.count == 0) {
+                dispatch_group_leave(allGrp);
+                return;
+            }
+            [store removeDataOfTypes:allTypes forDataRecords:matchedRecords completionHandler:^{
+                dispatch_group_leave(allGrp);
+            }];
+        }];
+
+        dispatch_group_notify(allGrp, dispatch_get_main_queue(), ^{
+            completion(@{ @"ok": @YES, @"deletedCount": @(deletedCookies), @"domain": target });
+        });
     });
 }

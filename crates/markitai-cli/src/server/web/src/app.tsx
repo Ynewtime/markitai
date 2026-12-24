@@ -45,7 +45,7 @@ import { hasUnsaved } from "./lib/unsaved.ts";
 import { checkText, checkTitle, notesFor } from "./lib/update.ts";
 import { hasDesktopUpdateBridge, resolveDesktopUpdateEvent, triggerDesktopCheck, triggerDesktopInstall, triggerDesktopRestart } from "./lib/desktop-update.ts";
 import { focusDesktopWindow, isDesktopRelayAvailable, openDesktopRelay, packageCapturedHtml, parseCapturePayload } from "./lib/page-capture.ts";
-import { addRelayDomains, extractBaseDomain, readRelayDomains, shouldUseBrowserRetry, silentRelayCapture } from "./lib/relay-session.ts";
+import { addRelayDomains, extractBaseDomain, loadDesktopPrefs, readRelayDomains, shouldUseBrowserRetry, silentRelayCapture } from "./lib/relay-session.ts";
 import {
   classifyInPlaceTerminal,
   createRelayOperationCoordinator,
@@ -472,6 +472,17 @@ export function App() {
   const [relayDomains, setRelayDomains] = useState<string[]>(readRelayDomains);
   const relayDomainsRef = useRef(relayDomains);
   relayDomainsRef.current = relayDomains;
+  useEffect(() => {
+    if (!isDesktopRelayAvailable()) return;
+    let active = true;
+    void loadDesktopPrefs().then((prefs) => {
+      if (!active || !prefs.ok) return;
+      setRelayDomains(prefs.relayDomains);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const [cookieImport, setCookieImport] = useState<{ domain?: string } | null>(null);
   const capsRef = useRef(caps);
   capsRef.current = caps;

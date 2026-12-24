@@ -83,9 +83,14 @@ export function CookieImportDialog({
     if (!selectedProfileId) {
       setSites([]);
       setSelectedDomains(new Set());
+      setLoadingSites(false);
       return;
     }
     const epoch = ++siteLoadEpoch.current;
+    // Clear previous profile's sites and selections synchronously so switching profiles
+    // can never submit profile A's selected sites against profile B while loading.
+    setSites([]);
+    setSelectedDomains(new Set());
     setLoadingSites(true);
     setErrorText(null);
     void listChromeProfileSites(selectedProfileId).then((res) => {
@@ -172,21 +177,22 @@ export function CookieImportDialog({
   };
 
   const runImport = async () => {
-    if (!selectedProfileId || selectedDomains.size === 0 || importing) return;
+    if (!selectedProfileId || loadingSites || selectedDomains.size === 0 || importing) return;
     setImporting(true);
     setErrorText(null);
-    const chosen = [...selectedDomains];
+    const chosen = [...selectedDomains].slice(0, 64);
     const res = await importChromeCookies(selectedProfileId, chosen);
     setImporting(false);
     if (!res.ok) {
       setErrorText(errorForCode(res.errorCode));
       return;
     }
-    const effectiveDomains = res.domains.length > 0 ? res.domains : chosen;
-    if (autoReuse && effectiveDomains.length > 0) {
-      addRelayDomains(effectiveDomains);
+    // Only authorize domains that actually had >= 1 verified cookie committed into WebKit.
+    const verifiedDomains = res.importedCount > 0 ? res.domains : [];
+    if (autoReuse && verifiedDomains.length > 0) {
+      addRelayDomains(verifiedDomains);
     }
-    onImported({ domains: effectiveDomains, importedCount: res.importedCount, autoReuseEnabled: autoReuse });
+    onImported({ domains: verifiedDomains, importedCount: res.importedCount, autoReuseEnabled: autoReuse && verifiedDomains.length > 0 });
     onClose();
   };
 
@@ -301,7 +307,7 @@ export function CookieImportDialog({
                 <p class="cookie-muted">{t.cookieImportNoSites}</p>
               ) : (
                 <ul class="cookie-site-list" role="listbox" aria-multiselectable="true">
-                  {orderedSites.slice(0, 120).map((site) => {
+                  {orderedSites.slice(0, 64).map((site) => {
                     const checked = selectedDomains.has(site.domain);
                     return (
                       <li key={site.domain}>
@@ -353,7 +359,7 @@ export function CookieImportDialog({
               <button
                 type="button"
                 class="btn btn-primary"
-                disabled={!selectedProfileId || selectedDomains.size === 0 || importing}
+                disabled={!selectedProfileId || loadingSites || selectedDomains.size === 0 || importing}
                 aria-busy={importing || undefined}
                 onClick={() => void runImport()}
               >

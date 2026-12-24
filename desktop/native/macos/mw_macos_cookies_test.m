@@ -159,16 +159,20 @@ static void create_synthetic_cookie_db(NSString *dbPath, NSData *aesKey) {
 
 int main(void) {
     @autoreleasepool {
-        /* 1. Domain grouping & matching */
+        /* 1. Domain grouping & matching (including multi-tenant PSL suffixes) */
         assert([mw_cookie_base_domain(@".bilibili.com") isEqualToString:@"bilibili.com"]);
         assert([mw_cookie_base_domain(@"passport.bilibili.com") isEqualToString:@"bilibili.com"]);
         assert([mw_cookie_base_domain(@"mp.weixin.qq.com") isEqualToString:@"qq.com"]);
         assert([mw_cookie_base_domain(@"news.sina.com.cn") isEqualToString:@"sina.com.cn"]);
         assert([mw_cookie_base_domain(@"www.bbc.co.uk") isEqualToString:@"bbc.co.uk"]);
+        assert([mw_cookie_base_domain(@"a.github.io") isEqualToString:@"a.github.io"]);
+        assert([mw_cookie_base_domain(@"b.github.io") isEqualToString:@"b.github.io"]);
+        assert([mw_cookie_base_domain(@"docs.app.vercel.app") isEqualToString:@"app.vercel.app"]);
         assert([mw_cookie_base_domain(@"127.0.0.1") isEqualToString:@"127.0.0.1"]);
         assert(mw_host_matches_domain(@".bilibili.com", @"bilibili.com"));
         assert(mw_host_matches_domain(@"api.bilibili.com", @"bilibili.com"));
         assert(!mw_host_matches_domain(@"notbilibili.com", @"bilibili.com"));
+        assert(!mw_host_matches_domain(@"b.github.io", @"a.github.io"));
 
         /* 2. PBKDF2-SHA1 key derivation + AES-128-CBC v10 + v24 host-hash decryption */
         NSData *pw = [@"synthetic-safe-storage-passphrase" dataUsingEncoding:NSUTF8StringEncoding];
@@ -180,9 +184,11 @@ int main(void) {
         assert(decV24 != nil);
         assert([[[NSString alloc] initWithData:decV24 encoding:NSUTF8StringEncoding] isEqualToString:@"hello-v24-cookie"]);
 
-        /* Mismatched host_key on v24 must fail strictly */
+        /* Mismatched host_key or truncated (<32B) plaintext on v24 must fail strictly */
         NSData *badV24 = mw_chrome_decrypt_cookie_value(encV24, @".other.com", key, 24);
         assert(badV24 == nil);
+        NSData *shortV24 = encrypt_v10(@"short", @".bilibili.com", key, NO);
+        assert(mw_chrome_decrypt_cookie_value(shortV24, @".bilibili.com", key, 24) == nil);
 
         /* Legacy v23 (no SHA-256 prefix) still decrypts cleanly */
         NSData *encV23 = encrypt_v10(@"hello-v23-cookie", @".bilibili.com", key, NO);
@@ -276,6 +282,33 @@ int main(void) {
         NSArray *netSites = netSitesRes[@"sites"];
         assert(netSites.count == 1);
         assert([netSites[0][@"domain"] isEqualToString:@"fresh.example"]);
+
+        /* 5. Active WAL writer kept open concurrently: Online Backup API reads live committed WAL rows cleanly */
+        {
+            sqlite3 *liveWriter = NULL;
+            assert(sqlite3_open(netDbPath.UTF8String, &liveWriter) == SQLITE_OK);
+            assert(sqlite3_exec(liveWriter, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL) == SQLITE_OK);
+            int64_t futureUs = ((int64_t)[[NSDate date] timeIntervalSince1970] + 86400LL + 11644473600LL) * 1000000LL;
+            sqlite3_stmt *wst = NULL;
+            const char *wins = "INSERT INTO cookies VALUES (?1, 'live', 'ok', X'', '/', ?2, 1, 1, 1, 1, '', 300);";
+            assert(sqlite3_prepare_v2(liveWriter, wins, -1, &wst, NULL) == SQLITE_OK);
+            sqlite3_bind_text(wst, 1, "tenant1.github.io", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(wst, 2, futureUs);
+            assert(sqlite3_step(wst) == SQLITE_DONE);
+            sqlite3_finalize(wst);
+
+            /* Keep liveWriter open (uncheckpointed WAL!) while listing sites */
+            NSDictionary *walRes = mw_chrome_list_sites_in(root, @"chrome::Profile 1");
+            assert([walRes[@"ok"] boolValue]);
+            NSArray *walSites = walRes[@"sites"];
+            assert(walSites.count == 2);
+            BOOL sawTenant = NO;
+            for (NSDictionary *entry in walSites) {
+                if ([entry[@"domain"] isEqualToString:@"tenant1.github.io"]) sawTenant = YES;
+            }
+            assert(sawTenant);
+            sqlite3_close(liveWriter);
+        }
 
         [fm removeItemAtPath:root error:nil];
         printf("mw_macos_cookies_test: all assertions passed\n");

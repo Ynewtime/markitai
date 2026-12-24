@@ -428,7 +428,11 @@ export function ConfigSettings({
   const handleClearRelayDomain = async (domain: string) => {
     setClearingDomain(domain);
     try {
-      await clearRelaySessionCookies(domain);
+      const ok = await clearRelaySessionCookies(domain);
+      if (!ok) {
+        toast({ id: "relay-session-clear", tone: "error", text: t.cookieImportErrGeneric });
+        return;
+      }
       const next = removeRelayDomain(domain);
       onRelayDomainsChange?.(next);
       refreshRelayCookies();

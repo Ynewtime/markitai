@@ -10,8 +10,34 @@
 import { isDesktopRelayAvailable, postDesktopMessage, sanitizeCaptureUrl } from "./page-capture.ts";
 
 export const RELAY_DOMAINS_KEY = "markitai.relay.domains";
+export const OPEN_WEB_PAGE_MODE_KEY = "markitai.open_web_page_mode";
+
+export type OpenWebPageMode = "in_app" | "system";
 
 const MULTIPART_SECOND_LEVEL = new Set(["co", "com", "org", "net", "gov", "edu", "ac", "ne", "or", "go"]);
+const MULTITENANT_PUBLIC_SUFFIXES = new Set([
+  "github.io",
+  "gitlab.io",
+  "pages.dev",
+  "workers.dev",
+  "vercel.app",
+  "netlify.app",
+  "web.app",
+  "firebaseapp.com",
+  "herokuapp.com",
+  "fly.dev",
+  "onrender.com",
+  "appspot.com",
+  "cloudfront.net",
+  "azurewebsites.net",
+  "blogspot.com",
+  "wordpress.com",
+  "tumblr.com",
+  "substack.com",
+  "notion.site",
+  "myshopify.com",
+  "githubusercontent.com",
+]);
 
 export interface ChromeProfileInfo {
   id: string;
@@ -87,10 +113,11 @@ export function extractBaseDomain(hostOrUrl: string): string | null {
   if (parts.every((part) => /^\d+$/.test(part))) return host;
   const last = parts[parts.length - 1] ?? "";
   const second = parts[parts.length - 2] ?? "";
-  if (parts.length >= 3 && last.length === 2 && MULTIPART_SECOND_LEVEL.has(second)) {
-    return `${parts[parts.length - 3]}.${second}.${last}`;
+  const twoLabel = `${second}.${last}`;
+  if (parts.length >= 3 && ((last.length === 2 && MULTIPART_SECOND_LEVEL.has(second)) || MULTITENANT_PUBLIC_SUFFIXES.has(twoLabel))) {
+    return `${parts[parts.length - 3]}.${twoLabel}`;
   }
-  return `${second}.${last}`;
+  return twoLabel;
 }
 
 /** Whether `host` equals `domain` or is a subdomain of `domain`. */
@@ -180,7 +207,78 @@ export function writeRelayDomains(domains: readonly string[]): string[] {
   } catch {
     /* Storage blocked: memory state still reflects the current session. */
   }
+  if (isDesktopRelayAvailable()) {
+    postDesktopMessage("SetDesktopPref", ["relayDomains", next]);
+  }
   return next;
+}
+
+export function readOpenWebPageMode(): OpenWebPageMode {
+  try {
+    const raw = localStorage.getItem(OPEN_WEB_PAGE_MODE_KEY);
+    if (raw === "system" || raw === "in_app") return raw;
+  } catch {
+    /* ignore */
+  }
+  return "in_app";
+}
+
+export function writeOpenWebPageMode(mode: OpenWebPageMode): OpenWebPageMode {
+  const clean: OpenWebPageMode = mode === "system" ? "system" : "in_app";
+  try {
+    localStorage.setItem(OPEN_WEB_PAGE_MODE_KEY, clean);
+  } catch {
+    /* ignore */
+  }
+  if (isDesktopRelayAvailable()) {
+    postDesktopMessage("SetDesktopPref", ["openWebPageMode", clean]);
+  }
+  return clean;
+}
+
+export interface DesktopPrefsResult {
+  ok: boolean;
+  relayDomains: string[];
+  openWebPageMode: OpenWebPageMode;
+}
+
+/** Load durable desktop preferences persisted in native NSUserDefaults (survives localhost port changes). */
+export async function loadDesktopPrefs(): Promise<DesktopPrefsResult> {
+  if (!isDesktopRelayAvailable()) {
+    return { ok: false, relayDomains: readRelayDomains(), openWebPageMode: readOpenWebPageMode() };
+  }
+  const id = nextRequestId("prefs");
+  const raw = await invokeNativeEvent<{ ok?: unknown; relayDomains?: unknown; openWebPageMode?: unknown }>(
+    "markitai:desktop-prefs-result",
+    "GetDesktopPrefs",
+    [],
+    id,
+    5_000,
+    { ok: false },
+  );
+  if (raw.ok !== true) {
+    return { ok: false, relayDomains: readRelayDomains(), openWebPageMode: readOpenWebPageMode() };
+  }
+  const nativeDomains = Array.isArray(raw.relayDomains)
+    ? normalizeDomainList(raw.relayDomains.filter((d): d is string => typeof d === "string"))
+    : [];
+  const merged = normalizeDomainList([...nativeDomains, ...readRelayDomains()]);
+  try {
+    if (merged.length) localStorage.setItem(RELAY_DOMAINS_KEY, JSON.stringify(merged));
+    else localStorage.removeItem(RELAY_DOMAINS_KEY);
+  } catch {
+    /* ignore */
+  }
+  const mode: OpenWebPageMode =
+    raw.openWebPageMode === "system" || raw.openWebPageMode === "in_app"
+      ? raw.openWebPageMode
+      : readOpenWebPageMode();
+  try {
+    localStorage.setItem(OPEN_WEB_PAGE_MODE_KEY, mode);
+  } catch {
+    /* ignore */
+  }
+  return { ok: true, relayDomains: merged, openWebPageMode: mode };
 }
 
 export function addRelayDomains(toAdd: readonly string[]): string[] {

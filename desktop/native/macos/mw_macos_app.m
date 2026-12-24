@@ -785,9 +785,12 @@ typedef struct {
 @property (nonatomic, assign) BOOL relayPaneOpen;
 @property (nonatomic, assign) BOOL didExpandForRelay;
 @property (nonatomic, assign) BOOL animatingRelaySplit;
+@property (nonatomic, assign) BOOL userDraggedRelayDivider;
 @property (nonatomic, assign) NSUInteger relayAnimGen;
 @property (nonatomic, assign) CGFloat preSplitLeftWidth;
 @property (nonatomic, assign) NSRect preSplitWindowFrame;
+@property (nonatomic, assign) NSSize preSplitMinSize;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, id> *ephemeralPrefs;
 
 - (void)showPhase:(mw_phase_t)phase;
 - (int)unfinishedCount:(int *)outN;
@@ -1006,6 +1009,7 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, assign) NSUInteger navGen;
 @property (nonatomic, assign) CGFloat naturalPageWidth;
+@property (nonatomic, assign) BOOL userAdjustedZoom;
 @property (nonatomic, copy) NSString *currentOperationId;
 @property (nonatomic, copy) NSString *currentIntent;
 @property (nonatomic, weak) WKNavigation *activeNavigation;
@@ -1152,13 +1156,14 @@ static NSString * const MWRelayFitProbeJS =
 }
 
 - (void)applyAutoFitZoom {
+    if (self.userAdjustedZoom) return;
     if (@available(macOS 11.0, *)) {
         CGFloat paneW = self.webView.bounds.size.width;
         if (paneW < 200.0) return;
         CGFloat targetZoom = 1.0;
         if (self.naturalPageWidth > paneW + 24.0) {
             targetZoom = paneW / self.naturalPageWidth;
-            if (targetZoom < 0.45) targetZoom = 0.45;
+            if (targetZoom < 0.60) targetZoom = 0.60;
             if (targetZoom > 1.0) targetZoom = 1.0;
         }
         if (fabs(self.webView.pageZoom - targetZoom) > 0.015) {
@@ -1168,20 +1173,26 @@ static NSString * const MWRelayFitProbeJS =
 }
 
 - (void)probeAndFitPageWidthForGen:(NSUInteger)gen {
-    if (self.navGen != gen || ![self isAllowedWebURL:self.webView.URL]) return;
+    if (self.userAdjustedZoom || self.navGen != gen || ![self isAllowedWebURL:self.webView.URL]) return;
     CGFloat paneW = self.webView.bounds.size.width;
     if (paneW < 200.0) return;
     __weak typeof(self) weakSelf = self;
     void (^onProbe)(id, NSError *) = ^(id result, NSError *error) {
         MWRelayController *s = weakSelf;
-        if (!s || s.navGen != gen || error || ![result isKindOfClass:[NSDictionary class]]) return;
+        if (!s || s.userAdjustedZoom || s.navGen != gen || error || ![result isKindOfClass:[NSDictionary class]]) return;
         NSDictionary *dict = (NSDictionary *)result;
         CGFloat cw = [dict[@"cw"] respondsToSelector:@selector(doubleValue)] ? (CGFloat)[dict[@"cw"] doubleValue] : 0.0;
         CGFloat sw = [dict[@"sw"] respondsToSelector:@selector(doubleValue)] ? (CGFloat)[dict[@"sw"] doubleValue] : 0.0;
-        if (cw < 160.0 || sw <= cw + 24.0) return;
-        CGFloat needed = MIN(1440.0, sw);
-        if (needed > s.naturalPageWidth + 16.0) {
-            s.naturalPageWidth = needed;
+        if (cw < 160.0) return;
+        if (sw > cw + 24.0) {
+            CGFloat needed = MIN(1440.0, sw);
+            if (fabs(needed - s.naturalPageWidth) > 16.0) {
+                s.naturalPageWidth = needed;
+                [s applyAutoFitZoom];
+            }
+        } else if (s.naturalPageWidth > 0.0 && sw <= paneW + 24.0) {
+            /* Transient wide content disappeared or page reflowed cleanly: recover to 100%. */
+            s.naturalPageWidth = 0.0;
             [s applyAutoFitZoom];
         }
     };
@@ -1321,6 +1332,7 @@ static NSString * const MWRelayFitProbeJS =
     self.extracting = NO;
     self.loading = NO;
     self.naturalPageWidth = 0.0;
+    self.userAdjustedZoom = NO;
     self.currentOperationId = @"";
     self.currentIntent = @"browse";
     self.activeNavigation = nil;
@@ -1451,6 +1463,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     self.extracting = NO;
     self.loading = YES;
     self.naturalPageWidth = 0.0;
+    self.userAdjustedZoom = NO;
     if (@available(macOS 11.0, *)) {
         self.webView.pageZoom = 1.0;
     }
@@ -2082,8 +2095,25 @@ static void persist_apple_language(const char *locale_tag) {
     }];
 }
 
+- (BOOL)isRelayPaneFocused {
+    if (!self.relayPaneOpen || !self.relayController || !self.window) return NO;
+    NSResponder *first = self.window.firstResponder;
+    if ([first isKindOfClass:[NSView class]]) {
+        return [(NSView *)first isDescendantOf:self.relayController.paneView];
+    }
+    return NO;
+}
+
 - (void)menuZoomReset:(id)sender {
     (void)sender;
+    if ([self isRelayPaneFocused]) {
+        self.relayController.userAdjustedZoom = NO;
+        self.relayController.naturalPageWidth = 0.0;
+        if (@available(macOS 11.0, *)) {
+            self.relayController.webView.pageZoom = 1.0;
+        }
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     [self dispatchZoomKey:@"0" fallback:^{
         MWAppController *s = weakSelf;
@@ -2093,6 +2123,13 @@ static void persist_apple_language(const char *locale_tag) {
 
 - (void)menuZoomIn:(id)sender {
     (void)sender;
+    if ([self isRelayPaneFocused]) {
+        self.relayController.userAdjustedZoom = YES;
+        if (@available(macOS 11.0, *)) {
+            self.relayController.webView.pageZoom = mw_next_zoom(self.relayController.webView.pageZoom, true);
+        }
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     [self dispatchZoomKey:@"+" fallback:^{
         MWAppController *s = weakSelf;
@@ -2102,6 +2139,13 @@ static void persist_apple_language(const char *locale_tag) {
 
 - (void)menuZoomOut:(id)sender {
     (void)sender;
+    if ([self isRelayPaneFocused]) {
+        self.relayController.userAdjustedZoom = YES;
+        if (@available(macOS 11.0, *)) {
+            self.relayController.webView.pageZoom = mw_next_zoom(self.relayController.webView.pageZoom, false);
+        }
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     [self dispatchZoomKey:@"-" fallback:^{
         MWAppController *s = weakSelf;
@@ -3405,6 +3449,82 @@ static void persist_apple_language(const char *locale_tag) {
             out[@"op"] = @"clear-relay-cookies";
             [weakSelf dispatchWebEvent:@"markitai:cookie-import-result" payload:out];
         });
+    } else if ([method isEqualToString:@"GetDesktopPrefs"] && args.count >= 1) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        NSString *reqId = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
+        NSArray<NSString *> *domains = @[];
+        NSString *openMode = @"in_app";
+        BOOL useEphemeral = NO;
+#ifdef MARKITAI_E2E
+        useEphemeral = _cfg.is_e2e;
+#endif
+        if (useEphemeral) {
+            id d = self.ephemeralPrefs[@"relayDomains"];
+            if ([d isKindOfClass:[NSArray class]]) domains = (NSArray<NSString *> *)d;
+            id m = self.ephemeralPrefs[@"openWebPageMode"];
+            if ([m isKindOfClass:[NSString class]]) openMode = (NSString *)m;
+        } else {
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            id d = [ud arrayForKey:@"MarkitaiRelayDomains"];
+            if ([d isKindOfClass:[NSArray class]]) {
+                NSMutableArray<NSString *> *clean = [NSMutableArray array];
+                for (id item in (NSArray *)d) {
+                    if ([item isKindOfClass:[NSString class]] && [(NSString *)item length] > 0) {
+                        [clean addObject:(NSString *)item];
+                    }
+                }
+                domains = clean;
+            }
+            NSString *m = [ud stringForKey:@"MarkitaiOpenWebPageMode"];
+            if ([m isEqualToString:@"system"] || [m isEqualToString:@"in_app"]) {
+                openMode = m;
+            }
+        }
+        [self dispatchWebEvent:@"markitai:desktop-prefs-result" payload:@{
+            @"requestId": reqId,
+            @"ok": @YES,
+            @"relayDomains": domains,
+            @"openWebPageMode": openMode,
+        }];
+    } else if ([method isEqualToString:@"SetDesktopPref"] && args.count >= 2) {
+        mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
+        NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
+        if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
+            return;
+        }
+        NSString *prefKey = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
+        id prefVal = args[1];
+        BOOL useEphemeral = NO;
+#ifdef MARKITAI_E2E
+        useEphemeral = _cfg.is_e2e;
+#endif
+        if (useEphemeral && !self.ephemeralPrefs) {
+            self.ephemeralPrefs = [NSMutableDictionary dictionary];
+        }
+        if ([prefKey isEqualToString:@"relayDomains"] && [prefVal isKindOfClass:[NSArray class]]) {
+            NSMutableArray<NSString *> *clean = [NSMutableArray array];
+            for (id item in (NSArray *)prefVal) {
+                if ([item isKindOfClass:[NSString class]] && [(NSString *)item length] > 0 && clean.count < 256) {
+                    [clean addObject:(NSString *)item];
+                }
+            }
+            if (useEphemeral) {
+                self.ephemeralPrefs[@"relayDomains"] = clean;
+            } else {
+                [[NSUserDefaults standardUserDefaults] setObject:clean forKey:@"MarkitaiRelayDomains"];
+            }
+        } else if ([prefKey isEqualToString:@"openWebPageMode"] && [prefVal isKindOfClass:[NSString class]]) {
+            NSString *m = [(NSString *)prefVal isEqualToString:@"system"] ? @"system" : @"in_app";
+            if (useEphemeral) {
+                self.ephemeralPrefs[@"openWebPageMode"] = m;
+            } else {
+                [[NSUserDefaults standardUserDefaults] setObject:m forKey:@"MarkitaiOpenWebPageMode"];
+            }
+        }
     } else if ([method isEqualToString:@"FocusWindow"]) {
         mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
         NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
@@ -3979,7 +4099,9 @@ typedef enum {
         CGFloat dividerW = self.splitView.dividerThickness;
         self.preSplitWindowFrame = cur;
         self.preSplitLeftWidth = leftW;
+        self.preSplitMinSize = self.window.minSize;
         self.didExpandForRelay = NO;
+        self.userDraggedRelayDivider = NO;
 
         BOOL isFull = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
         const CGFloat desiredRightW = 540.0;
@@ -4018,6 +4140,8 @@ typedef enum {
         NSUInteger animGen = ++self.relayAnimGen;
         self.animatingRelaySplit = YES;
         self.relayPaneOpen = YES;
+        CGFloat splitMinW = MAX(self.preSplitMinSize.width, 821.0);
+        self.window.minSize = NSMakeSize(splitMinW, self.preSplitMinSize.height);
 
         NSView *paneView = self.relayController.paneView;
         if (paneView.superview != self.splitView) {
@@ -4032,23 +4156,28 @@ typedef enum {
 
         BOOL expandWin = self.didExpandForRelay;
         BOOL adjustDivider = (!expandWin || fabs(targetLeftW - leftW) > 1.0);
+        BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
         __weak typeof(self) weakSelf = self;
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-            ctx.duration = 0.24;
-            ctx.allowsImplicitAnimation = YES;
+            ctx.duration = reduceMotion ? 0.0 : 0.20;
+            ctx.allowsImplicitAnimation = !reduceMotion;
             if (expandWin) {
-                [self.window.animator setFrame:targetFrame display:YES];
+                if (reduceMotion) [self.window setFrame:targetFrame display:YES];
+                else [self.window.animator setFrame:targetFrame display:YES];
             }
             if (adjustDivider) {
-                [self.splitView.animator setPosition:targetLeftW ofDividerAtIndex:0];
+                if (reduceMotion) [self.splitView setPosition:targetLeftW ofDividerAtIndex:0];
+                else [self.splitView.animator setPosition:targetLeftW ofDividerAtIndex:0];
             }
-            paneView.animator.alphaValue = 1.0;
+            if (reduceMotion) paneView.alphaValue = 1.0;
+            else paneView.animator.alphaValue = 1.0;
         } completionHandler:^{
             MWAppController *s = weakSelf;
             if (!s || s.relayAnimGen != animGen || !s.relayPaneOpen) return;
-            s.animatingRelaySplit = NO;
             s.relayController.paneView.alphaValue = 1.0;
             [s.splitView setPosition:targetLeftW ofDividerAtIndex:0];
+            s.animatingRelaySplit = NO;
+            s.userDraggedRelayDivider = NO;
             [s.relayController layoutSubcontrols];
             [s.relayController scheduleAutoFitChecks];
         }];
@@ -4067,6 +4196,10 @@ typedef enum {
     self.animatingRelaySplit = NO;
     self.relayPaneOpen = NO;
     self.didExpandForRelay = NO;
+    self.userDraggedRelayDivider = NO;
+    if (self.preSplitMinSize.width > 0) {
+        self.window.minSize = self.preSplitMinSize;
+    }
     if (self.relayController) {
         [self.relayController resetPage];
         [self.relayController.paneView removeFromSuperview];
@@ -4088,7 +4221,12 @@ typedef enum {
     self.relayPaneOpen = NO;
     BOOL isFull = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
     BOOL restoreWin = (self.didExpandForRelay && !isFull);
+    BOOL userDragged = self.userDraggedRelayDivider;
     self.didExpandForRelay = NO;
+    self.userDraggedRelayDivider = NO;
+    if (self.preSplitMinSize.width > 0) {
+        self.window.minSize = self.preSplitMinSize;
+    }
 
     NSRect cur = self.window.frame;
     CGFloat currentLeftW = self.webView.frame.size.width;
@@ -4096,7 +4234,9 @@ typedef enum {
     if (restoreWin) {
         NSScreen *screen = self.window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
         NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-        if (fabs(currentLeftW - self.preSplitLeftWidth) < 4.0) {
+        if (!userDragged) {
+            /* Always restore the exact pre-split window geometry when the user did not manually drag the divider,
+             * even if opening the pane temporarily narrowed the left pane to fit on screen. */
             restoreFrame = self.preSplitWindowFrame;
             restoreFrame.size.height = cur.size.height;
             restoreFrame.origin.y = cur.origin.y;
@@ -4112,17 +4252,21 @@ typedef enum {
     }
 
     self.animatingRelaySplit = YES;
+    BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     NSView *paneView = self.relayController.paneView;
     __weak typeof(self) weakSelf = self;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.22;
-        ctx.allowsImplicitAnimation = YES;
+        ctx.duration = reduceMotion ? 0.0 : 0.20;
+        ctx.allowsImplicitAnimation = !reduceMotion;
         if (restoreWin) {
-            [self.window.animator setFrame:restoreFrame display:YES];
+            if (reduceMotion) [self.window setFrame:restoreFrame display:YES];
+            else [self.window.animator setFrame:restoreFrame display:YES];
         } else {
-            [self.splitView.animator setPosition:self.splitView.bounds.size.width ofDividerAtIndex:0];
+            if (reduceMotion) [self.splitView setPosition:self.splitView.bounds.size.width ofDividerAtIndex:0];
+            else [self.splitView.animator setPosition:self.splitView.bounds.size.width ofDividerAtIndex:0];
         }
-        paneView.animator.alphaValue = 0.0;
+        if (reduceMotion) paneView.alphaValue = 0.0;
+        else paneView.animator.alphaValue = 0.0;
     } completionHandler:^{
         MWAppController *s = weakSelf;
         if (!s || s.relayAnimGen != animGen || s.relayPaneOpen) return;
@@ -4167,6 +4311,13 @@ constrainMaxCoordinate:(CGFloat)proposedMaximumPosition
     if (self.animatingRelaySplit) return splitView.bounds.size.width;
     CGFloat maxPos = splitView.bounds.size.width - 360.0;
     return MIN(proposedMaximumPosition, MAX(460.0, maxPos));
+}
+
+- (void)splitViewDidResizeSubviews:(NSNotification *)notification {
+    (void)notification;
+    if (self.relayPaneOpen && !self.animatingRelaySplit && self.splitView.subviews.count >= 2) {
+        self.userDraggedRelayDivider = YES;
+    }
 }
 
 - (BOOL)splitView:(NSSplitView *)splitView shouldAdjustSizeOfSubview:(NSView *)view {
