@@ -24,10 +24,16 @@ use std::{
     time::Instant,
 };
 
+/// Largest browser-captured HTML accepted on a URL item's in-place retry (50 MiB).
+const MAX_CAPTURED_HTML_BYTES: usize = 50 * 1024 * 1024;
+/// Largest captured HTML kept as a Compare snapshot (matches `PageCapture::html` limit).
+const MAX_SNAPSHOT_HTML_BYTES: usize = 10 * 1024 * 1024;
+
 #[derive(Default)]
 struct RetryBody {
     options: Option<JobOptions>,
     operation: Operation,
+    captured_html: Option<String>,
 }
 fn invalid_body(detail: impl Into<String>) -> ApiError {
     ApiError::new(422, "invalid_retry_body", detail)
@@ -48,11 +54,11 @@ impl RetryBody {
         };
         if let Some(unknown) = map
             .keys()
-            .find(|key| !["operation", "options"].contains(&key.as_str()))
+            .find(|key| !["operation", "options", "captured_html"].contains(&key.as_str()))
         {
             let shown: String = unknown.chars().take(48).collect();
             return Err(invalid_body(format!(
-                "unknown field '{shown}' in the retry body; supported fields: operation, options"
+                "unknown field '{shown}' in the retry body; supported fields: operation, options, captured_html"
             )));
         }
         let operation = match map.get("operation") {
@@ -65,7 +71,33 @@ impl RetryBody {
             None | Some(Value::Null) => None,
             Some(options) => Some(JobOptions::from_value(options.clone())?),
         };
-        Ok(Self { options, operation })
+        let captured_html = match map.get("captured_html") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(html)) => {
+                if html.trim().is_empty() {
+                    return Err(invalid_body("captured_html must not be empty"));
+                }
+                if html.len() > MAX_CAPTURED_HTML_BYTES {
+                    return Err(ApiError::new(
+                        413,
+                        "request_too_large",
+                        "captured_html exceeds the 50 MiB limit",
+                    ));
+                }
+                Some(html.clone())
+            }
+            Some(_) => return Err(invalid_body("captured_html must be a string")),
+        };
+        if captured_html.is_some() && operation != Operation::Retry {
+            return Err(invalid_body(
+                "captured_html is only supported for 'retry', not 'enhance'",
+            ));
+        }
+        Ok(Self {
+            options,
+            operation,
+            captured_html,
+        })
     }
 }
 impl Operation {
@@ -91,6 +123,7 @@ pub(super) struct Work {
     operation: Operation,
     runtime: Arc<markitai_core::LlmRuntime>,
     explicit: Option<String>,
+    captured_html: Option<String>,
 }
 
 pub(super) async fn retry(
@@ -111,15 +144,27 @@ pub(super) async fn retry(
     let admin = request.extensions().get::<super::security::Principal>()
         == Some(&super::security::Principal::Admin);
     let mut shutdown = state.shutdown.subscribe();
+    let max_body = if trusted {
+        MAX_CAPTURED_HTML_BYTES + 2 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
     let bytes = http::read_body_bounded(
         request.into_body(),
-        1024 * 1024,
+        max_body,
         &mut shutdown,
         "request_too_large",
         "retry body exceeds limit",
     )
     .await?;
     let body = RetryBody::parse(&bytes)?;
+    if body.captured_html.is_some() && !trusted {
+        return Err(ApiError::new(
+            403,
+            "remote_url_forbidden",
+            "captured HTML retry requires loopback or token authentication",
+        ));
+    }
     let job = http::registered(&state, &id).await?;
     // Run retry admission and drainer execution atomically inside a tracked
     // server task so dropping the HTTP request future can never leave
@@ -197,6 +242,11 @@ pub(super) async fn retry(
                 ));
             }
             if prior.kind == "file" {
+                if body.captured_html.is_some() {
+                    return Err(invalid_body(
+                        "captured_html is only supported for URL items",
+                    ));
+                }
                 store::safe_file(&job.folder.join("uploads"), &prior.name).map_err(|_| {
                     ApiError::new(
                         404,
@@ -372,6 +422,7 @@ pub(super) async fn retry(
                 operation: body.operation,
                 runtime,
                 explicit: opts.strategy,
+                captured_html: body.captured_html,
             });
             let drain = !job.retry_draining.swap(true, Ordering::SeqCst);
             Ok((created, drain))
@@ -526,7 +577,32 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
             let kept =
                 work.prior.kind == "url" && super::snapshots::names(&work.prior.item_id).is_some();
             let staged = stage.path().join("snapshots");
-            let attempt = if kept {
+            let attempt = if let Some(captured_html) = &work.captured_html {
+                let captured_path = stage.path().join("captured.html");
+                fs::write(&captured_path, captured_html.as_bytes()).map_err(ApiError::internal)?;
+                let captured_source = captured_path.to_string_lossy().into_owned();
+                let attempt = markitai_core::convert_with_context_detailed(
+                    &captured_source,
+                    options,
+                    context,
+                );
+                if kept && attempt.is_ok() {
+                    create_private_dir(&staged).map_err(ApiError::internal)?;
+                    let mut capture = markitai_core::page_capture::PageCapture::default();
+                    if captured_html.len() <= MAX_SNAPSHOT_HTML_BYTES {
+                        capture.html = Some(captured_html.clone());
+                    }
+                    capture.page = Some(markitai_core::page_capture::page_quality(
+                        work.prior.source_address(),
+                        captured_html,
+                    ));
+                    let screenshots = attempt
+                        .as_ref()
+                        .is_ok_and(|result| !result.screenshots.is_empty());
+                    super::snapshots::keep(&staged, &work.prior.item_id, &capture, screenshots);
+                }
+                attempt
+            } else if kept {
                 create_private_dir(&staged).map_err(ApiError::internal)?;
                 let mut capture = markitai_core::page_capture::PageCapture::default();
                 let attempt = markitai_core::convert_with_page_capture(

@@ -15,6 +15,7 @@ import {
   readRelayDomains,
   RELAY_DOMAINS_KEY,
   removeRelayDomain,
+  shouldUseBrowserRetry,
 } from "./relay-session.ts";
 
 test("extractBaseDomain normalizes URLs, leading dots, and common multipart TLDs", () => {
@@ -211,5 +212,23 @@ test("sortSubmissions orders by duration and completed time while keeping runnin
 
   const byTimeDesc = sortSubmissions(input, "completed", "desc");
   assert.deepEqual(byTimeDesc.map((s) => s.job.jobId), ["j-run", "j-fast", "j-slow"]);
+});
+
+test("shouldUseBrowserRetry routes site-refusal or known-domain URLs while respecting static override and privacy guards", () => {
+  assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://medium.com/@a/post" }, [], true), true);
+  assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://www.bilibili.com/opus/123" }, ["bilibili.com"], false), true);
+  assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://zh.wikipedia.org/wiki/Test" }, ["bilibili.com"], false), false);
+  // Explicit static strategy, files, local hosts, and redacted URLs stay off the browser fallback path.
+  assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://medium.com/@a/post", options: { strategy: "static" } }, ["medium.com"], true), false);
+  assert.equal(shouldUseBrowserRetry({ kind: "file", name: "notes.html" }, ["medium.com"], true), false);
+  assert.equal(shouldUseBrowserRetry({ kind: "url", name: "http://127.0.0.1:8080/x" }, ["127.0.0.1"], true), false);
+  assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://medium.com/REDACTED" }, ["medium.com"], true), false);
+
+  const client = readFileSync(new URL("../api/client.ts", import.meta.url), "utf8");
+  assert.ok(client.includes("body.captured_html = capturedHtml"));
+  const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
+  assert.ok(app.includes("captured_html_retry"));
+  assert.ok(app.includes("captureAndRetryItem"));
+  assert.ok(app.includes("drainAutoFallback"));
 });
 

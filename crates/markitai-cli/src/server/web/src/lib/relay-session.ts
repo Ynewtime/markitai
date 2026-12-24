@@ -125,6 +125,27 @@ export function matchesRelayDomain(rawUrl: string, domains: readonly string[]): 
   }
 }
 
+/** Whether a URL conversion item should route through the desktop built-in browser
+ * (either because its domain already has a saved session or because direct fetching hit a site refusal). */
+export function shouldUseBrowserRetry(
+  item: { kind: string; name: string; options?: { strategy?: string | null } | null },
+  relayDomains: readonly string[],
+  siteRefusal: boolean,
+): boolean {
+  if (item.kind !== "url" || !item.name || item.name.includes("REDACTED")) return false;
+  if (item.options?.strategy === "static") return false;
+  const clean = sanitizeCaptureUrl(item.name);
+  if (!clean) return false;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (isLocalOrPrivateHost(parsed.hostname)) return false;
+  } catch {
+    return false;
+  }
+  return siteRefusal || matchesRelayDomain(item.name, relayDomains);
+}
+
 export function normalizeDomainList(raw: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];

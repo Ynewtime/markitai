@@ -28,7 +28,7 @@ import { useMedia } from "./hooks/use-media.ts";
 import { invalidateOriginalStore } from "./hooks/use-original.ts";
 import { takeUpdated, useUpdate } from "./hooks/use-update.ts";
 import { detectLocale, dicts, loadLocale, storeLocale, type Locale } from "./i18n/index.ts";
-import { apiErrorText } from "./i18n/errors.ts";
+import { apiErrorText, isSiteRefusal } from "./i18n/errors.ts";
 import { LANG_TAGS } from "./i18n/locale.ts";
 import { versionLine } from "./lib/build.ts";
 import { isFailed, isJobKey, jobKey, submissions, type Filter, type LabelWords } from "./lib/conversions.ts";
@@ -45,7 +45,7 @@ import { hasUnsaved } from "./lib/unsaved.ts";
 import { checkText, checkTitle, notesFor } from "./lib/update.ts";
 import { hasDesktopUpdateBridge, resolveDesktopUpdateEvent, triggerDesktopCheck, triggerDesktopInstall, triggerDesktopRestart } from "./lib/desktop-update.ts";
 import { focusDesktopWindow, isDesktopRelayAvailable, openDesktopRelay, packageCapturedHtml, parseCapturePayload } from "./lib/page-capture.ts";
-import { addRelayDomains, extractBaseDomain, matchesRelayDomain, readRelayDomains, silentRelayCapture } from "./lib/relay-session.ts";
+import { addRelayDomains, extractBaseDomain, matchesRelayDomain, readRelayDomains, shouldUseBrowserRetry, silentRelayCapture } from "./lib/relay-session.ts";
 import { parseUrls } from "./lib/urls.ts";
 
 const DEFAULT_DOCS = "https://markitai.dev";
@@ -464,6 +464,18 @@ export function App() {
   const relayDomainsRef = useRef(relayDomains);
   relayDomainsRef.current = relayDomains;
   const [cookieImport, setCookieImport] = useState<{ domain?: string } | null>(null);
+  const capsRef = useRef(caps);
+  capsRef.current = caps;
+  const pendingRelayQueue = useRef<Array<{ key: string; url: string; domain: string; options: JobOptions }>>([]);
+  const relayAutoAdvancingUntil = useRef(0);
+  const capturedHtmlTriedKeys = useRef<Set<string>>(new Set());
+  const seenAutoFallback = useRef<Set<string>>(new Set());
+  const autoFallbackInitialized = useRef(false);
+  const autoFallbackQueue = useRef<SessionItem[]>([]);
+  const drainingAutoFallback = useRef(false);
+  const retryWithCapturedHtmlRef = useRef<
+    (item: SessionItem, packed: NonNullable<ReturnType<typeof packageCapturedHtml>>, nextOptions?: JobOptions) => Promise<boolean>
+  >(async () => false);
 
   const sending = useRef(false);
   const send = useCallback(
@@ -648,19 +660,45 @@ export function App() {
     return false;
   }, [navigate]);
 
-  // Desktop native relay pane: stage the captured HTML into the Convert queue
-  // instead of auto-submitting, so private logged-in content is never sent to a
-  // cloud LLM without explicit user confirmation. Also remember the verified site
-  // domain so subsequent conversions can reuse the persistent built-in session.
+  // Desktop native relay pane:
+  // - If a pending failed URL item initiated verification in the right-side browser,
+  //   retry that exact item in-place with `captured_html` (zero orphan files, batch turns green).
+  // - Otherwise stage the captured HTML into the Convert queue without auto-submitting.
+  // Always remember the verified site domain for future persistent-session reuse.
   useEffect(() => {
     if (!isDesktopRelayAvailable()) return;
     const onDesktopCapture = (event: Event) => {
       const detail = (event as CustomEvent<unknown>).detail;
+      const parsed = parseCapturePayload(detail, false);
+      const domain = parsed ? extractBaseDomain(parsed.url) : null;
+      if (parsed && domain && pendingRelayQueue.current.length > 0) {
+        const idx = pendingRelayQueue.current.findIndex((entry) => entry.domain === domain);
+        if (idx >= 0) {
+          const [target] = pendingRelayQueue.current.splice(idx, 1);
+          const liveItem = target ? conversionsRef.current.items.find((candidate) => candidate.key === target.key) : undefined;
+          const packed = packageCapturedHtml(parsed.html, parsed.url, parsed.title);
+          if (liveItem && packed) {
+            setRelayDomains(addRelayDomains([domain]));
+            const words = dicts[localeRef.current];
+            toast({ id: "relay-inplace", tone: "success", text: words.relayInPlaceUpdatedToast(domain) });
+            const nextPending = pendingRelayQueue.current[0];
+            if (nextPending) {
+              relayAutoAdvancingUntil.current = Date.now() + 1200;
+              window.setTimeout(() => {
+                if (pendingRelayQueue.current[0]?.key === nextPending.key) {
+                  openDesktopRelay(nextPending.url);
+                }
+              }, 320);
+            }
+            void retryWithCapturedHtmlRef.current(liveItem, packed, target.options);
+            focusDesktopWindow();
+            return;
+          }
+        }
+      }
       const ok = stageCapturedPage(detail, false, true);
-      if (ok) {
-        const parsed = parseCapturePayload(detail, false);
-        const domain = parsed ? extractBaseDomain(parsed.url) : null;
-        if (domain) setRelayDomains(addRelayDomains([domain]));
+      if (ok && domain) {
+        setRelayDomains(addRelayDomains([domain]));
       }
     };
     const onOpenCookieImport = (event: Event) => {
@@ -672,6 +710,9 @@ export function App() {
       const detail = (event as CustomEvent<{ open?: unknown } | null>).detail;
       const open = detail?.open === true;
       document.documentElement.toggleAttribute("data-relay-open", open);
+      if (!open && Date.now() > relayAutoAdvancingUntil.current) {
+        pendingRelayQueue.current = [];
+      }
     };
     window.addEventListener("markitai:desktop-capture", onDesktopCapture);
     window.addEventListener("markitai:open-cookie-import", onOpenCookieImport);
@@ -873,39 +914,148 @@ export function App() {
     [clearFailure, failAction],
   );
   const savedOptions = (item: SessionItem): JobOptions => publicOptions(item.options ?? conversionsRef.current.jobs[item.jobId]?.options ?? optionsRef.current);
-  const retry = useCallback(
-    async (item: SessionItem, override?: JobOptions) => {
-      if (
-        !override &&
-        item.kind === "url" &&
-        isDesktopRelayAvailable() &&
-        matchesRelayDomain(item.name, relayDomainsRef.current)
-      ) {
-        const domain = extractBaseDomain(item.name) ?? item.name;
-        const words = dicts[localeRef.current];
-        note({ id: "relay-capture", tone: "success", busy: true, line: true, text: words.relaySessionCapturingToast(domain) });
-        const res = await silentRelayCapture(item.name);
-        dismiss("relay-capture");
-        if (res.ok && res.html) {
-          const packed = packageCapturedHtml(res.html, res.url, res.title);
-          if (packed) {
-            await send([packed.file], []);
-            return;
-          }
-        }
-        if (!res.ok && res.reason === "verification_required") {
-          openDesktopRelay(item.name);
-          note({ id: "relay-verify", tone: "warning", text: words.relaySessionVerifyToast(domain) });
-          return;
+
+  const retryWithCapturedHtml = useCallback(
+    async (
+      item: SessionItem,
+      packed: NonNullable<ReturnType<typeof packageCapturedHtml>>,
+      nextOptions?: JobOptions,
+    ): Promise<boolean> => {
+      const effective = retryOptions(item, nextOptions ?? savedOptions(item));
+      if (capsRef.current?.features?.captured_html_retry === true) {
+        const authorized = await authorize(effective, [{ name: item.name, kind: item.kind }], true);
+        if (authorized === null) return false;
+        capturedHtmlTriedKeys.current.add(item.key);
+        const error = await requestItem(
+          item,
+          () => conversionsRef.current.retry(item, authorized, packed.content),
+          dicts[localeRef.current].retryFailed,
+        );
+        if (error === null) announce(dicts[localeRef.current].retryAria(item.name));
+        return error === null;
+      }
+      // Graceful fallback for older or Python backends without in-place captured_html retry.
+      return send([packed.file], []);
+    },
+    [authorize, requestItem, announce, send],
+  );
+  retryWithCapturedHtmlRef.current = retryWithCapturedHtml;
+
+  const queuePendingRelay = useCallback((item: SessionItem, nextOptions: JobOptions, openNow: boolean) => {
+    const domain = extractBaseDomain(item.name);
+    if (!domain) return;
+    pendingRelayQueue.current = pendingRelayQueue.current.filter((entry) => entry.key !== item.key);
+    pendingRelayQueue.current.push({ key: item.key, url: item.name, domain, options: nextOptions });
+    if (openNow) openDesktopRelay(item.name);
+  }, []);
+
+  const captureAndRetryItem = useCallback(
+    async (
+      item: SessionItem,
+      nextOptions: JobOptions,
+      { openOnVerify, isAuto }: { openOnVerify: boolean; isAuto: boolean },
+    ): Promise<"captured" | "verify" | "fallback"> => {
+      const domain = extractBaseDomain(item.name) ?? item.name;
+      const words = dicts[localeRef.current];
+      note({
+        id: "relay-capture",
+        tone: "success",
+        busy: true,
+        line: true,
+        text: isAuto ? words.relayAutoFallbackToast(domain) : words.relaySessionCapturingToast(domain),
+      });
+      const res = await silentRelayCapture(item.name);
+      dismiss("relay-capture");
+      if (res.ok && res.html) {
+        const packed = packageCapturedHtml(res.html, res.url, res.title);
+        if (packed) {
+          setRelayDomains(addRelayDomains([domain]));
+          await retryWithCapturedHtml(item, packed, nextOptions);
+          return "captured";
         }
       }
+      if (!res.ok && res.reason === "verification_required") {
+        queuePendingRelay(item, nextOptions, openOnVerify);
+        if (openOnVerify) {
+          note({ id: "relay-verify", tone: "warning", text: words.relaySessionVerifyToast(domain) });
+        }
+        return "verify";
+      }
+      return "fallback";
+    },
+    [note, dismiss, retryWithCapturedHtml, queuePendingRelay],
+  );
+
+  // Automatic built-in browser fallback when a newly converted URL fails due to site
+  // anti-bot / Cloudflare / captcha refusal in macOS Desktop (skips pre-existing startup
+  // failures and never loops on items that already attempted captured_html).
+  const drainAutoFallback = useCallback(async () => {
+    if (drainingAutoFallback.current) return;
+    drainingAutoFallback.current = true;
+    try {
+      let openedVerify = document.documentElement.hasAttribute("data-relay-open");
+      while (autoFallbackQueue.current.length > 0) {
+        const next = autoFallbackQueue.current.shift();
+        if (!next) continue;
+        const live = conversionsRef.current.items.find((candidate) => candidate.key === next.key);
+        if (!live || live.status !== "error" || live.skipReason === "user_stopped") continue;
+        if (capturedHtmlTriedKeys.current.has(live.key)) continue;
+        const outcome = await captureAndRetryItem(live, retryOptions(live, savedOptions(live)), {
+          openOnVerify: !openedVerify,
+          isAuto: true,
+        });
+        if (outcome === "verify") openedVerify = true;
+      }
+    } finally {
+      drainingAutoFallback.current = false;
+    }
+  }, [captureAndRetryItem]);
+
+  useEffect(() => {
+    if (!isDesktopRelayAvailable() || !conversions.loaded) return;
+    if (!autoFallbackInitialized.current) {
+      autoFallbackInitialized.current = true;
+      for (const item of conversions.items) {
+        if (item.status === "error") {
+          seenAutoFallback.current.add(`${item.key}@${item.finishedAt ?? ""}`);
+        }
+      }
+      return;
+    }
+    let queued = false;
+    for (const item of conversions.items) {
+      if (item.status !== "error" || item.skipReason === "user_stopped") continue;
+      const sig = `${item.key}@${item.finishedAt ?? ""}`;
+      if (seenAutoFallback.current.has(sig)) continue;
+      seenAutoFallback.current.add(sig);
+      if (capturedHtmlTriedKeys.current.has(item.key)) continue;
+      const siteRefusal = isSiteRefusal({ error: item.error });
+      if (!siteRefusal) continue;
+      if (!shouldUseBrowserRetry(item, relayDomainsRef.current, true)) continue;
+      autoFallbackQueue.current.push(item);
+      queued = true;
+    }
+    if (queued) void drainAutoFallback();
+  }, [conversions.loaded, conversions.items, drainAutoFallback]);
+
+  const retry = useCallback(
+    async (item: SessionItem, override?: JobOptions) => {
+      capturedHtmlTriedKeys.current.delete(item.key);
       const next = retryOptions(item, override ?? savedOptions(item));
+      if (
+        !override &&
+        isDesktopRelayAvailable() &&
+        shouldUseBrowserRetry(item, relayDomainsRef.current, isSiteRefusal({ error: item.error }))
+      ) {
+        const outcome = await captureAndRetryItem(item, next, { openOnVerify: true, isAuto: false });
+        if (outcome === "captured" || outcome === "verify") return;
+      }
       const authorized = await authorize(next, [{ name: item.name, kind: item.kind }], true);
       if (authorized === null) return;
       const error = await requestItem(item, () => conversionsRef.current.retry(item, authorized), dicts[localeRef.current].retryFailed);
       if (error === null) announce(dicts[localeRef.current].retryAria(item.name));
     },
-    [authorize, requestItem, announce, send, note, dismiss],
+    [authorize, requestItem, announce, captureAndRetryItem],
   );
   const itemArchive = (item: SessionItem): (() => void) | null => {
     const name = `${basename(item.output ?? item.name).replace(/\.llm\.md$/i, "").replace(/\.md$/i, "") || "markitai"}.zip`;
@@ -951,7 +1101,12 @@ export function App() {
     },
     openModels: () => navigate({ view: "settings", section: "models" }),
     openConfig: () => navigate({ view: "settings", section: "config" }),
-    openRelay: (url: string) => {
+    openRelay: (url: string, item?: SessionItem) => {
+      if (item && item.kind === "url") {
+        capturedHtmlTriedKeys.current.delete(item.key);
+        queuePendingRelay(item, retryOptions(item, savedOptions(item)), true);
+        return;
+      }
       openDesktopRelay(url);
     },
     openCookieImport: (domain?: string) => {
@@ -965,10 +1120,38 @@ export function App() {
       if (!batch.length) return;
       mark(key, true);
       try {
-        const authorized = await cloudflare.authorizeBatch(batch.map(({ item, options }) => ({ options, sources: [{ name: item.name, kind: item.kind }] })), true);
         if (key.startsWith("job:")) clearFailure(key);
-        const result = await submitRetryBatch(batch, authorized, (item, options) => conversionsRef.current.retry(item, options));
-        if (result) announce(retryBatchAnnouncement(batch, result, dicts[localeRef.current]));
+        const browserEntries: typeof batch[number][] = [];
+        const serverEntries: typeof batch[number][] = [];
+        for (const entry of batch) {
+          capturedHtmlTriedKeys.current.delete(entry.item.key);
+          if (
+            isDesktopRelayAvailable() &&
+            shouldUseBrowserRetry(entry.item, relayDomainsRef.current, isSiteRefusal({ error: entry.item.error }))
+          ) {
+            browserEntries.push(entry);
+          } else {
+            serverEntries.push(entry);
+          }
+        }
+
+        let openedVerify = document.documentElement.hasAttribute("data-relay-open");
+        for (const entry of browserEntries) {
+          const outcome = await captureAndRetryItem(entry.item, entry.options, {
+            openOnVerify: !openedVerify,
+            isAuto: false,
+          });
+          if (outcome === "verify") openedVerify = true;
+          else if (outcome === "fallback") serverEntries.push(entry);
+        }
+
+        if (!serverEntries.length) return;
+        const authorized = await cloudflare.authorizeBatch(
+          serverEntries.map(({ item, options }) => ({ options, sources: [{ name: item.name, kind: item.kind }] })),
+          true,
+        );
+        const result = await submitRetryBatch(serverEntries, authorized, (item, options) => conversionsRef.current.retry(item, options));
+        if (result) announce(retryBatchAnnouncement(serverEntries, result, dicts[localeRef.current]));
         // One submission's retries fail in its inspector; all of them, in the page.
         if (result?.failed && key.startsWith("job:")) failAction(key, dicts[localeRef.current].announceRetryAllFailed(result.attempted, result.failed));
         else if (result?.failed)
@@ -981,7 +1164,7 @@ export function App() {
         mark(key, false);
       }
     },
-    [cloudflare.authorizeBatch, announce, note, clearFailure, failAction],
+    [cloudflare.authorizeBatch, announce, note, clearFailure, failAction, captureAndRetryItem],
   );
   // ---- Re-convert: the originals of finished items go back to the Convert page, options open
   const [optionsRequest, setOptionsRequest] = useState(0);
@@ -1231,8 +1414,6 @@ export function App() {
   }, [clearMenuUpdateTimer, dismiss]);
   const updateRef = useRef(update);
   updateRef.current = update;
-  const capsRef = useRef(caps);
-  capsRef.current = caps;
   const sourceUrlRef = useRef(sourceUrl);
   sourceUrlRef.current = sourceUrl;
   useEffect(() => {

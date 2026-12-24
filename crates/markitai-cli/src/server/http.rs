@@ -214,7 +214,7 @@ pub(super) async fn capabilities(
         "user_models":state.issues_tokens(),"user_config":state.issues_tokens(),
         "convert_defaults":true,"pdf_outline":true,"document_json":true,"text_only":true,
         "ocr_lang":true,"ocr_all_pages":true,"page_markers":true,"browser_settings":true,
-        "clip_inbox":direct_loopback
+        "clip_inbox":direct_loopback,"captured_html_retry":true
     });
     let mut capabilities = json!({
         "version":version,
@@ -1363,6 +1363,14 @@ mod error_code_tests {
                 "/api/jobs/{job_id}/items/{item_id}/retry",
                 post(super::super::rerun::retry),
             )
+            .route(
+                "/api/jobs/{job_id}/items/{item_id}/result",
+                get(super::super::files::result),
+            )
+            .route(
+                "/api/jobs/{job_id}/items/{item_id}/original",
+                get(super::super::original::descriptor),
+            )
             .fallback(missing)
             .with_state(state.clone());
         (state, router)
@@ -1501,6 +1509,137 @@ mod error_code_tests {
         // The job still tells what its submission ran with.
         assert_eq!(retried["settings"], expected, "{retried}");
         assert_eq!(retried["options"], done["options"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_url_item_with_captured_html_succeeds_in_place_and_rejects_file_or_enhance() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_state, router) = service(temp.path());
+
+        let send_trusted = |method: &str, path: &str, ct: Option<&str>, body: String| {
+            let router = router.clone();
+            let mut req = HttpRequest::builder().method(method).uri(path);
+            if let Some(ct) = ct {
+                req = req.header("content-type", ct);
+            }
+            let mut req = req.body(Body::from(body)).unwrap();
+            req.extensions_mut()
+                .insert(crate::server::security::Trusted(true));
+            async move {
+                let response = router.oneshot(req).await.unwrap();
+                let status = response.status().as_u16();
+                let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+
+        // Untrusted requests cannot submit captured_html (403 remote_url_forbidden).
+        let (status, created_file) = send_trusted(
+            "POST",
+            "/api/jobs",
+            Some("multipart/form-data; boundary=edge"),
+            job_form("notes.txt", r#"{"preset":"minimal"}"#),
+        )
+        .await;
+        assert_eq!(status, 201, "{created_file}");
+        let file_job = created_file["job_id"].as_str().unwrap().to_owned();
+        let _ = settled(&router, &file_job).await;
+        let (untrusted_status, _) = send(
+            &router,
+            "POST",
+            &format!("/api/jobs/{file_job}/items/i1/retry"),
+            Some("application/json"),
+            r#"{"captured_html":"<html><body>hi</body></html>"}"#.into(),
+        )
+        .await;
+        assert_eq!(untrusted_status, 403);
+
+        // Trusted requests still reject captured_html on file items and on operation="enhance".
+        let (bad_file, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{file_job}/items/i1/retry"),
+            Some("application/json"),
+            r#"{"captured_html":"<html><body>hi</body></html>"}"#.into(),
+        )
+        .await;
+        assert_eq!(bad_file, 422);
+        let (bad_enhance, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{file_job}/items/i1/retry"),
+            Some("application/json"),
+            r#"{"operation":"enhance","captured_html":"<html><body>hi</body></html>"}"#.into(),
+        )
+        .await;
+        assert_eq!(bad_enhance, 422);
+
+        // Submit an unreachable loopback URL that fails, then retry it in-place with captured_html.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dead_url = format!("http://127.0.0.1:{dead_port}/article");
+        let form = format!(
+            "--edge\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n[\"{dead_url}\"]\r\n--edge\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n{{\"preset\":\"minimal\",\"no_cache\":true}}\r\n--edge--\r\n"
+        );
+        let (status, created_url) = send_trusted(
+            "POST",
+            "/api/jobs",
+            Some("multipart/form-data; boundary=edge"),
+            form,
+        )
+        .await;
+        assert_eq!(status, 201, "{created_url}");
+        let url_job = created_url["job_id"].as_str().unwrap().to_owned();
+        let failed = settled(&router, &url_job).await;
+        assert_eq!(failed["items"][0]["status"], "error", "{failed}");
+
+        let captured = format!(
+            "<!-- saved from url=({:04}){dead_url} -->\n<!doctype html><html><head><base href=\"{dead_url}\"><title>Recovered Article</title></head><body><article><h1>Recovered Heading</h1><p>This article was recovered cleanly from the built-in browser without saving HTML manually.</p></article></body></html>",
+            dead_url.len()
+        );
+        let retry_payload = serde_json::to_string(&json!({
+            "operation": "retry",
+            "options": { "preset": "minimal", "no_cache": true },
+            "captured_html": captured
+        }))
+        .unwrap();
+        let (retry_status, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{url_job}/items/i1/retry"),
+            Some("application/json"),
+            retry_payload,
+        )
+        .await;
+        assert_eq!(retry_status, 202);
+        let recovered = settled(&router, &url_job).await;
+        assert_eq!(recovered["items"][0]["status"], "done", "{recovered}");
+        assert_eq!(recovered["items"][0]["kind"], "url");
+        assert_eq!(recovered["items"][0]["name"], dead_url);
+        let (result_status, result) = call(
+            &router,
+            "GET",
+            &format!("/api/jobs/{url_job}/items/i1/result"),
+            &[],
+        )
+        .await;
+        assert_eq!(result_status, 200, "{result}");
+        let md = result["markdown"].as_str().unwrap_or("");
+        assert!(md.contains("Recovered Heading"), "{md}");
+        assert!(
+            md.contains("recovered cleanly from the built-in browser"),
+            "{md}"
+        );
+        let (orig_status, orig) = call(
+            &router,
+            "GET",
+            &format!("/api/jobs/{url_job}/items/i1/original"),
+            &[],
+        )
+        .await;
+        assert_eq!(orig_status, 200, "{orig}");
+        assert_eq!(orig["kind"], "html", "{orig}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

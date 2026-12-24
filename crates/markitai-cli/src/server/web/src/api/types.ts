@@ -358,6 +358,8 @@ export interface Features {
   browser_settings?: boolean;
   /** v1.34: GET /api/clips/key, POST /api/clips, GET /api/clips/events, POST /api/clips/{clip_id}/claim. */
   clip_inbox?: boolean;
+  /** POST /api/jobs/{job_id}/items/{item_id}/retry accepts optional `captured_html` to retry a URL item in-place. */
+  captured_html_retry?: boolean;
 }
 
 export interface DetectedBrowserApp {

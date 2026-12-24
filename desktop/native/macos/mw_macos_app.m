@@ -877,16 +877,17 @@ static NSString *const MWSilentProbeJS = @""
     "  const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').trim();"
     "  const lowerTitle = title.toLowerCase();"
     "  const lowerBody = bodyText.slice(0, 2000).toLowerCase();"
-    "  const hasCaptchaDom = Boolean(document.querySelector('#risk-captcha-app, .geetest_holder, .geetest_panel, #challenge-running, #cf-challenge-running, .cf-turnstile, iframe[src*=\"turnstile\"], iframe[src*=\"hcaptcha\"], iframe[src*=\"recaptcha\"]'));"
-    "  const blocked = hasCaptchaDom"
+    "  const interactiveCaptcha = Boolean(document.querySelector('#risk-captcha-app, .geetest_holder, .geetest_panel, .cf-turnstile, iframe[src*=\"turnstile\"], iframe[src*=\"hcaptcha\"], iframe[src*=\"recaptcha\"]'))"
     "    || title.includes('\\u9a8c\\u8bc1\\u7801')"
     "    || title.includes('\\u5b89\\u5168\\u9a8c\\u8bc1')"
+    "    || lowerBody.includes('verify you are human');"
+    "  const jsChallenge = Boolean(document.querySelector('#challenge-running, #cf-challenge-running, #cf-chl-widget'))"
     "    || lowerTitle.includes('just a moment')"
     "    || lowerTitle.includes('attention required')"
-    "    || lowerBody.includes('verify you are human')"
-    "    || lowerBody.includes('checking your browser');"
+    "    || lowerBody.includes('checking your browser')"
+    "    || lowerBody.includes('enable javascript and cookies to continue');"
     "  const hasRichContent = Boolean(document.querySelector('.opus-module-content, article, main, [data-testid=\"tweet\"]'));"
-    "  return { readyState: document.readyState || '', textLen: bodyText.length, title, blocked, hasRichContent };"
+    "  return { readyState: document.readyState || '', textLen: bodyText.length, title, interactiveCaptcha, jsChallenge, hasRichContent };"
     "})()";
 
 static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fallbackTitle, id target, SEL action) {
@@ -932,6 +933,7 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
 @property (nonatomic, assign) BOOL extracting;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, assign) NSUInteger navGen;
+@property (nonatomic, assign) CGFloat naturalPageWidth;
 - (instancetype)initWithOwner:(MWAppController *)owner texts:(const mw_texts_t *)texts;
 - (void)openURL:(NSURL *)url texts:(const mw_texts_t *)texts;
 - (void)applyTexts:(const mw_texts_t *)texts;
@@ -939,7 +941,36 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
 - (void)layoutSubcontrols;
 - (void)updateAppearanceColors;
 - (void)reloadIfMatchingDomains:(NSArray<NSString *> *)domains;
+- (void)scheduleAutoFitChecks;
 @end
+
+static NSString * const MWRelayFitProbeJS =
+    @"(() => {"
+    @"  const de = document.documentElement;"
+    @"  const b = document.body;"
+    @"  if (!de) return { cw: 0, sw: 0 };"
+    @"  const cw = de.clientWidth || window.innerWidth || 0;"
+    @"  let sw = Math.max(de.scrollWidth || 0, b ? (b.scrollWidth || 0) : 0);"
+    @"  if (b) {"
+    @"    const mw = parseFloat(getComputedStyle(b).minWidth);"
+    @"    if (Number.isFinite(mw) && mw > sw) sw = mw;"
+    @"  }"
+    @"  const mwHtml = parseFloat(getComputedStyle(de).minWidth);"
+    @"  if (Number.isFinite(mwHtml) && mwHtml > sw) sw = mwHtml;"
+    @"  if (b && sw <= cw + 24) {"
+    @"    const kids = b.children;"
+    @"    for (let i = 0; i < kids.length && i < 16; i++) {"
+    @"      const el = kids[i];"
+    @"      const cs = getComputedStyle(el);"
+    @"      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.position === 'fixed') continue;"
+    @"      const r = el.getBoundingClientRect();"
+    @"      if (r.height >= 40 && r.width > sw && r.width <= 2400) sw = r.width;"
+    @"      const cmw = parseFloat(cs.minWidth);"
+    @"      if (Number.isFinite(cmw) && cmw > sw && cmw <= 2400) sw = cmw;"
+    @"    }"
+    @"  }"
+    @"  return { cw: Math.round(cw), sw: Math.round(sw) };"
+    @"})();";
 
 @implementation MWRelayPaneView
 
@@ -1020,6 +1051,7 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
     wv.UIDelegate = self;
     wv.allowsBackForwardNavigationGestures = YES;
     wv.customUserAgent = MWRelayUserAgent;
+    [wv addObserver:self forKeyPath:@"URL" options:NSKeyValueObservingOptionNew context:NULL];
     [pane addSubview:wv];
     _webView = wv;
 
@@ -1027,6 +1059,84 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
     [self updateAppearanceColors];
     [self layoutSubcontrols];
     return self;
+}
+
+- (void)dealloc {
+    if (_webView) {
+        [_webView removeObserver:self forKeyPath:@"URL"];
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    (void)change;
+    (void)context;
+    if (object == self.webView && [keyPath isEqualToString:@"URL"]) {
+        [self syncNavButtons];
+        if ([self isAllowedWebURL:self.webView.URL]) {
+            [self scheduleAutoFitChecks];
+        }
+    }
+}
+
+- (void)applyAutoFitZoom {
+    if (@available(macOS 11.0, *)) {
+        CGFloat paneW = self.webView.bounds.size.width;
+        if (paneW < 200.0) return;
+        CGFloat targetZoom = 1.0;
+        if (self.naturalPageWidth > paneW + 24.0) {
+            targetZoom = paneW / self.naturalPageWidth;
+            if (targetZoom < 0.45) targetZoom = 0.45;
+            if (targetZoom > 1.0) targetZoom = 1.0;
+        }
+        if (fabs(self.webView.pageZoom - targetZoom) > 0.015) {
+            self.webView.pageZoom = targetZoom;
+        }
+    }
+}
+
+- (void)probeAndFitPageWidthForGen:(NSUInteger)gen {
+    if (self.navGen != gen || ![self isAllowedWebURL:self.webView.URL]) return;
+    CGFloat paneW = self.webView.bounds.size.width;
+    if (paneW < 200.0) return;
+    __weak typeof(self) weakSelf = self;
+    void (^onProbe)(id, NSError *) = ^(id result, NSError *error) {
+        MWRelayController *s = weakSelf;
+        if (!s || s.navGen != gen || error || ![result isKindOfClass:[NSDictionary class]]) return;
+        NSDictionary *dict = (NSDictionary *)result;
+        CGFloat cw = [dict[@"cw"] respondsToSelector:@selector(doubleValue)] ? (CGFloat)[dict[@"cw"] doubleValue] : 0.0;
+        CGFloat sw = [dict[@"sw"] respondsToSelector:@selector(doubleValue)] ? (CGFloat)[dict[@"sw"] doubleValue] : 0.0;
+        if (cw < 160.0 || sw <= cw + 24.0) return;
+        CGFloat needed = MIN(1440.0, sw);
+        if (needed > s.naturalPageWidth + 16.0) {
+            s.naturalPageWidth = needed;
+            [s applyAutoFitZoom];
+        }
+    };
+    if (@available(macOS 11.0, *)) {
+        [self.webView evaluateJavaScript:MWRelayFitProbeJS
+                                 inFrame:nil
+                          inContentWorld:[WKContentWorld defaultClientWorld]
+                       completionHandler:onProbe];
+    } else {
+        [self.webView evaluateJavaScript:MWRelayFitProbeJS completionHandler:onProbe];
+    }
+}
+
+- (void)scheduleAutoFitChecks {
+    NSUInteger gen = self.navGen;
+    __weak typeof(self) weakSelf = self;
+    const int64_t delaysMs[3] = { 160, 680, 1500 };
+    for (int i = 0; i < 3; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delaysMs[i] * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            MWRelayController *s = weakSelf;
+            if (!s || s.navGen != gen) return;
+            [s probeAndFitPageWidthForGen:gen];
+        });
+    }
 }
 
 - (void)updateAppearanceColors {
@@ -1074,6 +1184,7 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
     CGFloat fieldX = 98.0;
     CGFloat fieldW = MAX(80.0, rightEdge - fieldX);
     self.urlField.frame = NSMakeRect(fieldX, 10, fieldW, 24);
+    [self applyAutoFitZoom];
 }
 
 - (BOOL)isAllowedWebURL:(NSURL *)url {
@@ -1118,6 +1229,10 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
     self.navGen += 1;
     self.extracting = NO;
     self.loading = NO;
+    self.naturalPageWidth = 0.0;
+    if (@available(macOS 11.0, *)) {
+        self.webView.pageZoom = 1.0;
+    }
     [self.webView stopLoading];
     [self.webView loadHTMLString:@"" baseURL:nil];
     self.urlField.stringValue = @"";
@@ -1235,6 +1350,10 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     self.navGen += 1;
     self.extracting = NO;
     self.loading = YES;
+    self.naturalPageWidth = 0.0;
+    if (@available(macOS 11.0, *)) {
+        self.webView.pageZoom = 1.0;
+    }
     [self syncNavButtons];
 }
 
@@ -1247,6 +1366,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     (void)webView; (void)navigation;
     self.loading = NO;
     [self syncNavButtons];
+    [self scheduleAutoFitChecks];
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
@@ -1284,6 +1404,8 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 @property (nonatomic, assign) BOOL finished;
 @property (nonatomic, assign) NSInteger settleTries;
 @property (nonatomic, assign) NSInteger lastTextLen;
+@property (nonatomic, assign) NSInteger lastHttpStatus;
+@property (nonatomic, assign) NSUInteger navSeq;
 - (instancetype)initWithRequestId:(NSString *)requestId
                               url:(NSURL *)url
                        completion:(void (^)(NSDictionary *result))completion;
@@ -1337,7 +1459,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 
 - (void)start {
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         MWSilentRelayCapture *s = weakSelf;
         if (!s || s.finished) return;
         [s finishWithPayload:@{
@@ -1401,19 +1523,26 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     }
 }
 
-- (void)pollSettle {
-    if (self.finished || !self.webView) return;
+- (void)pollSettleForNav:(NSUInteger)seq {
+    if (self.finished || !self.webView || self.navSeq != seq) return;
     self.settleTries += 1;
     __weak typeof(self) weakSelf = self;
     void (^onProbe)(id, NSError *) = ^(id result, NSError *error) {
         MWSilentRelayCapture *s = weakSelf;
-        if (!s || s.finished) return;
+        if (!s || s.finished || s.navSeq != seq) return;
         if (error || ![result isKindOfClass:[NSDictionary class]]) {
             [s extractNow];
             return;
         }
         NSDictionary *info = (NSDictionary *)result;
-        if ([info[@"blocked"] boolValue]) {
+        BOOL interactive = [info[@"interactiveCaptcha"] boolValue];
+        BOOL jsChallenge = [info[@"jsChallenge"] boolValue];
+        NSInteger textLen = [info[@"textLen"] respondsToSelector:@selector(integerValue)] ? [info[@"textLen"] integerValue] : 0;
+        BOOL httpBlocked = (s.lastHttpStatus == 403 || s.lastHttpStatus == 429 || s.lastHttpStatus == 503) && textLen < 800;
+
+        /* Never wait out, solve, or bypass any captcha or anti-bot challenge in the background:
+         * immediately hand off to the user in the visible right-side browser pane. */
+        if (interactive || jsChallenge || httpBlocked) {
             [s finishWithPayload:@{
                 @"requestId": s.requestId ?: @"",
                 @"ok": @NO,
@@ -1422,17 +1551,17 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
             }];
             return;
         }
+
         NSString *ready = [info[@"readyState"] isKindOfClass:[NSString class]] ? info[@"readyState"] : @"";
-        NSInteger textLen = [info[@"textLen"] respondsToSelector:@selector(integerValue)] ? [info[@"textLen"] integerValue] : 0;
         BOOL hasRich = [info[@"hasRichContent"] boolValue];
         BOOL stable = (s.settleTries >= 2 && textLen >= 160 && textLen == s.lastTextLen);
         s.lastTextLen = textLen;
-        if (([ready isEqualToString:@"complete"] && ((hasRich && textLen >= 120) || stable)) || s.settleTries >= 7) {
+        if (([ready isEqualToString:@"complete"] && ((hasRich && textLen >= 120) || stable)) || s.settleTries >= 8) {
             [s extractNow];
             return;
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            [weakSelf pollSettle];
+            [weakSelf pollSettleForNav:seq];
         });
     };
     if (@available(macOS 11.0, *)) {
@@ -1459,12 +1588,31 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     }
 }
 
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    (void)webView;
+    if (navigationResponse.isForMainFrame && [navigationResponse.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        self.lastHttpStatus = [(NSHTTPURLResponse *)navigationResponse.response statusCode];
+    }
+    decisionHandler(WKNavigationResponsePolicyAllow);
+}
+
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    self.navSeq += 1;
+    self.settleTries = 0;
+    self.lastTextLen = 0;
+    self.lastHttpStatus = 0;
+}
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)webView; (void)navigation;
     if (self.finished) return;
+    NSUInteger seq = self.navSeq;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        [weakSelf pollSettle];
+        [weakSelf pollSettleForNav:seq];
     });
 }
 
@@ -3715,7 +3863,8 @@ typedef enum {
                 self.didExpandForRelay = (vis.size.width > cur.size.width + 1.0);
                 CGFloat availRight = vis.size.width - leftW - dividerW;
                 if (availRight < 400.0) {
-                    CGFloat maxLeft = MAX(460.0, vis.size.width - 420.0 - dividerW);
+                    CGFloat rightW = MIN(540.0, MAX(480.0, round(vis.size.width * 0.36)));
+                    CGFloat maxLeft = MAX(460.0, vis.size.width - rightW - dividerW);
                     targetLeftW = MIN(leftW, maxLeft);
                 }
             }
@@ -3760,6 +3909,7 @@ typedef enum {
             s.relayController.paneView.alphaValue = 1.0;
             [s.splitView setPosition:targetLeftW ofDividerAtIndex:0];
             [s.relayController layoutSubcontrols];
+            [s.relayController scheduleAutoFitChecks];
         }];
         [self dispatchWebEvent:@"markitai:relay-pane" payload:@{ @"open": @YES }];
     }

@@ -410,7 +410,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
               label: t.openRelayAction,
               icon: "Globe" as const,
               group: "retry",
-              run: () => props.itemActions.openRelay?.(httpUrl!),
+              run: () => props.itemActions.openRelay?.(httpUrl!, item),
             },
           ]
         : []),

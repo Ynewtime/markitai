@@ -158,7 +158,7 @@ markitai config set fetch.remote_consent always   # 1.x 默认就有的远程回
 | `session_ttl_seconds` | `600` | 持久会话保留时长（60–7200） |
 | `attach` | `"off"` | `"off"`、`"fallback"` 或 `"always"`：通过 `DevToolsActivePort`（`chrome://inspect/#remote-debugging`）直连正在运行的本机 Chrome/Edge/Brave/Arc，直接复用已登录会话与已打开标签页（无需导出 Cookie，也不会触发 macOS「App 管理」弹窗；在 macOS `Markitai.app` 中读取浏览器 `DevToolsActivePort` 需授予「完全磁盘访问权限」，版本更新后若系统设置中的开关仍显示开启，需先关闭再重新开启） |
 
-无头浏览器会话在两次运行之间不保留任何状态；相对地，`fetch.playwright.attach` 会复用你正在运行的浏览器配置，macOS 桌面端右侧嵌入式内置浏览器则使用独立持久化的 WebKit 会话（`WKWebsiteDataStore`），支持一次人工验证或按「选 Profile → 选站点 → 导入」从本机 Chrome/Chromium 导入 Cookie，并在后续转换同站点网页时自动复用会话。无头浏览器使用的登录 cookie 写在 `fetch.playwright.cookies` 里（[配置](./configuration.md#browser-settings)）；网络代理规则见[代理](./configuration.md#proxies)。
+无头浏览器会话在两次运行之间不保留任何状态；相对地，`fetch.playwright.attach` 会复用你正在运行的浏览器配置，macOS 桌面端右侧嵌入式内置浏览器则使用独立持久化的 WebKit 会话（`WKWebsiteDataStore`），支持站点拒绝时自动回退内置浏览器并原地更新失败任务（`captured_html_retry`）、遇验证码时自动滑出右侧窗口完成一次人工验证，以及按「选 Profile → 选站点 → 导入」从本机 Chrome/Chromium 导入 Cookie 并在后续转换同站点网页时自动复用会话。无头浏览器使用的登录 cookie 写在 `fetch.playwright.cookies` 里（[配置](./configuration.md#browser-settings)）；网络代理规则见[代理](./configuration.md#proxies)。
 
 ## 静态抓取
 

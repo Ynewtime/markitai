@@ -1292,7 +1292,7 @@
       "Features": {
         "type": "object",
         "description": "What this service implements beyond the base job API, for a client shared with other backends",
-        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "job_rename", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers", "browser_settings", "clip_inbox"],
+        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "job_rename", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers", "browser_settings", "clip_inbox", "captured_html_retry"],
         "properties": {
           "cancel": { "type": "boolean", "description": "POST /api/jobs/{job_id}/cancel" },
           "download_tickets": { "type": "boolean", "description": "POST /api/download-tickets" },
@@ -1319,7 +1319,8 @@
           "ocr_all_pages": { "type": "boolean", "description": "v1.20: `ocr_all_pages` in job options and convert defaults" },
           "page_markers": { "type": "boolean", "description": "v1.20: `page_markers` in job options and convert defaults" },
           "browser_settings": { "type": "boolean", "description": "v1.32: GET /api/settings/browser, POST /api/settings/browser/install, POST /api/settings/browser/open-app-management, and optional POST /api/settings/browser/open-full-disk-access" },
-          "clip_inbox": { "type": "boolean", "description": "v1.34: GET /api/clips/key, POST /api/clips, GET /api/clips/events and POST /api/clips/{clip_id}/claim (scoped bookmarklet clip inbox)" }
+          "clip_inbox": { "type": "boolean", "description": "v1.34: GET /api/clips/key, POST /api/clips, GET /api/clips/events and POST /api/clips/{clip_id}/claim (scoped bookmarklet clip inbox)" },
+          "captured_html_retry": { "type": "boolean", "description": "POST /api/jobs/{job_id}/items/{item_id}/retry accepts optional captured_html to retry a URL item in-place from browser-rendered HTML" }
         }
       },
       "ClipPayload": {
@@ -1586,7 +1587,8 @@
         "additionalProperties": false,
         "properties": {
           "operation": { "type": "string", "enum": ["retry", "enhance"], "default": "retry" },
-          "options": { "oneOf": [{ "$ref": "#/components/schemas/JobOptions" }, { "type": "null" }], "description": "Replaces the item's last options; omitted or null inherits selections but never remote_processing consent. Both retry and enhance reconvert the original source, so Cloudflare must be confirmed for each request." }
+          "options": { "oneOf": [{ "$ref": "#/components/schemas/JobOptions" }, { "type": "null" }], "description": "Replaces the item's last options; omitted or null inherits selections but never remote_processing consent. Both retry and enhance reconvert the original source, so Cloudflare must be confirmed for each request." },
+          "captured_html": { "type": ["string", "null"], "description": "Optional browser-captured HTML (up to 50 MiB, URL items and operation='retry' only, requires trusted auth) to convert in-place when direct fetching was blocked." }
         }
       },
       "Pricing": {

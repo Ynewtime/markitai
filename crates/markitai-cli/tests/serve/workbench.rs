@@ -463,7 +463,7 @@ fn an_uploaded_pdf_is_described_drawn_and_read_by_line() {
             "item_archive":true,"token_regenerate":false,"user_tokens":false,"user_models":false,"user_config":false,
             "config_edit":true,"batch_delete":true,"pdf_outline":true,"convert_defaults":true,
             "document_json":true,"text_only":true,"ocr_lang":true,"ocr_all_pages":true,
-            "page_markers":true,"browser_settings":true,"clip_inbox":true})
+            "page_markers":true,"browser_settings":true,"clip_inbox":true,"captured_html_retry":true})
     );
     assert_eq!(capabilities["ocr_languages"][0], "en");
     assert_eq!(capabilities["ocr_lang"], "en");

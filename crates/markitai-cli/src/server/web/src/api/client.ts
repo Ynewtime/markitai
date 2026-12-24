@@ -443,8 +443,16 @@ export function renameJob(job: string, label: string | null) {
   return json<JobSnapshot>(`/api/jobs/${enc(job)}`, { method: "PATCH", body: { label: cleaned } });
 }
 
-export function retryItem(job: string, item: string, options?: JobOptions, operation: "retry" | "enhance" = "retry") {
-  const body = options === undefined ? { operation } : { operation, options };
+export function retryItem(
+  job: string,
+  item: string,
+  options?: JobOptions,
+  operation: "retry" | "enhance" = "retry",
+  capturedHtml?: string,
+) {
+  const body: Record<string, unknown> = { operation };
+  if (options !== undefined) body.options = options;
+  if (capturedHtml !== undefined) body.captured_html = capturedHtml;
   return json<CreateJobResponse>(`/api/jobs/${enc(job)}/items/${enc(item)}/retry`, { method: "POST", body });
 }
 

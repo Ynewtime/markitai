@@ -56,7 +56,7 @@ export interface ItemActionsApi {
   remove(item: SessionItem): Promise<boolean>;
   openModels(): void;
   openConfig?: () => void;
-  openRelay?: (url: string) => void;
+  openRelay?: (url: string, item?: SessionItem) => void;
   openCookieImport?: (domain?: string) => void;
 }
 
@@ -548,7 +548,7 @@ export function itemActs(ctx: InspectorContext, item: SessionItem, actions: Item
   else if (retryable && !noModel && !noBrowser && !canRelay && !imageOnly)
     shown.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", primary: true, disabled: busy, busy, run: () => actions.retry(item) });
   if (canRelay && actions.openRelay) {
-    shown.push({ key: "relay", label: t.openRelayAction, icon: "Globe", primary: true, run: () => actions.openRelay?.(item.name) });
+    shown.push({ key: "relay", label: t.openRelayAction, icon: "Globe", primary: true, run: () => actions.openRelay?.(item.name, item) });
     if (retryable) {
       more.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", disabled: busy, busy, run: () => actions.retry(item) });
     }

@@ -98,7 +98,7 @@ export interface ConversionsApi {
     hooks?: UploadHooks,
     label?: string | null,
   ): Promise<{ jobId: string; itemCount: number; firstItemId: string } | null>;
-  retry(item: SessionItem, options?: JobOptions): Promise<unknown>;
+  retry(item: SessionItem, options?: JobOptions, capturedHtml?: string): Promise<unknown>;
   removeItem(item: SessionItem): Promise<unknown>;
   removeJob(jobId: string): Promise<unknown>;
   /** Set or clear a submission's display label (`PATCH /api/jobs/{id}`). */
@@ -404,10 +404,10 @@ export function useConversions(
   );
 
   const rerun = useCallback(
-    async (item: SessionItem, options?: JobOptions) => {
+    async (item: SessionItem, options?: JobOptions, capturedHtml?: string) => {
       askNotifyPermission();
       try {
-        await retryItem(item.jobId, item.itemId, options);
+        await retryItem(item.jobId, item.itemId, options, "retry", capturedHtml);
         requeue(item, "retry");
         return null;
       } catch (error) {
