@@ -199,3 +199,25 @@ test("R25: Config reset restores all Config-page fields to defaults while preser
   assert.match(cfgSrc, /relayDomainRows\.length > RELAY_LIST_COLLAPSE_THRESHOLD/);
   assert.match(cfgSrc, /const \[relayListOpen, setRelayListOpen\] = useState\(false\);/);
 });
+
+test("R26: macOS WKWebView handles file/folder pickers, sidebar Docs/GitHub respect openSourcePage, and Reset uses config-card layout", () => {
+  const macApp = read("../../../../../../../desktop/native/macos/mw_macos_app.m");
+  const openPanelMatches = macApp.match(/runOpenPanelWithParameters:\(WKOpenPanelParameters \*\)parameters/g) ?? [];
+  assert.equal(openPanelMatches.length, 2, "both MWAppController and MWRelayController must implement WKUIDelegate file/folder picker");
+  assert.match(macApp, /panel\.canChooseDirectories = parameters\.allowsDirectories;/);
+  assert.match(macApp, /panel\.canChooseFiles = !parameters\.allowsDirectories;/);
+  assert.match(macApp, /panel\.allowsMultipleSelection = parameters\.allowsMultipleSelection;/);
+
+  const shell = read("../components/shell.tsx");
+  const app = read("../app.tsx");
+  assert.match(shell, /onOpenLink\?:\s*\(url: string, event\?: MouseEvent\) => void;/);
+  assert.match(shell, /href=\{docsUrl\}[\s\S]*?onOpen=\{onOpenLink\}/);
+  assert.match(shell, /href=\{sourceUrl\}[\s\S]*?onOpen=\{onOpenLink\}/);
+  assert.match(app, /const openSourcePage = useCallback\(/);
+  assert.match(app, /onOpenLink=\{openSourcePage\}/);
+
+  const cfgSrc = read("../components/settings-config.tsx");
+  const css = read("../styles/app.css");
+  assert.match(cfgSrc, /class="config-section config-reset-section"[\s\S]*?<div class="config-card">[\s\S]*?<div class="setting">/);
+  assert.ok(!css.includes(".config-reset-row"), "reset section uses standard .config-card > .setting instead of custom .config-reset-row");
+});

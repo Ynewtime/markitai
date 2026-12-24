@@ -1801,6 +1801,28 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     [self emitRelayState:@"failed" url:self.webView.URL.absoluteString closeReason:nil error:error.localizedDescription];
 }
 
+- (void)webView:(WKWebView *)webView
+runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
+    (void)webView;
+    (void)frame;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = parameters.allowsDirectories;
+    panel.canChooseFiles = !parameters.allowsDirectories;
+    panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+    panel.resolvesAliases = YES;
+    NSWindow *host = self.owner.window;
+    if (host && !host.attachedSheet) {
+        [panel beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
+            completionHandler(result == NSModalResponseOK ? panel.URLs : nil);
+        }];
+    } else {
+        NSModalResponse result = [panel runModal];
+        completionHandler(result == NSModalResponseOK ? panel.URLs : nil);
+    }
+}
+
 - (WKWebView *)webView:(WKWebView *)webView
 createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
    forNavigationAction:(WKNavigationAction *)navigationAction
@@ -4168,6 +4190,28 @@ static void persist_apple_language(const char *locale_tag) {
         const mw_texts_t *t = [self currentTexts];
         [self showWarning:[NSString stringWithUTF8String:t->download_failed]
                    detail:error.localizedDescription ?: @"download error"];
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
+    (void)webView;
+    (void)frame;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = parameters.allowsDirectories;
+    panel.canChooseFiles = !parameters.allowsDirectories;
+    panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+    panel.resolvesAliases = YES;
+    NSWindow *host = self.window;
+    if (host && !host.attachedSheet) {
+        [panel beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
+            completionHandler(result == NSModalResponseOK ? panel.URLs : nil);
+        }];
+    } else {
+        NSModalResponse result = [panel runModal];
+        completionHandler(result == NSModalResponseOK ? panel.URLs : nil);
     }
 }
 

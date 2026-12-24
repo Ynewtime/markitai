@@ -1170,6 +1170,19 @@ export function App() {
       return () => downloadArchive(`/api/jobs/${encodeURIComponent(item.jobId)}/archive`, name, item.key);
     return null;
   };
+  const openSourcePage = useCallback((url: string, event?: MouseEvent) => {
+    dispatchSourcePageOpen(
+      url,
+      openWebPageModeRef.current,
+      {
+        openInApp: (safeUrl) => {
+          const browse = relayCoord.current.openBrowse(safeUrl);
+          openDesktopRelay(browse.url, browse.operationId, "browse");
+        },
+      },
+      event,
+    );
+  }, []);
   const itemActions: ItemActionsApi = {
     preview: (item) => {
       setRoute({ view: "jobs" });
@@ -1215,19 +1228,7 @@ export function App() {
       const browse = relayCoord.current.openBrowse(url);
       openDesktopRelay(browse.url, browse.operationId, "browse");
     },
-    openSourcePage: (url: string, event?: MouseEvent) => {
-      dispatchSourcePageOpen(
-        url,
-        openWebPageModeRef.current,
-        {
-          openInApp: (safeUrl) => {
-            const browse = relayCoord.current.openBrowse(safeUrl);
-            openDesktopRelay(browse.url, browse.operationId, "browse");
-          },
-        },
-        event,
-      );
-    },
+    openSourcePage,
     openCookieImport: (domain?: string) => {
       setCookieImport({ domain });
     },
@@ -2112,6 +2113,7 @@ export function App() {
         sections={sections}
         updateEntry={(place) => <UpdateEntry t={t} update={update} place={place} />}
         updateCheck={caps?.update ? <UpdateCheck t={t} update={update} place="sidebar" /> : undefined}
+        onOpenLink={openSourcePage}
       >
         {page}
       </Shell>

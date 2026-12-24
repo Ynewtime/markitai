@@ -72,9 +72,32 @@ function NavLink({
   );
 }
 
-function External({ href, label, icon, note, tag, tagTitle }: { href: string; label: string; icon: IconName; note: string; tag?: string | null; tagTitle?: string }) {
+function External({
+  href,
+  label,
+  icon,
+  note,
+  tag,
+  tagTitle,
+  onOpen,
+}: {
+  href: string;
+  label: string;
+  icon: IconName;
+  note: string;
+  tag?: string | null;
+  tagTitle?: string;
+  onOpen?: (url: string, event?: MouseEvent) => void;
+}) {
   return (
-    <a class="nav-link is-external" href={href} target="_blank" rel="noopener noreferrer" data-tip={label}>
+    <a
+      class="nav-link is-external"
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      data-tip={label}
+      onClick={onOpen ? (event) => onOpen(href, event) : undefined}
+    >
       <Icon name={icon} size={17} />
       <span class="nav-text">{label}</span>
       {tag && (
@@ -104,6 +127,8 @@ export interface ShellProps {
   /** v1.24: the update entry, beside the sidebar toggle or before the phone's links (`components/update.tsx`). */
   updateEntry?: (place: "sidebar" | "phone") => ComponentChildren;
   updateCheck?: ComponentChildren;
+  /** Optional click router for Docs / GitHub links (respects the desktop open-web-page preference). */
+  onOpenLink?: (url: string, event?: MouseEvent) => void;
   children: ComponentChildren;
 }
 
@@ -136,7 +161,7 @@ function useFinished(active: number): "none" | "shown" | "leaving" {
   return state;
 }
 
-export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, collapsed, onToggle, onNavigate, sections, updateEntry, updateCheck, children }: ShellProps) {
+export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, collapsed, onToggle, onNavigate, sections, updateEntry, updateCheck, onOpenLink, children }: ShellProps) {
   const [mac] = useState(() => isMacPlatform(browserPlatform()));
   const shortcut = sidebarShortcut(mac);
   // In native desktop shells, dim the active sidebar tint while the window is unfocused.
@@ -241,8 +266,8 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
         </nav>
         <div class="sidebar-foot">
           {/* Keep the sidebar footer calm: version beside Docs (full commit & build info in its tooltip), plain GitHub link below. */}
-          <External href={docsUrl} label={t.docsLabel} icon="BookOpen" note={t.opensNewTab} tag={version?.parts.version ?? null} tagTitle={version ? t.buildTitle(version.parts) : undefined} />
-          <External href={sourceUrl} label="GitHub" icon="GithubLogo" note={t.opensNewTab} />
+          <External href={docsUrl} label={t.docsLabel} icon="BookOpen" note={t.opensNewTab} tag={version?.parts.version ?? null} tagTitle={version ? t.buildTitle(version.parts) : undefined} onOpen={onOpenLink} />
+          <External href={sourceUrl} label="GitHub" icon="GithubLogo" note={t.opensNewTab} onOpen={onOpenLink} />
         </div>
       </aside>
       <div class="main-col">
@@ -264,10 +289,10 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
           {/* Docs and GitHub are links, not settings: two quiet icons at the bar's end */}
           <span class="phone-links">
             {updateEntry?.("phone")}
-            <a class="icon-btn" href={docsUrl} target="_blank" rel="noopener noreferrer" aria-label={t.docsLabel} aria-describedby="phone-links-note">
+            <a class="icon-btn" href={docsUrl} target="_blank" rel="noopener noreferrer" aria-label={t.docsLabel} aria-describedby="phone-links-note" onClick={onOpenLink ? (event) => onOpenLink(docsUrl, event) : undefined}>
               <Icon name="BookOpen" size={19} />
             </a>
-            <a class="icon-btn" href={sourceUrl} target="_blank" rel="noopener noreferrer" aria-label="GitHub" aria-describedby="phone-links-note">
+            <a class="icon-btn" href={sourceUrl} target="_blank" rel="noopener noreferrer" aria-label="GitHub" aria-describedby="phone-links-note" onClick={onOpenLink ? (event) => onOpenLink(sourceUrl, event) : undefined}>
               <Icon name="GithubLogo" size={19} />
             </a>
             <span id="phone-links-note" hidden>

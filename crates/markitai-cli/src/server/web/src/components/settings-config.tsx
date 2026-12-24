@@ -1956,37 +1956,37 @@ export function ConfigSettings({
         </section>
         {showGeneral && (
           <section class="config-section config-reset-section" aria-labelledby="config-reset-title">
-            <div class="config-reset-row">
-              <div class="setting-copy">
-                <h2 id="config-reset-title" class="config-reset-heading">
-                  {t.configResetTitle}
-                </h2>
-                <p>{t.configResetDesc}</p>
+            <div class="config-card">
+              <div class="setting">
+                <div class="setting-copy">
+                  <h2 id="config-reset-title">{t.configResetTitle}</h2>
+                  <p>{t.configResetDesc}</p>
+                </div>
+                <button
+                  ref={resetButtonRef}
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={saving || stage !== "edit" || !canResetDefaults}
+                  aria-haspopup="dialog"
+                  aria-expanded={resetConfirmOpen}
+                  onClick={() => setResetConfirmOpen((open) => !open)}
+                >
+                  <Icon name="ArrowCounterClockwise" size={14} />
+                  {t.configResetBtn}
+                </button>
+                <ConfirmPopover
+                  triggerLabel={t.configResetBtn}
+                  title={t.configResetConfirmTitle}
+                  description={t.configResetConfirmDesc}
+                  confirmLabel={t.configResetBtn}
+                  cancelLabel={t.cancel}
+                  busyLabel={t.configResetBusy}
+                  anchor={() => resetButtonRef.current}
+                  open={resetConfirmOpen}
+                  onClose={() => setResetConfirmOpen(false)}
+                  onConfirm={handleResetDefaults}
+                />
               </div>
-              <button
-                ref={resetButtonRef}
-                type="button"
-                class="btn"
-                disabled={saving || stage !== "edit" || !canResetDefaults}
-                aria-haspopup="dialog"
-                aria-expanded={resetConfirmOpen}
-                onClick={() => setResetConfirmOpen((open) => !open)}
-              >
-                <Icon name="ArrowCounterClockwise" size={14} />
-                {t.configResetBtn}
-              </button>
-              <ConfirmPopover
-                triggerLabel={t.configResetBtn}
-                title={t.configResetConfirmTitle}
-                description={t.configResetConfirmDesc}
-                confirmLabel={t.configResetBtn}
-                cancelLabel={t.cancel}
-                busyLabel={t.configResetBusy}
-                anchor={() => resetButtonRef.current}
-                open={resetConfirmOpen}
-                onClose={() => setResetConfirmOpen(false)}
-                onConfirm={handleResetDefaults}
-              />
             </div>
           </section>
         )}
