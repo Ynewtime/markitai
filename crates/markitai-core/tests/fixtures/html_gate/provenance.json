@@ -41,8 +41,8 @@
     "file": "corpus.jsonl",
     "license": "MITNC-1.0",
     "origin": "Authored synthetic HTML cases for Markitai Tier 1 structural CI gate.",
-    "case_count": 65,
-    "bytes": 58588,
-    "sha256": "de7f4ecff43162296d77d60c083c8379a0badbbba985efbd9d728ba76283e5a2"
+    "case_count": 82,
+    "bytes": 74734,
+    "sha256": "4965d89093c6906303ee205eca59d96bfa136cd820283a5bf21e11492de3ed77"
   }
 }

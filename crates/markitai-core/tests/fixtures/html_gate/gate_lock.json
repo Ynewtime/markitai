@@ -1,41 +1,41 @@
 {
   "schema": 1,
   "corpus_file": "corpus.jsonl",
-  "corpus_sha256": "de7f4ecff43162296d77d60c083c8379a0badbbba985efbd9d728ba76283e5a2",
-  "corpus_case_count": 65,
+  "corpus_sha256": "4965d89093c6906303ee205eca59d96bfa136cd820283a5bf21e11492de3ed77",
+  "corpus_case_count": 82,
   "strict_upgrades": true,
   "category_floors": {
     "callouts": {
-      "baseline_min": 6,
-      "target_min": 6
+      "baseline_min": 8,
+      "target_min": 8
     },
     "code": {
       "baseline_min": 11,
       "target_min": 11
     },
     "genre": {
-      "baseline_min": 10,
-      "target_min": 10
+      "baseline_min": 12,
+      "target_min": 12
     },
     "math": {
-      "baseline_min": 7,
-      "target_min": 7
+      "baseline_min": 9,
+      "target_min": 9
     },
     "metadata": {
-      "baseline_min": 15,
-      "target_min": 15
+      "baseline_min": 19,
+      "target_min": 19
     },
     "preservation": {
-      "baseline_min": 6,
-      "target_min": 6
+      "baseline_min": 8,
+      "target_min": 8
     },
     "safety": {
-      "baseline_min": 3,
-      "target_min": 3
-    },
-    "tables_media": {
       "baseline_min": 7,
       "target_min": 7
+    },
+    "tables_media": {
+      "baseline_min": 8,
+      "target_min": 8
     }
   },
   "pending_upgrade_ids": []

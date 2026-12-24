@@ -6,7 +6,7 @@
 //! and description extraction.
 
 use super::{Attribute, Landmarks, is_hidden, plain};
-use chrono::DateTime;
+use chrono::{DateTime, Datelike};
 use scraper::{ElementRef, Html, Node};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -386,8 +386,23 @@ fn named_entity(name: &str) -> Option<&'static str> {
     })
 }
 
-fn clean_meta_text(raw: &str) -> String {
-    if !raw.contains('&') && !raw.contains('\u{00A0}') {
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Collapse NBSP and ASCII/Unicode whitespace without decoding HTML entities.
+/// Used for text already decoded once by `html5ever` (`<title>`, `<h1>`, DOM text)
+/// or already cleaned upstream, preventing accidental double-decoding of literal
+/// entity mentions such as `"What is &amp;nbsp; in HTML?"`.
+fn normalize_whitespace_text(raw: &str) -> String {
+    if !raw.contains('\u{00A0}') {
         let trimmed = raw.trim();
         if !trimmed.is_empty()
             && !trimmed
@@ -399,12 +414,119 @@ fn clean_meta_text(raw: &str) -> String {
             return trimmed.to_owned();
         }
     }
-    let decoded = unescape_html_entities(raw);
-    decoded
-        .replace('\u{00A0}', " ")
+    raw.replace('\u{00A0}', " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Decode HTML entities once (for `<script type="application/ld+json">` RAWTEXT
+/// strings, which `html5ever` does not entity-decode) and normalize whitespace.
+fn clean_meta_text(raw: &str) -> String {
+    if !raw.contains('&') {
+        return normalize_whitespace_text(raw);
+    }
+    let decoded = unescape_html_entities(raw);
+    normalize_whitespace_text(&decoded)
+}
+
+/// Clean `<meta content="...">` attribute values (already decoded once by `html5ever`).
+/// Decodes numeric character references (`&#x1F62D;`, `&#128557;`) and CMS double-encoded
+/// entities (`&quot;`, `&mdash;`, etc.), while preserving literal HTML-entity documentation
+/// mentions flanked by whitespace (e.g. `"What is &nbsp; in HTML?"`).
+fn clean_meta_attr_text(raw: &str) -> String {
+    let bounded = truncate_utf8(raw, 16_384);
+    if !bounded.contains('&') {
+        return normalize_whitespace_text(bounded);
+    }
+    let bytes = bounded.as_bytes();
+    let mut out = String::with_capacity(bounded.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        let Some(semi_rel) = bytes[i + 1..bytes.len().min(i + 34)]
+            .iter()
+            .position(|&b| b == b';')
+        else {
+            i += 1;
+            continue;
+        };
+        let end = i + 1 + semi_rel;
+        let body = &bounded[i + 1..end];
+        // Preserve whitespace-flanked literal HTML entity names like `"What is &nbsp; in HTML?"`.
+        let is_literal_html_entity_mention =
+            matches!(body, "nbsp" | "lt" | "LT" | "gt" | "GT" | "amp" | "AMP")
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && bytes.get(end + 1).is_none_or(|&b| {
+                    b.is_ascii_whitespace() || matches!(b, b'?' | b'!' | b'.' | b',' | b')')
+                });
+        if !is_literal_html_entity_mention && let Some(decoded) = decode_entity_body(body) {
+            out.push_str(&bounded[last..i]);
+            out.push_str(decoded.as_ref());
+            i = end + 1;
+            last = i;
+            continue;
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return normalize_whitespace_text(bounded);
+    }
+    out.push_str(&bounded[last..]);
+    normalize_whitespace_text(&out)
+}
+
+/// True when `trimmed` contains one or more CMS template tokens (`{{...}}`,
+/// `${...}`, `<%...%>`, `{%...%}`) and NO alphanumeric text remains outside them.
+/// Preserves technical titles like `"How to use ${var} expansion in Bash"` and
+/// `"Escaping {{ mustache }} tags in Vue"`.
+fn is_only_template_placeholders(trimmed: &str) -> bool {
+    if trimmed.len() > 512 {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut found_token = false;
+    let mut has_outside_alnum = false;
+    while i < bytes.len() {
+        let opener: Option<(&str, &str)> = if trimmed[i..].starts_with("{{") {
+            Some(("{{", "}}"))
+        } else if trimmed[i..].starts_with("${") {
+            Some(("${", "}"))
+        } else if trimmed[i..].starts_with("<%") {
+            Some(("<%", "%>"))
+        } else if trimmed[i..].starts_with("{%") {
+            Some(("{%", "%}"))
+        } else {
+            None
+        };
+        if let Some((open, close)) = opener {
+            let body_start = i + open.len();
+            let search_end = (body_start + 80).min(bytes.len());
+            let mut valid_end = search_end;
+            while valid_end > body_start && !trimmed.is_char_boundary(valid_end) {
+                valid_end -= 1;
+            }
+            if let Some(rel) = trimmed[body_start..valid_end].find(close) {
+                found_token = true;
+                i = body_start + rel + close.len();
+                continue;
+            }
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        if ch.is_alphanumeric() {
+            has_outside_alnum = true;
+            if found_token {
+                return false;
+            }
+        }
+        i += ch.len_utf8();
+    }
+    found_token && !has_outside_alnum
 }
 
 /// Whether a string is an unresolved CMS template literal (e.g. `{{title}}`,
@@ -418,16 +540,13 @@ pub(super) fn is_placeholder_value(s: &str) -> bool {
     if !trimmed.chars().any(char::is_alphanumeric) {
         return true;
     }
-    if trimmed.contains("{{")
-        || trimmed.contains("}}")
-        || trimmed.contains("${")
-        || trimmed.contains("<%")
-        || trimmed.contains("{%")
-    {
+    if is_only_template_placeholders(trimmed) {
         return true;
     }
     // Single-brace whole-value template like `{author}` or `{page.title}`.
-    if let Some(inner) = trimmed.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+    if trimmed.len() <= 128
+        && let Some(inner) = trimmed.strip_prefix('{').and_then(|r| r.strip_suffix('}'))
+    {
         let inner = inner.trim();
         if !inner.is_empty()
             && inner
@@ -438,7 +557,9 @@ pub(super) fn is_placeholder_value(s: &str) -> bool {
         }
     }
     // `#a.b` or `#author.fullName}` — note a plain hashtag like `#TidyTuesday week 12` stays valid.
-    if let Some(rest) = trimmed.strip_prefix('#') {
+    if trimmed.len() <= 128
+        && let Some(rest) = trimmed.strip_prefix('#')
+    {
         let body = rest.strip_suffix('}').unwrap_or(rest);
         if is_dotted_identifier(body) {
             return true;
@@ -640,7 +761,7 @@ pub(super) fn meta(metas: &[ElementRef<'_>], keys: &[&str]) -> Option<String> {
         let Some(raw) = element.value().attribute("content") else {
             continue;
         };
-        let cleaned = clean_meta_text(raw);
+        let cleaned = clean_meta_attr_text(raw);
         if cleaned.is_empty() || is_placeholder_value(&cleaned) {
             continue;
         }
@@ -660,7 +781,7 @@ fn meta_all(metas: &[ElementRef<'_>], keys: &[&str]) -> Vec<String> {
             if meta_matches(element, key)
                 && let Some(raw) = element.value().attribute("content")
             {
-                let cleaned = clean_meta_text(raw);
+                let cleaned = clean_meta_attr_text(raw);
                 if !cleaned.is_empty() && !is_placeholder_value(&cleaned) {
                     found.push(cleaned);
                 }
@@ -681,7 +802,7 @@ fn meta_http_equiv(metas: &[ElementRef<'_>], key: &str) -> Option<String> {
             .is_some_and(|v| attr_matches_key(v, key))
             && let Some(raw) = element.value().attribute("content")
         {
-            let cleaned = clean_meta_text(raw);
+            let cleaned = clean_meta_attr_text(raw);
             if !cleaned.is_empty() && !is_placeholder_value(&cleaned) {
                 return Some(cleaned);
             }
@@ -908,6 +1029,8 @@ impl JsonLd {
             }
         }
         fn index_ids(value: &Value, index: &mut HashMap<String, Map<String, Value>>, depth: usize) {
+            const INDEXED_KEYS: &[&str] =
+                &["@type", "name", "givenName", "familyName", "alternateName"];
             if depth > 25 {
                 return;
             }
@@ -924,18 +1047,15 @@ impl JsonLd {
                         .map(str::trim)
                         .filter(|id| !id.is_empty())
                     {
-                        index
-                            .entry(id.to_owned())
-                            .and_modify(|existing| {
-                                for (k, v) in map {
-                                    if !existing.contains_key(k)
-                                        || (value_is_empty(&existing[k]) && !value_is_empty(v))
-                                    {
-                                        existing.insert(k.clone(), v.clone());
-                                    }
-                                }
-                            })
-                            .or_insert_with(|| map.clone());
+                        let entry = index.entry(id.to_owned()).or_default();
+                        for &k in INDEXED_KEYS {
+                            if let Some(v) = map.get(k)
+                                && (!entry.contains_key(k)
+                                    || (value_is_empty(&entry[k]) && !value_is_empty(v)))
+                            {
+                                entry.insert(k.to_owned(), v.clone());
+                            }
+                        }
                     }
                     for v in map.values() {
                         if v.is_object() || v.is_array() {
@@ -992,25 +1112,29 @@ impl JsonLd {
         self.documents.iter().filter_map(Value::as_object)
     }
 
-    fn resolve_object<'a>(&'a self, map: &'a Map<String, Value>) -> Cow<'a, Map<String, Value>> {
-        let Some(id) = map
+    /// Borrow field `key` from `map`, falling back to the `@id`-indexed node
+    /// when `map`'s own entry is absent or empty (zero cloning).
+    fn resolved_field<'a>(&'a self, map: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+        let own = map.get(key);
+        if let Some(v) = own
+            && !value_is_empty(v)
+        {
+            return Some(v);
+        }
+        if let Some(id) = map
             .get("@id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
-        else {
-            return Cow::Borrowed(map);
-        };
-        let Some(target) = self.id_index.get(id) else {
-            return Cow::Borrowed(map);
-        };
-        let mut merged = target.clone();
-        for (k, v) in map {
-            if !value_is_empty(v) || !merged.contains_key(k) {
-                merged.insert(k.clone(), v.clone());
+            && let Some(target) = self.id_index.get(id)
+            && let Some(v) = target.get(key)
+        {
+            if !value_is_empty(v) {
+                return Some(v);
             }
+            return own.or(Some(v));
         }
-        Cow::Owned(merged)
+        own
     }
 
     fn extract_str(val: &Value) -> Option<String> {
@@ -1094,8 +1218,9 @@ impl JsonLd {
                         .then_some(name)
                 }
                 Value::Object(obj) => {
-                    let resolved = self.resolve_object(obj);
-                    let raw = resolved.get("name").and_then(Self::extract_str)?;
+                    let raw = self
+                        .resolved_field(obj, "name")
+                        .and_then(Self::extract_str)?;
                     (!web_address(&raw) && !is_strict_placeholder(&raw)).then_some(raw)
                 }
                 Value::Array(items) => items.iter().find_map(|item| match item {
@@ -1105,8 +1230,9 @@ impl JsonLd {
                             .then_some(name)
                     }
                     Value::Object(obj) => {
-                        let resolved = self.resolve_object(obj);
-                        let raw = resolved.get("name").and_then(Self::extract_str)?;
+                        let raw = self
+                            .resolved_field(obj, "name")
+                            .and_then(Self::extract_str)?;
                         (!web_address(&raw) && !is_strict_placeholder(&raw)).then_some(raw)
                     }
                     _ => None,
@@ -1162,14 +1288,24 @@ impl JsonLd {
             (!name.is_empty() && !web_address(&name) && !is_strict_placeholder(&name))
                 .then_some(name)
         };
+        let has_person_type = |raw_type: Option<&Value>| -> bool {
+            let check = |s: &str| {
+                let t = s.trim();
+                let t = t.rsplit('/').next().unwrap_or(t);
+                let t = t.rsplit(':').next().unwrap_or(t).trim();
+                t.eq_ignore_ascii_case("Person")
+            };
+            match raw_type {
+                Some(Value::String(s)) => check(s),
+                Some(Value::Array(items)) => items.iter().any(|v| v.as_str().is_some_and(check)),
+                _ => false,
+            }
+        };
         let is_person = |val: &Value| -> bool {
             let Some(obj) = val.as_object() else {
                 return false;
             };
-            let resolved = self.resolve_object(obj);
-            normalize_types(resolved.get("@type"))
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case("Person"))
+            has_person_type(self.resolved_field(obj, "@type"))
         };
         match value {
             Value::String(name) => usable(name).into_iter().collect(),
@@ -1180,8 +1316,7 @@ impl JsonLd {
                 {
                     return Vec::new();
                 }
-                let resolved = self.resolve_object(object);
-                if let Some(raw_name) = resolved.get("name") {
+                if let Some(raw_name) = self.resolved_field(object, "name") {
                     match raw_name {
                         Value::String(s) => {
                             if let Some(n) = usable(s) {
@@ -1193,6 +1328,7 @@ impl JsonLd {
                                 .iter()
                                 .filter_map(Self::extract_str)
                                 .filter_map(|s| usable(&s))
+                                .take(10)
                                 .collect();
                             if !names.is_empty() {
                                 return names;
@@ -1208,8 +1344,12 @@ impl JsonLd {
                         _ => {}
                     }
                 }
-                let gn = resolved.get("givenName").and_then(Self::extract_str);
-                let fn_ = resolved.get("familyName").and_then(Self::extract_str);
+                let gn = self
+                    .resolved_field(object, "givenName")
+                    .and_then(Self::extract_str);
+                let fn_ = self
+                    .resolved_field(object, "familyName")
+                    .and_then(Self::extract_str);
                 if gn.is_some() || fn_.is_some() {
                     let combined = [gn, fn_]
                         .into_iter()
@@ -1220,7 +1360,9 @@ impl JsonLd {
                         return vec![n];
                     }
                 }
-                if let Some(alt) = resolved.get("alternateName").and_then(Self::extract_str)
+                if let Some(alt) = self
+                    .resolved_field(object, "alternateName")
+                    .and_then(Self::extract_str)
                     && let Some(n) = usable(&alt)
                 {
                     return vec![n];
@@ -1228,14 +1370,30 @@ impl JsonLd {
                 Vec::new()
             }
             Value::Array(values) => {
-                let has_person = values.iter().any(is_person);
+                let mut person_items: Vec<&Value> = Vec::new();
+                for item in values {
+                    if is_person(item) {
+                        person_items.push(item);
+                    }
+                }
+                let all_refs: Vec<&Value>;
+                let slice: &[&Value] = if !person_items.is_empty() {
+                    &person_items
+                } else {
+                    all_refs = values.iter().collect();
+                    &all_refs
+                };
                 let mut names = Vec::new();
-                for item in values.iter().filter(|v| !has_person || is_person(v)) {
+                let mut seen_norm: HashSet<String> = HashSet::new();
+                for &item in slice {
+                    if names.len() >= 10 {
+                        break;
+                    }
                     for name in self.author_names_from_value(item, seen_ids, depth + 1) {
-                        if !names
-                            .iter()
-                            .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
-                        {
+                        if names.len() >= 10 {
+                            break;
+                        }
+                        if seen_norm.insert(normalize_author_key(&name)) {
                             names.push(name);
                         }
                     }
@@ -1266,7 +1424,7 @@ impl JsonLd {
         None
     }
 
-    fn date_published(&self) -> Option<String> {
+    fn date_published(&self, dmy_default: bool) -> Option<String> {
         for key in ["datePublished", "dateCreated"] {
             for map in self.prioritized() {
                 let types = normalize_types(map.get("@type"));
@@ -1275,7 +1433,7 @@ impl JsonLd {
                 }
                 if let Some(val) = map.get(key)
                     && let Some(raw) = Self::extract_str(val)
-                    && let Some(parsed) = parse_structured_date(&raw)
+                    && let Some(parsed) = parse_structured_date_for_locale(&raw, dmy_default)
                 {
                     return Some(parsed);
                 }
@@ -1284,7 +1442,7 @@ impl JsonLd {
         None
     }
 
-    fn date_modified(&self) -> Option<String> {
+    fn date_modified(&self, dmy_default: bool) -> Option<String> {
         for map in self.prioritized() {
             let types = normalize_types(map.get("@type"));
             if types.iter().any(|t| t.eq_ignore_ascii_case("Comment")) {
@@ -1292,7 +1450,7 @@ impl JsonLd {
             }
             if let Some(val) = map.get("dateModified")
                 && let Some(raw) = Self::extract_str(val)
-                && let Some(parsed) = parse_structured_date(&raw)
+                && let Some(parsed) = parse_structured_date_for_locale(&raw, dmy_default)
             {
                 return Some(parsed);
             }
@@ -1345,7 +1503,11 @@ fn acronym_of(s: &str) -> String {
         .collect()
 }
 
-fn matches_site_name(seg: &str, site_name: &str) -> bool {
+/// Strict prefix matcher: requires a full normalized match (exact words,
+/// brand-noise-stripped words, or exact acronym) so a geographic/partial word
+/// like `"New York"` in `"New York - A Travel Guide"` is never stripped against
+/// `"The New York Times"`.
+fn matches_site_prefix(seg: &str, site_name: &str) -> bool {
     let seg_words = norm_compare_words(seg);
     let site_words = norm_compare_words(site_name);
     if seg_words.is_empty() || site_words.is_empty() {
@@ -1361,14 +1523,24 @@ fn matches_site_name(seg: &str, site_name: &str) -> bool {
     if !sc.is_empty() && !stc.is_empty() && sc == stc {
         return true;
     }
-    // Acronym match (e.g., "MDN" vs "Mozilla Developer Network").
     let seg_compact = comparable(seg);
-    if seg_compact.len() >= 2
+    seg_compact.len() >= 2
         && seg_compact.bytes().all(|b| b.is_ascii_alphanumeric())
         && seg_compact == acronym_of(site_name)
-    {
+}
+
+fn matches_site_name(seg: &str, site_name: &str) -> bool {
+    if matches_site_prefix(seg, site_name) {
         return true;
     }
+    let seg_words = norm_compare_words(seg);
+    let site_words = norm_compare_words(site_name);
+    if seg_words.is_empty() || site_words.is_empty() {
+        return false;
+    }
+    let sn = seg_words.join(" ");
+    let sit = site_words.join(" ");
+    let seg_compact = comparable(seg);
     let seg_units = cjk_aware_units(seg);
     if seg_units <= 5 {
         let seg_has_cjk = seg.chars().any(is_cjk);
@@ -1390,6 +1562,54 @@ fn matches_site_name(seg: &str, site_name: &str) -> bool {
         }
     }
     false
+}
+
+fn is_spelled_ordinal_or_numeral(word: &str) -> bool {
+    matches!(
+        word,
+        "one"
+            | "two"
+            | "three"
+            | "four"
+            | "five"
+            | "six"
+            | "seven"
+            | "eight"
+            | "nine"
+            | "ten"
+            | "eleven"
+            | "twelve"
+            | "thirteen"
+            | "fourteen"
+            | "fifteen"
+            | "sixteen"
+            | "seventeen"
+            | "eighteen"
+            | "nineteen"
+            | "twenty"
+            | "first"
+            | "second"
+            | "third"
+            | "fourth"
+            | "fifth"
+            | "final"
+            | "finale"
+            | "i"
+            | "ii"
+            | "iii"
+            | "iv"
+            | "v"
+            | "vi"
+            | "vii"
+            | "viii"
+            | "ix"
+            | "x"
+            | "xi"
+            | "xii"
+            | "a"
+            | "b"
+            | "c"
+    )
 }
 
 fn is_not_site_subtitle(seg: &str) -> bool {
@@ -1414,10 +1634,15 @@ fn is_not_site_subtitle(seg: &str) -> bool {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let first_word = lower
+    let mut words_it = lower
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
-        .next()
-        .unwrap_or("");
+        .filter(|w| !w.is_empty());
+    let first_word = words_it.next().unwrap_or("");
+    let second_word = words_it.next().unwrap_or("");
+    let last_word = words_it
+        .next_back()
+        .or_else(|| (!second_word.is_empty()).then_some(second_word))
+        .unwrap_or(first_word);
     let rest_after_first = lower
         .get(first_word.len()..)
         .unwrap_or("")
@@ -1425,48 +1650,97 @@ fn is_not_site_subtitle(seg: &str) -> bool {
     let starts_with_digits = |s: &str| s.bytes().next().is_some_and(|b| b.is_ascii_digit());
     if matches!(
         first_word,
-        "part" | "chapter" | "episode" | "vol" | "volume"
-    ) && starts_with_digits(rest_after_first)
+        "part"
+            | "chapter"
+            | "episode"
+            | "vol"
+            | "volume"
+            | "book"
+            | "section"
+            | "act"
+            | "season"
+            | "lesson"
+            | "lecture"
+            | "module"
+            | "unit"
+            | "day"
+            | "week"
+            | "step"
+    ) && (starts_with_digits(rest_after_first) || is_spelled_ordinal_or_numeral(second_word))
     {
         return true;
     }
-    if matches!(
-        first_word,
-        "jan"
-            | "january"
-            | "feb"
-            | "february"
-            | "mar"
-            | "march"
-            | "apr"
-            | "april"
-            | "may"
-            | "jun"
-            | "june"
-            | "jul"
-            | "july"
-            | "aug"
-            | "august"
-            | "sep"
-            | "sept"
-            | "september"
-            | "oct"
-            | "october"
-            | "nov"
-            | "november"
-            | "dec"
-            | "december"
-            | "overview"
-            | "introduction"
-            | "intro"
-            | "summary"
-            | "conclusion"
-            | "faq"
-            | "guide"
-            | "tutorial"
-            | "update"
-            | "updates"
-    ) {
+    if !has_site_indicator(trimmed)
+        && matches!(
+            first_word,
+            "jan"
+                | "january"
+                | "feb"
+                | "february"
+                | "mar"
+                | "march"
+                | "apr"
+                | "april"
+                | "may"
+                | "jun"
+                | "june"
+                | "jul"
+                | "july"
+                | "aug"
+                | "august"
+                | "sep"
+                | "sept"
+                | "september"
+                | "oct"
+                | "october"
+                | "nov"
+                | "november"
+                | "dec"
+                | "december"
+                | "overview"
+                | "introduction"
+                | "intro"
+                | "summary"
+                | "conclusion"
+                | "faq"
+                | "guide"
+                | "tutorial"
+                | "tutorials"
+                | "walkthrough"
+                | "update"
+                | "updates"
+                | "updated"
+                | "revised"
+                | "edition"
+                | "version"
+                | "appendix"
+                | "epilogue"
+                | "prologue"
+                | "preface"
+                | "foreword"
+                | "afterword"
+                | "recap"
+                | "examples"
+                | "benchmark"
+                | "benchmarks"
+                | "comparison"
+                | "explained"
+                | "demystified"
+                | "revisited"
+                | "unpacked"
+                | "breakdown"
+                | "analysis"
+                | "timeline"
+                | "checklist"
+                | "tips"
+                | "tricks"
+                | "how"
+                | "why"
+                | "what"
+                | "when"
+                | "where"
+        )
+    {
         return true;
     }
     if matches!(first_word, "q1" | "q2" | "q3" | "q4")
@@ -1492,12 +1766,48 @@ fn is_not_site_subtitle(seg: &str) -> bool {
         "whats new",
         "a retrospective",
         "a guide",
+        "a travel guide",
+        "a complete guide",
     ] {
         if lower == prefix || lower.starts_with(&format!("{prefix} ")) {
             return true;
         }
     }
-    false
+    // Trailing editorial subtitle cues (e.g. `"Performance Compared"`, `"A Travel Guide"`,
+    // `"Memory Safety Explained"`), unless the segment carries an explicit site indicator
+    // like `"MIT Technology Review"`.
+    !has_site_indicator(trimmed)
+        && matches!(
+            last_word,
+            "compared"
+                | "explained"
+                | "revisited"
+                | "demystified"
+                | "unpacked"
+                | "analyzed"
+                | "tested"
+                | "benchmarked"
+                | "solved"
+                | "fixed"
+                | "updated"
+                | "illustrated"
+                | "annotated"
+                | "simplified"
+                | "decoded"
+                | "explored"
+                | "examined"
+                | "tutorial"
+                | "walkthrough"
+                | "overview"
+                | "summary"
+                | "introduction"
+                | "recap"
+                | "checklist"
+                | "tips"
+                | "examples"
+                | "guide"
+                | "faq"
+        )
 }
 
 fn has_site_indicator(seg: &str) -> bool {
@@ -1549,6 +1859,9 @@ fn looks_like_brand_token(segment: &str) -> bool {
     if seg.is_empty() || seg.chars().count() > 45 || is_not_site_subtitle(seg) {
         return false;
     }
+    if seg.ends_with(['!', '?', '！', '？']) {
+        return false;
+    }
     if is_versioned_doc_suffix(seg) || has_site_indicator(seg) {
         return true;
     }
@@ -1563,9 +1876,56 @@ fn looks_like_brand_token(segment: &str) -> bool {
             w.chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-                && !w.ends_with('?')
-                && !w.ends_with('.')
+                && !w.ends_with(['?', '!', '.'])
         })
+}
+
+fn is_valid_title_suffix_site(segment: &str) -> bool {
+    let seg = segment.trim();
+    if seg.is_empty()
+        || seg.chars().count() < 2
+        || seg.chars().count() > 45
+        || is_strict_placeholder(seg)
+        || web_address(seg)
+        || is_not_site_subtitle(seg)
+        || seg.ends_with(['.', '!', '?', '。', '！', '？'])
+        || cjk_aware_units(seg) > 4
+        || seg.split_whitespace().count() > 4
+    {
+        return false;
+    }
+    // Reject versioned doc suffixes (`Python 3.13.2 documentation`) and generic section names.
+    let lower = seg.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "documentation"
+            | "docs"
+            | "manual"
+            | "reference"
+            | "home"
+            | "homepage"
+            | "index"
+            | "archive"
+            | "search"
+            | "login"
+            | "sign in"
+            | "register"
+            | "updated"
+    ) {
+        return false;
+    }
+    if lower.starts_with("updated ") || lower.starts_with("revised ") {
+        return false;
+    }
+    let has_doc_word = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "documentation" | "manual" | "reference"));
+    let has_version = seg.split_whitespace().any(|tok| {
+        let tok = tok.strip_prefix('v').unwrap_or(tok);
+        tok.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && tok.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    });
+    !(has_doc_word && has_version)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1605,6 +1965,31 @@ fn find_title_separators(title: &str) -> Vec<SepHit> {
             });
             i = end;
             continue;
+        }
+        // Tight en-dash or em-dash preceded by non-whitespace and followed by space
+        // (`\S[–—]\s+`, e.g. `Lodge Cast Iron– Shop in the Kitchen`).
+        if i > 0
+            && (title[i..].starts_with('–') || title[i..].starts_with('—'))
+            && title[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace())
+        {
+            let dash_len = title[i..].chars().next().unwrap().len_utf8();
+            let after = &title[i + dash_len..];
+            if after.starts_with(' ') {
+                let mut end = i + dash_len + 1;
+                while end < bytes.len() && bytes[end] == b' ' {
+                    end += 1;
+                }
+                hits.push(SepHit {
+                    start: i,
+                    end,
+                    kind: SepKind::Dash,
+                });
+                i = end;
+                continue;
+            }
         }
         // Tight `|` when flanked by CJK characters (e.g. `深入理解 Rust|掘金`).
         if bytes[i] == b'|' {
@@ -1661,8 +2046,8 @@ fn may_have_title_separator(title: &str) -> bool {
     title.contains('|')
         || title.contains('｜')
         || title.contains(" - ")
-        || title.contains(" — ")
-        || title.contains(" – ")
+        || title.contains("— ")
+        || title.contains("– ")
         || title.contains(" -- ")
         || title.contains(" · ")
         || title.contains(" • ")
@@ -1671,174 +2056,12 @@ fn may_have_title_separator(title: &str) -> bool {
         || title.contains(" / ")
 }
 
-pub(super) fn clean_title(value: &str, site: Option<&str>) -> Option<String> {
-    let mut title = clean_meta_text(value);
-    if title.is_empty() || is_placeholder_value(&title) {
-        return None;
-    }
+struct CleanedTitle {
+    title: String,
+    stripped_site: Option<String>,
+}
 
-    if !may_have_title_separator(&title) {
-        if let Some((end, _)) = title.char_indices().nth(300) {
-            title.truncate(end);
-            if let Some(boundary) = title.rfind(' ').filter(|index| *index > 0) {
-                title.truncate(boundary);
-            }
-            title.push('…');
-        }
-        return (!title.is_empty()).then_some(title);
-    }
-
-    // Tier 1: Known site name (case-insensitive, brand-noise-stripped, fuzzy/acronym)
-    // + breadcrumb stripping (e.g. "CORS - HTTP | MDN" -> "CORS").
-    if let Some(site_raw) = site {
-        let site_clean = clean_meta_text(site_raw);
-        if !site_clean.is_empty()
-            && !title.eq_ignore_ascii_case(&site_clean)
-            && cjk_aware_units(&site_clean) <= 8
-        {
-            let mut stripped_suffix_sep: Option<SepKind> = None;
-            loop {
-                let hits = find_title_separators(&title);
-                if hits.is_empty() {
-                    break;
-                }
-                let mut changed = false;
-                // Check suffix first.
-                let last = hits[hits.len() - 1];
-                let left = title[..last.start].trim();
-                let right = title[last.end..].trim();
-                if !left.is_empty()
-                    && !right.is_empty()
-                    && left.chars().count() >= 2
-                    && matches_site_name(right, &site_clean)
-                {
-                    title = left.to_owned();
-                    stripped_suffix_sep = Some(last.kind);
-                    continue;
-                }
-                // Check prefix.
-                let first = hits[0];
-                let prefix = title[..first.start].trim();
-                let rest = title[first.end..].trim();
-                if !prefix.is_empty()
-                    && !rest.is_empty()
-                    && rest.chars().count() >= 2
-                    && matches_site_name(prefix, &site_clean)
-                {
-                    title = rest.to_owned();
-                    changed = true;
-                }
-                if !changed {
-                    break;
-                }
-            }
-            // Strip short category breadcrumbs left between the article title and
-            // a stripped site suffix (e.g. "CORS - HTTP | MDN" -> "CORS").
-            if let Some(suffix_kind) = stripped_suffix_sep {
-                loop {
-                    let hits = find_title_separators(&title);
-                    if hits.is_empty() {
-                        break;
-                    }
-                    let last = hits[hits.len() - 1];
-                    let left = title[..last.start].trim();
-                    let seg = title[last.end..].trim();
-                    let breadcrumb_allowed = suffix_kind == SepKind::Strong || hits.len() >= 2;
-                    if breadcrumb_allowed
-                        && !left.is_empty()
-                        && left.chars().count() >= 2
-                        && !seg.is_empty()
-                        && cjk_aware_units(seg) <= 3
-                        && !is_not_site_subtitle(seg)
-                        && !seg.ends_with(['.', '?', '!'])
-                        && !seg.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-                    {
-                        title = left.to_owned();
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // Tier 1b: Explicit versioned doc suffixes ("3. Intro — Python 3.13.2 documentation").
-    {
-        let hits = find_title_separators(&title);
-        if let Some(&last) = hits.last() {
-            let left = title[..last.start].trim();
-            let right = title[last.end..].trim();
-            if left.chars().count() >= 2 && is_versioned_doc_suffix(right) {
-                title = left.to_owned();
-            }
-        }
-    }
-
-    // Tier 2: Strong separators (`|`, `::`, `»`, `·`, `•`, `｜`) with CJK-aware
-    // length checks and `NOT_SITE_SUBTITLE` guard.
-    {
-        let hits: Vec<SepHit> = find_title_separators(&title)
-            .into_iter()
-            .filter(|h| h.kind == SepKind::Strong)
-            .collect();
-        if !hits.is_empty() {
-            let last = hits[hits.len() - 1];
-            let left = title[..last.start].trim();
-            let right = title[last.end..].trim();
-            let left_u = cjk_aware_units(left);
-            let right_u = cjk_aware_units(right);
-            if !left.is_empty()
-                && !right.is_empty()
-                && !is_not_site_subtitle(right)
-                && right.chars().count() <= 45
-                && right_u <= 5
-                && (left_u >= 2 || left.chars().count() >= 10)
-            {
-                title = left.to_owned();
-            } else {
-                let first = hits[0];
-                let prefix = title[..first.start].trim();
-                let rest = title[first.end..].trim();
-                let prefix_u = cjk_aware_units(prefix);
-                let rest_u = cjk_aware_units(rest);
-                if !prefix.is_empty()
-                    && !rest.is_empty()
-                    && !is_not_site_subtitle(prefix)
-                    && prefix.chars().count() <= 25
-                    && prefix_u <= 3
-                    && rest_u >= 4
-                    && !prefix.ends_with(['?', '!', ':', '？', '！', '：'])
-                    && (has_site_indicator(prefix)
-                        || prefix.chars().count() * 2 <= rest.chars().count())
-                {
-                    title = rest.to_owned();
-                }
-            }
-        }
-    }
-
-    // Tier 3: Dash separators (` - `, ` — `, ` – `, ` -- `) when right side is
-    // brand-like and left side is a substantive title.
-    {
-        let hits: Vec<SepHit> = find_title_separators(&title)
-            .into_iter()
-            .filter(|h| h.kind == SepKind::Dash)
-            .collect();
-        if let Some(&last) = hits.last() {
-            let left = title[..last.start].trim();
-            let right = title[last.end..].trim();
-            let left_u = cjk_aware_units(left);
-            if !left.is_empty()
-                && !right.is_empty()
-                && (left_u >= 3 || left.chars().filter(|&c| is_cjk(c)).count() >= 6)
-                && looks_like_brand_token(right)
-            {
-                title = left.to_owned();
-            }
-        }
-    }
-
-    // Enforce 300-character bound (preserving existing behavior).
+fn truncate_title_300(mut title: String) -> Option<String> {
     if let Some((end, _)) = title.char_indices().nth(300) {
         title.truncate(end);
         if let Some(boundary) = title.rfind(' ').filter(|index| *index > 0) {
@@ -1847,6 +2070,271 @@ pub(super) fn clean_title(value: &str, site: Option<&str>) -> Option<String> {
         title.push('…');
     }
     (!title.is_empty()).then_some(title)
+}
+
+fn looks_like_strong_site_segment(segment: &str, domain_norm: Option<&str>) -> bool {
+    let seg = segment.trim();
+    if seg.is_empty()
+        || seg.chars().count() > 45
+        || is_not_site_subtitle(seg)
+        || seg.ends_with(['!', '?', '！', '？'])
+    {
+        return false;
+    }
+    if has_site_indicator(seg) || looks_like_brand_token(seg) {
+        return true;
+    }
+    if let Some(dom) = domain_norm.filter(|d| !d.is_empty()) {
+        let rc = comparable(seg);
+        if !rc.is_empty() && (rc == dom || rc.contains(dom)) {
+            return true;
+        }
+    }
+    if seg.chars().any(is_cjk) {
+        return true;
+    }
+    // 1..=4 word Title-Case brand/publication names (e.g., "The New York Times").
+    let words: Vec<&str> = seg.split_whitespace().collect();
+    if !(1..=4).contains(&words.len()) {
+        return false;
+    }
+    let minor = |w: &str| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "the" | "of" | "in" | "on" | "at" | "for" | "and" | "&" | "de" | "la" | "le"
+        )
+    };
+    words.iter().enumerate().all(|(idx, &w)| {
+        !w.ends_with(['.', '?', '!'])
+            && ((idx > 0 && minor(w))
+                || w.chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+    })
+}
+
+fn clean_title_detailed(
+    value: &str,
+    site: Option<&str>,
+    heading_cmp: Option<&str>,
+    domain_norm: Option<&str>,
+) -> Option<CleanedTitle> {
+    let raw_title = normalize_whitespace_text(value);
+    if raw_title.is_empty() || is_placeholder_value(&raw_title) {
+        return None;
+    }
+
+    if !may_have_title_separator(&raw_title) {
+        return truncate_title_300(raw_title).map(|title| CleanedTitle {
+            title,
+            stripped_site: None,
+        });
+    }
+
+    let hits = find_title_separators(&raw_title);
+    if hits.is_empty() {
+        return truncate_title_300(raw_title).map(|title| CleanedTitle {
+            title,
+            stripped_site: None,
+        });
+    }
+
+    // Track active slice `[start_byte..end_byte]` and separator window `hits[h_lo..h_hi]`
+    // so repeated suffix/prefix stripping is strictly O(N) with zero rescans or copies.
+    let mut start_byte = 0usize;
+    let mut end_byte = raw_title.len();
+    let mut h_lo = 0usize;
+    let mut h_hi = hits.len();
+    let mut stripped_site: Option<String> = None;
+
+    let matches_h1 = |s: &str| {
+        heading_cmp.is_some_and(|hc| {
+            !hc.is_empty() && s.len() <= hc.len().saturating_mul(4) + 64 && comparable(s) == hc
+        })
+    };
+
+    // Tier 1: Known site name (case-insensitive, brand-noise-stripped, fuzzy/acronym)
+    // + breadcrumb stripping (e.g. "CORS - HTTP | MDN" -> "CORS").
+    if let Some(site_raw) = site {
+        let site_clean = normalize_whitespace_text(site_raw);
+        if !site_clean.is_empty()
+            && !raw_title.eq_ignore_ascii_case(&site_clean)
+            && cjk_aware_units(&site_clean) <= 8
+        {
+            let mut stripped_suffix_sep: Option<SepKind> = None;
+            while h_lo < h_hi {
+                let cur = raw_title[start_byte..end_byte].trim();
+                if matches_h1(cur) {
+                    break;
+                }
+                let last = hits[h_hi - 1];
+                let left = raw_title[start_byte..last.start].trim();
+                let right = raw_title[last.end..end_byte].trim();
+                if !left.is_empty()
+                    && !right.is_empty()
+                    && left.chars().nth(1).is_some()
+                    && matches_site_name(right, &site_clean)
+                {
+                    end_byte = last.start;
+                    h_hi -= 1;
+                    stripped_suffix_sep = Some(last.kind);
+                    continue;
+                }
+                let first = hits[h_lo];
+                let prefix = raw_title[start_byte..first.start].trim();
+                let rest = raw_title[first.end..end_byte].trim();
+                if !prefix.is_empty()
+                    && !rest.is_empty()
+                    && rest.chars().nth(1).is_some()
+                    && matches_site_prefix(prefix, &site_clean)
+                {
+                    start_byte = first.end;
+                    h_lo += 1;
+                    continue;
+                }
+                break;
+            }
+            // Strip short category breadcrumbs left between the article title and
+            // a stripped site suffix (e.g. "CORS - HTTP | MDN" -> "CORS").
+            if let Some(suffix_kind) = stripped_suffix_sep {
+                while h_lo < h_hi {
+                    let cur = raw_title[start_byte..end_byte].trim();
+                    if matches_h1(cur) {
+                        break;
+                    }
+                    let last = hits[h_hi - 1];
+                    let left = raw_title[start_byte..last.start].trim();
+                    let seg = raw_title[last.end..end_byte].trim();
+                    let breadcrumb_allowed = suffix_kind == SepKind::Strong || (h_hi - h_lo) >= 2;
+                    if breadcrumb_allowed
+                        && !left.is_empty()
+                        && left.chars().nth(1).is_some()
+                        && !seg.is_empty()
+                        && cjk_aware_units(seg) <= 3
+                        && !is_not_site_subtitle(seg)
+                        && !seg.ends_with(['.', '?', '!'])
+                        && !seg.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                    {
+                        end_byte = last.start;
+                        h_hi -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // P2-4 guard: if the current title matches `<h1>` verbatim after normalization,
+    // do not strip its right side as a generic site suffix in Tiers 1b/2/3.
+    let h1_corroborated = matches_h1(raw_title[start_byte..end_byte].trim());
+
+    // Tier 1b: Explicit versioned doc suffixes ("3. Intro — Python 3.13.2 documentation").
+    if !h1_corroborated && h_lo < h_hi {
+        let last = hits[h_hi - 1];
+        let left = raw_title[start_byte..last.start].trim();
+        let right = raw_title[last.end..end_byte].trim();
+        if left.chars().nth(1).is_some() && is_versioned_doc_suffix(right) {
+            end_byte = last.start;
+            h_hi -= 1;
+        }
+    }
+
+    // Tier 2: Strong separators (`|`, `::`, `»`, `·`, `•`, `｜`) with CJK-aware
+    // length checks, site/brand verification, and `NOT_SITE_SUBTITLE` guard.
+    if h_lo < h_hi && !matches_h1(raw_title[start_byte..end_byte].trim()) {
+        let active = &hits[h_lo..h_hi];
+        let first_strong_rel = active.iter().position(|h| h.kind == SepKind::Strong);
+        let last_strong_rel = active.iter().rposition(|h| h.kind == SepKind::Strong);
+        if let (Some(f_rel), Some(l_rel)) = (first_strong_rel, last_strong_rel) {
+            let last = active[l_rel];
+            let left = raw_title[start_byte..last.start].trim();
+            let right = raw_title[last.end..end_byte].trim();
+            let left_u = cjk_aware_units(left);
+            let right_u = cjk_aware_units(right);
+            if !left.is_empty()
+                && !right.is_empty()
+                && looks_like_strong_site_segment(right, domain_norm)
+                && right.chars().count() <= 45
+                && right_u <= 5
+                && (left_u >= 2 || left.chars().nth(9).is_some() || is_placeholder_value(left))
+            {
+                if stripped_site.is_none() && is_valid_title_suffix_site(right) {
+                    stripped_site = Some(right.to_owned());
+                }
+                end_byte = last.start;
+                h_hi = h_lo + l_rel;
+            } else {
+                let first = active[f_rel];
+                let prefix = raw_title[start_byte..first.start].trim();
+                let rest = raw_title[first.end..end_byte].trim();
+                let prefix_u = cjk_aware_units(prefix);
+                let rest_u = cjk_aware_units(rest);
+                if !prefix.is_empty()
+                    && !rest.is_empty()
+                    && looks_like_strong_site_segment(prefix, domain_norm)
+                    && prefix.chars().count() <= 25
+                    && prefix_u <= 3
+                    && rest_u >= 4
+                    && !prefix.ends_with(['?', '!', ':', '？', '！', '：'])
+                    && (has_site_indicator(prefix)
+                        || prefix.chars().count() * 2 <= rest.chars().count())
+                {
+                    if stripped_site.is_none() && is_valid_title_suffix_site(prefix) {
+                        stripped_site = Some(prefix.to_owned());
+                    }
+                    start_byte = first.end;
+                    h_lo += f_rel + 1;
+                }
+            }
+        }
+    }
+
+    // Tier 3: Dash separators (` - `, ` — `, ` – `, ` -- `, `\S– `, `\S— `) when right
+    // side is brand-like and left side is a substantive title.
+    if h_lo < h_hi && !matches_h1(raw_title[start_byte..end_byte].trim()) {
+        let active = &hits[h_lo..h_hi];
+        if let Some(l_rel) = active.iter().rposition(|h| h.kind == SepKind::Dash) {
+            let last = active[l_rel];
+            let left = raw_title[start_byte..last.start].trim();
+            let right = raw_title[last.end..end_byte].trim();
+            let left_u = cjk_aware_units(left);
+            let explicit_site_right = !is_not_site_subtitle(right)
+                && (has_site_indicator(right)
+                    || domain_norm.is_some_and(|d| {
+                        let rc = comparable(right);
+                        !rc.is_empty() && (rc == d || rc.contains(d))
+                    }));
+            let left_ok = if explicit_site_right {
+                left.chars().nth(1).is_some()
+            } else {
+                left_u >= 3 || left.chars().filter(|&c| is_cjk(c)).count() >= 6
+            };
+            if !left.is_empty()
+                && !right.is_empty()
+                && left_ok
+                && (explicit_site_right || looks_like_brand_token(right))
+            {
+                if stripped_site.is_none() && is_valid_title_suffix_site(right) {
+                    stripped_site = Some(right.to_owned());
+                }
+                end_byte = last.start;
+            }
+        }
+    }
+
+    let final_slice = raw_title[start_byte..end_byte].trim().to_owned();
+    if is_placeholder_value(&final_slice) {
+        return None;
+    }
+    truncate_title_300(final_slice).map(|title| CleanedTitle {
+        title,
+        stripped_site,
+    })
+}
+
+pub(super) fn clean_title(value: &str, site: Option<&str>) -> Option<String> {
+    clean_title_detailed(value, site, None, None).map(|r| r.title)
 }
 
 /// Whether a JSON-LD `headline` is a short description instead of a page title
@@ -1873,7 +2361,7 @@ fn headline_describes_instead(
 }
 
 /// If `title` opens with `candidate` (`<h1>` or `headline`) followed by a
-/// separator and a trailing site/brand segment, return `candidate`.
+/// separator and a trailing site/brand segment, return `(stripped_title, stripped_site)`.
 /// Dash separators require the trailing segment to look brand-like (or match
 /// `site`/`domain`) so genuine subtitles like `"Article - a retrospective"` stay intact.
 fn strip_using_heading(
@@ -1881,13 +2369,13 @@ fn strip_using_heading(
     candidates: &[Option<String>],
     site: Option<&str>,
     domain_norm: Option<&str>,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     let hits = find_title_separators(title);
     if hits.is_empty() {
         return None;
     }
     for cand in candidates.iter().flatten() {
-        let cand = clean_meta_text(cand);
+        let cand = normalize_whitespace_text(cand);
         if cand.is_empty() || is_placeholder_value(&cand) {
             continue;
         }
@@ -1901,7 +2389,11 @@ fn strip_using_heading(
             if left.is_empty() || right.is_empty() {
                 continue;
             }
-            if comparable(left) != cand_cmp {
+            let left_cmp = comparable(left);
+            if left_cmp.len() > cand_cmp.len() {
+                break;
+            }
+            if left_cmp != cand_cmp {
                 continue;
             }
             let right_is_site = hit.kind == SepKind::Strong && !is_not_site_subtitle(right)
@@ -1916,7 +2408,8 @@ fn strip_using_heading(
                     && !is_not_site_subtitle(right)
                     && hit.kind == SepKind::Strong);
             if right_is_site {
-                return Some(left.to_owned());
+                let fallback_site = is_valid_title_suffix_site(right).then(|| right.to_owned());
+                return Some((left.to_owned(), fallback_site));
             }
         }
     }
@@ -1929,16 +2422,19 @@ fn page_title(
     site: Option<&str>,
     author: Option<&str>,
     source_url: Option<&Url>,
-) -> Option<String> {
+) -> (Option<String>, Option<String>) {
     let document_title = page
         .title
-        .map(|el| clean_meta_text(&plain(el)))
+        .map(|el| normalize_whitespace_text(&plain(el)))
         .filter(|s| !s.is_empty() && !is_placeholder_value(s));
     let heading = page
         .heading
-        .map(|el| clean_meta_text(&plain(el)))
+        .map(|el| normalize_whitespace_text(&plain(el)))
         .filter(|s| !s.is_empty() && !is_placeholder_value(s));
-    let social = meta(&page.metas, &["og:title", "twitter:title"]);
+    let og_title = meta(&page.metas, &["og:title"]);
+    let social = og_title
+        .clone()
+        .or_else(|| meta(&page.metas, &["twitter:title"]));
     let meta_title = meta(
         &page.metas,
         &[
@@ -1962,25 +2458,86 @@ fn page_title(
     let site_norm = site.map(|s| s.trim().to_lowercase());
     let author_norm = author.map(|a| a.trim().to_lowercase());
     let domain_norm = domain_label(source_url);
+    let heading_cmp = heading.as_deref().map(comparable).filter(|s| !s.is_empty());
+
+    // Capture any clean site suffix stripped from `<title>` when structured `site` is absent.
+    let mut title_suffix_site: Option<String> = None;
+    let doc_cleaned = document_title.as_deref().and_then(|dt| {
+        let res = clean_title_detailed(dt, site, heading_cmp.as_deref(), domain_norm.as_deref())?;
+        if site.is_none() && title_suffix_site.is_none() {
+            title_suffix_site = res.stripped_site.clone();
+        }
+        Some(res.title)
+    });
+    if site.is_none()
+        && title_suffix_site.is_none()
+        && let Some(dt) = document_title.as_deref()
+        && let Some((_, stripped)) = strip_using_heading(
+            dt,
+            &[headline.clone(), heading.clone()],
+            site,
+            domain_norm.as_deref(),
+        )
+    {
+        title_suffix_site = stripped;
+    }
+
+    // Round 2 Consensus Rule: when BOTH `<h1>` and `og:title` exist, normalize
+    // identically, are substantive (>= 2 CJK-aware units), contain no title
+    // separator, and are not site identifiers, prefer `clean_title(og:title)`
+    // over SEO-stuffed `<title>` or JSON-LD.
+    if let (Some(h1), Some(og)) = (heading.as_deref(), og_title.as_deref())
+        && let Some(hc) = heading_cmp.as_deref()
+        && comparable(og) == hc
+        && cjk_aware_units(h1) >= 2
+        && !may_have_title_separator(h1)
+        && !may_have_title_separator(og)
+        && !is_site_identifier(
+            h1,
+            author_norm.as_deref(),
+            site_norm.as_deref(),
+            domain_norm.as_deref(),
+        )
+        && !is_site_identifier(
+            og,
+            author_norm.as_deref(),
+            site_norm.as_deref(),
+            domain_norm.as_deref(),
+        )
+        && let Some(cleaned_og) = clean_title(og, site)
+    {
+        return (Some(cleaned_og), title_suffix_site);
+    }
 
     // Preserve existing precedence: JSON-LD headline -> JSON-LD article/webpage name ->
     // <title> -> og:title/twitter:title -> meta title/sailthru.title -> <h1>.
     // Skip site-identifier-only values unless every candidate is an identifier.
-    let raw_candidates = [
-        headline.clone(),
-        schema_name,
-        document_title.clone(),
-        social.clone(),
-        meta_title,
-        heading.clone(),
-    ];
-    let cleaned_candidates: Vec<String> = raw_candidates
+    let mut cleaned_candidates: Vec<String> = Vec::new();
+    for cand in [headline.as_deref(), schema_name.as_deref()]
         .into_iter()
         .flatten()
-        .filter_map(|v| clean_title(&v, site))
-        .collect();
+    {
+        if let Some(res) =
+            clean_title_detailed(cand, site, heading_cmp.as_deref(), domain_norm.as_deref())
+        {
+            cleaned_candidates.push(res.title);
+        }
+    }
+    if let Some(dt) = doc_cleaned {
+        cleaned_candidates.push(dt);
+    }
+    for cand in [social.as_deref(), meta_title.as_deref(), heading.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(res) =
+            clean_title_detailed(cand, site, heading_cmp.as_deref(), domain_norm.as_deref())
+        {
+            cleaned_candidates.push(res.title);
+        }
+    }
     if cleaned_candidates.is_empty() {
-        return None;
+        return (None, title_suffix_site);
     }
     let mut title = cleaned_candidates
         .iter()
@@ -2008,7 +2565,10 @@ fn page_title(
         ]
         .into_iter()
         .flatten()
-        .filter_map(|value| clean_title(value, site))
+        .filter_map(|value| {
+            clean_title_detailed(value, site, heading_cmp.as_deref(), domain_norm.as_deref())
+                .map(|r| r.title)
+        })
         .find(|value| {
             !value.ends_with('…')
                 && !value.ends_with("...")
@@ -2019,14 +2579,21 @@ fn page_title(
         }
     }
 
-    // Tier 3b: Strip trailing site segment when `title` starts with `<h1>` or `headline`.
-    if let Some(stripped) =
-        strip_using_heading(&title, &[headline, heading], site, domain_norm.as_deref())
+    // Tier 3b: Strip trailing site segment when `title` starts with `<h1>` or `headline`
+    // (unless the full title already matches `<h1>`).
+    if !heading_cmp
+        .as_deref()
+        .is_some_and(|hc| comparable(&title) == hc)
+        && let Some((stripped, stripped_site)) =
+            strip_using_heading(&title, &[headline, heading], site, domain_norm.as_deref())
     {
-        return Some(stripped);
+        if site.is_none() && title_suffix_site.is_none() {
+            title_suffix_site = stripped_site;
+        }
+        return (Some(stripped), title_suffix_site);
     }
 
-    Some(title)
+    (Some(title), title_suffix_site)
 }
 
 // ---------------------------------------------------------------------------
@@ -2064,45 +2631,52 @@ fn strip_urls_inline(s: &str) -> String {
     out.join(" ")
 }
 
+fn starts_with_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let pb = prefix.as_bytes();
+    let sb = s.as_bytes();
+    if sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
+        Some(&s[pb.len()..])
+    } else {
+        None
+    }
+}
+
+fn normalize_author_key(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn strip_by_prefix(s: &str) -> &str {
     let mut cur = s.trim();
     loop {
-        let lower = cur.to_ascii_lowercase();
-        let next = if lower.starts_with("written by ") {
-            cur["written by ".len()..].trim()
-        } else if lower.starts_with("posted by ") {
-            cur["posted by ".len()..].trim()
-        } else if lower.starts_with("authored by ") {
-            cur["authored by ".len()..].trim()
-        } else if lower.starts_with("written by")
-            && cur["written by".len()..]
-                .chars()
-                .next()
-                .is_some_and(char::is_uppercase)
+        let next = if let Some(rest) = starts_with_ignore_ascii_case(cur, "written by ") {
+            rest.trim()
+        } else if let Some(rest) = starts_with_ignore_ascii_case(cur, "posted by ") {
+            rest.trim()
+        } else if let Some(rest) = starts_with_ignore_ascii_case(cur, "authored by ") {
+            rest.trim()
+        } else if let Some(rest) = starts_with_ignore_ascii_case(cur, "written by")
+            && rest.chars().next().is_some_and(char::is_uppercase)
         {
-            cur["written by".len()..].trim()
-        } else if lower.starts_with("posted by")
-            && cur["posted by".len()..]
-                .chars()
-                .next()
-                .is_some_and(char::is_uppercase)
+            rest.trim()
+        } else if let Some(rest) = starts_with_ignore_ascii_case(cur, "posted by")
+            && rest.chars().next().is_some_and(char::is_uppercase)
         {
-            cur["posted by".len()..].trim()
-        } else if lower.starts_with("authored by")
-            && cur["authored by".len()..]
-                .chars()
-                .next()
-                .is_some_and(char::is_uppercase)
+            rest.trim()
+        } else if let Some(rest) = starts_with_ignore_ascii_case(cur, "authored by")
+            && rest.chars().next().is_some_and(char::is_uppercase)
         {
-            cur["authored by".len()..].trim()
-        } else if lower.starts_with("by ") {
-            cur["by ".len()..].trim()
-        } else if lower.starts_with("by: ") {
-            cur["by: ".len()..].trim()
-        } else if lower.starts_with("authors:") {
-            cur["authors:".len()..].trim()
-        } else if lower.starts_with("author:") {
-            cur["author:".len()..].trim()
+            rest.trim()
+        } else if let Some(rest) = starts_with_ignore_ascii_case(cur, "by ") {
+            rest.trim()
+        } else if let Some(rest) = starts_with_ignore_ascii_case(cur, "by: ") {
+            rest.trim()
+        } else if let Some(rest) = starts_with_ignore_ascii_case(cur, "authors:") {
+            rest.trim()
+        } else if let Some(rest) = starts_with_ignore_ascii_case(cur, "author:") {
+            rest.trim()
         } else if let Some(rest) = cur
             .strip_prefix("作者：")
             .or_else(|| cur.strip_prefix("作者:"))
@@ -2119,7 +2693,11 @@ fn strip_by_prefix(s: &str) -> &str {
 }
 
 fn is_generic_author_label(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
+    let trimmed = name.trim();
+    if trimmed.len() > 32 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     matches!(
         lower.as_str(),
         "author"
@@ -2156,8 +2734,201 @@ fn is_generic_author_label(name: &str) -> bool {
     )
 }
 
+fn piece_looks_like_organization(piece: &str) -> bool {
+    piece
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            let tl = tok.to_ascii_lowercase();
+            matches!(
+                tl.as_str(),
+                "for"
+                    | "of"
+                    | "department"
+                    | "centers"
+                    | "center"
+                    | "centre"
+                    | "centres"
+                    | "institute"
+                    | "institutes"
+                    | "association"
+                    | "foundation"
+                    | "university"
+                    | "college"
+                    | "school"
+                    | "press"
+                    | "news"
+                    | "board"
+                    | "commission"
+                    | "committee"
+                    | "council"
+                    | "ministry"
+                    | "bureau"
+                    | "agency"
+                    | "authority"
+                    | "office"
+                    | "service"
+                    | "services"
+                    | "administration"
+                    | "corporation"
+                    | "corp"
+                    | "inc"
+                    | "llc"
+                    | "ltd"
+                    | "limited"
+                    | "group"
+                    | "company"
+                    | "co"
+                    | "partners"
+                    | "associates"
+                    | "labs"
+                    | "laboratory"
+                    | "laboratories"
+                    | "research"
+                    | "society"
+                    | "federation"
+                    | "union"
+                    | "league"
+                    | "academy"
+                    | "museum"
+                    | "library"
+                    | "hospital"
+                    | "clinic"
+                    | "health"
+                    | "bank"
+                    | "trust"
+                    | "fund"
+                    | "network"
+                    | "media"
+                    | "publishing"
+                    | "publications"
+                    | "editorial"
+                    | "team"
+                    | "staff"
+                    | "editors"
+                    | "government"
+                    | "national"
+                    | "international"
+                    | "federal"
+                    | "state"
+                    | "global"
+                    | "world"
+                    | "united"
+                    | "american"
+                    | "british"
+                    | "european"
+                    | "disease"
+                    | "control"
+                    | "prevention"
+                    | "science"
+                    | "technology"
+                    | "engineering"
+                    | "medicine"
+                    | "economics"
+                    | "studies"
+                    | "journal"
+                    | "review"
+                    | "times"
+                    | "post"
+                    | "herald"
+                    | "tribune"
+                    | "chronicle"
+                    | "gazette"
+                    | "standard"
+            )
+        })
+}
+
+fn looks_like_person_name_part(part: &str) -> bool {
+    let trimmed = part.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 60 {
+        return false;
+    }
+    if trimmed.chars().any(is_cjk) {
+        let len = trimmed.chars().count();
+        return (2..=5).contains(&len);
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() || words.len() > 5 {
+        return false;
+    }
+    words.iter().all(|w| {
+        let bare = w.trim_matches(['.', ',']);
+        !bare.is_empty()
+            && (NAME_PARTICLES.contains(&bare.to_ascii_lowercase().as_str())
+                || bare.chars().next().is_some_and(char::is_uppercase))
+    })
+}
+
+/// Split a single comma/semicolon author clause on `" and "` / `" & "` ONLY when
+/// it represents multiple personal co-authors — never corrupting organization
+/// names like `"Centers for Disease Control and Prevention"` or `"Johnson & Johnson"`.
+fn split_coauthor_conjunctions(piece: &str) -> Vec<&str> {
+    if piece_looks_like_organization(piece) {
+        return vec![piece];
+    }
+    let bytes = piece.as_bytes();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut used_amp = false;
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b" and ") {
+                parts.push(piece[seg_start..i].trim());
+                i += 5;
+                seg_start = i;
+                continue;
+            }
+            if i + 3 <= bytes.len() && &bytes[i..i + 3] == b" & " {
+                parts.push(piece[seg_start..i].trim());
+                used_amp = true;
+                i += 3;
+                seg_start = i;
+                continue;
+            }
+        }
+        let ch = piece[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    if parts.is_empty() {
+        return vec![piece];
+    }
+    parts.push(piece[seg_start..].trim());
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || !looks_like_person_name_part(p))
+    {
+        return vec![piece];
+    }
+    // Reject identical repeated tokens (e.g. `"Johnson & Johnson"`).
+    if parts.len() == 2 && parts[0].eq_ignore_ascii_case(parts[1]) {
+        return vec![piece];
+    }
+    let word_counts: Vec<usize> = parts
+        .iter()
+        .map(|p| {
+            if p.chars().any(is_cjk) {
+                2
+            } else {
+                p.split_whitespace().count()
+            }
+        })
+        .collect();
+    // `" & "` between single words (`"Johnson & Johnson"`, `"Barnes & Noble"`) is a brand/firm name.
+    if used_amp && word_counts.iter().any(|&c| c < 2) {
+        return vec![piece];
+    }
+    // If any side is a multi-word name, require all sides to be multi-word person names
+    // (guards against `"X Y Z and SingleNoun"`).
+    if word_counts.iter().any(|&c| c >= 2) && word_counts.iter().any(|&c| c < 2) {
+        return vec![piece];
+    }
+    parts
+}
+
 pub(super) fn clean_author_string(raw: &str) -> Option<String> {
-    let decoded = clean_meta_text(raw);
+    let bounded = truncate_utf8(raw, 8_192);
+    let decoded = normalize_whitespace_text(bounded);
     if decoded.is_empty() || is_strict_placeholder(&decoded) {
         return None;
     }
@@ -2171,60 +2942,46 @@ pub(super) fn clean_author_string(raw: &str) -> Option<String> {
     if stripped.is_empty() || web_address(stripped) || is_strict_placeholder(stripped) {
         return None;
     }
-    // Split on `, `, `;`, `、`, ` and `, ` & ` while deduplicating.
-    let normalized = replace_word_conjunction(stripped);
+    // Split on `, `, `;`, `、`, then split personal co-authors on ` and ` / ` & `
+    // while deduplicating exact normalized names only and capping at 10 authors.
     let mut names: Vec<String> = Vec::new();
-    for piece in normalized.split([',', ';', '、']) {
-        let part = strip_by_prefix(piece.trim())
-            .trim()
-            .trim_end_matches(['-', '–', '—', '|'])
-            .trim();
-        if part.is_empty()
-            || web_address(part)
-            || is_strict_placeholder(part)
-            || is_generic_author_label(part)
-        {
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw_piece in stripped.split([',', ';', '、']) {
+        if names.len() >= 10 {
+            break;
+        }
+        let mut piece = raw_piece.trim();
+        if !names.is_empty() {
+            if let Some(after) = starts_with_ignore_ascii_case(piece, "and ") {
+                piece = after.trim();
+            } else if let Some(after) = piece.strip_prefix("& ") {
+                piece = after.trim();
+            }
+        }
+        if piece.is_empty() {
             continue;
         }
-        if !names
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(part))
-        {
-            names.push(part.to_owned());
+        for sub in split_coauthor_conjunctions(piece) {
+            if names.len() >= 10 {
+                break;
+            }
+            let part = strip_by_prefix(sub.trim())
+                .trim()
+                .trim_end_matches(['-', '–', '—', '|'])
+                .trim();
+            if part.is_empty()
+                || web_address(part)
+                || is_strict_placeholder(part)
+                || is_generic_author_label(part)
+            {
+                continue;
+            }
+            if seen.insert(normalize_author_key(part)) {
+                names.push(part.to_owned());
+            }
         }
     }
-    if names.len() > 1 {
-        let snapshot = names.clone();
-        names.retain(|a| {
-            !snapshot
-                .iter()
-                .any(|b| b != a && a.len() > b.len() && a.contains(b.as_str()))
-        });
-    }
-    names.truncate(10);
     (!names.is_empty()).then(|| names.join(", "))
-}
-
-fn replace_word_conjunction(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while !rest.is_empty() {
-        let lower = rest.to_ascii_lowercase();
-        if let Some(after) = lower.strip_prefix(" and ") {
-            out.push_str(", ");
-            rest = &rest[rest.len() - after.len()..];
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix(" & ") {
-            out.push_str(", ");
-            rest = after;
-            continue;
-        }
-        let ch = rest.chars().next().unwrap();
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
-    out
 }
 
 fn is_bare_domain_or_staff_handle(
@@ -2316,7 +3073,7 @@ fn twitter_label_author(
         let Some(raw_content) = el.value().attribute("content") else {
             continue;
         };
-        let content = clean_meta_text(raw_content);
+        let content = clean_meta_attr_text(raw_content);
         if content.is_empty() || is_strict_placeholder(&content) {
             continue;
         }
@@ -2383,7 +3140,7 @@ fn token_is_comment_zone(tok: &str) -> bool {
     false
 }
 
-fn token_is_related_or_sidebar_zone(tok: &str) -> bool {
+fn token_is_related_or_sidebar_zone(tok: &str, allow_elementor_widget: bool) -> bool {
     if matches!(
         tok,
         "related"
@@ -2452,7 +3209,7 @@ fn token_is_related_or_sidebar_zone(tok: &str) -> bool {
         || tok.starts_with("up-next")
         || tok.starts_with("widget-")
         || tok.starts_with("widget_")
-        || tok.ends_with("-widget")
+        || (tok.ends_with("-widget") && (!allow_elementor_widget || tok != "elementor-widget"))
         || tok.ends_with("_widget")
 }
 
@@ -2532,7 +3289,11 @@ fn is_forum_post_container(el: ElementRef<'_>) -> bool {
 
 /// Whether `el` starts an excluded metadata subtree that should be pruned in O(1)
 /// during pre-order DFS (or rejected during shallow ancestor checks).
-fn is_excluded_zone_element(el: ElementRef<'_>, in_article_or_main: bool) -> bool {
+fn is_excluded_zone_element(
+    el: ElementRef<'_>,
+    in_article_or_main: bool,
+    allow_elementor_widget: bool,
+) -> bool {
     if is_hidden(el) {
         return true;
     }
@@ -2583,7 +3344,7 @@ fn is_excluded_zone_element(el: ElementRef<'_>, in_article_or_main: bool) -> boo
             for raw_tok in attr_val.split_ascii_whitespace() {
                 let tok = raw_tok.to_ascii_lowercase();
                 if token_is_comment_zone(&tok)
-                    || token_is_related_or_sidebar_zone(&tok)
+                    || token_is_related_or_sidebar_zone(&tok, allow_elementor_widget)
                     || (!in_article_or_main && token_is_site_footer_zone(&tok))
                 {
                     return true;
@@ -2595,14 +3356,14 @@ fn is_excluded_zone_element(el: ElementRef<'_>, in_article_or_main: bool) -> boo
 }
 
 /// Ancestor check used ONLY for small pre-collected sets (`landmarks.times`, `h1` siblings).
-fn in_excluded_metadata_zone(element: ElementRef<'_>) -> bool {
+fn in_excluded_metadata_zone_inner(element: ElementRef<'_>, allow_elementor_widget: bool) -> bool {
     let mut chain: Vec<ElementRef<'_>> = std::iter::once(element)
         .chain(element.ancestors().filter_map(ElementRef::wrap))
         .collect();
     chain.reverse();
     let mut in_article_or_main = false;
     for anc in chain {
-        if is_excluded_zone_element(anc, in_article_or_main) {
+        if is_excluded_zone_element(anc, in_article_or_main, allow_elementor_widget) {
             return true;
         }
         if matches!(anc.value().name(), "article" | "main") {
@@ -2610,6 +3371,49 @@ fn in_excluded_metadata_zone(element: ElementRef<'_>) -> bool {
         }
     }
     false
+}
+
+fn in_excluded_author_zone(element: ElementRef<'_>) -> bool {
+    in_excluded_metadata_zone_inner(element, false)
+}
+
+fn in_excluded_date_zone(element: ElementRef<'_>) -> bool {
+    in_excluded_metadata_zone_inner(element, true)
+}
+
+fn has_explicit_date_class(el: ElementRef<'_>) -> bool {
+    el.value().class_names().any(|c| {
+        let lower = c.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "date"
+                | "post-date"
+                | "entry-date"
+                | "publish-date"
+                | "published-date"
+                | "article-date"
+                | "blog-date"
+                | "meta-date"
+                | "date-header"
+                | "submitted"
+                | "bbp-reply-post-date"
+                | "mntl-attribution__item-date"
+                | "detail-dates"
+                | "date-single-post"
+                | "contributors-date"
+                | "author__meta-date"
+                | "cc-date"
+        ) || lower
+            .split_once("_date__")
+            .is_some_and(|(pre, post)| !pre.is_empty() && !post.is_empty())
+    })
+}
+
+fn element_has_updated_class(el: ElementRef<'_>) -> bool {
+    el.value().class_names().any(|c| {
+        let lower = c.to_ascii_lowercase();
+        lower.contains("updated") || lower.contains("modified") || lower == "lastmod"
+    })
 }
 
 /// Collect visible text of `el` up to `max_bytes`, returning `None` immediately if
@@ -2661,7 +3465,7 @@ fn visible_text_bounded(el: ElementRef<'_>, max_bytes: usize) -> Option<String> 
             _ => {}
         }
     }
-    Some(clean_meta_text(&raw))
+    Some(normalize_whitespace_text(&raw))
 }
 
 fn looks_like_reading_time(s: &str) -> bool {
@@ -3052,7 +3856,7 @@ fn dom_author_name_from_element(
             let text = if desc.value().name() == "meta" {
                 desc.value()
                     .attribute("content")
-                    .map(clean_meta_text)
+                    .map(clean_meta_attr_text)
                     .unwrap_or_default()
             } else {
                 visible_text_bounded(desc, 160).unwrap_or_default()
@@ -3137,7 +3941,7 @@ fn extract_explicit_byline_text(
     domain_norm: Option<&str>,
     site_norm: Option<&str>,
 ) -> Option<String> {
-    let trimmed = clean_meta_text(text);
+    let trimmed = normalize_whitespace_text(text);
     if trimmed.is_empty() || trimmed.chars().count() > 100 {
         return None;
     }
@@ -3226,7 +4030,7 @@ fn extract_byline_from_el(
     domain_norm: Option<&str>,
     site_norm: Option<&str>,
 ) -> Option<String> {
-    if is_large_structural_sibling(el) || in_excluded_metadata_zone(el) {
+    if is_large_structural_sibling(el) || in_excluded_author_zone(el) {
         return None;
     }
     // O(1) bailout on large body containers (e.g. `<div id="bodyContent">` right after `<h1>`).
@@ -3307,7 +4111,7 @@ fn h1_adjacent_author(
             break;
         };
         sib = el.next_siblings().find_map(ElementRef::wrap);
-        if is_large_structural_sibling(el) || in_excluded_metadata_zone(el) {
+        if is_large_structural_sibling(el) || in_excluded_author_zone(el) {
             continue;
         }
         let Some(text) = visible_text_bounded(el, 320) else {
@@ -3476,14 +4280,18 @@ struct DomFallbackScan<'a> {
     class_authors: [Vec<ElementRef<'a>>; 4],
     class_overflow: [bool; 4],
     microdata_published: Option<String>,
+    microdata_pub_in_forum: bool,
     microdata_modified: Option<String>,
     text_time_published: Option<String>,
     text_time_modified: Option<String>,
+    class_date_published: Option<String>,
+    class_date_modified: Option<String>,
 }
 
 #[derive(Clone, Copy)]
 struct DfsFlags {
     in_article_or_main: bool,
+    in_author_excluded_zone: bool,
     in_non_article_itemscope: bool,
     in_forum_container: bool,
     in_hidden_class: bool,
@@ -3500,6 +4308,7 @@ impl<'a> DomFallbackScan<'a> {
         need_pub: bool,
         need_mod: bool,
         source_url: Option<&Url>,
+        dmy_default: bool,
     ) -> Self {
         let mut scan = Self {
             rel_authors: Vec::new(),
@@ -3509,9 +4318,12 @@ impl<'a> DomFallbackScan<'a> {
             class_authors: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             class_overflow: [false; 4],
             microdata_published: None,
+            microdata_pub_in_forum: false,
             microdata_modified: None,
             text_time_published: None,
             text_time_modified: None,
+            class_date_published: None,
+            class_date_modified: None,
         };
 
         let root = document.root_element();
@@ -3528,6 +4340,7 @@ impl<'a> DomFallbackScan<'a> {
             start,
             DfsFlags {
                 in_article_or_main: false,
+                in_author_excluded_zone: false,
                 in_non_article_itemscope: false,
                 in_forum_container: false,
                 in_hidden_class: false,
@@ -3544,8 +4357,16 @@ impl<'a> DomFallbackScan<'a> {
             if visited > MAX_DFS_ELEMENTS {
                 break;
             }
-            if is_excluded_zone_element(el, flags.in_article_or_main) {
+            if is_excluded_zone_element(el, flags.in_article_or_main, true) {
                 continue;
+            }
+            if !flags.in_author_excluded_zone
+                && is_excluded_zone_element(el, flags.in_article_or_main, false)
+            {
+                flags.in_author_excluded_zone = true;
+                if !need_pub && !need_mod {
+                    continue;
+                }
             }
             let val = el.value();
             let tag = val.name();
@@ -3569,7 +4390,7 @@ impl<'a> DomFallbackScan<'a> {
                 flags.linked_to_other_page = true;
             }
 
-            if need_author {
+            if need_author && !flags.in_author_excluded_zone {
                 if !scan.rel_overflow
                     && matches!(tag, "a" | "address")
                     && val
@@ -3631,31 +4452,67 @@ impl<'a> DomFallbackScan<'a> {
                     && scan.microdata_published.is_none()
                     && (attr_matches_key(ip, "datePublished")
                         || attr_matches_key(ip, "dateCreated"))
+                    && let Some(date) = extract_element_date(el, dmy_default)
                 {
-                    scan.microdata_published = extract_element_date(el);
+                    scan.microdata_published = Some(date);
+                    scan.microdata_pub_in_forum = flags.in_forum_container;
                 }
                 if need_mod
                     && scan.microdata_modified.is_none()
                     && attr_matches_key(ip, "dateModified")
                 {
-                    scan.microdata_modified = extract_element_date(el);
+                    scan.microdata_modified = extract_element_date(el, dmy_default);
                 }
             }
 
-            if need_pub
-                && scan.text_time_published.is_none()
+            if ((need_pub && scan.text_time_published.is_none())
+                || (need_mod && scan.text_time_modified.is_none()))
                 && tag == "time"
                 && !flags.linked_to_other_page
+                && !flags.in_non_article_itemscope
                 && val.attribute("datetime").is_none()
                 && let Some(text) = visible_text_bounded(el, 64)
-                && let Some(date) = parse_structured_date(&text)
+                && let Some(date) = parse_structured_date_for_locale(&text, dmy_default)
             {
                 if time_is_modified_marker(el) {
-                    if scan.text_time_modified.is_none() {
+                    if need_mod && scan.text_time_modified.is_none() {
                         scan.text_time_modified = Some(date);
                     }
-                } else {
+                } else if need_pub && scan.text_time_published.is_none() {
                     scan.text_time_published = Some(date);
+                }
+            }
+
+            if ((need_pub && scan.class_date_published.is_none())
+                || (need_mod && scan.class_date_modified.is_none()))
+                && matches!(tag, "p" | "span" | "div" | "li" | "h2" | "h3" | "small")
+                && !flags.linked_to_other_page
+                && !flags.in_non_article_itemscope
+                && !flags.in_hidden_class
+                && val.attribute("class").is_some()
+                && has_explicit_date_class(el)
+                && let Some(text) = visible_text_bounded(el, 160)
+                && text.chars().count() <= 120
+                && !has_deadline_or_event_cue(&text)
+            {
+                let el_updated = element_has_updated_class(el);
+                let mentions = extract_date_mentions_with_options(
+                    &text,
+                    dmy_default,
+                    MIN_TEXT_YEAR,
+                    MAX_TEXT_YEAR,
+                );
+                for mention in &mentions {
+                    if is_prose_sentence_without_date_cue(&text, &mentions) {
+                        continue;
+                    }
+                    if el_updated || mention.has_updated_cue {
+                        if need_mod && scan.class_date_modified.is_none() {
+                            scan.class_date_modified = Some(mention.iso.clone());
+                        }
+                    } else if need_pub && scan.class_date_published.is_none() {
+                        scan.class_date_published = Some(mention.iso.clone());
+                    }
                 }
             }
 
@@ -3689,10 +4546,11 @@ impl<'a> DomFallbackScan<'a> {
         // 1. Short-circuit on `a[rel~="author"]` / `address[rel~="author"]` (1..=3 matches).
         if !self.rel_overflow && !self.rel_authors.is_empty() {
             let mut names = Vec::new();
+            let mut seen = HashSet::new();
             for &el in &self.rel_authors {
                 if let Some(text) = visible_text_bounded(el, 160)
                     && let Some(name) = valid_dom_author_candidate(&text, domain_norm, site_norm)
-                    && !names.iter().any(|e: &String| e.eq_ignore_ascii_case(&name))
+                    && seen.insert(normalize_author_key(&name))
                 {
                     names.push(name);
                 }
@@ -3705,9 +4563,10 @@ impl<'a> DomFallbackScan<'a> {
         // 2. Microdata `[itemprop="author"]` (1..=5 matches).
         if !self.itemprop_overflow && !self.itemprop_authors.is_empty() {
             let mut names = Vec::new();
+            let mut seen = HashSet::new();
             for &el in &self.itemprop_authors {
                 if let Some(name) = dom_author_name_from_element(el, domain_norm, site_norm)
-                    && !names.iter().any(|e: &String| e.eq_ignore_ascii_case(&name))
+                    && seen.insert(normalize_author_key(&name))
                 {
                     names.push(name);
                 }
@@ -3723,22 +4582,15 @@ impl<'a> DomFallbackScan<'a> {
                 continue;
             }
             let mut names = Vec::new();
+            let mut seen = HashSet::new();
             for &el in &self.class_authors[group_idx] {
                 if let Some(name) = dom_author_name_from_element(el, domain_norm, site_norm)
-                    && !names.iter().any(|e: &String| e.eq_ignore_ascii_case(&name))
+                    && seen.insert(normalize_author_key(&name))
                 {
                     names.push(name);
                 }
             }
             if !names.is_empty() {
-                if names.len() > 1 {
-                    let snap = names.clone();
-                    names.retain(|a| {
-                        !snap
-                            .iter()
-                            .any(|b| b != a && a.len() > b.len() && a.contains(b.as_str()))
-                    });
-                }
                 return Some(names.join(", "));
             }
         }
@@ -3748,27 +4600,28 @@ impl<'a> DomFallbackScan<'a> {
     }
 }
 
-fn extract_element_date(el: ElementRef<'_>) -> Option<String> {
+fn extract_element_date(el: ElementRef<'_>, dmy_default: bool) -> Option<String> {
     for attr in ["content", "datetime", "title"] {
         if let Some(val) = el.value().attribute(attr)
-            && let Some(parsed) = parse_structured_date(val)
+            && let Some(parsed) = parse_structured_date_for_locale(val, dmy_default)
         {
             return Some(parsed);
         }
     }
     let text = visible_text_bounded(el, 96)?;
-    parse_structured_date(&text)
+    parse_structured_date_for_locale(&text, dmy_default)
 }
 
 // ---------------------------------------------------------------------------
 // Zero-dependency multi-locale date parser & published/modified extraction
 // ---------------------------------------------------------------------------
 
-const MIN_STRUCTURED_YEAR: i32 = 1970;
+const MIN_STRUCTURED_YEAR: i32 = 1900;
+const MAX_STRUCTURED_YEAR: i32 = 2100;
 const MIN_TEXT_YEAR: i32 = 1990;
-const MAX_YEAR: i32 = 2035;
+const MAX_TEXT_YEAR: i32 = 2100;
 const MIN_EPOCH_S: i64 = 631_152_000; // 1990-01-01T00:00:00Z
-const MAX_EPOCH_S: i64 = 2_082_758_399; // 2035-12-31T23:59:59Z
+const MAX_EPOCH_S: i64 = 4_102_444_799; // 2099-12-31T23:59:59Z
 
 fn is_leap_year(y: i32) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
@@ -3789,8 +4642,8 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     }
 }
 
-fn validate_ymd(year: i32, month: u32, day: u32, min_year: i32) -> Option<String> {
-    if year < min_year || year > MAX_YEAR || !(1..=12).contains(&month) {
+fn validate_ymd(year: i32, month: u32, day: u32, min_year: i32, max_year: i32) -> Option<String> {
+    if year < min_year || year > max_year || !(1..=12).contains(&month) {
         return None;
     }
     if day == 0 || day > days_in_month(year, month) {
@@ -3799,10 +4652,10 @@ fn validate_ymd(year: i32, month: u32, day: u32, min_year: i32) -> Option<String
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
-fn expand_two_digit_year(raw: &str) -> Option<i32> {
+fn expand_two_digit_year(raw: &str, min_year: i32, max_year: i32) -> Option<i32> {
     let y = raw.parse::<i32>().ok()?;
     if raw.len() == 4 {
-        (MIN_TEXT_YEAR..=MAX_YEAR).contains(&y).then_some(y)
+        (min_year..=max_year).contains(&y).then_some(y)
     } else if raw.len() == 2 {
         if (0..=35).contains(&y) {
             Some(2000 + y)
@@ -3857,18 +4710,20 @@ pub(super) struct DateMention {
     pub has_updated_cue: bool,
 }
 
-fn has_updated_cue_around(text: &str, start: usize, end: usize) -> bool {
-    let before_start = text[..start]
+fn has_updated_cue_around(
+    text: &str,
+    start: usize,
+    end: usize,
+    prev_end: Option<usize>,
+    next_start: Option<usize>,
+) -> bool {
+    let window_start = text[..start]
         .char_indices()
         .rev()
         .nth(48)
-        .map_or(0, |(idx, _)| idx);
-    let before = text[before_start..start].to_lowercase();
-    let after_end = text[end..]
-        .char_indices()
-        .nth(24)
-        .map_or(text.len(), |(idx, _)| end + idx);
-    let after = text[end..after_end].to_lowercase();
+        .map_or(0, |(idx, _)| idx)
+        .max(prev_end.unwrap_or(0));
+    let before = text[window_start..start].to_lowercase();
     let pub_cue = [
         "published",
         "posted",
@@ -3899,8 +4754,22 @@ fn has_updated_cue_around(text: &str, start: usize, end: usize) -> bool {
         "最终更新",
         "更新日",
     ];
-    upd_kws.iter().any(|kw| before.contains(kw))
-        || (!pub_cue && upd_kws.iter().any(|kw| after.contains(kw)))
+    if upd_kws.iter().any(|kw| before.contains(kw)) {
+        return true;
+    }
+    // Only inspect trailing context when no subsequent date mention follows
+    // (so `December 3, 2025. Updated: December 7, 2025` never marks the first date updated).
+    if next_start.is_none() && !pub_cue {
+        let after_end = text[end..]
+            .char_indices()
+            .nth(24)
+            .map_or(text.len(), |(idx, _)| end + idx);
+        let after = text[end..after_end].to_lowercase();
+        if upd_kws.iter().any(|kw| after.contains(kw)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_epoch(raw: &str) -> Option<String> {
@@ -3928,11 +4797,39 @@ fn parse_epoch(raw: &str) -> Option<String> {
     Some(dt.format("%Y-%m-%d").to_string())
 }
 
+fn valid_iso_timezone_offset(tz: &str) -> bool {
+    let b = tz.as_bytes();
+    if b.is_empty() || !matches!(b[0], b'+' | b'-') {
+        return false;
+    }
+    let rest = &tz[1..];
+    let rb = rest.as_bytes();
+    if rb.len() == 2 && rb.iter().all(u8::is_ascii_digit) {
+        let hh: u32 = rest.parse().unwrap_or(99);
+        return hh <= 23;
+    }
+    if rb.len() == 4 && rb.iter().all(u8::is_ascii_digit) {
+        let hh: u32 = rest[..2].parse().unwrap_or(99);
+        let mm: u32 = rest[2..4].parse().unwrap_or(99);
+        return hh <= 23 && mm <= 59;
+    }
+    if rb.len() == 5
+        && rb[..2].iter().all(u8::is_ascii_digit)
+        && rb[2] == b':'
+        && rb[3..5].iter().all(u8::is_ascii_digit)
+    {
+        let hh: u32 = rest[..2].parse().unwrap_or(99);
+        let mm: u32 = rest[3..5].parse().unwrap_or(99);
+        return hh <= 23 && mm <= 59;
+    }
+    false
+}
+
 /// Parse an ISO 8601 date or timestamp string (preserving valid ISO spelling
 /// such as `2026-02-03` or `2026-02-03T10:00:00Z` when valid, or returning
-/// `None` if invalid). Also accepts structured `YYYY-MM` (matching existing
-/// `<time datetime="2026-03">` handling).
-fn validate_iso_prefix(raw: &str, min_year: i32, allow_ym: bool) -> Option<String> {
+/// `None` if any date, clock, or timezone component is invalid). Also accepts
+/// structured `YYYY-MM` when `allow_ym` is true.
+fn validate_iso_prefix(raw: &str, min_year: i32, max_year: i32, allow_ym: bool) -> Option<String> {
     let s = raw.trim();
     let bytes = s.as_bytes();
     if bytes.len() < 7
@@ -3944,7 +4841,7 @@ fn validate_iso_prefix(raw: &str, min_year: i32, allow_ym: bool) -> Option<Strin
     }
     let year: i32 = s[..4].parse().ok()?;
     let month: u32 = s[5..7].parse().ok()?;
-    if year < min_year || year > MAX_YEAR || !(1..=12).contains(&month) {
+    if year < min_year || year > max_year || !(1..=12).contains(&month) {
         return None;
     }
     if bytes.len() == 7 {
@@ -3954,47 +4851,138 @@ fn validate_iso_prefix(raw: &str, min_year: i32, allow_ym: bool) -> Option<Strin
         return None;
     }
     let day: u32 = s[8..10].parse().ok()?;
-    validate_ymd(year, month, day, min_year)?;
+    validate_ymd(year, month, day, min_year, max_year)?;
     if bytes.len() == 10 {
         return Some(s.to_owned());
     }
-    // Accept ISO 8601 time suffix (`T...` or ` HH:MM...`).
+    // Strictly validate ISO 8601 time suffix (`T...` or ` HH:MM...`).
     let sep = bytes[10];
-    if matches!(sep, b'T' | b't' | b' ')
-        && bytes.len() >= 16
-        && bytes[11..13].iter().all(u8::is_ascii_digit)
-        && bytes[13] == b':'
-        && bytes[14..16].iter().all(u8::is_ascii_digit)
-        && !s.contains('\n')
-        && !s.contains('\r')
+    if !matches!(sep, b'T' | b't' | b' ')
+        || bytes.len() < 16
+        || !bytes[11..13].iter().all(u8::is_ascii_digit)
+        || bytes[13] != b':'
+        || !bytes[14..16].iter().all(u8::is_ascii_digit)
+        || s.contains('\n')
+        || s.contains('\r')
     {
-        // Reject trailing prose after timestamp (`2026-02-03 10:00 by Alice` -> normalize to date).
-        let tail = &s[11..];
-        let pure_time = tail.bytes().all(|b| {
-            b.is_ascii_digit() || matches!(b, b':' | b'.' | b'+' | b'-' | b'Z' | b'z' | b' ')
-        }) || tail.ends_with("UTC")
-            || tail.ends_with("GMT");
-        if pure_time {
-            return Some(s.to_owned());
+        return None;
+    }
+    let hh: u32 = s[11..13].parse().ok()?;
+    let mm: u32 = s[14..16].parse().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    let mut pos = 16usize;
+    if bytes.get(pos) == Some(&b':') {
+        if pos + 3 > bytes.len() || !bytes[pos + 1..pos + 3].iter().all(u8::is_ascii_digit) {
+            return None;
         }
+        let ss: u32 = s[pos + 1..pos + 3].parse().ok()?;
+        if ss > 60 {
+            return None;
+        }
+        pos += 3;
+        if matches!(bytes.get(pos), Some(b'.' | b',')) {
+            pos += 1;
+            let frac_len = bytes[pos..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if !(1..=9).contains(&frac_len) {
+                return None;
+            }
+            pos += frac_len;
+        }
+    }
+    let tail = &s[pos..];
+    if tail.is_empty() || tail == "Z" || tail == "z" {
+        return Some(s.to_owned());
+    }
+    let tz = tail.strip_prefix(' ').unwrap_or(tail);
+    if tz == "UTC" || tz == "GMT" || valid_iso_timezone_offset(tz) {
+        return Some(s.to_owned());
     }
     None
 }
 
+/// True when `s` starts with an ISO date followed by an explicit timestamp
+/// separator (`T`/`t`) or an invalid clock `HH:MM` after space, so malformed
+/// timestamps like `2024-02-10T99:90` or `2024-02-10 99:90` are rejected
+/// instead of silently falling back to the date prefix.
+fn looks_like_malformed_iso_timestamp(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 10
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || bytes[4] != b'-'
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || bytes[7] != b'-'
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    if matches!(bytes[10], b'T' | b't') {
+        return true;
+    }
+    if bytes[10] == b' '
+        && bytes.len() >= 16
+        && bytes[11..13].iter().all(u8::is_ascii_digit)
+        && bytes[13] == b':'
+        && bytes[14..16].iter().all(u8::is_ascii_digit)
+    {
+        let hh: u32 = s[11..13].parse().unwrap_or(99);
+        let mm: u32 = s[14..16].parse().unwrap_or(99);
+        if hh > 23 || mm > 59 {
+            return true;
+        }
+        if bytes.get(16) == Some(&b':')
+            && bytes.len() >= 19
+            && bytes[17..19].iter().all(u8::is_ascii_digit)
+        {
+            let ss: u32 = s[17..19].parse().unwrap_or(99);
+            if ss > 60 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn split_three_parts(s: &str, sep: char) -> Option<[&str; 3]> {
+    let mut it = s.split(sep);
+    let a = it.next()?;
+    let b = it.next()?;
+    let c = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some([a, b, c])
+}
+
 /// Extract date mentions from arbitrary text across ISO, RFC 2822, EN/FR/DE/ES
 /// spelled months, CJK (`2024年3月15日`, `2024년 3월 15일`), dot dates, and
-/// numeric slash dates. Pure Rust, zero regex compilation overhead on non-date text.
+/// numeric slash dates. Pure Rust, strictly O(N) on pathological inputs.
 pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
+    extract_date_mentions_with_options(text, false, MIN_TEXT_YEAR, MAX_TEXT_YEAR)
+}
+
+fn extract_date_mentions_with_options(
+    text: &str,
+    dmy_default: bool,
+    min_year: i32,
+    max_year: i32,
+) -> Vec<DateMention> {
     if text.len() < 6 || !text.bytes().any(|b| b.is_ascii_digit()) {
         return Vec::new();
     }
+    const MAX_PER_PASS: usize = 16;
     // (priority, start, end, iso)
     let mut cands: Vec<(u8, usize, usize, String)> = Vec::new();
     let bytes = text.as_bytes();
 
     // 1. ISO date/datetime (`YYYY-MM-DD` / `YYYY/MM/DD`) and dot YMD (`YYYY.MM.DD`).
     let mut i = 0usize;
-    while i + 8 <= bytes.len() {
+    let mut pass1_hits = 0usize;
+    while i + 8 <= bytes.len() && pass1_hits < MAX_PER_PASS {
         if bytes[i].is_ascii_digit()
             && (i == 0
                 || !bytes[i - 1].is_ascii_alphanumeric()
@@ -4020,10 +5008,11 @@ pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
                             rest[..m_len].parse::<u32>(),
                             d_rest[..d_len].parse::<u32>(),
                         )
-                        && let Some(iso) = validate_ymd(y, m, d, MIN_TEXT_YEAR)
+                        && let Some(iso) = validate_ymd(y, m, d, min_year, max_year)
                     {
                         let prio = if sep == b'.' { 5 } else { 1 };
                         cands.push((prio, i, end, iso));
+                        pass1_hits += 1;
                         i = end;
                         continue;
                     }
@@ -4034,52 +5023,51 @@ pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
     }
 
     // 2. CJK dates: `YYYY年M月D日` (Chinese/Japanese) and `YYYY년 M월 D일` (Korean).
+    // Strictly O(N): inspects only local adjacent digits after each year marker.
     if text.contains('年') || text.contains('년') {
+        let mut pass2_hits = 0usize;
         for (y_sep, m_sep, d_sep) in [('年', '月', '日'), ('년', '월', '일')] {
             let mut search = 0usize;
-            while let Some(rel) = text[search..].find(y_sep) {
+            while pass2_hits < MAX_PER_PASS
+                && let Some(rel) = text[search..].find(y_sep)
+            {
                 let y_pos = search + rel;
+                let y_end = y_pos + y_sep.len_utf8();
                 let before = text[..y_pos].trim_end();
-                let y_digits: String = before
-                    .chars()
-                    .rev()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                let after_y = &text[y_pos + y_sep.len_utf8()..];
-                if y_digits.len() == 4
-                    && let Some(m_rel) = after_y.find(m_sep)
+                let bb = before.as_bytes();
+                let mut matched_end: Option<usize> = None;
+                if bb.len() >= 4
+                    && bb[bb.len() - 4..].iter().all(u8::is_ascii_digit)
+                    && (bb.len() == 4 || !bb[bb.len() - 5].is_ascii_digit())
                 {
-                    let m_str = after_y[..m_rel].trim();
-                    let after_m = &after_y[m_rel + m_sep.len_utf8()..];
-                    if (1..=2).contains(&m_str.len())
-                        && m_str.bytes().all(|b| b.is_ascii_digit())
-                        && let Some(d_rel) = after_m.find(d_sep)
-                    {
-                        let d_str = after_m[..d_rel].trim();
-                        if (1..=2).contains(&d_str.len())
-                            && d_str.bytes().all(|b| b.is_ascii_digit())
-                            && let (Ok(y), Ok(m), Ok(d)) = (
-                                y_digits.parse::<i32>(),
-                                m_str.parse::<u32>(),
-                                d_str.parse::<u32>(),
-                            )
-                            && let Some(iso) = validate_ymd(y, m, d, MIN_TEXT_YEAR)
-                        {
-                            let start = before.len() - 4;
-                            let end = y_pos
-                                + y_sep.len_utf8()
-                                + m_rel
-                                + m_sep.len_utf8()
-                                + d_rel
-                                + d_sep.len_utf8();
-                            cands.push((2, start, end, iso));
+                    let after_y = text[y_end..].trim_start();
+                    let m_len = after_y.bytes().take_while(u8::is_ascii_digit).count();
+                    if (1..=2).contains(&m_len) {
+                        let after_m_digits = after_y[m_len..].trim_start();
+                        if let Some(after_m) = after_m_digits.strip_prefix(m_sep) {
+                            let after_m_ws = after_m.trim_start();
+                            let d_len = after_m_ws.bytes().take_while(u8::is_ascii_digit).count();
+                            if (1..=2).contains(&d_len) {
+                                let after_d_digits = after_m_ws[d_len..].trim_start();
+                                if let Some(after_d) = after_d_digits.strip_prefix(d_sep)
+                                    && let (Ok(y), Ok(m), Ok(d)) = (
+                                        before[bb.len() - 4..].parse::<i32>(),
+                                        after_y[..m_len].parse::<u32>(),
+                                        after_m_ws[..d_len].parse::<u32>(),
+                                    )
+                                    && let Some(iso) = validate_ymd(y, m, d, min_year, max_year)
+                                {
+                                    let start = before.len() - 4;
+                                    let end = text.len() - after_d.len();
+                                    cands.push((2, start, end, iso));
+                                    pass2_hits += 1;
+                                    matched_end = Some(end);
+                                }
+                            }
                         }
                     }
                 }
-                search = y_pos + y_sep.len_utf8();
+                search = matched_end.unwrap_or(y_end);
             }
         }
     }
@@ -4101,7 +5089,11 @@ pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
         tokens.push((s, text.len(), &text[s..]));
     }
 
+    let mut pass3_hits = 0usize;
     for idx in 0..tokens.len() {
+        if pass3_hits >= MAX_PER_PASS {
+            break;
+        }
         let (ts, te, tok) = tokens[idx];
 
         // 3a. Spelled month patterns.
@@ -4117,9 +5109,10 @@ pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
                     && y_tok.len() == 4
                     && y_tok.bytes().all(|b| b.is_ascii_digit())
                     && let (Ok(d), Ok(y)) = (d_tok.parse::<u32>(), y_tok.parse::<i32>())
-                    && let Some(iso) = validate_ymd(y, mon, d, MIN_TEXT_YEAR)
+                    && let Some(iso) = validate_ymd(y, mon, d, min_year, max_year)
                 {
                     cands.push((3, ts, tokens[idx + 2].1, iso));
+                    pass3_hits += 1;
                 }
             }
             // Day-first: `DD [de] Month [de] YYYY` (also handles RFC 2822 `15 Mar 2024`)
@@ -4146,9 +5139,10 @@ pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
                     && y_tok.len() == 4
                     && y_tok.bytes().all(|b| b.is_ascii_digit())
                     && let (Ok(d), Ok(y)) = (d_tok.parse::<u32>(), y_tok.parse::<i32>())
-                    && let Some(iso) = validate_ymd(y, mon, d, MIN_TEXT_YEAR)
+                    && let Some(iso) = validate_ymd(y, mon, d, min_year, max_year)
                 {
                     cands.push((3, tokens[pi].0, tokens[ni].1, iso));
+                    pass3_hits += 1;
                 }
             }
             // Year-first: `YYYY Month DD`
@@ -4160,17 +5154,19 @@ pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
                     && (1..=2).contains(&d_tok.len())
                     && d_tok.bytes().all(|b| b.is_ascii_digit())
                     && let (Ok(y), Ok(d)) = (y_tok.parse::<i32>(), d_tok.parse::<u32>())
-                    && let Some(iso) = validate_ymd(y, mon, d, MIN_TEXT_YEAR)
+                    && let Some(iso) = validate_ymd(y, mon, d, min_year, max_year)
                 {
                     cands.push((4, tokens[idx - 1].0, tokens[idx + 1].1, iso));
+                    pass3_hits += 1;
                 }
             }
         }
 
         // 3b. Dot DMY (`DD.MM.YYYY`) and numeric slash (`MM/DD/YYYY` or `DD/MM/YYYY`).
         let clean_tok = tok.trim_end_matches(['.', ',']);
-        let parts_dot: Vec<&str> = clean_tok.split('.').collect();
-        if parts_dot.len() == 3
+        if clean_tok.len() <= 10
+            && clean_tok.contains('.')
+            && let Some(parts_dot) = split_three_parts(clean_tok, '.')
             && (1..=2).contains(&parts_dot[0].len())
             && (1..=2).contains(&parts_dot[1].len())
             && parts_dot[2].len() == 4
@@ -4182,13 +5178,15 @@ pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
                 parts_dot[1].parse::<u32>(),
                 parts_dot[2].parse::<i32>(),
             )
-            && let Some(iso) = validate_ymd(y, m, d, MIN_TEXT_YEAR)
+            && let Some(iso) = validate_ymd(y, m, d, min_year, max_year)
         {
             cands.push((5, ts, te, iso));
+            pass3_hits += 1;
         }
 
-        let parts_slash: Vec<&str> = clean_tok.split('/').collect();
-        if parts_slash.len() == 3
+        if clean_tok.len() <= 10
+            && clean_tok.contains('/')
+            && let Some(parts_slash) = split_three_parts(clean_tok, '/')
             && (1..=2).contains(&parts_slash[0].len())
             && (1..=2).contains(&parts_slash[1].len())
             && matches!(parts_slash[2].len(), 2 | 4)
@@ -4198,29 +5196,31 @@ pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
             && let (Ok(a), Ok(b), Some(y)) = (
                 parts_slash[0].parse::<u32>(),
                 parts_slash[1].parse::<u32>(),
-                expand_two_digit_year(parts_slash[2]),
+                expand_two_digit_year(parts_slash[2], min_year, max_year),
             )
         {
-            let eu_ctx = idx > 0
-                && matches!(
-                    tokens[idx - 1].2.to_ascii_lowercase().as_str(),
-                    "le" | "du" | "am" | "vom" | "el" | "publié" | "publie" | "par"
-                );
+            let eu_ctx = dmy_default
+                || (idx > 0
+                    && matches!(
+                        tokens[idx - 1].2.to_ascii_lowercase().as_str(),
+                        "le" | "du" | "am" | "vom" | "el" | "publié" | "publie" | "par"
+                    ));
             let iso = if a > 12 && (1..=12).contains(&b) {
-                validate_ymd(y, b, a, MIN_TEXT_YEAR)
+                validate_ymd(y, b, a, min_year, max_year)
             } else if b > 12 && (1..=12).contains(&a) {
-                validate_ymd(y, a, b, MIN_TEXT_YEAR)
+                validate_ymd(y, a, b, min_year, max_year)
             } else if (1..=12).contains(&a) && (1..=12).contains(&b) {
                 if eu_ctx {
-                    validate_ymd(y, b, a, MIN_TEXT_YEAR)
+                    validate_ymd(y, b, a, min_year, max_year)
                 } else {
-                    validate_ymd(y, a, b, MIN_TEXT_YEAR)
+                    validate_ymd(y, a, b, min_year, max_year)
                 }
             } else {
                 None
             };
             if let Some(iso) = iso {
                 cands.push((6, ts, te, iso));
+                pass3_hits += 1;
             }
         }
     }
@@ -4242,12 +5242,18 @@ pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
         chosen.push(c);
     }
     chosen.sort_by_key(|c| c.1);
+    let len = chosen.len();
     chosen
-        .into_iter()
-        .map(|(_, s, e, iso)| DateMention {
-            iso,
-            raw_match: text[s..e].to_owned(),
-            has_updated_cue: has_updated_cue_around(text, s, e),
+        .iter()
+        .enumerate()
+        .map(|(i, (_, s, e, iso))| {
+            let prev_end = (i > 0).then(|| chosen[i - 1].2);
+            let next_start = (i + 1 < len).then(|| chosen[i + 1].1);
+            DateMention {
+                iso: iso.clone(),
+                raw_match: text[*s..*e].to_owned(),
+                has_updated_cue: has_updated_cue_around(text, *s, *e, prev_end, next_start),
+            }
         })
         .collect()
 }
@@ -4255,29 +5261,128 @@ pub(super) fn extract_date_mentions(text: &str) -> Vec<DateMention> {
 /// Parse a structured date attribute (`meta`, JSON-LD, `time[datetime]`, `abbr[title]`).
 /// Valid ISO 8601 strings (and `YYYY-MM`) keep their clean spelling; RFC 2822,
 /// localized strings, and Unix epochs normalize to `YYYY-MM-DD`.
+#[cfg(test)]
 pub(super) fn parse_structured_date(raw: &str) -> Option<String> {
-    let trimmed = clean_meta_text(raw);
+    parse_structured_date_for_locale(raw, false)
+}
+
+fn parse_structured_date_for_locale(raw: &str, dmy_default: bool) -> Option<String> {
+    let trimmed = normalize_whitespace_text(raw);
     if trimmed.is_empty() || is_strict_placeholder(&trimmed) {
         return None;
     }
-    if let Some(iso) = validate_iso_prefix(&trimmed, MIN_STRUCTURED_YEAR, true) {
+    if let Some(iso) = validate_iso_prefix(&trimmed, MIN_STRUCTURED_YEAR, MAX_STRUCTURED_YEAR, true)
+    {
         return Some(iso);
+    }
+    if looks_like_malformed_iso_timestamp(&trimmed) {
+        return None;
     }
     if let Some(epoch) = parse_epoch(&trimmed) {
         return Some(epoch);
     }
-    // RFC 2822 via chrono (e.g., `Tue, 15 Mar 2024 10:00:00 GMT`).
-    if let Ok(dt) = DateTime::parse_from_rfc2822(&trimmed) {
-        let utc = dt.naive_utc().date();
-        let y = utc.format("%Y").to_string().parse::<i32>().ok()?;
-        if (MIN_STRUCTURED_YEAR..=MAX_YEAR).contains(&y) {
-            return Some(utc.format("%Y-%m-%d").to_string());
+    // RFC 2822 via chrono (e.g., `Tue, 03 Feb 2026 05:00:00 +0900`): preserve
+    // the local calendar date on explicit offset timestamps rather than shifting
+    // across UTC midnight.
+    if trimmed.len() <= 80
+        && let Ok(dt) = DateTime::parse_from_rfc2822(&trimmed)
+    {
+        let local = dt.date_naive();
+        let y = local.year();
+        if (MIN_STRUCTURED_YEAR..=MAX_STRUCTURED_YEAR).contains(&y) {
+            return Some(local.format("%Y-%m-%d").to_string());
         }
     }
-    extract_date_mentions(&trimmed)
-        .into_iter()
-        .next()
-        .map(|m| m.iso)
+    extract_date_mentions_with_options(
+        &trimmed,
+        dmy_default,
+        MIN_STRUCTURED_YEAR,
+        MAX_STRUCTURED_YEAR,
+    )
+    .into_iter()
+    .next()
+    .map(|m| m.iso)
+}
+
+fn prefers_dmy_dates(lang: Option<&str>) -> bool {
+    let Some(lang) = lang else {
+        return false;
+    };
+    let mut parts = lang.split('-');
+    let primary = parts.next().unwrap_or("");
+    if primary.eq_ignore_ascii_case("en") {
+        return parts.any(|sub| {
+            sub.eq_ignore_ascii_case("GB")
+                || sub.eq_ignore_ascii_case("AU")
+                || sub.eq_ignore_ascii_case("NZ")
+                || sub.eq_ignore_ascii_case("IE")
+        });
+    }
+    matches!(
+        primary.to_ascii_lowercase().as_str(),
+        "fr" | "de" | "es" | "it" | "pt" | "nl"
+    )
+}
+
+/// Last-resort fallback: extract bounded `/YYYY/MM/DD/` or `/YYYY-MM-DD/` from
+/// `url.path()` only (never query params, fragments, or embedded numeric IDs).
+fn extract_url_path_date(url: &Url) -> Option<String> {
+    let path = url.path();
+    let bounded = if path.len() > 512 {
+        let mut end = 512;
+        while end > 0 && !path.is_char_boundary(end) {
+            end -= 1;
+        }
+        &path[..end]
+    } else {
+        path
+    };
+    let segs: Vec<&str> = bounded.split('/').filter(|s| !s.is_empty()).collect();
+    // 1. `/YYYY/MM/DD/` path segments.
+    for win in segs.windows(3) {
+        let [ys, ms, ds] = [win[0], win[1], win[2]];
+        if ys.len() == 4
+            && ms.len() == 2
+            && ds.len() == 2
+            && ys.bytes().all(|b| b.is_ascii_digit())
+            && ms.bytes().all(|b| b.is_ascii_digit())
+            && ds.bytes().all(|b| b.is_ascii_digit())
+            && let (Ok(y), Ok(m), Ok(d)) = (ys.parse::<i32>(), ms.parse::<u32>(), ds.parse::<u32>())
+            && let Some(iso) = validate_ymd(y, m, d, MIN_TEXT_YEAR, MAX_TEXT_YEAR)
+        {
+            return Some(iso);
+        }
+    }
+    // 2. Bounded `YYYY-MM-DD` within a path segment (`/` / `-` / `_` / `.` boundaries).
+    for seg in segs {
+        let b = seg.as_bytes();
+        if b.len() < 10 {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + 10 <= b.len() {
+            let before_ok = i == 0 || matches!(b[i - 1], b'-' | b'_');
+            let after_ok = i + 10 == b.len() || matches!(b[i + 10], b'-' | b'_' | b'.');
+            if before_ok
+                && after_ok
+                && b[i..i + 4].iter().all(u8::is_ascii_digit)
+                && b[i + 4] == b'-'
+                && b[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+                && b[i + 7] == b'-'
+                && b[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+                && let (Ok(y), Ok(m), Ok(d)) = (
+                    seg[i..i + 4].parse::<i32>(),
+                    seg[i + 5..i + 7].parse::<u32>(),
+                    seg[i + 8..i + 10].parse::<u32>(),
+                )
+                && let Some(iso) = validate_ymd(y, m, d, MIN_TEXT_YEAR, MAX_TEXT_YEAR)
+            {
+                return Some(iso);
+            }
+            i += 1;
+        }
+    }
+    None
 }
 
 fn strip_pagination_or_post_suffix(path: &str) -> &str {
@@ -4305,10 +5410,10 @@ fn strip_pagination_or_post_suffix(path: &str) -> &str {
     cur
 }
 
-/// Defuddle #295 guard: true when an `<a href>` points to a DIFFERENT page on
-/// the SAME site (e.g., a related/suggested-post card). Same-page links,
-/// pagination variants (`/page-2`, `/page/2`, `/post-123`), author-profile links
-/// wrapping header metadata, fragment links, and external links are kept.
+/// Defuddle #295 guard: true when an `<a href>` points to a DIFFERENT page
+/// (including any external host/origin or a different path on the same origin).
+/// Only same-page links, pagination variants (`/page-2`, `/page/2`, `/post-123`),
+/// same-origin author-profile links (`/author/...`), and fragment links are exempt.
 fn is_linked_to_other_page_href(href: &str, page_url: Option<&Url>) -> bool {
     let Some(current) = page_url else {
         return false;
@@ -4321,14 +5426,14 @@ fn is_linked_to_other_page_href(href: &str, page_url: Option<&Url>) -> bool {
         return false;
     };
     if target.origin() != current.origin() {
-        return false;
+        return true;
     }
     let target_norm = strip_pagination_or_post_suffix(target.path());
     let current_norm = strip_pagination_or_post_suffix(current.path());
     if target_norm == current_norm {
         return false;
     }
-    // Author/profile links in article headers sometimes wrap both author name and `<time>`.
+    // Same-origin author/profile links in article headers sometimes wrap both author name and `<time>`.
     let target_path_lower = target.path().to_ascii_lowercase();
     !looks_like_author_profile_href(&target_path_lower)
 }
@@ -4401,19 +5506,20 @@ fn time_is_modified_marker(el: ElementRef<'_>) -> bool {
 fn inspect_landmark_time_el(
     el: ElementRef<'_>,
     source_url: Option<&Url>,
+    dmy_default: bool,
     published: &mut Option<String>,
     modified: &mut Option<String>,
 ) {
-    if in_excluded_metadata_zone(el) || is_linked_to_other_page(el, source_url) {
+    if in_excluded_date_zone(el) || is_linked_to_other_page(el, source_url) {
         return;
     }
     let parsed = el
         .value()
         .attribute("datetime")
-        .and_then(parse_structured_date)
+        .and_then(|v| parse_structured_date_for_locale(v, dmy_default))
         .or_else(|| {
             let text = visible_text_bounded(el, 64)?;
-            parse_structured_date(&text)
+            parse_structured_date_for_locale(&text, dmy_default)
         });
     let Some(date) = parsed else {
         return;
@@ -4430,6 +5536,7 @@ fn inspect_landmark_time_el(
 fn landmark_time_dates(
     landmarks: &Landmarks<'_>,
     source_url: Option<&Url>,
+    dmy_default: bool,
 ) -> (Option<String>, Option<String>) {
     let mut published = None;
     let mut modified = None;
@@ -4437,7 +5544,13 @@ fn landmark_time_dates(
 
     for &time_el in &landmarks.times {
         let had_pub = published.is_some();
-        inspect_landmark_time_el(time_el, source_url, &mut published, &mut modified);
+        inspect_landmark_time_el(
+            time_el,
+            source_url,
+            dmy_default,
+            &mut published,
+            &mut modified,
+        );
         if published.is_some() && modified.is_some() {
             break;
         }
@@ -4451,16 +5564,276 @@ fn landmark_time_dates(
     (published, modified)
 }
 
-fn scan_h1_sibling_dates(
-    el: ElementRef<'_>,
-    children_only: bool,
-    source_url: Option<&Url>,
-    published: &mut Option<String>,
-    modified: &mut Option<String>,
-) {
+fn has_deadline_or_event_cue(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    for cjk in [
+        "截止",
+        "截至",
+        "到期",
+        "报名时间",
+        "活动时间",
+        "开始时间",
+        "结束时间",
+    ] {
+        if lower.contains(cjk) {
+            return true;
+        }
+    }
+    for phrase in [
+        "register by",
+        "apply by",
+        "submit by",
+        "valid until",
+        "valid through",
+        "effective from",
+        "effective date",
+    ] {
+        if lower.contains(phrase) {
+            return true;
+        }
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "close"
+                    | "closes"
+                    | "closed"
+                    | "closing"
+                    | "deadline"
+                    | "deadlines"
+                    | "due"
+                    | "start"
+                    | "starts"
+                    | "starting"
+                    | "end"
+                    | "ends"
+                    | "ending"
+                    | "until"
+                    | "through"
+                    | "thru"
+                    | "expire"
+                    | "expires"
+                    | "expired"
+                    | "expiration"
+                    | "expiring"
+                    | "event"
+                    | "events"
+                    | "scheduled"
+                    | "upcoming"
+                    | "begins"
+                    | "opens"
+            )
+        })
+}
+
+fn has_explicit_pub_or_update_cue(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    for cjk in [
+        "发布", "发表", "更新", "修改", "公開", "投稿", "作成", "日付",
+    ] {
+        if lower.contains(cjk) {
+            return true;
+        }
+    }
+    for phrase in [
+        "post time",
+        "mis à jour",
+        "mise à jour",
+        "mis a jour",
+        "last modified",
+        "last updated",
+    ] {
+        if lower.contains(phrase) {
+            return true;
+        }
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "published"
+                    | "republished"
+                    | "posted"
+                    | "updated"
+                    | "modified"
+                    | "edited"
+                    | "revised"
+                    | "created"
+                    | "written"
+                    | "date"
+                    | "dated"
+                    | "publié"
+                    | "publie"
+                    | "veröffentlicht"
+                    | "aktualisiert"
+                    | "publicado"
+                    | "actualizado"
+            )
+        })
+}
+
+fn non_date_residue_words(text: &str, mentions: &[DateMention]) -> usize {
+    let mut rem = text.to_owned();
+    for m in mentions {
+        if let Some(pos) = rem.find(&m.raw_match) {
+            rem.replace_range(pos..pos + m.raw_match.len(), " ");
+        }
+    }
+    let mut words = 0usize;
+    for tok in rem.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '·' | '•' | '|' | '-' | '–' | '—' | ',' | '.' | '/' | ':' | '(' | ')'
+            )
+    }) {
+        if tok.is_empty() {
+            continue;
+        }
+        let tl = tok.to_ascii_lowercase();
+        // Ignore weekday names, clock times, timezone abbreviations, and reading-time labels.
+        if matches!(
+            tl.as_str(),
+            "mon"
+                | "monday"
+                | "tue"
+                | "tues"
+                | "tuesday"
+                | "wed"
+                | "wednesday"
+                | "thu"
+                | "thur"
+                | "thurs"
+                | "thursday"
+                | "fri"
+                | "friday"
+                | "sat"
+                | "saturday"
+                | "sun"
+                | "sunday"
+                | "am"
+                | "pm"
+                | "utc"
+                | "gmt"
+                | "est"
+                | "edt"
+                | "pst"
+                | "pdt"
+                | "cst"
+                | "cdt"
+                | "cet"
+                | "cest"
+                | "bst"
+                | "at"
+                | "on"
+                | "min"
+                | "mins"
+                | "minute"
+                | "minutes"
+                | "read"
+                | "reading"
+                | "time"
+        ) || tok.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        words += cjk_aware_units(tok).max(1);
+    }
+    words
+}
+
+fn is_prose_sentence_without_date_cue(text: &str, mentions: &[DateMention]) -> bool {
+    let trimmed = text.trim();
+    trimmed.ends_with(['.', '!', '?', '。', '！', '？'])
+        && !has_explicit_pub_or_update_cue(trimmed)
+        && non_date_residue_words(trimmed, mentions) >= 3
+}
+
+/// Require positive metadata evidence for `h1`-adjacent text so arbitrary prose
+/// sentences (like `<p>Applications close on July 8, 2025.</p>`) are never
+/// promoted to `published`.
+fn is_plausible_h1_date_text(text: &str, mentions: &[DateMention], is_time_el: bool) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || has_deadline_or_event_cue(trimmed) {
+        return false;
+    }
+    let residue = non_date_residue_words(trimmed, mentions);
+    let ends_sentence = trimmed.ends_with(['.', '!', '?', '。', '！', '？']);
+
+    // 1. Standalone date (or date + weekday/time/reading-time).
+    if residue == 0 || (residue <= 1 && !ends_sentence) {
+        return true;
+    }
+
+    // 2. Semantic `<time>` element with concise text.
+    if is_time_el && residue <= 3 && !ends_sentence {
+        return true;
+    }
+
+    // 3. Explicit publication/update cue (still rejecting long narrative sentences).
+    if has_explicit_pub_or_update_cue(trimmed) {
+        return !ends_sentence || residue <= 8;
+    }
+
+    // 4. Explicit byline or separator-delimited metadata strip (`By Jane Doe · March 15, 2025`).
+    if !ends_sentence {
+        let starts_byline = starts_with_ignore_ascii_case(trimmed, "by ").is_some()
+            || starts_with_ignore_ascii_case(trimmed, "written by ").is_some()
+            || starts_with_ignore_ascii_case(trimmed, "posted by ").is_some()
+            || trimmed.starts_with("作者")
+            || trimmed.starts_with("文/")
+            || trimmed.starts_with("文／");
+        if starts_byline && residue <= 8 {
+            return true;
+        }
+        let has_meta_sep = trimmed.contains(" · ")
+            || trimmed.contains(" • ")
+            || trimmed.contains(" | ")
+            || trimmed.contains(" — ")
+            || trimmed.contains(" – ")
+            || trimmed.contains(" / ");
+        if has_meta_sep && residue <= 6 {
+            return true;
+        }
+    }
+
+    false
+}
+
+struct H1DateState<'a> {
+    source_url: Option<&'a Url>,
+    dmy_default: bool,
+    need_pub: bool,
+    need_mod: bool,
+    published: Option<String>,
+    modified: Option<String>,
+}
+
+impl H1DateState<'_> {
+    fn is_done(&self) -> bool {
+        (!self.need_pub || self.published.is_some()) && (!self.need_mod || self.modified.is_some())
+    }
+
+    fn record_mentions(&mut self, mentions: Vec<DateMention>) {
+        for mention in mentions {
+            if mention.has_updated_cue {
+                if self.need_mod && self.modified.is_none() {
+                    self.modified = Some(mention.iso);
+                }
+            } else if self.need_pub && self.published.is_none() {
+                self.published = Some(mention.iso);
+            }
+        }
+    }
+}
+
+fn scan_h1_sibling_dates(el: ElementRef<'_>, children_only: bool, state: &mut H1DateState<'_>) {
     if is_large_structural_sibling(el)
-        || in_excluded_metadata_zone(el)
-        || is_linked_to_other_page(el, source_url)
+        || in_excluded_date_zone(el)
+        || is_linked_to_other_page(el, state.source_url)
     {
         return;
     }
@@ -4476,7 +5849,7 @@ fn scan_h1_sibling_dates(
         }
         if !matches!(child.value().name(), "p" | "time" | "span" | "em" | "li")
             || is_hidden(child)
-            || is_linked_to_other_page(child, source_url)
+            || is_linked_to_other_page(child, state.source_url)
         {
             continue;
         }
@@ -4486,25 +5859,30 @@ fn scan_h1_sibling_dates(
         if text.chars().count() > 200 {
             continue;
         }
-        for mention in extract_date_mentions(&text) {
-            if mention.has_updated_cue {
-                if modified.is_none() {
-                    *modified = Some(mention.iso);
-                }
-            } else if published.is_none() {
-                *published = Some(mention.iso);
-            }
+        let mentions = extract_date_mentions_with_options(
+            &text,
+            state.dmy_default,
+            MIN_TEXT_YEAR,
+            MAX_TEXT_YEAR,
+        );
+        if mentions.is_empty()
+            || !is_plausible_h1_date_text(&text, &mentions, child.value().name() == "time")
+        {
+            continue;
         }
+        state.record_mentions(mentions);
     }
-    if !children_only && published.is_none() && full_text.chars().count() <= 300 {
-        for mention in extract_date_mentions(&full_text) {
-            if mention.has_updated_cue {
-                if modified.is_none() {
-                    *modified = Some(mention.iso);
-                }
-            } else if published.is_none() {
-                *published = Some(mention.iso);
-            }
+    if !children_only && !state.is_done() && full_text.chars().count() <= 300 {
+        let mentions = extract_date_mentions_with_options(
+            &full_text,
+            state.dmy_default,
+            MIN_TEXT_YEAR,
+            MAX_TEXT_YEAR,
+        );
+        if !mentions.is_empty()
+            && is_plausible_h1_date_text(&full_text, &mentions, el.value().name() == "time")
+        {
+            state.record_mentions(mentions);
         }
     }
 }
@@ -4512,75 +5890,273 @@ fn scan_h1_sibling_dates(
 fn h1_adjacent_dates(
     landmarks: &Landmarks<'_>,
     source_url: Option<&Url>,
+    dmy_default: bool,
+    need_pub: bool,
+    need_mod: bool,
 ) -> (Option<String>, Option<String>) {
     let Some(h1) = landmarks.heading.filter(|el| !is_hidden(*el)) else {
         return (None, None);
     };
-    let mut published = None;
-    let mut modified = None;
+    let mut state = H1DateState {
+        source_url,
+        dmy_default,
+        need_pub,
+        need_mod,
+        published: None,
+        modified: None,
+    };
 
     for next in h1.next_siblings().filter_map(ElementRef::wrap).take(3) {
-        scan_h1_sibling_dates(next, false, source_url, &mut published, &mut modified);
-        if published.is_some() {
+        scan_h1_sibling_dates(next, false, &mut state);
+        if state.is_done() {
             break;
         }
     }
-    if published.is_none() {
+    if !state.is_done() {
         for prev in h1.prev_siblings().filter_map(ElementRef::wrap).take(3) {
-            scan_h1_sibling_dates(prev, true, source_url, &mut published, &mut modified);
-            if published.is_some() {
+            scan_h1_sibling_dates(prev, true, &mut state);
+            if state.is_done() {
                 break;
             }
         }
     }
-    (published, modified)
+    (state.published, state.modified)
 }
 
 // ---------------------------------------------------------------------------
 // BCP-47 language & description extraction
 // ---------------------------------------------------------------------------
 
-/// Normalize a language code to canonical BCP-47 casing (`en_US` -> `en-US`,
-/// `zh_hans_cn` -> `zh-Hans-CN`, `ja` -> `ja`). Rejects junk/placeholders.
+/// Map deprecated ISO 639-1 and common ISO 639-2 codes to canonical BCP-47
+/// primary language subtags (IANA Language Subtag Registry preferred values).
+fn canonicalize_primary_lang(code: &str) -> &str {
+    match code {
+        "iw" => "he",
+        "in" => "id",
+        "ji" => "yi",
+        "jw" => "jv",
+        "mo" => "ro",
+        "eng" => "en",
+        "zho" | "chi" => "zh",
+        "jpn" => "ja",
+        "kor" => "ko",
+        "fra" | "fre" => "fr",
+        "deu" | "ger" => "de",
+        "spa" => "es",
+        "ita" => "it",
+        "por" => "pt",
+        "nld" | "dut" => "nl",
+        "rus" => "ru",
+        "ara" => "ar",
+        "hin" => "hi",
+        "heb" => "he",
+        "ind" => "id",
+        "pol" => "pl",
+        "tur" => "tr",
+        "vie" => "vi",
+        "tha" => "th",
+        "swe" => "sv",
+        "nor" => "no",
+        "dan" => "da",
+        "fin" => "fi",
+        "ces" | "cze" => "cs",
+        "ell" | "gre" => "el",
+        "ukr" => "uk",
+        other => other,
+    }
+}
+
+/// Strictly validate and normalize a BCP-47 language tag (RFC 5646) to
+/// canonical casing (`en_US` -> `en-US`, `zh_hans_cn` -> `zh-Hans-CN`,
+/// `eng` -> `en`, `iw` -> `he`, `x-private` -> `x-private`). Rejects empty
+/// subtags (`en--US`), dangling singletons (`en-x`, `en-u`), duplicates, and
+/// placeholders.
 pub(super) fn normalize_lang_code(raw: &str) -> Option<String> {
     let first = raw.split([',', ';']).next()?.trim();
-    if first.is_empty() || first.len() > 35 || is_strict_placeholder(first) {
+    if first.is_empty() || first.len() > 64 || is_strict_placeholder(first) {
         return None;
     }
-    let parts: Vec<&str> = first.split(['-', '_']).filter(|p| !p.is_empty()).collect();
-    let primary = *parts.first()?;
+    let parts: Vec<&str> = first.split(['-', '_']).collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 8 || !p.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return None;
+    }
+
+    let mut normalized = Vec::with_capacity(parts.len());
+
+    // Standalone private-use tag: `x` 1*("-" 1*8alphanum)
+    if parts[0].eq_ignore_ascii_case("x") {
+        if parts.len() < 2 {
+            return None;
+        }
+        for sub in &parts {
+            normalized.push(sub.to_ascii_lowercase());
+        }
+        return Some(normalized.join("-"));
+    }
+
+    // Primary language subtag: 2..=3 ASCII letters (ISO 639-1/2/3), canonicalized.
+    let primary = parts[0];
     if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
-    let mut normalized = Vec::with_capacity(parts.len());
-    normalized.push(primary.to_ascii_lowercase());
-    for (idx, sub) in parts.iter().enumerate().skip(1) {
-        if sub.len() > 8 || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    let primary_lower = primary.to_ascii_lowercase();
+    normalized.push(canonicalize_primary_lang(&primary_lower).to_owned());
+
+    let mut i = 1usize;
+
+    // Optional extlang subtags: up to 3 subtags of 3 ASCII letters (only when primary is 2..=3).
+    let mut extlang_count = 0usize;
+    while i < parts.len()
+        && extlang_count < 3
+        && parts[i].len() == 3
+        && parts[i].bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        normalized.push(parts[i].to_ascii_lowercase());
+        i += 1;
+        extlang_count += 1;
+    }
+
+    // Optional script subtag: 4 ASCII letters -> Titlecase.
+    if i < parts.len() && parts[i].len() == 4 && parts[i].bytes().all(|b| b.is_ascii_alphabetic()) {
+        let mut chars = parts[i].chars();
+        let mut title = String::with_capacity(4);
+        if let Some(c) = chars.next() {
+            title.push(c.to_ascii_uppercase());
+        }
+        for c in chars {
+            title.push(c.to_ascii_lowercase());
+        }
+        normalized.push(title);
+        i += 1;
+    }
+
+    // Optional region subtag: 2 ASCII letters (UPPERCASE) or 3 ASCII digits.
+    if i < parts.len()
+        && ((parts[i].len() == 2 && parts[i].bytes().all(|b| b.is_ascii_alphabetic()))
+            || (parts[i].len() == 3 && parts[i].bytes().all(|b| b.is_ascii_digit())))
+    {
+        normalized.push(parts[i].to_ascii_uppercase());
+        i += 1;
+    }
+
+    // Zero or more variant subtags: 5..=8 alnum or (digit + 3 alnum), no duplicates.
+    let mut seen_variants: HashSet<String> = HashSet::new();
+    while i < parts.len() {
+        let sub = parts[i];
+        let is_variant =
+            (5..=8).contains(&sub.len()) || (sub.len() == 4 && sub.as_bytes()[0].is_ascii_digit());
+        if !is_variant {
+            break;
+        }
+        let lower = sub.to_ascii_lowercase();
+        if !seen_variants.insert(lower.clone()) {
             return None;
         }
-        if sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
-            // Script subtag (e.g. Hans, Hant, Latn) -> Titlecase.
-            let mut chars = sub.chars();
-            let mut title = String::with_capacity(4);
-            if let Some(c) = chars.next() {
-                title.push(c.to_ascii_uppercase());
-            }
-            for c in chars {
-                title.push(c.to_ascii_lowercase());
-            }
-            normalized.push(title);
-        } else if idx >= 1
-            && ((sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
-                || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit())))
-            && normalized.last().is_some_and(|prev| prev.len() != 1)
-        {
-            // Region subtag (e.g. US, CN, TW, 419) -> UPPERCASE.
-            normalized.push(sub.to_ascii_uppercase());
-        } else {
-            normalized.push(sub.to_ascii_lowercase());
+        normalized.push(lower);
+        i += 1;
+    }
+
+    // Zero or more extension subtags: singleton (non-'x') 1*("-" 2*8alphanum).
+    let mut seen_singletons: HashSet<u8> = HashSet::new();
+    while i < parts.len() {
+        let sub = parts[i];
+        if sub.len() != 1 || sub.eq_ignore_ascii_case("x") {
+            break;
+        }
+        let singleton = sub.as_bytes()[0].to_ascii_lowercase();
+        if !seen_singletons.insert(singleton) {
+            return None;
+        }
+        normalized.push((singleton as char).to_string());
+        i += 1;
+        let mut ext_subs = 0usize;
+        while i < parts.len() && (2..=8).contains(&parts[i].len()) {
+            normalized.push(parts[i].to_ascii_lowercase());
+            i += 1;
+            ext_subs += 1;
+        }
+        if ext_subs == 0 {
+            return None;
         }
     }
+
+    // Optional private-use suffix: "x" 1*("-" 1*8alphanum).
+    if i < parts.len() && parts[i].eq_ignore_ascii_case("x") {
+        normalized.push("x".to_owned());
+        i += 1;
+        if i >= parts.len() {
+            return None;
+        }
+        while i < parts.len() {
+            normalized.push(parts[i].to_ascii_lowercase());
+            i += 1;
+        }
+    }
+
+    if i != parts.len() {
+        return None;
+    }
+
     Some(normalized.join("-"))
+}
+
+fn rss_alternate_site(landmarks: &Landmarks<'_>, page_title: Option<&str>) -> Option<String> {
+    for &el in &landmarks.assets {
+        let v = el.value();
+        if v.name() != "link" {
+            continue;
+        }
+        let Some(rel) = v.attribute("rel") else {
+            continue;
+        };
+        if !attr_matches_key(rel, "alternate") {
+            continue;
+        }
+        let Some(kind) = v.attribute("type") else {
+            continue;
+        };
+        let mime = kind.split(';').next().unwrap_or("").trim();
+        if !mime.eq_ignore_ascii_case("application/rss+xml")
+            && !mime.eq_ignore_ascii_case("application/atom+xml")
+        {
+            continue;
+        }
+        let Some(raw_title) = v.attribute("title") else {
+            continue;
+        };
+        let cleaned = normalize_whitespace_text(raw_title);
+        if cleaned.is_empty()
+            || cleaned.chars().count() < 2
+            || cleaned.chars().count() > 60
+            || cjk_aware_units(&cleaned) > 8
+            || is_strict_placeholder(&cleaned)
+            || web_address(&cleaned)
+        {
+            continue;
+        }
+        if page_title.is_some_and(|pt| pt.eq_ignore_ascii_case(&cleaned)) {
+            continue;
+        }
+        let has_feed_noise = cleaned.contains('»')
+            || cleaned
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| {
+                    matches!(
+                        tok,
+                        "rss" | "atom" | "feed" | "feeds" | "comment" | "comments" | "syndication"
+                    )
+                });
+        if has_feed_noise {
+            continue;
+        }
+        return Some(cleaned);
+    }
+    None
 }
 
 fn html_element_lang(document: &Html) -> Option<String> {
@@ -4614,10 +6190,6 @@ pub(super) fn document_language(document: &Html, metas: &[ElementRef<'_>]) -> Op
         .or_else(|| {
             meta(metas, &["content-language", "og:locale"]).and_then(|v| normalize_lang_code(&v))
         })
-}
-
-fn page_language(document: &Html, landmarks: &Landmarks<'_>, jsonld: &JsonLd) -> Option<String> {
-    document_language(document, &landmarks.metas).or_else(|| jsonld.in_language())
 }
 
 fn page_description(landmarks: &Landmarks<'_>, jsonld: &JsonLd) -> Option<String> {
@@ -4659,12 +6231,17 @@ pub(super) fn extract(
             })
     });
 
-    // 1. Resolve `site` BEFORE `page_author` / `page_title`.
-    let site = meta(&landmarks.metas, &["og:site_name", "application-name"])
+    // Resolve document language early for locale-aware DD/MM/YYYY disambiguation.
+    let doc_lang = document_language(document, &landmarks.metas);
+    let dmy_default = prefers_dmy_dates(doc_lang.as_deref());
+    let language = doc_lang.or_else(|| jsonld.in_language());
+
+    // 1. Resolve structured `site` BEFORE `page_author` / `page_title`.
+    let structured_site = meta(&landmarks.metas, &["og:site_name", "application-name"])
         .filter(|s| !is_strict_placeholder(s))
         .or_else(|| jsonld.publisher_name())
         .or_else(|| is_substack.then(|| "Substack".to_owned()));
-    let site_norm = site.as_deref().map(|s| s.trim().to_lowercase());
+    let site_norm = structured_site.as_deref().map(|s| s.trim().to_lowercase());
     let domain_norm = domain_label(effective_url.as_ref());
 
     // 2. Structured-only pass (meta + JSON-LD + pre-collected `landmarks.times`): ZERO full-DOM walks.
@@ -4675,50 +6252,61 @@ pub(super) fn extract(
         site_norm.as_deref(),
     );
     let mut published = meta(&landmarks.metas, META_PUBLISHED_KEYS)
-        .and_then(|v| parse_structured_date(&v))
-        .or_else(|| jsonld.date_published());
+        .and_then(|v| parse_structured_date_for_locale(&v, dmy_default))
+        .or_else(|| jsonld.date_published(dmy_default));
     let mut modified = meta(&landmarks.metas, META_MODIFIED_KEYS)
-        .and_then(|v| parse_structured_date(&v))
+        .and_then(|v| parse_structured_date_for_locale(&v, dmy_default))
         .or_else(|| {
             meta_http_equiv(&landmarks.metas, "last-modified")
-                .and_then(|v| parse_structured_date(&v))
+                .and_then(|v| parse_structured_date_for_locale(&v, dmy_default))
         })
-        .or_else(|| jsonld.date_modified());
+        .or_else(|| jsonld.date_modified(dmy_default));
 
     let mut time_pub: Option<String> = None;
     let mut time_mod: Option<String> = None;
     if (published.is_none() || modified.is_none()) && !landmarks.times.is_empty() {
-        let (tp, tm) = landmark_time_dates(landmarks, effective_url.as_ref());
+        let (tp, tm) = landmark_time_dates(landmarks, effective_url.as_ref(), dmy_default);
         time_pub = tp;
         time_mod = tm;
     }
 
-    // 3. Single pruned pre-order DFS over `<body>` ONLY when `author` or `published` still needs DOM fallback.
+    // 3. Single pruned pre-order DFS over `<body>` ONLY when `author`, `published`,
+    //    or `modified` still needs DOM fallback.
     let need_dom_author = author.is_none();
     let need_dom_pub = published.is_none() && time_pub.is_none();
     let need_dom_mod = modified.is_none() && time_mod.is_none();
-    if need_dom_author || need_dom_pub {
+    if need_dom_author || need_dom_pub || need_dom_mod {
         let scan = DomFallbackScan::run(
             document,
             need_dom_author,
             published.is_none(),
             need_dom_mod,
             effective_url.as_ref(),
+            dmy_default,
         );
         if need_dom_author {
             author = scan.resolve_author(landmarks, domain_norm.as_deref(), site_norm.as_deref());
         }
         if published.is_none() {
-            published = scan
-                .microdata_published
-                .or(time_pub.take())
-                .or(scan.text_time_published);
+            published = if scan.microdata_pub_in_forum {
+                time_pub
+                    .take()
+                    .or(scan.microdata_published)
+                    .or(scan.text_time_published)
+                    .or(scan.class_date_published)
+            } else {
+                scan.microdata_published
+                    .or(time_pub.take())
+                    .or(scan.text_time_published)
+                    .or(scan.class_date_published)
+            };
         }
         if modified.is_none() {
             modified = scan
                 .microdata_modified
                 .or(time_mod.take())
-                .or(scan.text_time_modified);
+                .or(scan.text_time_modified)
+                .or(scan.class_date_modified);
         }
     } else {
         if published.is_none() {
@@ -4729,27 +6317,48 @@ pub(super) fn extract(
         }
     }
 
-    // Bounded `h1`-adjacent date scan if `published` is still unresolved.
-    if published.is_none() {
-        let (h1_pub, h1_mod) = h1_adjacent_dates(landmarks, effective_url.as_ref());
-        published = h1_pub;
+    // Bounded `h1`-adjacent date scan if `published` or `modified` is still unresolved.
+    if published.is_none() || modified.is_none() {
+        let (h1_pub, h1_mod) = h1_adjacent_dates(
+            landmarks,
+            effective_url.as_ref(),
+            dmy_default,
+            published.is_none(),
+            modified.is_none(),
+        );
+        if published.is_none() {
+            published = h1_pub;
+        }
         if modified.is_none() {
             modified = h1_mod;
         }
     }
 
-    // 4. Resolve `title` with 3-tier site-suffix & heading-prefix stripping.
-    let title = page_title(
+    // Last-resort URL path date fallback (`/YYYY/MM/DD/` or `/YYYY-MM-DD/`).
+    if published.is_none()
+        && let Some(url) = effective_url.as_ref()
+    {
+        published = extract_url_path_date(url);
+    }
+
+    // 4. Resolve `title` with 3-tier site-suffix & heading-prefix stripping on structured `site`.
+    let (title, title_suffix_site) = page_title(
         landmarks,
         &jsonld,
-        site.as_deref(),
+        structured_site.as_deref(),
         author.as_deref(),
         effective_url.as_ref(),
     );
 
-    // 5. Resolve `description` and BCP-47 `language`.
+    // 5. Fallback `site` (after `page_title` finishes on structured `site`):
+    //    stripped `<title>` site suffix or RSS/Atom `<link rel="alternate" title="...">`.
+    //    Never copy `author` into `site`; keep bare domain in `metadata["domain"]`.
+    let site = structured_site
+        .or(title_suffix_site)
+        .or_else(|| rss_alternate_site(landmarks, title.as_deref()));
+
+    // 6. Resolve `description`.
     let description = page_description(landmarks, &jsonld);
-    let language = page_language(document, landmarks, &jsonld);
 
     PageMetadata {
         title,
@@ -5504,5 +7113,704 @@ with raw newline &amp; &quot;quotes&quot;",
         )
         .unwrap();
         assert!(!d_rel.metadata.contains_key("published"));
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Round 2 Codex + Claude Joint Review Regressions & Target 3 Upgrades
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn p1_1_jsonld_article_body_escapes_markdown_and_raw_html_for_strict_and_repaired_json() {
+        use pulldown_cmark::{Event, Options, Parser, Tag};
+
+        let filler = "text ".repeat(45);
+        for (label, trailing) in [("strict", ""), ("repaired", ",")] {
+            let html = format!(
+                r#"<!DOCTYPE html><html><head>
+                <script type="application/ld+json">
+                {{"@type":"Article",
+                  "headline":"Read [me](javascript:alert(1)) <img src=x onerror=1>",
+                  "articleBody":"[example](javascript:void) \\[escaped](javascript:void) <b>raw</b> &lt;script&gt;alert(1)&lt;/script&gt; {filler}"{trailing}}}
+                </script>
+                </head><body><p>Body</p></body></html>"#
+            );
+            let doc = extract_html(&html, Some("https://example.test/article")).unwrap();
+            assert!(
+                !doc.markdown.contains("[example](javascript:void)"),
+                "{label}: raw markdown link leaked: {}",
+                doc.markdown
+            );
+            assert!(
+                !doc.markdown.contains("<b>raw</b>"),
+                "{label}: raw HTML leaked: {}",
+                doc.markdown
+            );
+            assert!(
+                !doc.markdown.contains("<script>"),
+                "{label}: decoded script tag leaked: {}",
+                doc.markdown
+            );
+
+            // Parse rendered Markdown with CommonMark/GFM: must contain ZERO links, images, or HTML events.
+            let parser = Parser::new_ext(&doc.markdown, Options::all());
+            for event in parser {
+                match event {
+                    Event::Start(Tag::Link { dest_url, .. }) => {
+                        panic!("{label}: unexpected Markdown link emitted: {dest_url}");
+                    }
+                    Event::Start(Tag::Image { dest_url, .. }) => {
+                        panic!("{label}: unexpected Markdown image emitted: {dest_url}");
+                    }
+                    Event::Html(raw) | Event::InlineHtml(raw) => {
+                        panic!("{label}: unexpected raw HTML event emitted: {raw}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p1_3_metadata_paths_stay_linear_on_pathological_author_title_date_and_jsonld_inputs() {
+        use std::time::Instant;
+
+        // 1. 1 MB author meta tag.
+        let huge_author = format!(
+            r#"<!DOCTYPE html><html><head><meta name="author" content="{}"></head><body><p>End</p></body></html>"#,
+            "A".repeat(1_000_000)
+        );
+        let t0 = Instant::now();
+        let _ = extract_html(&huge_author, None).unwrap();
+        assert!(
+            t0.elapsed().as_millis() < 2_000,
+            "1MB author took {:?}",
+            t0.elapsed()
+        );
+
+        // 2. 10,000 comma-separated author names (~116 KB).
+        let many_names = (0..10_000)
+            .map(|i| format!("Author {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let t1 = Instant::now();
+        let cleaned = clean_author_string(&many_names).unwrap();
+        assert!(
+            t1.elapsed().as_millis() < 500,
+            "10k comma authors took {:?}",
+            t1.elapsed()
+        );
+        assert_eq!(cleaned.split(", ").count(), 10);
+
+        // 3. Repeated "By " prefix (5,000x).
+        let by_spam = format!("{}Ada Lovelace", "By ".repeat(5_000));
+        let t_by = Instant::now();
+        let _ = clean_author_string(&by_spam);
+        assert!(
+            t_by.elapsed().as_millis() < 500,
+            "5k By-prefix took {:?}",
+            t_by.elapsed()
+        );
+
+        // 4. 48 KB repeated title suffix (" | Foo" * 8000).
+        let huge_title = format!("Title{}", " | Foo".repeat(8_000));
+        let t2 = Instant::now();
+        assert_eq!(
+            clean_title(&huge_title, Some("Foo")).as_deref(),
+            Some("Title")
+        );
+        assert!(
+            t2.elapsed().as_millis() < 500,
+            "48KB repeated title suffix took {:?}",
+            t2.elapsed()
+        );
+
+        // 5. Pathological CJK date input ("2000年" * 5000) and repeated ISO dates.
+        let cjk_spam = "2000年".repeat(5_000);
+        let t3 = Instant::now();
+        assert_eq!(parse_structured_date(&cjk_spam), None);
+        assert!(
+            t3.elapsed().as_millis() < 500,
+            "5k CJK year spam took {:?}",
+            t3.elapsed()
+        );
+
+        let iso_spam = "2024-01-01 ".repeat(2_000);
+        let t_iso = Instant::now();
+        let mentions = extract_date_mentions(&iso_spam);
+        assert!(!mentions.is_empty());
+        assert!(
+            t_iso.elapsed().as_millis() < 500,
+            "2k repeated ISO dates took {:?}",
+            t_iso.elapsed()
+        );
+
+        // 6. 2,000 JSON-LD @id references to one 40 KB Person node (zero cloning).
+        let refs = (0..2_000)
+            .map(|_| r#"{"@id":"https://example.test/#big-person"}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        let big_bio = "x".repeat(40_000);
+        let jsonld_html = format!(
+            r#"<!DOCTYPE html><html><head><script type="application/ld+json">
+            {{"@graph":[
+              {{"@id":"https://example.test/#big-person","@type":"Person","name":"Ada Lovelace","description":"{big_bio}"}},
+              {{"@type":"Article","headline":"Scale Test","author":[{refs}]}}
+            ]}}
+            </script></head><body><p>Body</p></body></html>"#
+        );
+        let t4 = Instant::now();
+        let doc = extract_html(&jsonld_html, None).unwrap();
+        assert_eq!(doc.metadata["author"], "Ada Lovelace");
+        assert!(
+            t4.elapsed().as_millis() < 2_000,
+            "2k JSON-LD @id refs took {:?}",
+            t4.elapsed()
+        );
+    }
+
+    #[test]
+    fn p1_10_known_author_does_not_suppress_dom_date_modified() {
+        // Microdata dateModified when both author and published meta exist.
+        let with_author = r#"<!DOCTYPE html><html><head>
+            <meta name="author" content="Ada Lovelace">
+            <meta property="article:published_time" content="2020-01-01">
+        </head><body><p>Body</p>
+            <span itemprop="dateModified" content="2022-02-02">2022-02-02</span>
+        </body></html>"#;
+        let without_author = r#"<!DOCTYPE html><html><head>
+            <meta property="article:published_time" content="2020-01-01">
+        </head><body><p>Body</p>
+            <span itemprop="dateModified" content="2022-02-02">2022-02-02</span>
+        </body></html>"#;
+        let d1 = extract_html(with_author, None).unwrap();
+        let d2 = extract_html(without_author, None).unwrap();
+        assert_eq!(d1.metadata["published"], "2020-01-01");
+        assert_eq!(d1.metadata["modified"], "2022-02-02");
+        assert_eq!(d2.metadata["modified"], "2022-02-02");
+
+        // Text-only <time class="updated"> without datetime attribute.
+        let text_time_mod = r#"<!DOCTYPE html><html><head>
+            <meta name="author" content="Ada Lovelace">
+            <meta property="article:published_time" content="2020-01-01">
+        </head><body><article><h1>Notes</h1>
+            <time class="updated">March 10, 2024</time>
+            <p>Body</p></article></body></html>"#;
+        let d3 = extract_html(text_time_mod, None).unwrap();
+        assert_eq!(d3.metadata["published"], "2020-01-01");
+        assert_eq!(d3.metadata["modified"], "2024-03-10");
+
+        // h1-adjacent Updated cue when published & author are already known.
+        let h1_mod = r#"<!DOCTYPE html><html><head>
+            <meta name="author" content="Ada Lovelace">
+            <meta property="article:published_time" content="2020-01-01">
+        </head><body><article><h1>Notes</h1>
+            <p>Updated: April 18, 2025</p>
+            <p>Body</p></article></body></html>"#;
+        let d4 = extract_html(h1_mod, None).unwrap();
+        assert_eq!(d4.metadata["published"], "2020-01-01");
+        assert_eq!(d4.metadata["modified"], "2025-04-18");
+    }
+
+    #[test]
+    fn p1_11_prose_deadline_and_event_sentences_are_never_promoted_to_published() {
+        for prose in [
+            "Applications close on July 8, 2025.",
+            "Registration closes August 15, 2025.",
+            "Submissions are due by October 1, 2025.",
+            "The application deadline is November 12, 2025.",
+            "The workshop starts on September 3, 2025 and ends September 5, 2025.",
+            "This discount expires on December 31, 2025.",
+            "Offer valid through June 30, 2025.",
+            "Polls remain open until May 1, 2025.",
+            "Please register by April 10, 2025.",
+            "Join us for our annual event on July 8, 2025.",
+            "We migrated our storage cluster on March 15, 2024 to lower latency.",
+        ] {
+            let html = format!(
+                r#"<!DOCTYPE html><html><head><meta name="author" content="Ada Lovelace"></head>
+                <body><article><h1>Notice</h1><p>{prose}</p><p>Body text.</p></article></body></html>"#
+            );
+            let doc = extract_html(&html, None).unwrap();
+            assert!(
+                !doc.metadata.contains_key("published"),
+                "deadline/prose sentence `{prose}` falsely promoted to published: {:?}",
+                doc.metadata.get("published")
+            );
+        }
+
+        // Positive cues and standalone dates still extract cleanly.
+        for valid in [
+            "<p>July 8, 2025</p>",
+            "<p>Published on July 8, 2025.</p>",
+            "<p>By Ada Lovelace · July 8, 2025</p>",
+        ] {
+            let html = format!(
+                r#"<!DOCTYPE html><html><body><article><h1>Notice</h1>{valid}<p>Body text.</p></article></body></html>"#
+            );
+            let doc = extract_html(&html, None).unwrap();
+            assert_eq!(
+                doc.metadata.get("published").and_then(Value::as_str),
+                Some("2025-07-08"),
+                "expected valid date from `{valid}`"
+            );
+        }
+    }
+
+    #[test]
+    fn p2_3_and_claude_author_dedup_keeps_coauthors_and_preserves_organizations() {
+        // Distinct co-authors sharing prefix/substring names must all survive.
+        assert_eq!(
+            clean_author_string("Ann Lee and Ann Lee Smith").as_deref(),
+            Some("Ann Lee, Ann Lee Smith")
+        );
+        assert_eq!(
+            clean_author_string("李明、李明辉").as_deref(),
+            Some("李明, 李明辉")
+        );
+        assert_eq!(
+            clean_author_string("Jon Snow, Jon Snowden").as_deref(),
+            Some("Jon Snow, Jon Snowden")
+        );
+        assert_eq!(
+            clean_author_string("王芳、王芳华").as_deref(),
+            Some("王芳, 王芳华")
+        );
+        // Exact case/whitespace duplicates still collapse.
+        assert_eq!(
+            clean_author_string("Ann Lee, ann   lee").as_deref(),
+            Some("Ann Lee")
+        );
+        // Organization & firm names with "and" / "&" must stay intact.
+        assert_eq!(
+            clean_author_string("Centers for Disease Control and Prevention").as_deref(),
+            Some("Centers for Disease Control and Prevention")
+        );
+        assert_eq!(
+            clean_author_string("Department of Health and Human Services").as_deref(),
+            Some("Department of Health and Human Services")
+        );
+        assert_eq!(
+            clean_author_string("Johnson & Johnson").as_deref(),
+            Some("Johnson & Johnson")
+        );
+        assert_eq!(
+            clean_author_string("Procter & Gamble").as_deref(),
+            Some("Procter & Gamble")
+        );
+        // Real multi-word personal co-authors with "&" and Oxford comma still split.
+        assert_eq!(
+            clean_author_string("Alice Smith & Bob Jones").as_deref(),
+            Some("Alice Smith, Bob Jones")
+        );
+        assert_eq!(
+            clean_author_string("Alice Smith, Bob Jones, and Carol White").as_deref(),
+            Some("Alice Smith, Bob Jones, Carol White")
+        );
+
+        // DOM .author elements with prefix-overlapping names keep both co-authors.
+        let dom_html = r#"<!DOCTYPE html><html><body><article><h1>Paper</h1>
+            <span class="author">Ann Lee</span>
+            <span class="author">Ann Lee Smith</span>
+            <p>Body prose.</p>
+        </article></body></html>"#;
+        let doc = extract_html(dom_html, None).unwrap();
+        assert_eq!(doc.metadata["author"], "Ann Lee, Ann Lee Smith");
+    }
+
+    #[test]
+    fn p2_4_and_claude_title_corroboration_subtitles_templates_and_single_entity_decode() {
+        // P2-4: h1-corroborated titles with separators keep their full text.
+        let cjk_h1 = r#"<html><head><title>三国演义｜赤壁之战</title></head>
+            <body><h1>三国演义｜赤壁之战</h1><p>Text</p></body></html>"#;
+        assert_eq!(
+            extract_html(cjk_h1, None).unwrap().metadata["title"],
+            "三国演义｜赤壁之战"
+        );
+
+        let latin_h1 = r#"<html><head><title>Foo | Bar</title></head>
+            <body><h1>Foo | Bar</h1><p>Text</p></body></html>"#;
+        assert_eq!(
+            extract_html(latin_h1, None).unwrap().metadata["title"],
+            "Foo | Bar"
+        );
+
+        // Tier 1 strips known site suffix, then stops when remaining matches h1!
+        let h1_plus_site = r#"<html><head>
+            <meta property="og:site_name" content="某网站">
+            <title>三国演义｜赤壁之战 - 某网站</title>
+        </head><body><h1>三国演义｜赤壁之战</h1><p>Text</p></body></html>"#;
+        assert_eq!(
+            extract_html(h1_plus_site, None).unwrap().metadata["title"],
+            "三国演义｜赤壁之战"
+        );
+
+        // Claude #54-3: real title subtitles and partial site-name prefixes stay intact.
+        assert_eq!(
+            clean_title("The Long Road Home — Part One", None).as_deref(),
+            Some("The Long Road Home — Part One")
+        );
+        assert_eq!(
+            clean_title("Rust vs Go | Performance Compared", None).as_deref(),
+            Some("Rust vs Go | Performance Compared")
+        );
+        assert_eq!(
+            clean_title("Apartments for Sale | Updated 2025", None).as_deref(),
+            Some("Apartments for Sale | Updated 2025")
+        );
+        assert_eq!(
+            clean_title("New York - A Travel Guide", Some("The New York Times")).as_deref(),
+            Some("New York - A Travel Guide")
+        );
+
+        // Claude #54-2: programming titles mentioning template syntax are preserved,
+        // while pure template placeholders are still rejected.
+        for title in [
+            "How to use ${var} expansion in Bash",
+            "Escaping {{ mustache }} tags in Vue",
+            "What does <%= mean in ERB?",
+            "Using {% block %} in Jinja2",
+        ] {
+            assert!(!is_placeholder_value(title), "should keep `{title}`");
+            let html = format!(
+                r#"<html><head><title>{title}</title></head><body><p>Body text.</p></body></html>"#
+            );
+            assert_eq!(extract_html(&html, None).unwrap().metadata["title"], title);
+        }
+        assert!(is_placeholder_value("{{title}} | {{site}}"));
+        assert!(is_placeholder_value("<%= title %>"));
+        assert_eq!(clean_title("{{title}} | Example Site", None), None);
+
+        // Claude #54-6: do not double-decode HTML entities in <title> or literal <meta>.
+        let entity_title = r#"<html><head>
+            <title>What is &amp;nbsp; in HTML?</title>
+        </head><body><p>Body</p></body></html>"#;
+        assert_eq!(
+            extract_html(entity_title, None).unwrap().metadata["title"],
+            "What is &nbsp; in HTML?"
+        );
+        let entity_og = r#"<html><head>
+            <meta property="og:title" content="What is &amp;nbsp; in HTML?">
+        </head><body><p>Body</p></body></html>"#;
+        assert_eq!(
+            extract_html(entity_og, None).unwrap().metadata["title"],
+            "What is &nbsp; in HTML?"
+        );
+    }
+
+    #[test]
+    fn p2_5_structured_date_validation_historical_strict_time_and_local_tz() {
+        // Historical pre-1970 structured dates accepted and never replaced by body <time>.
+        let hist = r#"<!DOCTYPE html><html><head>
+            <meta property="article:published_time" content="1969-07-21">
+        </head><body><article>
+            <time datetime="2021-03-03">March 3, 2021</time>
+            <p>Apollo 11 archive text.</p>
+        </article></body></html>"#;
+        let doc = extract_html(hist, None).unwrap();
+        assert_eq!(doc.metadata["published"], "1969-07-21");
+
+        assert_eq!(
+            parse_structured_date("1969-07-20").as_deref(),
+            Some("1969-07-20")
+        );
+        assert_eq!(
+            parse_structured_date("1900-01-01").as_deref(),
+            Some("1900-01-01")
+        );
+        assert_eq!(
+            parse_structured_date("2099-12-31").as_deref(),
+            Some("2099-12-31")
+        );
+        assert_eq!(
+            parse_structured_date("2024-02-10T23:59:60Z").as_deref(),
+            Some("2024-02-10T23:59:60Z")
+        );
+
+        // Invalid ISO times and timezone offsets must be strictly rejected.
+        for bad in [
+            "2024-02-10T99:90",
+            "2024-02-10 99:90",
+            "2024-02-10T24:00:00Z",
+            "2024-02-10T12:60:00Z",
+            "2024-02-10T12:30:61Z",
+            "2024-02-10T12:30:00+25:00",
+            "2024-02-10T12:30:00+08:99",
+            "2024-02-10T12:30:00.Z",
+        ] {
+            assert_eq!(
+                parse_structured_date(bad),
+                None,
+                "invalid timestamp `{bad}` must be rejected"
+            );
+        }
+
+        // RFC 2822 explicit offset preserves local calendar date (+0900 must not shift to Feb 2).
+        assert_eq!(
+            parse_structured_date("Tue, 03 Feb 2026 05:00:00 +0900").as_deref(),
+            Some("2026-02-03")
+        );
+    }
+
+    #[test]
+    fn p2_6_cross_origin_linked_time_cannot_hijack_published() {
+        let html = r#"<!DOCTYPE html><html><head><title>Story</title></head><body>
+            <a href="https://other.test/story"><time datetime="2022-02-02">Other</time></a>
+            <time datetime="2025-01-01">Mine</time>
+            <p>Body</p>
+        </body></html>"#;
+        let doc = extract_html(html, Some("https://example.test/story")).unwrap();
+        assert_eq!(doc.metadata["published"], "2025-01-01");
+
+        // External author link is also cross-origin and must not bypass the guard.
+        let ext_only = r#"<!DOCTYPE html><html><head><title>Story</title></head><body>
+            <a href="https://other.test/author/bob"><time datetime="2022-02-02">Other</time></a>
+            <p>Body</p>
+        </body></html>"#;
+        let doc2 = extract_html(ext_only, Some("https://example.test/story")).unwrap();
+        assert!(!doc2.metadata.contains_key("published"));
+    }
+
+    #[test]
+    fn p2_7_and_claude_bcp47_strict_validation_private_use_and_iso639_2_mapping() {
+        // Malformed tags rejected.
+        for bad in [
+            "en-x",
+            "en--US",
+            "-en",
+            "en-",
+            "en-u",
+            "en-u-a",
+            "en-US-GB",
+            "en-u-ca-u-tz",
+            "x",
+            "x-",
+            "english",
+        ] {
+            assert_eq!(
+                normalize_lang_code(bad),
+                None,
+                "expected malformed tag `{bad}` to be rejected"
+            );
+        }
+
+        // Valid private-use, extensions, variants, and ISO 639-2 / deprecated mappings.
+        for (raw, expected) in [
+            ("x-private", "x-private"),
+            ("X-Custom-1", "x-custom-1"),
+            ("en-x-custom", "en-x-custom"),
+            ("en-US-u-ca-gregory", "en-US-u-ca-gregory"),
+            ("de-CH-1996", "de-CH-1996"),
+            ("es-419", "es-419"),
+            ("eng", "en"),
+            ("eng-GB", "en-GB"),
+            ("iw", "he"),
+            ("iw-IL", "he-IL"),
+            ("in", "id"),
+            ("ji", "yi"),
+            ("zho-hans-cn", "zh-Hans-CN"),
+            ("chi-TW", "zh-TW"),
+            ("jpn", "ja"),
+            ("fra-FR", "fr-FR"),
+            ("fre", "fr"),
+            ("deu", "de"),
+            ("ger", "de"),
+            ("spa", "es"),
+        ] {
+            assert_eq!(
+                normalize_lang_code(raw).as_deref(),
+                Some(expected),
+                "raw `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn target3_elementor_dom_date_classes_forum_precedence_locale_slash_and_url_date() {
+        // 1. Elementor widget exempted for dates while author exclusion stays intact.
+        let elementor = r#"<!DOCTYPE html><html><head><title>Elementor Post</title></head>
+            <body><main>
+                <div class="elementor-widget elementor-widget-post-info">
+                    <ul>
+                        <li itemprop="datePublished"><time>February 9th, 2024</time></li>
+                        <li class="author">Widget Label</li>
+                    </ul>
+                </div>
+                <p>Body prose.</p>
+            </main></body></html>"#;
+        let d_elem = extract_html(elementor, Some("https://example.test/post")).unwrap();
+        assert_eq!(d_elem.metadata["published"], "2024-02-09");
+        assert!(
+            !d_elem.metadata.contains_key("author"),
+            "Elementor author exclusion must stay intact: {:?}",
+            d_elem.metadata.get("author")
+        );
+
+        // 2. Bounded DOM date-class collection (standard + CSS module + multi-date + deadline guard).
+        let dom_dates = r#"<!DOCTYPE html><html><head><title>Article</title></head>
+            <body><main>
+                <p class="date">Applications close on July 8, 2025.</p>
+                <div class="post-date">December 3, 2025. Updated: December 7, 2025</div>
+                <p>Body prose.</p>
+            </main></body></html>"#;
+        let d_cls = extract_html(dom_dates, None).unwrap();
+        assert_eq!(d_cls.metadata["published"], "2025-12-03");
+        assert_eq!(d_cls.metadata["modified"], "2025-12-07");
+
+        let css_mod = r#"<!DOCTYPE html><html><head><title>Article</title></head>
+            <body><main><article>
+                <h1>Article</h1>
+                <p class="ForefrontArticle_date__0aODL">07 April 2026</p>
+                <p>Body prose.</p>
+            </article></main></body></html>"#;
+        assert_eq!(
+            extract_html(css_mod, None).unwrap().metadata["published"],
+            "2026-04-07"
+        );
+
+        // 3. Forum header <time> beats reply itemprop="datePublished" (wcxb:5073).
+        let forum = r#"<!DOCTYPE html><html><head><title>Thread</title></head><body>
+            <div class="p-body-header">
+                <h1>Sailing Notes</h1>
+                <time datetime="2022-10-25T14:50:15-0700">Oct 25, 2022</time>
+            </div>
+            <article class="message message--post js-post">
+                <time itemprop="datePublished" datetime="2022-10-26T08:18:40-0700">Oct 26, 2022</time>
+                <p>Reply content here.</p>
+            </article>
+        </body></html>"#;
+        let d_forum =
+            extract_html(forum, Some("https://forum.example.test/threads/1/page-3")).unwrap();
+        assert_eq!(d_forum.metadata["published"], "2022-10-25T14:50:15-0700");
+
+        // 4. Locale-aware DD/MM/YYYY slash-date disambiguation.
+        for (lang, expected) in [
+            ("en-GB", "2026-03-12"),
+            ("en-AU", "2026-03-12"),
+            ("en-NZ", "2026-03-12"),
+            ("en-IE", "2026-03-12"),
+            ("fr", "2026-03-12"),
+            ("de-DE", "2026-03-12"),
+            ("es", "2026-03-12"),
+            ("it", "2026-03-12"),
+            ("pt-BR", "2026-03-12"),
+            ("nl", "2026-03-12"),
+            ("en-US", "2026-12-03"),
+            ("en", "2026-12-03"),
+        ] {
+            let html = format!(
+                r#"<!DOCTYPE html><html lang="{lang}"><head><title>News</title></head>
+                <body><main><span class="post-date">12/03/2026</span><p>Body</p></main></body></html>"#
+            );
+            let doc = extract_html(&html, None).unwrap();
+            assert_eq!(
+                doc.metadata.get("published").and_then(Value::as_str),
+                Some(expected),
+                "lang `{lang}`"
+            );
+        }
+
+        // 5. URL path date last-resort fallback (never query params or numeric IDs).
+        let bare_body = "<!DOCTYPE html><html><head><title>Story</title></head><body><p>Body prose.</p></body></html>";
+        assert_eq!(
+            extract_html(
+                bare_body,
+                Some("https://example.test/story/news/2018/01/23/headline/12345/")
+            )
+            .unwrap()
+            .metadata["published"],
+            "2018-01-23"
+        );
+        assert_eq!(
+            extract_html(
+                bare_body,
+                Some("https://example.test/blog/2025-04-15-launch-notes")
+            )
+            .unwrap()
+            .metadata["published"],
+            "2025-04-15"
+        );
+        assert!(
+            !extract_html(
+                bare_body,
+                Some("https://example.test/article?date=2025-04-15")
+            )
+            .unwrap()
+            .metadata
+            .contains_key("published")
+        );
+        assert!(
+            !extract_html(bare_body, Some("https://example.test/items/20250415"))
+                .unwrap()
+                .metadata
+                .contains_key("published")
+        );
+    }
+
+    #[test]
+    fn target3_title_consensus_tight_dash_brand_guard_and_site_fallback() {
+        // 6a. h1 == og:title consensus beats SEO-stuffed <title>.
+        let consensus = r#"<!DOCTYPE html><html><head>
+            <title>The Best Cheap Laptops Under $500 for 2026 | Wirecutter</title>
+            <meta property="og:title" content="The Best Cheap Laptops Under $500">
+        </head><body><main>
+            <h1>The Best Cheap Laptops Under $500</h1>
+            <p>Review body.</p>
+        </main></body></html>"#;
+        let d_cons =
+            extract_html(consensus, Some("https://wirecutter.example.test/laptops")).unwrap();
+        assert_eq!(
+            d_cons.metadata["title"],
+            "The Best Cheap Laptops Under $500"
+        );
+        assert_eq!(d_cons.metadata["site"], "Wirecutter");
+
+        // 6b. Tight en/em-dash separator (`\S[–—]\s+`).
+        let tight_dash = r#"<!DOCTYPE html><html><head>
+            <title>Lodge Cast Iron– Shop in the Kitchen</title>
+        </head><body><main>
+            <h1>Lodge Cast Iron</h1>
+            <p>Cast iron skillet review.</p>
+        </main></body></html>"#;
+        let d_dash = extract_html(tight_dash, Some("https://shopinthekitchen.com/lodge")).unwrap();
+        assert_eq!(d_dash.metadata["title"], "Lodge Cast Iron");
+        assert_eq!(d_dash.metadata["site"], "Shop in the Kitchen");
+
+        // 6c. Brand-token guard rejects `!` and `?` endings.
+        assert_eq!(
+            clean_title(
+                "Lupita Nyong'o's $150K Pearl Oscar Dress -- STOLEN!!!",
+                None
+            )
+            .as_deref(),
+            Some("Lupita Nyong'o's $150K Pearl Oscar Dress -- STOLEN!!!")
+        );
+        assert_eq!(
+            clean_title("Will Rust Replace C++ — Really?", None).as_deref(),
+            Some("Will Rust Replace C++ — Really?")
+        );
+
+        // 7. Site fallback: stripped title suffix and RSS/Atom alternate link, never author.
+        let suffix_site = r#"<!DOCTYPE html><html><head>
+            <title>Firewall Architecture - Socket Blog</title>
+        </head><body><main><p>Body prose.</p></main></body></html>"#;
+        let d_suf = extract_html(suffix_site, None).unwrap();
+        assert_eq!(d_suf.metadata["title"], "Firewall Architecture");
+        assert_eq!(d_suf.metadata["site"], "Socket Blog");
+
+        let rss_site = r#"<!DOCTYPE html><html><head>
+            <title>Zero Emissions Computing</title>
+            <link rel="alternate" type="application/rss+xml" title="Comments Feed" href="/comments/feed/">
+            <link rel="alternate" type="application/rss+xml" title="12 Grams of Carbon" href="/feed.xml">
+        </head><body><main><p>Body prose.</p></main></body></html>"#;
+        let d_rss = extract_html(rss_site, Some("https://carbon.example.test/post")).unwrap();
+        assert_eq!(d_rss.metadata["site"], "12 Grams of Carbon");
+
+        let author_never_site = r#"<!DOCTYPE html><html><head>
+            <title>Standalone Note</title>
+            <meta name="author" content="Jane Smith">
+        </head><body><main><p>Body prose.</p></main></body></html>"#;
+        let d_auth = extract_html(author_never_site, Some("https://notes.example.test/1")).unwrap();
+        assert_eq!(d_auth.metadata["author"], "Jane Smith");
+        assert!(!d_auth.metadata.contains_key("site"));
     }
 }

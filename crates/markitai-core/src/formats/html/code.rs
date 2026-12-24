@@ -581,6 +581,15 @@ fn sphinx_highlight_language(raw: &str) -> Option<String> {
     }
 }
 
+fn is_code_or_highlighter_element(element: ElementRef<'_>) -> bool {
+    matches!(element.value().name(), "pre" | "code")
+        || explicit_wrapper(element)
+        || code_mirror(element)
+        || blob_table(element)
+        || hljs_ln_table(element)
+        || writerside_block(element)
+}
+
 fn language_attribute(element: ElementRef<'_>) -> Option<String> {
     for key in [
         "data-code-block-lang",
@@ -592,12 +601,21 @@ fn language_attribute(element: ElementRef<'_>) -> Option<String> {
             return Some(value);
         }
     }
+    // `lang-*` on a generic non-code wrapper (e.g. `<div class="lang-cs">` for
+    // a Czech page container or `<div class="lang-de">`) is usually a BCP-47
+    // document locale class, not a syntax-highlighter tag. Only accept `lang-*`
+    // directly on `<code>`/`<pre>` or confirmed highlighter wrappers.
+    let allow_lang_prefix = is_code_or_highlighter_element(element);
     for class in element.value().classes() {
         // MediaWiki's SyntaxHighlight writes `mw-highlight-lang-rust` on the
         // wrapper around the `pre`.
         if let Some(value) = class
             .strip_prefix("language-")
-            .or_else(|| class.strip_prefix("lang-"))
+            .or_else(|| {
+                allow_lang_prefix
+                    .then(|| class.strip_prefix("lang-"))
+                    .flatten()
+            })
             .or_else(|| class.strip_prefix("mw-highlight-lang-"))
             .and_then(safe_language)
         {
@@ -1062,14 +1080,20 @@ fn row(element: ElementRef<'_>) -> bool {
                 .child_elements()
                 .any(|child| has_class(child, "CodeMirror-line")))
 }
-fn text_content(element: ElementRef<'_>, output: &mut String, depth: usize) -> Result<()> {
-    line_text(element, output, depth, false)
+fn text_content(
+    element: ElementRef<'_>,
+    output: &mut String,
+    depth: usize,
+    block_lines: bool,
+) -> Result<()> {
+    line_text(element, output, depth, false, block_lines)
 }
 fn line_text(
     element: ElementRef<'_>,
     output: &mut String,
     depth: usize,
     in_line: bool,
+    block_lines: bool,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(Error::Conversion(
@@ -1084,6 +1108,13 @@ fn line_text(
         return Ok(());
     }
     let skip = paired_gutter(element);
+    let has_block_child = block_lines
+        && element.child_elements().any(|child| {
+            Some(child) != skip
+                && !excluded_in(child, in_line)
+                && !isolated_header(child)
+                && matches!(child.value().name(), "div" | "p")
+        });
     let mut saw_row = false;
     let mut previous_ends_line = false;
     let mut gap_has_line = false;
@@ -1092,7 +1123,8 @@ fn line_text(
             if Some(child) == skip || excluded_in(child, in_line) || isolated_header(child) {
                 continue;
             }
-            if row(child) {
+            let is_block_line = block_lines && matches!(child.value().name(), "div" | "p");
+            if row(child) || is_block_line {
                 let mut text = String::new();
                 // A sole BR in an editable CodeMirror line is a cursor placeholder.
                 let placeholder = has_class(child, "cm-line")
@@ -1103,7 +1135,7 @@ fn line_text(
                         .is_some_and(|v| v.value().name() == "br")
                     && child.text().all(|text| text.is_empty());
                 if !placeholder {
-                    line_text(child, &mut text, depth + 1, true)?;
+                    line_text(child, &mut text, depth + 1, true, block_lines)?;
                 }
                 if saw_row && !previous_ends_line && !gap_has_line {
                     output.push('\n');
@@ -1114,23 +1146,34 @@ fn line_text(
                 gap_has_line = false;
             } else {
                 let start = output.len();
-                line_text(child, output, depth + 1, in_line)?;
+                line_text(child, output, depth + 1, in_line, block_lines)?;
                 if output[start..].contains('\n') {
                     gap_has_line = true;
                 }
             }
         } else if let Node::Text(text) = child.value() {
             // Text directly in a table's structure is the markup's layout,
-            // which a browser does not draw.
-            if matches!(
+            // which a browser does not draw. Likewise, whitespace-only text
+            // nodes directly between block-level line children (`<div>`/`<p>`)
+            // inside a Writerside container are HTML formatting, not code
+            // indentation belonging to the following line.
+            if (matches!(
                 element.value().name(),
                 "table" | "thead" | "tbody" | "tfoot" | "tr"
-            ) && text.trim().is_empty()
+            ) || has_block_child)
+                && text.trim().is_empty()
             {
                 continue;
             }
+            if has_block_child && saw_row && !previous_ends_line && !gap_has_line {
+                output.push('\n');
+            }
             output.push_str(text);
-            if text.contains('\n') {
+            if has_block_child {
+                saw_row = true;
+                previous_ends_line = text.ends_with('\n');
+                gap_has_line = false;
+            } else if text.contains('\n') {
                 gap_has_line = true;
             }
         }
@@ -1166,27 +1209,50 @@ fn render_target(
             .take_while(|node| node.id() != root.id())
             .count()
     };
+    let is_writerside = writerside_block(root);
     let mut text = String::new();
-    text_content(content, &mut text, depth + skipped_depth)?;
-    if blob_table(root) || writerside_block(root) {
+    text_content(content, &mut text, depth + skipped_depth, is_writerside)?;
+    if blob_table(root) || is_writerside {
         text = excerpt_lines(text.trim_matches(|c| c == '\n' || c == '\r'));
     }
     Ok((text, code_language(root, scope)))
 }
 
+fn common_ascii_ws_prefix<'a>(a: &'a str, b: &str) -> &'a str {
+    let len = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    &a[..len]
+}
+
 /// A file excerpt's lines without the space the excerpt's cells add around
-/// them: trailing white space, and the indent every line shares.
+/// them: trailing ASCII whitespace, and the common leading ASCII indentation
+/// prefix shared by all non-empty lines. Multi-byte UTF-8 whitespace (such as
+/// U+3000 IDEOGRAPHIC SPACE) is never sliced mid-character or silently dropped.
 fn excerpt_lines(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches([' ', '\t', '\r']))
+        .collect();
     let indent = lines
         .iter()
         .filter(|line| !line.is_empty())
-        .map(|line| line.len() - line.trim_start().len())
-        .min()
-        .unwrap_or(0);
+        .map(|line| {
+            let len = line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            &line[..len]
+        })
+        .reduce(common_ascii_ws_prefix)
+        .unwrap_or("");
     lines
         .iter()
-        .map(|line| line.get(indent..).unwrap_or(""))
+        .map(|line| {
+            if line.is_empty() {
+                ""
+            } else {
+                line.strip_prefix(indent).unwrap_or(line)
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1889,5 +1955,97 @@ mod tests {
                 "{cls}"
             );
         }
+    }
+
+    #[test]
+    fn writerside_dedentation_preserves_multibyte_utf8_whitespace_and_div_line_breaks() {
+        // U+3000 IDEOGRAPHIC SPACE on the second line must never be sliced at a
+        // 1-byte ASCII offset and silently dropped.
+        let utf8_ws =
+            "<div class=\"code-block\" data-lang=\"python\"> x = 1\n\u{3000}return x</div>";
+        assert_eq!(text(utf8_ws, ".code-block"), " x = 1\n\u{3000}return x");
+        let full_utf8 =
+            super::super::extract_html(&format!("<main><article>{utf8_ws}</article></main>"), None)
+                .unwrap();
+        assert!(
+            full_utf8
+                .markdown
+                .contains("```python\n x = 1\n\u{3000}return x\n```"),
+            "{}",
+            full_utf8.markdown
+        );
+
+        // Shared leading ASCII indentation is still stripped safely before U+3000.
+        let shared_ascii =
+            "<div class=\"code-block\" data-lang=\"python\">  x = 1\n  \u{3000}return x</div>";
+        assert_eq!(text(shared_ascii, ".code-block"), "x = 1\n\u{3000}return x");
+
+        // Mixed tabs and spaces do not strip mismatched indentation.
+        assert_eq!(excerpt_lines("\tfoo\n    bar"), "\tfoo\n    bar");
+        assert_eq!(excerpt_lines("\t\tfoo\n\tbar"), "\tfoo\nbar");
+
+        // Direct `<div>` line children inside Writerside emit line breaks instead
+        // of concatenating onto a single line.
+        let div_lines = "<div class=\"code-block\" data-lang=\"python\"><div>if x:</div><div>    f()</div></div>";
+        assert_eq!(text(div_lines, ".code-block"), "if x:\n    f()");
+        let full_divs = super::super::extract_html(
+            &format!("<main><article>{div_lines}</article></main>"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            full_divs
+                .markdown
+                .contains("```python\nif x:\n    f()\n```"),
+            "{}",
+            full_divs.markdown
+        );
+
+        // Pretty-printed `<div>` line children with syntax spans and empty blank
+        // lines preserve exact code indentation and blank lines.
+        let pretty_divs = "<div class=\"code-block\" data-lang=\"python\">\n  <div><span>if</span> x:</div>\n  <div></div>\n  <div>    f()</div>\n</div>";
+        assert_eq!(text(pretty_divs, ".code-block"), "if x:\n\n    f()");
+    }
+
+    #[test]
+    fn bcp47_locale_classes_on_non_code_wrappers_do_not_tag_code_blocks() {
+        // Czech (`lang-cs`), German (`lang-de`), Japanese (`lang-ja`), etc. on
+        // ordinary page containers must not label inner code as C# or another language.
+        for locale in [
+            "lang-cs", "lang-de", "lang-fr", "lang-es", "lang-ja", "lang-zh", "lang-en",
+        ] {
+            let html = format!(
+                r#"<html><body><main><div class="{locale}"><pre><code>ls -la</code></pre></div></main></body></html>"#
+            );
+            let doc = super::super::extract_html(&html, None).unwrap();
+            assert!(
+                doc.markdown.contains("```\nls -la\n```"),
+                "locale={locale} md={}",
+                doc.markdown
+            );
+        }
+
+        // `lang-cs` directly on `<code>`, `<pre>`, or a confirmed highlighter wrapper still works.
+        assert_eq!(
+            code(
+                r#"<pre><code class="lang-cs">var x = 1;</code></pre>"#,
+                "pre"
+            ),
+            "<pre><code class=\"language-cs\">var x = 1;</code></pre>"
+        );
+        assert_eq!(
+            code(
+                r#"<pre class="lang-cs"><code>var x = 1;</code></pre>"#,
+                "pre"
+            ),
+            "<pre><code class=\"language-cs\">var x = 1;</code></pre>"
+        );
+        assert_eq!(
+            code(
+                r#"<div class="highlight lang-cs"><pre><code>var x = 1;</code></pre></div>"#,
+                ".highlight"
+            ),
+            "<pre><code class=\"language-cs\">var x = 1;</code></pre>"
+        );
     }
 }

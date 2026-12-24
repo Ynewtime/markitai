@@ -195,19 +195,27 @@ fn escape_link_destination(link: &str) -> Cow<'_, str> {
 }
 
 fn process_title(text: &str) -> String {
+    escape_title_text(text, '\n')
+}
+
+/// markitai: escape literal backslashes before double quotes so a title ending
+/// in `\` or containing `\"` cannot terminate a CommonMark double-quoted title
+/// and inject extra Markdown destinations. Splits on `\r` as well as `\n` so
+/// bare CR characters cannot create blank lines inside a title.
+pub(super) fn escape_title_text(text: &str, line_sep: char) -> String {
     let mut result = String::with_capacity(text.len());
     let mut wrote_any = false;
 
-    for line in text.lines() {
+    for line in text.split(['\n', '\r']) {
         let line = line.trim_document_whitespace();
         if line.is_empty() {
             continue;
         }
         if wrote_any {
-            result.push('\n');
+            result.push(line_sep);
         }
         for ch in line.chars() {
-            if ch == '"' {
+            if matches!(ch, '\\' | '"') {
                 result.push('\\');
             }
             result.push(ch);
@@ -216,4 +224,61 @@ fn process_title(text: &str) -> String {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        HtmlToMarkdown,
+        options::{LinkReferenceStyle, LinkStyle, Options},
+    };
+
+    #[test]
+    fn title_escapes_backslashes_before_quotes_in_inlined_and_referenced_links() {
+        let payload = r#"<a href="https://example.test/x" title="&#92;&quot;) [extra](https://evil.example) rest">example</a>"#;
+        assert_eq!(
+            crate::convert(payload).unwrap(),
+            r#"[example](https://example.test/x "\\\") [extra](https://evil.example) rest")"#,
+        );
+
+        let trailing = r#"<a href="https://example.test/x" title="ends with &#92;">example</a>"#;
+        assert_eq!(
+            crate::convert(trailing).unwrap(),
+            r#"[example](https://example.test/x "ends with \\")"#,
+        );
+
+        let multi = r#"<a href="https://example.test/x" title="a&#92;&#92;&quot;b">example</a>"#;
+        assert_eq!(
+            crate::convert(multi).unwrap(),
+            r#"[example](https://example.test/x "a\\\\\"b")"#,
+        );
+
+        for style in [
+            LinkReferenceStyle::Full,
+            LinkReferenceStyle::Collapsed,
+            LinkReferenceStyle::Shortcut,
+        ] {
+            let converter = HtmlToMarkdown::builder()
+                .options(Options {
+                    link_style: LinkStyle::Referenced,
+                    link_reference_style: style,
+                    ..Default::default()
+                })
+                .build();
+            let md = converter.convert(payload).unwrap();
+            assert!(
+                md.contains(
+                    r#": https://example.test/x "\\\") [extra](https://evil.example) rest""#
+                ),
+                "{md}"
+            );
+        }
+
+        // Bare carriage returns cannot inject blank lines inside a title.
+        let cr = r#"<a href="https://example.test/x" title="a&#13;&#13;b">example</a>"#;
+        assert_eq!(
+            crate::convert(cr).unwrap(),
+            "[example](https://example.test/x \"a\nb\")",
+        );
+    }
 }

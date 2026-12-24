@@ -9,6 +9,7 @@
 
 use scraper::{ElementRef, Node};
 use std::cell::{Cell, OnceCell};
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 /// What is kept of an element: whether it is hidden ([`super::is_hidden`]),
@@ -51,7 +52,7 @@ pub(super) struct Facts {
     cells: Vec<Cell<u8>>,
     /// Lazily populated IDs of `role="tabpanel"` elements whose controlling
     /// `role="tab"` has `aria-selected="false"` in a tablist with an active tab.
-    inactive_tabpanels: OnceCell<Vec<String>>,
+    inactive_tabpanels: OnceCell<HashSet<String>>,
     /// Lazily computed document-wide presence of any `<a hreflang="...">` link.
     /// Avoids walking every `<div>`/`<section>`/`<ul>` in `language_switcher` on
     /// the vast majority of pages that have zero `hreflang` links.
@@ -141,8 +142,8 @@ impl Facts {
     pub(super) fn is_inactive_tabpanel(&self, element: ElementRef<'_>, id: &str) -> bool {
         let ids = self.inactive_tabpanels.get_or_init(|| {
             let mut has_active = false;
-            let mut active = std::collections::HashSet::new();
-            let mut inactive = Vec::new();
+            let mut active = HashSet::new();
+            let mut inactive = HashSet::new();
             let Some(root) = ElementRef::wrap(element.tree().root())
                 .or_else(|| element.tree().root().children().find_map(ElementRef::wrap))
             else {
@@ -177,7 +178,7 @@ impl Facts {
                 } else if selected.is_some_and(|s| s.eq_ignore_ascii_case("false"))
                     && let Some(ctrl) = controls.filter(|c| !c.is_empty())
                 {
-                    inactive.push(ctrl.to_owned());
+                    inactive.insert(ctrl.to_owned());
                 }
             }
             if !has_active {
@@ -189,7 +190,7 @@ impl Facts {
             }
             inactive
         });
-        ids.iter().any(|candidate| candidate == id)
+        ids.contains(id)
     }
 
     /// Whether `fact` holds for `element`; `compute` says so the first time.
@@ -220,5 +221,44 @@ impl Facts {
     /// [`super::is_hidden`], kept.
     pub(super) fn hidden(&self, element: ElementRef<'_>) -> bool {
         self.remember(element, Fact::Hidden, || super::is_hidden(element))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scraper::Html;
+
+    #[test]
+    fn inactive_tabpanel_lookup_scales_in_constant_time_and_respects_active_tabs() {
+        let mut html = String::from(
+            r#"<html><body><button role="tab" aria-selected="true" aria-controls="active-panel">Active</button>
+            <button role="tab" aria-selected="false" aria-controls="active-panel">Dual</button>"#,
+        );
+        for i in 0..4000 {
+            html.push_str(&format!(
+                r#"<button role="tab" aria-selected="false" aria-controls="t{i}">Tab {i}</button>"#
+            ));
+        }
+        html.push_str("</body></html>");
+        let doc = Html::parse_document(&html);
+        let root = doc.root_element();
+        let facts = Facts::new(root);
+
+        assert!(!facts.is_inactive_tabpanel(root, "active-panel"));
+        assert!(facts.is_inactive_tabpanel(root, "t0"));
+        assert!(facts.is_inactive_tabpanel(root, "t3999"));
+        assert!(!facts.is_inactive_tabpanel(root, "missing"));
+
+        let start = std::time::Instant::now();
+        for i in 0..4000 {
+            let miss = format!("y{i}");
+            assert!(!facts.is_inactive_tabpanel(root, &miss));
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "4000 cached inactive tabpanel lookups took {:?}",
+            start.elapsed()
+        );
     }
 }

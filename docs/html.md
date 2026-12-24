@@ -59,7 +59,7 @@ Confirmed code blocks emit sanitized `<pre><code>` pairs with safe language clas
 
 ## HTML regression gates
 
-- **In-repo Tier 1 gates (`crates/markitai-core/tests/`):** Runs all 147 Turndown 7.2.5 and 18 `turndown-plugin-gfm` 1.0.2 conformance cases through `extract_html` (CommonMark/GFM AST equivalence via `pulldown-cmark`), 19 Turndown linear-time/ReDoS stress shapes (`html_perf_stress.rs`), and a 65-case SHA-256-locked synthetic structural & metadata CI gate (`html_structural_gate.rs`).
+- **In-repo Tier 1 gates (`crates/markitai-core/tests/`):** Runs all 147 Turndown 7.2.5 cases (133 strict AST matches, 5 lone-subheading input normalizations, 6 intentional improvements, 3 unsupported opt-in `preformattedCode` cases) and 18 `turndown-plugin-gfm` 1.0.2 cases (11 strict AST matches including column-alignment checks, 7 intentional divergences including headerless table rendering and `<th align>` normalization) through `extract_html` (`html_turndown_conformance.rs`), 19 Turndown bench shapes + 7 adversarial linear-time N-vs-2N scaling & output-budget gates (`html_perf_stress.rs`), and an 82-case SHA-256-locked synthetic structural & metadata CI gate with `<512 B` vs `>=512 B` prefilter parity checks (`html_structural_gate.rs`).
 - **External real-world benchmarks:** Multi-genre corpora containing third-party web snapshots (WebMainBench, WCXB, Defuddle fixtures, Readability test-pages, ScrapingHub AEB) stay strictly under gitignored `.local/` with pinned revisions and SHA-256 manifests.
 
 ## Streamed HTML
@@ -67,7 +67,7 @@ Confirmed code blocks emit sanitized `<pre><code>` pairs with safe language clas
 Full HTML pages restore selected React Fizz transport containers (`$RC("B:0","S:0")`, `$RS("S:1","P:1")`) in place without running JavaScript:
 
 - **Explicit instructions:** Top-level `$RC`/`$RS` calls in inline scripts with unique `B:`/`S:`/`P:` hex IDs (1–16 digits), empty target templates, balanced `<!--$?-->`/`<!--/$-->` markers, and non-inert transport sources.
-- **Script-stripped snapshot fallback:** Activates only when zero executable scripts/boundary markers remain, visible text is `<= 80` units, and a single hidden article-semantic transport segment (`article`, `main`, `postBody`, `article-body`, etc.) has `>= 200` units (`>= 4×` visible) and `>= 3` paragraphs, tracing cleanly to the visible DOM within 16 hops.
+- **Script-stripped snapshot fallback:** Activates when zero executable scripts/boundary markers remain, visible semantic text is `< 120` units, and a single hidden transport segment dominates visible text (`>= 3×` visible) with either semantic article prose (`>= 200` units, `>= 3` paragraphs), structured heading + prose/lists (`>= 150` units), or a semantic `<main>`/`<article>` placeholder ancestor (`>= 150` units), matching exact `B:`/`P:` suffixes first or a unique top-level `B:*` placeholder within 16 hops.
 - **Bounds:** `200,000` DOM nodes, `512` transport IDs, `2 MiB` inline script text, `256` instructions, `128` element depth. Over-limit pages keep the original DOM.
 
 ## CSS resources

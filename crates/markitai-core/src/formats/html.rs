@@ -886,7 +886,9 @@ fn escaped_text(value: &str, output: &mut Out) {
 fn hidden_inline_style(style: &str) -> bool {
     // Parse declaration boundaries before inspecting property names. Semicolons
     // inside strings, comments or function/block values are not separators.
-    fn record(declaration: &str, properties: &mut [Option<(bool, bool)>; 2]) {
+    // Slots: 0=display, 1=visibility, 2=position (fixed|absolute),
+    // 3=left (<= -1000px), 4=top (<= -1000px).
+    fn record(declaration: &str, properties: &mut [Option<(bool, bool)>; 5]) {
         let Some((property, value)) = declaration.split_once(':') else {
             return;
         };
@@ -895,6 +897,12 @@ fn hidden_inline_style(style: &str) -> bool {
             0
         } else if property.eq_ignore_ascii_case("visibility") {
             1
+        } else if property.eq_ignore_ascii_case("position") {
+            2
+        } else if property.eq_ignore_ascii_case("left") {
+            3
+        } else if property.eq_ignore_ascii_case("top") {
+            4
         } else {
             return;
         };
@@ -908,7 +916,7 @@ fn hidden_inline_style(style: &str) -> bool {
         // stylesheets belong to a browser's computed-style model.
         let keyword = value.to_ascii_lowercase();
         let hidden = match (index, keyword.as_str()) {
-            (0, "none") | (1, "hidden" | "collapse") => true,
+            (0, "none") | (1, "hidden" | "collapse") | (2, "fixed" | "absolute") => true,
             (
                 0,
                 "block" | "inline" | "inline-block" | "flow-root" | "flex" | "inline-flex" | "grid"
@@ -917,7 +925,29 @@ fn hidden_inline_style(style: &str) -> bool {
                 | "table-header-group" | "table-footer-group" | "list-item" | "contents",
             )
             | (1, "visible")
+            | (2, "static" | "relative" | "sticky")
+            | (3 | 4, "auto" | "0")
             | (_, "initial" | "inherit" | "unset" | "revert" | "revert-layer") => false,
+            (3 | 4, raw) => {
+                if let Some(px) = raw.strip_suffix("px")
+                    && let Ok(n) = px.trim().parse::<f64>()
+                    && n.is_finite()
+                {
+                    n <= -1000.0
+                } else if [
+                    "%", "em", "rem", "vw", "vh", "pt", "cm", "mm", "in", "ch", "ex",
+                ]
+                .iter()
+                .any(|unit| {
+                    raw.strip_suffix(unit)
+                        .and_then(|num| num.trim().parse::<f64>().ok())
+                        .is_some_and(f64::is_finite)
+                }) {
+                    false
+                } else {
+                    return;
+                }
+            }
             _ => return,
         };
         if properties[index].is_none_or(|(_, previous_important)| important || !previous_important)
@@ -926,7 +956,7 @@ fn hidden_inline_style(style: &str) -> bool {
         }
     }
 
-    let mut properties = [None; 2];
+    let mut properties = [None; 5];
     let mut declaration = String::new();
     let mut quote = None;
     let mut nesting = 0usize;
@@ -977,7 +1007,11 @@ fn hidden_inline_style(style: &str) -> bool {
     if quote.is_none() && nesting == 0 {
         record(&declaration, &mut properties);
     }
-    properties.into_iter().flatten().any(|(hidden, _)| hidden)
+    properties[0].is_some_and(|(hidden, _)| hidden)
+        || properties[1].is_some_and(|(hidden, _)| hidden)
+        || (properties[2].is_some_and(|(fixed_or_abs, _)| fixed_or_abs)
+            && (properties[3].is_some_and(|(offscreen, _)| offscreen)
+                || properties[4].is_some_and(|(offscreen, _)| offscreen)))
 }
 
 fn is_hidden(element: ElementRef<'_>) -> bool {
@@ -2768,8 +2802,16 @@ fn serialize_clean(
     let value = element.value();
     let name = value.name();
     let has_attrs = !value.attrs.is_empty();
-    // As in the reference, callouts are canonicalized before hidden and chrome
-    // removal: a collapsed body is content; hidden elements inside it are not.
+    if (notes.facts.hidden(element)
+        || (notes.prune_chrome && article::excluded(notes.facts, element))
+        || (notes.wikipedia && sites::publishers::is_wikipedia_chrome(element)))
+        && !(definition && depth == 0)
+    {
+        return Ok(());
+    }
+    // Callouts are canonicalized only for visible, non-excluded elements; a
+    // collapsed body (`callout.content`) stays content while hidden elements
+    // inside it are dropped when its children are serialized.
     let callout = if name == "aside"
         || (has_attrs && matches!(name, "div" | "blockquote" | "section" | "details"))
     {
@@ -2777,14 +2819,6 @@ fn serialize_clean(
     } else {
         None
     };
-    if callout.is_none()
-        && (notes.facts.hidden(element)
-            || (notes.prune_chrome && article::excluded(notes.facts, element))
-            || (notes.wikipedia && sites::publishers::is_wikipedia_chrome(element)))
-        && !(definition && depth == 0)
-    {
-        return Ok(());
-    }
     if (has_attrs || name == "summary") && callouts::replaced_title(element) {
         return Ok(());
     }
@@ -2911,9 +2945,10 @@ fn serialize_clean(
                 return Ok(());
             }
             Ok(None) => {}
-            // A formula nested past the MathML limit keeps its text.
+            // A formula nested past the MathML/budget limit or with malformed
+            // structure keeps bounded visible text.
             Err(_) => {
-                escaped_text(&flat_text(element), output);
+                escaped_text(&math::fallback_visible_text(element), output);
                 FLATTENED.with(|flattened| flattened.set(true));
                 return Ok(());
             }
@@ -5490,7 +5525,15 @@ fn render_cleaned(write: &dyn Fn(&mut Out) -> Result<()>) -> Result<String> {
     hoist_edge_breaks(&mut document);
     let rendered = converter().tree_to_markdown(document.tree.root());
     let cleaned = without_controls(rendered.trim());
-    Ok(math::separate_bang_before_image(&cleaned).into_owned())
+    let has_img = document
+        .tree
+        .values()
+        .any(|node| matches!(node, scraper::Node::Element(el) if el.name() == "img"));
+    if has_img {
+        Ok(math::separate_bang_before_image(&cleaned).into_owned())
+    } else {
+        Ok(cleaned.into_owned())
+    }
 }
 
 /// Text with the control characters a page's text may carry cleaned outside
@@ -7132,47 +7175,80 @@ fn looks_like_prose(markdown: &str) -> bool {
     sentences >= 2 && link_chars * 2 < total_chars
 }
 
-/// Decode common HTML entities found inside JSON-LD `articleBody` strings.
-fn decode_basic_entities(input: &str) -> String {
-    if !input.contains('&') {
-        return input.to_owned();
+/// Escape literal plain text so untrusted schema strings serialize as inert
+/// CommonMark/GFM text without injecting raw HTML, links, headings, or lists.
+fn escape_markdown_literal(text: &str, escape_block_prefix: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let ordered_punct_pos = if escape_block_prefix {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits)
+            && matches!(bytes.get(digits), Some(b'.' | b')'))
+            && bytes
+                .get(digits + 1)
+                .is_none_or(|b| b.is_ascii_whitespace())
+        {
+            Some(digits)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    for (idx, ch) in text.char_indices() {
+        let at_start = idx == 0;
+        let need_escape = match ch {
+            '\\' | '<' | '>' | '[' | ']' | '`' | '*' | '_' | '~' | '|' | '$' => true,
+            '#' => at_start || text[..idx].ends_with(char::is_whitespace),
+            '-' | '+' | '=' if escape_block_prefix && at_start => true,
+            '.' | ')' if ordered_punct_pos == Some(idx) => true,
+            _ => false,
+        };
+        if need_escape {
+            out.push('\\');
+        }
+        out.push(ch);
     }
-    input
-        .replace("&nbsp;", " ")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    out
 }
 
-/// Format plain JSON-LD `articleBody` text into clean Markdown paragraphs.
+/// Format plain JSON-LD `articleBody` text into clean, escaped Markdown paragraphs.
 fn format_schema_body(schema_text: &str, title: Option<&str>) -> String {
-    let decoded = decode_basic_entities(schema_text);
+    let decoded = metadata::unescape_html_entities(schema_text);
     let mut out = String::new();
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
-        out.push_str("# ");
-        out.push_str(t);
-        out.push_str("\n\n");
-    }
-    let mut first = true;
-    for block in decoded.split("\n\n") {
-        let cleaned = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if cleaned.is_empty() {
-            continue;
-        }
-        if !first {
+        let single_line = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !single_line.is_empty() {
+            out.push_str("# ");
+            out.push_str(&escape_markdown_literal(&single_line, false));
             out.push_str("\n\n");
         }
-        first = false;
-        out.push_str(&cleaned);
     }
+    let mut first = true;
+    let mut paragraph = String::new();
+    let flush = |out: &mut String, paragraph: &mut String, first: &mut bool| {
+        if paragraph.is_empty() {
+            return;
+        }
+        if !*first {
+            out.push_str("\n\n");
+        }
+        *first = false;
+        out.push_str(&escape_markdown_literal(paragraph, true));
+        paragraph.clear();
+    };
+    for line in decoded.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(&mut out, &mut paragraph, &mut first);
+        } else {
+            if !paragraph.is_empty() {
+                paragraph.push(' ');
+            }
+            paragraph.push_str(trimmed);
+        }
+    }
+    flush(&mut out, &mut paragraph, &mut first);
     out
 }
 

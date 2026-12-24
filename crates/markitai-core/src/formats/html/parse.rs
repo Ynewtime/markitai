@@ -46,7 +46,7 @@ pub(crate) fn document(source: &str) -> Html {
     )
 }
 
-/// `source` as a document for Markdown extraction: runs the lossless SIMD
+/// `source` as a document for Markdown extraction: runs the SIMD extraction
 /// pre-filter to strip `<style>` sheets, ordinary HTML comments, pure-icon
 /// `<svg>` internals, TeX-annotated `<math>` presentation trees, and non-data
 /// executable `<script>` bodies before `html5ever` tokenization.
@@ -74,15 +74,86 @@ fn starts_with_tag_ci(bytes: &[u8], tag: &[u8]) -> bool {
         && is_tag_delim(bytes[tag.len()])
 }
 
+/// Scan from after a tag's name (`start`, pointing at whitespace, `/`, or `>`)
+/// to its closing `>`, following HTML5 attribute-value quoting rules so `>`
+/// inside quoted attribute values (e.g. `</style x=">TAG">`) never prematurely
+/// terminates the tag.
+#[inline]
+fn find_tag_end_from(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let len = bytes.len();
+    while i < len {
+        // Before attribute name: skip ASCII whitespace and `/`.
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+        if bytes[i] == b'>' {
+            return Some(i);
+        }
+        // Per HTML5, the first character of an attribute name is always part of
+        // the name (even `=` or a stray quote), ending at whitespace, `/`, `>`, or `=`.
+        i += 1;
+        while i < len && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'/' | b'>' | b'=')
+        {
+            i += 1;
+        }
+        // After attribute name: skip ASCII whitespace.
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+        if bytes[i] != b'=' {
+            continue;
+        }
+        // Before attribute value: skip `=` and ASCII whitespace.
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let val_start = i + 1;
+            let q_limit = (val_start + 24).min(len);
+            let mut q = val_start;
+            while q < q_limit && bytes[q] != b {
+                q += 1;
+            }
+            if q < q_limit {
+                i = q + 1;
+            } else {
+                let end_rel = memchr(b, &bytes[q..])?;
+                i = q + end_rel + 1;
+            }
+        } else if b == b'>' {
+            return Some(i);
+        } else {
+            // Unquoted attribute value: advance until ASCII whitespace or `>`
+            // so `="` inside an unquoted value cannot start a quoted string.
+            i += 1;
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
 /// Find the closing `>` of an opening tag starting at `start` (pointing at `<`),
-/// following HTML5 attribute-value quoting rules using SIMD `memchr2`/`memchr`:
-/// quotes only start immediately after `=` (plus optional ASCII whitespace), so
-/// stray quotes such as `<style type="text/css"">` never swallow the document.
+/// following HTML5 attribute-value quoting rules: quotes only start immediately
+/// after `=` (plus optional ASCII whitespace), so stray quotes such as
+/// `<style type="text/css"">` never swallow the document.
 #[inline]
 fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     // Fast path: skip the tag name inline. Most HTML tags (`<p>`, `<b>`, `<li>`,
-    // `<div>`, `<td>`, `<tr>`, `<h2>`, `<br/>`) carry no attributes at all, so
-    // returning immediately avoids `memchr2` call setup across the whole tail.
+    // `<div>`, `<td>`, `<tr>`, `<h2>`, `<br/>`) carry no attributes at all.
     let mut i = start + 1;
     while i < bytes.len() {
         let b = bytes[i];
@@ -101,54 +172,7 @@ fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
         }
         i += 1;
     }
-    while i < bytes.len() {
-        // Inline fast scan for short attribute names (`href=`, `class=`, `id=`,
-        // `style=`) and closing `>` before invoking `memchr2` SIMD setup.
-        let inline_limit = (i + 24).min(bytes.len());
-        let mut at = i;
-        while at < inline_limit && bytes[at] != b'>' && bytes[at] != b'=' {
-            at += 1;
-        }
-        if at == inline_limit {
-            let rel = memchr::memchr2(b'>', b'=', &bytes[at..])?;
-            at += rel;
-        }
-        if bytes[at] == b'>' {
-            return Some(at);
-        }
-        // Found `=`: skip optional ASCII whitespace, then if quoted jump to the closing quote.
-        let mut j = at + 1;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= bytes.len() {
-            return None;
-        }
-        let b = bytes[j];
-        if b == b'"' || b == b'\'' {
-            let val_start = j + 1;
-            let q_limit = (val_start + 24).min(bytes.len());
-            let mut q = val_start;
-            while q < q_limit && bytes[q] != b {
-                q += 1;
-            }
-            if q < q_limit {
-                i = q + 1;
-            } else {
-                let end_rel = memchr(b, &bytes[q..])?;
-                i = q + end_rel + 1;
-            }
-        } else {
-            // Unquoted attribute value: advance until ASCII whitespace or `>`
-            // so `="` inside an unquoted value cannot start a quoted string.
-            let mut k = j;
-            while k < bytes.len() && !bytes[k].is_ascii_whitespace() && bytes[k] != b'>' {
-                k += 1;
-            }
-            i = k;
-        }
-    }
-    None
+    find_tag_end_from(bytes, i)
 }
 
 /// Find the end of an HTML5 comment starting at `lt` (where `bytes[lt..lt+4] == b"<!--"`).
@@ -243,8 +267,8 @@ fn find_script_end(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
                 if delim == b'>' {
                     return Some((at, after_name + 1));
                 }
-                if let Some(gt) = memchr(b'>', &bytes[after_name..]) {
-                    return Some((at, after_name + gt + 1));
+                if let Some(gt) = find_tag_end_from(bytes, after_name) {
+                    return Some((at, gt + 1));
                 }
                 return None;
             }
@@ -271,8 +295,8 @@ fn find_closing_tag_ci(bytes: &[u8], from: usize, tag: &[u8]) -> Option<(usize, 
                 return Some((lt, after_name + 1));
             }
             if bytes[after_name].is_ascii_whitespace() || bytes[after_name] == b'/' {
-                if let Some(gt) = memchr(b'>', &bytes[after_name..]) {
-                    return Some((lt, after_name + gt + 1));
+                if let Some(gt) = find_tag_end_from(bytes, after_name) {
+                    return Some((lt, gt + 1));
                 }
                 return None;
             }
@@ -316,6 +340,11 @@ fn math_has_trustworthy_alttext(open_tag: &[u8], inner: &[u8]) -> bool {
     let Some(val) = extract_attr_value(open_tag, b"alttext") else {
         return false;
     };
+    // Defer entity-encoded `alttext` (e.g. `a&#47;b`) to `html5ever` so raw `&`
+    // never tricks `is_trustworthy_latex_attribute` into accepting flat text.
+    if memchr(b'&', val).is_some() {
+        return false;
+    }
     let Ok(text) = std::str::from_utf8(val) else {
         return false;
     };
@@ -333,31 +362,91 @@ fn math_has_trustworthy_alttext(open_tag: &[u8], inner: &[u8]) -> bool {
     super::math::is_trustworthy_latex_attribute(text, has_complex)
 }
 
+enum TexAnnotation<'a> {
+    Found(&'a [u8]),
+    /// Entity-encoded `encoding`, unclosed `<annotation>`, nested markup, or
+    /// entity-only body: defer the whole `<math>` element to `html5ever` rather
+    /// than falling through to `alttext` or rescans.
+    Ambiguous,
+    None,
+}
+
+/// Whether `body` contains at least one non-whitespace byte outside HTML
+/// character references (`&...;`). Ensures entity-only bodies like `&nbsp;`
+/// defer to `html5ever` while preserving real TeX bodies containing `&amp;`.
+fn has_visible_non_entity_byte(body: &[u8]) -> bool {
+    let mut i = 0;
+    while i < body.len() {
+        let b = body[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'&'
+            && let Some(semi) = memchr(b';', &body[i + 1..body.len().min(i + 34)])
+            && semi > 0
+            && body[i + 1..i + 1 + semi]
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || *c == b'#')
+        {
+            i = i + 1 + semi + 1;
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// Extract the `<annotation encoding="application/x-tex">...</annotation>` slice
-/// from a `<math>` inner body if present and plain text (no nested `<`).
+/// from a `<math>` inner body if present and unambiguous (strictly O(N)).
 /// Matches the exact encoding allowlist checked by `math_expression` in `html.rs`.
-fn extract_tex_annotation(inner: &[u8]) -> Option<&[u8]> {
+fn extract_tex_annotation(inner: &[u8]) -> TexAnnotation<'_> {
     let mut pos = 0;
+    let mut cached_close: Option<(usize, usize)> = None;
     while pos + 12 < inner.len() {
-        let rel = memchr(b'<', &inner[pos..])?;
+        let Some(rel) = memchr(b'<', &inner[pos..]) else {
+            return TexAnnotation::None;
+        };
         let lt = pos + rel;
         if starts_with_tag_ci(&inner[lt + 1..], b"annotation") {
-            let gt = find_tag_end(inner, lt)?;
+            let Some(gt) = find_tag_end(inner, lt) else {
+                return TexAnnotation::Ambiguous;
+            };
             let open = &inner[lt..=gt];
-            let is_tex = extract_attr_value(open, b"encoding")
-                .map(|enc| enc.trim_ascii())
-                .is_some_and(|enc| {
-                    enc.eq_ignore_ascii_case(b"application/x-tex")
-                        || enc.eq_ignore_ascii_case(b"application/x-latex")
-                        || enc.eq_ignore_ascii_case(b"text/tex")
-                });
-            if is_tex
-                && let Some((close_start, close_end)) =
-                    find_closing_tag_ci(inner, gt + 1, b"annotation")
-            {
-                let body = &inner[gt + 1..close_start];
-                if body.iter().any(|b| !b.is_ascii_whitespace()) && memchr(b'<', body).is_none() {
-                    return Some(&inner[lt..close_end]);
+            if let Some(enc) = extract_attr_value(open, b"encoding").map(|enc| enc.trim_ascii()) {
+                if memchr(b'&', enc).is_some() {
+                    return TexAnnotation::Ambiguous;
+                }
+                let is_tex = enc.eq_ignore_ascii_case(b"application/x-tex")
+                    || enc.eq_ignore_ascii_case(b"application/x-latex")
+                    || enc.eq_ignore_ascii_case(b"text/tex");
+                if is_tex {
+                    let close = if let Some((cs, ce)) = cached_close
+                        && gt < cs
+                    {
+                        Some((cs, ce))
+                    } else {
+                        let found = find_closing_tag_ci(inner, gt + 1, b"annotation");
+                        cached_close = found;
+                        found
+                    };
+                    let Some((close_start, close_end)) = close else {
+                        // Unclosed `<annotation>`: bail immediately so repeated
+                        // unclosed `<annotation>` tags scan strictly in O(N).
+                        return TexAnnotation::Ambiguous;
+                    };
+                    let body = &inner[gt + 1..close_start];
+                    if memchr(b'<', body).is_some() {
+                        return TexAnnotation::Ambiguous;
+                    }
+                    if body.iter().any(|b| !b.is_ascii_whitespace()) {
+                        if memchr(b'&', body).is_some() && !has_visible_non_entity_byte(body) {
+                            return TexAnnotation::Ambiguous;
+                        }
+                        return TexAnnotation::Found(&inner[lt..close_end]);
+                    }
+                    pos = close_end;
+                    continue;
                 }
             }
             pos = gt + 1;
@@ -365,7 +454,7 @@ fn extract_tex_annotation(inner: &[u8]) -> Option<&[u8]> {
             pos = lt + 1;
         }
     }
-    None
+    TexAnnotation::None
 }
 
 enum BalancedClose {
@@ -412,10 +501,10 @@ fn find_balanced_closing_tag_ci(bytes: &[u8], after_open: usize, tag: &[u8]) -> 
                 let end_gt = if bytes[after_name] == b'>' {
                     after_name + 1
                 } else if bytes[after_name].is_ascii_whitespace() || bytes[after_name] == b'/' {
-                    let Some(gt_rel) = memchr(b'>', &bytes[after_name..]) else {
+                    let Some(gt) = find_tag_end_from(bytes, after_name) else {
                         return BalancedClose::Eof;
                     };
-                    after_name + gt_rel + 1
+                    gt + 1
                 } else {
                     pos = lt + 2;
                     continue;
@@ -501,6 +590,9 @@ fn extract_attr_value<'a>(open_tag: &'a [u8], attr_name: &[u8]) -> Option<&'a [u
             return None;
         }
         let name_start = i;
+        // Consume the first character as part of the attribute name (per HTML5,
+        // even `=` at the start of an attribute name is part of the name).
+        i += 1;
         while i < len
             && !open_tag[i].is_ascii_whitespace()
             && !matches!(open_tag[i], b'=' | b'/' | b'>')
@@ -561,56 +653,207 @@ fn is_aux_tabpanel_id(id: &[u8]) -> bool {
     })
 }
 
-/// Collect `(active_tab_ids, inactive_tab_ids)` once per document from all
-/// `<... aria-controls="..." ...>` tags. Replaces per-panel full-document scans
-/// (which were O(panels * doc_bytes) on PyPI pages with 100+ wheel panels).
+/// Collect `(active_tab_ids, inactive_tab_ids, has_active_tab)` in a single
+/// tag-aware pass over the document, strictly skipping HTML comments, raw-text
+/// elements (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`,
+/// `<noscript>`, `<iframe>`, `<noembed>`, `<noframes>`, `<plaintext>`), and
+/// inert/code subtrees (`<template>`, `<pre>`, `<code>`) so commented-out or
+/// script-embedded tab controls can never delete live tabpanels.
 fn collect_tab_controls(
     bytes: &[u8],
 ) -> (
     std::collections::HashSet<&[u8]>,
     std::collections::HashSet<&[u8]>,
+    bool,
 ) {
     let mut active = std::collections::HashSet::new();
     let mut inactive = std::collections::HashSet::new();
+    let mut has_active_tab = false;
+    let mut inert_depth = 0usize;
     let mut pos = 0usize;
-    while pos + 14 < bytes.len() {
-        let Some(rel) = memmem::find(&bytes[pos..], b"aria-controls") else {
+    while pos + 2 < bytes.len() {
+        let Some(rel) = memchr(b'<', &bytes[pos..]) else {
             break;
         };
-        let at = pos + rel;
-        let search_start = at.saturating_sub(4096);
-        let mut next_pos = at + 13;
-        if let Some(lt_rel) = bytes[search_start..at].iter().rposition(|&b| b == b'<') {
-            let lt = search_start + lt_rel;
-            let Some(gt) = find_tag_end(bytes, lt) else {
+        let lt = pos + rel;
+        if lt + 2 >= bytes.len() {
+            break;
+        }
+        let next = bytes[lt + 1];
+        if next == b'!' {
+            if lt + 4 <= bytes.len() && bytes[lt + 2] == b'-' && bytes[lt + 3] == b'-' {
+                let Some((_, after)) = find_comment_end(bytes, lt) else {
+                    break;
+                };
+                pos = after;
+                continue;
+            }
+            let Some(gt_rel) = memchr(b'>', &bytes[lt + 2..]) else {
                 break;
             };
-            // Only treat the match as an attribute when the tag actually encloses `at`.
-            if gt > at {
-                let tag = &bytes[lt..=gt];
-                if let Some(panel_id) = extract_attr_value(tag, b"aria-controls")
-                    .map(|v| v.trim_ascii())
-                    .filter(|id| !id.is_empty() && id.len() <= 96)
-                {
-                    let is_tab = extract_attr_value(tag, b"role")
-                        .is_some_and(|r| r.trim_ascii().eq_ignore_ascii_case(b"tab"));
-                    if let Some(sel) = extract_attr_value(tag, b"aria-selected") {
-                        let s = sel.trim_ascii();
-                        if s.eq_ignore_ascii_case(b"true") {
-                            active.insert(panel_id);
-                        } else if is_tab && s.eq_ignore_ascii_case(b"false") {
-                            inactive.insert(panel_id);
-                        }
-                    }
+            pos = lt + 2 + gt_rel + 1;
+            continue;
+        }
+        if next == b'/' {
+            let rest = &bytes[lt + 2..];
+            if inert_depth > 0
+                && (starts_with_tag_ci(rest, b"template")
+                    || starts_with_tag_ci(rest, b"pre")
+                    || starts_with_tag_ci(rest, b"code"))
+            {
+                inert_depth -= 1;
+            }
+            if bytes[lt + 2].is_ascii_alphabetic() {
+                let mut j = lt + 2;
+                while j < bytes.len() && !is_tag_delim(bytes[j]) {
+                    j += 1;
                 }
-                next_pos = (gt + 1).max(at + 13);
+                let Some(gt) = find_tag_end_from(bytes, j) else {
+                    break;
+                };
+                pos = gt + 1;
+            } else {
+                let Some(gt_rel) = memchr(b'>', &bytes[lt + 2..]) else {
+                    break;
+                };
+                pos = lt + 2 + gt_rel + 1;
+            }
+            continue;
+        }
+        if !next.is_ascii_alphabetic() {
+            pos = lt + 1;
+            continue;
+        }
+        let Some(gt) = find_tag_end(bytes, lt) else {
+            break;
+        };
+        let rest = &bytes[lt + 1..];
+        let first_lo = next.to_ascii_lowercase();
+        let self_closing = bytes[gt.saturating_sub(1)] == b'/';
+        match first_lo {
+            b's' if starts_with_tag_ci(rest, b"script") => {
+                let Some((_, after)) = find_script_end(bytes, gt + 1) else {
+                    break;
+                };
+                pos = after;
+                continue;
+            }
+            b's' if starts_with_tag_ci(rest, b"style") => {
+                let Some((_, after)) = find_closing_tag_ci(bytes, gt + 1, b"style") else {
+                    break;
+                };
+                pos = after;
+                continue;
+            }
+            b't' if starts_with_tag_ci(rest, b"textarea") => {
+                let Some((_, after)) = find_closing_tag_ci(bytes, gt + 1, b"textarea") else {
+                    break;
+                };
+                pos = after;
+                continue;
+            }
+            b't' if starts_with_tag_ci(rest, b"title") => {
+                let Some((_, after)) = find_closing_tag_ci(bytes, gt + 1, b"title") else {
+                    break;
+                };
+                pos = after;
+                continue;
+            }
+            b'x' if starts_with_tag_ci(rest, b"xmp") => {
+                let Some((_, after)) = find_closing_tag_ci(bytes, gt + 1, b"xmp") else {
+                    break;
+                };
+                pos = after;
+                continue;
+            }
+            b'n' if starts_with_tag_ci(rest, b"noscript") => {
+                let Some((_, after)) = find_closing_tag_ci(bytes, gt + 1, b"noscript") else {
+                    break;
+                };
+                pos = after;
+                continue;
+            }
+            b'i' if starts_with_tag_ci(rest, b"iframe") => {
+                let Some((_, after)) = find_closing_tag_ci(bytes, gt + 1, b"iframe") else {
+                    break;
+                };
+                pos = after;
+                continue;
+            }
+            b'n' if starts_with_tag_ci(rest, b"noembed") => {
+                let Some((_, after)) = find_closing_tag_ci(bytes, gt + 1, b"noembed") else {
+                    break;
+                };
+                pos = after;
+                continue;
+            }
+            b'n' if starts_with_tag_ci(rest, b"noframes") => {
+                let Some((_, after)) = find_closing_tag_ci(bytes, gt + 1, b"noframes") else {
+                    break;
+                };
+                pos = after;
+                continue;
+            }
+            b'p' if starts_with_tag_ci(rest, b"plaintext") => break,
+            b't' if starts_with_tag_ci(rest, b"template") => {
+                if !self_closing {
+                    inert_depth += 1;
+                }
+                pos = gt + 1;
+                continue;
+            }
+            b'p' if starts_with_tag_ci(rest, b"pre") => {
+                if !self_closing {
+                    inert_depth += 1;
+                }
+                pos = gt + 1;
+                continue;
+            }
+            b'c' if starts_with_tag_ci(rest, b"code") => {
+                if !self_closing {
+                    inert_depth += 1;
+                }
+                pos = gt + 1;
+                continue;
+            }
+            _ => {}
+        }
+        if inert_depth == 0 {
+            let tag = &bytes[lt..=gt];
+            if contains_ascii_ci(tag, b"aria-selected")
+                && let Some(sel) = extract_attr_value(tag, b"aria-selected")
+            {
+                let s = sel.trim_ascii();
+                let is_tab = extract_attr_value(tag, b"role")
+                    .is_some_and(|r| r.trim_ascii().eq_ignore_ascii_case(b"tab"));
+                let panel_id = extract_attr_value(tag, b"aria-controls")
+                    .map(|v| v.trim_ascii())
+                    .filter(|id| !id.is_empty() && id.len() <= 96 && memchr(b'&', id).is_none());
+                if s.eq_ignore_ascii_case(b"true") {
+                    if is_tab {
+                        has_active_tab = true;
+                    }
+                    if let Some(id) = panel_id {
+                        active.insert(id);
+                    }
+                } else if is_tab
+                    && s.eq_ignore_ascii_case(b"false")
+                    && let Some(id) = panel_id
+                {
+                    inactive.insert(id);
+                }
             }
         }
-        pos = next_pos;
+        pos = gt + 1;
     }
-    // Any panel also controlled by an active tab is never inactive.
-    inactive.retain(|id| !active.contains(id));
-    (active, inactive)
+    if !has_active_tab {
+        inactive.clear();
+    } else {
+        // Any panel also controlled by an active tab is never inactive.
+        inactive.retain(|id| !active.contains(id));
+    }
+    let has_live_active = has_active_tab || !active.is_empty();
+    (active, inactive, has_live_active)
 }
 
 /// Whether `inner` contains a `<p>` element holding >= 10 non-link prose words
@@ -648,7 +891,16 @@ fn has_prose_paragraph(inner: &[u8]) -> bool {
                         if starts_with_tag_ci(&body[j + 2..], b"a") {
                             in_link = false;
                         }
-                        if let Some(gt_rel) = memchr(b'>', &body[j + 2..]) {
+                        if body[j + 2].is_ascii_alphabetic() {
+                            let mut k = j + 2;
+                            while k < body.len() && !is_tag_delim(body[k]) {
+                                k += 1;
+                            }
+                            if let Some(end_gt) = find_tag_end_from(body, k) {
+                                j = end_gt + 1;
+                                continue;
+                            }
+                        } else if let Some(gt_rel) = memchr(b'>', &body[j + 2..]) {
                             j = j + 2 + gt_rel + 1;
                             continue;
                         }
@@ -838,18 +1090,43 @@ fn inspect_svg_inner(inner: &[u8], aria_hidden: bool) -> (bool, bool) {
 
 /// Whether an inline `<script>` tag can be safely skipped before HTML parsing.
 /// Preserves ALL JSON/LD/math/hydration/streaming scripts and any script with
-/// `src`, `data-*`, or data-bearing `id` attributes.
+/// `src`, `data-*`, entity-encoded/non-JS `type`, or data-bearing `id` attributes.
 fn is_skippable_script(open_tag: &[u8], body: &[u8]) -> bool {
     if body.len() < 128 {
         return false;
     }
-    // Keep any script with `src=`, `data-`, or non-JS `type=` (JSON, LD+JSON, math/tex).
-    if contains_ascii_ci(open_tag, b"src=")
+    // Keep any script with `src`, `data-`, or raw JSON/math-tex markers.
+    if extract_attr_value(open_tag, b"src").is_some()
         || contains_ascii_ci(open_tag, b"data-")
         || contains_ascii_ci(open_tag, b"json")
         || contains_ascii_ci(open_tag, b"math/tex")
     {
         return false;
+    }
+    // Keep any script whose `type` contains HTML entities (e.g.
+    // `type = "application/ld+js&#111;n"`) or is not a standard executable JS type.
+    if let Some(ty) = extract_attr_value(open_tag, b"type") {
+        if memchr(b'&', ty).is_some() {
+            return false;
+        }
+        let mime = ty.split(|&b| b == b';').next().unwrap_or(ty).trim_ascii();
+        let is_js_type = mime.is_empty()
+            || mime.eq_ignore_ascii_case(b"module")
+            || mime.eq_ignore_ascii_case(b"text/javascript")
+            || mime.eq_ignore_ascii_case(b"application/javascript")
+            || mime.eq_ignore_ascii_case(b"text/ecmascript")
+            || mime.eq_ignore_ascii_case(b"application/ecmascript")
+            || mime.eq_ignore_ascii_case(b"text/x-javascript")
+            || mime.eq_ignore_ascii_case(b"application/x-javascript")
+            || mime.eq_ignore_ascii_case(b"text/javascript1.0")
+            || mime.eq_ignore_ascii_case(b"text/javascript1.1")
+            || mime.eq_ignore_ascii_case(b"text/javascript1.2")
+            || mime.eq_ignore_ascii_case(b"text/javascript1.3")
+            || mime.eq_ignore_ascii_case(b"text/javascript1.4")
+            || mime.eq_ignore_ascii_case(b"text/javascript1.5");
+        if !is_js_type {
+            return false;
+        }
     }
     // Preserve scripts whose `id` looks like embedded state/data (e.g. `js-initialData`,
     // `__NEXT_DATA__`, `initial-state`, `preloads-json`, `markitai-*`), while allowing
@@ -872,14 +1149,6 @@ fn is_skippable_script(open_tag: &[u8], body: &[u8]) -> bool {
             return false;
         }
     }
-    // Keep if `type=` is present and not a standard JS MIME type.
-    if contains_ascii_ci(open_tag, b"type=")
-        && !contains_ascii_ci(open_tag, b"javascript")
-        && !contains_ascii_ci(open_tag, b"ecmascript")
-        && !contains_ascii_ci(open_tag, b"module")
-    {
-        return false;
-    }
     // Single-pass Aho-Corasick / Teddy SIMD scan for all hydration, embedded
     // article JSON, and React/Next/TanStack streaming SSR swap markers.
     // Note: React Fizz slot IDs are quoted hex (`"B:0"`, `"S:1"`, `"P:2"`),
@@ -887,20 +1156,20 @@ fn is_skippable_script(open_tag: &[u8], body: &[u8]) -> bool {
     static KEEP_RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
     let re = KEEP_RE.get_or_init(|| {
         regex::bytes::Regex::new(
-            r#"_preloads|__INITIAL_STATE__|initialState|ytInitial|initialData|videoDetails|captionTracks|video\.twimg\.com|video_info|NEXT_DATA|__next_f|\$R\[|\$RC|\$RS|\$RX|tsr|body_html|bodyHTML|articleBody|window\.__|getElementById|replaceChild|insertBefore|render_data|SSR_DATA|NUXT|APOLLO|partnereventstore|issueViewer|pullRequestsLayout|tweet_results|NoteTweet|["'](?:B|S|P):[0-9a-fA-F]"#,
+            r#"_preloads|__INITIAL_STATE__|initialState|ytInitial|initialData|videoDetails|captionTracks|video\.twimg\.com|video_info|NEXT_DATA|__next_f|\$R\[|\$RC|\$RS|\$RX|tsr|body_html|bodyHTML|articleBody|window\.__|getElementById|replaceChild|insertBefore|render_data|SSR_DATA|NUXT|APOLLO|partnereventstore|issueViewer|pullRequestsLayout|tweet_results|NoteTweet|msg_title|\bct\s*=\s*["']?\d{9,10}|["'](?:B|S|P):[0-9a-fA-F]"#,
         )
         .expect("static keep-script regex")
     });
     !re.is_match(body)
 }
 
-/// Lossless single-pass SIMD pre-filter that removes non-content bloat
-/// (`<style>`, balanced `<nav>`/`<select>`/print-hidden `<aside>`/`<footer>`,
+/// Single-pass SIMD extraction pre-filter that removes non-content bloat
+/// (`<style>`, balanced `<nav>`/`<select>`/header-banner/contentinfo-footer,
 /// ordinary HTML comments, icon `<svg>` internals, TeX-annotated `<math>`
 /// MathML trees, inactive auxiliary tabpanels, `<clipboard-copy>`, pure
 /// executable non-data `<script>` bodies, non-essential `<link>` tags, and
 /// leaf LaTeXML `ltx_text` spans) before `html5ever` runs.
-/// Writes directly into a `StrTendril` (zero second copy!) and returns `None`
+/// Writes directly into a `StrTendril` (zero second copy) and returns `None`
 /// with zero allocation when unchanged.
 fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
     let bytes = source.as_bytes();
@@ -920,14 +1189,16 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
         && (memmem::find(bytes, b"aria-selected=\"false\"").is_some()
             || memmem::find(bytes, b"aria-selected='false'").is_some()
             || memmem::find(bytes, b"aria-selected=false").is_some());
-    let (active_tabs, inactive_tabs) = if maybe_tabpanels {
+    let (active_tabs, inactive_tabs, has_live_active_tab) = if maybe_tabpanels {
         collect_tab_controls(bytes)
     } else {
         (
             std::collections::HashSet::new(),
             std::collections::HashSet::new(),
+            false,
         )
     };
+    let maybe_tabpanels = maybe_tabpanels && has_live_active_tab;
     let check_divs = maybe_tabpanels || memmem::find(bytes, b"data-preloaded").is_some();
     // LaTeXML documents declare `LaTeXML` or `ltx_` classes in the opening `<head>`/`<body>`.
     let head_prefix = &bytes[..bytes.len().min(8192)];
@@ -1003,18 +1274,24 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
                     protected_depth -= 1;
                 }
             }
-            let mut j = lt + 2;
-            let limit = (j + 16).min(bytes.len());
-            while j < limit && bytes[j] != b'>' {
-                j += 1;
-            }
-            if j < limit {
-                pos = j + 1;
+            if bytes[lt + 2].is_ascii_alphabetic() {
+                let mut j = lt + 2;
+                while j < bytes.len() && !is_tag_delim(bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'>' {
+                    pos = j + 1;
+                } else {
+                    let Some(gt) = find_tag_end_from(bytes, j) else {
+                        break;
+                    };
+                    pos = gt + 1;
+                }
             } else {
-                let Some(gt_rel) = memchr(b'>', &bytes[j..]) else {
+                let Some(gt_rel) = memchr(b'>', &bytes[lt + 2..]) else {
                     break;
                 };
-                pos = j + gt_rel + 1;
+                pos = lt + 2 + gt_rel + 1;
             }
             continue;
         }
@@ -1542,25 +1819,36 @@ fn prefilter_to_tendril(source: &str) -> Option<StrTendril> {
                 ) {
                     let open_tag = &bytes[lt..=gt];
                     let inner = &bytes[gt + 1..close_start];
-                    if inner.len() >= 32 && !contains_ascii_ci(inner, b"<math") {
-                        if let Some(ann) = extract_tex_annotation(inner) {
-                            let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
-                            buf.push_slice(&source[copy_from..=gt]);
-                            // `ann` is a subslice of `inner`, which is a subslice of `source`.
-                            let ann_offset = ann.as_ptr() as usize - bytes.as_ptr() as usize;
-                            buf.push_slice(&source[ann_offset..ann_offset + ann.len()]);
-                            buf.push_slice("</math>");
-                            copy_from = after;
-                            pos = after;
-                            continue;
-                        }
-                        if math_has_trustworthy_alttext(open_tag, inner) {
-                            let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
-                            buf.push_slice(&source[copy_from..=gt]);
-                            buf.push_slice("</math>");
-                            copy_from = after;
-                            pos = after;
-                            continue;
+                    let alttext_has_entity = extract_attr_value(open_tag, b"alttext")
+                        .is_some_and(|v| memchr(b'&', v).is_some());
+                    if inner.len() >= 32
+                        && !alttext_has_entity
+                        && !contains_ascii_ci(inner, b"<math")
+                        && memmem::find(inner, b"<!--").is_none()
+                    {
+                        match extract_tex_annotation(inner) {
+                            TexAnnotation::Found(ann) => {
+                                let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
+                                buf.push_slice(&source[copy_from..=gt]);
+                                // `ann` is a subslice of `inner`, which is a subslice of `source`.
+                                let ann_offset = ann.as_ptr() as usize - bytes.as_ptr() as usize;
+                                buf.push_slice(&source[ann_offset..ann_offset + ann.len()]);
+                                buf.push_slice("</math>");
+                                copy_from = after;
+                                pos = after;
+                                continue;
+                            }
+                            TexAnnotation::Ambiguous => {}
+                            TexAnnotation::None => {
+                                if math_has_trustworthy_alttext(open_tag, inner) {
+                                    let buf = out.get_or_insert_with(|| new_buf(bytes.len()));
+                                    buf.push_slice(&source[copy_from..=gt]);
+                                    buf.push_slice("</math>");
+                                    copy_from = after;
+                                    pos = after;
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
@@ -2487,5 +2775,145 @@ mod tests {
         with_bad_tail.push(0xff);
         with_bad_tail.extend_from_slice(b"</p>");
         assert!(has_prose_paragraph(&with_bad_tail));
+    }
+
+    #[test]
+    fn codex_p1_4_p1_5_p2_1_and_wechat_prefilter_parity() {
+        let pad = " ".repeat(540);
+
+        // P1-4a: Entity-encoded `<annotation encoding="text&#47;tex">` must match unpadded.
+        let math_enc_ann = r#"<p>Body</p><math alttext="WRONG"><mi>x</mi><annotation encoding="text&#47;tex">y</annotation></math>"#;
+        let md_short = super::super::extract_html(math_enc_ann, None)
+            .unwrap()
+            .markdown;
+        let md_padded = super::super::extract_html(&format!("{pad}{math_enc_ann}"), None)
+            .unwrap()
+            .markdown;
+        assert_eq!(md_short, md_padded);
+        assert!(md_padded.contains("$y$"), "got:\n{md_padded}");
+        assert!(!md_padded.contains("WRONG"), "got:\n{md_padded}");
+
+        // P1-4b: Commented-out TeX `<annotation>` must never be promoted.
+        let math_comment_ann = r#"<p>Eq <math alttext="flat"><mi>x</mi><!--<annotation encoding="text/tex">BAD</annotation>--></math></p>"#;
+        let md_short = super::super::extract_html(math_comment_ann, None)
+            .unwrap()
+            .markdown;
+        let md_padded = super::super::extract_html(&format!("{pad}{math_comment_ann}"), None)
+            .unwrap()
+            .markdown;
+        assert_eq!(md_short, md_padded);
+        assert!(md_padded.contains("$flat$"), "got:\n{md_padded}");
+        assert!(!md_padded.contains("BAD"), "got:\n{md_padded}");
+
+        // P1-4c: Entity-encoded flat fraction `alttext="a&#47;b"` must preserve `<mfrac>`.
+        let math_enc_alt =
+            r#"<p>Body</p><math alttext="a&#47;b"><mfrac><mi>a</mi><mi>b</mi></mfrac></math>"#;
+        let md_short = super::super::extract_html(math_enc_alt, None)
+            .unwrap()
+            .markdown;
+        let md_padded = super::super::extract_html(&format!("{pad}{math_enc_alt}"), None)
+            .unwrap()
+            .markdown;
+        assert_eq!(md_short, md_padded);
+        assert!(md_padded.contains(r"\frac{a}{b}"), "got:\n{md_padded}");
+
+        // P1-4d: Repeated unclosed `<annotation encoding="text/tex">` must run in strictly O(N).
+        let unclosed_anns = format!(
+            "{pad}<math>{}</math>",
+            r#"<annotation encoding="text/tex">"#.repeat(4000)
+        );
+        let start = std::time::Instant::now();
+        let _ = prefilter_html(&unclosed_anns);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "unclosed annotations took {:?}",
+            start.elapsed()
+        );
+
+        // P1-5a: Spaced `=` and entity-encoded `type` on JSON-LD `<script>` must survive.
+        let ld_padding = "a".repeat(140);
+        let jsonld_html = format!(
+            r#"<p>Start</p><script id="ld" type = "application/ld+js&#111;n">{{"@type":"Article","headline":"An important headline","padding":"{ld_padding}"}}</script>"#
+        );
+        let short_doc = super::super::extract_html(&jsonld_html, None).unwrap();
+        let padded_doc = super::super::extract_html(&format!("{pad}{jsonld_html}"), None).unwrap();
+        assert_eq!(
+            padded_doc.metadata.get("title").and_then(|v| v.as_str()),
+            Some("An important headline")
+        );
+        assert_eq!(
+            short_doc.metadata.get("title"),
+            padded_doc.metadata.get("title")
+        );
+
+        // P1-5b: Quoted `>` inside `</style ...>` and `</script ...>` closing tags must not leak.
+        let quoted_style = format!(r#"{pad}<p>Body</p><style>zzz</style x=">TAG">"#);
+        let style_md = super::super::extract_html(&quoted_style, None)
+            .unwrap()
+            .markdown;
+        assert!(
+            !style_md.contains("TAG"),
+            "style closing tag leaked:\n{style_md}"
+        );
+
+        let quoted_script = format!(
+            r#"{pad}<p>Body</p><script>{}</script x=">SCRIPTTAG">"#,
+            "var a = 1; ".repeat(20)
+        );
+        let script_md = super::super::extract_html(&quoted_script, None)
+            .unwrap()
+            .markdown;
+        assert!(
+            !script_md.contains("SCRIPTTAG"),
+            "script closing tag leaked:\n{script_md}"
+        );
+
+        // P2-1: Commented-out and script-embedded tab controls must not delete live tabpanels.
+        let long_canary = "a".repeat(150);
+        for wrapper in [
+            "<!--\n<button role=tab aria-selected=true aria-controls=main>Top</button>\n<button role=tab aria-selected=false aria-controls=files>More</button>\n-->",
+            "<script>var s = '<button role=tab aria-selected=true aria-controls=main>Top</button><button role=tab aria-selected=false aria-controls=files>More</button>';</script>",
+            "<style>/* <button role=tab aria-selected=true aria-controls=main>Top</button><button role=tab aria-selected=false aria-controls=files>More</button> */</style>",
+        ] {
+            let tab_html = format!(
+                r#"{pad}{wrapper}<p>Info</p><div role=tabpanel id=files><span>CANARY {long_canary}</span></div>"#
+            );
+            let tab_md = super::super::extract_html(&tab_html, None)
+                .unwrap()
+                .markdown;
+            assert!(
+                tab_md.contains("CANARY"),
+                "live tabpanel deleted by inert control ({wrapper}):\n{tab_md}"
+            );
+        }
+
+        // Claude P2: WeChat script >= 128B setting `msg_title` and `ct` must survive prefiltering.
+        let wechat_pad = "/* padding */ ".repeat(14);
+        let wechat_html = format!(
+            r#"<!doctype html><html><head>
+            <script>var msg_title = 'WeChat Script Title'; var ct = "1531324000"; {wechat_pad}</script>
+            </head><body>
+            <div id="img-content"><div id="js_content" style="visibility:hidden"><p>WeChat article body paragraph with substantial text content here.</p></div></div>
+            </body></html>"#
+        );
+        let wechat_filtered = prefilter_html(&wechat_html);
+        assert!(
+            wechat_filtered.contains("msg_title"),
+            "WeChat metadata script was stripped by prefilter"
+        );
+        let wechat_doc =
+            super::super::extract_html(&wechat_html, Some("https://mp.weixin.qq.com/s/test"))
+                .unwrap();
+        assert_eq!(
+            wechat_doc.metadata.get("title").and_then(|v| v.as_str()),
+            Some("WeChat Script Title")
+        );
+        assert_eq!(
+            wechat_doc
+                .metadata
+                .get("published")
+                .and_then(|v| v.as_str()),
+            Some("2018-07-11T23:46:40+08:00")
+        );
     }
 }

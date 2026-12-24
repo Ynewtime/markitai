@@ -8,17 +8,63 @@
 //! Because `markitai` intentionally adopts modern CommonMark/GFM defaults (ATX
 //! headings, `---` rules, 1-space list markers, fenced code blocks, compact GFM
 //! tables, `~~del~~`), conformance is checked via **CommonMark + GFM semantic
-//! AST equivalence** (`pulldown-cmark`) rather than brittle raw-string diff,
+//! AST equivalence** (`pulldown-cmark`, preserving GFM table column alignments
+//! `Left`/`Center`/`Right`/`None`) rather than brittle raw-string diff,
 //! complemented by targeted exact-syntax assertions and an explicit, audited
-//! allowlist of intentional improvements where `markitai` is stricter or richer
-//! than Turndown's defaults.
+//! allowlist of intentional divergences and unsupported opt-in caller options.
+//!
+//! ## Audited Case Breakdown (verified by exact count & name assertions)
+//!
+//! ### Turndown 7.2.5 (147 cases total)
+//! - **133 strict AST matches** on unmodified input (including syntax-equivalent
+//!   `data-options` cases such as `headingStyle`, `hr`, `br`, `linkStyle`,
+//!   `codeBlockStyle`, `bulletListMarker`, plus 2 `preformattedCode: true` cases
+//!   whose output matches strictly: `"preformatted code tightly surrounded"` and
+//!   `"preformatted code loosely surrounded"`).
+//! - **5 input-normalized lone subheadings** (paired with `<p>body</p>` because
+//!   `extract_html` prunes trailing orphan `<h2>`–`<h6>` headings with zero
+//!   following body on full documents, then verified by strict AST match):
+//!   `"h2"`, `"h2 as atx"`, `"h3"`, `"heading with child"`,
+//!   `"leading whitespace in heading"`.
+//! - **6 intentional `markitai` divergences** (each checked with a positive
+//!   behavioral assertion):
+//!   1. `"escaping ~~~"` (bare `<pre>` fenced as code block)
+//!   2. `"empty pre does not throw error"` (empty `<pre>` handled safely)
+//!   3. `"empty line in start/end of code block"` (stray leading blank line trimmed)
+//!   4. `"list-like text with non-breaking spaces"` (leading `&nbsp;` trimmed while
+//!      keeping ordered-list markers escaped as a paragraph with hard break)
+//!   5. `"img with a new line in alt"` (multiline alt joined onto one line)
+//!   6. `"img with more than one new line in alt"` (multiline alt joined onto one line)
+//! - **3 unsupported opt-in option divergences** (`data-options='{"preformattedCode": true}'`,
+//!   verified with exact rendered Markdown and AST assertions under standard
+//!   HTML whitespace collapsing):
+//!   1. `"preformatted code with leading whitespace"`
+//!   2. `"preformatted code with trailing whitespace"`
+//!   3. `"preformatted code with newlines"`
+//!
+//! ### `turndown-plugin-gfm` 1.0.2 (18 cases total)
+//! - **11 strict AST matches** (including `"highlighted code block with html"` and
+//!   `"highlighted code block with js"`).
+//! - **7 intentional `markitai` divergences** (each checked with a positive
+//!   behavioral or alignment-scoped AST assertion):
+//!   1. `"strike"` (`<s>...</s>` preserved while `<del>` emits GFM `~~...~~`)
+//!   2. `"s"` (`<s>...</s>` preserved while `<del>` emits GFM `~~...~~`)
+//!   3. `"cell alignment"` (`align="left|center|right"` normalized to default `---`;
+//!      exact table headers, rows, cells, and column count strictly AST-verified)
+//!   4. `"empty cells"` (`align="left|center|right"` normalized to default `---`;
+//!      exact table headers, rows, empty cells, and column count strictly AST-verified)
+//!   5. `"empty head"` (explicit empty `<thead>` preserved faithfully)
+//!   6. `"non-definitive heading row (not converted)"` (headerless table converted
+//!      cleanly instead of raw single-line `<table>` HTML)
+//!   7. `"non-definitive heading row with th (not converted)"` (mixed `th`/`td`
+//!      headerless table converted cleanly instead of raw `<table>` HTML)
 
 use markitai_core::formats::extract_html;
 use pulldown_cmark::{
-    CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeStream,
+    Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeStream,
 };
 use scraper::{Html, Selector};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 #[derive(Debug)]
@@ -30,7 +76,13 @@ struct FixtureCase {
     options: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DivergenceKind {
+    Intentional,
+    UnsupportedOption,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum SemanticEvent {
     StartParagraph,
     EndParagraph,
@@ -44,7 +96,9 @@ enum SemanticEvent {
     EndList(bool),
     StartItem,
     EndItem,
-    StartTable(usize),
+    /// Preserves exact GFM column alignment values (`Left`, `Center`, `Right`, `None`)
+    /// so alignment differences can never be silently hidden in AST comparison.
+    StartTable(Vec<Alignment>),
     EndTable,
     StartTableHead,
     EndTableHead,
@@ -58,9 +112,15 @@ enum SemanticEvent {
     EndStrong,
     StartStrikethrough,
     EndStrikethrough,
-    StartLink { dest: String, title: String },
+    StartLink {
+        dest: String,
+        title: String,
+    },
     EndLink,
-    StartImage { dest: String, title: String },
+    StartImage {
+        dest: String,
+        title: String,
+    },
     EndImage,
     Text(String),
     Code(String),
@@ -186,9 +246,7 @@ fn canonical_ast(markdown: &str) -> Vec<SemanticEvent> {
             Event::End(TagEnd::List(ordered)) => out.push(SemanticEvent::EndList(ordered)),
             Event::Start(Tag::Item) => out.push(SemanticEvent::StartItem),
             Event::End(TagEnd::Item) => out.push(SemanticEvent::EndItem),
-            Event::Start(Tag::Table(alignments)) => {
-                out.push(SemanticEvent::StartTable(alignments.len()))
-            }
+            Event::Start(Tag::Table(alignments)) => out.push(SemanticEvent::StartTable(alignments)),
             Event::End(TagEnd::Table) => out.push(SemanticEvent::EndTable),
             Event::Start(Tag::TableHead) => out.push(SemanticEvent::StartTableHead),
             Event::End(TagEnd::TableHead) => out.push(SemanticEvent::EndTableHead),
@@ -239,14 +297,14 @@ fn canonical_ast(markdown: &str) -> Vec<SemanticEvent> {
     out
 }
 
-/// Intentional divergences between `markitai_core::formats::extract_html` and
-/// Turndown 7.2.5 / `turndown-plugin-gfm` 1.0.2. Every allowlisted case MUST
-/// still pass a positive invariant assertion verifying `markitai`'s actual
-/// expected behavior (never silently ignored).
+/// Intentional divergences and unsupported opt-in option cases between
+/// `markitai_core::formats::extract_html` and Turndown 7.2.5. Every allowlisted
+/// case MUST pass an exact positive invariant assertion verifying `markitai`'s
+/// actual rendered output and semantics (never silently ignored).
 fn verify_intentional_turndown_divergence(
     case: &FixtureCase,
     actual: &str,
-) -> Option<&'static str> {
+) -> Option<(DivergenceKind, &'static str)> {
     match case.name.as_str() {
         "escaping ~~~" => {
             // Turndown ignores bare `<pre>` without `<code>` and escapes it as prose (`\~~~ foo`).
@@ -257,7 +315,10 @@ fn verify_intentional_turndown_divergence(
                     && (actual.starts_with("```") || actual.starts_with("~~~~")),
                 "expected bare <pre> to be fenced cleanly, got: {actual:?}"
             );
-            Some("bare <pre> intentionally fenced as code instead of escaped prose")
+            Some((
+                DivergenceKind::Intentional,
+                "bare <pre> intentionally fenced as code instead of escaped prose",
+            ))
         }
         "empty pre does not throw error" => {
             // Markitai preserves an empty `<pre>` as an empty fenced block without panicking.
@@ -265,7 +326,10 @@ fn verify_intentional_turndown_divergence(
                 actual.is_empty() || actual == "```\n\n```",
                 "unexpected empty <pre> output: {actual:?}"
             );
-            Some("empty <pre> handled safely as empty fenced block without error")
+            Some((
+                DivergenceKind::Intentional,
+                "empty <pre> handled safely as empty fenced block without error",
+            ))
         }
         "empty line in start/end of code block" => {
             // Markitai intentionally trims a stray leading blank line inside `<pre><code>\nCode`
@@ -274,7 +338,10 @@ fn verify_intentional_turndown_divergence(
                 actual.starts_with("```\nCode") && actual.ends_with("```"),
                 "expected fenced Code block, got: {actual:?}"
             );
-            Some("leading blank line inside <pre><code> intentionally normalized")
+            Some((
+                DivergenceKind::Intentional,
+                "leading blank line inside <pre><code> intentionally normalized",
+            ))
         }
         "list-like text with non-breaking spaces" => {
             // Markitai trims document/line-edge whitespace and escapes `1\.` / `2\.` so the
@@ -291,35 +358,138 @@ fn verify_intentional_turndown_divergence(
                 ],
                 "list-like text with leading &nbsp; must stay a paragraph with hard break, got: {actual:?}"
             );
-            Some(
+            Some((
+                DivergenceKind::Intentional,
                 "leading &nbsp; trimmed by clean_markdown_edges while ordered-list markers stay safely escaped",
-            )
+            ))
         }
         "img with a new line in alt" | "img with more than one new line in alt" => {
             // Markitai intentionally joins multiline image alt text with a single space
             // (see `vendor/htmd/MARKITAI-PATCH.md`) so prose repair never truncates alt text.
             assert_eq!(actual, "![img with alt](logo.png)");
-            Some("multiline image alt intentionally joined on one line")
+            Some((
+                DivergenceKind::Intentional,
+                "multiline image alt intentionally joined on one line",
+            ))
         }
-        "preformatted code with leading whitespace"
-        | "preformatted code with trailing whitespace"
-        | "preformatted code tightly surrounded"
-        | "preformatted code loosely surrounded"
-        | "preformatted code with newlines" => {
-            // Turndown's opt-in `preformattedCode: true` mode is a caller option;
-            // `extract_html` uses standard HTML whitespace collapsing for inline `<code>`.
-            assert!(
-                actual.contains('`'),
-                "inline code span must still be preserved for {:?}, got: {actual:?}",
+        "preformatted code with leading whitespace" => {
+            // Turndown's opt-in `preformattedCode: true` preserves leading spaces inside
+            // inline `<code>`; default `extract_html` applies standard HTML whitespace collapsing.
+            assert_eq!(
+                actual, "Four spaces `make an indented code block in Markdown`",
+                "unexpected rendered output for {:?}",
                 case.name
             );
-            Some("Turndown opt-in preformattedCode:true option not enabled in default extract_html")
+            assert_eq!(
+                canonical_ast(actual),
+                vec![
+                    SemanticEvent::StartParagraph,
+                    SemanticEvent::Text("Four spaces ".to_owned()),
+                    SemanticEvent::Code("make an indented code block in Markdown".to_owned()),
+                    SemanticEvent::EndParagraph,
+                ],
+                "unexpected AST for {:?}",
+                case.name
+            );
+            Some((
+                DivergenceKind::UnsupportedOption,
+                "Turndown opt-in preformattedCode:true option not enabled in default extract_html",
+            ))
+        }
+        "preformatted code with trailing whitespace" => {
+            assert_eq!(
+                actual, "`A line break` **note the spaces**",
+                "unexpected rendered output for {:?}",
+                case.name
+            );
+            assert_eq!(
+                canonical_ast(actual),
+                vec![
+                    SemanticEvent::StartParagraph,
+                    SemanticEvent::Code("A line break".to_owned()),
+                    SemanticEvent::Text(" ".to_owned()),
+                    SemanticEvent::StartStrong,
+                    SemanticEvent::Text("note the spaces".to_owned()),
+                    SemanticEvent::EndStrong,
+                    SemanticEvent::EndParagraph,
+                ],
+                "unexpected AST for {:?}",
+                case.name
+            );
+            Some((
+                DivergenceKind::UnsupportedOption,
+                "Turndown opt-in preformattedCode:true option not enabled in default extract_html",
+            ))
+        }
+        "preformatted code with newlines" => {
+            assert_eq!(
+                actual, "`nasty\ncode`",
+                "unexpected rendered output for {:?}",
+                case.name
+            );
+            assert_eq!(
+                canonical_ast(actual),
+                vec![
+                    SemanticEvent::StartParagraph,
+                    SemanticEvent::Code("nasty code".to_owned()),
+                    SemanticEvent::EndParagraph,
+                ],
+                "unexpected AST for {:?}",
+                case.name
+            );
+            Some((
+                DivergenceKind::UnsupportedOption,
+                "Turndown opt-in preformattedCode:true option not enabled in default extract_html",
+            ))
         }
         _ => None,
     }
 }
 
-fn verify_intentional_gfm_divergence(case: &FixtureCase, actual: &str) -> Option<&'static str> {
+/// Verify a GFM table whose only intentional difference from `turndown-plugin-gfm`
+/// is normalizing `<th align="left|center|right">` to default `---` separators
+/// (`Alignment::None`). Every header, row, empty cell, and column count is still
+/// verified by strict AST equality.
+fn assert_gfm_table_matches_except_alignment(
+    case: &FixtureCase,
+    actual: &str,
+    expected_alignments: &[Alignment],
+) {
+    let actual_ast = canonical_ast(actual);
+    let expected_ast = canonical_ast(&case.expected_md);
+
+    let normalized_expected: Vec<SemanticEvent> = expected_ast
+        .iter()
+        .map(|ev| match ev {
+            SemanticEvent::StartTable(aligns) => {
+                assert_eq!(
+                    aligns.as_slice(),
+                    expected_alignments,
+                    "fixture {:?} expected alignments changed unexpectedly",
+                    case.name
+                );
+                SemanticEvent::StartTable(vec![Alignment::None; aligns.len()])
+            }
+            other => other.clone(),
+        })
+        .collect();
+
+    assert_ne!(
+        actual_ast, expected_ast,
+        "GFM case {:?} now preserves alignments strictly; remove it from the alignment allowlist!",
+        case.name
+    );
+    assert_eq!(
+        actual_ast, normalized_expected,
+        "GFM case {:?} diverged beyond column alignment normalization:\n  ACTUAL:   {actual:?}\n  EXPECTED: {:?}",
+        case.name, case.expected_md
+    );
+}
+
+fn verify_intentional_gfm_divergence(
+    case: &FixtureCase,
+    actual: &str,
+) -> Option<(DivergenceKind, &'static str)> {
     match case.name.as_str() {
         "strike" | "s" => {
             // `markitai` renders `<del>` as GFM `~~...~~` while preserving semantic
@@ -329,7 +499,30 @@ fn verify_intentional_gfm_divergence(case: &FixtureCase, actual: &str) -> Option
                 "expected <s> or ~~strikethrough~~ for {:?}, got: {actual:?}",
                 case.name
             );
-            Some("<s>/<strike> preserved as <s> while <del> emits GFM ~~del~~")
+            Some((
+                DivergenceKind::Intentional,
+                "<s>/<strike> preserved as <s> while <del> emits GFM ~~del~~",
+            ))
+        }
+        "cell alignment" | "empty cells" => {
+            // `markitai` currently emits neutral `---` GFM table separators rather than
+            // copying `<th align="left|center|right">` into `:---`/`:---:`/`---:`.
+            // Keep `canonical_ast` alignment-sensitive and explicitly allowlist ONLY these
+            // two alignment-carrying fixture cases while verifying every cell strictly.
+            assert_gfm_table_matches_except_alignment(
+                case,
+                actual,
+                &[
+                    Alignment::Left,
+                    Alignment::Center,
+                    Alignment::Right,
+                    Alignment::None,
+                ],
+            );
+            Some((
+                DivergenceKind::Intentional,
+                "GFM table <th align=...> normalized to default --- separators (headers/rows/cells strictly AST-verified)",
+            ))
         }
         "non-definitive heading row (not converted)" => {
             // `turndown-plugin-gfm` falls back to single-line raw HTML `<table>...</table>`
@@ -341,7 +534,10 @@ fn verify_intentional_gfm_divergence(case: &FixtureCase, actual: &str) -> Option
                     && actual.contains("Row 2 Cell 2"),
                 "headerless table must not leak raw <table> HTML, got: {actual:?}"
             );
-            Some("headerless tables intentionally converted instead of raw 1-line <table> HTML")
+            Some((
+                DivergenceKind::Intentional,
+                "headerless tables intentionally converted instead of raw 1-line <table> HTML",
+            ))
         }
         "non-definitive heading row with th (not converted)" => {
             assert!(
@@ -350,26 +546,19 @@ fn verify_intentional_gfm_divergence(case: &FixtureCase, actual: &str) -> Option
                     && actual.contains("Not a heading"),
                 "mixed th/td table must preserve cells cleanly without raw <table>, got: {actual:?}"
             );
-            Some(
+            Some((
+                DivergenceKind::Intentional,
                 "mixed th/td headerless tables intentionally converted instead of raw <table> HTML",
-            )
+            ))
         }
         "empty head" => {
             // Markitai faithfully preserves the explicit empty `<thead>` header row and keeps
             // `<tbody><tr><th>Heading</th></tr></tbody>` as a table body row instead of dropping `<thead>`.
             assert_eq!(actual, "|  |\n| --- |\n| Heading |");
-            Some("explicit empty <thead> preserved faithfully instead of promoting <tbody> row")
-        }
-        "highlighted code block with html" => {
-            // Markitai fences GitHub `highlight-text-html-basic` blocks cleanly as code
-            // (preserving literal `<p>Hello world</p>` without escaping).
-            assert!(
-                actual.contains("```") && actual.contains("<p>Hello world</p>"),
-                "expected fenced code block with literal HTML, got: {actual:?}"
-            );
-            Some(
-                "GitHub highlight-text-html-basic fenced as code (language tag normalization tracked in structural gate)",
-            )
+            Some((
+                DivergenceKind::Intentional,
+                "explicit empty <thead> preserved faithfully instead of promoting <tbody> row",
+            ))
         }
         _ => None,
     }
@@ -385,7 +574,10 @@ fn turndown_7_2_5_all_147_cases_through_markitai_core() {
     );
 
     let mut failures = Vec::new();
-    let mut allowlisted = BTreeMap::new();
+    let mut strict_matches = 0usize;
+    let mut input_normalized = BTreeSet::new();
+    let mut intentional_divergences = BTreeMap::new();
+    let mut unsupported_options = BTreeMap::new();
 
     for case in &cases {
         // Standalone `<h2>`–`<h6>` with zero following body content is intentionally pruned by
@@ -397,6 +589,7 @@ fn turndown_7_2_5_all_147_cases_through_markitai_core() {
             "h2" | "h2 as atx" | "h3" | "heading with child" | "leading whitespace in heading"
         );
         let (input_html, expected_md) = if is_lone_subheading {
+            input_normalized.insert(case.name.as_str());
             (
                 format!("{}<p>body</p>", case.html),
                 format!("{}\n\nbody", case.expected_md),
@@ -425,8 +618,16 @@ fn turndown_7_2_5_all_147_cases_through_markitai_core() {
         };
         let actual = actual_owned.trim();
 
-        if let Some(reason) = verify_intentional_turndown_divergence(case, actual) {
-            allowlisted.insert(format!("#{} {}", case.index, case.name), reason);
+        if let Some((kind, reason)) = verify_intentional_turndown_divergence(case, actual) {
+            let entry = format!("#{} {}", case.index, case.name);
+            match kind {
+                DivergenceKind::Intentional => {
+                    intentional_divergences.insert(entry, reason);
+                }
+                DivergenceKind::UnsupportedOption => {
+                    unsupported_options.insert(entry, reason);
+                }
+            }
             continue;
         }
 
@@ -444,16 +645,50 @@ fn turndown_7_2_5_all_147_cases_through_markitai_core() {
                 actual_ast,
                 expected_ast
             ));
+        } else if !is_lone_subheading {
+            strict_matches += 1;
         }
     }
 
     assert!(
         failures.is_empty(),
-        "Turndown 7.2.5 conformance failures ({}/{} failed, {} allowlisted):\n\n{}",
+        "Turndown 7.2.5 conformance failures ({}/{} failed; strict={}, input_normalized={}, intentional={}, unsupported_options={}):\n\n{}",
         failures.len(),
         cases.len(),
-        allowlisted.len(),
+        strict_matches,
+        input_normalized.len(),
+        intentional_divergences.len(),
+        unsupported_options.len(),
         failures.join("\n\n")
+    );
+
+    // Keep audited counts in lockstep with the module doc comment so divergences
+    // never grow or shift silently.
+    assert_eq!(
+        strict_matches, 133,
+        "strict Turndown AST match count drifted"
+    );
+    assert_eq!(
+        input_normalized.len(),
+        5,
+        "input-normalized lone subheading count drifted: {input_normalized:?}"
+    );
+    assert_eq!(
+        intentional_divergences.len(),
+        6,
+        "intentional Turndown divergence count drifted: {intentional_divergences:?}"
+    );
+    assert_eq!(
+        unsupported_options.len(),
+        3,
+        "unsupported Turndown opt-in option count drifted: {unsupported_options:?}"
+    );
+    assert_eq!(
+        strict_matches
+            + input_normalized.len()
+            + intentional_divergences.len()
+            + unsupported_options.len(),
+        cases.len()
     );
 }
 
@@ -467,7 +702,8 @@ fn turndown_plugin_gfm_1_0_2_all_18_cases_through_markitai_core() {
     );
 
     let mut failures = Vec::new();
-    let mut allowlisted = BTreeMap::new();
+    let mut strict_matches = 0usize;
+    let mut intentional_divergences = BTreeMap::new();
 
     for case in &cases {
         let doc = extract_html(&case.html, None).unwrap_or_else(|err| {
@@ -478,8 +714,9 @@ fn turndown_plugin_gfm_1_0_2_all_18_cases_through_markitai_core() {
         });
         let actual = doc.markdown.trim();
 
-        if let Some(reason) = verify_intentional_gfm_divergence(case, actual) {
-            allowlisted.insert(format!("#{} {}", case.index, case.name), reason);
+        if let Some((kind, reason)) = verify_intentional_gfm_divergence(case, actual) {
+            assert_eq!(kind, DivergenceKind::Intentional);
+            intentional_divergences.insert(format!("#{} {}", case.index, case.name), reason);
             continue;
         }
 
@@ -496,21 +733,41 @@ fn turndown_plugin_gfm_1_0_2_all_18_cases_through_markitai_core() {
                 actual_ast,
                 expected_ast
             ));
+        } else {
+            strict_matches += 1;
         }
     }
 
     assert!(
         failures.is_empty(),
-        "turndown-plugin-gfm 1.0.2 conformance failures ({}/{} failed, {} allowlisted):\n\n{}",
+        "turndown-plugin-gfm 1.0.2 conformance failures ({}/{} failed; strict={}, intentional={}):\n\n{}",
         failures.len(),
         cases.len(),
-        allowlisted.len(),
+        strict_matches,
+        intentional_divergences.len(),
         failures.join("\n\n")
     );
+
+    // Keep audited counts in lockstep with the module doc comment.
+    assert_eq!(strict_matches, 11, "strict GFM AST match count drifted");
+    assert_eq!(
+        intentional_divergences.len(),
+        7,
+        "intentional GFM divergence count drifted: {intentional_divergences:?}"
+    );
+    assert_eq!(strict_matches + intentional_divergences.len(), cases.len());
 }
 
 #[test]
 fn turndown_targeted_exact_syntax_invariants() {
+    // 0. `canonical_ast` MUST distinguish GFM table column alignment values (`Left`,
+    // `Center`, `Right`, `None`) rather than discarding them to column count only.
+    assert_ne!(
+        canonical_ast("| A | B | C | D |\n| :-- | :-: | --: | --- |\n| 1 | 2 | 3 | 4 |"),
+        canonical_ast("| A | B | C | D |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |"),
+        "canonical_ast must preserve and compare GFM table column alignments"
+    );
+
     // 1. Dynamic fence length around triple and quadruple backticks.
     let triple = extract_html("<pre><code>```\nCode\n```\n</code></pre>", None)
         .unwrap()
@@ -544,6 +801,22 @@ fn turndown_targeted_exact_syntax_invariants() {
         .markdown
         .trim(),
         "``here are three ``` here are four ```` here is one ` that's it``"
+    );
+    // Exact verification of the two `preformattedCode` Turndown cases that pass strictly
+    // without allowlisting.
+    assert_eq!(
+        extract_html("<b>tight</b><code>code</code><b>wrap</b>", None)
+            .unwrap()
+            .markdown
+            .trim(),
+        "**tight**`code`**wrap**"
+    );
+    assert_eq!(
+        extract_html("<b>not so tight </b><code>code</code><b> wrap</b>", None)
+            .unwrap()
+            .markdown
+            .trim(),
+        "**not so tight** `code` **wrap**"
     );
 
     // 3. URL, alt, and title escaping (Turndown 7.2.5 synced regressions).

@@ -259,10 +259,52 @@ fn is_css_empty(element: ElementRef<'_>) -> bool {
     })
 }
 
-/// Whether `class_attr` carries a `paywall` class token/substring (e.g.
-/// Future PLC's `<div class="paywall" aria-hidden="true">`).
-fn has_paywall_class(class_attr: Option<&str>) -> bool {
-    class_attr.is_some_and(|c| contains_ascii_ci(c, b"paywall"))
+/// Whether `class_attr` carries the exact `paywall` class token without
+/// overlay/modal/banner/prompt/gate/cta chrome qualifiers (e.g. Future PLC's
+/// `<div class="paywall" aria-hidden="true">`, excluding `.paywall-overlay`).
+fn has_exact_paywall_class(class_attr: Option<&str>) -> bool {
+    let Some(classes) = class_attr else {
+        return false;
+    };
+    let mut exact = false;
+    for tok in classes.split_ascii_whitespace() {
+        if tok.eq_ignore_ascii_case("paywall") {
+            exact = true;
+        } else if contains_ascii_ci(tok, b"overlay")
+            || contains_ascii_ci(tok, b"modal")
+            || contains_ascii_ci(tok, b"banner")
+            || contains_ascii_ci(tok, b"prompt")
+            || contains_ascii_ci(tok, b"gate")
+            || contains_ascii_ci(tok, b"cta")
+        {
+            return false;
+        }
+    }
+    exact
+}
+
+/// Whether `element` is a real paywall-gated article container (exact `paywall`
+/// class with `<p>` prose, or a non-link child of an exact `paywall` container)
+/// rather than a `.paywall-overlay` subscription prompt.
+fn is_paywall_content_exempt(
+    element: ElementRef<'_>,
+    tag_name: &str,
+    class_attr: Option<&str>,
+) -> bool {
+    if has_exact_paywall_class(class_attr)
+        && element
+            .descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .any(|d| d.value().name() == "p" && non_link_words_capped(d, 3) >= 3)
+    {
+        return true;
+    }
+    tag_name != "a"
+        && element
+            .parent()
+            .and_then(ElementRef::wrap)
+            .is_some_and(|p| has_exact_paywall_class(p.value().attribute("class")))
 }
 
 /// Whether `class_attr` marks a mixed article-and-ad wrapper (`with-ad`,
@@ -380,49 +422,115 @@ pub(super) fn is_hash_link(element: ElementRef<'_>) -> bool {
         })
 }
 
+/// Whether `element` contains a primary content landmark (`<main>`, `<article>`,
+/// `<h1>`, or `role="main"`), guarding chrome/sidebar/footer/nav/hide rules
+/// against ever pruning a layout container holding the page's primary content.
+fn contains_content_landmark(element: ElementRef<'_>) -> bool {
+    element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|d| {
+            matches!(d.value().name(), "main" | "article" | "h1")
+                || d.value().attribute("role").is_some_and(|r| {
+                    r.split_ascii_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("main"))
+                })
+        })
+}
+
+/// Whether a class token is a responsive show utility that restores visibility
+/// on larger viewports (Bootstrap `d-md-block`, Tailwind `md:flex`, Foundation
+/// `show-for-medium`, Webflow/custom `medium-flex`/`medium-block`/`large-block`).
+fn is_responsive_show_class(class: &str) -> bool {
+    // Bootstrap shows a `d-none` element again at a breakpoint (`d-md-block`).
+    if let Some(utility) = class.strip_prefix("d-")
+        && let Some((breakpoint, shown)) = utility.split_once('-')
+        && matches!(breakpoint, "sm" | "md" | "lg" | "xl" | "xxl")
+        && shown != "none"
+    {
+        return true;
+    }
+    if let Some((variant, utility)) = class.split_once(':')
+        && (matches!(variant, "sm" | "md" | "lg" | "xl" | "2xl")
+            || ((variant.starts_with("min-[") || variant.starts_with("max-["))
+                && variant.ends_with(']')))
+        && [
+            "block", "flex", "grid", "inline", "table", "contents", "visible",
+        ]
+        .iter()
+        .any(|shown| utility.starts_with(shown))
+    {
+        return true;
+    }
+    // Foundation `show-for-medium` / `show-for-large` (excluding `show-for-sr`).
+    if let Some(rest) = class
+        .get(..9)
+        .filter(|p| p.eq_ignore_ascii_case("show-for-"))
+        .map(|_| &class[9..])
+        && !rest.is_empty()
+        && !rest.eq_ignore_ascii_case("sr")
+    {
+        return true;
+    }
+    // Responsive breakpoint display classes such as `medium-flex`, `medium-block`,
+    // `large-block`, `large-flex`.
+    if let Some((bp, display)) = class.split_once('-')
+        && ["medium", "large", "xlarge", "tablet", "desktop"]
+            .iter()
+            .any(|b| bp.eq_ignore_ascii_case(b))
+        && [
+            "flex", "block", "grid", "inline", "table", "show", "visible",
+        ]
+        .iter()
+        .any(|d| {
+            display
+                .get(..d.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(d))
+        })
+    {
+        return true;
+    }
+    false
+}
+
 /// Whether a page's framework classes hide an element as defuddle reads them:
 /// `hidden` or `invisible`, also behind a variant (`md:hidden`, a site's own
-/// `not-machine:hidden`), Bulma's `is-hidden`, Bootstrap's `d-none` or a
-/// CSS-module `isHidden-…` name or a BEM `hidden` modifier
+/// `not-machine:hidden`), Bulma's `is-hidden`, Bootstrap's `d-none`, a
+/// CSS-module `isHidden-…` name, a BEM `hidden` modifier
 /// (`feedback--response__hidden`, `menu--hidden`; not `visually--hidden` or
-/// `overflow--hidden`), unless a responsive class shows it again
-/// (`hidden md:block`, `d-none d-lg-flex`) or `empty:hidden` targets a
-/// non-empty element. Arbitrary variants (`[&_.x]:hidden`) target other
-/// elements. Fragments (books, email) come without the site's style sheet,
-/// so this is full-page chrome only.
+/// `overflow--hidden`), or whitespace-exact `hide` / `ipsHide` / `u-hidden`
+/// (guarded against primary landmarks), unless a responsive class shows it
+/// again (`hidden md:block`, `d-none d-lg-flex`, `hide medium-flex`,
+/// `show-for-large`) or `empty:hidden` targets a non-empty element. Arbitrary
+/// variants (`[&_.x]:hidden`) target other elements. Fragments (books, email)
+/// come without the site's style sheet, so this is full-page chrome only.
 fn hidden_class(element: ElementRef<'_>, class_attr: Option<&str>) -> bool {
     let Some(classes) = class_attr else {
         return false;
     };
-    if classes.len() < 6
+    if classes.len() < 4
         || (!contains_ascii_ci(classes, b"hidden")
             && !contains_ascii_ci(classes, b"invisible")
-            && !contains_ascii_ci(classes, b"d-none"))
+            && !contains_ascii_ci(classes, b"d-none")
+            && !contains_ascii_ci(classes, b"hide"))
     {
         return false;
     }
-    let mut hidden = false;
+    let mut strong_hidden = false;
+    let mut utility_hide = false;
     let mut empty_checked: Option<bool> = None;
     for class in classes.split_ascii_whitespace() {
-        // Bootstrap shows a `d-none` element again at a breakpoint (`d-md-block`).
-        if let Some(utility) = class.strip_prefix("d-")
-            && let Some((breakpoint, shown)) = utility.split_once('-')
-            && matches!(breakpoint, "sm" | "md" | "lg" | "xl" | "xxl")
-            && shown != "none"
-        {
-            return false;
-        }
-        if let Some((variant, utility)) = class.split_once(':')
-            && (matches!(variant, "sm" | "md" | "lg" | "xl" | "2xl")
-                || ((variant.starts_with("min-[") || variant.starts_with("max-["))
-                    && variant.ends_with(']')))
-            && ["block", "flex", "grid", "inline", "table", "contents"]
-                .iter()
-                .any(|shown| utility.starts_with(shown))
-        {
+        if is_responsive_show_class(class) {
             return false;
         }
         if class.contains('[') {
+            continue;
+        }
+        // Whitespace-exact utility classes (`hide`, `ipsHide`, `u-hidden`).
+        // Never hyphen-split (`tablet--hide`, `main-title-hide` stay visible).
+        if matches!(class, "hide" | "ipsHide" | "u-hidden") {
+            utility_hide = true;
             continue;
         }
         // Tailwind `empty:hidden` / `sm:empty:hidden` / `empty:invisible` only
@@ -451,9 +559,17 @@ fn hidden_class(element: ElementRef<'_>, class_attr: Option<&str>) -> bool {
                         .any(|kind| block.ends_with(kind))
             })
         });
-        hidden |= matches!(bare, "hidden" | "invisible" | "d-none") || module || modifier;
+        strong_hidden |= matches!(bare, "hidden" | "invisible" | "d-none") || module || modifier;
     }
-    hidden
+    if strong_hidden {
+        return true;
+    }
+    utility_hide
+        && !matches!(
+            element.value().name(),
+            "main" | "article" | "body" | "html" | "h1"
+        )
+        && !contains_content_landmark(element)
 }
 
 /// Whether a link leads to a site's feed: an RSS or Atom document or the
@@ -1258,7 +1374,7 @@ fn has_body_block_except_heading(element: ElementRef<'_>) -> bool {
 fn breadcrumb_bar(element: ElementRef<'_>) -> bool {
     let tag = element.value().name();
     if tag == "ads-breadcrumbs" {
-        return !has_body_block(element) && capped_words(element, 41) <= 40;
+        return !has_body_block(element) && chrome_words_capped(element, 41) <= 40;
     }
     if !matches!(tag, "nav" | "div" | "ol" | "ul" | "section") {
         return false;
@@ -1282,7 +1398,7 @@ fn breadcrumb_bar(element: ElementRef<'_>) -> bool {
         return false;
     }
     !has_body_block(element)
-        && capped_words(element, 41) <= 40
+        && chrome_words_capped(element, 41) <= 40
         && element
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -1323,7 +1439,7 @@ fn pagination_bar(element: ElementRef<'_>) -> bool {
         return false;
     }
     !has_body_block(element)
-        && capped_words(element, 41) <= 40
+        && chrome_words_capped(element, 41) <= 40
         && element
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -1829,11 +1945,7 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     // slides (e.g. Slick `.slick-slide`) carrying real paragraphs/steps are preserved.
     if aria_hidden
         && tabindex == Some("-1")
-        && !has_paywall_class(class_attr)
-        && !element
-            .parent()
-            .and_then(ElementRef::wrap)
-            .is_some_and(|p| has_paywall_class(p.value().attribute("class")))
+        && !is_paywall_content_exempt(element, tag_name, class_attr)
         && !contains_math(element)
         && !element
             .descendants()
@@ -1979,6 +2091,39 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     {
         return true;
     }
+    // Short link-only print-header and tag/category link lists (`print-header`,
+    // `post-tags`, `entry-tags`, `article-tags`, `tag-links`, `tags-links`,
+    // `tagcloud`, `cat-links`, <= 40 words, no `<p>` prose).
+    if !with_ad
+        && matches!(
+            tag_name,
+            "div" | "section" | "aside" | "ul" | "ol" | "span" | "p" | "header" | "footer"
+        )
+        && (class_attr.is_some() || matchable_id.is_some())
+        && !note(facts, element)
+        && short_print_or_tag_chrome(element, class_attr, matchable_id)
+    {
+        return true;
+    }
+    // WordPress sidebar widget classes (`widget_categories`, `widget_rss`, ...),
+    // including classic `<li class="widget widget_categories">` items.
+    if !with_ad
+        && matches!(tag_name, "div" | "section" | "aside" | "ul" | "ol" | "li")
+        && (class_attr.is_some() || matchable_id.is_some())
+        && any_name(is_wp_widget_chrome_name)
+        && !note(facts, element)
+        && !contains_content_landmark(element)
+    {
+        return true;
+    }
+    // Comment `<article>` nested inside an outer non-comment `<article>` after
+    // >= 100 prose words (e.g. Drupal comment streams embedded in the node).
+    if tag_name == "article"
+        && is_comment_article(element)
+        && has_preceding_prose_in_outer_article(element, 100)
+    {
+        return true;
+    }
     if tag_name == "header" {
         return banner(element);
     }
@@ -2055,6 +2200,23 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
     {
         return true;
     }
+    // Nested comment containers (`#comments`, `.comments-area`, `.entry-comments`,
+    // `.comment-list`) holding comment `<article>`s inside an outer primary
+    // `<article>` after >= 100 prose words.
+    if matches!(tag_name, "div" | "section" | "ol" | "ul")
+        && is_nested_comment_container(element, class_attr, matchable_id)
+    {
+        return true;
+    }
+    // Guarded zero-risk & Tier B chrome blocks: non-`<footer>` footers, share
+    // widgets, exact-token sidebars, non-`<nav>` navigation, and trending/related
+    // wrappers (all strictly guarded against `<main>`/`<article>`/`<h1>` and prose).
+    if !with_ad
+        && (class_attr.is_some() || matchable_id.is_some())
+        && guarded_block_chrome(element, tag_name, class_attr, matchable_id)
+    {
+        return true;
+    }
     if (class_attr.is_some() || matchable_id.is_some())
         && any_name(|w| {
             w.len() >= 3
@@ -2098,6 +2260,56 @@ fn chrome(facts: &Facts, element: ElementRef<'_>) -> bool {
 #[inline]
 fn capped_words(element: ElementRef<'_>, cap: usize) -> usize {
     super::count_element_words_capped(element, cap)
+}
+
+/// Count half-word units for chrome length caps: each non-CJK word counts as
+/// 2 half-units (1 word) and each CJK character counts as 1 half-unit (0.5 word,
+/// ~2 Han chars per English word) so short Chinese breadcrumbs, share bars, and
+/// promo boxes stay within chrome word caps while long CJK prose blocks survive.
+fn chrome_word_half_units(text: &str) -> usize {
+    let mut half_units = 0usize;
+    let mut in_word = false;
+    for ch in text.chars() {
+        let is_cjk = matches!(
+            ch as u32,
+            0x3040..=0x30ff
+                | 0x3400..=0x4dbf
+                | 0x4e00..=0x9fff
+                | 0xac00..=0xd7af
+                | 0xf900..=0xfaff
+                | 0x20000..=0x323af
+        );
+        if is_cjk {
+            half_units += 1;
+            in_word = false;
+        } else if ch.is_alphanumeric() {
+            if !in_word {
+                half_units += 2;
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+        }
+    }
+    half_units
+}
+
+/// CJK-scaled word count for chrome cap checks (`breadcrumb_bar`, `promo_box`,
+/// `pagination_bar`, `subscription_dialog`, `short_print_or_tag_chrome`),
+/// stopping once `cap` scaled words (`cap * 2` half-units) are reached.
+fn chrome_words_capped(element: ElementRef<'_>, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let cap_half = cap.saturating_mul(2);
+    let mut half_units = 0usize;
+    for text in element.text() {
+        half_units = half_units.saturating_add(chrome_word_half_units(text));
+        if half_units >= cap_half {
+            return cap;
+        }
+    }
+    half_units.div_ceil(2)
 }
 
 /// Count CJK-aware content words inside `element`, discounting in-page `#hash`
@@ -2386,8 +2598,483 @@ fn language_switcher(facts: &Facts, element: ElementRef<'_>) -> bool {
     walk(facts, element, &mut found) && found.lists > 0
 }
 
+/// Whether an `<article>` element represents a user comment (WordPress
+/// `<article id="div-comment-*" class="comment-body">`, Drupal
+/// `<article class="comment js-comment">`, `<article id="comment-*">`,
+/// `<article id="article-comment-*">`) rather than a primary article.
+pub(super) fn is_comment_article(element: ElementRef<'_>) -> bool {
+    let value = element.value();
+    if value.name() != "article" || value.attrs.is_empty() {
+        return false;
+    }
+    if let Some(id) = value.attribute("id") {
+        let bytes = id.trim().as_bytes();
+        if (bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"comment-"))
+            || (bytes.len() > 12 && bytes[..12].eq_ignore_ascii_case(b"div-comment-"))
+            || (bytes.len() > 16 && bytes[..16].eq_ignore_ascii_case(b"article-comment-"))
+        {
+            return true;
+        }
+    }
+    value.attribute("class").is_some_and(|classes| {
+        classes.split_ascii_whitespace().any(|tok| {
+            tok.eq_ignore_ascii_case("comment")
+                || tok.eq_ignore_ascii_case("comment-body")
+                || tok.eq_ignore_ascii_case("js-comment")
+        })
+    })
+}
+
+/// Whether `element` sits inside an outer non-comment `<article>` with at least
+/// `min_words` non-link prose words preceding it in document order.
+fn has_preceding_prose_in_outer_article(element: ElementRef<'_>, min_words: usize) -> bool {
+    let Some(outer) = element
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|anc| anc.value().name() == "article" && !is_comment_article(*anc))
+    else {
+        return false;
+    };
+    let target_id = element.id();
+    let mut words = 0usize;
+    let mut stack: Vec<_> = outer.children().rev().collect();
+    while let Some(node) = stack.pop() {
+        if node.id() == target_id {
+            return false;
+        }
+        match node.value() {
+            Node::Text(t) => {
+                words = words.saturating_add(super::count_words(&t.text));
+                if words >= min_words {
+                    return true;
+                }
+            }
+            Node::Element(el) => {
+                if matches!(
+                    el.name(),
+                    "script" | "style" | "noscript" | "template" | "nav" | "button" | "a"
+                ) {
+                    continue;
+                }
+                if let Some(child_el) = ElementRef::wrap(node) {
+                    if super::is_hidden(child_el) || is_comment_article(child_el) {
+                        continue;
+                    }
+                    let start = stack.len();
+                    stack.extend(node.children());
+                    stack[start..].reverse();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `element` is a comment-stream wrapper (`#comments`, `.comments-area`,
+/// `.entry-comments`, `.comment-list`) containing comment `<article>`s nested
+/// inside an outer primary `<article>` after >= 100 prose words.
+fn is_nested_comment_container(
+    element: ElementRef<'_>,
+    class_attr: Option<&str>,
+    matchable_id: Option<&str>,
+) -> bool {
+    let matched = matchable_id.is_some_and(|id| id.eq_ignore_ascii_case("comments"))
+        || class_attr.is_some_and(|cls| {
+            cls.split_ascii_whitespace().any(|tok| {
+                tok.eq_ignore_ascii_case("comments-area")
+                    || tok.eq_ignore_ascii_case("entry-comments")
+                    || tok.eq_ignore_ascii_case("comment-list")
+            })
+        });
+    if !matched {
+        return false;
+    }
+    let mut has_comment_article = false;
+    for d in element.descendants().skip(1).filter_map(ElementRef::wrap) {
+        let name = d.value().name();
+        if matches!(name, "main" | "h1") {
+            return false;
+        }
+        if name == "article" {
+            if is_comment_article(d) {
+                has_comment_article = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    has_comment_article && has_preceding_prose_in_outer_article(element, 100)
+}
+
+#[inline]
+fn is_wp_widget_chrome_name(word: &str) -> bool {
+    let Some(rest) = word
+        .as_bytes()
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case(b"widget_"))
+        .map(|_| &word[7..])
+    else {
+        return false;
+    };
+    [
+        "categories",
+        "rss",
+        "recent_entries",
+        "recent_comments",
+        "archive",
+        "tag_cloud",
+        "meta",
+        "pages",
+        "nav_menu",
+    ]
+    .iter()
+    .any(|suffix| rest.eq_ignore_ascii_case(suffix))
+}
+
+#[inline]
+fn is_footer_chrome_class(word: &str) -> bool {
+    let Some(&first) = word.as_bytes().first() else {
+        return false;
+    };
+    match first.to_ascii_lowercase() {
+        b'f' => {
+            word.eq_ignore_ascii_case("footer-wrapper")
+                || word.eq_ignore_ascii_case("footer-container")
+                || word.eq_ignore_ascii_case("footerMenuBlock")
+                || word.eq_ignore_ascii_case("footer-bottom")
+                || word.eq_ignore_ascii_case("footer-copyright")
+        }
+        b'p' => word.eq_ignore_ascii_case("page-footer"),
+        b's' => word.eq_ignore_ascii_case("site-footer") || word.eq_ignore_ascii_case("site-info"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_share_widget_chrome_name(word: &str) -> bool {
+    let Some(&first) = word.as_bytes().first() else {
+        return false;
+    };
+    match first.to_ascii_lowercase() {
+        b'a' => word.eq_ignore_ascii_case("addtoany") || word.eq_ignore_ascii_case("a2a_kit"),
+        b'c' => word.eq_ignore_ascii_case("cPostShareMenu"),
+        b'h' => word.eq_ignore_ascii_case("heateor_sss"),
+        b's' => {
+            word.eq_ignore_ascii_case("sharedaddy")
+                || word.eq_ignore_ascii_case("sd-sharing")
+                || word.eq_ignore_ascii_case("share-this")
+                || word.eq_ignore_ascii_case("social-sharing")
+                || word.eq_ignore_ascii_case("ssba")
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_dedicated_sidebar_token(word: &str) -> bool {
+    let Some(&first) = word.as_bytes().first() else {
+        return false;
+    };
+    match first.to_ascii_lowercase() {
+        b'a' => word.eq_ignore_ascii_case("article-sidebar"),
+        b'l' => word.eq_ignore_ascii_case("left-sidebar"),
+        b'p' => word.eq_ignore_ascii_case("post-sidebar"),
+        b'r' => word.eq_ignore_ascii_case("right-sidebar"),
+        b's' => {
+            word.eq_ignore_ascii_case("site-sidebar")
+                || word.eq_ignore_ascii_case("sidebar-primary")
+                || word.eq_ignore_ascii_case("sidebar-secondary")
+        }
+        b'w' => word.eq_ignore_ascii_case("widget-area"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_nav_chrome_name(word: &str) -> bool {
+    let Some(&first) = word.as_bytes().first() else {
+        return false;
+    };
+    match first.to_ascii_lowercase() {
+        b'c' => word.eq_ignore_ascii_case("con_nav_droplist"),
+        b'g' => word.eq_ignore_ascii_case("genesis-nav-menu"),
+        b'h' => word.eq_ignore_ascii_case("header-nav") || word.eq_ignore_ascii_case("head_nav"),
+        b'm' => word.eq_ignore_ascii_case("main-navigation"),
+        b'n' => {
+            word.eq_ignore_ascii_case("navbar-nav")
+                || word.eq_ignore_ascii_case("nav-menu")
+                || word.eq_ignore_ascii_case("navbar_component")
+        }
+        b'p' => word.eq_ignore_ascii_case("primary-navigation"),
+        b'r' => {
+            word.eq_ignore_ascii_case("region-main-nav")
+                || word.eq_ignore_ascii_case("region-header")
+        }
+        b's' => word.eq_ignore_ascii_case("site-navigation"),
+        b't' => word.eq_ignore_ascii_case("top-nav"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_related_or_trending_chrome_name(word: &str) -> bool {
+    let Some(&first) = word.as_bytes().first() else {
+        return false;
+    };
+    match first.to_ascii_lowercase() {
+        b'm' => {
+            word.eq_ignore_ascii_case("more-stories")
+                || word.eq_ignore_ascii_case("m-hotArticle")
+                || word.eq_ignore_ascii_case("most-popular")
+                || word.eq_ignore_ascii_case("most-read")
+        }
+        b'n' => word.eq_ignore_ascii_case("next-prev"),
+        b'p' => {
+            word.eq_ignore_ascii_case("popular-posts")
+                || word.eq_ignore_ascii_case("post-navigation")
+        }
+        b'r' => {
+            word.eq_ignore_ascii_case("rail--trending") || word.eq_ignore_ascii_case("row-more")
+        }
+        b't' => {
+            word.eq_ignore_ascii_case("trending_articles")
+                || word.eq_ignore_ascii_case("trending_videos")
+        }
+        _ => false,
+    }
+}
+
+/// Whether `element` contains any `<p>` (including itself if `<p>`) holding at
+/// least `min_non_link_words` non-link prose words.
+fn has_prose_paragraph_words(element: ElementRef<'_>, min_non_link_words: usize) -> bool {
+    element.descendants().filter_map(ElementRef::wrap).any(|d| {
+        d.value().name() == "p"
+            && non_link_words_capped(d, min_non_link_words) >= min_non_link_words
+    })
+}
+
+/// Short link-only print-header and tag/category link lists (`<= 40` words,
+/// no `<p>` prose, no content landmarks or structured blocks).
+fn short_print_or_tag_chrome(
+    element: ElementRef<'_>,
+    class_attr: Option<&str>,
+    matchable_id: Option<&str>,
+) -> bool {
+    let mut is_print_header = false;
+    let mut is_tag_list = false;
+    for tok in class_attr
+        .into_iter()
+        .flat_map(str::split_ascii_whitespace)
+        .chain(matchable_id)
+    {
+        if tok.eq_ignore_ascii_case("print-header") {
+            is_print_header = true;
+        } else if [
+            "post-tags",
+            "entry-tags",
+            "article-tags",
+            "tag-links",
+            "tags-links",
+            "tagcloud",
+            "cat-links",
+        ]
+        .iter()
+        .any(|name| tok.eq_ignore_ascii_case(name))
+        {
+            is_tag_list = true;
+        }
+    }
+    if !is_print_header && !is_tag_list {
+        return false;
+    }
+    if contains_content_landmark(element) || chrome_words_capped(element, 41) > 40 {
+        return false;
+    }
+    let mut has_link = false;
+    for d in element.descendants().filter_map(ElementRef::wrap) {
+        let name = d.value().name();
+        if matches!(name, "table" | "pre" | "blockquote" | "math" | "figure") {
+            return false;
+        }
+        if name == "p" && non_link_words_capped(d, 6) >= 6 {
+            return false;
+        }
+        if name == "a" && d.value().attribute("href").is_some() {
+            has_link = true;
+        }
+    }
+    if is_print_header {
+        return true;
+    }
+    has_link && non_link_words_capped(element, 9) <= 8
+}
+
+/// Guarded block-level chrome rules for non-`<footer>` footers, share widgets,
+/// whitespace-exact sidebars, non-`<nav>` navigation, and trending/related boxes.
+fn guarded_block_chrome(
+    element: ElementRef<'_>,
+    tag_name: &str,
+    class_attr: Option<&str>,
+    matchable_id: Option<&str>,
+) -> bool {
+    let any_tok = |pred: fn(&str) -> bool| {
+        class_attr
+            .into_iter()
+            .flat_map(str::split_ascii_whitespace)
+            .chain(matchable_id)
+            .any(pred)
+    };
+    let is_footer = (matches!(tag_name, "div" | "section" | "aside")
+        && (any_tok(is_footer_chrome_class)
+            || matchable_id.is_some_and(|id| id.eq_ignore_ascii_case("colophon"))))
+        || (tag_name == "div" && matchable_id.is_some_and(|id| id.eq_ignore_ascii_case("footer")));
+    let is_share = matches!(tag_name, "div" | "section" | "aside" | "ul" | "ol")
+        && any_tok(is_share_widget_chrome_name);
+    let mut has_dedicated_sidebar = false;
+    let mut has_bare_sidebar = false;
+    if matches!(tag_name, "div" | "section" | "aside") {
+        if matchable_id.is_some_and(|id| {
+            id.eq_ignore_ascii_case("sidebar")
+                || id.eq_ignore_ascii_case("secondary")
+                || is_dedicated_sidebar_token(id)
+        }) {
+            has_dedicated_sidebar = true;
+        }
+        if let Some(cls) = class_attr {
+            for tok in cls.split_ascii_whitespace() {
+                if is_dedicated_sidebar_token(tok) {
+                    has_dedicated_sidebar = true;
+                } else if tok.eq_ignore_ascii_case("sidebar") {
+                    has_bare_sidebar = true;
+                }
+            }
+        }
+    }
+    let is_sidebar = has_dedicated_sidebar || has_bare_sidebar;
+    let is_nav = matches!(tag_name, "div" | "section" | "aside" | "ul" | "ol")
+        && any_tok(is_nav_chrome_name);
+    let is_related = any_tok(is_related_or_trending_chrome_name);
+
+    if !is_footer && !is_share && !is_sidebar && !is_nav && !is_related {
+        return false;
+    }
+    if contains_content_landmark(element) {
+        return false;
+    }
+    if is_footer || is_share {
+        return true;
+    }
+    let has_code_or_math = element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|d| matches!(d.value().name(), "pre" | "math"));
+    if has_code_or_math {
+        return false;
+    }
+    let total_words = capped_words(element, 500);
+    let non_link_words = non_link_words_capped(element, 500);
+    let linked_words = total_words.saturating_sub(non_link_words);
+
+    if is_nav {
+        let has_table = element
+            .descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .any(|d| d.value().name() == "table");
+        if !has_table
+            && !has_prose_paragraph_words(element, 15)
+            && (total_words == 0 || linked_words.saturating_mul(5) >= total_words.saturating_mul(3))
+        {
+            return true;
+        }
+    }
+    if is_related {
+        let has_structured = element
+            .descendants()
+            .skip(1)
+            .filter_map(ElementRef::wrap)
+            .any(|d| matches!(d.value().name(), "table" | "blockquote"));
+        if !has_structured
+            && !has_prose_paragraph_words(element, 25)
+            && (total_words == 0
+                || linked_words.saturating_mul(5) >= total_words
+                || non_link_words <= 30)
+        {
+            return true;
+        }
+    }
+    if is_sidebar {
+        let has_prose_p = has_prose_paragraph_words(element, 15);
+        // Preserve pure-prose editorial pull-out boxes (no links/nav/form/list chrome
+        // and carrying a real prose paragraph), as well as bare `.sidebar` pull-outs
+        // nested inside an `<article>` with low link density.
+        if has_prose_p {
+            let has_chrome_child = linked_words > 0
+                || element
+                    .descendants()
+                    .skip(1)
+                    .filter_map(ElementRef::wrap)
+                    .any(|d| matches!(d.value().name(), "nav" | "form" | "ul" | "ol"));
+            if !has_chrome_child {
+                return false;
+            }
+            if !has_dedicated_sidebar
+                && linked_words.saturating_mul(5) < total_words.saturating_mul(2)
+                && element
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|anc| anc.value().name() == "article" && !is_comment_article(anc))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Whether `href` points to a social share-intent endpoint (Jetpack `?share=`,
+/// Facebook `sharer.php`, X/Twitter `intent/tweet`, Pinterest `pin/create`, etc.).
+fn is_share_intent_url(href: &str) -> bool {
+    let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const PATTERNS: &[&[u8]] = &[
+        b"?share=",
+        b"&share=",
+        b"sharer.php",
+        b"sharer/sharer",
+        b"facebook.com/sharer",
+        b"twitter.com/intent/tweet",
+        b"x.com/intent/tweet",
+        b"twitter.com/share",
+        b"x.com/intent/post",
+        b"pinterest.com/pin/create",
+        b"linkedin.com/sharing",
+        b"linkedin.com/sharearticle",
+        b"reddit.com/submit",
+        b"tumblr.com/share",
+        b"tumblr.com/widgets/share",
+        b"api.whatsapp.com/send",
+        b"wa.me/",
+        b"whatsapp://send",
+        b"t.me/share",
+        b"telegram.me/share",
+        b"bsky.app/intent/compose",
+        b"getpocket.com/save",
+        b"mailto:?subject=",
+        b"mailto:?body=",
+        b"window.print",
+    ];
+    PATTERNS.iter().any(|pat| contains_ascii_ci(trimmed, pat))
+}
+
 /// A row of share buttons: a block named for sharing whose few words (eight
-/// at most) are all the labels of its links and buttons.
+/// at most, or up to twenty-four when every link is a share-intent URL) are all
+/// the labels of its links and buttons.
 fn share_bar(element: ElementRef<'_>) -> bool {
     if !name_word(
         element,
@@ -2395,11 +3082,31 @@ fn share_bar(element: ElementRef<'_>) -> bool {
     ) {
         return false;
     }
-    let mut labels = 0;
+    let mut link_count = 0usize;
+    let mut all_share_intent = true;
+    for node in element.descendants().filter_map(ElementRef::wrap) {
+        if node.value().name() == "a" {
+            link_count += 1;
+            if !node
+                .value()
+                .attribute("href")
+                .is_some_and(is_share_intent_url)
+            {
+                all_share_intent = false;
+            }
+        }
+    }
+    let word_cap: usize = if link_count > 0 && all_share_intent {
+        24
+    } else {
+        8
+    };
+    let half_cap = word_cap.saturating_mul(2);
+    let mut half_units = 0usize;
     for node in element.descendants() {
         if let Node::Text(text) = node.value() {
-            let count = super::count_words(text);
-            if count == 0 {
+            let units = chrome_word_half_units(text);
+            if units == 0 {
                 continue;
             }
             let labelled = node
@@ -2410,13 +3117,14 @@ fn share_bar(element: ElementRef<'_>) -> bool {
             if !labelled {
                 return false;
             }
-            labels += count;
-            if labels > 8 {
+            half_units = half_units.saturating_add(units);
+            if half_units > half_cap {
                 return false;
             }
         }
     }
-    (1..=8).contains(&labels)
+    let labels = half_units.div_ceil(2);
+    (1..=word_cap).contains(&labels)
 }
 
 /// A short promotion box (under 30 words, no heading) named as one: a
@@ -2436,7 +3144,7 @@ fn promo_box(element: ElementRef<'_>) -> bool {
             "sponsor",
             "sponsored",
         ],
-    ) && capped_words(element, 30) < 30
+    ) && chrome_words_capped(element, 30) < 30
         && !element
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -2447,7 +3155,7 @@ fn promo_box(element: ElementRef<'_>) -> bool {
 /// discard a short one with an explicit subscription action.
 fn subscription_dialog(element: ElementRef<'_>) -> bool {
     (element.value().name() == "dialog" || token(element, "role", "dialog"))
-        && capped_words(element, 30) < 30
+        && chrome_words_capped(element, 30) < 30
         && element.text().map(str::len).sum::<usize>() < 512
         && !element
             .descendants()
@@ -2619,6 +3327,9 @@ fn kind(element: ElementRef<'_>) -> Kind {
     }
     if tag == "main" || has_tok(role, "main") {
         return Kind::Main;
+    }
+    if tag == "article" && is_comment_article(element) {
+        return Kind::Other;
     }
     if tag == "article"
         || has_tok(itemprop, "articleBody")
@@ -3121,8 +3832,65 @@ fn is_legacy_layout_table(table: ElementRef<'_>) -> bool {
     if val.name() != "table" || val.attribute("id") == Some("hnmain") {
         return false;
     }
+    // Never treat an explicitly semantic or annotated data table as a layout table.
+    if val.attribute("role").is_some_and(|role| {
+        role.split_ascii_whitespace().any(|r| {
+            r.eq_ignore_ascii_case("table")
+                || r.eq_ignore_ascii_case("grid")
+                || r.eq_ignore_ascii_case("treegrid")
+        })
+    }) || val.attribute("summary").is_some()
+        || val.attribute("border").is_some_and(|v| {
+            let v = v.trim();
+            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("none")
+        })
+        || val.attribute("frame").is_some_and(|v| {
+            let v = v.trim();
+            !v.is_empty() && !v.eq_ignore_ascii_case("void")
+        })
+        || val.attribute("rules").is_some_and(|v| {
+            let v = v.trim();
+            !v.is_empty() && !v.eq_ignore_ascii_case("none")
+        })
+        || table
+            .child_elements()
+            .any(|c| matches!(c.value().name(), "caption" | "thead"))
+    {
+        return false;
+    }
     let (_, rows) = super::table_rows(table);
-    if rows.is_empty() || super::table_grid(table, &rows, true) {
+    if rows.is_empty()
+        || rows.iter().any(|(row, head)| {
+            *head || super::table_cells(*row).any(|cell| cell.value().name() == "th")
+        })
+        || super::table_grid(table, &rows, true)
+    {
+        return false;
+    }
+    // Protect unannotated multi-row data/changelog tables (e.g. `v1 | LONG`,
+    // `v2 | Withdrawn`) where >= 2 rows each carry >= 2 cells with non-link text
+    // and no nested layout tables.
+    let multi_record_rows = rows
+        .iter()
+        .filter(|(row, _)| {
+            let mut non_link_cells = 0usize;
+            for cell in super::table_cells(*row) {
+                if cell
+                    .descendants()
+                    .skip(1)
+                    .filter_map(ElementRef::wrap)
+                    .any(|d| d.value().name() == "table")
+                {
+                    return false;
+                }
+                if non_link_words_capped(cell, 1) >= 1 {
+                    non_link_cells += 1;
+                }
+            }
+            non_link_cells >= 2
+        })
+        .count();
+    if multi_record_rows >= 2 {
         return false;
     }
     if layout_table_width_gt(table, 400)
@@ -3152,12 +3920,87 @@ fn is_legacy_layout_table(table: ElementRef<'_>) -> bool {
     })
 }
 
+/// Whether the visible portion of `root_el` strictly preceding `best_el` holds
+/// an article headline, dek, dateline, byline, or lead paragraph (`h1..h6`,
+/// `<b>`/`<strong>`/`<font>`/`<big>` with >= 2 non-link words, `<p>` with >= 3
+/// non-link words, or >= 4 total non-link words) that narrowing to `best_el`
+/// would delete.
+fn discarded_preceding_has_lead_or_headline(
+    facts: &Facts,
+    root_el: ElementRef<'_>,
+    best_el: ElementRef<'_>,
+) -> bool {
+    let target_id = best_el.id();
+    let ancestors: std::collections::HashSet<_> =
+        best_el.ancestors().map(|node| node.id()).collect();
+    let mut non_link_words = 0usize;
+    let mut stack: Vec<_> = root_el.children().rev().collect();
+    while let Some(node) = stack.pop() {
+        if node.id() == target_id {
+            return false;
+        }
+        match node.value() {
+            Node::Text(t) => {
+                non_link_words = non_link_words.saturating_add(super::count_words(&t.text));
+                if non_link_words >= 4 {
+                    return true;
+                }
+            }
+            Node::Element(el) => {
+                let tag = el.name();
+                if matches!(
+                    tag,
+                    "script" | "style" | "noscript" | "template" | "nav" | "button" | "a"
+                ) {
+                    continue;
+                }
+                let Some(child_el) = ElementRef::wrap(node) else {
+                    continue;
+                };
+                if discarded(facts, child_el) {
+                    continue;
+                }
+                if ancestors.contains(&node.id()) {
+                    // Ancestor of `best_el`: descend in document order so any
+                    // sibling text/elements before the path to `best_el` are inspected.
+                    let start = stack.len();
+                    stack.extend(node.children());
+                    stack[start..].reverse();
+                    continue;
+                }
+                // Entire subtree is strictly before `best_el` and will be discarded.
+                if heading(child_el) && non_link_words_capped(child_el, 1) >= 1 {
+                    return true;
+                }
+                if matches!(tag, "b" | "strong" | "font" | "big")
+                    && non_link_words_capped(child_el, 2) >= 2
+                {
+                    return true;
+                }
+                if tag == "p" && non_link_words_capped(child_el, 3) >= 3 {
+                    return true;
+                }
+                let start = stack.len();
+                stack.extend(node.children());
+                stack[start..].reverse();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Legacy table-layout prose recovery when a page has neither `<main>` nor any
 /// `<article>` / named content container: locates the dominant prose `<td>`
 /// inside a non-data layout `<table>`, strictly guarded by
-/// `best_cell_words * 2 >= body_words` so data tables, multi-column pages, and
-/// layouts with substantial outside prose keep the full `<body>`.
-fn find_table_based_content<'a>(nodes: &[Scored<'a>], root: usize) -> Option<ElementRef<'a>> {
+/// `best_cell_words * 2 >= body_words` and zero dropped headings or preceding
+/// headlines/lead text so data tables, multi-column pages, and table layouts
+/// with headlines outside the essay cell keep the full `<body>`.
+fn find_table_based_content<'a>(
+    facts: &Facts,
+    nodes: &[Scored<'a>],
+    root: usize,
+) -> Option<ElementRef<'a>> {
     let root_end = nodes[root].end;
     let mut layout_tables: Vec<(usize, usize)> = Vec::new();
     for (idx, node) in nodes[root..root_end].iter().enumerate() {
@@ -3216,8 +4059,9 @@ fn find_table_based_content<'a>(nodes: &[Scored<'a>], root: usize) -> Option<Ele
         }
     }
     let (best_idx, best_table_idx, best_prose) = best?;
-    // Never narrow to a table cell if it would drop a page `<h1>` outside the
-    // table, if there is nothing outside the cell to trim, or if another column
+    // Never narrow to a table cell if it would drop a heading (`h1..h6`) anywhere
+    // outside the cell, any preceding headline/dek/byline/lead text before the
+    // cell, if there is nothing outside the cell to trim, or if another column
     // / outside block carries substantial non-link prose (>20% of root prose).
     let root_prose = nodes[root].score.saturating_sub(nodes[root].furniture);
     if (nodes[root].has_h1 && !nodes[best_idx].has_h1)
@@ -3226,10 +4070,26 @@ fn find_table_based_content<'a>(nodes: &[Scored<'a>], root: usize) -> Option<Ele
     {
         return None;
     }
+    let best_end = nodes[best_idx].end;
+    // Refuse narrowing if ANY discarded element outside `best_idx..best_end`
+    // carries a non-link heading (`h1..h6`).
+    let has_discarded_heading = nodes[root..root_end].iter().enumerate().any(|(rel, n)| {
+        let abs = root + rel;
+        let outside_best = (abs < best_idx && n.end <= best_idx) || abs >= best_end;
+        outside_best && heading(n.element) && non_link_words_capped(n.element, 1) >= 1
+    });
+    if has_discarded_heading
+        || discarded_preceding_has_lead_or_headline(
+            facts,
+            nodes[root].element,
+            nodes[best_idx].element,
+        )
+    {
+        return None;
+    }
     // Single-pass CJK-aware word count across `nodes[root..root_end]`, tracking
     // `best_cell_words` and `body_words` together (strictly excluding discarded
     // scripts/styles/chrome, and including folded inline leaves).
-    let best_end = nodes[best_idx].end;
     let mut best_cell_words = 0usize;
     let mut body_words = 0usize;
     for (rel, n) in nodes[root..root_end].iter().enumerate() {
@@ -3415,7 +4275,7 @@ pub(super) fn select<'a>(document: &'a Html, facts: &Facts) -> ElementRef<'a> {
     let (candidate, teaser_score) = match (articles.as_slice(), candidates.len()) {
         (_, 0) => {
             if nodes[root].kind != Kind::Main
-                && let Some(cell) = find_table_based_content(&nodes, root)
+                && let Some(cell) = find_table_based_content(facts, &nodes, root)
             {
                 return cell;
             }
@@ -4337,5 +5197,289 @@ mod tests {
         );
         let hn_doc = Html::parse_document(&hn);
         assert_eq!(select(&hn_doc).value().name(), "body");
+    }
+
+    #[test]
+    fn legacy_table_layout_protects_semantic_data_tables_and_preceding_headlines() {
+        let long = "improvement ".repeat(60);
+
+        // Codex P1-7: `role="table"` + `<caption>` + sibling record row must never be narrowed.
+        let role_table = format!(
+            r#"<html><body>
+            <table role="table" width="600">
+              <caption>Changes</caption>
+              <tr><td>v1</td><td>{long}</td></tr>
+              <tr><td>v2</td><td>Withdrawn</td></tr>
+            </table>
+            </body></html>"#
+        );
+        let role_md = super::super::extract_html(&role_table, Some("https://example.test/changes"))
+            .unwrap()
+            .markdown;
+        assert!(role_md.contains("Changes"), "caption lost:\n{role_md}");
+        assert!(
+            role_md.contains("v1") && role_md.contains("v2"),
+            "rows lost:\n{role_md}"
+        );
+        assert!(
+            role_md.contains("Withdrawn"),
+            "sibling record lost:\n{role_md}"
+        );
+
+        // `role="grid"`, `summary`, `<thead>`, and unannotated multi-row data tables stay intact.
+        for table_open in [
+            r#"<table role="grid" width="600">"#,
+            r#"<table summary="Release status" width="600">"#,
+            r#"<table width="600">"#,
+        ] {
+            let html = format!(
+                r#"<html><body>{table_open}
+                  <tr><td>v1</td><td>{long}</td></tr>
+                  <tr><td>v2</td><td>Withdrawn</td></tr>
+                </table></body></html>"#
+            );
+            let doc = Html::parse_document(&html);
+            assert_eq!(select(&doc).value().name(), "body", "{table_open}");
+        }
+
+        // Claude P0: Headlines/dek/byline in `<b>`/`<font>`/`<h2>` rows or lead `<p>`
+        // before the dominant essay `<td>` must refuse narrowing and stay in output.
+        let headline_row = format!(
+            r#"<html><body>
+            <table border="0" width="640">
+              <tr><td colspan="2"><font size="+2"><b>Markets Rally on Fed Signals</b></font><br><i>By Staff Writer · March 12, 2003</i></td></tr>
+              <tr>
+                <td width="120"><a href="/">Home</a><br><a href="/markets">Markets</a></td>
+                <td id="body-cell" width="500"><p>{long}</p></td>
+              </tr>
+            </table>
+            </body></html>"#
+        );
+        let headline_md =
+            super::super::extract_html(&headline_row, Some("https://example.test/markets"))
+                .unwrap()
+                .markdown;
+        assert!(
+            headline_md.contains("Markets Rally on Fed Signals"),
+            "headline row deleted:\n{headline_md}"
+        );
+        assert!(
+            headline_md.contains("By Staff Writer"),
+            "byline row deleted:\n{headline_md}"
+        );
+
+        let h2_before = format!(
+            r#"<html><body>
+            <h2>Quarterly Economic Outlook</h2>
+            <table border="0" width="640"><tr>
+              <td width="120"><a href="/">Index</a></td>
+              <td width="500"><p>{long}</p></td>
+            </tr></table>
+            </body></html>"#
+        );
+        let h2_md = super::super::extract_html(&h2_before, Some("https://example.test/outlook"))
+            .unwrap()
+            .markdown;
+        assert!(
+            h2_md.contains("Quarterly Economic Outlook"),
+            "h2 before table deleted:\n{h2_md}"
+        );
+    }
+
+    #[test]
+    fn comment_articles_and_nested_comment_streams_respect_article_vs_forum_boundaries() {
+        let article_prose = prose(8);
+
+        // WordPress sibling comment `<article>` tags are excluded from `Kind::Content`
+        // so `select()` picks the primary `<article>` instead of falling back to `<main>`.
+        let wp_page = format!(
+            r#"<html><body><main>
+            <article id="main-post"><h1>Main Post</h1>{article_prose}</article>
+            <div id="comments">
+              <article id="div-comment-1" class="comment-body"><p>First reader comment text.</p></article>
+              <article id="article-comment-2"><p>Second reader comment text.</p></article>
+              <article id="comment-3"><p>Third reader comment text.</p></article>
+            </div>
+            </main></body>"#
+        );
+        let wp_doc = Html::parse_document(&wp_page);
+        assert_eq!(select(&wp_doc).value().attribute("id"), Some("main-post"));
+        let wp_md = super::super::extract_html(&wp_page, Some("https://example.test/wp"))
+            .unwrap()
+            .markdown;
+        assert!(wp_md.contains("Main Post") && !wp_md.contains("First reader comment"));
+
+        // Drupal nested comment `<article class="comment js-comment">` inside primary
+        // `<article>` after >= 100 prose words is pruned.
+        let drupal_page = format!(
+            r#"<html><body><main>
+            <article id="node-1">
+              <h1>Drupal Story</h1>
+              {article_prose}
+              <section id="comments">
+                <h2>Comments</h2>
+                <article class="comment js-comment"><p>Nested Drupal comment noise.</p></article>
+              </section>
+              <article class="comment js-comment"><p>Bare nested comment noise.</p></article>
+            </article>
+            </main></body>"#
+        );
+        let drupal_md =
+            super::super::extract_html(&drupal_page, Some("https://example.test/drupal"))
+                .unwrap()
+                .markdown;
+        assert!(drupal_md.contains("Drupal Story"), "got:\n{drupal_md}");
+        assert!(
+            !drupal_md.contains("Nested Drupal comment noise"),
+            "got:\n{drupal_md}"
+        );
+        assert!(
+            !drupal_md.contains("Bare nested comment noise"),
+            "got:\n{drupal_md}"
+        );
+
+        // Standalone forum / Lemmy thread without a primary `<article>` keeps ALL comments.
+        let forum_page = r#"<html><body><main>
+            <h1>Forum Discussion Thread</h1>
+            <article class="comment js-comment"><p>First community reply with detailed explanation.</p></article>
+            <article id="comment-42" class="comment-body"><p>Second community reply with benchmarks.</p></article>
+        </main></body>"#;
+        let forum_md = super::super::extract_html(forum_page, Some("https://example.test/forum"))
+            .unwrap()
+            .markdown;
+        assert!(
+            forum_md.contains("First community reply")
+                && forum_md.contains("Second community reply"),
+            "forum comments must be preserved:\n{forum_md}"
+        );
+    }
+
+    #[test]
+    fn r2_conservative_precision_chrome_and_offscreen_hiding_rules() {
+        let page = format!(
+            r#"<html><body>
+            <div class="region-header"><a href="/">Home</a> <a href="/news">News</a> <a href="/tech">Tech</a></div>
+            <ul class="navbar-nav"><li><a href="/a">World</a></li><li><a href="/b">Science</a></li><li><a href="/c">Sports</a></li></ul>
+            <div class="post-content main-wrapper">
+              <div id="article">
+                <h1>Systems Engineering Notes</h1>
+                <div class="print-header"><span>Example Daily — Print Edition</span></div>
+                {}
+                <div style="position:fixed;left:-9000px;top:-9000px;"><p>Hidden SEO spam block.</p></div>
+                <div style="position:relative;left:-9000px;"><p>Relative positioned content stays.</p></div>
+                <div style="position:absolute;left:-500px;"><p>Near offset content stays.</p></div>
+                <div style="position:absolute;left:-9000px;left:0;"><p>Overridden offset stays.</p></div>
+                <div style="position:absolute;left:-9000px !important;left:0;"><p>Important offscreen hidden.</p></div>
+                <div class="hide"><p>Hidden Webflow related card body.</p></div>
+                <div class="hide medium-flex"><p>Responsive desktop listing item stays.</p></div>
+                <div class="hide show-for-large"><p>Foundation desktop item stays.</p></div>
+                <div class="ipsHide"><ul class="cPostShareMenu"><li><a href="/share">Share post</a></li></ul></div>
+                <div class="u-hidden"><p>Utility hidden tooltip.</p></div>
+                <div class="tablet--hide"><p>Hyphenated tablet-hide stays.</p></div>
+                <div class="hide"><article><p>Landmark inside hide stays.</p></article></div>
+                <div class="sharedaddy sd-sharing"><a href="https://example.test/?share=facebook">Click to share on Facebook (Opens in new window)</a></div>
+                <div class="social-links">
+                  <a href="https://www.facebook.com/sharer/sharer.php?u=1">Click to share on Facebook (Opens in new window)</a>
+                  <a href="https://twitter.com/intent/tweet?url=1">Click to share on X (Opens in new window)</a>
+                </div>
+                <div class="post-tags">Tags: <a href="/tag/rust">Rust</a>, <a href="/tag/html">HTML</a></div>
+                <div class="post-tags"><p>Post tags explain how taxonomy terms organize documentation across large repositories cleanly.</p></div>
+                <div class="trending_articles"><h3>Trending</h3><ul><li><a href="/t1">Hot story one</a></li><li><a href="/t2">Hot story two</a></li></ul></div>
+                <div class="post-navigation"><span>Previous:</span> <a href="/prev">Old Post</a> <span>Next:</span> <a href="/next">New Post</a></div>
+              </div>
+              <div id="sidebar">
+                <aside class="widget_categories"><ul><li><a href="/cat/a">Cat A</a></li></ul></aside>
+                <div class="m-hotArticle"><ul><li><a href="/h1">Popular 1</a></li></ul></div>
+              </div>
+              <aside id="secondary" class="widget-area"><a href="/recent">Recent entries</a></aside>
+            </div>
+            <div class="content-sidebar-wrap"><p>Content inside content-sidebar-wrap stays intact.</p></div>
+            <div id="footer"><p>Copyright 2026 Example Corp.</p></div>
+            <div class="site-footer"><p>Site footer links.</p></div>
+            </body></html>"#,
+            prose(4)
+        );
+        let doc = Html::parse_document(&page);
+        let wrapped_main = Html::parse_document(
+            r#"<html><body><div id="wrap-footer" class="site-footer"><main><p>Footer wrapping main stays.</p></main></div></body></html>"#,
+        );
+        assert!(!excluded(element(&wrapped_main, "#wrap-footer")));
+        assert!(excluded(element(&doc, ".region-header")));
+        assert!(excluded(element(&doc, ".navbar-nav")));
+        assert!(excluded(element(&doc, ".print-header")));
+        assert!(excluded(element(&doc, ".sharedaddy")));
+        assert!(excluded(element(&doc, ".social-links")));
+        assert!(excluded(element(&doc, ".trending_articles")));
+        assert!(excluded(element(&doc, ".post-navigation")));
+        assert!(excluded(element(&doc, "#sidebar")));
+        assert!(excluded(element(&doc, "#secondary")));
+        assert!(excluded(element(&doc, ".widget_categories")));
+        assert!(excluded(element(&doc, "#footer")));
+        assert!(!excluded(element(&doc, ".content-sidebar-wrap")));
+        assert!(excluded(element(&doc, ".ipsHide")));
+        assert!(excluded(element(&doc, ".u-hidden")));
+        assert!(!excluded(element(&doc, ".tablet--hide")));
+
+        let md = super::super::extract_html(&page, Some("https://example.test/r2"))
+            .unwrap()
+            .markdown;
+        assert!(md.contains("Systems Engineering Notes"), "got:\n{md}");
+        assert!(
+            md.contains("Relative positioned content stays"),
+            "got:\n{md}"
+        );
+        assert!(md.contains("Near offset content stays"), "got:\n{md}");
+        assert!(md.contains("Overridden offset stays"), "got:\n{md}");
+        assert!(
+            md.contains("Responsive desktop listing item stays"),
+            "got:\n{md}"
+        );
+        assert!(md.contains("Foundation desktop item stays"), "got:\n{md}");
+        assert!(md.contains("Hyphenated tablet-hide stays"), "got:\n{md}");
+        assert!(md.contains("Landmark inside hide stays"), "got:\n{md}");
+        assert!(md.contains("Post tags explain how taxonomy"), "got:\n{md}");
+        assert!(!md.contains("Hidden SEO spam block"), "got:\n{md}");
+        assert!(!md.contains("Important offscreen hidden"), "got:\n{md}");
+        assert!(
+            !md.contains("Hidden Webflow related card body"),
+            "got:\n{md}"
+        );
+        assert!(!md.contains("Utility hidden tooltip"), "got:\n{md}");
+        assert!(!md.contains("Click to share on Facebook"), "got:\n{md}");
+        assert!(!md.contains("Example Daily — Print Edition"), "got:\n{md}");
+        assert!(!md.contains("Hot story one"), "got:\n{md}");
+        assert!(!md.contains("Cat A"), "got:\n{md}");
+        assert!(!md.contains("Copyright 2026 Example Corp"), "got:\n{md}");
+        assert!(!md.contains("Site footer links"), "got:\n{md}");
+    }
+
+    #[test]
+    fn cjk_chrome_caps_and_exact_paywall_overlay_guards() {
+        // Claude P2: 43-char Chinese breadcrumb and short Chinese newsletter box drop,
+        // while long Chinese promo prose stays.
+        let zh_breadcrumb = r#"<div id="zh-crumb" class="breadcrumb"><a href="/">首页</a> &gt; <a href="/tech">人工智能与分布式系统技术专栏</a> &gt; <a href="/rust">系统编程语言与内存安全专题精选目录页</a></div>"#;
+        let zh_short_promo = r#"<div id="zh-short-promo" class="newsletter"><p>订阅我们的每周技术通讯，第一时间获取最新深度文章与精选行业动态推送。</p></div>"#;
+        let zh_share = r#"<div id="zh-share" class="share-bar"><a href="/s1">分享到微信</a> <a href="/s2">分享到微博</a> <a href="/s3">复制本文链接</a></div>"#;
+        let paywall_overlay = r#"<div id="pw-overlay" class="paywall-overlay" aria-hidden="true" tabindex="-1">Subscribe now to continue reading.</div>"#;
+        let paywall_bare = r#"<div id="pw-bare" class="paywall" aria-hidden="true" tabindex="-1">Subscribe now</div>"#;
+        let paywall_prose = r#"<div id="pw-prose" class="paywall" aria-hidden="true" tabindex="-1"><p>Subscriber paragraph with complete technical analysis kept intact.</p></div>"#;
+
+        let html = format!(
+            "<html><body><main><article><h1>测试</h1>{}{}{}{}{}{}{}</article></main></body>",
+            prose(2),
+            zh_breadcrumb,
+            zh_short_promo,
+            zh_share,
+            paywall_overlay,
+            paywall_bare,
+            paywall_prose
+        );
+        let doc = Html::parse_document(&html);
+        assert!(excluded(element(&doc, "#zh-crumb")));
+        assert!(excluded(element(&doc, "#zh-short-promo")));
+        assert!(excluded(element(&doc, "#zh-share")));
+        assert!(excluded(element(&doc, "#pw-overlay")));
+        assert!(excluded(element(&doc, "#pw-bare")));
+        assert!(!excluded(element(&doc, "#pw-prose")));
     }
 }

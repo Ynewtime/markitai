@@ -397,6 +397,7 @@ impl<'a> Region<'a> {
         let mut region = Self {
             nodes: Vec::with_capacity(256),
         };
+        let mut text_tenths: Vec<usize> = Vec::with_capacity(256);
         // (element, parent, plain_weight [10=prose, 7=#hash anchor, 0=link/heading], inline)
         let mut stack = vec![(root, None, 10usize, false)];
         while let Some((element, parent, plain_weight, inline)) = stack.pop() {
@@ -423,12 +424,12 @@ impl<'a> Region<'a> {
                 plain_weight
             };
             let next_inline = inline || sentence_or_cell(element);
-            let (mut text, mut total, mut paragraphs, mut own) = (0, 0, 0, 0);
+            let (mut tenths, mut total, mut paragraphs, mut own) = (0usize, 0, 0, 0);
             if name == "pre" {
                 let words: usize = element.text().map(super::count_words).sum();
                 total = words;
                 if next_weight == 10 {
-                    text = words;
+                    tenths = words.saturating_mul(10);
                     own = words;
                 }
             } else {
@@ -438,11 +439,11 @@ impl<'a> Region<'a> {
                             let words = super::count_words(run);
                             total += words;
                             if next_weight == 10 {
-                                text += words;
+                                tenths = tenths.saturating_add(words.saturating_mul(10));
                                 own += words;
                                 paragraphs += usize::from(words >= MIN_PARAGRAPH);
                             } else if next_weight == 7 {
-                                text += words.saturating_mul(7) / 10;
+                                tenths = tenths.saturating_add(words.saturating_mul(7));
                             }
                         }
                         Node::Element(_) if next_inline => {
@@ -454,11 +455,11 @@ impl<'a> Region<'a> {
                                 let words = super::count_words(leaf_text);
                                 total += words;
                                 if next_weight == 10 {
-                                    text += words;
+                                    tenths = tenths.saturating_add(words.saturating_mul(10));
                                     own = own.max(words);
                                     paragraphs += usize::from(words >= MIN_PARAGRAPH);
                                 } else if next_weight == 7 {
-                                    text += words.saturating_mul(7) / 10;
+                                    tenths = tenths.saturating_add(words.saturating_mul(7));
                                 }
                             }
                         }
@@ -473,10 +474,11 @@ impl<'a> Region<'a> {
                             rel.split_ascii_whitespace()
                                 .any(|token| token.eq_ignore_ascii_case("author"))
                         })));
+            text_tenths.push(tenths);
             region.nodes.push(Mass {
                 element,
                 parent,
-                text,
+                text: 0,
                 total,
                 links: usize::from(has_href),
                 paragraphs,
@@ -521,16 +523,22 @@ impl<'a> Region<'a> {
             }
         }
         // Children follow their parent, so each subtree is complete on its turn.
-        for index in (1..region.nodes.len()).rev() {
+        for index in (0..region.nodes.len()).rev() {
+            let tenths = text_tenths[index];
+            region.nodes[index].text = tenths / 10;
+            if index == 0 {
+                break;
+            }
             if region.nodes[index].grid && region.nodes[index].text > MAX_NAV_TABLE {
                 region.nodes[index].keep = true;
             }
             let Some(parent) = region.nodes[index].parent else {
                 continue;
             };
-            let (text, total, links, paragraphs, end) = {
+            text_tenths[parent] = text_tenths[parent].saturating_add(tenths);
+            let (total, links, paragraphs, end) = {
                 let node = &region.nodes[index];
-                (node.text, node.total, node.links, node.paragraphs, node.end)
+                (node.total, node.links, node.paragraphs, node.end)
             };
             let (keep, title, media, dated, picture, author) = {
                 let node = &region.nodes[index];
@@ -544,7 +552,6 @@ impl<'a> Region<'a> {
                 )
             };
             let parent = &mut region.nodes[parent];
-            parent.text += text;
             parent.total += total;
             parent.links += links;
             parent.paragraphs += paragraphs;
@@ -2012,10 +2019,35 @@ pub(super) fn beside_body<'a>(
 pub(super) fn trailing_chrome_heading(label: &str) -> bool {
     let trimmed = label
         .trim()
-        .trim_end_matches([':', '!', '—', '–', '-'])
+        .trim_end_matches([':', '：', '!', '！', '—', '–', '-', '·', '•'])
         .trim();
-    if trimmed.is_empty() || trimmed.len() > 64 || !trimmed.is_ascii() {
+    if trimmed.is_empty() || trimmed.len() > 64 {
         return false;
+    }
+    if !trimmed.is_ascii() {
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        return matches!(
+            compact.as_str(),
+            "相关阅读"
+                | "相關閱讀"
+                | "相关新闻"
+                | "相關新聞"
+                | "相关文章"
+                | "相關文章"
+                | "延伸阅读"
+                | "延伸閱讀"
+                | "热门推荐"
+                | "熱門推薦"
+                | "猜你喜欢"
+                | "猜你喜歡"
+                | "精彩推荐"
+                | "精彩推薦"
+                | "更多推荐"
+                | "更多推薦"
+                | "関連記事"
+                | "おすすめ記事"
+                | "人気記事"
+        );
     }
     let mut buf = [0u8; 64];
     let mut len = 0usize;
@@ -2579,6 +2611,151 @@ fn contains_date(text: &str) -> bool {
     false
 }
 
+/// Whether `lower` carries an explicit publication, update, or byline cue
+/// distinguishing a document metadata line from ordinary prose mentioning a date.
+fn has_publication_or_byline_cue(lower: &str) -> bool {
+    const ASCII_CUES: &[&str] = &[
+        "by",
+        "published",
+        "posted",
+        "updated",
+        "modified",
+        "edited",
+        "written",
+        "authored",
+        "created",
+        "date",
+        "author",
+        "authors",
+        "staff",
+        "correspondent",
+    ];
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| ASCII_CUES.contains(&tok))
+    {
+        return true;
+    }
+    const CJK_CUES: &[&str] = &[
+        "发布",
+        "發表",
+        "更新",
+        "作者",
+        "编辑",
+        "編輯",
+        "投稿",
+        "阅读",
+        "閱讀",
+        "分钟",
+        "分鐘",
+        "公開",
+        "更新日",
+    ];
+    CJK_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Whether `lower` mentions a deadline, schedule, or event context rather than
+/// article publication metadata (e.g. `"Applications close on July 8, 2025."`).
+fn has_deadline_or_event_cue(lower: &str) -> bool {
+    const ASCII_CUES: &[&str] = &[
+        "close",
+        "closes",
+        "closed",
+        "closing",
+        "deadline",
+        "deadlines",
+        "due",
+        "expire",
+        "expires",
+        "expired",
+        "expiration",
+        "end",
+        "ends",
+        "ending",
+        "begin",
+        "begins",
+        "start",
+        "starts",
+        "open",
+        "opens",
+        "opening",
+        "effective",
+        "until",
+        "before",
+        "submit",
+        "submission",
+        "submissions",
+        "application",
+        "applications",
+        "apply",
+        "register",
+        "registration",
+        "scheduled",
+        "maintenance",
+        "outage",
+        "deprecated",
+        "deprecation",
+        "sunset",
+        "eol",
+        "conference",
+        "summit",
+        "workshop",
+        "webinar",
+        "meeting",
+        "event",
+        "takes",
+        "will",
+        "must",
+        "please",
+    ];
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| ASCII_CUES.contains(&tok))
+    {
+        return true;
+    }
+    const CJK_CUES: &[&str] = &[
+        "截止", "结束", "結束", "生效", "报名", "報名", "提交", "申请", "申請", "关闭", "關閉",
+        "开始", "開始", "维护", "維護", "停机", "停機",
+    ];
+    CJK_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Whether `el` carries an explicit metadata/byline/date class, id, or itemprop.
+fn has_explicit_metadata_attr(el: ElementRef<'_>) -> bool {
+    let val = el.value();
+    if val.attribute("itemprop").is_some_and(|v| {
+        v.split_ascii_whitespace().any(|tok| {
+            tok.eq_ignore_ascii_case("datePublished")
+                || tok.eq_ignore_ascii_case("dateModified")
+                || tok.eq_ignore_ascii_case("author")
+        })
+    }) {
+        return true;
+    }
+    val.attribute("class")
+        .into_iter()
+        .chain(val.attribute("id"))
+        .flat_map(|v| {
+            v.split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_' | '.' | ':'))
+        })
+        .any(|tok| {
+            [
+                "meta",
+                "byline",
+                "dateline",
+                "date",
+                "timestamp",
+                "published",
+                "updated",
+                "author",
+                "readtime",
+            ]
+            .iter()
+            .any(|kw| tok.eq_ignore_ascii_case(kw))
+        })
+}
+
 /// Whether a short element looks purely like a metadata/date/byline/read-time block.
 fn looks_like_metadata_child(el: ElementRef<'_>) -> bool {
     if el
@@ -2615,22 +2792,59 @@ fn looks_like_metadata_child(el: ElementRef<'_>) -> bool {
     if trimmed.is_empty() || trimmed.len() > 240 || word_count > 25 {
         return false;
     }
-    // Never remove a real opening prose sentence (English or CJK) that mentions a date.
-    let looks_like_sentence = word_count >= 12
-        && trimmed
-            .chars()
-            .next_back()
-            .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'));
-    if looks_like_sentence {
+    let lower = trimmed.to_ascii_lowercase();
+    if has_deadline_or_event_cue(&lower) {
         return false;
     }
-    let has_time_tag = el
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .any(|n| matches!(n.value().name(), "time" | "relative-time"));
-    let lower = trimmed.to_ascii_lowercase();
+    let has_pub_cue = has_publication_or_byline_cue(&lower);
+    let ends_with_sentence_punct = trimmed
+        .chars()
+        .next_back()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'));
+    // Preserve complete prose sentences under `<h1>` (e.g. short notice/deadline
+    // or opening news sentences) unless they carry an explicit publication/byline
+    // cue and stay compact.
+    if ends_with_sentence_punct && (word_count >= 12 || !has_pub_cue) {
+        return false;
+    }
+    let mut has_time_tag = false;
+    let mut time_words = 0usize;
+    let mut has_author_link = false;
+    for n in el.descendants().filter_map(ElementRef::wrap) {
+        let name = n.value().name();
+        if matches!(name, "time" | "relative-time") {
+            has_time_tag = true;
+            time_words = time_words.saturating_add(super::count_element_words(n));
+        } else if name == "a"
+            && n.value().attribute("rel").is_some_and(|r| {
+                r.split_ascii_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("author"))
+            })
+        {
+            has_author_link = true;
+        }
+    }
     let is_read_time = lower.contains("min read") || lower.contains("minute read");
-    has_time_tag || contains_date(trimmed) || is_read_time
+    if !(has_time_tag || contains_date(trimmed) || is_read_time) {
+        return false;
+    }
+    // For a bare `<p>` without metadata attributes and >= 5 words, require a
+    // positive metadata signal (publication/byline cue, read-time, compact
+    // separator, `rel="author"`, or a `<time>` covering most of the line) so
+    // unpunctuated prose clauses mentioning dates stay intact.
+    if el.value().name() == "p" && word_count >= 5 && !has_explicit_metadata_attr(el) {
+        let has_meta_sep = trimmed.contains('|')
+            || trimmed.contains('·')
+            || trimmed.contains('•')
+            || trimmed.contains('—')
+            || trimmed.contains('–');
+        let time_covers_line =
+            has_time_tag && time_words.saturating_mul(5) >= word_count.saturating_mul(3);
+        if !(has_pub_cue || is_read_time || has_meta_sep || has_author_link || time_covers_line) {
+            return false;
+        }
+    }
+    true
 }
 
 /// A short date/byline block immediately after `<h1>` when `author` or `published`
@@ -3872,7 +4086,7 @@ mod tests {
             .expect("hash-list node");
         // 10 words inside `#hash` links receive 0.7× running-text credit (7 words).
         assert_eq!(hash_node.total, 10);
-        assert_eq!(hash_node.text, 5); // 5 links × (2 * 7 / 10 = 1) = 5
+        assert_eq!(hash_node.text, 7);
 
         let fb_el = region
             .nodes
@@ -3893,5 +4107,111 @@ mod tests {
             .expect("h2#footer")
             .element;
         assert!(!element_has_footer_name(heading_el));
+
+        // Claude P2: single-word `#hash` links accumulate tenths (5 * 7 = 35 -> 3 words, not 0).
+        let single_word_hash = Html::parse_document(
+            r##"<html><body><main><div id="single-hash">
+                <a href="#a">Alpha</a>
+                <a href="#b">Beta</a>
+                <a href="#c">Gamma</a>
+                <a href="#d">Delta</a>
+                <a href="#e">Epsilon</a>
+            </div></main></body>"##,
+        );
+        let sw_facts = Facts::new(single_word_hash.root_element());
+        let sw_region = Region::scan(&sw_facts, single_word_hash.root_element());
+        let sw_node = sw_region
+            .nodes
+            .iter()
+            .find(|n| n.element.value().attribute("id") == Some("single-hash"))
+            .expect("single-hash node");
+        assert_eq!(sw_node.total, 5);
+        assert_eq!(sw_node.text, 3);
+    }
+
+    #[test]
+    fn codex_p1_11_deadline_prose_under_h1_is_preserved_and_cjk_trailing_related_is_pruned() {
+        // Codex P1-11: short deadline prose sentence under `<h1>` must never be deleted.
+        let deadline_page = r#"<html><head><meta name="author" content="Ada Lovelace"></head><body>
+            <article>
+                <h1>Notice</h1>
+                <p>Applications close on July 8, 2025.</p>
+                <p>Body paragraph explaining eligibility criteria and review timelines.</p>
+            </article>
+        </body></html>"#;
+        let md = super::super::extract_html(deadline_page, Some("https://example.test/notice"))
+            .unwrap()
+            .markdown;
+        assert!(
+            md.contains("Applications close on July 8, 2025."),
+            "deadline prose sentence under h1 was pruned:\n{md}"
+        );
+
+        // Unpunctuated deadline/event lines and CJK deadlines are also preserved,
+        // while compact byline/publish-date metadata lines are still pruned.
+        let deadline_variants = r#"<html><head><meta name="author" content="Ada Lovelace"></head><body>
+            <article>
+                <h1>Submission Call</h1>
+                <p>Deadline: July 8, 2025</p>
+                <p>Body content continues with full submission formatting instructions.</p>
+            </article>
+        </body></html>"#;
+        let md_var =
+            super::super::extract_html(deadline_variants, Some("https://example.test/call"))
+                .unwrap()
+                .markdown;
+        assert!(md_var.contains("Deadline: July 8, 2025"), "got:\n{md_var}");
+
+        let real_byline = r#"<html><head><meta name="author" content="Ada Lovelace"></head><body>
+            <article>
+                <h1>Release Announcement</h1>
+                <p>By Ada Lovelace · July 8, 2025</p>
+                <p>This release introduces incremental indexing and lower memory overhead.</p>
+            </article>
+        </body></html>"#;
+        let md_byline =
+            super::super::extract_html(real_byline, Some("https://example.test/release"))
+                .unwrap()
+                .markdown;
+        assert!(
+            !md_byline.contains("By Ada Lovelace"),
+            "compact byline/date metadata under h1 should still prune:\n{md_byline}"
+        );
+        assert!(
+            md_byline.contains("incremental indexing"),
+            "got:\n{md_byline}"
+        );
+
+        // T2-4: CJK trailing related headings prune link lists after >= 60 words,
+        // while preserving real multi-paragraph prose if it follows.
+        let zh_body = "在现代分布式存储系统的架构设计中，数据一致性、故障恢复速度与尾延迟控制共同决定了服务可用性。我们在多个生产集群中验证了基于日志结构的快照复制机制，显著降低了跨机房同步带宽开销。".repeat(2);
+        for heading in [
+            "相关阅读",
+            "延伸阅读：",
+            "热门推荐",
+            "関連記事",
+            "おすすめ記事",
+        ] {
+            let cjk_page = format!(
+                r#"<html><body><main><article>
+                    <h1>系统架构演进</h1>
+                    <p>{zh_body}</p>
+                    <h2>{heading}</h2>
+                    <ul>
+                        <li><a href="/a">上一篇：内存管理实践</a></li>
+                        <li><a href="/b">下一篇：网络协议栈调优</a></li>
+                    </ul>
+                </article></main></body>"#
+            );
+            let cjk_md =
+                super::super::extract_html(&cjk_page, Some("https://example.test/zh/arch"))
+                    .unwrap()
+                    .markdown;
+            assert!(cjk_md.contains("系统架构演进"), "got:\n{cjk_md}");
+            assert!(
+                !cjk_md.contains("上一篇：内存管理实践"),
+                "CJK trailing related ({heading}) was not pruned:\n{cjk_md}"
+            );
+        }
     }
 }

@@ -228,6 +228,14 @@ isolated copy the suite passes with the same 117 tests as before the move.
   brackets and emphasis markers cannot corrupt CommonMark image parsing, and
   `anchor.rs` wraps referenced link destinations containing spaces in `<...>` to
   match inline links and CommonMark link reference definitions.
+- `src/element_handler/anchor.rs` and `src/element_handler/img.rs`: centralized
+  double-quoted link and image title escaping in `anchor::escape_title_text`,
+  escaping literal backslashes (`\` -> `\\`) before double quotes (`"` -> `\"`)
+  and splitting bare carriage returns (`\r`) alongside `\n` so titles containing
+  `\"`, trailing `\`, or `&#13;&#13;` cannot break out of CommonMark link/image
+  title boundaries or inject extra destinations. `img.rs` also escapes `<` as
+  `\<` (and splits bare `\r`) in image alt text so attribute-borne `<img ...>`
+  HTML tags cannot break CommonMark image boundaries or render live HTML.
 
 ## Its own workspace
 

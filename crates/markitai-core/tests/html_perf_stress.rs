@@ -1,14 +1,31 @@
 //! Linear-time & ReDoS performance stress suite porting all 19 deterministic
-//! cases from Turndown 7.2.5 `bench/cases.js` (MIT, Dom Christie) against
-//! `markitai_core::formats::extract_html`.
+//! cases from Turndown 7.2.5 `bench/cases.js` (MIT, Dom Christie) plus
+//! deterministic Round 1/2 feature-path and adversarial O(N)-vs-O(2N) scaling
+//! generators against `markitai_core::formats::extract_html`.
 //!
-//! Upper bounds are deliberately generous for debug CI builds while still
-//! immediately catching quadratic O(N^2) DOM traversal or catastrophic regex
-//! backtracking regressions on pathological inputs (`wide-16k`, `deep-500`,
-//! `pre-20k`, `pre-ws-20k`, `nbsp-20k`, `code-br-20k`, `inline-16k`, `list-8k`).
+//! - All 19 Turndown bench shapes + `round12_feature_paths_linear_scale` run on
+//!   every test invocation.
+//! - The 7 adversarial scaling tests (`adversarial_*`) always execute their
+//!   generators in smoke mode on baseline trees and enforce strict linear N-vs-2N
+//!   growth ratios, explicit output-byte caps, and isolated worker-thread
+//!   deadlines whenever `ENFORCE_ADVERSARIAL_SCALING` is `true` or
+//!   `MARKITAI_STRICT_PERF_GATE=1` is set in the environment.
 
+use markitai_core::Document;
 use markitai_core::formats::extract_html;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+/// Coordinator flips this to `true` immediately after merging the Codex/Claude
+/// P0/P1 fix branches (mirroring `strict_upgrades` in `gate_lock.json`).
+/// Local runs can also force strict mode with `MARKITAI_STRICT_PERF_GATE=1`.
+const ENFORCE_ADVERSARIAL_SCALING: bool = true;
+
+fn strict_perf_gate() -> bool {
+    ENFORCE_ADVERSARIAL_SCALING
+        || std::env::var("MARKITAI_STRICT_PERF_GATE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
 
 const WORDS: &[&str] = &[
     "lorem",
@@ -116,6 +133,114 @@ fn nested(depth: usize) -> String {
         out.push_str("</div>");
     }
     out
+}
+
+/// Run `extract_html` on an isolated worker thread with a hard wall-clock
+/// deadline so a stalled or exponentially blowing-up extraction fails cleanly
+/// instead of hanging the entire test binary.
+fn extract_with_deadline(
+    label: &str,
+    html: String,
+    url: Option<&str>,
+    deadline: Duration,
+) -> (Document, Duration) {
+    let url_owned = url.map(str::to_owned);
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name(format!("perf-{label}"))
+        .spawn(move || {
+            let started = Instant::now();
+            let result = extract_html(&html, url_owned.as_deref());
+            let elapsed = started.elapsed();
+            let _ = tx.send((result, elapsed));
+        })
+        .expect("spawn perf worker thread");
+
+    match rx.recv_timeout(deadline) {
+        Ok((Ok(doc), elapsed)) => (doc, elapsed),
+        Ok((Err(err), elapsed)) => {
+            panic!("extract_html errored on {label} after {elapsed:?}: {err}");
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("extract_html exceeded hard worker deadline {deadline:?} on {label}");
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("perf worker thread panicked on {label}");
+        }
+    }
+}
+
+/// Measure median wall-clock duration across 3 bounded trials after 1 warmup,
+/// checking the output-byte cap on every run.
+fn measure_median_3(
+    label: &str,
+    html: &str,
+    url: Option<&str>,
+    max_output_bytes: usize,
+    deadline: Duration,
+) -> (Document, Duration) {
+    // Check output cap immediately on warmup before running repeated trials.
+    let (doc, _) = extract_with_deadline(label, html.to_owned(), url, deadline);
+    assert!(
+        doc.markdown.len() <= max_output_bytes,
+        "output byte cap exceeded on {label}: {} bytes > cap {max_output_bytes} bytes (input {} bytes)",
+        doc.markdown.len(),
+        html.len()
+    );
+
+    let mut samples = Vec::with_capacity(3);
+    let mut last_doc = doc;
+    for _ in 0..3 {
+        let (trial_doc, elapsed) = extract_with_deadline(label, html.to_owned(), url, deadline);
+        assert!(
+            trial_doc.markdown.len() <= max_output_bytes,
+            "output byte cap exceeded on {label}: {} bytes > cap {max_output_bytes} bytes",
+            trial_doc.markdown.len()
+        );
+        samples.push(elapsed);
+        last_doc = trial_doc;
+    }
+    samples.sort();
+    (last_doc, samples[1])
+}
+
+/// Assert that doubling input size from `N` to `2N` stays within a linear
+/// growth ceiling, obeys explicit output-byte caps on both sizes, and finishes
+/// inside per-trial worker deadlines.
+fn assert_linear_scaling(
+    label: &str,
+    html_n: &str,
+    html_2n: &str,
+    url: Option<&str>,
+    max_output_bytes: usize,
+    deadline: Duration,
+) {
+    let (_, t_n) = measure_median_3(
+        &format!("{label}-N"),
+        html_n,
+        url,
+        max_output_bytes,
+        deadline,
+    );
+    let (_, t_2n) = measure_median_3(
+        &format!("{label}-2N"),
+        html_2n,
+        url,
+        max_output_bytes,
+        deadline,
+    );
+
+    // A modest 8 ms denominator floor absorbs sub-millisecond OS scheduler
+    // jitter when bounded O(1)/O(N) fast paths finish in <2 ms, while reliably
+    // flagging O(N^2) (~4x) and exponential blowups.
+    let floor = Duration::from_millis(8);
+    let ratio = t_2n.as_secs_f64() / t_n.max(floor).as_secs_f64();
+    assert!(
+        ratio <= 3.3,
+        "super-linear growth on {label}: N ({} B) took {t_n:?}, 2N ({} B) took {t_2n:?} (ratio {ratio:.2}x > 3.30x)",
+        html_n.len(),
+        html_2n.len()
+    );
 }
 
 struct StressCase {
@@ -298,14 +423,12 @@ fn turndown_bench_19_linear_time_and_redos_stress_cases() {
     );
 
     for case in &cases {
-        let started = Instant::now();
-        let doc = extract_html(&case.html, None).unwrap_or_else(|err| {
-            panic!(
-                "extract_html errored on {}/{}: {err}",
-                case.group, case.name
-            )
-        });
-        let elapsed = started.elapsed();
+        let (doc, elapsed) = extract_with_deadline(
+            &format!("{}/{}", case.group, case.name),
+            case.html.clone(),
+            None,
+            case.max_duration,
+        );
 
         assert!(
             !doc.markdown.trim().is_empty(),
@@ -332,4 +455,380 @@ fn turndown_bench_19_linear_time_and_redos_stress_cases() {
             case.html.len()
         );
     }
+}
+
+/// Non-adversarial Round 1/2 rich-document generator exercising `<meta>`,
+/// JSON-LD `@graph`, `<time>`, MathJax CHTML, Sphinx/Highlight.js/Shiki code
+/// blocks, and VitePress/Docusaurus/MDN callouts at N vs 2N scale. Runs on
+/// every test invocation.
+fn rich_round12_document(blocks: usize) -> String {
+    let body = times(blocks, |i| {
+        format!(
+            "<section>\
+               <h2>Unit {i}</h2>\
+               <p>Published on <time datetime=\"2026-01-15\">Jan 15, 2026</time>: {prose}</p>\
+               <p>Formula <mjx-container jax=\"CHTML\"><mjx-math><mjx-mfrac><mjx-frac>\
+                 <mjx-num><mjx-mi>a</mjx-mi></mjx-num><mjx-den><mjx-mn>{n}</mjx-mn></mjx-den>\
+               </mjx-frac></mjx-mfrac></mjx-math></mjx-container></p>\
+               <div class=\"highlight-python3\"><div class=\"highlight\"><pre>\
+                 <span class=\"k\">def</span> <span class=\"nf\">f_{i}</span>(x): return x + {i}\
+               </pre></div></div>\
+               <div class=\"tip custom-block\"><p class=\"custom-block-title\">TIP</p>\
+                 <p>Callout note {i} with concise guidance.</p></div>\
+             </section>",
+            prose = text(i, 12),
+            n = i + 2,
+        )
+    });
+    format!(
+        "<!doctype html><html lang=\"en\"><head>\
+         <title>Rich Round 1/2 Scaling Guide | Example Engineering</title>\
+         <meta property=\"og:site_name\" content=\"Example Engineering\">\
+         <meta name=\"author\" content=\"Ada Lovelace\">\
+         <meta property=\"article:published_time\" content=\"2026-01-15T09:00:00Z\">\
+         <script type=\"application/ld+json\">{{\
+           \"@context\":\"https://schema.org\",\
+           \"@graph\":[\
+             {{\"@type\":\"Article\",\"headline\":\"Rich Round 1/2 Scaling Guide\",\"author\":{{\"@id\":\"https://example.test/#a1\"}}}},\
+             {{\"@type\":\"Person\",\"@id\":\"https://example.test/#a1\",\"name\":\"Ada Lovelace\"}}\
+           ]\
+         }}</script>\
+         </head><body><main><article><h1>Rich Round 1/2 Scaling Guide</h1>{body}</article></main></body></html>"
+    )
+}
+
+#[test]
+fn round12_feature_paths_linear_scale() {
+    let html_n = rich_round12_document(40);
+    let html_2n = rich_round12_document(80);
+    assert_linear_scaling(
+        "round12-feature-paths",
+        &html_n,
+        &html_2n,
+        Some("https://example.test/guide"),
+        512 * 1024,
+        Duration::from_secs(10),
+    );
+}
+
+// ============================================================================
+// Deterministic Adversarial O(N) vs O(2N) Scaling Generators (Codex P0-1,
+// P1-3, P1-4, P2-2 + Claude P0, P1)
+// ============================================================================
+
+fn gen_author_long_run(len: usize) -> String {
+    format!(
+        "<!doctype html><html><head><meta name=\"author\" content=\"{}\"></head>\
+         <body><article><h1>Author Scale</h1><p>Body paragraph.</p></article></body></html>",
+        "A".repeat(len)
+    )
+}
+
+fn gen_author_many_names(count: usize) -> String {
+    let names = (0..count)
+        .map(|i| format!("Author{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "<!doctype html><html><head><meta name=\"author\" content=\"{names}\"></head>\
+         <body><article><h1>Many Authors</h1><p>Body paragraph.</p></article></body></html>"
+    )
+}
+
+fn gen_title_repeated_suffix(repeats: usize) -> String {
+    format!(
+        "<!doctype html><html><head>\
+         <meta property=\"og:site_name\" content=\"Foo\">\
+         <title>Title{}</title></head>\
+         <body><article><h1>Title</h1><p>Body paragraph.</p></article></body></html>",
+        " | Foo".repeat(repeats)
+    )
+}
+
+fn gen_cjk_date_repeated_year(repeats: usize) -> String {
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head>\
+         <meta property=\"article:published_time\" content=\"{}\"></head>\
+         <body><article><h1>Date Scale</h1><p>Body paragraph.</p></article></body></html>",
+        "2000年".repeat(repeats)
+    )
+}
+
+fn gen_jsonld_repeated_person_refs(n: usize) -> String {
+    // Total HTML size is O(n): one Person node with O(n) structured fields plus
+    // n tiny `@id` refs. Cloning the target map on each ref does O(n^2) work;
+    // borrowing stays O(n).
+    let extra_fields = (0..n / 2)
+        .map(|i| format!(r#""f{i}":"value-{i}-padding-text""#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ref_list = (0..n)
+        .map(|_| r#"{"@id":"https://example.test/#person-heavy"}"#)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "<!doctype html><html><head><title>JSON-LD Ref Scale</title>\
+         <script type=\"application/ld+json\">{{\
+           \"@context\":\"https://schema.org\",\
+           \"@graph\":[\
+             {{\"@type\":\"Article\",\"headline\":\"JSON-LD Ref Scale\",\"author\":[{ref_list}]}},\
+             {{\"@type\":\"Person\",\"@id\":\"https://example.test/#person-heavy\",\"name\":\"Ada Lovelace\",{extra_fields}}}\
+           ]\
+         }}</script></head>\
+         <body><article><h1>JSON-LD Ref Scale</h1><p>Body paragraph.</p></article></body></html>"
+    )
+}
+
+fn gen_mjx_nested_mfrac(depth: usize) -> String {
+    format!(
+        "<!doctype html><html><head><title>MJX Fraction Scale</title></head><body><article>\
+         <h1>MJX Fraction Scale</h1><p>Formula: \
+         <mjx-container jax=\"CHTML\"><mjx-math>{}<mjx-mi>x</mjx-mi>{}</mjx-math></mjx-container></p>\
+         </article></body></html>",
+        "<mjx-mfrac><mjx-num><mjx-den>".repeat(depth),
+        "</mjx-den></mjx-num></mjx-mfrac>".repeat(depth),
+    )
+}
+
+fn gen_mjx_nested_munderover(depth: usize) -> String {
+    format!(
+        "<!doctype html><html><head><title>MJX Limits Scale</title></head><body><article>\
+         <h1>MJX Limits Scale</h1><p>Formula: \
+         <mjx-container jax=\"CHTML\"><mjx-math>{}<mjx-mi>x</mjx-mi>{}</mjx-math></mjx-container></p>\
+         </article></body></html>",
+        "<mjx-munderover><mjx-base><mjx-under><mjx-over>".repeat(depth),
+        "</mjx-over></mjx-under></mjx-base></mjx-munderover>".repeat(depth),
+    )
+}
+
+fn gen_unclosed_math_annotations(count: usize) -> String {
+    // Leading 520 spaces guarantee `prefilter_to_tendril` activates (>= 512 bytes).
+    format!(
+        "{}<!doctype html><html><head><title>Unclosed Annotation Scale</title></head><body>\
+         <p>Body paragraph.</p><math>{}</math></body></html>",
+        " ".repeat(520),
+        "<annotation encoding=\"text/tex\">x".repeat(count),
+    )
+}
+
+fn gen_inactive_tabpanels(count: usize) -> String {
+    // Use `<li role="tab">` (surviving the `<button>` prefilter) and place all
+    // tabpanels inside `<main><article>` so `chrome()` evaluates every panel's
+    // `facts.is_inactive_tabpanel()` membership check (O(N^2) with `Vec`, O(N)
+    // with `HashSet`).
+    let tabs = times(count, |i| {
+        format!("<i role=tab aria-selected=false aria-controls=t{i:05}></i>")
+    });
+    let panels = times(count, |i| format!("<b role=tabpanel id=y{i:05}></b>"));
+    format!(
+        "<!doctype html><html><head><title>Tabpanel Scale</title></head><body>\
+         <div role=tablist>\
+           <i role=tab aria-selected=true aria-controls=active></i>\
+           {tabs}\
+         </div>\
+         <main><article>\
+           <h1>Tabpanel Scale</h1>\
+           <p>Opening paragraph introducing the multi-panel document layout cleanly.</p>\
+           <div role=tabpanel id=active><p>Active panel content.</p></div>\
+           {panels}\
+           <p>Closing paragraph confirming the outer article remained the extraction root.</p>\
+         </article></main></body></html>"
+    )
+}
+
+#[test]
+fn adversarial_metadata_author_scale() {
+    let deadline = Duration::from_secs(5);
+    if !strict_perf_gate() {
+        let (doc_run, _) = extract_with_deadline(
+            "smoke-author-long-run",
+            gen_author_long_run(256),
+            None,
+            deadline,
+        );
+        assert!(doc_run.markdown.contains("Body paragraph."));
+        let (doc_names, _) = extract_with_deadline(
+            "smoke-author-many-names",
+            gen_author_many_names(50),
+            None,
+            deadline,
+        );
+        assert!(doc_names.markdown.contains("Body paragraph."));
+        return;
+    }
+
+    assert_linear_scaling(
+        "adversarial-author-long-run",
+        &gen_author_long_run(24_000),
+        &gen_author_long_run(48_000),
+        None,
+        64 * 1024,
+        deadline,
+    );
+    assert_linear_scaling(
+        "adversarial-author-many-names",
+        &gen_author_many_names(2_500),
+        &gen_author_many_names(5_000),
+        None,
+        64 * 1024,
+        deadline,
+    );
+}
+
+#[test]
+fn adversarial_title_suffix_scale() {
+    let deadline = Duration::from_secs(5);
+    if !strict_perf_gate() {
+        let (doc, _) = extract_with_deadline(
+            "smoke-title-suffix",
+            gen_title_repeated_suffix(40),
+            None,
+            deadline,
+        );
+        assert!(doc.markdown.contains("Body paragraph."));
+        return;
+    }
+
+    assert_linear_scaling(
+        "adversarial-title-suffix",
+        &gen_title_repeated_suffix(1_200),
+        &gen_title_repeated_suffix(2_400),
+        None,
+        64 * 1024,
+        deadline,
+    );
+}
+
+#[test]
+fn adversarial_cjk_date_scale() {
+    let deadline = Duration::from_secs(5);
+    if !strict_perf_gate() {
+        let (doc, _) = extract_with_deadline(
+            "smoke-cjk-date",
+            gen_cjk_date_repeated_year(80),
+            None,
+            deadline,
+        );
+        assert!(doc.markdown.contains("Body paragraph."));
+        return;
+    }
+
+    assert_linear_scaling(
+        "adversarial-cjk-date",
+        &gen_cjk_date_repeated_year(14_000),
+        &gen_cjk_date_repeated_year(28_000),
+        None,
+        64 * 1024,
+        deadline,
+    );
+}
+
+#[test]
+fn adversarial_jsonld_ref_scale() {
+    let deadline = Duration::from_secs(5);
+    if !strict_perf_gate() {
+        let (doc, _) = extract_with_deadline(
+            "smoke-jsonld-ref",
+            gen_jsonld_repeated_person_refs(20),
+            Some("https://example.test/jsonld"),
+            deadline,
+        );
+        assert!(doc.markdown.contains("Body paragraph."));
+        return;
+    }
+
+    assert_linear_scaling(
+        "adversarial-jsonld-ref",
+        &gen_jsonld_repeated_person_refs(800),
+        &gen_jsonld_repeated_person_refs(1_600),
+        Some("https://example.test/jsonld"),
+        64 * 1024,
+        deadline,
+    );
+}
+
+#[test]
+fn adversarial_mjx_nested_scale() {
+    let deadline = Duration::from_secs(5);
+    if !strict_perf_gate() {
+        let (doc_frac, _) =
+            extract_with_deadline("smoke-mjx-mfrac", gen_mjx_nested_mfrac(5), None, deadline);
+        assert!(doc_frac.markdown.contains("MJX Fraction Scale"));
+        let (doc_lim, _) = extract_with_deadline(
+            "smoke-mjx-munderover",
+            gen_mjx_nested_munderover(4),
+            None,
+            deadline,
+        );
+        assert!(doc_lim.markdown.contains("MJX Limits Scale"));
+        return;
+    }
+
+    // Both malformed nested `<mjx-mfrac>` (Codex P0-1) and `<mjx-munderover>`
+    // (Claude P0) MUST obey a strict output-byte cap (`<= 32 KiB`) and linear
+    // scaling rather than 2^N / 3^N expansion.
+    assert_linear_scaling(
+        "adversarial-mjx-nested-mfrac",
+        &gen_mjx_nested_mfrac(12),
+        &gen_mjx_nested_mfrac(24),
+        None,
+        32 * 1024,
+        deadline,
+    );
+    assert_linear_scaling(
+        "adversarial-mjx-nested-munderover",
+        &gen_mjx_nested_munderover(10),
+        &gen_mjx_nested_munderover(20),
+        None,
+        32 * 1024,
+        deadline,
+    );
+}
+
+#[test]
+fn adversarial_unclosed_annotation_scale() {
+    let deadline = Duration::from_secs(5);
+    if !strict_perf_gate() {
+        let (doc, _) = extract_with_deadline(
+            "smoke-unclosed-annotation",
+            gen_unclosed_math_annotations(80),
+            None,
+            deadline,
+        );
+        assert!(doc.markdown.contains("Body paragraph."));
+        return;
+    }
+
+    assert_linear_scaling(
+        "adversarial-unclosed-annotation",
+        &gen_unclosed_math_annotations(2_000),
+        &gen_unclosed_math_annotations(4_000),
+        None,
+        64 * 1024,
+        deadline,
+    );
+}
+
+#[test]
+fn adversarial_inactive_tabpanel_scale() {
+    let deadline = Duration::from_secs(5);
+    if !strict_perf_gate() {
+        let (doc, _) = extract_with_deadline(
+            "smoke-inactive-tabpanel",
+            gen_inactive_tabpanels(80),
+            Some("https://example.test/tabs"),
+            deadline,
+        );
+        assert!(doc.markdown.contains("Active panel content."));
+        return;
+    }
+
+    assert_linear_scaling(
+        "adversarial-inactive-tabpanel",
+        &gen_inactive_tabpanels(4_000),
+        &gen_inactive_tabpanels(8_000),
+        Some("https://example.test/tabs"),
+        512 * 1024,
+        Duration::from_secs(10),
+    );
 }

@@ -368,13 +368,18 @@ struct Content {
     units: usize,
     semantic_units: usize,
     paragraphs: usize,
+    all_paragraphs: usize,
+    has_heading: bool,
+    list_items: usize,
 }
 
 fn content(root: ElementRef<'_>, ignore_root_hidden: bool) -> Option<Content> {
     let mut result = Content::default();
-    let mut paragraphs = Vec::<usize>::new();
-    let mut stack = vec![(root, false, None, 0usize)];
-    while let Some((element, in_article, paragraph, depth)) = stack.pop() {
+    let mut semantic_paragraphs = Vec::<usize>::new();
+    let mut all_paragraphs = Vec::<usize>::new();
+    let mut list_items = Vec::<usize>::new();
+    let mut stack = vec![(root, false, None, None, false, None, 0usize)];
+    while let Some((element, in_article, sem_p, all_p, in_heading, in_li, depth)) = stack.pop() {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -387,64 +392,114 @@ fn content(root: ElementRef<'_>, ignore_root_hidden: bool) -> Option<Content> {
         {
             continue;
         }
+        let tag = element.value().name();
         let in_article = in_article || semantic(element);
-        let paragraph = if in_article && element.value().name() == "p" {
-            paragraphs.push(0);
-            Some(paragraphs.len() - 1)
+        let sem_p = if in_article && tag == "p" {
+            semantic_paragraphs.push(0);
+            Some(semantic_paragraphs.len() - 1)
         } else {
-            paragraph
+            sem_p
+        };
+        let all_p = if tag == "p" {
+            all_paragraphs.push(0);
+            Some(all_paragraphs.len() - 1)
+        } else {
+            all_p
+        };
+        let in_heading = in_heading || matches!(tag, "h1" | "h2");
+        let in_li = if tag == "li" {
+            list_items.push(0);
+            Some(list_items.len() - 1)
+        } else {
+            in_li
         };
         for child in element.children() {
             match child.value() {
                 Node::Text(text) => {
                     let size = units(text);
+                    if size == 0 {
+                        continue;
+                    }
                     result.units += size;
                     if in_article {
                         result.semantic_units += size;
                     }
-                    if let Some(index) = paragraph {
-                        paragraphs[index] += size;
+                    if in_heading {
+                        result.has_heading = true;
+                    }
+                    if let Some(index) = sem_p {
+                        semantic_paragraphs[index] += size;
+                    }
+                    if let Some(index) = all_p {
+                        all_paragraphs[index] += size;
+                    }
+                    if let Some(index) = in_li {
+                        list_items[index] += size;
                     }
                 }
-                Node::Element(_) => {
-                    stack.push((ElementRef::wrap(child)?, in_article, paragraph, depth + 1))
-                }
+                Node::Element(_) => stack.push((
+                    ElementRef::wrap(child)?,
+                    in_article,
+                    sem_p,
+                    all_p,
+                    in_heading,
+                    in_li,
+                    depth + 1,
+                )),
                 _ => {}
             }
         }
     }
-    result.paragraphs = paragraphs.into_iter().filter(|count| *count >= 10).count();
+    result.paragraphs = semantic_paragraphs
+        .into_iter()
+        .filter(|count| *count >= 10)
+        .count();
+    result.all_paragraphs = all_paragraphs
+        .into_iter()
+        .filter(|count| *count >= 10)
+        .count();
+    result.list_items = list_items.into_iter().filter(|count| *count >= 1).count();
     Some(result)
 }
 
-fn snapshot(document: &Html, index: &Index<'_>) -> Option<Vec<Instruction>> {
-    if index.has_script || index.has_marker || !index.duplicates.is_empty() {
-        return None;
-    }
-    let visible = content(document.root_element(), false)?.units;
-    if visible > 80 {
-        return None;
-    }
-    let mut candidate = None;
-    for (id, element) in &index.elements {
-        if !stream_id(id, "S:") || !segment(*element) || !snapshot_context(*element) {
+/// Find the unique top-level visible `B:*` boundary placeholder, if exactly one exists.
+fn unique_top_level_boundary_placeholder(index: &Index<'_>) -> Option<String> {
+    let mut found: Option<String> = None;
+    for (id, &element) in &index.elements {
+        if !stream_id(id, "B:") || index.duplicates.contains(id) {
             continue;
         }
-        let score = content(*element, true)?;
-        if score.semantic_units < 200
-            || score.semantic_units < visible.saturating_mul(4)
-            || score.paragraphs < 3
+        if !placeholder(element) || !snapshot_context(element) {
+            continue;
+        }
+        if element
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|ancestor| hidden(ancestor))
         {
             continue;
         }
-        if candidate.replace(id.clone()).is_some() {
+        if found.replace(id.clone()).is_some() {
             return None;
         }
     }
-    let mut segment_id = candidate?;
+    found
+}
+
+/// Trace a transport chain starting from `start_segment_id` up to its visible
+/// top-level placeholder, returning `(instructions, placeholder_in_semantic)`.
+/// Matches exact `B:{suffix}`/`P:{suffix}` first; when `fallback_target` is
+/// supplied and no exact match exists at the starting segment, pairs with that
+/// unique top-level `B:*` placeholder.
+fn resolve_snapshot_chain(
+    index: &Index<'_>,
+    start_segment_id: &str,
+    fallback_target: Option<&str>,
+) -> Option<(Vec<Instruction>, bool)> {
+    let mut segment_id = start_segment_id.to_owned();
     let mut seen = HashSet::new();
     let mut instructions = Vec::new();
-    for _ in 0..MAX_CHAIN {
+    for step in 0..MAX_CHAIN {
         if !seen.insert(segment_id.clone()) {
             return None;
         }
@@ -466,14 +521,17 @@ fn snapshot(document: &Html, index: &Index<'_>) -> Option<Vec<Instruction>> {
             .into_iter()
             .filter(|id| index.get(id).is_some())
             .collect();
-        if targets.len() != 1 {
-            return None;
-        }
-        let target = index.get(&targets[0])?;
+        let target_id = match targets.as_slice() {
+            [only] => only.clone(),
+            [] if step == 0 => fallback_target?.to_owned(),
+            _ => return None,
+        };
+        let target = index.get(&target_id)?;
         if !placeholder(target) || !snapshot_context(target) {
             return None;
         }
         let mut outer = None;
+        let mut in_semantic = false;
         for ancestor in target.ancestors().filter_map(ElementRef::wrap) {
             if hidden(ancestor) {
                 let id = ancestor.value().attribute("id")?;
@@ -481,18 +539,93 @@ fn snapshot(document: &Html, index: &Index<'_>) -> Option<Vec<Instruction>> {
                     return None;
                 }
                 outer = Some(id.to_owned());
+            } else if semantic(ancestor) {
+                in_semantic = true;
             }
         }
         instructions.push(Instruction {
-            target: targets[0].clone(),
+            target: target_id,
             segment: segment_id,
             kind: Kind::Snapshot,
         });
         match outer {
             Some(id) => segment_id = id,
-            None => return Some(instructions),
+            None => return Some((instructions, in_semantic)),
         }
     }
+    None
+}
+
+fn snapshot(document: &Html, index: &Index<'_>) -> Option<Vec<Instruction>> {
+    if index.has_script || index.has_marker || !index.duplicates.is_empty() {
+        return None;
+    }
+    let visible_content = content(document.root_element(), false)?;
+    if visible_content.semantic_units >= 120 {
+        return None;
+    }
+
+    let mut eligible: Option<(String, Option<Vec<Instruction>>)> = None;
+    let mut big_segments = 0usize;
+    let mut sole_big_segment: Option<String> = None;
+
+    for (id, element) in &index.elements {
+        if !stream_id(id, "S:") || !segment(*element) || !snapshot_context(*element) {
+            continue;
+        }
+        let score = content(*element, true)?;
+        if score.units < visible_content.units.saturating_mul(3) {
+            continue;
+        }
+        if score.units >= 150 {
+            big_segments += 1;
+            sole_big_segment = Some(id.clone());
+        }
+        let strong_content = (score.semantic_units >= 200 && score.paragraphs >= 3)
+            || (score.units >= 150
+                && score.has_heading
+                && (score.all_paragraphs >= 3 || score.list_items >= 5));
+        if strong_content {
+            let exact = resolve_snapshot_chain(index, id, None).map(|(ins, _)| ins);
+            if eligible.replace((id.clone(), exact)).is_some() {
+                return None;
+            }
+        } else if score.units >= 150
+            && let Some((ins, true)) = resolve_snapshot_chain(index, id, None)
+            && eligible.replace((id.clone(), Some(ins))).is_some()
+        {
+            return None;
+        }
+    }
+
+    if let Some((segment_id, exact_chain)) = eligible {
+        if let Some(instructions) = exact_chain {
+            return Some(instructions);
+        }
+        // Fallback for React Fizz snapshots whose independent hex counters pair
+        // a single eligible `S:*` segment with a single top-level `B:*` boundary.
+        if big_segments == 1
+            && let Some(fallback_target) = unique_top_level_boundary_placeholder(index)
+            && let Some((instructions, _)) =
+                resolve_snapshot_chain(index, &segment_id, Some(&fallback_target))
+        {
+            return Some(instructions);
+        }
+        return None;
+    }
+
+    // If there is a single >=150-unit `S:*` segment without an exact suffix match
+    // and a single top-level `B:*` placeholder sitting inside `<main>`/`<article>`,
+    // pair them cleanly.
+    if big_segments == 1
+        && let Some(segment_id) = sole_big_segment
+        && let Some(fallback_target) = unique_top_level_boundary_placeholder(index)
+        && let Some((instructions, true)) =
+            resolve_snapshot_chain(index, &segment_id, Some(&fallback_target))
+    {
+        return Some(instructions);
+    }
+
     None
 }
 
@@ -862,5 +995,87 @@ mod tests {
             prose()
         );
         assert!(!body(&restore_html(&cyclic)).contains("Recovered heading"));
+    }
+
+    #[test]
+    fn r2_snapshot_recovers_non_semantic_heading_prose_promo_chrome_and_colon_id_mismatch() {
+        let non_semantic_article = format!(
+            "<div><h1>Airport Count Analysis</h1>{}</div>",
+            (0..6)
+                .map(|i| format!(
+                    "<p>Section {i} details global aviation statistics, runway capacity measurements, regional hub traffic, air traffic control modernization, and international commercial terminal counts across major metropolitan regions around the world.</p>"
+                ))
+                .collect::<String>()
+        );
+
+        // 1. Non-semantic `S:0` with `<h1>` + 6 `<p>` (>= 150 units, no `<article>`/`<main>`).
+        let non_sem_html = format!(
+            r#"<template id="B:0"></template><div hidden id="S:0">{non_semantic_article}</div>"#
+        );
+        let out1 = body(&restore_html(&non_sem_html));
+        assert!(out1.contains("Airport Count Analysis"), "got:\n{out1}");
+
+        // 2. Placeholder inside `<main>` chaining `B:0 -> S:0 -> B:2 -> S:2` where `S:2`
+        // has >= 150 units and empty `<article></article>` tags (`wcxb:4168` pattern).
+        let review_items: String = (0..16)
+            .map(|i| format!("<li>Keychron switch actuation measurement number {i} tested at fifty grams force.</li>"))
+            .collect();
+        let main_chain = format!(
+            r#"<main><template id="B:0"></template></main>
+            <div hidden id="S:0"><template id="B:2"></template></div>
+            <div hidden id="S:2"><article></article><div><h2>Mechanical Review</h2><ul>{review_items}</ul></div></div>"#
+        );
+        let out2 = body(&restore_html(&main_chain));
+        assert!(out2.contains("Mechanical Review"), "got:\n{out2}");
+
+        // 2b. Placeholder chain sitting inside `<main>` with >= 150 units even without `<h1>`/`<h2>`.
+        let main_no_heading = format!(
+            r#"<main><template id="B:0"></template></main>
+            <div hidden id="S:0"><template id="B:2"></template></div>
+            <div hidden id="S:2"><div><ul>{review_items}</ul></div></div>"#
+        );
+        let out2b = body(&restore_html(&main_no_heading));
+        assert!(out2b.contains("Keychron switch actuation"), "got:\n{out2b}");
+
+        // 3. Visible non-semantic promo chrome (~180 words, `semantic_units == 0`) with
+        // a >= 3x larger semantic article in `S:2` (`wcxb:4486` pattern).
+        let promo_chrome = format!(
+            "<header><div class=\"banner\">{}</div></header>",
+            "Spring mattress clearance savings event free delivery available today only "
+                .repeat(18)
+        );
+        let big_article = format!(
+            "<article><h1>Mattress Support Guide</h1>{}</article>",
+            (0..10)
+                .map(|i| format!(
+                    "<p>Paragraph {i} {}.</p>",
+                    "ergonomic spinal alignment coil density foam durability testing ".repeat(10)
+                ))
+                .collect::<String>()
+        );
+        let chrome_vs_stream = format!(
+            r#"{promo_chrome}<template id="B:2"></template><div hidden id="S:2">{big_article}</div>"#
+        );
+        let out3 = body(&restore_html(&chrome_vs_stream));
+        assert!(out3.contains("Mattress Support Guide"), "got:\n{out3}");
+
+        // 4. Independent React Fizz hex counters (`B:0` + `S:a` + `P:8`, `defuddle` pattern).
+        let colon_mismatch = format!(
+            r#"<template id="B:0"></template><div hidden id="S:a">{non_semantic_article}</div><template id="P:8"></template>"#
+        );
+        let out4 = body(&restore_html(&colon_mismatch));
+        assert!(out4.contains("Airport Count Analysis"), "got:\n{out4}");
+
+        // Ambiguous two top-level `B:*` boundaries still reject mismatched `S:a`.
+        let ambiguous_b = format!(
+            r#"<template id="B:0"></template><template id="B:1"></template><div hidden id="S:a">{non_semantic_article}</div>"#
+        );
+        assert!(!body(&restore_html(&ambiguous_b)).contains("Airport Count Analysis"));
+
+        // Genuine empty SPA shell still returns Err("HTML contains no extractable content").
+        let empty_spa = r#"<html><body><header><nav><a href="/">Home</a></nav></header><main id="main"></main><footer>Copyright</footer></body></html>"#;
+        let err =
+            super::super::extract_html(empty_spa, Some("https://example.test/spa")).unwrap_err();
+        assert_eq!(err.to_string(), "HTML contains no extractable content");
     }
 }

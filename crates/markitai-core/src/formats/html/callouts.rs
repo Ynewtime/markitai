@@ -70,28 +70,136 @@ fn class_suffix<'a>(class: &'a str, prefix: &str, ignore_case: bool) -> Option<&
     (end > 0).then(|| &rest[..end])
 }
 
-fn descendants_with_class<'a>(
-    element: ElementRef<'a>,
-    wanted: &'a [&'a str],
-) -> impl Iterator<Item = ElementRef<'a>> + 'a {
-    element
-        .descendants()
-        .skip(1)
-        .filter_map(ElementRef::wrap)
-        .filter(move |node| wanted.iter().any(|class| has_class(*node, class)))
+/// Whether `element` is itself a recognized callout container boundary that
+/// outer callout title/content wrapper searches must not descend into.
+fn is_callout_boundary(element: ElementRef<'_>) -> bool {
+    let name = element.value().name();
+    if name == "aside" {
+        return element
+            .value()
+            .attribute("class")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("callout"));
+    }
+    if !matches!(name, "div" | "blockquote" | "section" | "details") {
+        return false;
+    }
+    let Some(raw) = element.value().attribute("class") else {
+        return false;
+    };
+    if !(raw.contains("callout")
+        || raw.contains("alert")
+        || raw.contains("admonition")
+        || raw.contains("custom-block")
+        || raw.contains("notecard"))
+    {
+        return false;
+    }
+    classes(element).any(|class| match class {
+        "callout" => element.value().attribute("data-callout").is_some(),
+        "markdown-alert" | "theme-admonition" | "alert" | "admonition" => true,
+        "custom-block" => classes(element).any(|c| VITEPRESS_TYPES.contains(&c)),
+        "notecard" => classes(element).any(|c| MDN_NOTECARD_TYPES.contains(&c)),
+        _ => false,
+    })
 }
 
-/// Visible text pieces, each stripped, joined by `separator`.
-fn text(element: ElementRef<'_>, separator: &str) -> String {
-    element
-        .descendants()
-        .filter_map(|node| match node.value() {
-            Node::Text(text) => Some(text.trim()),
-            _ => None,
-        })
-        .filter(|piece| !piece.is_empty())
+/// Find the first descendant of `element` satisfying `predicate` in document
+/// order without descending into nested callout containers.
+fn find_own_descendant<'a>(
+    element: ElementRef<'a>,
+    predicate: impl Fn(ElementRef<'a>) -> bool,
+) -> Option<ElementRef<'a>> {
+    let mut stack: Vec<ElementRef<'a>> = element.child_elements().collect();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if is_callout_boundary(node) {
+            continue;
+        }
+        if predicate(node) {
+            return Some(node);
+        }
+        let children: Vec<_> = node.child_elements().collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+fn own_descendant_with_class<'a>(
+    element: ElementRef<'a>,
+    wanted: &[&str],
+) -> Option<ElementRef<'a>> {
+    find_own_descendant(element, |node| {
+        wanted.iter().any(|class| has_class(node, class))
+    })
+}
+
+/// Whether an element inside a callout title is hidden or inert and must not
+/// contribute text to the rendered callout marker.
+fn title_excluded(element: ElementRef<'_>) -> bool {
+    super::is_hidden(element)
+        || matches!(
+            element.value().name(),
+            "script"
+                | "style"
+                | "noscript"
+                | "template"
+                | "iframe"
+                | "object"
+                | "embed"
+                | "head"
+                | "svg"
+        )
+        || super::boxes::left_out(element)
+}
+
+/// Whether `node` and every ancestor strictly inside `root` are visible and
+/// non-inert.
+fn visible_within(node: ElementRef<'_>, root: ElementRef<'_>) -> bool {
+    std::iter::once(node)
+        .chain(
+            node.ancestors()
+                .filter_map(ElementRef::wrap)
+                .take_while(|anc| *anc != root),
+        )
+        .all(|el| !title_excluded(el))
+}
+
+fn normalized_title_text(element: ElementRef<'_>) -> String {
+    if title_excluded(element) {
+        return String::new();
+    }
+    let mut raw = String::new();
+    let mut stack: Vec<_> = element
+        .children()
         .collect::<Vec<_>>()
-        .join(separator)
+        .into_iter()
+        .rev()
+        .collect();
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            Node::Text(text) => raw.push_str(text),
+            Node::Element(_) => {
+                let Some(el) = ElementRef::wrap(node) else {
+                    continue;
+                };
+                if title_excluded(el) {
+                    continue;
+                }
+                if el.value().name() == "br" {
+                    raw.push(' ');
+                    continue;
+                }
+                let children: Vec<_> = el.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn obsidian(element: ElementRef<'_>) -> Option<Callout<'_>> {
@@ -112,9 +220,9 @@ fn obsidian(element: ElementRef<'_>) -> Option<Callout<'_>> {
     } else {
         "note".to_owned()
     };
-    let title = descendants_with_class(element, &["callout-title-inner"])
-        .next()
-        .map(|title| text(title, " "))
+    let title = own_descendant_with_class(element, &["callout-title-inner"])
+        .filter(|title| visible_within(*title, element))
+        .map(normalized_title_text)
         .unwrap_or_default();
     let fold = match element.value().attribute("data-callout-fold") {
         Some("-") => "-",
@@ -144,7 +252,7 @@ fn github(element: ElementRef<'_>) -> Option<Callout<'_>> {
         fold: "",
         title: String::new(),
         content: element,
-        omit: descendants_with_class(element, &["markdown-alert-title"]).next(),
+        omit: own_descendant_with_class(element, &["markdown-alert-title"]),
     })
 }
 
@@ -162,7 +270,7 @@ fn bootstrap(element: ElementRef<'_>) -> Option<Callout<'_>> {
         fold: "",
         title: String::new(),
         content: element,
-        omit: descendants_with_class(element, &["alert-heading", "alert-title"]).next(),
+        omit: own_descendant_with_class(element, &["alert-heading", "alert-title"]),
     })
 }
 
@@ -195,10 +303,9 @@ fn admonition(element: ElementRef<'_>) -> Option<Callout<'_>> {
         .find(|class| ADMONITION_TYPES.contains(class))
         .unwrap_or("note")
         .to_owned();
-    let title = descendants_with_class(element, &["admonition-title"]).next();
-    let content = descendants_with_class(element, &["admonition-content"])
-        .next()
-        .or_else(|| descendants_with_class(element, &["details-content"]).next())
+    let title = own_descendant_with_class(element, &["admonition-title"]);
+    let content = own_descendant_with_class(element, &["admonition-content"])
+        .or_else(|| own_descendant_with_class(element, &["details-content"]))
         .unwrap_or(element);
     Some(Callout {
         kind,
@@ -206,27 +313,12 @@ fn admonition(element: ElementRef<'_>) -> Option<Callout<'_>> {
         // Source whitespace is kept: the reference's piece-joining would read
         // `Helpful <em>tip</em>` as `Helpfultip`.
         title: title
-            .map(|title| {
-                title
-                    .text()
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
+            .filter(|title| visible_within(*title, element))
+            .map(normalized_title_text)
             .unwrap_or_default(),
         content,
         omit: title,
     })
-}
-
-fn normalized_title_text(element: ElementRef<'_>) -> String {
-    element
-        .text()
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn docusaurus_heading_class(class: &str) -> bool {
@@ -249,18 +341,13 @@ fn docusaurus(element: ElementRef<'_>) -> Option<Callout<'_>> {
                 .or_else(|| class_suffix(class, "admonition-", false))
         })
         .map_or("note".to_owned(), str::to_lowercase);
-    let heading = element
-        .descendants()
-        .skip(1)
-        .filter_map(ElementRef::wrap)
-        .find(|node| classes(*node).any(docusaurus_heading_class));
-    let content = element
-        .descendants()
-        .skip(1)
-        .filter_map(ElementRef::wrap)
-        .find(|node| classes(*node).any(docusaurus_content_class))
+    let heading = find_own_descendant(element, |node| classes(node).any(docusaurus_heading_class));
+    let content = find_own_descendant(element, |node| classes(node).any(docusaurus_content_class))
         .unwrap_or(element);
-    let title = heading.map(normalized_title_text).unwrap_or_default();
+    let title = heading
+        .filter(|node| visible_within(*node, element))
+        .map(normalized_title_text)
+        .unwrap_or_default();
     Some(Callout {
         kind,
         fold: "",
@@ -277,16 +364,17 @@ fn vitepress(element: ElementRef<'_>) -> Option<Callout<'_>> {
     let kind = classes(element)
         .find(|class| VITEPRESS_TYPES.contains(class))?
         .to_owned();
-    let title_el = descendants_with_class(element, &["custom-block-title"])
-        .next()
-        .or_else(|| {
-            (element.value().name() == "details").then(|| {
-                element
-                    .child_elements()
-                    .find(|child| child.value().name() == "summary")
-            })?
-        });
-    let title = title_el.map(normalized_title_text).unwrap_or_default();
+    let title_el = own_descendant_with_class(element, &["custom-block-title"]).or_else(|| {
+        (element.value().name() == "details").then(|| {
+            element
+                .child_elements()
+                .find(|child| child.value().name() == "summary")
+        })?
+    });
+    let title = title_el
+        .filter(|node| visible_within(*node, element))
+        .map(normalized_title_text)
+        .unwrap_or_default();
     Some(Callout {
         kind,
         fold: "",
@@ -301,11 +389,13 @@ fn mdn_notecard(element: ElementRef<'_>) -> Option<Callout<'_>> {
         return None;
     }
     let kind = classes(element)
-        .find(|class| MDN_NOTECARD_TYPES.contains(class))
-        .unwrap_or("note")
+        .find(|class| MDN_NOTECARD_TYPES.contains(class))?
         .to_owned();
-    let title_el = descendants_with_class(element, &["notecard-title"]).next();
-    let title = title_el.map(normalized_title_text).unwrap_or_default();
+    let title_el = own_descendant_with_class(element, &["notecard-title"]);
+    let title = title_el
+        .filter(|node| visible_within(*node, element))
+        .map(normalized_title_text)
+        .unwrap_or_default();
     Some(Callout {
         kind,
         fold: "",
@@ -316,6 +406,9 @@ fn mdn_notecard(element: ElementRef<'_>) -> Option<Callout<'_>> {
 }
 
 pub(super) fn detect(element: ElementRef<'_>) -> Option<Callout<'_>> {
+    if super::is_hidden(element) {
+        return None;
+    }
     // Every kind is known by a class, or by its element (an aside); the
     // classes are read once for an element of none of them.
     if element.value().name() != "aside" {
@@ -523,5 +616,103 @@ mod tests {
             ),
             "{md}"
         );
+    }
+
+    #[test]
+    fn hidden_callouts_are_dropped_and_title_extraction_skips_inert_and_hidden_nodes() {
+        let html = r#"<main>
+            <p>Lead</p>
+            <div class="custom-block tip" hidden><p>HIDDEN_ATTR</p></div>
+            <div class="custom-block warning" style="display:none"><p>HIDDEN_STYLE</p></div>
+            <div class="callout" data-callout="note" hidden><div class="callout-content"><p>HIDDEN_OBSIDIAN</p></div></div>
+            <aside class="callout-tip" hidden><p>HIDDEN_ASIDE</p></aside>
+            <div class="custom-block tip">
+                <p class="custom-block-title">OK<script>CANARY_SCRIPT</script><style>.x{color:red}</style><noscript>CANARY_NOSCRIPT</noscript><template>CANARY_TEMPLATE</template><span hidden>CANARY_HIDDEN</span><span style="display:none">CANARY_STYLE</span></p>
+                <p>Details</p>
+            </div>
+            <div class="custom-block info">
+                <p class="custom-block-title" hidden>HIDDEN_TITLE</p>
+                <p>Fallback title body.</p>
+            </div>
+            <div class="callout" data-callout="tip">
+                <div class="callout-title"><div class="callout-title-inner">Obsidian<script>CANARY_OBS</script><span hidden>NOPE</span></div></div>
+                <div class="callout-content"><p>Obsidian body.</p></div>
+            </div>
+            <div class="theme-admonition admonition-warning">
+                <div class="admonition-heading">DocTitle<script>CANARY_DOC</script></div>
+                <div class="admonition-content"><p>Doc body.</p></div>
+            </div>
+            <div class="admonition note">
+                <p class="admonition-title">AdmTitle<style>CANARY_ADM</style></p>
+                <div class="admonition-content"><p>Adm body.</p></div>
+            </div>
+        </main>"#;
+        let doc = extract_html(html, None).unwrap();
+        let md = &doc.markdown;
+        assert!(md.contains("Lead"), "{md}");
+        assert!(md.contains("> [!tip] OK\n>\n> Details"), "{md}");
+        assert!(
+            md.contains("> [!info] Info\n>\n> Fallback title body."),
+            "{md}"
+        );
+        assert!(
+            md.contains("> [!tip] Obsidian\n>\n> Obsidian body."),
+            "{md}"
+        );
+        assert!(md.contains("> [!warning] DocTitle\n>\n> Doc body."), "{md}");
+        assert!(md.contains("> [!note] AdmTitle\n>\n> Adm body."), "{md}");
+        for forbidden in [
+            "HIDDEN_ATTR",
+            "HIDDEN_STYLE",
+            "HIDDEN_OBSIDIAN",
+            "HIDDEN_ASIDE",
+            "HIDDEN_TITLE",
+            "CANARY_SCRIPT",
+            "CANARY_NOSCRIPT",
+            "CANARY_TEMPLATE",
+            "CANARY_HIDDEN",
+            "CANARY_STYLE",
+            "CANARY_OBS",
+            "NOPE",
+            "CANARY_DOC",
+            "CANARY_ADM",
+            "color:red",
+        ] {
+            assert!(!md.contains(forbidden), "leaked {forbidden} in:\n{md}");
+        }
+    }
+
+    #[test]
+    fn nested_callouts_do_not_steal_titles_or_drop_outer_text_and_generic_notecards_stay_prose() {
+        let html = r#"<main>
+            <details class="details custom-block">
+                <summary>Outer Summary</summary>
+                <p>Outer details lead.</p>
+                <div class="tip custom-block">
+                    <p class="custom-block-title">INNER TIP</p>
+                    <p>Inner tip body.</p>
+                </div>
+            </details>
+            <div class="theme-admonition admonition-info">
+                <p>Outer Docusaurus lead text.</p>
+                <div class="theme-admonition admonition-warning">
+                    <div class="admonition-heading">Nested Warning</div>
+                    <div class="admonition-content"><p>Nested warning body.</p></div>
+                </div>
+            </div>
+            <div class="notecard"><p>Handcrafted paper stationery set.</p></div>
+        </main>"#;
+        let doc = extract_html(html, None).unwrap();
+        let md = &doc.markdown;
+        assert!(md.contains("> [!details] Outer Summary"), "{md}");
+        assert!(!md.contains("> [!details] INNER TIP"), "{md}");
+        assert!(md.contains("Outer details lead."), "{md}");
+        assert!(md.contains("[!tip] INNER TIP"), "{md}");
+        assert!(md.contains("Inner tip body."), "{md}");
+        assert!(md.contains("Outer Docusaurus lead text."), "{md}");
+        assert!(md.contains("Nested Warning"), "{md}");
+        assert!(md.contains("Nested warning body."), "{md}");
+        assert!(md.contains("Handcrafted paper stationery set."), "{md}");
+        assert!(!md.contains("[!note]"), "{md}");
     }
 }
