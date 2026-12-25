@@ -257,17 +257,21 @@ impl<'a> Page<'a> {
             return Marks::default();
         };
         let stroke = self.stroke_in(area).map(|(stroke, _)| stroke);
-        let tokens = line.text.split_whitespace().count();
+        let tokens: Vec<&str> = line.text.split_whitespace().collect();
         let spans = self.words_in(area);
-        let words = (tokens > 0 && spans.len() == tokens).then(|| {
+        let words = (!tokens.is_empty() && spans.len() == tokens.len()).then(|| {
             spans
                 .iter()
-                .map(|&[l, r]| {
+                .zip(&tokens)
+                .map(|(&[l, r], token)| {
                     let word = [l, area[1], r, area[3]];
+                    // Punctuation such as `/` leans rightward naturally; require
+                    // at least two alphabetic letters before testing slant.
+                    let slantable = token.chars().filter(|c| c.is_alphabetic()).count() >= 2;
                     match self.stroke_in(word) {
                         Some((stroke, _)) => Word {
                             stroke,
-                            italic: self.italic_in(word),
+                            italic: slantable && self.italic_in(word),
                         },
                         None => Word::default(),
                     }
@@ -593,8 +597,11 @@ impl<'a> Page<'a> {
                 kept
             };
             // Rules across most of the table divide its rows; rules down
-            // most of a row band divide its columns.
+            // a substantial share of the table divide its columns (filtering out
+            // short vertical letter stems or scan cracks on noisy scans).
             let width = (bounds[2] - bounds[0]) as f32;
+            let height = (bounds[3] - bounds[1]) as f32;
+            let min_col_height = (0.4 * height).max(1.8 * body);
             let rows = edges(
                 hs.iter()
                     .map(|&i| rules[i])
@@ -607,6 +614,7 @@ impl<'a> Page<'a> {
             let columns = edges(
                 vs.iter()
                     .map(|&i| rules[i])
+                    .filter(|r| (r[3] - r[1]) as f32 >= min_col_height)
                     .map(|r| (r[0] + r[2]) as f32 / 2.0)
                     .collect(),
                 bounds[0],
@@ -621,6 +629,272 @@ impl<'a> Page<'a> {
             }
         }
         grids
+    }
+
+    /// Thin horizontal rules across a possibly skewed page (`slope = dy / dx`),
+    /// returned in deskewed `[x0, y0, x1, y1]` coordinates where `y0` is the
+    /// rule's height at the page's horizontal midpoint `width / 2`.
+    pub(super) fn horizontal_rules_skewed(&self, body: f32, slope: f32) -> Vec<[f32; 4]> {
+        let thick = ((0.15 * body) as u32).max(3) + 1;
+        let long = ((3.0 * body) as u32).max(self.width / 16);
+        if slope.abs() < 0.005 {
+            return self
+                .rules(true, long, thick)
+                .into_iter()
+                .map(|r| r.map(|v| v as f32))
+                .collect();
+        }
+        let w = self.width as usize;
+        let h = self.height as i32;
+        let cx = self.width as f32 / 2.0;
+        let pad = (slope.abs() * cx).ceil() as i32;
+        let mut open: Vec<[i32; 4]> = Vec::new();
+        let mut done: Vec<[i32; 4]> = Vec::new();
+        let mut runs: Vec<[i32; 2]> = Vec::new();
+        let mut next: Vec<[i32; 4]> = Vec::new();
+        let mut row_buf = vec![0u8; w];
+        let x_offsets: Vec<i32> = (0..self.width)
+            .map(|x| (slope * (x as f32 - cx)).round() as i32)
+            .collect();
+        for y0 in -pad..(h + pad) {
+            for (x, (&dy, slot)) in x_offsets.iter().zip(row_buf.iter_mut()).enumerate() {
+                let y = y0 + dy;
+                *slot = if (0..h).contains(&y) {
+                    self.levels[y as usize * w + x]
+                } else {
+                    0
+                };
+            }
+            runs.clear();
+            let (mut start, mut last) = (None::<i32>, 0i32);
+            for (idx, &v) in row_buf.iter().enumerate() {
+                let at = idx as i32;
+                if v != 0 {
+                    if start.is_none() {
+                        start = Some(at);
+                    }
+                    last = at;
+                } else if let Some(s) = start
+                    && at - last > 2
+                {
+                    if (last + 1 - s) as u32 >= long {
+                        runs.push([s, last + 1]);
+                    }
+                    start = None;
+                }
+            }
+            if let Some(s) = start
+                && (last + 1 - s) as u32 >= long
+            {
+                runs.push([s, last + 1]);
+            }
+            next.clear();
+            for &run in &runs {
+                match open
+                    .iter()
+                    .position(|rule| rule[3] + 1 == y0 && run[0] < rule[1] && rule[0] < run[1])
+                {
+                    Some(index) => {
+                        let mut rule = open.swap_remove(index);
+                        rule = [rule[0].min(run[0]), rule[1].max(run[1]), rule[2], y0];
+                        next.push(rule);
+                    }
+                    None => next.push([run[0], run[1], y0, y0]),
+                }
+            }
+            done.append(&mut open);
+            std::mem::swap(&mut open, &mut next);
+            if done.len() + open.len() > 4096 {
+                break;
+            }
+        }
+        done.append(&mut open);
+        done.into_iter()
+            .filter(|rule| (rule[3] - rule[2]) < thick as i32)
+            .map(|[s, e, first, last]| [s as f32, first as f32, e as f32, (last + 1) as f32])
+            .collect()
+    }
+
+    /// Bounding boxes (in original image pixel coordinates) of horizontal-ruled
+    /// tables (framed or booktabs tables without internal vertical column rules)
+    /// so `pictures()` never mistakes their borders/header tint and short
+    /// numeric columns for a figure crop. Handles slightly skewed scans using
+    /// `slope = dy / dx`.
+    pub(super) fn horizontal_table_boxes(
+        &self,
+        lines: &[Line],
+        body: f32,
+        slope: f32,
+    ) -> Vec<[f32; 4]> {
+        let mut across = self.horizontal_rules_skewed(body, slope);
+        if across.len() < 2 {
+            return Vec::new();
+        }
+        crate::sort::by(&mut across, |a, b| a[1].total_cmp(&b[1]));
+        let cx = self.width as f32 / 2.0;
+        let deskew = |[l, t, r, b]: [f32; 4]| -> [f32; 4] {
+            if slope.abs() < 0.005 {
+                [l, t, r, b]
+            } else {
+                let shift = slope * ((l + r) / 2.0 - cx);
+                [l, t - shift, r, b - shift]
+            }
+        };
+        let tol_x = (0.6 * body).max(8.0);
+        let min_width = 4.0 * body;
+        // Group horizontal rules sharing the same left/right span.
+        let mut clusters: Vec<([f32; 2], Vec<[f32; 4]>)> = Vec::new();
+        for rule in across {
+            if rule[2] - rule[0] < min_width {
+                continue;
+            }
+            if let Some((span, group)) = clusters.iter_mut().find(|(span, _)| {
+                (rule[0] - span[0]).abs() <= tol_x && (rule[2] - span[1]).abs() <= tol_x
+            }) {
+                span[0] = span[0].min(rule[0]);
+                span[1] = span[1].max(rule[2]);
+                group.push(rule);
+            } else {
+                clusters.push(([rule[0], rule[2]], vec![rule]));
+            }
+        }
+        // Group `subset` lines into horizontal rows (60% vertical overlap in
+        // deskewed coordinates) and return each row's `(top, bottom, piece_count)`.
+        let row_summary = |subset: &[&Line]| -> Vec<(f32, f32, usize)> {
+            let mut ordered: Vec<[f32; 4]> = subset.iter().map(|l| deskew(l.bounds)).collect();
+            crate::sort::by(&mut ordered, |a, b| {
+                a[1].total_cmp(&b[1]).then_with(|| a[0].total_cmp(&b[0]))
+            });
+            let mut rows: Vec<Vec<[f32; 4]>> = Vec::new();
+            for next in ordered {
+                let joins = rows.last().is_some_and(|row| {
+                    let first = row[0];
+                    let overlap = first[3].min(next[3]) - first[1].max(next[1]);
+                    let min_h = (first[3] - first[1]).min(next[3] - next[1]);
+                    overlap > 0.0 && overlap >= 0.6 * min_h
+                });
+                if joins {
+                    rows.last_mut().unwrap().push(next);
+                } else {
+                    rows.push(vec![next]);
+                }
+            }
+            rows.into_iter()
+                .map(|mut row| {
+                    crate::sort::by(&mut row, |a, b| a[0].total_cmp(&b[0]));
+                    let mut top = f32::INFINITY;
+                    let mut bottom = f32::NEG_INFINITY;
+                    let mut pieces = 0usize;
+                    let mut prev_right = f32::NEG_INFINITY;
+                    for [l, t, r, b] in row {
+                        let h = b - t;
+                        if pieces == 0 || l - prev_right >= 0.6 * h {
+                            pieces += 1;
+                        }
+                        prev_right = prev_right.max(r);
+                        top = top.min(t);
+                        bottom = bottom.max(b);
+                    }
+                    (top, bottom, pieces)
+                })
+                .collect()
+        };
+        let in_span = |line: &Line, x0: f32, x1: f32, y0: f32, y1: f32| {
+            let [l, t, r, b] = deskew(line.bounds);
+            let (lx, ly) = ((l + r) / 2.0, (t + b) / 2.0);
+            lx >= x0 && lx <= x1 && ly >= y0 && ly <= y1
+        };
+        let mut boxes = Vec::new();
+        for ([x0, x1], group) in clusters {
+            if group.len() < 2 {
+                continue;
+            }
+            let pad_x = 0.5 * tol_x;
+            let mut segments: Vec<Vec<[f32; 4]>> = vec![vec![group[0]]];
+            for rule in group.into_iter().skip(1) {
+                let prev = *segments.last().unwrap().last().unwrap();
+                let gap = rule[1] - prev[3];
+                let contiguous = if gap <= 4.0 * body {
+                    true
+                } else {
+                    let between: Vec<&Line> = lines
+                        .iter()
+                        .filter(|line| in_span(line, x0 - pad_x, x1 + pad_x, prev[3], rule[1]))
+                        .collect();
+                    let summary = row_summary(&between);
+                    let multi = summary.iter().filter(|&&(_, _, p)| p >= 2).count();
+                    let dense = !summary.is_empty()
+                        && summary[0].0 - prev[3] <= 2.5 * body
+                        && rule[1] - summary.last().unwrap().1 <= 2.5 * body
+                        && summary
+                            .windows(2)
+                            .all(|pair| pair[1].0 - pair[0].1 <= 2.5 * body);
+                    multi >= 2 && dense
+                };
+                if contiguous {
+                    segments.last_mut().unwrap().push(rule);
+                } else {
+                    segments.push(vec![rule]);
+                }
+            }
+            for seg in segments {
+                if seg.len() < 2 {
+                    continue;
+                }
+                let mut gy0 = seg[0][1];
+                let mut gy1 = seg.last().unwrap()[3];
+                if gy1 - gy0 < 2.0 * body {
+                    continue;
+                }
+                let bx0 = (x0 - pad_x).max(0.0);
+                let bx1 = (x1 + pad_x).min(self.width as f32);
+                let above: Vec<&Line> = lines
+                    .iter()
+                    .filter(|line| in_span(line, bx0, bx1, gy0 - 1.8 * body, gy0))
+                    .collect();
+                if let Some(&(top, _, pieces)) = row_summary(&above).last()
+                    && pieces >= 2
+                {
+                    gy0 = gy0.min(top - 0.35 * body);
+                }
+                let below: Vec<&Line> = lines
+                    .iter()
+                    .filter(|line| in_span(line, bx0, bx1, gy1, gy1 + 1.8 * body))
+                    .collect();
+                if let Some(&(_, bottom, pieces)) = row_summary(&below).first()
+                    && pieces >= 2
+                {
+                    gy1 = gy1.max(bottom + 0.35 * body);
+                }
+                let area_d = [bx0, gy0 - 0.35 * body, bx1, gy1 + 0.35 * body];
+                let inside: Vec<&Line> = lines
+                    .iter()
+                    .filter(|line| in_span(line, area_d[0], area_d[2], area_d[1], area_d[3]))
+                    .collect();
+                let multi_rows = row_summary(&inside)
+                    .into_iter()
+                    .filter(|&(_, _, pieces)| pieces >= 2)
+                    .count();
+                if multi_rows >= 2 {
+                    // Project deskewed bounds back to the enclosing axis-aligned
+                    // image rectangle so tilted rules & outer borders are cleared.
+                    let (dy_min, dy_max) = if slope.abs() < 0.005 {
+                        (0.0, 0.0)
+                    } else {
+                        let d0 = slope * (bx0 - cx);
+                        let d1 = slope * (bx1 - cx);
+                        (d0.min(d1), d0.max(d1))
+                    };
+                    boxes.push([
+                        bx0,
+                        (area_d[1] + dy_min).max(0.0),
+                        bx1,
+                        (area_d[3] + dy_max).min(self.height as f32),
+                    ]);
+                }
+            }
+        }
+        boxes
     }
 
     /// The pictures of the page: marked areas that no text line, `skip`
@@ -930,5 +1204,96 @@ pub(super) mod tests {
             "{pictures:?}"
         );
         assert!(b - t < 300.);
+    }
+
+    #[test]
+    fn slash_and_punctuation_tokens_never_trigger_italic() {
+        let mut image = paper(420, 48);
+        let mut x = 10;
+        // Upright "EN"
+        x = word(&mut image, x, 6, 2, 2, 0.0) + 12;
+        // Forward slash "/" drawn leaning right (30+ ink px so stroke_in succeeds)
+        for y in 8..34 {
+            let lean = (0.35 * (34 - y) as f32) as u32;
+            fill(&mut image, [x + lean, y, x + lean + 3, y + 1], [0; 3]);
+        }
+        x += 24;
+        // Upright "ZH"
+        x = word(&mut image, x, 6, 2, 2, 0.0) + 12;
+        // Genuinely italic alphabetic word "slanted"
+        word(&mut image, x, 6, 5, 2, 0.3);
+        let page = Page::new(&image).unwrap();
+        let marks = page.marks(&line("EN / ZH slanted", [8., 4., 410., 40.]));
+        let words = marks.words.expect("four tokens");
+        assert!(!words[0].italic, "EN should stay upright");
+        assert!(!words[1].italic, "/ must never be flagged italic");
+        assert!(!words[2].italic, "ZH should stay upright");
+        assert!(words[3].italic, "genuine slanted word stays italic");
+    }
+
+    #[test]
+    fn horizontal_ruled_table_is_detected_and_cleared_from_pictures() {
+        let mut image = paper(800, 400);
+        // Framed table with horizontal row rules + shaded header, NO internal
+        // vertical rules (same structure as invoice / sales tables).
+        fill(&mut image, [60, 60, 740, 100], [238, 241, 246]);
+        for y in [60, 100, 140, 180, 220] {
+            fill(&mut image, [60, y, 740, y + 2], [90; 3]);
+        }
+        for x in [60, 738] {
+            fill(&mut image, [x, 60, x + 2, 222], [90; 3]);
+        }
+        let mut lines = Vec::new();
+        for (row, (a, b, c)) in [
+            ("Item", "Qty", "Total"),
+            ("Apple", "12", "$42.00"),
+            ("Banana", "30", "$36.00"),
+            ("Orange", "25", "$120.00"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let top = 68 + row as u32 * 40;
+            word(&mut image, 80, top, 4, 2, 0.0);
+            word(&mut image, 300, top, 2, 2, 0.0);
+            word(&mut image, 520, top, 4, 2, 0.0);
+            lines.push(line(a, [80., top as f32, 140., (top + 24) as f32]));
+            lines.push(line(b, [300., top as f32, 340., (top + 24) as f32]));
+            lines.push(line(c, [520., top as f32, 580., (top + 24) as f32]));
+        }
+        let page = Page::new(&image).unwrap();
+        assert!(page.grids(24.0).is_empty(), "no internal vertical rules");
+        let h_boxes = page.horizontal_table_boxes(&lines, 24.0, 0.0);
+        assert_eq!(h_boxes.len(), 1, "{h_boxes:?}");
+        assert!(
+            h_boxes[0][0] <= 60. && h_boxes[0][2] >= 740.,
+            "box must cover outer table border: {h_boxes:?}"
+        );
+        assert!(
+            page.pictures(&lines, &h_boxes, 24.0).is_empty(),
+            "horizontal-ruled table must not emit a figure crop"
+        );
+    }
+
+    #[test]
+    fn short_vertical_noise_strokes_do_not_fabricate_many_column_grids() {
+        let mut image = paper(600, 400);
+        for y in [50, 150, 250, 350] {
+            fill(&mut image, [40, y, 560, y + 2], [180; 3]);
+        }
+        // Only outer vertical borders span the table height; add 12 short
+        // letter-height vertical strokes crossing one horizontal rule.
+        for x in [40, 558] {
+            fill(&mut image, [x, 50, x + 2, 352], [180; 3]);
+        }
+        for i in 0..12 {
+            let x = 80 + i * 35;
+            fill(&mut image, [x, 130, x + 2, 170], [180; 3]);
+        }
+        let page = Page::new(&image).unwrap();
+        assert!(
+            page.grids(28.0).is_empty(),
+            "short vertical ticks must not create bogus column dividers"
+        );
     }
 }

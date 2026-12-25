@@ -8,7 +8,7 @@ use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, 
 use std::io::Write;
 
 const MAX_INPUT: usize = 64 * 1024 * 1024;
-pub(super) use crate::images::MAX_PIXELS;
+pub(super) use crate::images::{MAX_INPUT_PIXELS, MAX_PIXELS};
 const MAX_DECODED: u64 = 256 * 1024 * 1024;
 const MAX_ENCODED: usize = 128 * 1024 * 1024;
 
@@ -73,16 +73,16 @@ pub(super) fn upright(bytes: &[u8]) -> Result<RgbImage> {
         }
     }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_PIXELS as u32);
-    limits.max_image_height = Some(MAX_PIXELS as u32);
+    limits.max_image_width = Some(MAX_INPUT_PIXELS as u32);
+    limits.max_image_height = Some(MAX_INPUT_PIXELS as u32);
     limits.max_alloc = Some(MAX_DECODED);
     reader.limits(limits);
     let mut decoder = reader
         .into_decoder()
         .map_err(|_| unreadable("cannot decode image"))?;
     let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(unreadable("decoded image exceeds 32 million pixels"));
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_INPUT_PIXELS {
+        return Err(unreadable("decoded image exceeds 64 million pixel limit"));
     }
     let orientation = decoder
         .orientation()
@@ -102,7 +102,7 @@ pub(super) fn upright(bytes: &[u8]) -> Result<RgbImage> {
     } else {
         image.into_rgb8()
     };
-    Ok(rgb)
+    Ok(crate::images::fit_within_max_pixels(rgb))
 }
 
 /// Check pixels a renderer passes as `prepare_rgb` does.
@@ -409,5 +409,37 @@ mod tests {
             image::load_from_memory(&rendered.png).unwrap().into_rgb8(),
             expected
         );
+    }
+
+    #[test]
+    fn upright_accepts_600dpi_a4_scan_and_fits_within_32mp_while_rejecting_over_64mp() {
+        let (w, h) = (4961u32, 7016u32);
+        let mut a4_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut a4_png, w, h);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::One);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header().unwrap();
+            let row_bytes = (w as usize).div_ceil(8);
+            writer
+                .write_image_data(&vec![0xFFu8; row_bytes * h as usize])
+                .unwrap();
+        }
+        let rgb = upright(&a4_png).unwrap();
+        let pixels = u64::from(rgb.width()) * u64::from(rgb.height());
+        assert!(pixels <= MAX_PIXELS, "{pixels}");
+        assert!(check_rgb(&rgb).is_ok());
+
+        // 72 MP BMP header bomb is rejected before allocation.
+        let mut bmp = vec![0u8; 54];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&9_000i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&8_000i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        assert!(upright(&bmp).is_err());
     }
 }

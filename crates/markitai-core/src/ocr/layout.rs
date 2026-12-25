@@ -23,12 +23,26 @@ pub(super) enum Turn {
     Counter,
 }
 
+#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+impl Turn {
+    /// The 180-degree opposite of this orientation (`Upright <-> Half`,
+    /// `Clockwise <-> Counter`).
+    pub(super) fn opposite(self) -> Self {
+        match self {
+            Turn::Upright => Turn::Half,
+            Turn::Half => Turn::Upright,
+            Turn::Clockwise => Turn::Counter,
+            Turn::Counter => Turn::Clockwise,
+        }
+    }
+}
+
 /// Lines with fewer letters than this do not vote on the page's direction.
 const MIN_VOTE: usize = 3;
 /// The share of the voting letters that must run one way to turn the page.
 const TURNED: usize = 3; // in four
 
-fn turn_of([dx, dy]: [f32; 2]) -> Option<Turn> {
+pub(super) fn turn_of([dx, dy]: [f32; 2]) -> Option<Turn> {
     if !dx.is_finite() || !dy.is_finite() || dx == 0.0 && dy == 0.0 {
         return None;
     }

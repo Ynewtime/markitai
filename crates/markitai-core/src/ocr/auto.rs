@@ -49,18 +49,51 @@ fn present(lines: &[Line]) -> impl Iterator<Item = &Line> {
 
 /// Judge an English reading. An empty reading failed: English never reads the
 /// text of Chinese, Japanese or Korean as anything, and a blank image costs
-/// two more cheap readings to learn that.
+/// two more cheap readings to learn that. Pure-numeric or punctuation lines
+/// carry no script signal (`en-US` reads Arabic digits at 1.0 even on CJK
+/// tables whose headers it dropped or garbled), so script soundness also
+/// checks lines that actually hold alphabetic letters.
 pub(super) fn judge(lines: &[Line]) -> Verdict {
     let total = present(lines).count();
     let doubtful = present(lines).filter(|line| line.confidence < SURE).count();
     if total == 0 || doubtful * 2 >= total {
-        Verdict::Failed
-    } else if doubtful * DOUBTFUL_IN >= total {
-        Verdict::Doubtful
-    } else if total <= SHORT {
-        Verdict::Short
-    } else {
-        Verdict::Sound
+        return Verdict::Failed;
+    }
+    if doubtful * DOUBTFUL_IN >= total {
+        return Verdict::Doubtful;
+    }
+    if total <= SHORT {
+        return Verdict::Short;
+    }
+    let alpha_total = present(lines)
+        .filter(|line| line.text.chars().any(char::is_alphabetic))
+        .count();
+    if alpha_total <= SHORT {
+        return Verdict::Short;
+    }
+    let alpha_doubtful = present(lines)
+        .filter(|line| line.text.chars().any(char::is_alphabetic) && line.confidence < SURE)
+        .count();
+    if alpha_doubtful * DOUBTFUL_IN >= alpha_total {
+        return Verdict::Doubtful;
+    }
+    Verdict::Sound
+}
+
+/// The dominant CJK script held by a multi-language (`detect`) reading, or
+/// `None` when the reading is Latin/other script.
+pub(super) fn detected_script(lines: &[Line]) -> Option<Script> {
+    let korean = reads(lines, Script::Korean).then(|| strength(lines, Script::Korean));
+    let cjk = reads(lines, Script::Japanese).then(|| strength(lines, Script::Japanese));
+    match (korean, cjk) {
+        (Some(ko), Some(jp)) if ko > jp => Some(Script::Korean),
+        (Some(_), None) => Some(Script::Korean),
+        (_, Some(_)) => Some(if japanese(lines) {
+            Script::Japanese
+        } else {
+            Script::Chinese
+        }),
+        (None, None) => None,
     }
 }
 
@@ -337,5 +370,53 @@ mod tests {
         let hebrew = [line("nya 2026-0042", 0.3)];
         assert!(saw(&hebrew, &[]) && !saw(&[line("2026", 0.3)], &[]));
         assert!(!saw(&hebrew, &[line("abc 2026-0042", 0.3)]));
+    }
+
+    #[test]
+    fn digit_heavy_table_with_few_letters_is_not_judged_sound_english() {
+        let mut zh_table_as_en: Vec<Line> = [
+            "12", "3.50", "42.00", "30", "1.20", "36.00", "25", "4.80", "120.00", "15", "9.60",
+            "144.00", "82", "342.00",
+        ]
+        .iter()
+        .map(|s| line(s, 1.0))
+        .collect();
+        zh_table_as_en.push(line("dvit", 0.5));
+        zh_table_as_en.push(line("Ait 82", 1.0));
+        assert_ne!(judge(&zh_table_as_en), Verdict::Sound);
+
+        // Pure numbers alone are Short (prompt a second check without warning unread).
+        let numbers_only: Vec<Line> = ["12", "3.50", "42.00", "98.76%"]
+            .iter()
+            .map(|s| line(s, 1.0))
+            .collect();
+        assert_eq!(judge(&numbers_only), Verdict::Short);
+
+        // A real English numeric table with confident alphabetic lines stays Sound.
+        let mut en_invoice = numbers_only;
+        en_invoice.push(line("Optical Sensor Module", 1.0));
+        en_invoice.push(line("Shielded Coax Cable", 1.0));
+        en_invoice.push(line("Aluminum Enclosure Kit", 1.0));
+        assert_eq!(judge(&en_invoice), Verdict::Sound);
+    }
+
+    #[test]
+    fn detected_script_classifies_english_chinese_japanese_and_korean() {
+        assert_eq!(detected_script(&english([1.0; 4])), None);
+        assert_eq!(
+            detected_script(&[line("支持 PDF、Word、Excel 与图片转换。", 1.0)]),
+            Some(Script::Chinese)
+        );
+        assert_eq!(
+            detected_script(&[line(
+                "ローカルの文字認識はこのマシン上で動作し、ネットワークは不要です。",
+                1.0
+            )]),
+            Some(Script::Japanese)
+        );
+        assert_eq!(
+            detected_script(&[line("로컬 문자 인식은 이 컴퓨터에서 실행되며", 1.0)]),
+            Some(Script::Korean)
+        );
     }
 }

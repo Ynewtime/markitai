@@ -33,7 +33,7 @@ pub(crate) mod models;
 mod qpp;
 mod recognize;
 
-use super::{Line, OcrResult, Result, failure};
+use super::{Line, OcrResult, Result, failure, layout};
 use image::RgbImage;
 use qppocr_core::executor::Session;
 use qppocr_core::onnx::{Attribute, Graph, Node, load_onnx_memory};
@@ -1257,7 +1257,10 @@ fn recognize(choice: Choice, cuts: &[Cut]) -> Result<Reading> {
     match choice {
         Choice::Model(name) => {
             let all: Vec<&Cut> = cuts.iter().collect();
-            Ok((read_lines(&*recognizer(name)?, &all)?, name, false))
+            let rec = recognizer(name)?;
+            let mut lines = read_lines(&rec, &all)?;
+            reorient_disagreeing(&rec, cuts, &mut lines)?;
+            Ok((lines, name, false))
         }
         Choice::Default => read_default(cuts),
     }
@@ -1464,10 +1467,100 @@ fn distinct_indices(lines: &[Line]) -> Vec<usize> {
 /// reads: only the sure lines are kept, and the result is marked unread.
 fn read_default(cuts: &[Cut]) -> Result<Reading> {
     let all: Vec<&Cut> = cuts.iter().collect();
-    let lines = read_lines(&*recognizer(MULTILINGUAL)?, &all)?;
+    let rec = recognizer(MULTILINGUAL)?;
+    let mut lines = read_lines(&rec, &all)?;
+    reorient_disagreeing(&rec, cuts, &mut lines)?;
     let doubtful: Vec<usize> = (0..lines.len()).filter(|&i| !sure(&lines[i])).collect();
     let again: Vec<&Cut> = doubtful.iter().map(|&i| &cuts[i]).collect();
     second_reading(lines, &doubtful, &again)
+}
+
+/// Page-level orientation consensus for re-reading misclassified lines:
+/// uses `layout::orientation(lines)` first, and if upside-down gibberish pulled
+/// the unweighted character vote below 75%, falls back to the vote of confident
+/// (`sure`) lines alone (at least two lines and 15 characters).
+fn consensus_turn(lines: &[Line]) -> layout::Turn {
+    let turn = layout::orientation(lines);
+    if turn != layout::Turn::Upright {
+        return turn;
+    }
+    let confident: Vec<Line> = lines.iter().filter(|line| sure(line)).cloned().collect();
+    let chars: usize = confident
+        .iter()
+        .map(|line| line.text.chars().filter(|c| !c.is_whitespace()).count())
+        .sum();
+    if confident.len() >= 2 && chars >= 15 {
+        layout::orientation(&confident)
+    } else {
+        layout::Turn::Upright
+    }
+}
+
+/// Whether `candidate` (read in the page's winning orientation) should replace
+/// `current` (read 180 degrees opposite to the page).
+fn better_reoriented(current: &Line, candidate: &recognize::Reading, bounds: [f32; 4]) -> bool {
+    if !candidate.confidence.is_finite()
+        || candidate.confidence < TEXT_SCORE
+        || candidate.text.trim().is_empty()
+    {
+        return false;
+    }
+    if candidate.confidence > current.confidence {
+        return true;
+    }
+    let current_covers = covers(current);
+    let candidate_covers = covers_text(&candidate.text, bounds);
+    if !current_covers && candidate_covers {
+        return true;
+    }
+    let non_ws = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+    candidate_covers
+        && candidate.confidence >= current.confidence - 0.05
+        && non_ws(&candidate.text) > non_ws(&current.text)
+}
+
+/// When the page establishes a non-upright orientation (`Half`, `Clockwise`, or
+/// `Counter`), re-read any line whose direction is 180 degrees opposite to the
+/// page turn so lines missed by the lightweight direction classifier do not
+/// remain upside-down gibberish.
+fn reorient_disagreeing(recognizer: &Recognizer, cuts: &[Cut], lines: &mut [Line]) -> Result<()> {
+    let target = consensus_turn(lines);
+    if target == layout::Turn::Upright {
+        return Ok(());
+    }
+    let opposite = target.opposite();
+    let disagreeing: Vec<usize> = (0..lines.len().min(cuts.len()))
+        .filter(|&i| layout::turn_of(lines[i].direction) == Some(opposite))
+        .collect();
+    if disagreeing.is_empty() {
+        return Ok(());
+    }
+    let reread = |index: usize| -> Result<(usize, recognize::Reading, [f32; 2])> {
+        let cut = &cuts[index];
+        let (reading, direction) = if layout::turn_of(cut.direction) == Some(target) {
+            (recognizer.read(&cut.image)?, cut.direction)
+        } else {
+            let turned = image::imageops::rotate180(&cut.image);
+            (recognizer.read(&turned)?, cut.direction.map(|n| -n))
+        };
+        Ok((index, reading, direction))
+    };
+    let readings = if disagreeing.len() <= 2 {
+        disagreeing
+            .iter()
+            .map(|&index| reread(index))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        spread(disagreeing.len(), |pos| reread(disagreeing[pos]))?
+    };
+    for (index, reading, direction) in readings {
+        if better_reoriented(&lines[index], &reading, cuts[index].bounds) {
+            lines[index].text = reading.text;
+            lines[index].confidence = reading.confidence;
+            lines[index].direction = direction;
+        }
+    }
+    Ok(())
 }
 
 /// The rest of [`read_default`] after the multilingual recognizer read
@@ -1519,16 +1612,21 @@ const SURE: f32 = 0.9;
 /// line of Hangul as its final period alone, confidently.
 const SPARSE: f32 = 0.4;
 
-/// Whether a reading covers its region: it has characters, at least
-/// [`SPARSE`] per line height of the region's length.
-fn covers(line: &Line) -> bool {
-    let [left, top, right, bottom] = line.bounds;
+/// Whether `text` covers `bounds`: it has characters, at least [`SPARSE`] per
+/// line height of the region's length.
+fn covers_text(text: &str, [left, top, right, bottom]: [f32; 4]) -> bool {
     let (long, short) = (
         (right - left).max(bottom - top),
         (right - left).min(bottom - top),
     );
-    let characters = line.text.chars().filter(|c| !c.is_whitespace()).count();
+    let characters = text.chars().filter(|c| !c.is_whitespace()).count();
     characters > 0 && characters as f32 >= SPARSE * long / short.max(1.0)
+}
+
+/// Whether a reading covers its region: it has characters, at least
+/// [`SPARSE`] per line height of the region's length.
+fn covers(line: &Line) -> bool {
+    covers_text(&line.text, line.bounds)
 }
 
 /// Whether a line was read with confidence and covers its region.
@@ -2237,5 +2335,82 @@ mod tests {
         assert_eq!(blank.scale, 1.0);
         assert!(blank.raw.is_empty());
         assert_eq!(blank.confidence, 0.0);
+    }
+
+    #[test]
+    fn page_orientation_consensus_and_reorientation_prefer_aligned_covered_readings() {
+        let directed = |text: &str, confidence: f32, bounds: [f32; 4], direction: [f32; 2]| Line {
+            text: text.into(),
+            confidence,
+            bounds,
+            direction,
+            marks: Default::default(),
+        };
+        // Three well-read 180-degree lines + two low-confidence upside-down
+        // gibberish lines still yield Turn::Half consensus.
+        let rot180 = vec![
+            directed(
+                "Image Decoding Matrix — Test Card 01",
+                0.98,
+                [100., 50., 700., 90.],
+                [-600., 0.],
+            ),
+            directed(
+                "Portable decoders must handle PNG, JPEG, and WebP.",
+                0.97,
+                [100., 120., 800., 155.],
+                [-700., 0.],
+            ),
+            directed("0or : $ 5%", 0.72, [100., 190., 800., 225.], [700., 0.]),
+            directed("os op r on", 0.68, [100., 260., 760., 295.], [660., 0.]),
+            directed(
+                "Checksum verification ensures identical pixel input.",
+                0.96,
+                [100., 330., 800., 365.],
+                [-700., 0.],
+            ),
+        ];
+        assert_eq!(consensus_turn(&rot180), layout::Turn::Half);
+
+        // Even when noisy gibberish holds enough junk chars to pull unweighted
+        // orientation below 75%, confident (`sure`) lines establish Turn::Counter.
+        let rot270 = vec![
+            directed(
+                "Portable decoders handle PNG and JPEG.",
+                0.98,
+                [100., 50., 135., 650.],
+                [0., -600.],
+            ),
+            directed(
+                "Checksum verification ensures exact pixels.",
+                0.97,
+                [170., 50., 205., 650.],
+                [0., -600.],
+            ),
+            directed(
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                0.60,
+                [240., 50., 275., 650.],
+                [0., 600.],
+            ),
+        ];
+        assert_eq!(consensus_turn(&rot270), layout::Turn::Counter);
+
+        // A full right-side-up reading replaces a sparse high-confidence
+        // upside-down fragment (`$ 5%`) even at slightly lower confidence.
+        let bounds = [100., 190., 800., 225.];
+        let sparse_gibberish = directed("$ 5%", 0.94, bounds, [700., 0.]);
+        let full_upright = recognize::Reading {
+            text: "Order ID: ORD-2026-9041 | Amount: $1,284.75 | Rate: 99.85%".into(),
+            confidence: 0.92,
+            centers: Vec::new(),
+        };
+        assert!(better_reoriented(&sparse_gibberish, &full_upright, bounds));
+        let empty = recognize::Reading {
+            text: "   ".into(),
+            confidence: 0.99,
+            centers: Vec::new(),
+        };
+        assert!(!better_reoriented(&sparse_gibberish, &empty, bounds));
     }
 }

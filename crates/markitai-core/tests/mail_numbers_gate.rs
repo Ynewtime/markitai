@@ -6,6 +6,7 @@
 //! Deterministic fixture payloads are locked by SHA-256 digests so silent test
 //! generator drift is caught immediately.
 
+use crate::fixture_io::{assert_linear_cpu_ratios, measure_thread_cpu};
 use base64::Engine as _;
 use iwork::pb::{Field, Message, Value};
 use iwork::table::CellValue;
@@ -16,7 +17,7 @@ use std::collections::BTreeSet;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Minimal valid 1x1 PNG (67 bytes, synthetic).
 const TINY_PNG: &[u8] = &[
@@ -160,10 +161,15 @@ fn extract_temp_file(ext: &str, bytes: &[u8]) -> markitai_core::Result<Document>
     formats::extract(&path)
 }
 
-fn deterministic_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let opts = zip::write::SimpleFileOptions::default()
+fn deterministic_zip_options() -> zip::write::SimpleFileOptions {
+    zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
-        .last_modified_time(zip::DateTime::default_for_write());
+        .last_modified_time(zip::DateTime::default_for_write())
+        .system(zip::System::Unix)
+}
+
+fn deterministic_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let opts = deterministic_zip_options();
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for &(name, data) in entries {
         writer.start_file(name, opts).unwrap();
@@ -775,9 +781,7 @@ fn build_synthetic_numbers_bytes(
 /// returning `(index_zip_bytes, outer_non_index_entries)`.
 fn split_into_index_zip(raw_zip: &[u8]) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
     let mut archive = zip::ZipArchive::new(Cursor::new(raw_zip)).unwrap();
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .last_modified_time(zip::DateTime::default_for_write());
+    let opts = deterministic_zip_options();
     let mut index_zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let mut outer = Vec::new();
     for i in 0..archive.len() {
@@ -803,9 +807,7 @@ fn pack_index_zip_single_file(
     outer: &[(String, Vec<u8>)],
     wrapper_dir: Option<&str>,
 ) -> Vec<u8> {
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .last_modified_time(zip::DateTime::default_for_write());
+    let opts = deterministic_zip_options();
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let prefix = wrapper_dir.map(|d| format!("{d}/")).unwrap_or_default();
     if let Some(dir) = wrapper_dir {
@@ -978,9 +980,7 @@ fn gate_numbers_negative_encrypted_zip_bomb_traversal_and_huge_merge_rejections(
     );
 
     // 7. Zip-bomb inside Index.zip (>32 MiB single entry)
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .last_modified_time(zip::DateTime::default_for_write());
+    let opts = deterministic_zip_options();
     let mut bomb_writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     bomb_writer.start_file("Index/bomb.bin", opts).unwrap();
     let chunk = [0u8; 65536];
@@ -1043,9 +1043,7 @@ fn extract_with_deadline(
     std::thread::Builder::new()
         .name(format!("scale-{label}"))
         .spawn(move || {
-            let started = Instant::now();
-            let result = formats::extract(&path);
-            let elapsed = started.elapsed();
+            let (result, elapsed) = measure_thread_cpu(|| formats::extract(&path));
             let _ = tx.send((result, elapsed));
         })
         .expect("spawn scaling worker thread");
@@ -1072,8 +1070,9 @@ fn extract_with_deadline(
 }
 
 /// Mirror `html_perf_stress.rs`'s zero-flake ABBA protocol:
-/// warmup `(N, 2N)` + 5 interleaved ABBA pairs with an 8 ms denominator floor
-/// and median paired ratio ceiling `<= 3.3x`.
+/// warmup `(N, 2N)` + 5 interleaved ABBA pairs measured with per-thread CPU
+/// time, a platform-aware denominator floor, and median paired ratio ceiling
+/// `<= 3.3x`.
 fn assert_linear_scaling_abba(
     label: &str,
     ext: &str,
@@ -1095,12 +1094,9 @@ fn assert_linear_scaling_abba(
     let _ = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
     let _ = extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
 
-    let floor = Duration::from_millis(8);
-    let mut pairs = Vec::with_capacity(5);
-    let mut ratios = Vec::with_capacity(5);
-
+    let mut samples = Vec::with_capacity(5);
     for pair_idx in 0..5 {
-        let (t_n, t_2n) = if pair_idx % 2 == 0 {
+        let pair = if pair_idx % 2 == 0 {
             let (_, t_n) =
                 extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
             let (_, t_2n) =
@@ -1113,19 +1109,10 @@ fn assert_linear_scaling_abba(
                 extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
             (t_n, t_2n)
         };
-        let ratio = t_2n.as_secs_f64() / t_n.max(floor).as_secs_f64();
-        pairs.push((t_n, t_2n, ratio));
-        ratios.push(ratio);
+        samples.push(pair);
     }
 
-    ratios.sort_by(f64::total_cmp);
-    let median_ratio = ratios[ratios.len() / 2];
-    assert!(
-        median_ratio <= 3.3,
-        "super-linear growth on {label}: N ({} B), 2N ({} B), median paired ratio {median_ratio:.2}x > 3.30x (pairs: {pairs:?})",
-        bytes_n.len(),
-        bytes_2n.len()
-    );
+    assert_linear_cpu_ratios(label, bytes_n.len(), bytes_2n.len(), &samples);
 }
 
 fn build_scaling_eml(rows: usize) -> Vec<u8> {

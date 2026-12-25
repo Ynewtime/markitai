@@ -8,13 +8,14 @@
 //! local-file-inclusion (LFI) leakage and an interleaved ABBA `N`-vs-`2N`
 //! linear-scaling check matching `html_perf_stress.rs`.
 
+use crate::fixture_io::{assert_linear_cpu_ratios, measure_thread_cpu};
 use encoding_rs::{BIG5, EUC_JP, EUC_KR, GB18030, SHIFT_JIS, WINDOWS_1252};
 use markitai_core::formats::extract;
 use markitai_core::{Document, Error};
 use serde_json::json;
 use std::path::Path;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CANARY_TOKEN: &str = "CANARY_LOCAL_FILE_INCLUSION_SECRET_9421";
 /// Minimal valid 1x1 PNG encoded as base64.
@@ -750,9 +751,7 @@ fn extract_path_with_deadline(
     std::thread::Builder::new()
         .name(format!("scale-{label}"))
         .spawn(move || {
-            let started = Instant::now();
-            let result = extract(&owned);
-            let elapsed = started.elapsed();
+            let (result, elapsed) = measure_thread_cpu(|| extract(&owned));
             let _ = tx.send((result, elapsed));
         })
         .expect("spawn scaling worker");
@@ -776,7 +775,8 @@ fn extract_path_with_deadline(
 
 /// Interleaved ABBA `N`-vs-`2N` linear scaling assertion matching
 /// `html_perf_stress.rs`: warmup `(N, 2N)` followed by 5 alternating pairs
-/// `(N, 2N), (2N, N), ...` with an 8 ms denominator floor and median ratio <= 3.3x.
+/// `(N, 2N), (2N, N), ...` measured with per-thread CPU time, a platform-aware
+/// denominator floor, and median ratio <= 3.3x.
 fn assert_linear_file_scaling(
     label: &str,
     ext: &str,
@@ -798,12 +798,9 @@ fn assert_linear_file_scaling(
     let _ = extract_path_with_deadline(&label_n, &path_n, max_output_bytes, deadline);
     let _ = extract_path_with_deadline(&label_2n, &path_2n, max_output_bytes, deadline);
 
-    let floor = Duration::from_millis(8);
-    let mut pairs = Vec::with_capacity(5);
-    let mut ratios = Vec::with_capacity(5);
-
+    let mut samples = Vec::with_capacity(5);
     for pair_idx in 0..5 {
-        let (t_n, t_2n) = if pair_idx % 2 == 0 {
+        let pair = if pair_idx % 2 == 0 {
             let t_n = extract_path_with_deadline(&label_n, &path_n, max_output_bytes, deadline);
             let t_2n = extract_path_with_deadline(&label_2n, &path_2n, max_output_bytes, deadline);
             (t_n, t_2n)
@@ -812,19 +809,10 @@ fn assert_linear_file_scaling(
             let t_n = extract_path_with_deadline(&label_n, &path_n, max_output_bytes, deadline);
             (t_n, t_2n)
         };
-        let ratio = t_2n.as_secs_f64() / t_n.max(floor).as_secs_f64();
-        pairs.push((t_n, t_2n, ratio));
-        ratios.push(ratio);
+        samples.push(pair);
     }
 
-    ratios.sort_by(f64::total_cmp);
-    let median_ratio = ratios[ratios.len() / 2];
-    assert!(
-        median_ratio <= 3.3,
-        "super-linear growth on {label}: N ({} B), 2N ({} B), median paired ratio {median_ratio:.2}x > 3.30x (pairs: {pairs:?})",
-        bytes_n.len(),
-        bytes_2n.len()
-    );
+    assert_linear_cpu_ratios(label, bytes_n.len(), bytes_2n.len(), &samples);
 }
 
 fn gen_org_drawers_and_unclosed(n: usize) -> Vec<u8> {

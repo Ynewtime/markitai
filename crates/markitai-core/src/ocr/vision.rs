@@ -344,7 +344,16 @@ fn recognize_in(
         );
         perform(&handler, &request)?;
         let (mut lines, recognized) = observed(&request, space)?;
-        let Some(script) = cjk::script(requested) else {
+        let script = if detect {
+            if lines.is_empty() {
+                Some(cjk::Script::Chinese)
+            } else {
+                super::auto::detected_script(&lines)
+            }
+        } else {
+            cjk::script(requested)
+        };
+        let Some(script) = script else {
             return Ok(Reading {
                 lines,
                 enlarge: None,
@@ -368,11 +377,30 @@ fn recognize_in(
                 });
             }
         }
+        let recover_languages = if detect {
+            let preferred = match script {
+                cjk::Script::Chinese => "zh-Hans",
+                cjk::Script::Japanese => "ja-JP",
+                cjk::Script::Korean => "ko-KR",
+            };
+            supported_language(preferred, &supported)
+                .ok()
+                .map(|lang| NSArray::from_retained_slice(&[NSString::from_str(&lang)]))
+        } else {
+            None
+        };
+        let recover_langs = recover_languages.as_deref().unwrap_or(&languages);
         let mut budget = cjk::MAX_REREADS;
         let mut ink = Ink::new(image);
         for (line, (candidate, rectangle)) in lines.iter_mut().zip(&recognized) {
-            let mut insertions =
-                recover(&handler, &languages, script, line, candidate, &mut budget);
+            let mut insertions = recover(
+                &handler,
+                recover_langs,
+                script,
+                line,
+                candidate,
+                &mut budget,
+            );
             if script != cjk::Script::Korean {
                 insertions.extend(spaces(&mut ink, line, candidate, *rectangle));
             }

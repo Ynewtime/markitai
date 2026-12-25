@@ -701,13 +701,13 @@ fn read(image: &pixels::Prepared, spelling: &str) -> Result<OcrResult> {
 #[cfg(target_os = "macos")]
 fn read_here(image: &pixels::Prepared, spelling: &str) -> Result<OcrResult> {
     if spelling == "en" {
-        // `MARKITAI_OCR_VISION_POLICY=detect`: one request asking for all the
-        // languages with detection, instead of the passes below (for
-        // measuring what the passes cost and add).
-        if std::env::var("MARKITAI_OCR_VISION_POLICY").is_ok_and(|value| value.trim() == "detect") {
-            return finish(image, pass_detecting(image)?, CHINESE, false);
-        }
-        return read_default(image);
+        let policy = std::env::var("MARKITAI_OCR_VISION_POLICY").unwrap_or_default();
+        return match policy.trim().to_ascii_lowercase().as_str() {
+            "detect" => read_detect_default(image),
+            "sequential" | "legacy" => read_default(image),
+            _ if objc2::available!(macos = 13.0) => read_detect_default(image),
+            _ => read_default(image),
+        };
     }
     let language = tag(spelling);
     finish(image, pass(image, &language)?, &language, false)
@@ -721,6 +721,71 @@ const CHINESE: &str = "zh-Hans";
 const KOREAN: &str = "ko-KR";
 #[cfg(target_os = "macos")]
 const JAPANESE: &str = "ja-JP";
+
+/// The default language policy on macOS 13+: a single multi-language Vision
+/// request with automatic language detection (`setAutomaticallyDetectsLanguage`),
+/// classifying the observed script for downstream aids (`en-US` keeps Latin
+/// number mending; `zh-Hans`/`ja-JP`/`ko-KR` apply their respective CJK aids).
+/// Falls back to an explicit Korean pass only when the multi-language reading
+/// failed or returned weak, doubtful Chinese (Vision can read Hangul as low-
+/// confidence Han).
+#[cfg(target_os = "macos")]
+fn read_detect_default(image: &pixels::Prepared) -> Result<OcrResult> {
+    use auto::Verdict;
+    use cjk::Script;
+    let mut detected = pass_detecting(image)?;
+    let script = auto::detected_script(&detected.lines);
+    let verdict = auto::judge(&detected.lines);
+    trace_pass("detected", &Ok(&detected), Some(verdict));
+    // When multi-language detection finds no CJK script and is unsure (e.g.
+    // low-resolution bitmap Latin where a Chinese-prioritized recognizer scores
+    // 0.5), give pure `en-US` a pass before trying Korean or marking unread.
+    if script.is_none() && verdict == Verdict::Failed {
+        let english = pass(image, ENGLISH);
+        if let Ok(english) = english {
+            let en_verdict = auto::judge(&english.lines);
+            trace_pass(ENGLISH, &Ok(&english), Some(en_verdict));
+            if en_verdict != Verdict::Failed {
+                return finish(image, english, ENGLISH, false);
+            }
+        }
+    }
+    let needs_korean = match script {
+        Some(Script::Chinese) => {
+            auto::credible(&detected.lines, Script::Japanese) < auto::CONVINCING
+                && verdict != Verdict::Sound
+        }
+        None => verdict == Verdict::Failed,
+        _ => false,
+    };
+    let mut elsewhere = false;
+    if needs_korean {
+        let korean = pass(image, KOREAN);
+        trace_pass(KOREAN, &korean.as_ref(), None);
+        if let Ok(korean) = korean {
+            elsewhere = auto::saw(&korean.lines, &detected.lines);
+            let ko_strength = auto::strength(&korean.lines, Script::Korean);
+            let prev_strength = script
+                .map(|s| auto::strength(&detected.lines, s))
+                .unwrap_or(0.0);
+            if auto::reads(&korean.lines, Script::Korean) && ko_strength > prev_strength {
+                return finish(image, korean, KOREAN, false);
+            }
+        }
+    }
+    match script {
+        Some(Script::Chinese) => finish(image, detected, CHINESE, false),
+        Some(Script::Japanese) => finish(image, detected, JAPANESE, false),
+        Some(Script::Korean) => finish(image, detected, KOREAN, false),
+        None => {
+            let unread = auto::unread(verdict, &detected.lines, elsewhere);
+            if unread {
+                detected.lines.retain(auto::sure);
+            }
+            finish(image, detected, ENGLISH, unread)
+        }
+    }
+}
 
 /// The default language policy ([`auto`]): English first, as for `en-US`. When
 /// that reading found no text, or doubts a quarter of its lines, or is of one
@@ -1079,21 +1144,41 @@ fn assemble_with(
             }
         }
     }
+    let slope = if turn == layout::Turn::Upright {
+        skew_slope(&lines)
+    } else {
+        0.0
+    };
+    let page_cx = width as f32 / 2.0;
     let sizes = sizes(&lines);
     let mut style = Style::default();
     let mut regions = Vec::new();
     let mut figures = Vec::new();
+    let mut h_rules = Vec::new();
     if let (Some((page, cut)), Some(sizes)) = (&page, sizes) {
         aligned_bullets(&mut lines, sizes.body);
         style = Style::of(&lines, sizes.body);
-        regions = self::regions(page, &mut lines, sizes, &style, *cut, &mut figures);
+        h_rules = page.horizontal_rules_skewed(sizes.body, slope);
+        regions = self::regions(
+            page,
+            &mut lines,
+            sizes,
+            &style,
+            *cut,
+            slope,
+            page_cx,
+            &mut figures,
+        );
     }
     let mut out = Out {
         lines: Vec::with_capacity(lines.len()),
         ..Out::default()
     };
-    for (block, regions) in place(columns(lines, 0), regions) {
-        rows(block, regions, sizes, &style, &mut out);
+    for (block, regions) in place(
+        columns_with_rules(lines, 0, &h_rules, slope, page_cx),
+        regions,
+    ) {
+        rows(block, regions, sizes, &style, slope, page_cx, &mut out);
     }
     let confidence = if out.boxes.is_empty() {
         0.0
@@ -1475,12 +1560,15 @@ const MIN_PROSE_CHARS: usize = 30;
 /// below a picture that reads as a heading (in a larger face, or a little
 /// larger and bold) is the text's, not a label: a section's heading set
 /// right above its chart.
+#[allow(clippy::too_many_arguments)]
 fn regions(
     page: &page::Page<'_>,
     lines: &mut Vec<Line>,
     sizes: Sizes,
     style: &Style,
     cut: bool,
+    slope: f32,
+    page_cx: f32,
     figures: &mut Vec<Figure>,
 ) -> Vec<Region> {
     let body = sizes.body;
@@ -1504,8 +1592,41 @@ fn regions(
             .flatten()
             .filter(|cell| !cell.is_empty())
             .count();
-        if cells.len() < 2 || filled < 2 {
+        let num_cols = cells.first().map_or(0, Vec::len);
+        if cells.len() < 2 || num_cols < 2 || filled < 2 {
             continue;
+        }
+        // Reject sparse / prose-sliced false grids produced by scan borders,
+        // fold creases, or lined stationery on degraded historical pages.
+        if num_cols >= 3 {
+            let total = cells.len() * num_cols;
+            let supported = (0..num_cols)
+                .filter(|&c| cells.iter().filter(|row| !row[c].is_empty()).count() >= 2)
+                .count();
+            let density_ok = if num_cols >= 6 {
+                filled * 2 >= total && supported * 3 >= num_cols * 2
+            } else {
+                filled * 100 >= total * 45 && supported * 2 >= num_cols
+            };
+            let crossed_lines = held
+                .iter()
+                .filter(|&&i| {
+                    let [l, t, r, b] = lines[i].bounds;
+                    let h = b - t;
+                    (0..grid.columns.len() - 1)
+                        .filter(|&c| r.min(grid.columns[c + 1]) - l.max(grid.columns[c]) > 0.3 * h)
+                        .count()
+                        >= 2
+                })
+                .count();
+            let long_prose = held
+                .iter()
+                .filter(|&&i| lines[i].text.chars().count() >= MIN_PROSE_CHARS)
+                .count();
+            let prose_sliced = crossed_lines * 2 > held.len() && long_prose * 2 >= held.len();
+            if !density_ok || prose_sliced {
+                continue;
+            }
         }
         let mut held = take(lines, &held);
         crate::sort::by(&mut held, top_then_left);
@@ -1524,16 +1645,28 @@ fn regions(
         let [l, t, _, b] = line.bounds;
         Some([x - 1.0, t, l, b])
     }));
+    // Protect horizontal-ruled tables (no internal vertical gridlines) and
+    // clean unruled/zebra-shaded tabular grids from being cut out as figures
+    // or having their short numeric cells swallowed as figure labels.
+    let mut table_boxes = page.horizontal_table_boxes(lines, body, slope);
+    table_boxes.extend(aligned_table_boxes(lines, body, slope, page_cx));
+    skip.extend(table_boxes.iter().copied());
+    let tabular: Vec<bool> = lines
+        .iter()
+        .map(|line| table_boxes.iter().any(|&area| inside(line.bounds, area)))
+        .collect();
     let chars = |line: &Line| line.text.chars().filter(|c| !c.is_whitespace()).count();
     // Each picture's area and the lines it holds (its labels).
     let mut found: Vec<([f32; 4], Vec<usize>)> = Vec::new();
     for mut area in page.pictures(lines, &skip, body) {
-        // A box around prose (a framed note, a page border) is no picture.
+        // A box around prose (a framed note, a page border) or structured
+        // tabular rows is no picture.
         if lines.iter().any(|line| {
             inside(line.bounds, area)
                 && chars(line) >= MIN_PROSE_CHARS
                 && line.bounds[2] - line.bounds[0] >= 0.5 * (area[2] - area[0])
-        }) {
+        }) || encloses_table(lines, area, slope, page_cx)
+        {
             continue;
         }
         // Its labels: short lines inside it or within a line height of it.
@@ -1551,6 +1684,7 @@ fn regions(
                 let near = b[0] < reach[2] && b[2] > reach[0] && b[1] < reach[3] && b[3] > reach[1];
                 let apart = b[3] <= area[1] || b[1] >= area[3];
                 if held.contains(&i)
+                    || tabular[i]
                     || !(inside(b, area) || near)
                     || (apart && heading(line))
                     || chars(line) > MAX_LABEL_CHARS
@@ -1591,11 +1725,15 @@ fn regions(
             }
         }
     }
-    // Lines a merged picture now covers are its own too.
+    // Lines a merged picture now covers are its own too, except table cells.
     let mut taken: Vec<usize> = Vec::new();
     for (area, held) in &mut found {
         for (i, line) in lines.iter().enumerate() {
-            if inside(line.bounds, *area) && !held.contains(&i) && chars(line) <= MAX_LABEL_CHARS {
+            if !tabular[i]
+                && inside(line.bounds, *area)
+                && !held.contains(&i)
+                && chars(line) <= MAX_LABEL_CHARS
+            {
                 held.push(i);
             }
         }
@@ -1646,6 +1784,219 @@ fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         a[2].max(b[2]),
         a[3].max(b[3]),
     ]
+}
+
+/// Estimate small page skew (`dy / dx`, up to ~4.5 degrees) from long
+/// horizontal lines; returns `0.0` on upright (< 0.3 degree) or sparse pages.
+fn skew_slope(lines: &[Line]) -> f32 {
+    let mut slopes: Vec<f32> = lines
+        .iter()
+        .filter_map(|line| {
+            let [l, t, r, b] = line.bounds;
+            let (w, h) = (r - l, b - t);
+            let [dx, dy] = line.direction;
+            if h <= 0.0 || w < 5.0 * h || !dx.is_finite() || !dy.is_finite() || dx <= 0.0 {
+                return None;
+            }
+            let slope = dy / dx;
+            (slope.is_finite() && slope.abs() <= 0.08).then_some(slope)
+        })
+        .collect();
+    if slopes.len() < 3 {
+        return 0.0;
+    }
+    slopes.sort_by(f32::total_cmp);
+    let median = slopes[slopes.len() / 2];
+    let consistent = slopes
+        .iter()
+        .filter(|&&s| (s - median).abs() <= 0.015)
+        .count();
+    if median.abs() >= 0.005 && consistent * 2 >= slopes.len() {
+        median
+    } else {
+        0.0
+    }
+}
+
+/// Shift `bounds` vertically to undo a small page skew around `cx`.
+fn deskew_y([l, t, r, b]: [f32; 4], slope: f32, cx: f32) -> [f32; 4] {
+    if slope == 0.0 {
+        return [l, t, r, b];
+    }
+    let shift = slope * ((l + r) / 2.0 - cx);
+    [l, t - shift, r, b - shift]
+}
+
+struct RowPieceSpan {
+    deskewed: [f32; 4],
+    raw: [f32; 4],
+    pieces: Vec<[f32; 2]>,
+}
+
+/// Group `lines` into horizontal rows (sharing >= 60% vertical overlap in
+/// deskewed coordinates) and split each row into pieces separated by at least
+/// [`PIECE_GAP`] line heights.
+fn row_piece_spans(lines: &[&Line], slope: f32, cx: f32) -> Vec<RowPieceSpan> {
+    let mut ordered: Vec<([f32; 4], &Line)> = lines
+        .iter()
+        .map(|&line| (deskew_y(line.bounds, slope, cx), line))
+        .collect();
+    crate::sort::by(&mut ordered, |a, b| {
+        a.0[1]
+            .total_cmp(&b.0[1])
+            .then_with(|| a.0[0].total_cmp(&b.0[0]))
+    });
+    let mut groups: Vec<Vec<([f32; 4], &Line)>> = Vec::new();
+    for item in ordered {
+        let next = item.0;
+        let joins = groups.last().is_some_and(|row| {
+            let first = row[0].0;
+            let overlap = first[3].min(next[3]) - first[1].max(next[1]);
+            let min_h = (first[3] - first[1]).min(next[3] - next[1]);
+            overlap > 0.0 && overlap >= 0.6 * min_h
+        });
+        if joins {
+            groups.last_mut().unwrap().push(item);
+        } else {
+            groups.push(vec![item]);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|mut row| {
+            crate::sort::by(&mut row, |a, b| a.0[0].total_cmp(&b.0[0]));
+            let mut deskewed = row[0].0;
+            let mut raw = row[0].1.bounds;
+            let mut pieces: Vec<[f32; 2]> = Vec::new();
+            for (d, line) in row {
+                let [l, t, r, b] = d;
+                let h = b - t;
+                deskewed = union(deskewed, d);
+                raw = union(raw, line.bounds);
+                match pieces.last_mut() {
+                    Some(span) if l - span[1] < PIECE_GAP * h => span[1] = span[1].max(r),
+                    _ => pieces.push([l, r]),
+                }
+            }
+            RowPieceSpan {
+                deskewed,
+                raw,
+                pieces,
+            }
+        })
+        .collect()
+}
+
+/// Whether `rows` (from [`row_piece_spans`]) form a genuine aligned
+/// multi-column table (at least `min_rows` rows of >= 2 pieces, consistent
+/// non-exploding columns, and >= 50% cell density for >= 3 columns).
+fn aligned_table_valid(rows: &[RowPieceSpan], min_rows: usize) -> bool {
+    let multi: Vec<&Vec<[f32; 2]>> = rows
+        .iter()
+        .map(|row| &row.pieces)
+        .filter(|pieces| pieces.len() >= 2)
+        .collect();
+    if multi.len() < min_rows {
+        return false;
+    }
+    let mut counts: Vec<usize> = multi.iter().map(|p| p.len()).collect();
+    counts.sort_unstable();
+    let common = counts
+        .chunk_by(|a, b| a == b)
+        .max_by_key(|run| run.len())
+        .map_or(0, |run| run[0]);
+    let max_pieces = counts.last().copied().unwrap_or(0);
+    let columns = merged(
+        multi
+            .iter()
+            .filter(|p| p.len() == common)
+            .flat_map(|p| p.iter().copied())
+            .collect(),
+    );
+    let cols = columns.len();
+    if cols < 2 || (cols >= 3 && cols > max_pieces + 1) {
+        return false;
+    }
+    let mut col_hits = vec![0usize; cols];
+    let mut filled = 0usize;
+    for pieces in &multi {
+        let mut seen = Vec::with_capacity(pieces.len());
+        for &span in *pieces {
+            let Some(col) = column_of(&columns, span) else {
+                return false;
+            };
+            seen.push(col);
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        if seen.len() != pieces.len() {
+            return false;
+        }
+        for col in seen {
+            col_hits[col] += 1;
+            filled += 1;
+        }
+    }
+    if cols >= 3 {
+        let total = multi.len() * cols;
+        let supported = col_hits.iter().filter(|&&n| n >= 2).count();
+        filled * 2 >= total && supported * 2 >= cols
+    } else {
+        true
+    }
+}
+
+/// Bounding boxes (in original image coordinates) of clean unruled or
+/// zebra-shaded tabular runs in `lines` so `page.pictures()` does not mistake
+/// table tints or borders for figure crops.
+fn aligned_table_boxes(lines: &[Line], body: f32, slope: f32, cx: f32) -> Vec<[f32; 4]> {
+    let refs: Vec<&Line> = lines.iter().collect();
+    let rows = row_piece_spans(&refs, slope, cx);
+    let mut boxes = Vec::new();
+    let mut start = 0;
+    while start < rows.len() {
+        if rows[start].pieces.len() < 2 {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < rows.len()
+            && rows[end].pieces.len() >= 2
+            && rows[end].deskewed[1] - rows[end - 1].deskewed[3] <= 2.5 * body
+        {
+            end += 1;
+        }
+        let slice = &rows[start..end];
+        if aligned_table_valid(slice, MIN_TABLE_ROWS) {
+            let mut rect = slice[0].raw;
+            for row in &slice[1..] {
+                rect = union(rect, row.raw);
+            }
+            let pad = 0.5 * body;
+            boxes.push([
+                (rect[0] - pad).max(0.0),
+                (rect[1] - pad).max(0.0),
+                rect[2] + pad,
+                rect[3] + pad,
+            ]);
+        }
+        start = end;
+    }
+    boxes
+}
+
+/// Whether `area` encloses a multi-row tabular grid of text lines.
+fn encloses_table(lines: &[Line], area: [f32; 4], slope: f32, cx: f32) -> bool {
+    let inside: Vec<&Line> = lines
+        .iter()
+        .filter(|line| {
+            let [l, t, r, b] = line.bounds;
+            let (cx_l, cy_l) = ((l + r) / 2.0, (t + b) / 2.0);
+            cx_l >= area[0] && cx_l <= area[2] && cy_l >= area[1] && cy_l <= area[3]
+        })
+        .collect();
+    let rows = row_piece_spans(&inside, slope, cx);
+    aligned_table_valid(&rows, 2)
 }
 
 /// The lines of `indices` (ascending), taken out of `lines`.
@@ -2010,8 +2361,25 @@ fn inset_columns(lines: &[Line], height: f32) -> Option<(std::ops::Range<usize>,
 
 /// Read each section column by column. A line spanning the gutter starts
 /// a new section. Each side may itself contain several columns.
-fn columns(mut lines: Vec<Line>, depth: usize) -> Vec<Vec<Line>> {
-    crate::sort::by(&mut lines, top_then_left);
+#[cfg_attr(not(test), allow(dead_code))]
+fn columns(lines: Vec<Line>, depth: usize) -> Vec<Vec<Line>> {
+    columns_with_rules(lines, depth, &[], 0.0, 0.0)
+}
+
+fn columns_with_rules(
+    mut lines: Vec<Line>,
+    depth: usize,
+    h_rules: &[[f32; 4]],
+    slope: f32,
+    page_cx: f32,
+) -> Vec<Vec<Line>> {
+    crate::sort::by(&mut lines, |a, b| {
+        let da = deskew_y(a.bounds, slope, page_cx);
+        let db = deskew_y(b.bounds, slope, page_cx);
+        da[1]
+            .total_cmp(&db[1])
+            .then_with(|| da[0].total_cmp(&db[0]))
+    });
     if depth >= 4 || lines.len() < 6 {
         return vec![lines];
     }
@@ -2033,27 +2401,104 @@ fn columns(mut lines: Vec<Line>, depth: usize) -> Vec<Vec<Line>> {
         gap
     };
     let (mut left_lines, mut right_lines) = (Vec::new(), Vec::new());
-    let flush =
-        |left_lines: &mut Vec<Line>, right_lines: &mut Vec<Line>, blocks: &mut Vec<Vec<Line>>| {
-            for side in [std::mem::take(left_lines), std::mem::take(right_lines)] {
-                if !side.is_empty() {
-                    blocks.extend(columns(side, depth + 1));
-                }
+    let mut left_bottom = f32::NEG_INFINITY;
+    let mut right_bottom = f32::NEG_INFINITY;
+    let flush = |left_lines: &mut Vec<Line>,
+                 right_lines: &mut Vec<Line>,
+                 left_bottom: &mut f32,
+                 right_bottom: &mut f32,
+                 blocks: &mut Vec<Vec<Line>>| {
+        for side in [std::mem::take(left_lines), std::mem::take(right_lines)] {
+            if !side.is_empty() {
+                blocks.extend(columns_with_rules(side, depth + 1, h_rules, slope, page_cx));
             }
-        };
-    for line in lines {
-        if line.bounds[2] <= gap_left {
+        }
+        *left_bottom = f32::NEG_INFINITY;
+        *right_bottom = f32::NEG_INFINITY;
+    };
+    let rule_between = |above_bottom: f32, below_top: f32| {
+        below_top > above_bottom
+            && h_rules.iter().any(|r| {
+                r[0] <= gap_left
+                    && r[2] >= gap_right
+                    && r[1] >= above_bottom - 0.2 * height
+                    && r[3] <= below_top + 0.2 * height
+            })
+    };
+    let bounds: Vec<[f32; 4]> = lines
+        .iter()
+        .map(|line| deskew_y(line.bounds, slope, page_cx))
+        .collect();
+    let is_post_column_footer = |start: usize, left_bot: f32, right_bot: f32| -> bool {
+        let cols_bottom = left_bot.max(right_bot);
+        let top = bounds[start][1];
+        if top - cols_bottom < 1.8 * height {
+            return false;
+        }
+        let end = (start..bounds.len())
+            .find(|&k| bounds[k][2] > gap_left && bounds[k][0] < gap_right)
+            .unwrap_or(bounds.len());
+        let tail = &bounds[start..end];
+        let left_tail = tail.iter().filter(|b| b[2] <= gap_left).count();
+        let right_tail = tail.iter().filter(|b| b[0] >= gap_right).count();
+        if left_tail >= 2 && right_tail >= 2 {
+            return false;
+        }
+        let single_row = tail.iter().all(|b| b[1] < top + height);
+        let one_sided = left_tail == 0 || right_tail == 0 || single_row;
+        let balanced = (left_bot - right_bot).abs() <= 3.0 * height;
+        one_sided && (tail.len() <= 2 || balanced)
+    };
+    for (i, line) in lines.into_iter().enumerate() {
+        let b = bounds[i];
+        if b[2] <= gap_left || b[0] >= gap_right {
+            let active_both = !left_lines.is_empty() && !right_lines.is_empty();
+            let active_any = !left_lines.is_empty() || !right_lines.is_empty();
+            let above_bottom = left_bottom.max(right_bottom);
+            if (active_any && rule_between(above_bottom, b[1]))
+                || (active_both && is_post_column_footer(i, left_bottom, right_bottom))
+            {
+                flush(
+                    &mut left_lines,
+                    &mut right_lines,
+                    &mut left_bottom,
+                    &mut right_bottom,
+                    &mut blocks,
+                );
+            }
+        }
+        if b[2] <= gap_left {
+            left_bottom = left_bottom.max(b[3]);
             left_lines.push(line);
-        } else if line.bounds[0] >= gap_right {
+        } else if b[0] >= gap_right {
+            right_bottom = right_bottom.max(b[3]);
             right_lines.push(line);
         } else {
-            flush(&mut left_lines, &mut right_lines, &mut blocks);
+            flush(
+                &mut left_lines,
+                &mut right_lines,
+                &mut left_bottom,
+                &mut right_bottom,
+                &mut blocks,
+            );
             blocks.push(vec![line]);
         }
     }
-    flush(&mut left_lines, &mut right_lines, &mut blocks);
+    flush(
+        &mut left_lines,
+        &mut right_lines,
+        &mut left_bottom,
+        &mut right_bottom,
+        &mut blocks,
+    );
     if !footer.is_empty() {
-        blocks.extend(columns(footer, depth + 1));
+        blocks.extend(columns_with_rules(
+            footer,
+            depth + 1,
+            h_rules,
+            slope,
+            page_cx,
+        ));
     }
     blocks
 }
@@ -2272,7 +2717,17 @@ fn tables(rows: &[Row], coded: &[bool]) -> Vec<Table> {
             seen.dedup();
             count == rows[i].pieces.len() && seen.len() == count
         });
-        if columns.len() >= 2 && laid_out.count() >= MIN_TABLE_ROWS && distinct {
+        let row_count = laid_out.clone().count();
+        let max_pieces = laid_out
+            .clone()
+            .map(|i| rows[i].pieces.len())
+            .max()
+            .unwrap_or(0);
+        if columns.len() >= 2
+            && row_count >= MIN_TABLE_ROWS
+            && distinct
+            && (columns.len() == 2 || columns.len() <= max_pieces + 1)
+        {
             let mut cells: Vec<Vec<String>> = Vec::new();
             for row in &rows[number..end] {
                 if row.pieces.len() >= 2 {
@@ -2292,11 +2747,28 @@ fn tables(rows: &[Row], coded: &[bool]) -> Vec<Table> {
                     cell.push_str(&row.pieces[0].0);
                 }
             }
-            tables.push(Table {
-                start: number,
-                end,
-                cells,
-            });
+            let cols = columns.len();
+            let dense_and_aligned = if cols >= 3 {
+                let total = cells.len() * cols;
+                let filled = cells
+                    .iter()
+                    .flatten()
+                    .filter(|cell| !cell.is_empty())
+                    .count();
+                let supported = (0..cols)
+                    .filter(|&c| cells.iter().filter(|row| !row[c].is_empty()).count() >= 2)
+                    .count();
+                filled * 2 >= total && supported * 2 >= cols
+            } else {
+                true
+            };
+            if dense_and_aligned {
+                tables.push(Table {
+                    start: number,
+                    end,
+                    cells,
+                });
+            }
         }
         // A run whose pieces do not fall in columns is no table, nor any part of it.
         number = end;
@@ -2409,20 +2881,28 @@ fn rows(
     mut regions: Vec<Region>,
     sizes: Option<Sizes>,
     style: &Style,
+    slope: f32,
+    page_cx: f32,
     out: &mut Out,
 ) {
-    crate::sort::by(&mut lines, top_then_left);
+    crate::sort::by(&mut lines, |a, b| {
+        let da = deskew_y(a.bounds, slope, page_cx);
+        let db = deskew_y(b.bounds, slope, page_cx);
+        da[1]
+            .total_cmp(&db[1])
+            .then_with(|| da[0].total_cmp(&db[0]))
+    });
     crate::sort::by(&mut regions, |a, b| a.bounds[1].total_cmp(&b.bounds[1]));
     // Each row's lines.
     let mut groups = Vec::new();
     let mut index = 0;
     while index < lines.len() {
-        let first = lines[index].bounds;
+        let first = deskew_y(lines[index].bounds, slope, page_cx);
         let mut end = index + 1;
-        // Group only lines sharing most of the same vertical band. Each line is
-        // visited once; wide multi-column pages do not trigger pairwise scans.
+        // Group only lines sharing most of the same vertical band (in deskewed
+        // page coordinates so gently tilted scans keep wide table rows intact).
         while end < lines.len() {
-            let next = lines[end].bounds;
+            let next = deskew_y(lines[end].bounds, slope, page_cx);
             let overlap = first[3].min(next[3]) - first[1].max(next[1]);
             let min_height = (first[3] - first[1]).min(next[3] - next[1]);
             if overlap <= 0.0 || overlap < min_height * 0.6 {
@@ -2452,7 +2932,7 @@ fn rows(
             let first = &lines[group.start];
             let mut row = Row {
                 text: String::new(),
-                rect: first.bounds,
+                rect: deskew_y(first.bounds, slope, page_cx),
                 height: 0.0,
                 pieces: Vec::new(),
                 bold: false,
@@ -2462,8 +2942,9 @@ fn rows(
             };
             for offset in group.clone() {
                 let line = &lines[offset];
-                let height = line.bounds[3] - line.bounds[1];
-                let x = [line.bounds[0], line.bounds[2]];
+                let d = deskew_y(line.bounds, slope, page_cx);
+                let height = d[3] - d[1];
+                let x = [d[0], d[2]];
                 if offset > group.start {
                     let previous = &lines[offset - 1];
                     let joined = !layout::touching(previous, line);
@@ -2486,10 +2967,10 @@ fn rows(
                     row.pieces.push((line.text.clone(), x));
                 }
                 row.text.push_str(&line.text);
-                row.rect[0] = row.rect[0].min(line.bounds[0]);
-                row.rect[1] = row.rect[1].min(line.bounds[1]);
-                row.rect[2] = row.rect[2].max(line.bounds[2]);
-                row.rect[3] = row.rect[3].max(line.bounds[3]);
+                row.rect[0] = row.rect[0].min(d[0]);
+                row.rect[1] = row.rect[1].min(d[1]);
+                row.rect[2] = row.rect[2].max(d[2]);
+                row.rect[3] = row.rect[3].max(d[3]);
                 row.height = row.height.max(height);
                 if let Some(sizes) = sizes {
                     row.size = row.size.max(sizes.of(line));
@@ -2648,7 +3129,9 @@ fn rows(
     // A region was written since the last row: the next row opens a block.
     let mut fresh = false;
     for (number, (group, row)) in groups.into_iter().zip(&rows).enumerate() {
-        while let Some(region) = regions.next_if(|region| region.bounds[1] < row.rect[1]) {
+        while let Some(region) =
+            regions.next_if(|region| deskew_y(region.bounds, slope, page_cx)[1] < row.rect[1])
+        {
             flush(&mut pending, out);
             out.region(region);
             fresh = true;
@@ -4160,6 +4643,183 @@ pub(crate) mod tests {
                 "round {round}"
             );
         }
+    }
+
+    #[test]
+    fn horizontal_ruled_table_columns_are_never_swallowed_as_figure_labels() {
+        let mut image = page::tests::paper(1000, 1200);
+        let plain = |text| (text, 2, 0.0);
+        let mut lines = vec![sized("Invoice Summary", [100., 40., 420., 90.])];
+        // Horizontal-ruled table (pale shaded header, outer border, horizontal
+        // row rules, NO internal vertical dividers) with wide whitespace to the
+        // right of the `Total` column before the outer border (x=880).
+        page::tests::fill(&mut image, [100, 140, 880, 185], [238, 241, 246]);
+        for y in [140, 185, 230, 275, 320, 365] {
+            page::tests::fill(&mut image, [100, y, 880, y + 2], [90; 3]);
+        }
+        for x in [100, 878] {
+            page::tests::fill(&mut image, [x, 140, x + 2, 367], [90; 3]);
+        }
+        let table_rows = [
+            ("SKU", "Item", "Qty", "Total"),
+            ("A0-1", "Sensor", "12", "$546.00"),
+            ("B1-2", "Cable", "30", "$262.50"),
+            ("C0-3", "Kit", "5", "$649.50"),
+            ("D1-4", "Probe", "18", "$436.50"),
+        ];
+        for (idx, &(c0, c1, c2, c3)) in table_rows.iter().enumerate() {
+            let top = 148 + idx as u32 * 45;
+            lines.push(drawn(&mut image, 115, top, &[plain(c0)]));
+            lines.push(drawn(&mut image, 260, top, &[plain(c1)]));
+            lines.push(drawn(&mut image, 480, top, &[plain(c2)]));
+            lines.push(drawn(&mut image, 640, top, &[plain(c3)]));
+        }
+        // Genuine colored bar chart well below the table must still be cut.
+        page::tests::fill(&mut image, [300, 620, 340, 820], [0, 60, 140]);
+        page::tests::fill(&mut image, [360, 680, 400, 820], [255, 204, 0]);
+        page::tests::fill(&mut image, [420, 640, 460, 820], [255, 69, 0]);
+        lines.push(drawn(&mut image, 250, 620, &[plain("10")]));
+        lines.push(drawn(&mut image, 320, 830, &[plain("Series")]));
+        lines.push(drawn(
+            &mut image,
+            100,
+            920,
+            &[plain("closing"), plain("remarks"), plain("below")],
+        ));
+
+        let result = assemble_with(
+            lines,
+            1000,
+            1200,
+            Some(Pixels {
+                image: &image,
+                figures: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(result.figures.len(), 1, "only the bar chart is a figure");
+        for expected_cell in ["SKU", "Total", "$546.00", "$262.50", "$649.50", "$436.50"] {
+            assert!(
+                result.text.contains(expected_cell),
+                "missing table cell {expected_cell:?} in:\n{}",
+                result.text
+            );
+        }
+        assert!(
+            result.text.contains("| SKU | Item | Qty | Total |"),
+            "table header must retain all 4 columns:\n{}",
+            result.text
+        );
+    }
+
+    #[test]
+    fn skewed_scan_table_rows_align_and_preserve_all_columns() {
+        // 1.5-degree tilt (slope = +0.0262): over 900 px horizontally, y shifts
+        // by +23.6 px (> 20 px line height).
+        let slope = 0.0262f32;
+        let cx = 600.0f32;
+        let tilted = |text: &str, l: f32, y_flat: f32, r: f32| {
+            let dy = slope * ((l + r) / 2.0 - cx);
+            Line {
+                text: text.into(),
+                bounds: [l, y_flat + dy, r, y_flat + 20.0 + dy],
+                confidence: 1.0,
+                direction: [100.0, 100.0 * slope],
+                marks: Default::default(),
+            }
+        };
+        let mut lines = vec![
+            tilted("Regional Warehouse Inventory Summary", 100., 60., 760.),
+            tilted(
+                "Reporting Period: FY2026 Q3 | Audit Code: WH-9082",
+                100.,
+                100.,
+                820.,
+            ),
+            tilted(
+                "Zero-vs-O check: 0000-1111 | Batch Ref: 20260930",
+                100.,
+                460.,
+                800.,
+            ),
+        ];
+        for (i, (a, b, c, d)) in [
+            ("Region", "Pallets", "Units", "Fill Rate"),
+            ("North-East", "1,240", "48,920", "98.76%"),
+            ("Mid-West", "985", "39,400", "97.42%"),
+            ("Pacific-West", "2,030", "81,200", "99.45%"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = 180.0 + i as f32 * 50.0;
+            lines.push(tilted(a, 100., y, 260.));
+            lines.push(tilted(b, 400., y, 500.));
+            lines.push(tilted(c, 660., y, 760.));
+            lines.push(tilted(d, 940., y, 1060.));
+        }
+        let text = assemble(lines, 1200, 600).unwrap().text;
+        assert!(
+            text.contains("| Region | Pallets | Units | Fill Rate |")
+                && text.contains("| North-East | 1,240 | 48,920 | 98.76% |")
+                && text.contains("| Pacific-West | 2,030 | 81,200 | 99.45% |"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn short_left_aligned_footer_below_two_columns_reads_after_both_columns() {
+        let line = |text: &str, l: f32, t: f32, r: f32| Line {
+            text: text.into(),
+            bounds: [l, t, r, t + 12.],
+            confidence: 1.0,
+            direction: [1.0, 0.0],
+            marks: Default::default(),
+        };
+        let mut page = vec![line("Narrow Gutter Stress Test Heading", 20., 10., 360.)];
+        for row in 0..8 {
+            let y = 50. + row as f32 * 18.;
+            page.push(line(&format!("Left column prose line {row}"), 20., y, 175.));
+            page.push(line(
+                &format!("Right column prose line {row}"),
+                195.,
+                y,
+                360.,
+            ));
+        }
+        // Short left-aligned footer strictly below both columns (gap > 1.8 * h),
+        // ending before the gutter left edge (170 <= 175).
+        page.push(line("Narrow gutter footer note.", 20., 230., 170.));
+        let text = assemble(page, 400, 300).unwrap().text;
+        let left_end = text.find("Left column prose line 7").unwrap();
+        let right_end = text.find("Right column prose line 7").unwrap();
+        let footer_pos = text.find("Narrow gutter footer note.").unwrap();
+        assert!(
+            left_end < right_end && right_end < footer_pos,
+            "footer must appear after both columns:\n{text}"
+        );
+    }
+
+    #[test]
+    fn sparse_misaligned_cursive_fragments_do_not_emit_false_tables() {
+        // Scattered short words at disjoint x-positions across 4 rows (density
+        // ~35%, mostly single-cell columns) must NOT emit a pipe table.
+        let scattered = vec![
+            sized("31.", [80., 20., 110., 40.]),
+            sized("nd", [340., 20., 370., 40.]),
+            sized("1914.", [520., 60., 570., 80.]),
+            sized("ago", [150., 60., 190., 80.]),
+            sized("Regt", [10., 100., 60., 120.]),
+            sized("Served", [260., 100., 320., 120.]),
+            sized("Through", [620., 100., 700., 120.]),
+            sized("military", [420., 140., 490., 160.]),
+            sized("camp", [730., 140., 780., 160.]),
+        ];
+        let text = assemble(scattered, 820, 200).unwrap().text;
+        assert!(
+            !text.contains("| --- |"),
+            "sparse misaligned cursive fragments must not form a Markdown table:\n{text}"
+        );
     }
 
     /// The macOS release whose Vision recognizer the exact-reading tests

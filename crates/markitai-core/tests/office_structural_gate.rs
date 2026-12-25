@@ -16,13 +16,14 @@
 //! - XML intraword underscore preservation (`Product_0`) with edge escaping and XXE rejection.
 //! - Interleaved ABBA `N`-vs-`2N` linear scaling gate across synthetic Office/RTF inputs.
 
+use crate::fixture_io::{assert_linear_cpu_ratios, measure_thread_cpu};
 use markitai_core::formats::extract;
 use markitai_core::{Document, output};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde_json::{Value, json};
 use std::io::{Cursor, Write};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const P_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
@@ -44,7 +45,9 @@ const ODF_NS: &str = concat!(
 
 fn zip_archive(parts: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let options = zip::write::SimpleFileOptions::default();
+    let options = zip::write::SimpleFileOptions::default()
+        .last_modified_time(zip::DateTime::default_for_write())
+        .system(zip::System::Unix);
     for (name, bytes) in parts {
         writer.start_file(*name, options).unwrap();
         writer.write_all(bytes).unwrap();
@@ -788,9 +791,7 @@ fn extract_with_deadline(
     std::thread::Builder::new()
         .name(format!("office-perf-{label}"))
         .spawn(move || {
-            let started = Instant::now();
-            let result = extract(&path);
-            let elapsed = started.elapsed();
+            let (result, elapsed) = measure_thread_cpu(|| extract(&path));
             let _ = tx.send((result, elapsed));
         })
         .expect("spawn office perf worker thread");
@@ -819,7 +820,8 @@ fn extract_with_deadline(
 
 /// Interleaved ABBA `N`-vs-`2N` linear scaling gate (matching `html_perf_stress.rs`).
 /// Warmup `(N, 2N)` followed by 5 alternating pairs `(N, 2N), (2N, N), ...`,
-/// checking median `t_2n / max(t_n, 8ms) <= 3.30`.
+/// measured with per-thread CPU time and checking median
+/// `t_2n / max(t_n, floor) <= 3.30`.
 fn assert_office_linear_scaling(
     label: &str,
     ext: &str,
@@ -839,11 +841,9 @@ fn assert_office_linear_scaling(
     let _ = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
     let _ = extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
 
-    let floor = Duration::from_millis(8);
-    let mut pairs = Vec::with_capacity(5);
-    let mut ratios = Vec::with_capacity(5);
+    let mut samples = Vec::with_capacity(5);
     for pair_idx in 0..5 {
-        let (t_n, t_2n) = if pair_idx % 2 == 0 {
+        let pair = if pair_idx % 2 == 0 {
             let t_n = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
             let t_2n =
                 extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
@@ -854,18 +854,10 @@ fn assert_office_linear_scaling(
             let t_n = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
             (t_n, t_2n)
         };
-        let ratio = t_2n.as_secs_f64() / t_n.max(floor).as_secs_f64();
-        pairs.push((t_n, t_2n, ratio));
-        ratios.push(ratio);
+        samples.push(pair);
     }
-    ratios.sort_by(f64::total_cmp);
-    let median_ratio = ratios[ratios.len() / 2];
-    assert!(
-        median_ratio <= 3.3,
-        "super-linear growth on {label}: N ({} B), 2N ({} B), median paired ratio {median_ratio:.2}x > 3.30x (pairs: {pairs:?})",
-        bytes_n.len(),
-        bytes_2n.len()
-    );
+
+    assert_linear_cpu_ratios(label, bytes_n.len(), bytes_2n.len(), &samples);
 }
 
 #[test]

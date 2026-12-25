@@ -18,6 +18,7 @@ mod mail_attachments;
 mod mail_numbers_gate;
 mod markup_structured_gate;
 mod metric_routing;
+mod ocr_image_gate;
 mod office_structural_gate;
 mod public_fetch;
 mod public_fetch_proxy;

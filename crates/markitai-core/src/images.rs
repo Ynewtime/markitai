@@ -22,8 +22,13 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-/// The decoded-pixel limit of every image, rendered page and canvas.
+/// The decoded-pixel limit of rendered pages, canvases, and OCR working images.
 pub(crate) const MAX_PIXELS: u64 = 32_000_000;
+/// The decoded-pixel limit of standalone raster inputs (accommodates standard
+/// 600-DPI A4 flatbed scans at ~35 MP, US Legal at ~43 MP, and 48–50 MP camera
+/// photos within `MAX_DECODED` while blocking decompression bombs before
+/// allocation). Inputs above `MAX_PIXELS` are downscaled cleanly before OCR.
+pub(crate) const MAX_INPUT_PIXELS: u64 = 64_000_000;
 const MAX_DECODED: u64 = 256 * 1024 * 1024;
 
 pub(crate) struct VisionImage {
@@ -73,14 +78,14 @@ fn decode_pixels(bytes: &[u8]) -> Result<(DynamicImage, DecodedFormat, Orientati
         .format()
         .ok_or_else(|| error("unrecognized image format"))?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_PIXELS as u32);
-    limits.max_image_height = Some(MAX_PIXELS as u32);
+    limits.max_image_width = Some(MAX_INPUT_PIXELS as u32);
+    limits.max_image_height = Some(MAX_INPUT_PIXELS as u32);
     limits.max_alloc = Some(MAX_DECODED);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(error)?;
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(error("decoded image exceeds 32 million pixels"));
+    if u64::from(width) * u64::from(height) > MAX_INPUT_PIXELS {
+        return Err(error("decoded image exceeds 64 million pixel limit"));
     }
     let orientation = decoder.orientation().map_err(error)?;
     let image = DynamicImage::from_decoder(decoder).map_err(error)?;
@@ -121,8 +126,8 @@ pub(crate) fn preview_size(bytes: &[u8]) -> Result<(u32, u32)> {
     }
     let mut decoder = reader.into_decoder().map_err(error)?;
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(error("decoded image exceeds 32 million pixels"));
+    if u64::from(width) * u64::from(height) > MAX_INPUT_PIXELS {
+        return Err(error("decoded image exceeds 64 million pixel limit"));
     }
     Ok(if turned(decoder.orientation().map_err(error)?) {
         (height, width)
@@ -1184,6 +1189,42 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
     doc.assets = prepared;
 }
 
+/// Scale `rgb` down proportionally if it exceeds `MAX_PIXELS` (matching PDF
+/// `fitting_dpi`), so inputs up to `MAX_INPUT_PIXELS` (e.g. 600-DPI A4 scans)
+/// stay within the 32 MP OCR working budget without losing legibility.
+pub(crate) fn fit_within_max_pixels(rgb: RgbImage) -> RgbImage {
+    let (width, height) = rgb.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= MAX_PIXELS || width == 0 || height == 0 {
+        return rgb;
+    }
+    let scale = (MAX_PIXELS as f64 / pixels as f64).sqrt();
+    let mut new_width = ((f64::from(width) * scale).floor() as u32).max(1);
+    let mut new_height = ((f64::from(height) * scale).floor() as u32).max(1);
+    while u64::from(new_width) * u64::from(new_height) > MAX_PIXELS {
+        if new_width >= new_height && new_width > 1 {
+            new_width -= 1;
+        } else if new_height > 1 {
+            new_height -= 1;
+        } else {
+            break;
+        }
+    }
+    #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
+    {
+        resize::triangle_rgb(&rgb, new_width, new_height, shared_image_pool())
+    }
+    #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
+    {
+        image::imageops::resize(
+            &rgb,
+            new_width,
+            new_height,
+            image::imageops::FilterType::Triangle,
+        )
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn extract(
     path: &Path,
@@ -1284,6 +1325,7 @@ pub(crate) fn extract_with_mode(
         DynamicImage::ImageRgb8(rgb) => rgb,
         other => rgb_on_white(&other),
     };
+    let rgb = fit_within_max_pixels(rgb);
     let recognized = crate::ocr::recognize_labeled(rgb, cfg, &labels)?;
     if recognized.text.trim().is_empty() {
         // An image with text that could not be read has its own warning.
@@ -2843,6 +2885,45 @@ mod tests {
             fast_encodable_extension(100, 100, image::ColorType::Rgb8, &cfg, false),
             Some("png")
         );
+    }
+
+    #[test]
+    fn standard_600dpi_a4_scan_decodes_and_fits_ocr_budget_while_over_64mp_is_rejected() {
+        // 600-DPI A4 flatbed scan (4961 x 7016 = 34.81 MP) encoded as a tiny
+        // 1-bit grayscale PNG (~10 KB) to exercise the exact >32 MP <=64 MP path.
+        let (w, h) = (4961u32, 7016u32);
+        let mut a4_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut a4_png, w, h);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::One);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header().unwrap();
+            let row_bytes = (w as usize).div_ceil(8);
+            writer
+                .write_image_data(&vec![0xFFu8; row_bytes * h as usize])
+                .unwrap();
+        }
+        assert_eq!(preview_size(&a4_png).unwrap(), (w, h));
+        let (decoded, _) = decode(&a4_png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (w, h));
+        let fitted = fit_within_max_pixels(decoded.into_rgb8());
+        let fitted_pixels = u64::from(fitted.width()) * u64::from(fitted.height());
+        assert!(fitted_pixels <= MAX_PIXELS && fitted_pixels > MAX_PIXELS * 95 / 100);
+        // Over 64 MP is rejected before pixel allocation.
+        let mut bomb = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bomb, 9_000, 8_000);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_chunk(
+                png::chunk::IDAT,
+                &[120, 156, 99, 96, 96, 96, 0, 0, 0, 4, 0, 1],
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        let err = decode(&bomb).unwrap_err().to_string();
+        assert!(err.contains("64 million") && err.contains("limit"), "{err}");
     }
 }
 

@@ -11,10 +11,11 @@
 //!   deadlines whenever `ENFORCE_ADVERSARIAL_SCALING` is `true` or
 //!   `MARKITAI_STRICT_PERF_GATE=1` is set in the environment.
 
+use crate::fixture_io::{assert_linear_cpu_ratios, measure_thread_cpu};
 use markitai_core::Document;
 use markitai_core::formats::extract_html;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Coordinator flips this to `true` immediately after merging the Codex/Claude
 /// P0/P1 fix branches (mirroring `strict_upgrades` in `gate_lock.json`).
@@ -149,9 +150,8 @@ fn extract_with_deadline(
     std::thread::Builder::new()
         .name(format!("perf-{label}"))
         .spawn(move || {
-            let started = Instant::now();
-            let result = extract_html(&html, url_owned.as_deref());
-            let elapsed = started.elapsed();
+            let (result, elapsed) =
+                measure_thread_cpu(|| extract_html(&html, url_owned.as_deref()));
             let _ = tx.send((result, elapsed));
         })
         .expect("spawn perf worker thread");
@@ -213,15 +213,11 @@ fn assert_linear_scaling(
     let _ = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
     let _ = run_bounded_trial(&label_2n, html_2n, url, max_output_bytes, deadline);
 
-    // A modest 8 ms denominator floor absorbs sub-millisecond OS scheduler
-    // jitter when bounded O(1)/O(N) fast paths finish in <2 ms, while reliably
-    // flagging O(N^2) (~4x) and exponential blowups.
-    let floor = Duration::from_millis(8);
-    let mut pairs = Vec::with_capacity(5);
-    let mut ratios = Vec::with_capacity(5);
-
+    // Measure 5 interleaved ABBA pairs with per-thread CPU time and a
+    // platform-aware denominator floor (8 ms on Unix, 20 ms on Windows).
+    let mut samples = Vec::with_capacity(5);
     for pair_idx in 0..5 {
-        let (t_n, t_2n) = if pair_idx % 2 == 0 {
+        let pair = if pair_idx % 2 == 0 {
             let (_, t_n) = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
             let (_, t_2n) = run_bounded_trial(&label_2n, html_2n, url, max_output_bytes, deadline);
             (t_n, t_2n)
@@ -230,19 +226,10 @@ fn assert_linear_scaling(
             let (_, t_n) = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
             (t_n, t_2n)
         };
-        let ratio = t_2n.as_secs_f64() / t_n.max(floor).as_secs_f64();
-        pairs.push((t_n, t_2n, ratio));
-        ratios.push(ratio);
+        samples.push(pair);
     }
 
-    ratios.sort_by(f64::total_cmp);
-    let median_ratio = ratios[ratios.len() / 2];
-    assert!(
-        median_ratio <= 3.3,
-        "super-linear growth on {label}: N ({} B), 2N ({} B), median paired ratio {median_ratio:.2}x > 3.30x (pairs: {pairs:?})",
-        html_n.len(),
-        html_2n.len()
-    );
+    assert_linear_cpu_ratios(label, html_n.len(), html_2n.len(), &samples);
 }
 
 struct StressCase {
